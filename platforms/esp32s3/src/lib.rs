@@ -10,7 +10,7 @@ use std::{
 };
 use uvm_lvgl::{PixelFormat, Renderer};
 use uvm_runtime::{
-    platform::{Connection, GpioEvent, HardwareDescription, PlatformHardware},
+    platform::{Bus, Connection, GpioEvent, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 mod application {
@@ -48,6 +48,29 @@ extern "C" {
     fn uvm_uart_read(port: u32, bytes: *mut u8, len: u32) -> i32;
     fn uvm_uart_write_some(port: u32, bytes: *const u8, len: u32) -> i32;
     fn uvm_uart_close(port: u32);
+    fn uvm_spi_transfer(
+        port: u32,
+        sck: i32,
+        mosi: i32,
+        miso: i32,
+        hz: u32,
+        mode: u32,
+        tx: *const u8,
+        rx: *mut u8,
+        length: u32,
+    ) -> i32;
+    fn uvm_i2c_transfer(
+        port: u32,
+        sda: u32,
+        scl: u32,
+        hz: u32,
+        address: u32,
+        tx: *const u8,
+        tx_length: u32,
+        rx: *mut u8,
+        rx_length: u32,
+    ) -> i32;
+    fn uvm_buses_close();
     fn uvm_display_open(
         port: u32,
         width: u32,
@@ -85,6 +108,7 @@ const TX_LIMIT: usize = 65536;
 #[derive(Default)]
 struct Device {
     gpios: Vec<u16>,
+    buses: Vec<Bus>,
     ports: Vec<u8>,
     tx: [VecDeque<u8>; 3],
     display: Option<(u32, u32)>,
@@ -173,6 +197,7 @@ impl PlatformHardware for Hardware {
             return Err("Firmware requires the uvm-esp32s3-reference target".into());
         }
         let mut device = self.0.borrow_mut();
+        device.buses = hardware.buses.clone();
         for gpio in &hardware.gpios {
             checked(
                 unsafe {
@@ -295,6 +320,78 @@ impl PlatformHardware for Hardware {
             _ => Err("GPIO read failed".into()),
         }
     }
+    fn spi_transfer(
+        &mut self,
+        port: u8,
+        bytes: &[u8],
+        frequency_hz: u32,
+        mode: u8,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let device = self.0.borrow();
+        let bus = device
+            .buses
+            .iter()
+            .find(|bus| bus.kind == 0 && bus.port == port)
+            .ok_or("SPI bus is not declared")?;
+        if bytes.is_empty() || bytes.len() > 4096 {
+            return Err("SPI transfer exceeds 4096 bytes".into());
+        }
+        let mut received = vec![0; bytes.len()];
+        let status = unsafe {
+            uvm_spi_transfer(
+                port.into(),
+                bus.pin_a as i32,
+                bus.pin_b as i32,
+                bus.pin_c.map_or(-1, |pin| pin as i32),
+                frequency_hz,
+                mode.into(),
+                bytes.as_ptr(),
+                received.as_mut_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        if status == 1 {
+            return Ok(None);
+        }
+        checked(status, "SPI transfer")?;
+        Ok(Some(received))
+    }
+    fn i2c_transfer(
+        &mut self,
+        port: u8,
+        address: u8,
+        write: &[u8],
+        read_length: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let device = self.0.borrow();
+        let bus = device
+            .buses
+            .iter()
+            .find(|bus| bus.kind == 1 && bus.port == port)
+            .ok_or("I2C bus is not declared")?;
+        if write.len() > 4096 || read_length > 4096 {
+            return Err("I2C transfer exceeds 4096 bytes".into());
+        }
+        let mut received = vec![0; read_length];
+        let status = unsafe {
+            uvm_i2c_transfer(
+                port.into(),
+                bus.pin_a as u32,
+                bus.pin_b as u32,
+                bus.frequency as u32,
+                address.into(),
+                write.as_ptr(),
+                write.len() as u32,
+                received.as_mut_ptr(),
+                read_length as u32,
+            )
+        };
+        if status == 1 {
+            return Ok(None);
+        }
+        checked(status, "I2C transfer")?;
+        Ok(Some(received))
+    }
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String> {
         checked(
             unsafe { uvm_gpio_write(pin.into(), value.into()) },
@@ -390,7 +487,9 @@ impl PlatformHardware for Hardware {
         unsafe {
             uvm_peripherals_close_all();
             uvm_display_close();
+            uvm_buses_close();
         }
+        device.buses.clear();
         device.display = None;
         for pin in device.gpios.drain(..) {
             unsafe {

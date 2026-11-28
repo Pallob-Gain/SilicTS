@@ -8,6 +8,8 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
+import { LibraryLanguage, VALUE, unwrapValue } from './library.mjs';
+import { ClassLanguage } from './classes.mjs';
 import { ComponentTemplates } from './components.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
@@ -42,7 +44,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const sourceModules = { ...SDK_MODULES, ...libraries.modules };
 	const virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
 	virtualFiles.set(fileName, source);
-	const options = { strict: true, noEmit: true, target: ts.ScriptTarget.ES2022,
+	const options = { strict: true, noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
 		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
 		moduleDetection: ts.ModuleDetectionKind.Force,
 		jsx: ts.JsxEmit.Preserve, types: [], lib: ['lib.es2022.d.ts'], skipLibCheck: false,
@@ -63,7 +65,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	host.getSourceFile = (name, languageVersion, onError, shouldCreateNewSourceFile) =>
 		virtualFiles.has(path.resolve(name))
 			? ts.createSourceFile(name, virtualFiles.get(path.resolve(name)), languageVersion, true,
-				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
@@ -177,7 +179,8 @@ class Compiler {
 			this.fail(node, 'Only numbers, strings, booleans, null, Error, SerialBuffer and unknown catch values are supported');
 	}
 	constant(value, node = this.sourceFile) {
-		if (value !== null && !['number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
+		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
+		if (value !== null && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string' && !value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
 		if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
@@ -439,26 +442,23 @@ class BootstrapCompiler extends Compiler {
 			nativeSources: this.sdk.nativeSources,
 		});
 		this.graph.visit(this.sourceFile, true);
+		this.graph.finalize();
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
+		this.libraryLanguage = new LibraryLanguage(this);
+		this.classes = new ClassLanguage(this);
+		this.classes.prepare?.();
 		this.apiSymbols = this.graph.apiSymbols;
-		// ES module dependencies initialize before the entry. Imported source is
-		// intentionally limited to inert const configuration and component bodies.
-		for (const source of this.graph.files) {
-			if (source === this.sourceFile) continue;
-			for (const statement of source.statements) {
-				if (ts.isVariableStatement(statement)) for (const declaration of statement.declarationList.declarations)
-					if (!this.graph.namespaces.has(declaration)) this.staticValue(declaration.initializer);
-			}
-		}
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;
 		startup.async = true;
-		this.asyncLanguage.prepareScope(startup, this.sourceFile.statements);
+		for (const source of this.graph.files) this.asyncLanguage.prepareScope(startup, source.statements);
 		this.startup = startup.id;
-		for (const statement of this.sourceFile.statements) {
+		for (const source of this.graph.files) for (const statement of source.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isFunctionDeclaration(statement) || ts.isExportDeclaration(statement) ||
 				ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
+			if (ts.isClassDeclaration(statement)) { this.classes.declaration(startup, statement); continue; }
+			if (ts.isExportAssignment(statement)) { this.libraryLanguage.exportAssignment?.(startup,statement); continue; }
 			if (ts.isVariableStatement(statement)) this.declaration(statement, startup);
 			else if (ts.isExpressionStatement(statement) && this.isApiCall(statement.expression, '@uvm/ui', 'render'))
 				this.render(statement.expression);
@@ -494,20 +494,24 @@ class BootstrapCompiler extends Compiler {
 		if (Boolean(this.sdk.records.display) !== (this.widgets.length > 0))
 			this.fail(this.sourceFile, 'A created display must be used by render(Component, { display })');
 		for (let next = 0; next < this.callableQueue.length; next++) {
-			const { declaration, fn, captures = new Map() } = this.callableQueue[next];
+			const { declaration, fn, captures = new Map(), compile } = this.callableQueue[next];
+			if (compile) { compile(fn); continue; }
 			if (this.components.declarations.has(declaration)) this.fail(declaration, 'Rendered components cannot be called as runtime functions');
 			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, { register: fn.register(declaration), cell: true, mutable: local.mutable });
+			const capturedThisCell = fn.captureThis ? fn.register(declaration) : undefined;
+			if (fn.receivesThis) fn.thisRegister = fn.register(declaration);
 			const parameters = [];
 			for (const parameter of declaration.parameters) {
-				this.assertRuntimeValue(parameter.name);
+				if (parameter.name?.text === 'this') continue;
+				this.assertValueType(this.checker.getTypeAtLocation(parameter.name),parameter.name,true);
 				const register = fn.register(parameter);
-				fn.bind(parameter.name, { register, mutable: true });
 				parameters.push({ parameter, register });
 			}
-			for (const { parameter, register } of parameters) if (this.asyncLanguage.captured.has(this.checker.getSymbolAtLocation(parameter.name))) {
-				const cell = fn.register(parameter); fn.emit(OP.CELL, cell, register);
-				fn.bind(parameter.name, { register: cell, cell: true, mutable: true });
-				this.minimumVersion = Math.max(this.minimumVersion, 10);
+			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
+			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
+			for (const { parameter, register } of parameters) {
+				const value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
+				this.libraryLanguage.bindPattern(fn,parameter.name,value,false,parameter);
 			}
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
 			this.assertValueType(type, declaration, true);
@@ -516,6 +520,7 @@ class BootstrapCompiler extends Compiler {
 			fn.finish();
 		}
 		this.validateCallEffects();
+		if(this.minimumVersion>=13) for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
 			this.application = validateHardwareConfig({ target: this.target, ...this.sdk.records });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
@@ -531,35 +536,28 @@ class BootstrapCompiler extends Compiler {
 	assertValueType(type, node, allowVoid = false) {
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
-			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item)))
+			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
 			this.fail(node, 'Runtime function values require scalars, Error, binary buffers/views, opaque SDK handles or unknown catch values');
 	}
 	assertRuntimeValue(node) { this.assertValueType(this.checker.getTypeAtLocation(node), node); }
 	bindingSymbol(node) {
-		if (!ts.isIdentifier(node) && !this.graph.isNamespaceMember(node)) return;
+		if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return;
 		const declaration = this.graph.functionDeclaration(node);
-		return declaration ? this.checker.getSymbolAtLocation(declaration.name) : this.resolveSymbol(node);
+		return declaration?.name ? this.checker.getSymbolAtLocation(declaration.name) : this.resolveSymbol(node);
 	}
 	userCall(fn, node) {
 		const declaration = this.graph.functionDeclaration(unwrap(node.expression));
 		if (!declaration || !this.graph.functions.has(declaration)) return;
-		if (node.arguments.length !== declaration.parameters.length) this.fail(node, 'Runtime calls require exactly one argument per function parameter');
-		const type = this.checker.getTypeAtLocation(node);
-		if (type.flags & ts.TypeFlags.Void) {
-			let owner = node;
-			while (ts.isParenthesizedExpression(owner.parent) ||
-				(ts.isBinaryExpression(owner.parent) && owner.parent.operatorToken.kind === ts.SyntaxKind.CommaToken)) owner = owner.parent;
-			if (!ts.isExpressionStatement(owner.parent) && !(ts.isArrowFunction(owner.parent) && owner.parent.body === owner) &&
-				!(ts.isForStatement(owner.parent) && (owner.parent.initializer === owner || owner.parent.incrementor === owner)))
-				this.fail(node, 'Void helper calls require an expression statement, for initializer/incrementor, or void callback body');
-		}
-		for (const argument of node.arguments) this.assertRuntimeValue(argument);
+		for (const argument of node.arguments) this.assertRuntimeValue(ts.isSpreadElement(argument)?argument.expression:argument);
+		this.libraryLanguage.checkArguments(node);
 		const callee = this.asyncLanguage.function(fn, declaration, node);
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
 		fn.callSites.push({ function: callee.id, node });
-		if (callee.captureCount) return fn.call(OP.INVOKE, this.asyncLanguage.closure(fn, declaration, node.expression), node.arguments, node);
-		return fn.call(callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, node.arguments, node);
+		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
+		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
+		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
+		return fn.callValues(callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
 	validateCallEffects() {
 		const impure = new Set(this.functions.filter(fn => fn.effectful || this.handlers.some(handler => handler.function === fn.id)).map(fn => fn.id));
@@ -596,7 +594,9 @@ class BootstrapCompiler extends Compiler {
 		if (!(statement.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(statement, 'Use let or const for startup variables');
 		const declarations = statement.declarationList.declarations;
 		for (const declaration of declarations) {
-			if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Declarations require a simple name and initializer');
+			if(this.graph.namespaces.has(declaration))continue;
+			if (!ts.isIdentifier(declaration.name) || !declaration.initializer) { startup.variable(declaration,!!(statement.declarationList.flags & ts.NodeFlags.Const)); continue; }
+			this.libraryLanguage.checkAssertion(declaration.initializer);
 			const init = unwrap(declaration.initializer), resource = this.resourceCall(init);
 			if (resource) {
 				if (!(statement.declarationList.flags & ts.NodeFlags.Const)) this.fail(declaration, 'Resource handles must be declared with const');
@@ -604,7 +604,7 @@ class BootstrapCompiler extends Compiler {
 			} else if (this.isApiCall(init, '@uvm/core', 'state') || this.isApiCall(init, '@uvm/ui', 'state')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if ((statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init)) {
+			} else if ((statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -613,6 +613,28 @@ class BootstrapCompiler extends Compiler {
 				startup.variable(declaration, !!(statement.declarationList.flags & ts.NodeFlags.Const));
 			}
 		}
+	}
+	staticConfiguration(declaration, seen = new Set()) {
+		if(seen.has(declaration))return true;
+		if(!declaration.initializer||!this.staticShape(declaration.initializer))return false;
+		const next=new Set(seen);next.add(declaration);
+		const symbol=this.checker.getSymbolAtLocation(declaration.name);let safe=true;
+		const visit=node=>{
+			if(!safe||ts.isImportDeclaration(node)||ts.isExportDeclaration(node))return;
+			if(ts.isIdentifier(node)&&node!==declaration.name&&this.resolveSymbol(node)===symbol) {
+				let allowed=false;
+				for(let parent=node.parent;parent&&!ts.isSourceFile(parent);parent=parent.parent) {
+					if(ts.isCallExpression(parent)&&this.resourceCall(parent)){allowed=true;break;}
+					if(ts.isJsxAttribute(parent)&&parent.name.text==='style'){allowed=true;break;}
+					if(ts.isVariableDeclaration(parent)&&parent!==declaration){allowed=this.staticConfiguration(parent,next);break;}
+					if(ts.isStatement(parent))break;
+				}
+				if(!allowed)safe=false;
+			}
+			ts.forEachChild(node,visit);
+		};
+		for(const source of this.graph.files)visit(source);
+		return safe;
 	}
 	staticReceiver(expression, binding) {
 		const handle = ts.isIdentifier(expression.expression) ? this.handles.get(this.resolveSymbol(expression.expression)) : undefined;
@@ -756,9 +778,13 @@ class BootstrapCompiler extends Compiler {
 		return value;
 	}
 	runtimeRead(fn, node) {
-		if (ts.isIdentifier(node) && node.text === 'undefined' && this.asyncLanguage.global(node, 'undefined')) return fn.loadConstant(null, node);
+		if (ts.isIdentifier(node) && node.text === 'undefined' && this.asyncLanguage.global(node, 'undefined')) return this.libraryLanguage.undefined(fn,node);
 		const declaration = this.graph.functionDeclaration(node);
 		if (declaration) return this.asyncLanguage.closure(fn, declaration, node);
+		if(ts.isIdentifier(node)) {
+			const target=this.resolveSymbol(node)?.valueDeclaration;
+			if(this.graph.namespaces.has(target))this.fail(node,'Runtime or optional access to static SDK function namespaces is unsupported');
+		}
 		if (this.isStaticHandle(node)) {
 			const value = this.handles.get(this.resolveSymbol(node));
 			const handle = this.sdk.resource(value), materialize = this.sdk.materialization(value);
@@ -776,10 +802,12 @@ class BootstrapCompiler extends Compiler {
 		if (!binding.options && arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
 		for (let index = 0; !binding.options && index < arguments_.length; index++) {
 			const argument = arguments_[index], type = binding.parameters[index];
-			if ([...this.sdk.nativeTypes.values()].includes(type)) {
+			if (Array.isArray(type)) {
+				if (!this.matchesBindingType(this.checker.getTypeAtLocation(argument),type)) this.fail(argument,`Native argument requires ${type.join(' or ')}`);
+			} else if ([...this.sdk.nativeTypes.values()].includes(type)) {
 				if (!this.isNativeHandleType(this.checker.getTypeAtLocation(argument), type)) this.fail(argument, `Native operations require an opaque SDK ${type} handle`);
 			} else if (type === 'buffer') {
-				if (!this.bufferLanguage.isBinary(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native buffer parameters require a binary buffer or view');
+				if (!this.bufferLanguage.isBinary(this.checker.getTypeAtLocation(argument)) && !this.isSerialBufferType(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native buffer parameters require a binary buffer or view');
 			} else fn.assertType(argument, type);
 		}
 		const receiver = arguments_[0] && unwrap(arguments_[0]);
@@ -853,21 +881,26 @@ class BootstrapCompiler extends Compiler {
 	}
 	nativeCall(fn, node) {
 		const expression = unwrap(node.expression);
+		const classCall = this.classes?.call(fn,node);
+		if (classCall !== undefined) return classCall;
+		const libraryCall = this.libraryLanguage?.call(fn,node);
+		if (libraryCall !== undefined) return libraryCall;
 		if (node.questionDotToken || expression.questionDotToken)
 			this.fail(node, 'Optional or generic native calls are unsupported');
-		if (node.arguments.some(ts.isSpreadElement)) this.fail(node, 'Spread arguments in native calls are unsupported');
 		const binaryMemory = this.bufferLanguage.call(fn, node);
 		if (binaryMemory !== undefined) return binaryMemory;
 		const asynchronous = this.asyncLanguage.call(fn, node);
 		if (asynchronous !== undefined) return asynchronous;
-		if (node.typeArguments?.length) this.fail(node, 'Generic native calls are unsupported');
 		if (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression))
 			this.fail(node, 'Dynamic function calls are unsupported; use a named function or static namespace member');
 		const userCall = this.userCall(fn, node);
 		if (userCall !== undefined) return userCall;
+		if (node.arguments.some(ts.isSpreadElement)) this.fail(node, 'Spread arguments in native calls are unsupported');
 		const binding = this.sdk.natives.get(this.bindingSymbol(expression));
 		if (binding) return this.boundNativeCall(fn, binding, [...node.arguments], node);
 		if (ts.isPropertyAccessExpression(expression) && this.isNativeHandleType(this.checker.getTypeAtLocation(expression.expression))) {
+			const staticMethod = this.sdk.methods.get(this.checker.getSymbolAtLocation(expression.name));
+			if (staticMethod && this.isStaticHandle(expression.expression)) return this.staticMethodCall(fn,staticMethod,node);
 			const method = this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name));
 			if (method) return this.boundNativeCall(fn, method, [expression.expression, ...node.arguments], node);
 		}
@@ -957,10 +990,11 @@ class FunctionCompiler {
 	}
 	patch(index) { this.instructions[index][3] = this.instructions.length; }
 	loadConstant(value, node) { const result = this.register(node); this.emit(OP.CONST, result, this.compiler.constant(value, node)); return result; }
-	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.loadConstant(null, this.compiler.sourceFile)); }
+	implicitReturnValue(node) { const value=this.loadConstant(null,node);(this.implicitReturns??=[]).push(this.instructions.length-1);return value; }
+	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile)); }
 	bind(node, value) { this.scopes.at(-1).set(this.compiler.checker.getSymbolAtLocation(node), value); }
 	local(node) {
-		const symbol = this.compiler.checker.getSymbolAtLocation(node);
+		const symbol = this.compiler.graph?.resolve(this.compiler.checker.getSymbolAtLocation(node)) ?? this.compiler.checker.getSymbolAtLocation(node);
 		return this.localSymbol(symbol);
 	}
 	localSymbol(symbol) {
@@ -974,6 +1008,8 @@ class FunctionCompiler {
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);
+		const type=this.compiler.checker.getTypeAtLocation(node);
+		if(this.compiler.libraryLanguage && !(type.isUnion()?type.types:[type]).every(item=>item.flags&ts.TypeFlags.BooleanLike)) return this.compiler.libraryLanguage.truthy(this,this.expression(node),node);
 		this.assertType(node, 'boolean');
 		return this.expression(node);
 	}
@@ -991,6 +1027,10 @@ class FunctionCompiler {
 		const prop = this.compiler.components?.prop(node, this.componentContext);
 		if (prop?.kind === 'scalar') return this.loadConstant(prop.value, node);
 		if (prop) this.fail(node, 'Read a State component prop through its .value property');
+		const classReference=this.compiler.classes?.reference?.(this,node);
+		if(classReference) return classReference.get();
+		const libraryValue=this.compiler.libraryLanguage?.property(this,node);
+		if(libraryValue!==undefined) return libraryValue;
 		if (ts.isIdentifier(node)) { const local = this.local(node); if (local) { const result = this.register(node); this.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; } }
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression))) {
 			if (node.questionDotToken || !['length', 'byteLength'].includes(node.name.text))
@@ -1013,6 +1053,8 @@ class FunctionCompiler {
 		if (this.pure) this.fail(node, 'Reactive bindings cannot modify state or local variables');
 		const stateId = this.stateId(node);
 		if (stateId !== undefined) { this.emit(OP.STORE_STATE, value, stateId); return; }
+		const reference=this.compiler.classes?.reference?.(this,node)??this.compiler.libraryLanguage?.reference(this,node);
+		if(reference) {reference.set(value);return;}
 		if (ts.isIdentifier(node)) {
 			const local = this.local(node);
 			if (local && local.mutable) { this.emit(local.cell ? OP.CELL_SET : OP.MOVE, local.register, value); return; }
@@ -1020,7 +1062,14 @@ class FunctionCompiler {
 		this.fail(node, 'Assignment requires a mutable local variable or state.value');
 	}
 	expression(node) {
+		this.compiler.libraryLanguage?.checkAssertion(node);
 		node = unwrap(node);
+		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
+		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
+		const classValue=this.compiler.classes?.expression(this,node);
+		if(classValue!==undefined) return classValue;
+		const libraryValue=this.compiler.libraryLanguage?.expression(this,node);
+		if(libraryValue!==undefined) return libraryValue;
 		if (ts.isAwaitExpression(node) && this.compiler.asyncLanguage) return this.compiler.asyncLanguage.await(this, node);
 		if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && this.compiler.asyncLanguage) return this.compiler.asyncLanguage.closure(this, node);
 		if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
@@ -1030,6 +1079,10 @@ class FunctionCompiler {
 		if (ts.isElementAccessExpression(node)) {
 			const binaryMemory = this.compiler.bufferLanguage?.index(this, node);
 			if (binaryMemory !== undefined) return binaryMemory;
+			const property=this.compiler.libraryLanguage?.property(this,node);
+			if(property!==undefined) return property;
+			if(this.compiler.isNativeHandleType?.(this.compiler.checker.getTypeAtLocation(node.expression)))this.fail(node,'Computed calls or property access on SDK hardware handles are unsupported');
+			if(ts.isIdentifier(node.expression)&&this.compiler.graph?.namespaces.has(this.compiler.resolveSymbol(node.expression)?.valueDeclaration))this.fail(node,'Computed access on a static SDK namespace is unsupported');
 			if (node.questionDotToken || !this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression)) || !node.argumentExpression)
 				this.fail(node, 'Indexed reads require a SerialBuffer and a numeric index');
 			this.assertType(node.argumentExpression, 'number');
@@ -1074,15 +1127,18 @@ class FunctionCompiler {
 			if ([ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(op)) {
 				const binaryMemory = this.compiler.bufferLanguage?.update(this, node);
 				if (binaryMemory !== undefined) return binaryMemory;
+				const libraryUpdate=this.compiler.libraryLanguage?.update(this,node);
+				if(libraryUpdate!==undefined) return libraryUpdate;
 				this.assertType(node.operand, 'number');
 				const old = this.readTarget(unwrap(node.operand)), one = this.loadConstant(1, node), updated = this.register(node);
 				this.emit(op === ts.SyntaxKind.PlusPlusToken ? OP.ADD : OP.SUB, updated, old, one);
 				this.writeTarget(unwrap(node.operand), updated); return ts.isPostfixUnaryExpression(node) ? old : updated;
 			}
+			if(op===ts.SyntaxKind.TildeToken&&this.compiler.libraryLanguage) return this.compiler.libraryLanguage.op(this,VALUE.NOT,[this.expression(node.operand)],node,false);
 			if (![ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken].includes(op)) this.fail(node, 'Unsupported unary operator');
 			if (op === ts.SyntaxKind.ExclamationToken && this.compiler.isStaticHandle?.(node.operand)) return this.loadConstant(false, node);
-			this.assertType(node.operand, op === ts.SyntaxKind.ExclamationToken ? 'boolean' : 'number');
-			const operand = this.expression(node.operand);
+			if(op!==ts.SyntaxKind.ExclamationToken) this.assertType(node.operand,'number');
+			const operand = op===ts.SyntaxKind.ExclamationToken?this.condition(node.operand):this.expression(node.operand);
 			if (op === ts.SyntaxKind.PlusToken) return operand;
 			const result = this.register(node); this.emit(op === ts.SyntaxKind.MinusToken ? OP.NEG : OP.NOT, result, operand); return result;
 		}
@@ -1092,6 +1148,10 @@ class FunctionCompiler {
 	binary(node) {
 		const binaryMemory = this.compiler.bufferLanguage?.binary(this, node);
 		if (binaryMemory !== undefined) return binaryMemory;
+		const classBinary=this.compiler.classes?.binary?.(this,node);
+		if(classBinary!==undefined) return classBinary;
+		const libraryBinary=this.compiler.libraryLanguage?.binary(this,node);
+		if(libraryBinary!==undefined) return libraryBinary;
 		const kind = node.operatorToken.kind;
 		if (kind === ts.SyntaxKind.InstanceOfKeyword) {
 			this.compiler.requireExceptions(node);
@@ -1131,6 +1191,10 @@ class FunctionCompiler {
 	}
 	block(node) { this.scopes.push(new Map()); this.compiler.asyncLanguage?.prepareScope(this, node.statements); for (const statement of node.statements) this.statement(statement); this.scopes.pop(); }
 	variable(declaration, constant) {
+		if ((!ts.isIdentifier(declaration.name)||!declaration.initializer)&&this.compiler.libraryLanguage) {
+			const value=declaration.initializer?this.expression(declaration.initializer):this.compiler.libraryLanguage.undefined(this,declaration);
+			this.compiler.libraryLanguage.bindPattern(this,declaration.name,value,constant,declaration);return;
+		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
 		if (!this.local(declaration.name) && this.compiler.asyncLanguage?.captured.has(this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 			this.compiler.asyncLanguage.use(this, declaration);
@@ -1275,6 +1339,7 @@ class FunctionCompiler {
 		}
 	}
 	statement(node) {
+		if(ts.isClassDeclaration(node)&&this.compiler.classes){this.compiler.classes.declaration(this,node);return;}
 		if (ts.isBlock(node)) { this.block(node); return; }
 		if (ts.isThrowStatement(node)) {
 			this.compiler.requireExceptions(node);
@@ -1291,7 +1356,7 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isExpressionStatement(node)) { this.discardExpression(node.expression); return; }
-		if (ts.isReturnStatement(node)) { this.returnValue(node.expression ? this.expression(node.expression) : this.loadConstant(null, node)); return; }
+		if (ts.isReturnStatement(node)) { this.returnValue(node.expression ? this.expression(node.expression) : this.implicitReturnValue(node)); return; }
 		if (ts.isEmptyStatement(node)) return;
 		if (ts.isVariableStatement(node)) {
 			this.variables(node.declarationList);
@@ -1315,7 +1380,7 @@ class FunctionCompiler {
 	}
 }
 
-function unwrap(node) { while (ts.isParenthesizedExpression(node)) node = node.expression; return node; }
+function unwrap(node) { return unwrapValue(node); }
 
 function jsxText(text) {
 	const lines = text.replace(/\r/g, '').split('\n');

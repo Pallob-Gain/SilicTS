@@ -102,12 +102,14 @@ test('out-of-range indexed access follows JavaScript while explicit accessors tr
 	assert.equal(fault.status, 1); assert.equal(fault.replies[0].faulted, true); assert.deepEqual(fault.logs, []);
 });
 
-test('unsupported general arrays, bigint views, fake constructors and transitive mutable bindings fail explicitly', () => {
-	assert.throws(() => compile(`const a=[1,2];Buffer.from(a);`), /Unsupported expression: ArrayLiteralExpression/);
+test('unsupported binary-memory operations and transitive mutable bindings fail explicitly', () => {
+	assert.throws(() => compile(`const a=[1,2];Buffer.from(a);`), /Unsupported|unsupported|Buffer.from/);
+	assert.throws(() => compile(`const a=[1,2];new Uint8Array(a);`), /Dynamic ordinary array/);
+	assert.throws(() => compile(`const a=[1,2];Uint8Array.from(a);`), /Dynamic ordinary array/);
 	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Only new Error/);
-	assert.throws(() => compile(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`), /Static|static|Unsupported|unsupported/);
+	compare(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`);
 	assert.throws(() => compile(`function fill(offsetOrEncoding:number|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);
-	assert.throws(() => compile(`interface Forged {readonly length:number;readonly [index:number]:number;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /Runtime function values/);
+	assert.throws(() => compile(`interface Forged {readonly length:number;readonly [index:number]:number;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /opaque|binary|interface|Runtime function values/i);
 	const ui = `import {createDisplay} from '@uvm/display';import {render,View,Text} from '@uvm/ui';
 		function read():number{const b=new Uint8Array(1);return b[0];}
 		function App(){return <View><Text>{read()}</Text></View>;}const display=createDisplay({driver:'virtual',width:10,height:10});render(App,{display});`;

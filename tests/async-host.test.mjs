@@ -32,7 +32,7 @@ function snapshots(stdout) {
 test('CLI streams async startup and drains work after input EOF', () => {
 	const input = compile(`console.log('before');
 		await new Promise<void>(resolve=>setTimeout(resolve,20)); console.log('after');`);
-	const result = spawnSync(process.execPath, ['tools/uvm.mjs', 'run', input, '--runtime', runtime],
+	const result = spawnSync(process.execPath, ['tools/silicts.mjs', 'run', input, '--runtime', runtime],
 		{ cwd: root, encoding: 'utf8', timeout: 15000, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr);

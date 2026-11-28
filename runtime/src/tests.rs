@@ -10,6 +10,9 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         arity: 0,
         captures: 0,
         is_async: false,
+        receives_this: false,
+        rest_index: None,
+        modern_values: false,
         name: "test".into(),
         registers,
         handler_at: vec![None; code.len()],
@@ -122,6 +125,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
     for value in &package.constants {
         match value {
             Value::Null => payload.push(0),
+            Value::Undefined => payload.push(4),
             Value::Number(value) => {
                 payload.push(1);
                 payload.extend_from_slice(&value.to_le_bytes());

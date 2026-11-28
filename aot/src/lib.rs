@@ -63,6 +63,11 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         52 => "date_parse",
         53 => "date_utc",
         54 => "buffer_op",
+        55 => "value_op",
+        56 => "invoke_array",
+        57 => "invoke_method",
+        58 => "invoke_method_array",
+        59 => "promise_op",
         _ => return None,
     })
 }
@@ -131,7 +136,7 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\n");
-    for opcode in 0..=54 {
+    for opcode in 0..=59 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
@@ -168,7 +173,7 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
                     let name =
                         operation_name(opcode).ok_or("control opcode in AOT value operation")?;
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
-                    if matches!(opcode, 40..=43) {
+                    if matches!(opcode, 40..=43 | 56..=58) {
                         // Application throws use the same catch/finally edge as
                         // ordinary calls. Suspension status 3 returns intact to
                         // the scheduler and never enters an exception handler.

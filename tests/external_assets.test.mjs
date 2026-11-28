@@ -27,7 +27,7 @@ function source(images = '<Image source={logo}/>', imports = '') {
 		function Screen(){return <View>${images}</View>;}render(Screen,{display});`;
 }
 function fixture() { const dir = directory(), file = join(dir, 'main.tsx'); png(join(dir, 'logo.png')); writeFileSync(file, source()); return { dir, file }; }
-function cli(args) { return spawnSync(process.execPath, [join(root, 'tools/uvm.mjs'), ...args], { cwd: temporary, encoding: 'utf8', timeout: 15000 }); }
+function cli(args) { return spawnSync(process.execPath, [join(root, 'tools/silicts.mjs'), ...args], { cwd: temporary, encoding: 'utf8', timeout: 15000 }); }
 function execute(file, commands = [], args = []) {
 	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
 		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 16 * 1024 * 1024 });

@@ -19,6 +19,7 @@ export class SourceGraph {
 	apiSymbols = new Map();
 	assetImports = new Map();
 	functions = new Set();
+	classes = new Set();
 	namespaces = new Set();
 	constants = new Map();
 	files = [];
@@ -35,33 +36,58 @@ export class SourceGraph {
 		for (const statement of source.statements) {
 			if (ts.isImportDeclaration(statement)) this.import(statement);
 			else if (ts.isFunctionDeclaration(statement)) {
-				if (!statement.name || !statement.body || statement.typeParameters?.length ||
-					statement.asteriskToken || statement.modifiers?.some(modifier => ![ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.AsyncKeyword].includes(modifier.kind)))
-					this.fail(statement, 'Source functions must be named functions with a body and without generic parameters');
+				if (!statement.body && statement.name) continue; // Type-only overload signatures.
+				if ((!statement.name&&!statement.modifiers?.some(item=>item.kind===ts.SyntaxKind.DefaultKeyword)) || !statement.body || statement.asteriskToken ||
+					statement.modifiers?.some(modifier => ![ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.DefaultKeyword, ts.SyntaxKind.AsyncKeyword].includes(modifier.kind)))
+					this.fail(statement, 'Source functions must have a name and body; generators are unsupported');
 				if (statement.parameters.length > 32) this.fail(statement, 'Source functions support at most 32 parameters');
 				for (const parameter of statement.parameters) {
-					if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer || parameter.questionToken || parameter.modifiers?.length)
-						this.fail(parameter, 'Function parameters must be simple required names without defaults, rest or destructuring');
+					if (parameter.modifiers?.length) this.fail(parameter, 'Function parameter modifiers are unsupported');
 				}
 				this.functions.add(statement);
+			} else if (ts.isClassDeclaration(statement)) {
+				if (!statement.name) this.fail(statement, 'Class declarations require a name');
+				this.classes.add(statement);
 			} else if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
 				// Types never execute and do not grant runtime capabilities.
 			} else if (ts.isExportDeclaration(statement)) {
 				this.reexport(statement);
 			} else if (ts.isVariableStatement(statement)) {
-				if (!entry && (!(statement.declarationList.flags & ts.NodeFlags.Const) ||
-					statement.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.ExportKeyword)))
-					this.fail(statement, 'Imported modules support only const configuration and component declarations');
+				if (statement.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.ExportKeyword)) this.fail(statement, 'Unsupported source variable modifier');
 				for (const declaration of statement.declarationList.declarations) {
-					if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
-						this.fail(declaration, 'Declarations require a simple name and initializer');
-					if (statement.declarationList.flags & ts.NodeFlags.Const)
+					if (ts.isIdentifier(declaration.name) && declaration.initializer && statement.declarationList.flags & ts.NodeFlags.Const)
 						this.constants.set(this.checker.getSymbolAtLocation(declaration.name), declaration);
-					if (this.isFunctionNamespace(declaration.initializer)) this.namespaces.add(declaration);
+					if (declaration.initializer && this.isFunctionNamespace(declaration.initializer)) this.namespaces.add(declaration);
 				}
-			} else if (!entry) this.fail(statement, 'Imported modules cannot execute top-level statements or side effects');
+			}
 		}
 		this.visiting.delete(source); this.visited.add(source); this.files.push(source);
+	}
+	finalize() {
+		// Retain the compact static function-table path only when all references
+		// are direct member calls. A table used as a value is an ordinary object.
+		const bySymbol=new Map([...this.namespaces].map(declaration=>[this.checker.getSymbolAtLocation(declaration.name),declaration]));
+		const runtime=new Set();
+		const visit=node=>{
+			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node))return;
+			if(ts.isIdentifier(node)) {
+				const declaration=bySymbol.get(this.resolve(this.checker.getSymbolAtLocation(node)));
+				if(declaration&&node!==declaration.name) {
+					const parent=node.parent,call=parent?.parent;
+					const direct=ts.isPropertyAccessExpression(parent)&&parent.expression===node&&!parent.questionDotToken&&ts.isCallExpression(call)&&call.expression===parent&&!call.questionDotToken;
+					if(!direct)runtime.add(declaration);
+				}
+			}
+			ts.forEachChild(node,visit);
+		};
+		for(const source of this.files)visit(source);
+		for(const declaration of runtime) {
+			const trusted=declaration.initializer.properties.some(property=>{
+				const value=ts.isShorthandPropertyAssignment(property)?this.checker.getShorthandAssignmentValueSymbol(property):this.checker.getSymbolAtLocation(property.initializer);
+				return this.resolve(value)?.declarations?.some(item=>item.getSourceFile().isDeclarationFile);
+			});
+			if(!trusted)this.namespaces.delete(declaration);
+		}
 	}
 	import(statement) {
 		const clause = statement.importClause;
@@ -78,12 +104,12 @@ export class SourceGraph {
 			});
 			return;
 		}
-		if (!ts.isStringLiteral(statement.moduleSpecifier) || !clause || clause.name ||
-			!clause.namedBindings || !ts.isNamedImports(clause.namedBindings) || statement.attributes)
-			this.fail(statement, 'Only static named imports from supported SDK or local source modules are supported');
+		if (!ts.isStringLiteral(statement.moduleSpecifier) || statement.attributes)
+			this.fail(statement, 'Imports require a static module specifier without attributes');
 		const module = canonicalSdkModule(statement.moduleSpecifier.text);
 		const exports = this.sourceModules.has(module) ? undefined : sdkExports.get(module);
 		if (exports) {
+			if (!clause || clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) this.fail(statement, 'Intrinsic SDK APIs require named imports');
 			for (const item of clause.namedBindings.elements) {
 				const name = (item.propertyName ?? item.name).text;
 				if (item.isTypeOnly) continue;
@@ -92,30 +118,26 @@ export class SourceGraph {
 			}
 			return;
 		}
-		if (!module.startsWith('./') && !module.startsWith('../') && !this.sourceModules.has(module)) this.fail(statement, `Unsupported module ${module}`);
 		const symbol = this.checker.getSymbolAtLocation(statement.moduleSpecifier);
 		const source = symbol?.declarations?.find(ts.isSourceFile);
 		if (source && this.nativeSources.has(path.resolve(source.fileName))) return;
-		if (!source || source.isDeclarationFile || !['.ts', '.tsx'].includes(path.extname(source.fileName).toLowerCase()))
-			this.fail(statement, 'Local runtime imports must resolve to TypeScript source files');
-		for (const item of clause.namedBindings.elements) {
+		if (!source || source.isDeclarationFile || !['.ts', '.tsx', '.js', '.mjs'].includes(path.extname(source.fileName).toLowerCase()))
+			this.fail(statement, 'Runtime imports must resolve to supported TypeScript or JavaScript implementation source');
+		for (const item of clause?.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings.elements : []) {
 			if (item.isTypeOnly) continue;
 			const target = this.checker.getAliasedSymbol(this.checker.getSymbolAtLocation(item.name));
-			if (!target?.declarations?.some(declaration => ts.isFunctionDeclaration(declaration) || ts.isVariableDeclaration(declaration)))
-				this.fail(item, 'Local imports must name a source function or static configuration constant');
+			if (!target?.declarations?.some(declaration => ts.isFunctionDeclaration(declaration) || ts.isVariableDeclaration(declaration) || ts.isClassDeclaration(declaration)))
+				this.fail(item, 'Imports must name an executable source declaration');
 		}
 		this.visit(source);
 	}
 	reexport(statement) {
 		if (statement.isTypeOnly || (statement.exportClause && ts.isNamedExports(statement.exportClause) &&
 			statement.exportClause.elements.length > 0 && statement.exportClause.elements.every(item => item.isTypeOnly))) return;
-		if (!statement.exportClause || !ts.isNamedExports(statement.exportClause) || statement.attributes)
-			this.fail(statement, 'Only named source re-exports are supported');
+		if (statement.attributes) this.fail(statement, 'Export attributes are unsupported');
 		if (!statement.moduleSpecifier) return;
 		if (!ts.isStringLiteral(statement.moduleSpecifier)) this.fail(statement, 'Re-exports require a static module name');
 		const module = statement.moduleSpecifier.text;
-		if (!module.startsWith('./') && !module.startsWith('../') && !this.sourceModules.has(module))
-			this.fail(statement, 'Re-exports must resolve to source modules');
 		const symbol = this.checker.getSymbolAtLocation(statement.moduleSpecifier);
 		const source = symbol?.declarations?.find(ts.isSourceFile);
 		if (source && this.nativeSources.has(path.resolve(source.fileName))) return;
@@ -133,14 +155,15 @@ export class SourceGraph {
 		});
 	}
 	functionDeclaration(node) {
-		if (!ts.isIdentifier(node) && !this.isNamespaceMember(node)) return;
+		if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return;
+		if(ts.isPropertyAccessExpression(node)&&!this.isNamespaceMember(node)&&!this.resolve(this.checker.getSymbolAtLocation(node.expression))?.declarations?.some(ts.isSourceFile))return;
 		let symbol = this.resolve(this.checker.getSymbolAtLocation(node));
 		const property = symbol?.valueDeclaration;
 		if (property && ts.isShorthandPropertyAssignment(property))
 			symbol = this.resolve(this.checker.getShorthandAssignmentValueSymbol(property));
 		else if (property && ts.isPropertyAssignment(property) && ts.isIdentifier(property.initializer))
 			symbol = this.resolve(this.checker.getSymbolAtLocation(property.initializer));
-		return symbol?.declarations?.find(ts.isFunctionDeclaration);
+		return symbol?.declarations?.find(item => ts.isFunctionDeclaration(item) && item.body) ?? symbol?.declarations?.find(item=>ts.isFunctionDeclaration(item)&&item.getSourceFile().isDeclarationFile);
 	}
 	isNamespaceMember(node) {
 		if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || !ts.isIdentifier(node.expression)) return false;

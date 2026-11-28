@@ -146,9 +146,14 @@ complete successfully. GPIO reads and writes use ESP-IDF immediately.
 The ST7789 adapter uses ESP-IDF SPI DMA and synchronous LVGL flush consumption.
 LVGL draws RGB565 strips of at most 32 rows; there is no full-screen framebuffer
 allocation. Displays using another controller or I2C must provide another
-physical adapter; the current firmware build rejects them. General SPI/I2C data
-transfer APIs, Wi-Fi, and touch-controller drivers are not implemented by this
-reference host.
+physical adapter; the current firmware build rejects them. General application
+SPI transfers and I2C read/write/writeRead use separate ESP-IDF adapters with
+bounded synchronous transactions. Bus creation remains static; source helpers
+can receive opaque bus handles. NACK/timeouts return a recoverable result;
+invalid capabilities and resource failures remain fatal. See the
+[bus libraries guide](bus-libraries-guide.md) for limits and the TMP102 example.
+Physical touch-controller drivers remain unsupported. Firmware compilation
+checks linking and configuration; it does not establish physical bus behavior.
 
 Connect a terminal to the board's USB Serial/JTAG console. Application logs use
 `console.log` and `console.error` labels. Supported commands are:

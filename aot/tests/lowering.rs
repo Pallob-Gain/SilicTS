@@ -17,6 +17,9 @@ fn source(code: &[(u8, usize, usize, usize)]) -> aot::Program {
             arity: 0,
             captures: 0,
             is_async: false,
+            receives_this: false,
+            rest_index: None,
+            modern_values: false,
             code: code
                 .iter()
                 .map(|&(opcode, a, b, c)| Instruction { opcode, a, b, c })
@@ -249,6 +252,71 @@ fn buffer_operation_windows_are_validated_and_use_the_fixed_runtime_export() {
         c: 0,
     };
     assert!(emit_llvm(&edited, "x86_64-pc-windows-msvc").is_err());
+}
+
+#[test]
+fn ordinary_values_and_method_metadata_are_verified_and_use_native_helpers() {
+    let mut input = source(&[
+        (55, 0, 40, 1 << 16),
+        (57, 1, 0, 1 << 16),
+        (58, 2, 0, 2 << 16),
+        (16, 2, 0, 0),
+        (16, 3, 0, 0),
+    ]);
+    input.functions[0].modern_values = true;
+    input.functions[0].handlers.push(Handler {
+        start: 1,
+        end: 3,
+        catch_pc: 4,
+        register: 3,
+    });
+    input.functions[0].handler_at[1] = Some(0);
+    input.functions[0].handler_at[2] = Some(0);
+    let program = Program::lower(input.clone()).unwrap();
+    let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(llvm.contains("@uvm_aot_value_op"));
+    assert!(llvm.contains("@uvm_aot_invoke_method_array"));
+    assert!(llvm.contains("%thrown_1"));
+    assert!(llvm.contains("%thrown_2"));
+    assert!(!llvm.contains("interpret"));
+    let mut invalid = input.clone();
+    invalid.functions[0].modern_values = false;
+    assert!(Program::lower(invalid).is_err());
+    for (opcode, b, c) in [
+        (55, 999, 1 << 16),
+        (55, 40, 2 << 16),
+        (56, 0, 4),
+        (57, 0, 0),
+        (58, 0, 1 << 16),
+    ] {
+        let mut invalid = input.clone();
+        invalid.functions[0].code[0] = Instruction { opcode, a: 0, b, c };
+        assert!(Program::lower(invalid).is_err());
+    }
+    let mut invalid = input.clone();
+    invalid.functions[0].receives_this = true;
+    assert!(Program::lower(invalid).is_err());
+    let mut invalid = input;
+    invalid.functions[0].rest_index = Some(0);
+    assert!(Program::lower(invalid).is_err());
+}
+
+#[test]
+fn promise_operation_metadata_is_checked_before_native_emission() {
+    let mut input = source(&[(59, 1, 2, 1 << 16), (16, 1, 0, 0)]);
+    input.functions[0].modern_values = true;
+    let program = Program::lower(input.clone()).unwrap();
+    let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(llvm.contains("call i32 @uvm_aot_promise_op(ptr %ctx, i32 1, i32 2, i32 65536)"));
+    assert!(!llvm.contains("%thrown_0")); // Handlers are scheduled, not invoked by registration.
+    for (kind, args) in [(0, 1 << 16), (1, 1 << 16), (6, 1 << 16), (2, 0)] {
+        let mut invalid = input.clone();
+        invalid.functions[0].code[0].b = kind;
+        invalid.functions[0].code[0].c = args;
+        assert!(Program::lower(invalid).is_err());
+    }
+    input.functions[0].modern_values = false;
+    assert!(Program::lower(input).is_err());
 }
 
 /// This test is enabled by the same pinned toolchain used by the CLI. Running

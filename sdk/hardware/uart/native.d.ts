@@ -1,5 +1,5 @@
 // uVM UART declaration identity. Project license not yet selected.
-import type { Uart } from '../types';
+import type { Uart, SerialBuffer } from '../types';
 
 export interface UartOptions {
 	port: 'UART0' | 'UART1' | 'UART2';
@@ -12,3 +12,5 @@ export interface UartOptions {
 
 /** Static resource setup linked to this module's trusted build definition. */
 export function open(options: UartOptions): Uart;
+export function read(serial: Uart): number | null;
+export function write(serial: Uart, value: number | string | SerialBuffer | ArrayBuffer | ArrayBufferView): void;

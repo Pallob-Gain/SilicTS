@@ -10,7 +10,9 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	CLOSURE: 36, CELL: 37, CELL_GET: 38, CELL_SET: 39, INVOKE: 40,
 	ASYNC_CALL: 41, AWAIT: 42, PROMISE_NEW: 43, PROMISE_RESOLVE: 44, PROMISE_REJECT: 45,
 	SET_TIMER: 46, CLEAR_TIMER: 47, DATE_NOW: 48, MONOTONIC_US: 49,
-	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54 });
+	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54,
+	VALUE_OP: 55, INVOKE_ARRAY: 56, INVOKE_METHOD: 57, INVOKE_METHOD_ARRAY: 58,
+	PROMISE_OP: 59 });
 
 export function crc32(bytes) {
 	let crc = 0xffffffff;
@@ -40,6 +42,10 @@ export function encodePackage(program) {
 	writer.u16(program.constants.length);
 	for (const constant of program.constants) {
 		if (constant === null) writer.u8(0);
+		else if (constant === undefined) {
+			if ((program.minimumVersion ?? 1) < 13) throw new Error('Undefined constants require UVM13');
+			writer.u8(4);
+		}
 		else if (typeof constant === 'number') { writer.u8(1); writer.f64(constant); }
 		else if (typeof constant === 'boolean') { writer.u8(2); writer.u8(Number(constant)); }
 		else { writer.u8(3); writer.string(constant); }
@@ -168,11 +174,18 @@ export function encodePackage(program) {
 			writer.u8(['none', 'rising', 'falling', 'both'].indexOf(gpio.edge)); writer.u16(gpio.debounceMs);
 		}
 	}
+	if (version >= 13) {
+		writer.u16(program.functions.length);
+		for (const fn of program.functions) {
+			writer.u8(fn.receivesThis ? 1 : 0);
+			writer.u8(fn.restIndex ?? 255);
+		}
+	}
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

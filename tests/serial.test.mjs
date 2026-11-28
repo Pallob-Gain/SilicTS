@@ -35,7 +35,7 @@ function execute(binary, commands = [], args = []) {
 }
 const sent = (snapshot, port = 1) => snapshot.serialTx.filter(record => record.port === port).map(record => record.data).join('');
 function cli(file, args = []) {
-	return spawnSync(process.execPath, ['tools/uvm.mjs', 'run', file, '--runtime', runtime, ...args], {
+	return spawnSync(process.execPath, ['tools/silicts.mjs', 'run', file, '--runtime', runtime, ...args], {
 		cwd: root, encoding: 'utf8', timeout: 10000,
 		env: { ...process.env, UVM_PYTHON: join(temporary, 'python-does-not-exist'), UVM_SIMULATOR: simulator },
 	});

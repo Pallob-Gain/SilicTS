@@ -72,6 +72,35 @@ await check();
 
 Timers and Promise operations are effects and cannot run inside reactive UI binding expressions. Keep side effects in startup, event callbacks, or functions they call; update scalar state to trigger rendering.
 
+## Promise chains and groups
+
+Promise callbacks run as queued jobs after the current synchronous code. `.then(onFulfilled, onRejected)` returns a new Promise. A callback's return value resolves that Promise, a returned Promise is adopted, and an explicit throw rejects it. Missing handlers pass the value or rejection through. A throw from `onFulfilled` reaches the returned Promise; it does not call the sibling `onRejected` argument.
+
+`.catch(onRejected)` is the rejection-only form of `.then`. `.finally(onFinally)` calls its callback without arguments and preserves the original value or rejection after the callback completes. A callback throw or returned rejected Promise replaces that original completion. A returned fulfilled value is ignored.
+
+```ts
+const readings = await Promise.all([
+	Promise.resolve(21).then(value => value + 1),
+	Promise.resolve(65),
+]);
+console.log('Readings:', readings.join(', '));
+
+await Promise.reject(new Error('Sensor offline'))
+	.catch(error => console.error(error.message))
+	.finally(() => console.log('Read complete'));
+```
+
+The four combinators accept an ordinary array of values and Promises. Every input is observed immediately; completing a group does not cancel the other inputs.
+
+| API | Result |
+| --- | --- |
+| `Promise.all(inputs)` | Values in input order after every input fulfills; rejects on the first rejection |
+| `Promise.race(inputs)` | The first input to settle determines fulfillment or rejection |
+| `Promise.allSettled(inputs)` | Input-order records `{ status: 'fulfilled', value }` or `{ status: 'rejected', reason }` |
+| `Promise.any(inputs)` | The first fulfillment; if all inputs reject, an `AggregateError` containing input-order `errors` |
+
+Empty `all` and `allSettled` arrays fulfill with an empty array; empty `any` rejects; empty `race` remains pending. `AggregateError` produced by `any` supports `instanceof Error`, `instanceof AggregateError`, and read-only `name`, `message`, and `errors` reads. Constructing arbitrary AggregateError instances is outside this milestone. Arrays have at most 256 inputs per group, subject to the shared live-Promise and reaction limits.
+
 ## Clock domains
 
 | API | Unit and origin | Use |
@@ -86,12 +115,12 @@ The desktop monotonic origin is the process's first clock read and survives appl
 ## Implemented language subset
 
 - Async named functions, async arrows/function expressions, top-level await, and async UI/UART callbacks are supported. Nested function declarations remain unsupported; use an arrow for a local callback.
-- Promise support includes constructor executors, `Promise.resolve`, `Promise.reject`, and await. Promise `.then`, `.catch`, `.finally`, combinators such as `.all`/`.race`, and arbitrary thenable objects remain unsupported. Use `try`/`catch`/`finally` around `await` for error handling.
+- Promise support includes constructor executors, `Promise.resolve`, `Promise.reject`, await, `.then`, `.catch`, `.finally`, and the four array combinators above. Arbitrary thenable objects, custom iterables, Promise subclassing/species, and additional Promise constructor APIs remain unsupported.
 - Timers accept a function and optional numeric delay. String handlers and extra callback arguments are unsupported. Capture values in an arrow instead. Delays outside 1..2147483647, including NaN, use 1 ms; fractional delays are truncated. Overdue intervals coalesce instead of building an unbounded backlog.
 - `new Date()`, `new Date(milliseconds)`, copying a Date, and supported ISO strings create read-only Date values. `Date.parse`, `Date.UTC`, `getTime`, `valueOf`, `toISOString`, `toJSON`, and the UTC getters are implemented. Parsing supports four-digit `YYYY-MM-DD` dates and timestamps with `T`, hours 00–23, minutes, seconds, optional fractional seconds, and explicit `Z` or `±HH:MM`. Local-time getters, calendar-component constructors, Date mutation, locale formatting, extended-year parsing, and non-ISO parsing remain unsupported. The runtime's Date timezone is UTC, so `getTimezoneOffset()` returns zero. Invalid Date values produce NaN timestamps and null through `toJSON`; ISO conversion of an invalid value is a runtime error.
-- Runtime `undefined` continues to use the prototype's internal null representation. General JavaScript objects, arrays, implicit coercions, and arbitrary imported top-level side effects are not added.
+- UVM13 packages distinguish `undefined` from `null` and support ordinary objects and arrays. Older package versions retain their existing null-based representation. General implicit object coercion and unrestricted module side effects remain unsupported; see [source libraries](modules-guide.md) and [the feature tracker](feature-status.md).
 - Timer/Promise closures can capture lexical variables by reference. Static UI/UART callback roots retain their previous startup-capture restrictions; use scalar `state(...)` for shared application data. A serial callback's own immutable buffer and local variables can survive an await or be captured by its nested timer callback.
 
-Live Promises, callback values, captured cells, suspended tasks, and timers each have a limit of 256. Functions have at most 32 parameters and captures combined and 32 active call frames. Retained values participate in the managed payload limit. Limit violations are fatal runtime errors with normal host cleanup. A poll handles a bounded microtask checkpoint so host recovery can run even when async work continually creates more ready jobs. See [UVM10](spec/package-v10.md) for exact encoding and verification rules.
+Live Promises, pending Promise reactions, callback values, captured cells, suspended tasks, and timers each have a limit of 256. Functions have at most 32 parameters, receivers, and captures combined and 32 active call frames. Retained values participate in the managed payload limit, including callbacks and intermediate combinator results. Limit violations are fatal runtime errors with normal host cleanup. A poll handles a bounded microtask checkpoint so host recovery can run even when async work continually creates more ready jobs. See [UVM10](spec/package-v10.md) for the original async encoding and [UVM13](spec/package-v13.md) for ordinary values, Promise chains, and combinators.
 
 `scheduler.yield()` remains synchronous: it gives platform work time to run and then resumes the same active call stack. Use `await` for application-level suspension. Neither yielding, awaiting, nor timer callbacks implicitly feed an application watchdog. Applications that take watchdog ownership must arrange their own feeds or stop it explicitly.

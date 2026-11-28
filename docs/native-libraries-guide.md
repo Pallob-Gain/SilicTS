@@ -2,19 +2,41 @@
 
 SilicTS can resolve installed native library modules, compile their TypeScript calls into UVM9 imports, and link the actual C/C++ implementations into an LLVM AOT executable or firmware build. The compiler uses the same descriptor registry for every library. It has no TFT_eSPI-specific call handling.
 
-## Bind and run a local library
+Start with [How SilicTS binds native C and C++ code](native-binding-walkthrough.md) for the local ESP32-S3 example: source files, generated declarations/wrappers, a firmware build diagram, the `add(17, 25)` call path, and expected application output.
 
-LLVM 20 must be installed as described in the [AOT guide](aot-guide.md).
+## Bind a local library for ESP32-S3
+
+LLVM/Clang 20 must be available for header discovery as described in the [AOT guide](aot-guide.md). Firmware also needs the [ESP32-S3 toolchain](firmware-guide.md#build); `--setup` permits its initial installation and dependency downloads.
 
 ```sh
-node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp
-node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-example.uvm
-node tools/silicts.mjs aot out/native-example.uvm
+node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target esp32s3
+node tools/silicts.mjs build examples/native-library/main.ts --target uvm-esp32s3-reference -o out/native-library.uvm
+node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-device --setup
 ```
 
-Run `out/native-example.exe` on Windows or the executable path printed by AOT on Linux/macOS. Startup calls the compiled C++ implementation and reports `Native sum: 42`, string length, a Boolean result, and a checked byte conversion. The ordinary simulator/runtime cannot execute imports it was not linked with; it rejects the package before startup. Use the linked AOT host to test these libraries on desktop.
+The example binds five functions, including `loopTest`, and reports the sum, string byte length, Boolean result, checked byte conversion, and a native loop result of `100000`. Its TypeScript entry uses `timer.getMicroseconds()` around the loop call and an intervening log. The elapsed value varies; optimization can simplify the loop, so it is not a calibrated throughput benchmark. The deliberately unsupported `borrowedText` pointer return produces a binding diagnostic without preventing the supported exports from being generated.
 
-`bind` invokes Clang's AST parser; it does not parse headers with regular expressions. It generates named TypeScript exports and checked C++ wrappers. `--class Name` binds supported public methods on one default-constructed object owned by that application's mount. Free functions require no class argument. Additional options are repeatable `--source`, `--include`, `--define`, plus `--language c` and `--clang PATH`.
+For later builds, `npm run build:nlib` regenerates bindings, compiles `out/native-library.uvm` for the reference board, and links the images under `out/native-library-device/`. `npm run bind:nlib` runs only binding generation; `npm run build:nlib:package` rebinds and compiles only the package. Firmware generation does not upload to a device. See the [example README](../examples/native-library/README.md) for the separate upload command.
+
+The firmware build adds the wrapper and original sources to a generated ESP-IDF component, cross-compiles them for ESP32-S3, and links them with the LLVM application object and trusted Rust registry. A `.uvm` package contains native import identities, not the library's C/C++ machine code. The ordinary simulator/GTK runtime cannot execute external imports it was not linked with; generating declarations or a package does not add implementations to that host.
+
+### Native availability and application targets
+
+`bind --target` declares supported native build platforms. It accepts only `host` and `esp32s3`, defaults to `host`, and can be repeated. `build --target` instead selects an application board profile, such as `desktop` or `uvm-esp32s3-reference`. Selecting an application profile does not change the installed library's target list.
+
+Binding the same name again replaces its prior target list. To use this portable example on both platforms, explicitly retain both targets and make a separate host package:
+
+```sh
+node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target host --target esp32s3
+node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-library-host.uvm
+node tools/silicts.mjs aot out/native-library-host.uvm
+```
+
+Run the executable path printed by AOT. The linked host runs the library implementation and produces startup JSON snapshots; it is a separate native command host, not a GTK simulation of arbitrary external libraries. The ESP32-only `bind:nlib` shortcut replaces a previous dual-target list on its next invocation.
+
+Declaring availability does not port code, add Arduino dependencies, or make header discovery target-specific. The header must parse with the supplied Clang include paths and definitions, and the source must compile and link under each selected platform toolchain. Platform-specific APIs and ownership still require adapters or recipes.
+
+`bind` invokes Clang's AST parser; it does not parse headers with regular expressions. It generates named TypeScript exports and checked C++ wrappers. `--class Name` binds supported public methods on one default-constructed object owned by that application's mount. Free functions require no class argument. Additional options are repeatable `--source`, `--include`, `--define`, and `--target`, plus `--language c` and `--clang PATH`.
 
 Supported automatic signatures are `void` results, Boolean values, floating-point numbers, signed/unsigned 8/16/32-bit integers, and borrowed input `const char*` strings. Integers are checked for finite, integral, in-range values before conversion. Strings must be valid VM strings, at most 64 KiB, and contain no embedded NUL. String pointers are only valid during the call.
 
@@ -38,6 +60,8 @@ TFT_eSPI takes exclusive ownership of its direct display, SPI2 controller, and p
 
 For another Arduino library, `add arduino NAME` attempts signature discovery when it has a single self-contained public header. Arduino headers that require board definitions, overloaded class APIs, or special initialization need an explicit JSON recipe passed with `--recipe FILE`. The supplied [TFT recipe](../native/recipes/tft-espi.json) demonstrates selected signatures, target availability, source files, pin ownership, and compilation definitions. This mechanism connects many existing libraries; it does not make every Arduino API automatically compatible.
 
+Arduino target availability and dependencies come from the recipe. `add arduino` does not accept `--target`; `arduino` is not a value for the local `bind --target` option. A local library using Arduino APIs needs the corresponding recipe/build integration, not just an `esp32s3` availability declaration.
+
 ## Generated files and reproducibility
 
 - `uvm.lock.json`: project dependency selections; retain this with the application.
@@ -47,9 +71,13 @@ For another Arduino library, `add arduino NAME` attempts signature discovery whe
 
 The SilicTS rename preserves `uvm.lock.json`, `.uvm/libraries/`, and native binding identities so existing generated libraries and packages remain usable. Regenerating bindings creates editor aliases for both module namespaces.
 
-Repeat the original `add` or `bind` command to restore generated files after checkout or after `npm install` removes extraneous generated package entries. A recipe pins its verified library version; `--version` on a recipe-backed install must match that recipe. Local library sources remain ordinary project source files and must be retained with the application. Optional native-library examples are excluded from repository-wide TypeScript checking until installed; their individual builds always typecheck them.
+Repeat the original `add` or `bind` command to restore generated files after checkout, after moving or renaming the project directory, or after `npm install` removes extraneous generated package entries. Preserve the intended `--target` values when rebinding; omission resets local availability to `host`. Regeneration repairs absolute native header paths and recreates both editor aliases. For example, if `@silicts-libs/tft-espi` cannot be found after the SilicTS rename, rerun `node tools/silicts.mjs add arduino TFT_eSPI`; verified cached downloads are reused. A recipe pins its verified library version; `--version` on a recipe-backed install must match that recipe. Local library sources remain ordinary project source files and must be retained with the application. Optional native-library examples are excluded from repository-wide TypeScript checking until installed; their individual builds always typecheck them.
 
-Only imported libraries are linked. Merely installing an Arduino-only library does not prevent unrelated desktop applications from building. Native imports include a generated signature/revision identity, so an executable cannot silently substitute a different installed revision for a compiled package. For a changed adapter, rerun `bind`, rebuild the `.uvm`, and relink it.
+The optional examples each have a local `tsconfig.json` extending the root configuration. VS Code uses these projects to resolve SDK imports such as `@silicts/system`, while repository-wide checking can still run without installing optional native libraries. After generating bindings, check an example explicitly with `node node_modules/typescript/bin/tsc --project examples/native-library/tsconfig.json` or `node node_modules/typescript/bin/tsc --project examples/tft-espi/tsconfig.json`. For another optional example, inherit the root compiler options, include the example and SDK declarations, and override the inherited exclusions so its own files are included.
+
+Only imported libraries are linked. Merely installing an Arduino-only library does not prevent unrelated desktop applications from building. Native imports include a generated signature/revision identity, so an executable cannot silently substitute a different installed revision for a compiled package. After changing a header, source, or adapter, rerun `bind`, rebuild the `.uvm`, and relink the firmware or host executable. The example's `build:nlib:package` and `build:nlib` scripts do this regeneration automatically. If a new function such as `loopTest` is missing from editor types, rebuild that way and restart the TypeScript server if needed; editing generated `.d.ts` files alone leaves the wrapper and registry stale.
+
+A `has no esp32s3 native implementation` error means the installed binding does not declare that platform. Rebind genuinely portable code with `--target esp32s3`, or both platform flags, then rebuild and relink. If source compilation fails on the target afterward, address its missing APIs, includes, definitions, or dependencies; availability metadata does not resolve those source-level requirements.
 
 Native libraries are trusted machine code. They can allocate memory and access devices outside the VM's instruction and managed-value budgets. Select wrappers and libraries appropriate for the target; an instruction budget cannot interrupt a blocking native call. Their per-mount C++ instance is destroyed on reset, disposal, and panic, separately from platform hardware shutdown. Wrappers must release any hardware resources their libraries acquire during destruction or an explicit adapter cleanup implementation.
 

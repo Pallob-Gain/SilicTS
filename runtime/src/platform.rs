@@ -14,6 +14,28 @@ pub trait PlatformHardware {
     fn gpio_read(&mut self, pin: u16) -> Result<bool, String>;
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String>;
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String>;
+    /// Full-duplex synchronous transfer. None is a recoverable timeout/device
+    /// failure; Err is a platform invariant failure. Chip select is application GPIO.
+    fn spi_transfer(
+        &mut self,
+        _port: u8,
+        _bytes: &[u8],
+        _frequency_hz: u32,
+        _mode: u8,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Err("SPI transfers are unsupported on this platform".into())
+    }
+    /// Write followed by repeated-START read. Empty write/read phases are omitted.
+    /// None means NACK/timeout; Some(empty) acknowledges a write-only operation.
+    fn i2c_transfer(
+        &mut self,
+        _port: u8,
+        _address: u8,
+        _write: &[u8],
+        _read_length: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Err("I2C transfers are unsupported on this platform".into())
+    }
     fn adc_read(&mut self, _resource: u16) -> Result<u16, String> {
         Err("ADC is unsupported on this platform".into())
     }

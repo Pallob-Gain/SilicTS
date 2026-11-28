@@ -52,6 +52,113 @@ const result=echo(new Uint16Array(2));echo(result);`;
 	}
 });
 
+function targetFixture() {
+	const output = path.join(root, 'out');
+	fs.mkdirSync(output, { recursive: true });
+	const directory = fs.mkdtempSync(path.join(output, 'native-targets-'));
+	fs.writeFileSync(path.join(directory, 'sample.h'), '// SilicTS native target fixture. No license selected.\ndouble add(double left, double right);\n');
+	fs.writeFileSync(path.join(directory, 'sample.cpp'), '// SilicTS native target fixture. No license selected.\n#include "sample.h"\ndouble add(double left, double right) { return left + right; }\n');
+	return directory;
+}
+
+function removeTargetFixture(directory) {
+	assert.equal(path.dirname(path.resolve(directory)), path.join(root, 'out'));
+	fs.rmSync(directory, { recursive: true, force: true });
+}
+
+const targetTestOptions = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 60000 };
+
+test('local bindings retain host defaults and explicitly support ESP32-S3 without Arduino', targetTestOptions, async () => {
+	assert.ok(clang, missing);
+	const directory = targetFixture();
+	try {
+		const options = { header: 'sample.h', sources: ['sample.cpp'], name: 'sample', clang };
+		const original = await bindLibrary(directory, options);
+		assert.deepEqual(original.targets, ['host']);
+		await assert.rejects(prepareNativeBuild(directory, {
+			target: 'esp32s3', directory: path.join(directory, 'unavailable'), usedImports: [original.exports[0].id],
+		}), /no esp32s3 native implementation/);
+
+		const firmware = await bindLibrary(directory, { ...options, targets: ['esp32s3'] });
+		assert.deepEqual(firmware.targets, ['esp32s3']);
+		assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'uvm.lock.json'), 'utf8')).libraries[0].targets, ['esp32s3']);
+		assert.deepEqual(firmware.exports.map(item => item.id), original.exports.map(item => item.id));
+		const prepared = await prepareNativeBuild(directory, {
+			target: 'esp32s3', directory: path.join(directory, 'device-build'), usedImports: [firmware.exports[0].id],
+		});
+		assert.deepEqual(prepared.sources, [path.join(firmware.directory, 'wrapper.cpp'), path.join(directory, 'sample.cpp')]);
+		assert.deepEqual(prepared.libraries, ['sample']);
+		assert.deepEqual(prepared.objects, []);
+		assert.equal(prepared.needsArduino, false);
+		assert.deepEqual(prepared.arduinoLibraries, []);
+		await assert.rejects(prepareNativeBuild(directory, {
+			target: 'host', directory: path.join(directory, 'host-unavailable'), usedImports: [firmware.exports[0].id], clang,
+		}), /no host native implementation/);
+
+		const shared = await bindLibrary(directory, { ...options, targets: ['host', 'esp32s3', 'host'] });
+		assert.equal(shared.targets.length, 2);
+		assert.deepEqual(new Set(shared.targets), new Set(['host', 'esp32s3']));
+		assert.deepEqual(shared.exports.map(item => item.id), original.exports.map(item => item.id));
+		for (const target of ['host', 'esp32s3']) {
+			const result = await prepareNativeBuild(directory, {
+				target, directory: path.join(directory, `shared-${target}`), usedImports: [shared.exports[0].id], clang,
+			});
+			assert.deepEqual(result.libraries, ['sample']);
+			assert.equal(result.needsArduino, false);
+			if (target === 'host') {
+				assert.equal(result.objects.length, 2);
+				for (const object of result.objects) assert.ok(fs.statSync(object).size > 0);
+			}
+		}
+	} finally { removeTargetFixture(directory); }
+});
+
+test('invalid local binding target lists cannot replace an installed manifest', targetTestOptions, async () => {
+	assert.ok(clang, missing);
+	const directory = targetFixture();
+	try {
+		const options = { header: 'sample.h', sources: ['sample.cpp'], name: 'sample', clang };
+		const installed = await bindLibrary(directory, options);
+		const manifestPath = path.join(installed.directory, 'binding.json');
+		const before = fs.readFileSync(manifestPath);
+		const lock = fs.readFileSync(path.join(directory, 'uvm.lock.json'));
+		for (const targets of [[], ['unknown'], ['host', 'unknown'], 'host', null]) {
+			await assert.rejects(bindLibrary(directory, { ...options, targets }), /target/i, JSON.stringify(targets));
+			assert.deepEqual(fs.readFileSync(manifestPath), before);
+			assert.deepEqual(fs.readFileSync(path.join(directory, 'uvm.lock.json')), lock);
+		}
+	} finally { removeTargetFixture(directory); }
+});
+
+test('bind CLI forwards repeatable deployment targets and rejects unknown targets', targetTestOptions, () => {
+	assert.ok(clang, missing);
+	const directory = targetFixture();
+	try {
+		const args = [path.join(root, 'tools/silicts.mjs'), 'bind', 'sample.h', '--name', 'sample', '--source', 'sample.cpp', '--clang', clang];
+		const execute = extra => spawnSync(process.execPath, [...args, ...extra], {
+			cwd: directory, encoding: 'utf8', timeout: 30000, windowsHide: true,
+		});
+		const manifestPath = path.join(directory, '.uvm/libraries/sample/binding.json');
+		const defaultResult = execute([]);
+		assert.equal(defaultResult.error, undefined);
+		assert.equal(defaultResult.status, 0, defaultResult.stdout + '\n' + defaultResult.stderr);
+		assert.deepEqual(JSON.parse(fs.readFileSync(manifestPath, 'utf8')).targets, ['host']);
+		const result = execute(['--target', 'host', '--target', 'esp32s3', '--target', 'host']);
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, 0, result.stdout + '\n' + result.stderr);
+		const before = fs.readFileSync(manifestPath);
+		const manifest = JSON.parse(before);
+		assert.equal(manifest.targets.length, 2);
+		assert.deepEqual(new Set(manifest.targets), new Set(['host', 'esp32s3']));
+		assert.match(result.stdout, /@silicts-libs\/sample/);
+		const invalid = execute(['--target', 'unknown']);
+		assert.equal(invalid.error, undefined);
+		assert.notEqual(invalid.status, 0);
+		assert.match(invalid.stderr, /target/i);
+		assert.deepEqual(fs.readFileSync(manifestPath), before);
+	} finally { removeTargetFixture(directory); }
+});
+
 test('Clang bindings execute real C++ code through compiled UVM9 native imports',{
 	skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false,timeout:180000,
 },async t=>{

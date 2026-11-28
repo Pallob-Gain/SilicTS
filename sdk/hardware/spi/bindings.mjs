@@ -17,5 +17,13 @@ export const RESOURCE_BINDINGS = Object.freeze([
 	{
 		source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'open',
 		collection: 'buses', handleKind: 'bus', handle: { kind: 'spi' }, configure: configureSpi,
+		materialize: { native: { id: 'uvm.spi.handle', version: 1, minimumVersion: 13 } },
 	},
+]);
+
+export const NATIVE_BINDINGS = Object.freeze([
+	{ source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'transfer',
+		id: 'uvm.spi.transfer', version: 1, minimumVersion: 13, effect: 'hardware',
+		parameters: ['spi', 'buffer', 'number', 'number'], result: 'SerialBuffer|null',
+		methods: [{ source: fileURLToPath(new URL('../types.ts', import.meta.url)), type: 'SpiBus', member: 'transfer' }] },
 ]);

@@ -149,13 +149,12 @@ test('infinite for loops retain the shared fatal instruction budget and skip app
 	}
 });
 
-test('unsupported loop forms and implicit condition coercion remain explicit compiler errors', () => {
+test('unsupported loop forms remain explicit compiler errors', () => {
 	for (const source of [
 		'for(var index=0;index<1;index++){}',
 		'outer: for(;;){break outer;}',
 		'outer: while(true){continue outer;}',
 		'for(const key in {name:1}){}',
 		'for(const value of "text"){}',
-		'for(let index=0;index;index++){}',
 	]) assert.throws(() => compile(source), /main\.ts:\d+:\d+:/, source);
 });

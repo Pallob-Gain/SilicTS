@@ -38,7 +38,11 @@ impl Machine<'_> {
         };
         let mut registers = vec![None; target.registers];
         for i in 0..target.arity {
-            registers[i] = Some(values.get(i).cloned().unwrap_or(Value::Null));
+            registers[i] = Some(values.get(i).cloned().unwrap_or(if target.modern_values {
+                Value::Undefined
+            } else {
+                Value::Null
+            }));
         }
         let strings = registers.iter().flatten().map(Value::string_bytes).sum();
         self.native.asynchronous.depth += 1;
@@ -104,7 +108,15 @@ impl Machine<'_> {
     fn invoke_values(
         &mut self,
         callable: Value,
-        mut values: Vec<Value>,
+        values: Vec<Value>,
+    ) -> std::result::Result<Value, ExecutionError> {
+        self.invoke_receiver(callable, Value::Undefined, values)
+    }
+    fn invoke_receiver(
+        &mut self,
+        callable: Value,
+        receiver: Value,
+        values: Vec<Value>,
     ) -> std::result::Result<Value, ExecutionError> {
         let Value::Callable(callable) = callable else {
             return Err("value is not callable".into());
@@ -113,14 +125,50 @@ impl Machine<'_> {
             async_state::Callable::Resolver { promise, reject } => {
                 async_state::settle(
                     promise,
-                    values.into_iter().next().unwrap_or(Value::Null),
+                    values.into_iter().next().unwrap_or(
+                        if self.functions[self.function_id].modern_values {
+                            Value::Undefined
+                        } else {
+                            Value::Null
+                        },
+                    ),
                     *reject,
                 );
-                Ok(Value::Null)
+                Ok(if self.functions[self.function_id].modern_values {
+                    Value::Undefined
+                } else {
+                    Value::Null
+                })
             }
             async_state::Callable::Function { function, captures } => {
                 let mut all = captures.clone();
-                all.append(&mut values);
+                let target = &self.functions[*function];
+                if target.modern_values {
+                    if values.len() + captures.len() + usize::from(target.receives_this)
+                        > MAX_CALL_ARGUMENTS
+                    {
+                        return Err("call arguments and captures exceed 32".into());
+                    }
+                    if target.receives_this {
+                        all.push(receiver);
+                    }
+                    let fixed = target.rest_index.unwrap_or(target.arity) - all.len();
+                    all.extend(
+                        (0..fixed).map(|i| values.get(i).cloned().unwrap_or(Value::Undefined)),
+                    );
+                    if target.rest_index.is_some() {
+                        let tail: Vec<&Value> = values.iter().skip(fixed).collect();
+                        let other = *self.live_strings
+                            + self.register_strings
+                            + self.suspended_strings
+                            + self.native.asynchronous.storage_bytes()
+                            + self.native.buffers.storage_bytes()
+                            + self.native.io.storage_bytes();
+                        all.push(self.native.values.operation(5, &tail, other)?);
+                    }
+                } else {
+                    all.extend(values);
+                }
                 self.call_values(*function, all, false)
             }
         }
@@ -129,7 +177,7 @@ impl Machine<'_> {
         let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
-            if matches!(OPCODE, 36 | 37 | 40..=45)
+            if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59)
                 && *self.live_strings
                     + self.register_strings
                     + self.suspended_strings
@@ -223,6 +271,21 @@ impl Machine<'_> {
                 let values = args(c)?;
                 self.invoke_values(callable, values)?
             }
+            56..=58 => {
+                let callable = get(b)?;
+                let (receiver, values) = if OPCODE == 56 {
+                    (Value::Undefined, self.array_arguments(&get(c)?)?)
+                } else {
+                    let values = args(c)?;
+                    let receiver = values[0].clone();
+                    if OPCODE == 58 {
+                        (receiver, self.array_arguments(&values[1])?)
+                    } else {
+                        (receiver, values[1..].to_vec())
+                    }
+                };
+                self.invoke_receiver(callable, receiver, values)?
+            }
             41 => {
                 let values = args(c)?;
                 if !self.functions[b].is_async {
@@ -315,7 +378,7 @@ impl Machine<'_> {
             }
             47 => {
                 let value = get(a)?;
-                if matches!(value, Value::Null) {
+                if matches!(value, Value::Null | Value::Undefined) {
                     return Ok(None);
                 }
                 let id = value.number()?;
@@ -351,9 +414,24 @@ impl Machine<'_> {
                 Value::Number(date::parse(&s))
             }
             53 => Value::Number(date::utc(&args(c)?)?),
+            59 => self.promise_operation(b, args(c)?)?,
             _ => return Err("invalid async operation".into()),
         };
         Ok(Some(value))
+    }
+    fn array_arguments(&self, value: &Value) -> Result<Vec<Value>> {
+        let Value::Array(array) = value else {
+            return Err("apply/spread arguments require an ordinary array".into());
+        };
+        let array = array.borrow();
+        if array.items.len() > MAX_CALL_ARGUMENTS {
+            return Err("call argument array exceeds 32".into());
+        }
+        Ok(array
+            .items
+            .iter()
+            .map(|v| v.clone().unwrap_or(Value::Undefined))
+            .collect())
     }
 }
 
@@ -386,10 +464,52 @@ pub(super) fn poll(
             .enumerate()
             .filter_map(|(i, t)| async_state::ready_order(t).map(|order| (i, order)))
             .min_by_key(|(_, order)| *order);
+        let ready_reaction = native.asynchronous.reaction_job();
         if let Some((index, key)) = native.asynchronous.adoption_job() {
-            if ready_task.is_none_or(|(_, task_key)| key < task_key) {
+            if ready_task.is_none_or(|(_, task_key)| key < task_key)
+                && ready_reaction.is_none_or(|(_, reaction_key)| key < reaction_key)
+            {
                 native.asynchronous.run_adoption(index);
                 if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
+                }
+                continue;
+            }
+        }
+        if let Some((index, key)) = ready_reaction {
+            if ready_task.is_none_or(|(_, task_key)| key < task_key) {
+                let reaction = native.asynchronous.reactions.remove(index).unwrap();
+                let mut machine = Machine {
+                    functions: &package.functions,
+                    imports: &package.native_imports,
+                    constants: &package.constants,
+                    states,
+                    changed,
+                    budget,
+                    metrics,
+                    live_strings,
+                    native,
+                    function_id: 0,
+                    registers: vec![None; package.functions[0].registers],
+                    register_strings: 0,
+                    suspended: Vec::new(),
+                    suspended_strings: 0,
+                    dependencies: vec![0; package.states.len().div_ceil(64)],
+                    returned: None,
+                    error: None,
+                    failure_function: 0,
+                    failure_pc: 0,
+                    resume: 0,
+                    base_depth: 0,
+                    compiled,
+                    completion: None,
+                };
+                machine
+                    .run_reaction(reaction)
+                    .map_err(|error| fail(error, machine.failure_function, machine.failure_pc))?;
+                if *machine.live_strings + machine.native.retained_storage_bytes()
+                    > MAX_STRING_STORAGE_BYTES
+                {
                     return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
                 }
                 continue;
@@ -525,6 +645,7 @@ pub(super) fn poll(
         .check_storage()
         .map_err(|e| fail(e.into(), 0, 0))?;
     if native.asynchronous.adoption_job().is_none()
+        && native.asynchronous.reaction_job().is_none()
         && !native.asynchronous.tasks.iter().any(|t| {
             !matches!(
                 async_state::settlement(&t.waiting),

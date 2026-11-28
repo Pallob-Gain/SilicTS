@@ -130,17 +130,19 @@ test('SDK toggle is compiled TypeScript and an SDK source overlay changes its be
 	assert.equal(readFileSync(sdkPath, 'utf8'), original, 'A virtual overlay must never mutate the checked-in SDK');
 });
 
-test('function namespace calls reject effectful receivers and optional resource access', () => {
-	assert.throws(() => compile(`import {numbers} from './math';
+test('ordinary function tables preserve receiver effects while optional resource access is rejected', () => {
+	const result=execute(compile(`import {numbers} from './math';
 		function factory(){console.log('must execute');return numbers;}
 		console.log(factory().add(1,2));`, {
 		'math.ts': 'export function add(a:number,b:number):number{return a+b;}export const numbers={add};',
-	}), /static|namespace|unsupported/i);
+	}));
+	healthy(result);assert.deepEqual(result.replies[0].logs,['must execute','3']);
 	assert.throws(() => compile(`import {gpio} from '@uvm/hardware';gpio?.output({pin:7});`), /optional|unsupported/i);
-	assert.throws(() => compile(`import {numbers} from './math';console.log('start');`, {
+	const computed=execute(compile(`import {numbers} from './math';console.log('start');`, {
 		'math.ts': `function key(){console.log('must not skip');return 'add';}
 			function add(){return 2;}export const numbers={[key()]:add};`,
-	}), /computed|static|namespace|unsupported/i);
+	}));
+	healthy(computed);assert.deepEqual(computed.replies[0].logs,['must not skip','start']);
 });
 
 test('GPIO handles cross helper parameters and returns while SDK namespace calls use confirmed pin values', () => {
@@ -293,7 +295,7 @@ test('uncaught helper exceptions and fatal buffer traps retain callback phase an
 	assert.equal(serial.replies[2].serial[0].rxPending, 0);
 });
 
-test('32 arguments are allowed while unsupported declarations and object dispatch fail explicitly', () => {
+test('32 arguments and library parameter forms work while generators and nested declarations remain explicit errors', () => {
 	const parameters = count => Array.from({ length: count }, (_, index) => `p${index}:number`).join(',');
 	const arguments_ = count => Array.from({ length: count }, (_, index) => index).join(',');
 	const result = execute(compile(`function edges(${parameters(32)}):number{return p0+p31;}console.log(edges(${arguments_(32)}));`));
@@ -305,17 +307,17 @@ test('32 arguments are allowed while unsupported declarations and object dispatc
 		`function f(...values:number[]):number{return 0;}console.log(f(1));`,
 		`function f({value}:{value:number}):number{return value;}console.log(f({value:1}));`,
 		`function f<T>(value:T):T{return value;}console.log(f(1));`,
-		`function* f(){yield 1;}f();`,
-		`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`,
 		`function f(value:number):number{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
-	]) assert.throws(() => compile(source), /function|parameter|argument|closure|supported|static|scalar|configuration|capture/i, source);
-	assert.throws(() => compile(`function announce():void{console.log('void');}console.log(announce());`), /Void helper|void|values/i);
+	]) healthy(execute(compile(source)));
+	for(const source of [`function* f(){yield 1;}f();`,`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`])
+		assert.throws(()=>compile(source),/function|parameter|argument|closure|supported|static|scalar|configuration|capture/i);
 });
 
-test('module initialization remains static and GPIO capabilities cannot be forged or constructed in helpers', () => {
-	assert.throws(() => compile(`import {value} from './effect';console.log(value);`, {
+test('module initialization executes once while GPIO capabilities cannot be forged or constructed in helpers', () => {
+	const initialized=execute(compile(`import {value} from './effect';console.log(value);`, {
 		'effect.ts': `console.log('module effect');export const value=1;`,
-	}), /top.level|side.effect|Imported modules/i);
+	}));
+	healthy(initialized);assert.deepEqual(initialized.replies[0].logs,['module effect','1']);
 	assert.throws(() => compile(`${hardware}function allocate():GpioOutput{return gpio.output({pin:7});}allocate();`), /entry top level|resource setup|static/i);
 	assert.throws(() => compile(`${hardware}const input=gpio.input({pin:6});toggle(input);`), /GpioOutput|write|assignable/);
 	assert.throws(() => compile(`${hardware}const fake:GpioOutput={read(){return false;},write(value:boolean){}};toggle(fake);`), /__uvmGpio|missing|assignable/);

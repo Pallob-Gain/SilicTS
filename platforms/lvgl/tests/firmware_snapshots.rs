@@ -26,7 +26,7 @@ impl Fixture {
         command
             .current_dir(&root)
             .args([
-                "tools/uvm.mjs",
+                "tools/silicts.mjs",
                 "build",
                 source,
                 "--target",

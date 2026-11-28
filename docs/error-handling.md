@@ -46,9 +46,10 @@ Supported behavior:
 | --- | --- |
 | `new Error()` | Creates an Error with an empty message |
 | `new Error(message)` | Accepts one string argument |
-| `error.name`, `error.message` | Read-only Error properties; name is `"Error"` |
+| `error.name`, `error.message` | Read-only Error properties; `new Error` has name `"Error"` |
 | `value instanceof Error` | Tests the intrinsic Error value and narrows a TypeScript catch variable |
-| `throw value` | Throws a supported scalar or Error; use `throw error` to rethrow |
+| `throw value` | Throws a supported runtime value, including UVM13 objects/arrays; use `throw error` to rethrow |
+| `value instanceof AggregateError` | Narrows a rejected `Promise.any` result; supported read-only fields are `name`, `message`, and `errors` |
 | `try { ... } catch (error) { ... }` | Catches an explicit application throw; nested catches are supported |
 | `try { ... } catch { ... }` | Catches without binding the thrown value |
 | `try { ... } finally { ... }` | Runs the finalizer on normal completion, an explicit throw, or a callback return |
@@ -57,7 +58,9 @@ Supported behavior:
 
 Use these constructs in startup code, UI click handlers, or UART data/readable callbacks. An imported TSX component can contain exception-handling event code when built through a bootstrap entry. Direct legacy TSX compilation with an exported `App` rejects the new features; add a `main.ts` entry and compile that file.
 
-Each `new Error(...)` creates a distinct value: two Errors with identical messages are not equal, while an alias or caught reference keeps the same identity. Error values can be held in local variables but cannot be stored in scalar state cells; existing callback-capture restrictions still apply. Construction and `instanceof` require the global Error constructor. Constructor aliases, type assertions, Error mutation, causes, stack traces, subclasses, general object properties, catch destructuring, and labelled loop exits are unsupported. Reactive bindings cannot construct Errors, throw, handle exceptions, or log.
+Each `new Error(...)` creates a distinct value: two Errors with identical messages are not equal, while an alias or caught reference keeps the same identity. Error values can be held in local variables and ordinary containers but cannot be stored in scalar state cells; static hardware callback-capture restrictions still apply. Error construction requires the global Error constructor. Constructor aliases, Error mutation, causes, stack traces, extending Error, catch destructuring, and labelled loop exits remain unsupported. Ordinary [classes](classes-guide.md), object properties, and erased type assertions are supported in UVM13; an assertion performs no runtime validation and does not create an Error or native handle. Reactive bindings cannot construct Errors, throw, handle exceptions, or log.
+
+Promise rejection handling uses the same throw/finally machinery at an `await` site. UVM13 adds `then`, `catch`, `finally`, and array combinators. If every input to `Promise.any` rejects, its AggregateError retains rejection reasons in input order in `.errors`. `new AggregateError(...)` remains unsupported. See the [async guide](async-guide.md) for reaction ordering and bounded queues.
 
 With strict TypeScript, a catch variable is `unknown`. Pass it directly to `console.error`, or narrow it with `instanceof Error` before reading `.message`/`.name`. Do not annotate it as `catch (error: Error)`. This follows TypeScript's [catch-variable guidance](https://www.typescriptlang.org/tsconfig/useUnknownInCatchVariables.html) within SilicTS's restricted value model.
 
@@ -90,7 +93,7 @@ Finalizers use the same command budget as the rest of the handler. They do not r
 
 ## What catch can and cannot recover
 
-Only explicit application `throw` is catchable. A catch does not roll back work that already happened: state and GPIO writes, consumed serial bytes, queued output, and earlier logs remain part of the command if the handler subsequently completes normally. Bindings update after that successful handler completes.
+Explicit throws and supported Promise rejections are catchable. Fatal operand/native failures and resource-limit traps are not converted into catchable JavaScript error subclasses. A catch does not roll back work that already happened: state and GPIO writes, consumed serial bytes, queued output, object mutations, and earlier logs remain part of the command if the handler subsequently completes normally. Bindings update after that successful handler completes.
 
 | Failure | Result |
 | --- | --- |
@@ -103,14 +106,14 @@ Only explicit application `throw` is catchable. A catch does not roll back work 
 | Corrupt/invalid package | Loader rejection before application execution |
 | Invalid host protocol command | Command error, not a catchable application throw |
 
-Resource creation remains static, validated configuration at entry top level. A display, GPIO, bus, or UART handle is known to exist after successful compilation. Direct handle conditions in `if`, `while`, or a conditional expression are true, and `!handle` is false; const aliases and parentheses preserve that behavior. General object truthiness and object operands to `&&`/`||` remain unsupported. These conditions cannot detect a missing physical device. Putting resource setup inside `try` does not turn compiler validation into a catchable runtime operation. Device presence and physical driver failures are not modeled by these static handles.
+Resource creation remains static, validated configuration at entry top level. A display, GPIO, bus, or UART handle is known to exist after successful compilation. Direct handle conditions in `if`, `while`, or a conditional expression are true, and `!handle` is false; const aliases and parentheses preserve that behavior. UVM13 also supports ordinary object truthiness and operand-returning `&&`/`||` expressions. These conditions cannot detect a missing physical device. Putting resource setup inside `try` does not turn compiler validation into a catchable runtime operation. General SPI/I2C operations expose documented success or missing-response results separately; see the [bus-library guide](bus-libraries-guide.md).
 
 Catch and finally do not reset or bypass execution limits. The compiler lowers finalizers to existing UVM4 instructions and handlers, without changing the package format. At most 32 protected regions may overlap; `try/catch/finally` needs an outer cleanup handler as well as its catch handler. The existing 256-register limit also applies to compiler-generated completion storage. Catches do not intercept compiler diagnostics or native host transport errors.
 
 ## Console and runtime status
 
-`console.log` and `console.error` accept SilicTS's supported values and caught `unknown` values; general objects and arbitrary `any` values remain unsupported. An Error prints as `Error: message`, or `Error` for an empty message. The prototype represents `undefined` internally as null, so its console text is `null`. Supported function values print `[Function]`; Promises print `[object Promise]`. Both console methods keep message order and share one per-command/async-turn quota: at most 256 entries and 65,536 aggregate UTF-8 bytes. `console.error` messages appear in red; their message strings are unchanged. The Console pane retains its separate bounded display history, as described under [logging](application-guide.md#logging).
+`console.log` and `console.error` accept SilicTS's supported values and caught `unknown` values. UVM13 objects print `[object Object]`; arrays print a bounded summary such as `[Array length=3]`. This is diagnostic formatting, not recursive object inspection. An Error prints its name and message, or just its name when the message is empty. UVM13 represents `undefined` distinctly and prints `undefined`; older formats retain their historical null representation. Supported function values print `[Function]`; Promises print `[object Promise]`. Values typed `any` must still be produced by supported operations. Both console methods keep message order and share one per-command/async-turn quota: at most 256 entries and 65,536 aggregate UTF-8 bytes. `console.error` messages appear in red; their message strings are unchanged. The Console pane retains its separate bounded display history, as described under [logging](application-guide.md#logging).
 
 An uncaught Error appears as `PANIC: Uncaught Error: message`; an uncaught scalar appears as `PANIC: Uncaught throw: value`; a fatal VM trap appears as `PANIC: Runtime error: message`. Diagnostics include function/phase context. The runtime retains earlier bounded logs and records the failure separately, so a full log quota cannot hide the reason for failure.
 
-Healthy snapshots contain `faulted: false` and `failure: null`. A panic is still a snapshot, with `faulted: true`, `disposed: true`, no active resources, and a structured `failure`. The simulator can therefore show even a startup panic and preserve the Reset control. The CLI exits nonzero if the application remains faulted; a successful reset restores healthy status. Full encoding and lifecycle rules are in [package v4](spec/package-v4.md).
+Healthy snapshots contain `faulted: false` and `failure: null`. A panic is still a snapshot, with `faulted: true`, `disposed: true`, no active resources, and a structured `failure`. The simulator can therefore show even a startup panic and preserve the Reset control. The CLI exits nonzero if the application remains faulted; a successful reset restores healthy status. The original exception encoding and lifecycle are in [package v4](spec/package-v4.md); [UVM13](spec/package-v13.md) specifies ordinary values and Promise reactions. The [library guide](libraries-guide.md) lists the implemented operations and limits.

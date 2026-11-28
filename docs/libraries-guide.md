@@ -1,0 +1,70 @@
+# Writing source libraries
+
+SilicTS compiles reusable TypeScript and supported JavaScript source into the same `.uvm` package as the application. The interpreter and LLVM AOT share the implementation. Adding a protocol parser, event emitter, or class requires no library-specific compiler branch.
+
+## Try the examples
+
+```sh
+npm run build:libraries
+node tools/silicts.mjs run out/libraries.uvm --headless
+node tools/silicts.mjs build examples/classes/main.ts --target desktop -o out/classes.uvm
+node tools/silicts.mjs run out/classes.uvm --headless
+```
+
+The [source-library example](../examples/libraries/main.ts) uses a [generic event emitter](../examples/libraries/event-emitter.ts) and a [binary packet codec](../examples/libraries/protocol.ts). The codec checks CRC-16/CCITT-FALSE against the `123456789` test vector, validates frames, and returns independent payload arrays. Subscriptions return an idempotent unsubscribe function, and dispatch handles listeners being added or removed.
+
+The [class example](../examples/classes/main.ts) covers independent instances, inheritance, private fields, getters/setters, auto-accessors, modern decorators, and captured receivers. See the [class guide](classes-guide.md).
+
+For a hardware library, configure resources in the entry and pass an opaque handle to an imported function. The [bus-library guide](bus-libraries-guide.md) demonstrates a TMP102 driver with I2C repeated-START transfers. Opening resources and registering hardware callbacks remain entry-level operations; protocol logic can live in reusable functions and instances.
+
+## Supported source patterns
+
+```ts
+interface Reading { value: number; unit: string }
+
+export function summarize(readings: Reading[], options: { scale?: number } = {}) {
+	const scale = options.scale ?? 1;
+	const values = readings.map(reading => reading.value * scale);
+	return { count: values.length, values };
+}
+```
+
+- Ordinary records and arrays have reference identity. Assignment aliases the same container; explicitly copy for independent storage. Missing properties return `undefined`, distinct from `null` in UVM13.
+- Functions support optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Runtime operations must still belong to the supported subset. Type assertions, `satisfies`, and non-null assertions erase; they do not validate values or grant native capabilities.
+- Conditions use JavaScript truthiness. Logical operators return their selected operand; `??` tests only null/undefined. Optional chains skip unevaluated keys/arguments. Bitwise operations use JavaScript's 32-bit conversions.
+- Array operations include indexing/length, push/pop, shift/unshift, slice/splice, concat/join, search, reverse, and supported callback methods. General iterators, arbitrary named array properties, and sorting remain separate work.
+- Core string operations include UTF-16 lengths/indexing, character codes, substring/slicing, search, trimming, case conversion, splitting, literal replacement, and repeat. Basic `Math`, number conversion, and plain-data JSON operations are available. This is not the full ECMAScript standard library.
+
+## Modules and existing packages
+
+Local implementations may be `.ts`, `.tsx`, `.js`, or `.mjs`. Named/default imports and exports, named re-exports, and namespace member access resolve through the source graph. Imported modules initialize once in dependency order before the entry. Import cycles, CommonJS `require`, dynamic imports, and general Node/browser APIs remain unsupported.
+
+TypeScript resolution finds implementations, including suitable source package entries. A package that resolves only to declarations does not provide executable code. A `.d.ts` file, successful installation, or editor check does not establish compatibility. JavaScript source needs sufficient inferred/JSDoc types for supported operations; arbitrary `any` is not a compatibility escape hatch. Test candidate packages individually.
+
+Native hardware and C/C++ APIs still require trusted binding definitions. Matching an interface shape or inventing a method with the same name cannot forge a hardware capability.
+
+## Standard library subset
+
+| Area | Supported operations |
+| --- | --- |
+| Arrays | Indexing/length, `push`, `pop`, `shift`, `unshift`, `slice`, `splice`, `indexOf`, `includes`, `join`, `reverse`, `concat`, `map`, `filter`, `reduce`, `forEach`, `some`, `every`, `find`, `findIndex`; `Array.isArray` |
+| Objects | Properties, computed keys, methods/accessors, spread, `in`, `delete`, `Object.keys`, `assign`, `create` with a prototype, `getPrototypeOf`, `setPrototypeOf`, `hasOwn` |
+| Strings | Length/indexing, `charAt`, `charCodeAt`, `slice`, `substring`, `indexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `toLowerCase`, `toUpperCase`, `split`, literal `replace`, `repeat`, `String.fromCharCode` |
+| Math | `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `sqrt`, `sign`, `sin`, `cos`, `tan`, `log`, `exp`, `clz32`, `pow`, `imul`, and standard numeric constants |
+| Conversion | `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isFinite`, `isNaN`, and the corresponding supported `Number` static methods |
+| JSON | One-argument `parse`/`stringify` for plain data; no custom serialization callbacks |
+| Functions | Ordinary calls, receiver-aware methods, `call`, `apply`, supported array spread calls; `bind` is not implemented |
+
+These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, object rest binding, array sorting/iterators, regex overloads, Symbol keys, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. Promise chaining/combinators have their own [async contract](async-guide.md).
+
+## Ownership and limits
+
+Objects, arrays, prototypes, and class state use bounded reference-counted storage. Acyclic values are reclaimed when their references are released. Unreachable cycles remain charged until reset, disposal, or panic cleanup; a tracing garbage collector is not implemented. Avoid retaining a subscription or callback that unnecessarily keeps its owner alive.
+
+At most 1,024 ordinary containers may remain live, and arrays are limited to 65,536 elements. Container storage shares the 4 MiB managed-value quota with binary memory and other retained values. The 32-frame and 32-argument/capture bounds remain. These limits do not imply that a particular microcontroller has that much RAM.
+
+Strings use valid UTF-8 storage with UTF-16 indexing. Operations producing lone surrogates reject them. JSON supports plain data, without replacers, revivers, spacing, custom `toJSON`, or invoking accessors. Invalid built-ins retain the fatal-trap policy; explicit source throws remain catchable.
+
+Mutable objects/arrays are not scalar reactive `state` values. Reads that could invoke getters or observe mutable collections remain excluded from pure UI bindings. Use supported scalar state to drive retained widgets.
+
+The [UVM13 contract](spec/package-v13.md) defines encoding, shared operations, verification, and memory policy. See the [feature tracker](feature-status.md), [source tests](../tests/library.test.mjs), [class comparisons](../tests/class-libraries.test.mjs), and [native comparisons](../tests/library-aot.test.mjs).

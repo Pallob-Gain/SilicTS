@@ -224,6 +224,7 @@ fn external(
 pub(super) enum Import {
     GpioRead,
     Peripheral(super::peripherals::Operation),
+    Io(super::io::Operation),
     GpioWrite,
     SchedulerYield,
     ClockMicroseconds,
@@ -245,6 +246,7 @@ impl Import {
         match self {
             Self::GpioRead => "uvm.gpio.read",
             Self::Peripheral(op) => op.name(),
+            Self::Io(op) => op.name(),
             Self::GpioWrite => "uvm.gpio.write",
             Self::SchedulerYield => "uvm.scheduler.yield",
             Self::ClockMicroseconds => "uvm.clock.microseconds",
@@ -258,6 +260,7 @@ impl Import {
         match self {
             Self::GpioRead => 1,
             Self::Peripheral(op) => op.arity(),
+            Self::Io(op) => op.arity(),
             Self::GpioWrite => 2,
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
@@ -330,6 +333,9 @@ pub(super) fn read_imports(
             _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
                 Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
             }
+            _ if super::io::Operation::lookup(&name, version).is_some() => {
+                Import::Io(super::io::Operation::lookup(&name, version).unwrap())
+            }
             _ => match registry
                 .iter()
                 .find(|binding| binding.name == name && usize::from(binding.version) == version)
@@ -387,6 +393,7 @@ pub(super) fn invoke(
     }
     match import {
         Import::Peripheral(op) => return super::peripherals::invoke(op, arguments, native),
+        Import::Io(op) => return super::io::invoke(op, arguments, native),
         Import::SchedulerYield => return native.scheduler_yield(),
         Import::ClockMicroseconds => return native.monotonic_us().map(Value::Number),
         Import::WatchdogStart => return native.watchdog_start(arguments[0]),

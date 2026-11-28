@@ -1,5 +1,5 @@
 // SilicTS optional direct TFT_eSPI drawing. Project license not yet selected.
-// Install with: node tools/uvm.mjs add arduino TFT_eSPI
+// Install or refresh bindings with: node tools/silicts.mjs add arduino TFT_eSPI
 // This owns the reference display; do not also create an LVGL display.
 import { init, setRotation, fillScreen, setTextColor, setTextSize, drawString, fillRect, width, height } from '@silicts-libs/tft-espi';
 

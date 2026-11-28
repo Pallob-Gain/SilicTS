@@ -10,9 +10,20 @@ pub mod aot;
 mod async_state;
 mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
+mod values;
+pub use values::valid_value_operation;
+pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
+    match operation {
+        0 => count == 3,
+        1 => count == 2,
+        2..=5 => count == 1,
+        _ => false,
+    }
+}
 mod date;
 mod execution;
 mod hardware;
+mod io;
 pub mod native;
 mod peripherals;
 pub mod platform;
@@ -43,11 +54,13 @@ type Result<T> = std::result::Result<T, String>;
 struct ErrorValue {
     name: &'static str,
     message: String,
+    errors: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
 enum Value {
     Uninitialized,
+    Undefined,
     Null,
     Number(f64),
     Bool(bool),
@@ -63,12 +76,19 @@ enum Value {
     Callable(Rc<async_state::Callable>),
     Promise(Rc<std::cell::RefCell<async_state::Promise>>),
     Date(Rc<f64>),
+    Object(Rc<std::cell::RefCell<values::Object>>),
+    Array(Rc<std::cell::RefCell<values::Array>>),
+    Io(Rc<io::Handle>),
 }
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Null, Self::Null) => true,
+            (Self::Undefined, Self::Undefined) => true,
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Io(a), Self::Io(b)) => Rc::ptr_eq(a, b),
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
@@ -117,6 +137,10 @@ impl Value {
 
     fn display(&self) -> String {
         match self {
+            Self::Undefined => "undefined".into(),
+            Self::Object(_) => "[object Object]".into(),
+            Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
+            Self::Io(handle) => handle.display(),
             Self::Gpio(handle) => handle.display(),
             Self::Peripheral(handle) => handle.display(),
             Self::Watchdog(_) => "<Watchdog>".into(),
@@ -199,6 +223,9 @@ struct Function {
     arity: usize,
     captures: usize,
     is_async: bool,
+    receives_this: bool,
+    rest_index: Option<usize>,
+    modern_values: bool,
     name: String,
     registers: usize,
     code: Vec<Instruction>,
@@ -517,6 +544,7 @@ impl Package {
             b"UVMA" => 10,
             b"UVMB" => 11,
             b"UVMC" => 12,
+            b"UVMD" => 13,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -576,6 +604,7 @@ impl Package {
                     _ => return Err("invalid boolean constant".into()),
                 },
                 3 => Value::String(reader.string()?),
+                4 if version >= 13 => Value::Undefined,
                 _ => return Err("unknown constant tag".into()),
             };
             add_string_storage(&mut decoded_strings, value.string_bytes())?;
@@ -622,6 +651,9 @@ impl Package {
                 arity: 0,
                 captures: 0,
                 is_async: false,
+                receives_this: false,
+                rest_index: None,
+                modern_values: version >= 13,
                 name,
                 registers,
                 code,
@@ -924,6 +956,33 @@ impl Package {
                 return Err("invalid closure capture count".into());
             }
         }
+        if version >= 13 {
+            if reader.u16()? != functions.len() {
+                return Err("invalid library function metadata count".into());
+            }
+            for function in &mut functions {
+                let flags = reader.u8()?;
+                let rest = reader.u8()? as usize;
+                if flags > 1 {
+                    return Err("invalid library function flags".into());
+                }
+                function.receives_this = flags == 1;
+                function.rest_index = (rest != 255).then_some(rest);
+                let leading = function.captures + usize::from(function.receives_this);
+                if leading > function.arity
+                    || function
+                        .rest_index
+                        .is_some_and(|rest| rest < leading || rest + 1 != function.arity)
+                {
+                    return Err("invalid receiver or rest parameter metadata".into());
+                }
+            }
+        } else if native_imports
+            .iter()
+            .any(|import| matches!(import, native::Import::Io(_)))
+        {
+            return Err("bus and UART runtime handle imports require UVM13".into());
+        }
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
@@ -1011,11 +1070,11 @@ impl Package {
 type Registers = [u64; 4];
 
 fn verify_binding(function: &Function) -> Result<()> {
-    if function
-        .code
-        .iter()
-        .any(|instruction| matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54))
-    {
+    if function.code.iter().any(|instruction| {
+        matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+            || (instruction.opcode == 55
+                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115))
+    }) {
         return Err("binding functions cannot STORE_STATE or use native instructions".into());
     }
     Ok(())
@@ -1120,7 +1179,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=54 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=59 => {
             Some(instruction.a)
         }
         _ => None,
@@ -1136,6 +1195,8 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
         37 | 38 | 40 | 42..=45 | 50..=52 => [Some(instruction.b), None],
         39 => [Some(instruction.a), Some(instruction.b)],
         46 => [Some(instruction.b), Some(instruction.c & 65535)],
+        56 => [Some(instruction.b), Some(instruction.c)],
+        57 | 58 => [Some(instruction.b), None],
         47 => [Some(instruction.a), None],
         _ => [None, None],
     }
@@ -1152,7 +1213,7 @@ fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
             None,
         ],
-        33 | 40 | 42 | 43 => [
+        33 | 40 | 42 | 43 | 56..=58 => [
             Some(pc + 1),
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
         ],
@@ -1303,6 +1364,36 @@ fn verify_function_full(
                     && arguments(c, function.registers)
                         .is_some_and(|v| valid_buffer_operation(b, v.len()))
             }
+            55 => {
+                version >= 13
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|args| valid_value_operation(b, args.len()))
+            }
+            56 => {
+                version >= 13
+                    && a < function.registers
+                    && b < function.registers
+                    && c < function.registers
+            }
+            57 | 58 => {
+                version >= 13
+                    && a < function.registers
+                    && b < function.registers
+                    && arguments(c, function.registers).is_some_and(|args| {
+                        if opcode == 58 {
+                            args.len() == 2
+                        } else {
+                            !args.is_empty()
+                        }
+                    })
+            }
+            59 => {
+                version >= 13
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|args| valid_promise_operation(b, args.len()))
+            }
             _ => false,
         };
         if !valid {
@@ -1341,16 +1432,16 @@ fn verify_function_full(
             }
             // CALL may throw before writing its destination. Only the catch
             // register is definitely initialized on that exceptional edge.
-            let edge_output = if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43) && edge == 1
-            {
-                let mut exceptional = inputs[pc].unwrap();
-                let handler = function.handler_at[pc].unwrap();
-                let register = function.handlers[handler].register;
-                exceptional[register / 64] |= 1 << (register % 64);
-                exceptional
-            } else {
-                output
-            };
+            let edge_output =
+                if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43 | 56..=58) && edge == 1 {
+                    let mut exceptional = inputs[pc].unwrap();
+                    let handler = function.handler_at[pc].unwrap();
+                    let register = function.handlers[handler].register;
+                    exceptional[register / 64] |= 1 << (register % 64);
+                    exceptional
+                } else {
+                    output
+                };
             let merged = if let Some(previous) = inputs[successor] {
                 std::array::from_fn(|i| previous[i] & edge_output[i])
             } else {
@@ -1369,7 +1460,10 @@ fn verify_function_full(
     for (pc, input) in inputs.iter().enumerate() {
         if let Some(input) = input {
             let instruction = &function.code[pc];
-            let call_arguments = if matches!(instruction.opcode, 33 | 35 | 36 | 40 | 41 | 53 | 54) {
+            let call_arguments = if matches!(
+                instruction.opcode,
+                33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59
+            ) {
                 arguments(instruction.c, function.registers).unwrap()
             } else {
                 0..0
@@ -1417,6 +1511,8 @@ struct NativeState {
     system: system::SystemState,
     asynchronous: async_state::Scheduler,
     buffers: buffers::Registry,
+    values: values::Registry,
+    io: io::State,
     platform: Option<platform::SharedHardware>,
     gpio_pins: Vec<u16>,
     external_states: native::ExternalState,
@@ -1434,7 +1530,10 @@ struct NativeState {
 
 impl NativeState {
     fn retained_storage_bytes(&self) -> usize {
-        self.asynchronous.storage_bytes() + self.buffers.storage_bytes()
+        self.asynchronous.storage_bytes()
+            + self.buffers.storage_bytes()
+            + self.values.storage_bytes()
+            + self.io.storage_bytes()
     }
 }
 
@@ -1888,6 +1987,7 @@ impl Runtime {
             self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
             self.native.gpio_handles = native::gpio_handles(hardware);
             self.native.peripherals = peripherals::State::configure(hardware);
+            self.native.io = io::State::configure(hardware);
             self.native.serial = hardware
                 .uarts
                 .iter()
@@ -2354,6 +2454,30 @@ impl Runtime {
     /// None means quit. All other inputs produce exactly one JSON reply.
     pub fn command(&mut self, command: &str) -> Option<String> {
         self.poll_system();
+        if command
+            .split_whitespace()
+            .next()
+            .is_some_and(|verb| verb == "spi" || verb == "i2c")
+        {
+            self.clear_command();
+            let parts: Vec<_> = command.split_whitespace().collect();
+            let result: Result<()> = match parts.as_slice() {
+                ["spi", port, hex] => port
+                    .parse::<usize>()
+                    .map_err(|_| "invalid SPI port".to_string())
+                    .and_then(|port| self.bus_input(0, port, 0, hex)),
+                ["i2c", port, address, hex] => port
+                    .parse::<usize>()
+                    .and_then(|port| address.parse::<usize>().map(|address| (port, address)))
+                    .map_err(|_| "invalid I2C port/address".to_string())
+                    .and_then(|(port, address)| self.bus_input(1, port, address, hex)),
+                _ => Err("invalid bus simulation command".into()),
+            };
+            return Some(match result.and_then(|_| self.snapshot_json()) {
+                Ok(snapshot) => snapshot,
+                Err(error) => error_json(&error),
+            });
+        }
         if command.trim() == "assets" {
             return Some(self.package.assets_json());
         }
@@ -2695,3 +2819,6 @@ mod tests_aot;
 
 #[cfg(test)]
 mod tests_platform;
+
+#[cfg(test)]
+mod tests_v13;

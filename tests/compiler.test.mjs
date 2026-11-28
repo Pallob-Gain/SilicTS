@@ -193,10 +193,12 @@ test('I2C display configuration and imported static dimensions are resolved with
 	assert.deepEqual(output.application.display, { driver: 'ssd1306', width: 128, height: 64, connection: 2, bus: 0, address: 0x3c, reset: 65535 });
 });
 
-test('unused imported module side effects and entry cycles are rejected at their source', () => {
+test('unused imported module effects are emitted and entry cycles are rejected at their source', () => {
 	const source = `import {log} from '@uvm/core'; import {unused} from './side-effects'; log('start');`;
-	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'side-effects.ts': `import {log} from '@uvm/core'; export const unused=1; log('must not disappear');` } }), /side-effects\.ts:\d+:\d+:.*top-level/);
-	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'side-effects.ts': `import {log} from '@uvm/core'; export const unused=log('must not disappear');` } }), /side-effects\.ts:\d+:\d+:.*static scalar/);
+	for(const text of [`import {log} from '@uvm/core'; export const unused=1; log('must not disappear');`,`import {log} from '@uvm/core'; export const unused=log('must not disappear');`]) {
+		const output=decode(compileSource(source,{fileName:'main.ts',files:{'side-effects.ts':text}}));
+		assert.equal(output.functions.flatMap(fn=>fn.instructions).filter(instruction=>instruction[0]===18).length,2);
+	}
 	assert.throws(() => compileSource(`import {unused} from './other'; export const value=1;`, {
 		fileName: 'main.ts', files: { 'other.ts': `import {value} from './main'; export const unused=1;` },
 	}), /Circular.*imports/);
@@ -237,12 +239,10 @@ test('console arguments preserve left-to-right effects and are evaluated exactly
 	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 3);
 });
 
-test('console rejects unsupported methods, objects, void, coercive any and call syntax', () => {
+test('console rejects unsupported methods and native call syntax', () => {
 	for (const source of [
 		`console.warn('unsupported');`,
-		`console.log({value: 1});`,
 		`console.log(console.log('inner'));`,
-		`const value:any=1; console.log(value);`,
 		`console?.log('optional');`,
 		`console.log?.('optional');`,
 		`console.log<number>(1);`,

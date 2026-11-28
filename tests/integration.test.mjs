@@ -149,9 +149,9 @@ test("instruction budget stops valid cyclic bytecode and reset recovers the app"
 test("native CLI runs compiled packages headlessly and rejects invalid options", () => {
 	const path = join(temporary, "counter.uvm");
 	writeFileSync(path, compileFile(join(root, "examples/counter/app.tsx")));
-	const result = spawnSync(process.execPath, ["tools/uvm.mjs", "run", path, "--runtime", runtime, "--headless", "--click", "3"], { cwd: root, encoding: "utf8", timeout: 10000 });
+	const result = spawnSync(process.execPath, ["tools/silicts.mjs", "run", path, "--runtime", runtime, "--headless", "--click", "3"], { cwd: root, encoding: "utf8", timeout: 10000 });
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1)).states[0].value, 1);
-	const invalid = spawnSync(process.execPath, ["tools/uvm.mjs", "run", path, "--headless", "--budget", "-2"], { cwd: root, encoding: "utf8" });
+	const invalid = spawnSync(process.execPath, ["tools/silicts.mjs", "run", path, "--headless", "--budget", "-2"], { cwd: root, encoding: "utf8" });
 	assert.notEqual(invalid.status, 0);
 });

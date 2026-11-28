@@ -33,7 +33,9 @@ test('AOT command rejects ambiguous or unsupported options', () => {
 
 test('LLVM AOT executes the same verified packages as the interpreter', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
-	timeout: 300000,
+	// The growing example/native compilation matrix can contend with other
+	// Cargo builds in the full suite; execution deadlines remain per process.
+	timeout: 600000,
 }, async t => {
 	assert.ok(clang, missing);
 	await mkdir(output, { recursive: true });

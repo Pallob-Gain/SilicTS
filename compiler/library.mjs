@@ -1,0 +1,480 @@
+// SilicTS ordinary values and source-library lowering. Project license not selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+
+export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
+	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
+	INDEX_OF: 12, INCLUDES: 13, JOIN: 14, REVERSE: 15, CONCAT: 16, ASSIGN: 17,
+	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
+	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
+	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44 });
+
+export function unwrapValue(node) {
+	while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
+		ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))) node = node.expression;
+	return node;
+}
+
+export class LibraryLanguage {
+	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); }
+	exportAssignment(fn, node) {
+		if(node.isExportEquals)fn.fail(node,'CommonJS export assignments are unsupported');
+		const symbol=this.compiler.checker.getExportsOfModule(node.getSourceFile().symbol).find(item=>item.name==='default');
+		if(!symbol)fn.fail(node,'Cannot resolve default export');
+		const value=fn.expression(node.expression),cell=fn.register(node);fn.emit(OP.CELL,cell,value);
+		fn.scopes[0].set(symbol,{register:cell,cell:true,mutable:false});this.use(fn,node);
+	}
+	use(fn, node, mutable = true) {
+		if (mutable && fn.pure) fn.fail(node, 'Reactive bindings cannot access mutable objects, arrays, or indirect library calls');
+		if (mutable) fn.effectful = true;
+		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 13);
+	}
+	op(fn, operation, values, node, mutable = operation < 32) {
+		this.use(fn, node, mutable);
+		if (values.length > 32) fn.fail(node, 'Library operations support at most 32 arguments');
+		return fn.callValues(OP.VALUE_OP, operation, values, node);
+	}
+	undefined(fn, node) { this.use(fn, node, false); return fn.loadConstant(undefined, node); }
+	global(node, name) { return this.compiler.asyncLanguage.global(unwrapValue(node), name); }
+	array(type) { type=this.compiler.checker.getNonNullableType(type);return this.compiler.checker.isArrayType(type) || this.compiler.checker.isTupleType(type); }
+	string(type) { type=this.compiler.checker.getNonNullableType(type);return (type.isUnion() ? type.types : [type]).every(item => !!(item.flags & ts.TypeFlags.StringLike)); }
+	object(type) {
+		if (type.isUnion()) return type.types.some(item => this.object(item));
+		if(this.compiler.classes?.decoratorType?.(type))return true;
+		if(type.flags & ts.TypeFlags.Any) return true;
+		if (!(type.flags & ts.TypeFlags.Object)) return false;
+		if (this.compiler.isNativeHandleType(type) || this.compiler.isSerialBufferType(type) || this.compiler.isErrorType(type) ||
+			this.compiler.bufferLanguage.isType(type) || this.compiler.asyncLanguage.isDate(type) || this.compiler.asyncLanguage.isPromise(type)) return false;
+		const symbol = type.getSymbol();
+		if(['PromiseFulfilledResult','PromiseRejectedResult'].includes(symbol?.name)&&symbol.declarations?.every(item=>item.getSourceFile().isDeclarationFile))return true;
+		return this.array(type) || !symbol?.declarations?.every(item => item.getSourceFile().isDeclarationFile);
+	}
+	aggregateError(type) {return type.getSymbol()?.name==='AggregateError'&&type.getSymbol()?.declarations?.every(node=>node.getSourceFile().isDeclarationFile);}
+	type(type) { return this.object(type) || this.aggregateError(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
+	checkAssertion(node) {
+		for(let current=node;current&&(ts.isParenthesizedExpression(current)||ts.isAsExpression(current)||ts.isTypeAssertionExpression(current)||ts.isNonNullExpression(current)||ts.isSatisfiesExpression(current));current=current.expression){
+			if(!ts.isAsExpression(current)&&!ts.isTypeAssertionExpression(current))continue;
+			const target=this.compiler.checker.getTypeAtLocation(current),source=this.compiler.checker.getTypeAtLocation(current.expression);
+			if(this.compiler.isNativeHandleType(target)&&!this.compiler.isNativeHandleType(source,this.compiler.sdk.nativeTypes.get(target.getSymbol())))
+				this.compiler.fail(current,'Type assertions cannot forge an opaque SDK native handle');
+		}
+	}
+	checkArguments(node) {
+		const checker=this.compiler.checker,signature=checker.getResolvedSignature(node);
+		if(!signature)return;
+		for(let index=0;index<node.arguments.length;index++){
+			const argument=node.arguments[index];if(ts.isSpreadElement(argument))continue;
+			const actual=checker.getTypeAtLocation(argument),parameter=signature.parameters[index];
+			if(!parameter||(!this.compiler.isNativeHandleType(actual)&&!this.compiler.bufferLanguage.isBinary(actual)))continue;
+			const expected=checker.getTypeOfSymbolAtLocation(parameter,node);
+			if(this.object(expected)&&!this.compiler.isNativeHandleType(expected))this.compiler.fail(argument,'Opaque SDK native handles and binary buffers cannot be used as ordinary object interfaces');
+		}
+	}
+	truthy(fn, value, node) { return this.op(fn, VALUE.TRUTHY, [value], node, false); }
+	key(fn, name, node = name) {
+		if (ts.isComputedPropertyName(name)) return fn.expression(name.expression);
+		if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return fn.loadConstant(name.text, node);
+		fn.fail(node, 'Object properties require a public literal or computed key');
+	}
+	// A shared helper keeps getter/setter dispatch out of the caller's register
+	// budget and gives accessor calls ordinary exception and AOT call edges.
+	accessHelper(set, node) {
+		if (this.accessHelpers.has(set)) return this.accessHelpers.get(set);
+		const compiler = this.compiler, fn = compiler.makeFunction(set ? '__set_property' : '__get_property');
+		this.accessHelpers.set(set, fn);
+		const object = fn.register(node), key = fn.register(node), value = set ? fn.register(node) : undefined;
+		compiler.callables.push({ fn: fn.id, arity: set ? 3 : 2 });
+		const accessor = this.op(fn, set ? VALUE.SETTER : VALUE.GETTER, [object, key], node);
+		const absent = fn.register(node); fn.emit(OP.EQ, absent, accessor, this.undefined(fn, node));
+		const invoke = fn.emit(OP.JUMP_FALSE, absent);
+		fn.emit(OP.RETURN, this.op(fn, set ? VALUE.SET : VALUE.GET, [object, key, ...(set ? [value] : [])], node));
+		fn.patch(invoke);
+		const result = fn.callValues(OP.INVOKE_METHOD, accessor, [object, ...(set ? [value] : [])], node);
+		fn.emit(OP.RETURN, set ? value : result);
+		return fn;
+	}
+	get(fn, object, key, node) {
+		this.use(fn, node);
+		const helper = this.accessHelper(false, node); fn.calls.add(helper.id);
+		return fn.callValues(OP.CALL, helper.id, [object, key], node);
+	}
+	set(fn, object, key, value, node) {
+		this.use(fn, node);
+		const helper = this.accessHelper(true, node); fn.calls.add(helper.id);
+		return fn.callValues(OP.CALL, helper.id, [object, key, value], node);
+	}
+	reference(fn, input) {
+		const node = unwrapValue(input);
+		if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || node.questionDotToken) return;
+		if (fn.stateId(node) !== undefined || this.compiler.components?.prop(node, fn.componentContext)) return;
+		if (!this.object(this.compiler.checker.getTypeAtLocation(node.expression))) return;
+		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
+		return { get: () => this.get(fn, object, key, node), set: value => this.set(fn, object, key, value, node), object, key };
+	}
+	optional(fn, value, node, evaluate) {
+		const result = this.undefined(fn, node), missing = this.op(fn, VALUE.NULLISH, [value], node, false);
+		const present = fn.emit(OP.JUMP_FALSE, missing), end = fn.emit(OP.JUMP); fn.patch(present);
+		fn.emit(OP.MOVE, result, evaluate()); fn.patch(end); return result;
+	}
+	chain(fn, node) {
+		this.use(fn,node);
+		const steps=[];let base=node;
+		while(ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base)||ts.isCallExpression(base)){
+			if((ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base))&&this.compiler.isNativeHandleType(this.compiler.checker.getNonNullableType(this.compiler.checker.getTypeAtLocation(base.expression))))fn.fail(base,'Optional calls on opaque SDK hardware handles are unsupported');
+			steps.unshift(base);base=base.expression;
+		}
+		let value=fn.expression(base),receiver,pending;
+		const result=this.undefined(fn,node),exits=[];
+		for(let index=0;index<steps.length;index++) {
+			const step=steps[index];
+			if(step.questionDotToken&&!pending){const absent=this.op(fn,VALUE.NULLISH,[value],step,false);const present=fn.emit(OP.JUMP_FALSE,absent);exits.push(fn.emit(OP.JUMP));fn.patch(present);}
+			if(ts.isPropertyAccessExpression(step)||ts.isElementAccessExpression(step)) {
+				receiver=value;
+				const type=this.compiler.checker.getTypeAtLocation(step.expression),next=steps[index+1];
+				if(ts.isPropertyAccessExpression(step)&&next&&ts.isCallExpression(next)&&(this.string(type)||this.array(type))) {pending={node:step,receiver};continue;}
+				value=this.get(fn,receiver,ts.isPropertyAccessExpression(step)?this.key(fn,step.name):fn.expression(step.argumentExpression),step);
+			} else {
+				if(pending){
+					const saved=fn.expressionValues;fn.expressionValues=new Map(saved??[]);fn.expressionValues.set(unwrapValue(pending.node.expression),pending.receiver);
+					try{value=this.call(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional built-in method');}finally{fn.expressionValues=saved;}
+					pending=undefined;
+				}else value=this.invoke(fn,value,step.arguments,step,receiver);
+				receiver=undefined;
+			}
+		}
+		fn.emit(OP.MOVE,result,value);for(const exit of exits)fn.patch(exit);return result;
+	}
+	property(fn, node) {
+		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
+		if(this.compiler.graph.isNamespaceMember(node)) return;
+		if(ts.isPropertyAccessExpression(node)&&this.global(node.expression,'Math')) {
+			const constants={E:Math.E,LN2:Math.LN2,LN10:Math.LN10,LOG2E:Math.LOG2E,LOG10E:Math.LOG10E,PI:Math.PI,SQRT1_2:Math.SQRT1_2,SQRT2:Math.SQRT2};
+			if(Object.hasOwn(constants,node.name.text)) return fn.loadConstant(constants[node.name.text],node);
+		}
+		const namespace=this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(node.expression));
+		if(namespace?.declarations?.some(ts.isSourceFile)) {
+			const symbol=this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(node)),local=fn.localSymbol(symbol);
+			if(local){const result=fn.register(node);fn.emit(local.cell?OP.CELL_GET:OP.MOVE,result,local.register);return result;}
+			return;
+		}
+		const type = this.compiler.checker.getTypeAtLocation(node.expression);
+		if(this.aggregateError(type)){
+			if(!ts.isPropertyAccessExpression(node)||!['name','message','errors'].includes(node.name.text))fn.fail(node,'AggregateError supports read-only name, message, and errors properties');
+			return this.op(fn,VALUE.GET,[fn.expression(node.expression),fn.loadConstant(node.name.text,node)],node);
+		}
+		if (this.string(type)) {
+			const value = fn.expression(node.expression);
+			if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') return this.op(fn, 64, [value], node, false);
+			if (ts.isElementAccessExpression(node)) return this.op(fn, VALUE.GET, [value, fn.expression(node.argumentExpression)], node, false);
+			return;
+		}
+		if (!this.object(type)) return;
+		const object = fn.expression(node.expression);
+		const read = () => this.get(fn, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression), node);
+		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
+	}
+	expression(fn, node) {
+		if (ts.isObjectLiteralExpression(node)) {
+			const value = this.op(fn, VALUE.OBJECT, [fn.loadConstant(null, node)], node);
+			for (const field of node.properties) {
+				if (ts.isSpreadAssignment(field)) { this.copyObject(fn,value,fn.expression(field.expression),field,true); continue; }
+				if (ts.isMethodDeclaration(field) || ts.isGetAccessorDeclaration(field) || ts.isSetAccessorDeclaration(field)) {
+					if (!this.compiler.classes?.objectMember) fn.fail(field, 'Object methods and accessors require class lowering support');
+					this.compiler.classes.objectMember(fn, value, field); continue;
+				}
+				const key = this.key(fn, field.name);
+				const expression = ts.isPropertyAssignment(field) ? field.initializer : ts.isShorthandPropertyAssignment(field) ? field.name : undefined;
+				if (!expression) fn.fail(field, 'Unsupported object member');
+				const member = ts.isShorthandPropertyAssignment(field) ? this.shorthand(fn, field) : fn.expression(expression);
+				this.op(fn, VALUE.SET, [value, key, member], field);
+			}
+			return value;
+		}
+		if (ts.isArrayLiteralExpression(node)) {
+			const value = this.op(fn, VALUE.ARRAY, [], node);
+			for (const element of node.elements) {
+				if (ts.isSpreadElement(element)) {
+					this.copyArray(fn, value, fn.expression(element.expression), element); continue;
+				}
+				if(ts.isOmittedExpression(element)) {
+					const length=this.get(fn,value,fn.loadConstant('length',element),element),next=fn.register(element);fn.emit(OP.ADD,next,length,fn.loadConstant(1,element));this.set(fn,value,fn.loadConstant('length',element),next,element);
+				}else this.op(fn, VALUE.PUSH, [value,fn.expression(element)], element);
+			}
+			return value;
+		}
+		if (ts.isTypeOfExpression(node)) return this.op(fn, VALUE.TYPEOF, [fn.expression(node.expression)], node, false);
+		if (ts.isVoidExpression(node)) { fn.expression(node.expression); return this.undefined(fn, node); }
+		if (ts.isDeleteExpression(node)) {
+			const ref = this.reference(fn, node.expression); if (!ref) fn.fail(node, 'delete requires an ordinary object property');
+			return this.op(fn, VALUE.DELETE, [ref.object, ref.key], node);
+		}
+		if (ts.isIdentifier(node) && this.global(node, 'undefined')) return this.undefined(fn, node);
+		if (ts.isIdentifier(node) && (this.global(node, 'NaN') || this.global(node, 'Infinity'))) {
+			const zero = fn.loadConstant(0, node), numerator = node.text === 'NaN' ? zero : fn.loadConstant(1, node), result = fn.register(node);
+			fn.emit(OP.DIV, result, numerator, zero); return result;
+		}
+	}
+	shorthand(fn, field) {
+		const symbol = this.compiler.checker.getShorthandAssignmentValueSymbol(field), local = fn.localSymbol(symbol);
+		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; }
+		const target = this.compiler.graph.resolve(symbol)?.valueDeclaration;
+		if (target?.name) return fn.expression(target.name);
+		fn.fail(field, 'Cannot resolve shorthand property');
+	}
+	copyArray(fn, destination, source, node) {
+		const index = fn.loadConstant(0, node), length = this.get(fn, source, fn.loadConstant('length', node), node), one = fn.loadConstant(1, node);
+		const start = fn.instructions.length, condition = fn.register(node); fn.emit(OP.LT, condition, index, length);
+		const end = fn.emit(OP.JUMP_FALSE, condition);
+		this.op(fn, VALUE.PUSH, [destination, this.get(fn, source, index, node)], node);
+		fn.emit(OP.ADD, index, index, one); fn.emit(OP.JUMP, 0, 0, start); fn.patch(end);
+		return destination;
+	}
+	copyObject(fn,destination,source,node,define=false) {
+		const name=define?'spread_object':'assign_object';let helper=this.arrayHelpers.get(name);
+		if(!helper) {
+			helper=this.compiler.makeFunction(`__${name}`);this.arrayHelpers.set(name,helper);
+			const target=helper.register(node),input=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:2});
+			const nullish=this.op(helper,VALUE.NULLISH,[input],node,false),present=helper.emit(OP.JUMP_FALSE,nullish);helper.emit(OP.RETURN,target);helper.patch(present);
+			const kind=this.op(helper,VALUE.TYPEOF,[input],node,false),supported=[];
+			for(const name of ['object','function','string']){const matches=helper.register(node);helper.emit(OP.EQ,matches,kind,helper.loadConstant(name,node));const next=helper.emit(OP.JUMP_FALSE,matches);supported.push(helper.emit(OP.JUMP));helper.patch(next);}
+			helper.emit(OP.RETURN,target);for(const jump of supported)helper.patch(jump);
+			const keys=this.op(helper,VALUE.KEYS,[input],node),length=this.get(helper,keys,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
+			const begin=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
+			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists),value=this.get(helper,input,key,node);
+			if(define){const yes=helper.loadConstant(true,node);this.op(helper,VALUE.DEFINE,[target,key,value,yes,yes,yes],node);}else this.set(helper,target,key,value,node);
+			helper.patch(skip);helper.emit(OP.ADD,index,index,one);helper.emit(OP.JUMP,0,0,begin);helper.patch(end);helper.emit(OP.RETURN,target);
+		}
+		fn.calls.add(helper.id);this.use(fn,node);return fn.callValues(OP.CALL,helper.id,[destination,source],node);
+	}
+	binary(fn, node) {
+		const k = ts.SyntaxKind, kind = node.operatorToken.kind;
+		if(kind===k.InstanceOfKeyword&&this.global(node.right,'AggregateError')){
+			const value=fn.expression(node.left),result=fn.register(node);fn.emit(OP.IS_ERROR,result,value);
+			const done=fn.emit(OP.JUMP_FALSE,result),name=fn.register(node);fn.emit(OP.ERROR_NAME,name,value);fn.emit(OP.EQ,result,name,fn.loadConstant('AggregateError',node));fn.patch(done);return result;
+		}
+		if([k.AmpersandAmpersandToken,k.BarBarToken].includes(kind)&&[node.left,node.right].every(item=>{
+			const type=this.compiler.checker.getTypeAtLocation(item);return(type.isUnion()?type.types:[type]).every(part=>part.flags&ts.TypeFlags.BooleanLike);
+		}))return;
+		if (kind === k.QuestionQuestionToken || kind === k.AmpersandAmpersandToken || kind === k.BarBarToken) {
+			const left = fn.expression(node.left), result = fn.register(node); fn.emit(OP.MOVE, result, left);
+			const condition = kind === k.QuestionQuestionToken ? this.op(fn, VALUE.NULLISH, [left], node, false) : this.truthy(fn, left, node);
+			if (kind === k.AmpersandAmpersandToken) { const end = fn.emit(OP.JUMP_FALSE, condition); fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(end); }
+			else { const rhs = fn.emit(OP.JUMP_FALSE, condition); if (kind === k.QuestionQuestionToken) { fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(rhs); } else { const end = fn.emit(OP.JUMP); fn.patch(rhs); fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(end); } }
+			return result;
+		}
+		if (kind === k.InKeyword) {const key=fn.expression(node.left),object=fn.expression(node.right);return this.op(fn,VALUE.HAS,[object,key],node);}
+		const operations = new Map([[k.AmpersandToken, VALUE.AND], [k.BarToken, VALUE.OR], [k.CaretToken, VALUE.XOR],
+			[k.LessThanLessThanToken, VALUE.SHL], [k.GreaterThanGreaterThanToken, VALUE.SHR], [k.GreaterThanGreaterThanGreaterThanToken, VALUE.USHR], [k.AsteriskAsteriskToken, VALUE.POW]]);
+		const compounds = new Map([[k.AmpersandEqualsToken, VALUE.AND], [k.BarEqualsToken, VALUE.OR], [k.CaretEqualsToken, VALUE.XOR],
+			[k.LessThanLessThanEqualsToken, VALUE.SHL], [k.GreaterThanGreaterThanEqualsToken, VALUE.SHR], [k.GreaterThanGreaterThanGreaterThanEqualsToken, VALUE.USHR], [k.AsteriskAsteriskEqualsToken, VALUE.POW]]);
+		const arithmetic = new Map([[k.PlusEqualsToken, OP.ADD], [k.MinusEqualsToken, OP.SUB], [k.AsteriskEqualsToken, OP.MUL], [k.SlashEqualsToken, OP.DIV], [k.PercentEqualsToken, OP.MOD]]);
+		if (operations.has(kind)) return this.op(fn, operations.get(kind), [fn.expression(node.left), fn.expression(node.right)], node, false);
+		const assignment = kind === k.EqualsToken || compounds.has(kind) || arithmetic.has(kind) || [k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind);
+		if (!assignment) return;
+		const ref = this.compiler.classes?.reference?.(fn, node.left) ?? this.reference(fn, node.left);
+		if (!ref && !compounds.has(kind) && ![k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) return;
+		const get = ref ? ref.get : () => fn.readTarget(node.left), set = ref ? ref.set : value => fn.writeTarget(node.left, value);
+		if ([k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) {
+			const old = get(), result = fn.register(node); fn.emit(OP.MOVE, result, old);
+			let condition = kind === k.QuestionQuestionEqualsToken ? this.op(fn, VALUE.NULLISH,[old],node,false) : this.truthy(fn,old,node);
+			if (kind === k.BarBarEqualsToken) { const invert=fn.register(node); fn.emit(OP.NOT,invert,condition); condition=invert; }
+			const end=fn.emit(OP.JUMP_FALSE,condition), value=fn.expression(node.right); set(value); fn.emit(OP.MOVE,result,value); fn.patch(end); return result;
+		}
+		const old = kind === k.EqualsToken ? undefined : get(), right = fn.expression(node.right);
+		let result = right;
+		if (compounds.has(kind)) result = this.op(fn, compounds.get(kind), [old, right], node, false);
+		else if (arithmetic.has(kind)) { result = fn.register(node); fn.emit(arithmetic.get(kind), result, old, right); }
+		set(result); return result;
+	}
+	update(fn, node) {
+		const ref = this.compiler.classes?.reference?.(fn,node.operand) ?? this.reference(fn,node.operand); if (!ref) return;
+		const old=ref.get(), value=fn.register(node), one=fn.loadConstant(1,node);
+		fn.emit(node.operator===ts.SyntaxKind.PlusPlusToken?OP.ADD:OP.SUB,value,old,one); ref.set(value);
+		return ts.isPostfixUnaryExpression(node)?old:value;
+	}
+	arguments(fn, arguments_, declaration, node) {
+		const parameters = declaration?.parameters ? [...declaration.parameters].filter(item => item.name?.text !== 'this') : undefined;
+		const args=[];
+		for (const argument of arguments_) {
+			if (ts.isSpreadElement(argument)) {
+				const source=unwrapValue(argument.expression);
+				if (!ts.isArrayLiteralExpression(source) || source.elements.some(ts.isSpreadElement)) fn.fail(argument,'Dynamic spread calls require the array-call path');
+				for(const element of source.elements) args.push(fn.expression(element));
+			} else args.push(fn.expression(argument));
+		}
+		if (!parameters) return args;
+		const rest=parameters.findIndex(item=>item.dotDotDotToken);
+		if(rest>=0) {
+			while(args.length<rest) args.push(this.undefined(fn,node));
+			const tail=args.splice(rest); args.push(this.op(fn,VALUE.ARRAY,tail,node));
+		} else {
+			while(args.length<parameters.length) args.push(this.undefined(fn,node));
+			if(args.length>parameters.length) fn.fail(node,'Too many arguments for the source function');
+		}
+		return args;
+	}
+	argumentsArray(fn, arguments_, node) {
+		const value=this.op(fn,VALUE.ARRAY,[],node);
+		for(const argument of arguments_) {
+			if(ts.isSpreadElement(argument))this.copyArray(fn,value,fn.expression(argument.expression),argument);
+			else this.op(fn,VALUE.PUSH,[value,fn.expression(argument)],argument);
+		}
+		return value;
+	}
+	invoke(fn, callback, arguments_, node, receiver) {
+		if(arguments_.some(ts.isSpreadElement)) {
+			const array=this.argumentsArray(fn,arguments_,node);
+			if(receiver!==undefined)return fn.callValues(OP.INVOKE_METHOD_ARRAY,callback,[receiver,array],node);
+			const result=fn.register(node);fn.emit(OP.INVOKE_ARRAY,result,callback,array);return result;
+		}
+		const args=arguments_.map(argument=>fn.expression(argument));
+		return fn.callValues(receiver===undefined?OP.INVOKE:OP.INVOKE_METHOD,callback,receiver===undefined?args:[receiver,...args],node);
+	}
+	bindParameters(fn, parameters, values) {
+		for(let index=0;index<parameters.length;index++) {
+			const parameter=parameters[index];
+			let value=values[index]??this.undefined(fn,parameter);
+			if(parameter.initializer)value=this.defaultValue(fn,value,parameter.initializer,parameter);
+			this.bindPattern(fn,parameter.name,value,false,parameter);
+		}
+	}
+	arrayCallback(fn, name, object, args, node) {
+		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
+		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
+		let helper=this.arrayHelpers.get(name);
+		if(!helper) {
+			helper=this.compiler.makeFunction(`__array_${name}`);this.arrayHelpers.set(name,helper);
+			const array=helper.register(node),operation=helper.register(node),context=helper.register(node),provided=helper.register(node);
+			this.compiler.callables.push({fn:helper.id,arity:4});
+			const length=this.get(helper,array,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
+			const reduce=name==='reduce',seen=helper.register(node);helper.emit(OP.MOVE,seen,provided);
+			const result=reduce?helper.register(node):name==='map'||name==='filter'?this.op(helper,VALUE.ARRAY,[],node):this.undefined(helper,node);
+			if(reduce)helper.emit(OP.MOVE,result,context);
+			if(name==='map')this.set(helper,result,helper.loadConstant('length',node),length,node);
+			const start=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
+			let skip;
+			if(!['find','findIndex'].includes(name))skip=helper.emit(OP.JUMP_FALSE,this.op(helper,VALUE.HAS,[array,index],node));
+			const value=this.get(helper,array,index,node);
+			if(reduce) {
+				const first=helper.emit(OP.JUMP_FALSE,seen);
+				const next=helper.callValues(OP.INVOKE,operation,[result,value,index,array],node);helper.emit(OP.MOVE,result,next);const advance=helper.emit(OP.JUMP);
+				helper.patch(first);helper.emit(OP.MOVE,result,value);helper.emit(OP.CONST,seen,this.compiler.constant(true));helper.patch(advance);
+			} else {
+				const returned=helper.callValues(OP.INVOKE_METHOD,operation,[context,value,index,array],node);
+				if(name==='map')this.set(helper,result,index,returned,node);
+				else if(name==='filter'){const omit=helper.emit(OP.JUMP_FALSE,this.truthy(helper,returned,node));this.op(helper,VALUE.PUSH,[result,value],node);helper.patch(omit);}
+				else if(name!=='forEach') {
+					const truth=this.truthy(helper,returned,node);
+					if(name==='every'){const failed=helper.emit(OP.JUMP_FALSE,truth),advance=helper.emit(OP.JUMP);helper.patch(failed);helper.emit(OP.RETURN,helper.loadConstant(false,node));helper.patch(advance);}
+					else {const next=helper.emit(OP.JUMP_FALSE,truth);helper.emit(OP.RETURN,name==='some'?helper.loadConstant(true,node):name==='findIndex'?index:value);helper.patch(next);}
+				}
+			}
+			if(skip!==undefined)helper.patch(skip);
+			helper.emit(OP.ADD,index,index,one);helper.emit(OP.JUMP,0,0,start);helper.patch(end);
+			if(reduce){const missing=helper.emit(OP.JUMP_FALSE,seen);helper.emit(OP.RETURN,result);helper.patch(missing);const error=helper.register(node);helper.emit(OP.NEW_ERROR,error,helper.loadConstant('Reduce of empty array with no initial value',node));helper.emit(OP.THROW,error);}
+			else helper.emit(OP.RETURN,name==='every'?helper.loadConstant(true,node):name==='some'?helper.loadConstant(false,node):name==='findIndex'?helper.loadConstant(-1,node):result);
+		}
+		fn.calls.add(helper.id);this.use(fn,node);
+		return fn.callValues(OP.CALL,helper.id,[object,callback,extra,fn.loadConstant(args.length>1,node)],node);
+	}
+	bindPattern(fn, name, value, constant, node = name) {
+		if (ts.isIdentifier(name)) {
+			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(name));
+			if(existing?.cell) { fn.emit(OP.CELL_SET,existing.register,value); return; }
+			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);
+			fn.bind(name,{register,cell:captured,mutable:!constant}); return;
+		}
+		if(!ts.isObjectBindingPattern(name)&&!ts.isArrayBindingPattern(name)) fn.fail(name,'Unsupported binding pattern');
+		for(let index=0;index<name.elements.length;index++) {
+			const item=name.elements[index]; if(ts.isOmittedExpression(item)) continue;
+			let member;
+			if(item.dotDotDotToken) {
+				if(!ts.isArrayBindingPattern(name)) fn.fail(item,'Object rest binding is not implemented');
+				member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
+			} else member=this.get(fn,value,ts.isArrayBindingPattern(name)?fn.loadConstant(index,item):this.key(fn,item.propertyName??item.name,item),item);
+			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item);
+			this.bindPattern(fn,item.name,member,constant,item);
+		}
+	}
+	defaultValue(fn, value, initializer, node) {
+		const result=fn.register(node); fn.emit(OP.MOVE,result,value);
+		const missing=fn.register(node); fn.emit(OP.EQ,missing,value,this.undefined(fn,node));
+		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer)); fn.patch(done); return result;
+	}
+	call(fn, node) {
+		const expression=unwrapValue(node.expression), args=[...node.arguments];
+		if(this.compiler.graph.isNamespaceMember(expression))return;
+		if(ts.isPropertyAccessExpression(expression)&&this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(expression.expression))?.declarations?.some(ts.isSourceFile))return;
+		if(node.questionDotToken&&!ts.isPropertyAccessExpression(expression)) {
+			const callback=fn.expression(expression);return this.optional(fn,callback,node,()=>this.invoke(fn,callback,args,node));
+		}
+		const values=(min,max,defaults=[])=>{
+			if(args.length<min||args.length>max||args.some(ts.isSpreadElement)) fn.fail(node,`Operation expects ${min}..${max} non-spread arguments`);
+			const result=args.map(arg=>fn.expression(arg));
+			while(result.length<max) result.push(defaults[result.length]===undefined?this.undefined(fn,node):fn.loadConstant(defaults[result.length],node));
+			return result;
+		};
+		if(ts.isIdentifier(expression)) {
+			const globals={String:[VALUE.STRING,0,1],Number:[VALUE.NUMBER,0,1],Boolean:[VALUE.TRUTHY,0,1],parseInt:[114,1,2],parseFloat:[115,1,1],isFinite:[112,1,1],isNaN:[113,1,1]};
+			for(const [name,[op,min,max]] of Object.entries(globals)) if(this.global(expression,name)) {
+				const defaults=name==='String'?['']:name==='Number'?[0]:[];
+				const input=values(min,max,defaults);
+				if(name==='isFinite'||name==='isNaN')input[0]=this.op(fn,VALUE.NUMBER,[input[0]],node,false);
+				return this.op(fn,op,input,node,false);
+			}
+		}
+		if(ts.isElementAccessExpression(expression)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))){
+			const reference=this.reference(fn,expression);
+			return reference?this.invoke(fn,reference.get(),args,node,reference.object):this.invoke(fn,fn.expression(expression),args,node);
+		}
+		if(!ts.isPropertyAccessExpression(expression)) return;
+		const receiver=expression.expression,name=expression.name.text,type=this.compiler.checker.getTypeAtLocation(receiver);
+		if(this.compiler.asyncLanguage.isCallable(type)&&['call','apply'].includes(name)) {
+			this.use(fn,node);
+			const callback=fn.expression(receiver),thisArg=args.length?fn.expression(args[0]):this.undefined(fn,node);
+			if(name==='call')return this.invoke(fn,callback,args.slice(1),node,thisArg);
+			if(args.length>2)fn.fail(node,'Function.apply expects a receiver and one argument array');
+			const array=args[1]?fn.expression(args[1]):this.op(fn,VALUE.ARRAY,[],node);
+			return fn.callValues(OP.INVOKE_METHOD_ARRAY,callback,[thisArg,array],node);
+		}
+		if(this.global(receiver,'Math')) {
+			const unary={abs:96,floor:97,ceil:98,round:99,trunc:100,sqrt:103,sign:104,sin:105,cos:106,tan:107,log:108,exp:109,clz32:111};
+			if(name in unary) return this.op(fn,unary[name],values(1,1),node,false);
+			if(name==='min'||name==='max') return this.op(fn,name==='min'?101:102,args.map(arg=>fn.expression(arg)),node,false);
+			if(name==='pow'||name==='imul') return this.op(fn,name==='pow'?VALUE.POW:110,values(2,2),node,false);
+			fn.fail(node,`Math.${name} is not implemented`);
+		}
+		if(this.global(receiver,'Number')&&['isFinite','isNaN','parseInt','parseFloat'].includes(name)) return this.op(fn,{isFinite:112,isNaN:113,parseInt:114,parseFloat:115}[name],values(1,name==='parseInt'?2:1),node,false);
+		if(this.global(receiver,'String')&&name==='fromCharCode') return this.op(fn,79,args.map(arg=>fn.expression(arg)),node,false);
+		if(this.global(receiver,'JSON')&&['parse','stringify'].includes(name)) return this.op(fn,name==='parse'?129:128,values(1,1),node);
+		if(this.global(receiver,'Object')) {
+			const operations={keys:[VALUE.KEYS,1,1],getPrototypeOf:[VALUE.GET_PROTO,1,1],setPrototypeOf:[VALUE.SET_PROTO,2,2],create:[VALUE.OBJECT,1,1],hasOwn:[48,2,2]};
+			if(name==='assign') {if(!args.length)fn.fail(node,'Object.assign requires a target');const all=args.map(arg=>fn.expression(arg));for(const source of all.slice(1))this.copyObject(fn,all[0],source,node);return all[0];}
+			if(operations[name]) {const [op,min,max]=operations[name]; return this.op(fn,op,values(min,max),node);}
+		}
+		if(this.global(receiver,'Array')&&name==='isArray')return this.op(fn,47,values(1,1),node,false);
+		if(this.string(type)) {
+			const operations={charAt:[65,0,1,[0]],charCodeAt:[66,0,1,[0]],slice:[67,0,2,[0]],substring:[68,0,2,[0]],indexOf:[69,1,2,[undefined,0]],includes:[70,1,2,[undefined,0]],startsWith:[71,1,2,[undefined,0]],endsWith:[72,1,2],trim:[73,0,0],toLowerCase:[74,0,0],toUpperCase:[75,0,0],split:[76,0,2],replace:[77,2,2],repeat:[78,1,1]};
+			if(!operations[name]) return;
+			const [op,min,max,defaults]=operations[name], object=fn.expression(receiver);
+			return this.op(fn,op,[object,...values(min,max,defaults)],node,op===76);
+		}
+		if(this.array(type)) {
+			const object=fn.expression(receiver);
+			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
+			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
+			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}
+			if(['push','unshift','concat'].includes(name)) return this.op(fn,{push:VALUE.PUSH,unshift:VALUE.UNSHIFT,concat:VALUE.CONCAT}[name],[object,...args.map(arg=>fn.expression(arg))],node);
+			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length))],node);}
+			fn.fail(node,`Array.${name} is not implemented`);
+		}
+		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
+			const object=fn.expression(receiver), run=()=>{
+				const callback=this.get(fn,object,this.key(fn,expression.name),node);
+				const invoke=()=>this.invoke(fn,callback,args,node,object);
+				return node.questionDotToken?this.optional(fn,callback,node,invoke):invoke();
+			};
+			return expression.questionDotToken?this.optional(fn,object,node,run):run();
+		}
+	}
+}

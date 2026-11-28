@@ -1,0 +1,27 @@
+{
+	"format": "uvm-libraries-v1",
+	"libraries": [
+		{
+			"id": "native-example",
+			"manifest": ".uvm/libraries/native-example/binding.json",
+			"provider": "local",
+			"header": "examples/native-library/library.h",
+			"sources": [
+				"examples/native-library/library.cpp"
+			],
+			"targets": [
+				"esp32s3"
+			],
+			"revision": "0c2894147e1562b7716db418b37ebe2bd0168bb3de428fd20276179e2bdd7265"
+		},
+		{
+			"id": "tft-espi",
+			"manifest": ".uvm/libraries/tft-espi/binding.json",
+			"provider": "arduino",
+			"name": "TFT_eSPI",
+			"version": "2.5.43",
+			"sha256": "277a05b523f839e37309fc4de4dfcf0910d4eb0895b7335d10f4940aaf8e17fc",
+			"dependencies": []
+		}
+	]
+}

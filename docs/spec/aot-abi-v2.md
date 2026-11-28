@@ -117,8 +117,15 @@ Operands are the corresponding verified bytecode operands, widened to 32 bits. U
 | 52 DATE_PARSE | `uvm_aot_date_parse` |
 | 53 DATE_UTC | `uvm_aot_date_utc` |
 | 54 BUFFER_OP | `uvm_aot_buffer_op` |
+| 55 VALUE_OP | `uvm_aot_value_op` |
+| 56 INVOKE_ARRAY | `uvm_aot_invoke_array` |
+| 57 INVOKE_METHOD | `uvm_aot_invoke_method` |
+| 58 INVOKE_METHOD_ARRAY | `uvm_aot_invoke_method_array` |
+| 59 PROMISE_OP | `uvm_aot_promise_op` |
 
 Each export uses a compile-time operation specialization of the same Rust service that the interpreter calls. There is no runtime opcode argument in this ABI. Native-call import indices still resolve through the verified package registry; they are not pointers or global operation IDs. Function invocation and Promise construction can also return THROWN. AWAIT returns SUSPENDED after moving the current frame into the scheduler; fatal failures return TRAP.
+
+[UVM13](package-v13.md) adds ordinary values, receiver/rest-aware invocation, and Promise reactions through these additive exports. Its receiver/rest metadata participates in compiled-program identity. `PROMISE_OP` registers jobs and returns normally; handlers execute later through the attached native function table, with explicit throws rejecting their completion Promise. An invocation's context is never retained by a queued job.
 
 ## Resumable functions
 

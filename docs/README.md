@@ -8,6 +8,8 @@ SilicTS currently compiles a restricted TypeScript/TSX application into a verifi
 
 Use `node tools/silicts.mjs` and `@silicts/*` in new applications. The original `tools/uvm.mjs` CLI and `@uvm/*` SDK imports remain supported aliases. uVM still names the bytecode format/interpreter, with unchanged `.uvm` packages, format versions, native ABI identifiers, Rust crate names, and target/environment configuration.
 
+`tools/silicts.mjs` owns the CLI implementation; `tools/uvm.mjs` imports it as a compatibility wrapper.
+
 For firmware, start with [firmware toolchain setup in the main README](../readme.md#set-up-the-firmware-toolchain). The automatic Windows x64 setup downloads pinned ESP-IDF, Rust, LLVM, and Xtensa tools into the repository cache; the first firmware build uses `--setup` to fetch its dependencies.
 
 First-time renderer setup is `python platforms/lvgl/setup.py`, which fetches and verifies the pinned LVGL source in the repository cache. The simulator remains Rust; Python is only a dependency setup tool.
@@ -20,10 +22,14 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
+| [Writing source libraries](libraries-guide.md) | Runtime objects/arrays, generic functions, source module initialization, standard library subset, and memory policy |
+| [Classes and modern decorators](classes-guide.md) | Instances, inheritance, private members, accessors, decorators, initializer ordering, and compatibility boundaries |
+| [SPI/I2C source libraries](bus-libraries-guide.md) | Reusable opaque bus handles, bounded transfers, TMP102 driver, and simulated replies |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
 | [ESP32-S3 firmware](firmware-guide.md) | ELF and flash image builds, reference wiring, physical GPIO/UART, ST7789 display and USB console |
 | [LVGL renderer](../platforms/lvgl/README.md) | Shared widget rendering, bounded image residency, desktop framebuffer and partial RGB565 output |
 | [Native libraries](native-libraries-guide.md) | Arduino installation, Clang signature discovery, generated wrappers, targets and ownership |
+| [Native binding walkthrough](native-binding-walkthrough.md) | Bind and run the C++ example; generated files, LLVM linking, ABI call flow, and import troubleshooting |
 | [Native-library ABI v1](spec/native-library-abi-v1.md) | Trusted registry, borrowed arguments, copied results, errors and per-mount disposal |
 | [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
@@ -42,6 +48,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
+| [UVM13 values and calls](spec/package-v13.md) | Distinct undefined, objects/arrays, prototypes/classes, receiver/rest calls, Promise reactions, verification, and bounded ownership |
 | [UVM12 package and protocol](spec/package-v12.md) | Peripheral resources, opaque native handles, GPIO edge callbacks and simulation commands |
 | [UVM11 package and protocol](spec/package-v11.md) | Managed binary storage/views and verified buffer operations |
 | [UVM10 package and protocol](spec/package-v10.md) | Resumable functions, closures, Promise jobs, timers, and clock operations |

@@ -200,6 +200,12 @@ impl Machine<'_> {
                 Err(error) => self.trap(error),
             };
         }
+        if OPCODE == 55 {
+            return match self.value_operation(a, b, c) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
         if OPCODE >= 36 {
             return self.async_operation::<OPCODE>(a, b, c);
         }
@@ -222,11 +228,40 @@ impl Machine<'_> {
         let other_bytes = *self.live_strings
             + self.register_strings
             + self.suspended_strings
-            + self.native.asynchronous.storage_bytes();
+            + self.native.asynchronous.storage_bytes()
+            + self.native.values.storage_bytes()
+            + self.native.io.storage_bytes();
         let value = self
             .native
             .buffers
             .operation(operation, &args, other_bytes)?;
+        let value =
+            if self.functions[self.function_id].modern_values && matches!(value, Value::Null) {
+                Value::Undefined
+            } else {
+                value
+            };
+        self.assign(destination, value)
+    }
+
+    fn value_operation(
+        &mut self,
+        destination: usize,
+        operation: usize,
+        window: usize,
+    ) -> Result<()> {
+        let range =
+            arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
+        let args = range
+            .map(|id| register(&self.registers, id))
+            .collect::<Result<Vec<_>>>()?;
+        let other = *self.live_strings
+            + self.register_strings
+            + self.suspended_strings
+            + self.native.asynchronous.storage_bytes()
+            + self.native.buffers.storage_bytes()
+            + self.native.io.storage_bytes();
+        let value = self.native.values.operation(operation, &args, other)?;
         self.assign(destination, value)
     }
 
@@ -256,11 +291,14 @@ impl Machine<'_> {
                 ) {
                     return Err("buffers cannot be stored in state".into());
                 }
-                if matches!(value, Value::Gpio(_) | Value::Peripheral(_)) {
+                if matches!(value, Value::Gpio(_) | Value::Peripheral(_) | Value::Io(_)) {
                     return Err("GPIO handles cannot be stored in state".into());
                 }
                 if matches!(value, Value::Watchdog(_)) {
                     return Err("watchdog handles cannot be stored in state".into());
+                }
+                if matches!(value, Value::Object(_) | Value::Array(_)) {
+                    return Err("objects and arrays cannot be stored in scalar state".into());
                 }
                 if !states[b].same_type(value) {
                     return Err("state assignment changes its scalar type".into());
@@ -403,6 +441,7 @@ impl Machine<'_> {
                 Some(Value::Error(Rc::new(ErrorValue {
                     name: "Error",
                     message: message.clone(),
+                    errors: None,
                 })))
             }
             24 | 25 => {
@@ -561,6 +600,11 @@ impl Machine<'_> {
                 52 => self.perform::<52>(a, b, c),
                 53 => self.perform::<53>(a, b, c),
                 54 => self.perform::<54>(a, b, c),
+                55 => self.perform::<55>(a, b, c),
+                56 => self.perform::<56>(a, b, c),
+                57 => self.perform::<57>(a, b, c),
+                58 => self.perform::<58>(a, b, c),
+                59 => self.perform::<59>(a, b, c),
                 _ => self.trap("invalid opcode"),
             };
             if status == THROWN {
@@ -675,3 +719,4 @@ pub(super) fn execute(
     })
 }
 include!("async_execution.rs");
+include!("promise_execution.rs");

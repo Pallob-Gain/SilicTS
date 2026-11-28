@@ -77,6 +77,7 @@ export class BufferLanguage {
 		return result;
 	}
 	source(fn, node, literalKind = 8) {
+		if(node&&!ts.isArrayLiteralExpression(unwrap(node))&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(node)))fn.fail(node,'Dynamic ordinary array sources for binary buffers are unsupported; use an array literal or a typed array');
 		return node && ts.isArrayLiteralExpression(unwrap(node)) ? this.literal(fn, unwrap(node), literalKind) : this.value(fn, node);
 	}
 	construct(fn, node) {
@@ -90,6 +91,7 @@ export class BufferLanguage {
 			if (kind === 9 || args.length !== 1) fn.fail(node, 'Typed array literals require one constructor argument');
 			return this.literal(fn, unwrap(args[0]), kind);
 		}
+		if(args[0]&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
 		return this.op(fn, 2, [this.constant(fn, kind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
 	}
 	property(fn, node) {
@@ -157,6 +159,7 @@ export class BufferLanguage {
 				if (name === 'of') { this.args(fn, node, 0, 65535); return this.literal(fn, node, staticKind, node.arguments); }
 				const args = this.args(fn, node, 1, 1);
 				if (ts.isArrayLiteralExpression(unwrap(args[0]))) return this.literal(fn, unwrap(args[0]), staticKind);
+				if(this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
 				return this.op(fn, 2, [this.constant(fn, staticKind, node), fn.expression(args[0]), this.constant(fn, null, node), this.constant(fn, null, node)], node);
 			}
 			if (staticKind !== 10) fn.fail(node, `Unsupported ${names[staticKind]}.${name} operation`);

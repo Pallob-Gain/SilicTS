@@ -50,10 +50,46 @@ pub(super) struct Timer {
     pub deadline: Instant,
     pub interval: Option<Duration>,
 }
+#[derive(Debug)]
+pub(super) struct Aggregate {
+    pub kind: usize,
+    pub remaining: usize,
+    pub values: Value,
+    pub completion: Rc<RefCell<Promise>>,
+}
+#[derive(Debug)]
+pub(super) enum ReactionAction {
+    Then {
+        fulfilled: Value,
+        rejected: Value,
+        completion: Rc<RefCell<Promise>>,
+    },
+    Finally {
+        callback: Value,
+        completion: Rc<RefCell<Promise>>,
+    },
+    Preserve {
+        value: Value,
+        rejected: bool,
+        completion: Rc<RefCell<Promise>>,
+    },
+    Collect {
+        group: Rc<RefCell<Aggregate>>,
+        index: usize,
+    },
+}
+#[derive(Debug)]
+pub(super) struct Reaction {
+    pub waiting: Rc<RefCell<Promise>>,
+    pub registered_order: u64,
+    pub ready_order: u64,
+    pub action: ReactionAction,
+}
 #[derive(Default)]
 pub(super) struct Scheduler {
     pub tasks: VecDeque<Task>,
     pub timers: Vec<Timer>,
+    pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
     pub cells: Vec<Weak<RefCell<Value>>>,
     pub closures: Vec<Weak<Callable>>,
@@ -81,6 +117,7 @@ impl Scheduler {
             && self.promises.is_empty()
             && self.cells.is_empty()
             && self.closures.is_empty()
+            && self.reactions.is_empty()
         {
             return 0;
         }
@@ -113,6 +150,38 @@ impl Scheduler {
         for task in &self.tasks {
             for v in task.registers.iter().flatten() {
                 add(v, &mut stack, &mut bytes)
+            }
+        }
+        for reaction in &self.reactions {
+            stack.push(Node::Promise(reaction.waiting.clone()));
+            match &reaction.action {
+                ReactionAction::Then {
+                    fulfilled,
+                    rejected,
+                    completion,
+                } => {
+                    add(fulfilled, &mut stack, &mut bytes);
+                    add(rejected, &mut stack, &mut bytes);
+                    stack.push(Node::Promise(completion.clone()));
+                }
+                ReactionAction::Finally {
+                    callback,
+                    completion,
+                } => {
+                    add(callback, &mut stack, &mut bytes);
+                    stack.push(Node::Promise(completion.clone()));
+                }
+                ReactionAction::Preserve {
+                    value, completion, ..
+                } => {
+                    add(value, &mut stack, &mut bytes);
+                    stack.push(Node::Promise(completion.clone()));
+                }
+                ReactionAction::Collect { group, .. } => {
+                    let group = group.borrow();
+                    add(&group.values, &mut stack, &mut bytes);
+                    stack.push(Node::Promise(group.completion.clone()));
+                }
             }
         }
         while let Some(node) = stack.pop() {
@@ -219,7 +288,7 @@ impl Scheduler {
         Ok(Value::Number(id as f64))
     }
     pub fn ready(&self) -> bool {
-        if self.adoption_job().is_some() {
+        if self.adoption_job().is_some() || self.reaction_job().is_some() {
             return true;
         }
         self.tasks
@@ -228,7 +297,7 @@ impl Scheduler {
             || self.timers.iter().any(|t| t.deadline <= Instant::now())
     }
     pub fn pending(&self) -> bool {
-        if self.adoption_job().is_some() {
+        if self.adoption_job().is_some() || self.reaction_job().is_some() {
             return true;
         }
         !self.timers.is_empty()
@@ -255,6 +324,48 @@ impl Scheduler {
                         Some((i, (promise.order.max(next.order), promise.order)))
                     }
                     _ => None,
+                }
+            })
+            .min_by_key(|(_, key)| *key)
+    }
+    pub fn reaction(
+        &mut self,
+        waiting: Rc<RefCell<Promise>>,
+        action: ReactionAction,
+    ) -> Result<()> {
+        if self.reactions.len() >= MAX_ASYNC {
+            return Err("pending Promise reaction limit exceeded (256)".into());
+        }
+        waiting.borrow_mut().handled = true;
+        let registered_order = self.next_order();
+        let ready_order = if matches!(settlement(&waiting), Settlement::Pending) {
+            0
+        } else {
+            registered_order
+        };
+        self.reactions.push_back(Reaction {
+            waiting,
+            registered_order,
+            ready_order,
+            action,
+        });
+        Ok(())
+    }
+    pub fn reaction_job(&self) -> Option<(usize, (u64, u64))> {
+        self.reactions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, reaction)| {
+                if reaction.ready_order != 0 {
+                    Some((i, (reaction.ready_order, reaction.registered_order)))
+                } else {
+                    let promise = reaction.waiting.borrow();
+                    match promise.state {
+                        Settlement::Fulfilled(_) | Settlement::Rejected(_) => {
+                            Some((i, (promise.order, reaction.registered_order)))
+                        }
+                        _ => None,
+                    }
                 }
             })
             .min_by_key(|(_, key)| *key)
@@ -309,6 +420,7 @@ pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
             Settlement::Rejected(Value::Error(Rc::new(super::ErrorValue {
                 name: "TypeError",
                 message: "Promise cannot resolve to itself".into(),
+                errors: None,
             })))
         } else {
             Settlement::Adopt(next)
@@ -336,6 +448,7 @@ impl Drop for Scheduler {
         }
         self.tasks.clear();
         self.timers.clear();
+        self.reactions.clear();
     }
 }
 
@@ -355,6 +468,59 @@ pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reactions_observe_rejections_immediately_and_use_registration_order() {
+        let mut s = Scheduler::default();
+        let source = s.promise().unwrap();
+        let one = s.promise().unwrap();
+        let two = s.promise().unwrap();
+        let action = |completion| ReactionAction::Then {
+            fulfilled: Value::Undefined,
+            rejected: Value::Undefined,
+            completion,
+        };
+        s.reaction(source.clone(), action(one)).unwrap();
+        s.reaction(source.clone(), action(two)).unwrap();
+        assert!(source.borrow().handled);
+        assert!(s.reaction_job().is_none());
+        settle(&source, Value::Number(7.0), true);
+        assert!(s.rejected().is_none());
+        assert_eq!(s.reaction_job().unwrap().0, 0);
+        let first = s.reactions.remove(0).unwrap();
+        let second = s.reactions.remove(0).unwrap();
+        assert!(first.registered_order < second.registered_order);
+        assert_eq!(first.ready_order, 0);
+        assert_eq!(second.ready_order, 0);
+        let three = s.promise().unwrap();
+        s.reaction(source, action(three)).unwrap();
+        assert!(s.reactions[0].ready_order > second.registered_order);
+    }
+    #[test]
+    fn reaction_limit_bounds_callbacks_even_for_a_never_settled_promise() {
+        let mut s = Scheduler::default();
+        let waiting = s.promise().unwrap();
+        let completion = s.promise().unwrap();
+        for _ in 0..MAX_ASYNC {
+            s.reaction(
+                waiting.clone(),
+                ReactionAction::Finally {
+                    callback: Value::Undefined,
+                    completion: completion.clone(),
+                },
+            )
+            .unwrap();
+        }
+        assert!(s
+            .reaction(
+                waiting,
+                ReactionAction::Finally {
+                    callback: Value::Undefined,
+                    completion
+                }
+            )
+            .unwrap_err()
+            .contains("limit"));
+    }
     #[test]
     fn settled_promises_are_reclaimed_but_unhandled_rejections_are_retained() {
         let mut s = Scheduler::default();

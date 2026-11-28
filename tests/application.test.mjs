@@ -22,7 +22,7 @@ function execute(file, commands = [], args = []) {
 	assert.equal(result.error, undefined);
 	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
 }
-function cli(args, env = {}) { return spawnSync(process.execPath, ['tools/uvm.mjs', ...args, '--runtime', runtime], { cwd: root, encoding: 'utf8', timeout: 10000, env: { ...process.env, ...env } }); }
+function cli(args, env = {}) { return spawnSync(process.execPath, ['tools/silicts.mjs', ...args, '--runtime', runtime], { cwd: root, encoding: 'utf8', timeout: 10000, env: { ...process.env, ...env } }); }
 
 test('main.ts counter carries reference wiring and executes imported UI bytecode', () => {
 	const path = save(compileFile(join(root, 'examples/counter/main.ts'), { target }));

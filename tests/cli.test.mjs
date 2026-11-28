@@ -37,7 +37,7 @@ test("preview options reject invalid values before accessing a package or launch
 		[["--serial", "UART1=COM11:COM12", "--serial", "UART2=COM13:COM11"], /COM port can connect to only one UART/],
 		[["--headless", "--serial", "UART1=COM11"], /--serial requires the graphical simulator/],
 	]) {
-		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "run", "missing-package.uvm", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
+		const result = spawnSync(process.execPath, ["tools/silicts.mjs", "run", "missing-package.uvm", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, message);
 		assert.doesNotMatch(result.stderr, /ENOENT/);
@@ -46,12 +46,12 @@ test("preview options reject invalid values before accessing a package or launch
 
 test("native serial mappings parse without an implicit TCP selection", () => {
 	for (const mapping of ["UART1=auto", "uart1=PTY", "UART1=COM11:COM12", "UART1=COM11", "UART1=tcp:0"]) {
-		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "run", "missing-package.uvm", "--serial", mapping], { cwd: root, encoding: "utf8", timeout: 5000 });
+		const result = spawnSync(process.execPath, ["tools/silicts.mjs", "run", "missing-package.uvm", "--serial", mapping], { cwd: root, encoding: "utf8", timeout: 5000 });
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, /ENOENT/);
 		assert.doesNotMatch(result.stderr, /Serial mapping must/);
 	}
-	const help = spawnSync(process.execPath, ["tools/uvm.mjs", "--help"], { cwd: root, encoding: "utf8", timeout: 5000 });
+	const help = spawnSync(process.execPath, ["tools/silicts.mjs", "--help"], { cwd: root, encoding: "utf8", timeout: 5000 });
 	assert.equal(help.status, 0);
 	assert.match(help.stdout, /default to native OS serial/);
 	assert.match(help.stdout, /TCP is opt-in/);
@@ -60,7 +60,7 @@ test("native serial mappings parse without an implicit TCP selection", () => {
 
 test("hardware and display options belong to run, not application compilation", () => {
 	for (const options of [["--hardware", "desktop"], ["--display", "320x240"], ["--gui"], ["--serial", "UART1=COM11"], ["--simulator", "native-host"], ["--asset-cache-mib", "4"]]) {
-		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "build", "missing-source.tsx", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
+		const result = spawnSync(process.execPath, ["tools/silicts.mjs", "build", "missing-source.tsx", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, /Simulator options cannot be used with build/);
 	}
@@ -75,7 +75,7 @@ test("GUI mode is explicit and cannot be combined with headless execution or ins
 		[["inspect", "missing-package.uvm", "--asset-cache-mib", "4"], /inspect accepts only/],
 		[["run", "missing-package.uvm", "--headless", "--simulator", "native-host"], /--simulator requires the graphical simulator/],
 	]) {
-		const result = spawnSync(process.execPath, ["tools/uvm.mjs", ...args], { cwd: root, encoding: "utf8", timeout: 5000 });
+		const result = spawnSync(process.execPath, ["tools/silicts.mjs", ...args], { cwd: root, encoding: "utf8", timeout: 5000 });
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, message);
 		assert.doesNotMatch(result.stderr, /ENOENT/);
@@ -91,11 +91,11 @@ test("GUI launch uses the native simulator override and forwards options without
 		const native = nativeSimulatorStub(temporary);
 		const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target"), "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
 		const env = { ...process.env, UVM_PYTHON: join(temporary, "python-does-not-exist"), UVM_SIMULATOR: join(temporary, "wrong-simulator") };
-		const explicit = spawnSync(process.execPath, ["tools/uvm.mjs", "run", file, "--runtime", runtime, "--simulator", native,
+		const explicit = spawnSync(process.execPath, ["tools/silicts.mjs", "run", file, "--runtime", runtime, "--simulator", native,
 			"--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"], { cwd: root, env, encoding: "utf8", timeout: 10000 });
 		assert.equal(explicit.status, 0, explicit.stderr);
 		assert.deepEqual(explicit.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file, "--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"]);
-		const automatic = spawnSync(process.execPath, ["tools/uvm.mjs", "run", file, "--runtime", runtime],
+		const automatic = spawnSync(process.execPath, ["tools/silicts.mjs", "run", file, "--runtime", runtime],
 			{ cwd: root, env: { ...env, UVM_SIMULATOR: native }, encoding: "utf8", timeout: 10000 });
 		assert.equal(automatic.status, 0, automatic.stderr);
 		assert.deepEqual(automatic.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file]);

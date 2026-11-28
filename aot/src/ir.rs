@@ -89,6 +89,9 @@ pub struct Function {
     pub arity: usize,
     pub captures: usize,
     pub is_async: bool,
+    pub receives_this: bool,
+    pub rest_index: Option<usize>,
+    pub modern_values: bool,
     pub blocks: Vec<Block>,
 }
 
@@ -164,7 +167,7 @@ impl Program {
                             arguments: c,
                         }
                     }
-                    0..=54 => Operation::Value { opcode, a, b, c },
+                    0..=59 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -197,6 +200,9 @@ impl Program {
                 arity: function.arity,
                 captures: function.captures,
                 is_async: function.is_async,
+                receives_this: function.receives_this,
+                rest_index: function.rest_index,
+                modern_values: function.modern_values,
                 blocks,
             });
         }
@@ -232,6 +238,16 @@ impl Program {
             {
                 return Err("invalid AOT function parameter metadata".into());
             }
+            let leading = function.captures + usize::from(function.receives_this);
+            if leading > function.arity
+                || function
+                    .rest_index
+                    .is_some_and(|rest| rest < leading || rest + 1 != function.arity)
+                || (!function.modern_values
+                    && (function.receives_this || function.rest_index.is_some()))
+            {
+                return Err("invalid AOT receiver or rest parameter metadata".into());
+            }
             if function.blocks.is_empty() || function.blocks.len() > 65536 {
                 return Err("invalid AOT function instruction count".into());
             }
@@ -261,7 +277,7 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=54) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=59) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
@@ -326,6 +342,40 @@ impl Program {
                                 return Err("invalid AOT buffer operation or argument count".into());
                             }
                         }
+                        if opcode == 55 {
+                            let count = argument_window(c, function.registers)?;
+                            if !function.modern_values
+                                || !uvm_runtime::valid_value_operation(b, count)
+                            {
+                                return Err(
+                                    "invalid AOT ordinary value operation or argument count".into(),
+                                );
+                            }
+                        }
+                        if matches!(opcode, 56..=58) {
+                            if !function.modern_values {
+                                return Err("library calls require UVM13".into());
+                            }
+                            register(b)?;
+                            if opcode == 56 {
+                                register(c)?;
+                            } else {
+                                let count = argument_window(c, function.registers)?;
+                                if (opcode == 57 && count == 0) || (opcode == 58 && count != 2) {
+                                    return Err("invalid AOT method argument window".into());
+                                }
+                            }
+                        }
+                        if opcode == 59 {
+                            let count = argument_window(c, function.registers)?;
+                            if !function.modern_values
+                                || !uvm_runtime::valid_promise_operation(b, count)
+                            {
+                                return Err(
+                                    "invalid AOT Promise operation or argument count".into()
+                                );
+                            }
+                        }
                     }
                     Operation::Jump {
                         target: destination,
@@ -379,7 +429,7 @@ impl Program {
                             operation,
                             Operation::Call { .. }
                                 | Operation::Value {
-                                    opcode: 40..=43,
+                                    opcode: 40..=43 | 56..=58,
                                     ..
                                 }
                         ) {

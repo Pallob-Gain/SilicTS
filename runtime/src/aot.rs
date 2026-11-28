@@ -43,6 +43,9 @@ pub struct Function {
     pub arity: usize,
     pub captures: usize,
     pub is_async: bool,
+    pub receives_this: bool,
+    pub rest_index: Option<usize>,
+    pub modern_values: bool,
     pub name: String,
     pub registers: usize,
     pub code: Vec<Instruction>,
@@ -107,6 +110,9 @@ impl Package {
                     arity: function.arity,
                     captures: function.captures,
                     is_async: function.is_async,
+                    receives_this: function.receives_this,
+                    rest_index: function.rest_index,
+                    modern_values: function.modern_values,
                     name: function.name.clone(),
                     registers: function.registers,
                     code: function
@@ -157,6 +163,7 @@ fn fingerprint(package: &Package) -> u64 {
         fn value(&mut self, value: &super::Value) {
             match value {
                 super::Value::Null => self.number(0),
+                super::Value::Undefined => self.number(4),
                 super::Value::Number(number) => {
                     self.number(1);
                     self.bytes(&number.to_bits().to_le_bytes());
@@ -190,6 +197,11 @@ fn fingerprint(package: &Package) -> u64 {
         hash.number(function.arity);
         hash.number(function.captures);
         hash.number(usize::from(function.is_async));
+        if function.modern_values {
+            hash.number(13);
+            hash.number(usize::from(function.receives_this));
+            hash.number(function.rest_index.unwrap_or(255));
+        }
         hash.number(function.registers);
         hash.number(function.code.len());
         for instruction in &function.code {
@@ -367,3 +379,8 @@ operation!(uvm_aot_date_get, 51);
 operation!(uvm_aot_date_parse, 52);
 operation!(uvm_aot_date_utc, 53);
 operation!(uvm_aot_buffer_op, 54);
+operation!(uvm_aot_value_op, 55);
+operation!(uvm_aot_invoke_array, 56);
+operation!(uvm_aot_invoke_method, 57);
+operation!(uvm_aot_invoke_method_array, 58);
+operation!(uvm_aot_promise_op, 59);

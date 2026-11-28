@@ -13,7 +13,7 @@ fn main() {
         ("UVM_FIRMWARE_APP", "app.rs"),
         ("UVM_FIRMWARE_ASSETS", "assets.rs"),
     ] {
-        let input = env::var_os(key).expect("build with node tools/uvm.mjs firmware");
+        let input = env::var_os(key).expect("build with node tools/silicts.mjs firmware");
         println!("cargo:rerun-if-changed={}", PathBuf::from(&input).display());
         fs::copy(input, out.join(name)).expect("copy generated firmware source");
     }

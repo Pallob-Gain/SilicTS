@@ -19,16 +19,16 @@ Evidence: [module analysis](../compiler/modules.mjs), [compiler checks and lower
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Type annotations, interfaces, type aliases, unions | Implemented | Checked by TypeScript and erased; the resulting runtime values must still be supported. |
-| Generic type aliases, conditional/mapped types, type queries | Implemented | Type-only use can be checked and erased. This does not add generic runtime functions or runtime `typeof`. |
+| Generic type aliases, conditional/mapped types, type queries | Implemented | Type-only use is checked and erased; resulting runtime operations must be supported. |
 | Named type-only imports and exports | Implemented | Erased after type checking. |
-| `let` and `const` declarations | Implemented | Simple names with initializers; supported lexical scope and captures. Imported runtime constants must be inert configuration or supported static function tables. |
-| `var` and destructuring declarations | Not implemented | Includes object and array destructuring. |
-| Type assertions: `value as Type` | Not implemented | Not erased by the current expression lowering. |
-| `satisfies` and non-null assertions (`value!`) | Not implemented | Distinct from supported Boolean negation (`!value`). |
+| `let` and `const` declarations | Implemented | Lexical scope, shared captures, and supported imported module initialization. |
+| Object/array destructuring | Partial | Binding patterns, nested bindings, defaults, and array rest; object rest and destructuring assignment are not implemented. |
+| `var` declarations | Not implemented | Use lexical `let`/`const`. |
+| Type assertions, `satisfies`, non-null assertions | Implemented | Checked and erased; assertions do not validate runtime values or create native capabilities. |
 | `enum`, `const enum`, runtime `namespace` | Not implemented | Declarations that require these lowering rules are rejected. |
-| User-defined classes and custom instances | Not implemented | Includes inheritance, constructors, accessors, private fields, and decorators. Built-in constructors listed below are separate supported cases. |
-| `any` runtime values | Not implemented | `any` cannot bypass the supported-value checks. |
-| `unknown` values | Partial | Supported catch values and applicable narrowing; not arbitrary unknown objects. |
+| User-defined classes and custom instances | Implemented | Constructors, fields, parameter properties, methods, inheritance/overrides, `super`, static members/blocks, getters/setters, and branded private members; see [class guide](classes-guide.md). Built-in subclassing is separate unfinished work. |
+| Modern decorators and auto-accessors | Partial | Class/member decorators, replacements, initializers, and public/private accessors. No legacy decorators, parameter decorators, Symbol metadata, or emitted type metadata. See [Node comparisons](../tests/class-libraries.test.mjs). |
+| `any` / `unknown` runtime values | Partial | Supported values can cross generic/dynamic boundaries, including JSON and decorator helpers. This does not implement arbitrary JavaScript operations or bypass native-handle checks. |
 
 ## Functions and control flow
 
@@ -39,9 +39,9 @@ Evidence: [module guide](modules-guide.md), [async guide](async-guide.md), [loop
 | Named functions, calls, returns, recursion | Implemented | Supported argument/result types; bounded call depth and register storage. |
 | Arrow functions, function expressions, lexical closures | Implemented | Supported UVM10 contexts; captured variables use shared cells. Static UI/UART roots retain their documented startup-capture restrictions. |
 | Nested named function declarations | Not implemented | Use a supported local arrow or function expression. |
-| Generic functions and overload declarations | Not implemented | Generic type aliases are a separate implemented type-only feature. |
-| Default, optional, rest, or destructured parameters | Not implemented | Function parameters must be simple required names. |
-| `if` / `else`, conditional expressions (`condition ? a : b`) | Implemented | Boolean conditions; declared static resource handles have a special truthiness rule. |
+| Generic functions and overload declarations | Implemented | Type parameters erase; reachable implementations compile once with supported runtime operations. |
+| Default, optional, rest, or destructured parameters | Partial | Supported binding patterns and array rest; object rest remains unsupported. See [source-library tests](../tests/library.test.mjs). |
+| `if` / `else`, conditional expressions (`condition ? a : b`) | Implemented | JavaScript truthiness, including objects and empty/non-empty strings. |
 | Classic `for` and `while` | Implemented | Unlabelled `break`/`continue`, lexical loop variables, and applicable `finally` cleanup. There is no default instruction cap; explicit budgets remain available. |
 | `switch` and `do...while` | Not implemented | No lowering for these statements. |
 | `for...of`, `for...in`, iterators | Not implemented | Includes async iteration. Use indexed loops with supported binary collections. |
@@ -55,19 +55,19 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Numbers, strings, booleans, `null` | Implemented | Numbers use f64. String/number formatting is not complete ECMAScript conformance. |
-| `undefined` | Partial | Accepted in supported contexts but currently represented internally as null; it is not a distinct fully conforming JavaScript value. |
+| `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |
-| Boolean `!`, `&&`, `\|\|` | Implemented | Boolean operands; no general JavaScript truthiness or operand-returning coercion behavior. |
-| Bitwise operators and shifts | Not implemented | `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, and corresponding assignments. |
-| Exponentiation, loose equality, nullish coalescing | Not implemented | `**`, `==`/`!=`, `??`, and associated assignment forms. |
-| Optional chaining | Not implemented | Optional property access, indexing, and calls. |
-| Runtime `typeof` and general `instanceof` | Not implemented | `instanceof Error` is implemented. TypeScript type queries are a separate type-only case. |
-| Static configuration objects and function tables | Implemented | Inert compile-time data and named function lookup; not general mutable runtime objects. |
-| General runtime objects, ordinary arrays/tuples | Not implemented | Includes arbitrary property mutation and ordinary array methods such as `push`, `map`, `filter`, and `reduce`. |
+| Boolean `!`, `&&`, `\|\|`, nullish `??` | Implemented | Truthiness, operand-returning short circuit, and logical/nullish assignments. |
+| Bitwise operators, shifts, exponentiation | Implemented | `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, `**`, and compound assignments. Bitwise conversion uses JavaScript 32-bit rules. |
+| Loose equality | Not implemented | `==`/`!=`; use strict equality. |
+| Optional chaining | Partial | Supported object property/index/call chains skip unevaluated keys/arguments. Opaque hardware native calls retain stricter direct-call rules. |
+| Runtime `typeof` and `instanceof` | Partial | Supported values and user classes; Error/AggregateError checks. No custom Symbol.hasInstance or arbitrary host constructors. |
+| Static configuration objects and function tables | Implemented | Build-time resource configuration and supported function lookup. |
+| Runtime objects and ordinary arrays/tuples | Partial | Mutable records, keys/prototypes, methods/accessors, indexed arrays, sparse slots, common edits/searches, and map/filter/reduce/forEach/some/every/find/findIndex. No complete reflection, sorting, iterators, or arbitrary named array properties. See [library guide](libraries-guide.md). |
 | `Map`, `Set`, `Symbol`, `BigInt`, `RegExp` | Not implemented | These runtime values and their general APIs are unavailable. |
-| General `Math`, `JSON`, and string APIs | Not implemented | Examples: `Math.abs`, `JSON.stringify`, `String(value)`, string `.length`, and `.toLowerCase()`. Supported Buffer text APIs are separate. |
-| General spread syntax | Not implemented | Object/array spreads, spread calls, and JSX spread props. |
+| `Math`, `JSON`, and string APIs | Partial | Core arithmetic/conversion, UTF-16 string indexing and common methods, plain-data JSON parse/stringify. No JSON callbacks/custom serialization, regex string overloads, or complete standard library. See [exact API list](libraries-guide.md#standard-library-subset). |
+| Spread syntax | Partial | Ordinary object/array literals and source-function calls; no JSX spread props or general iterator-based spreading. |
 
 ## Modules and ecosystem
 
@@ -75,11 +75,11 @@ Evidence: [module guide](modules-guide.md), [native library guide](native-librar
 
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
-| Local `.ts`/`.tsx` named imports and re-exports | Implemented | Aliases and reachable helper linking; imported modules contain inert declarations. |
+| Local source imports and re-exports | Implemented | Supported `.ts`/`.tsx`/`.js`/`.mjs` implementations, aliases, and reachable function linking. |
 | Canonical and legacy SDK namespaces | Implemented | `@silicts/*` and `@uvm/*` share trusted declarations; generated library scopes are `@silicts-libs/*` and `@uvm-libs/*`. |
-| Ordinary default imports/exports and namespace runtime imports | Not implemented | Relative PNG default imports are an implemented asset-specific exception. |
+| Ordinary default imports/exports and namespace imports | Partial | Source exports and statically resolved namespace members; not complete dynamic module namespace reflection. PNG default imports remain supported. |
 | Dynamic imports, CommonJS `require`, import cycles | Not implemented | Modules are resolved statically. |
-| Imported top-level runtime effects | Not implemented | Application entry startup is supported; imported modules do not run arbitrary initialization code. |
+| Imported top-level runtime effects | Implemented | Supported module initialization runs once in dependency order. Resource setup remains entry-level. |
 | Arbitrary npm, Node.js, or browser APIs | Not implemented | No general Node or DOM environment. Adapt source to supported operations or provide explicit native bindings. |
 | Existing C/C++ libraries | Partial | Trusted, generated bindings support selected signatures and targets. This does not automatically support every library API or JavaScript package. |
 
@@ -92,8 +92,8 @@ Evidence: [async guide](async-guide.md), [async tests](../tests/async.test.mjs),
 | Async functions, `await`, top-level `await` | Implemented | Includes supported closures and suspension/resumption in both interpreter and AOT. |
 | `try` / `catch` / `finally` across `await` | Implemented | Explicit application throws/rejections follow the supported exception rules. |
 | Promise executors, `Promise.resolve`, `Promise.reject` | Implemented | Supported settlement and awaiting; bounded tasks and Promise jobs. |
-| Promise `.then`, `.catch`, `.finally` | Not implemented | Use `await` with language-level `try`/`catch`/`finally`. |
-| Promise combinators and arbitrary thenables | Not implemented | Includes `all`, `race`, `allSettled`, and `any`. |
+| Promise `.then`, `.catch`, `.finally` | Implemented | Queued reactions, Promise result adoption, explicit throw propagation, and finalizer settlement; shared interpreter/AOT scheduler. |
+| Promise combinators | Partial | `all`, `race`, `allSettled`, `any` on ordinary arrays; `any` exposes AggregateError name/message/errors. Arbitrary iterables and thenable objects are unsupported. |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | Implemented | Function callback plus optional delay; capture arguments in a closure. Overdue intervals coalesce. |
 | Timer string handlers and extra callback arguments | Not implemented | For example, `setTimeout(fn, delay, arg)`. |
 | Date timestamps, ISO strings, UTC operations | Partial | `Date.now`, `parse`, `UTC`, supported constructors, timestamp/ISO methods, and UTC getters. See the guide for exact accepted forms. |
@@ -108,7 +108,7 @@ Evidence: [buffer guide and exact API list](buffer-guide.md), [buffer tests](../
 | --- | --- | --- |
 | Fixed `ArrayBuffer`, nine numeric typed arrays, `DataView` | Partial | Constructors, indexing, shared views, copying, and documented methods. Not the entire ECMAScript API. |
 | Mutable `Buffer` | Partial | Allocation, text encodings, numeric fields, copying, comparison, and documented edits. Not the complete Node Buffer API. |
-| Numeric array literals for supported binary constructors/helpers | Implemented | These special inputs do not provide ordinary runtime arrays. |
+| Numeric array literals for supported binary constructors/helpers | Implemented | Static binary-constructor inputs; ordinary runtime arrays are also supported separately. Dynamic array-to-binary conversion remains restricted. |
 | Typed-array iterators, callback methods, sorting | Not implemented | Includes `map`, `filter`, `reduce`, `sort`, and mapping callbacks to `from`. |
 | Shared/resizable/detached storage and BigInt views | Not implemented | No `SharedArrayBuffer`, Atomics-based shared memory, or BigInt typed arrays. |
 | Unsafe allocation, pooling, arbitrary ArrayLike inputs | Not implemented | No buffer subclasses or general collection coercions. |
@@ -120,7 +120,7 @@ Evidence: [error guide](error-handling.md), [component composition](modules-guid
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Explicit throws, catches, rethrows, `finally` | Implemented | Includes cross-function propagation and finalizer ordering for supported completions. |
-| Error objects | Partial | `new Error`, read-only `name`/`message`, identity, and `instanceof Error`. No causes, stacks, mutation, or subclasses. |
+| Error objects | Partial | `new Error`, read-only name/message, identity, and checks; Promise.any exposes AggregateError errors. No arbitrary built-in error constructors, causes, stacks, mutation, or subclasses. |
 | Catching fatal runtime traps | Not implemented | Current policy deliberately bypasses application `catch/finally` for resource limits and fatal driver/runtime failures; host cleanup still runs. |
 | `console.log` and `console.error` | Partial | Supported values and bounded structured logs. No format placeholders, general object inspection, or other console methods. |
 | Retained View/Text/Button/Image/Progress trees | Implemented | Supported static layout, scalar state, event handlers, and documented reactive bindings. |
@@ -141,7 +141,8 @@ Implementation status does not establish physical board performance or electrica
 | ESP32-S3 reference firmware and upload tooling | Implemented | Experimental reference profile, firmware artifacts, and explicit upload; [firmware guide](firmware-guide.md). Hardware validation is a separate step. |
 | GPIO, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT | Partial | Documented bounded APIs; GPIO callbacks are synchronous. See [GPIO workbench](gpios-guide.md). |
 | UART and desktop serial transports | Partial | `onData` buffers, transmit APIs, POSIX PTYs, explicit Windows COM pairs; Windows COM creation needs a compatible provider. See [serial guide](serial-guide.md). |
-| SPI/I2C application transfers and dynamic resource creation | Not implemented | Static wiring and supported display/native-library integrations exist; general SDK transfers and runtime resource factories do not. |
+| SPI/I2C application transfers | Implemented | Bounded SPI transfer and I2C write/read/writeRead with reusable opaque handles, native ESP-IDF adapters, and queued simulation replies. Physical wiring/timing remains separately validated; see [bus guide](bus-libraries-guide.md). |
+| Dynamic hardware resource creation | Not implemented | Configure resources in the entry; pass existing supported GPIO/bus/UART handles to source libraries. |
 | Embedded/external assets with lazy loading | Partial | Supported PNG input, compiled pixels, and bounded caching; SVG/JPEG, fonts, audio, and general application file APIs are unavailable. See [asset guide](assets-guide.md). |
 | Cooperative yielding and watchdog control | Implemented | `scheduler.yield()` and documented watchdog ownership; [system guide](system-guide.md). |
 
@@ -150,10 +151,11 @@ Implementation status does not establish physical board performance or electrica
 These are current restrictions, not missing syntax:
 
 - Functions have at most 32 parameters/captures combined and 32 active call frames. Timers, Promises, callback values, captured cells, and suspended tasks each have documented limits; see [async limits](async-guide.md#implemented-language-subset).
-- One binary backing allocation is capped at 1 MiB; combined managed payload is capped at 4 MiB. These limits do not guarantee that a board has that much free memory.
+- One binary backing allocation is capped at 1 MiB; combined managed payload is capped at 4 MiB. Ordinary containers are capped at 1,024 live values and arrays at 65,536 elements. These limits do not guarantee that a board has that much free memory.
+- Reference counting reclaims acyclic storage. Unreachable object/closure cycles remain charged until reset/disposal/panic; tracing garbage collection remains unfinished.
 - Hardware setup and UART/GPIO callback registration are static entry-level operations. They cannot be moved into arbitrary runtime helper calls or used to detect physical device presence.
 - Reactive bindings reject side effects, mutable binary-memory operations, async scheduling, and clock reads, including effects hidden in helper calls.
-- `undefined`, implicit coercion, formatting, and fatal-error handling have the compatibility differences described above. Passing a TypeScript check alone is insufficient.
+- Implicit coercion, formatting, reflection, and fatal-error handling have the compatibility differences described above. Passing a TypeScript check alone is insufficient. [UVM13](spec/package-v13.md) documents the shared value and call contract.
 
 ## Keeping this tracker current
 

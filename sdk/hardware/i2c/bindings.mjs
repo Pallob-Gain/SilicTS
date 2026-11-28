@@ -14,5 +14,17 @@ export const RESOURCE_BINDINGS = Object.freeze([
 	{
 		source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'open',
 		collection: 'buses', handleKind: 'bus', handle: { kind: 'i2c' }, configure: configureI2c,
+		materialize: { native: { id: 'uvm.i2c.handle', version: 1, minimumVersion: 13 } },
 	},
 ]);
+
+export const NATIVE_BINDINGS = Object.freeze([
+	['write', ['number', 'buffer'], 'boolean'],
+	['read', ['number', 'number'], 'SerialBuffer|null'],
+	['writeRead', ['number', 'buffer', 'number'], 'SerialBuffer|null'],
+].map(([member, parameters, result]) => ({
+	source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: member,
+	id: `uvm.i2c.${member}`, version: 1, minimumVersion: 13, effect: 'hardware',
+	parameters: ['i2c', ...parameters], result,
+	methods: [{ source: fileURLToPath(new URL('../types.ts', import.meta.url)), type: 'I2cBus', member }],
+})));

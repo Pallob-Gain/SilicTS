@@ -18,7 +18,17 @@ export function configureUart(value) {
 }
 
 export const RESOURCE_BINDINGS = Object.freeze([
-	{ source: source('./native.d.ts'), export: 'open', collection: 'uarts', handleKind: 'uart', handle: {}, configure: configureUart },
+	{ source: source('./native.d.ts'), export: 'open', collection: 'uarts', handleKind: 'uart', handle: {}, configure: configureUart,
+		materialize: { native: { id: 'uvm.uart.handle', version: 1, minimumVersion: 13 } } },
+]);
+
+export const NATIVE_BINDINGS = Object.freeze([
+	{ source: source('./native.d.ts'), export: 'read', id: 'uvm.uart.read', version: 1, minimumVersion: 13,
+		parameters: ['uart'], result: 'number|null', effect: 'hardware',
+		methods: [{ source: types, type: 'Uart', member: 'read' }] },
+	{ source: source('./native.d.ts'), export: 'write', id: 'uvm.uart.write', version: 1, minimumVersion: 13,
+		parameters: ['uart', ['number', 'string', 'buffer']], result: 'void', effect: 'hardware',
+		methods: [{ source: types, type: 'Uart', member: 'write' }] },
 ]);
 
 export const STATIC_METHOD_BINDINGS = Object.freeze([

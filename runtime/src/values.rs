@@ -1,0 +1,1904 @@
+// SilicTS bounded ordinary values and shared library operations. No project license selected.
+use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+const MAX_CONTAINERS: usize = 1024;
+const MAX_ITEMS: usize = 65536;
+const MAX_PROTOTYPES: usize = 64;
+const VALUE_BYTES: usize = std::mem::size_of::<Value>();
+
+#[derive(Clone, Debug)]
+pub(super) struct Property {
+    pub key: String,
+    pub value: Value,
+    pub getter: Value,
+    pub setter: Value,
+    pub accessor: bool,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+impl Property {
+    fn data(key: String, value: Value) -> Self {
+        Self {
+            key,
+            value,
+            getter: Value::Undefined,
+            setter: Value::Undefined,
+            accessor: false,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.key.len()
+            + 3 * VALUE_BYTES
+            + self.value.string_bytes()
+            + self.getter.string_bytes()
+            + self.setter.string_bytes()
+    }
+}
+#[derive(Debug, Default)]
+pub(super) struct Object {
+    pub properties: Vec<Property>,
+    pub prototype: Option<Rc<RefCell<Object>>>,
+    pub constructor: Option<Value>,
+    pub private: Vec<(Rc<RefCell<Object>>, Value)>,
+}
+#[derive(Debug, Default)]
+pub(super) struct Array {
+    pub items: Vec<Option<Value>>,
+}
+#[derive(Default)]
+pub(super) struct Registry {
+    objects: Vec<Weak<RefCell<Object>>>,
+    arrays: Vec<Weak<RefCell<Array>>>,
+}
+
+pub fn valid_value_operation(op: usize, count: usize) -> bool {
+    match op {
+        0
+        | 4
+        | 7
+        | 8
+        | 15
+        | 21
+        | 27..=29
+        | 32..=36
+        | 40
+        | 47
+        | 64
+        | 73..=75
+        | 96..=100
+        | 103..=109
+        | 111..=113
+        | 115
+        | 128..=129 => count == 1,
+        1
+        | 3
+        | 14
+        | 18
+        | 19
+        | 22
+        | 23
+        | 25
+        | 31
+        | 37..=39
+        | 41..=44
+        | 46
+        | 48
+        | 65
+        | 66
+        | 78
+        | 110
+        | 114 => count == 2,
+        2 | 10 | 12..=13 | 26 | 30 | 45 | 67..=72 | 76 | 77 => count == 3,
+        20 => count == 4 || count == 6,
+        24 => count == 6,
+        5 | 79 | 101 | 102 => count <= 32,
+        6 | 9 | 16 | 17 => (1..=32).contains(&count),
+        11 => (3..=32).contains(&count),
+        _ => false,
+    }
+}
+
+pub(super) fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Undefined | Value::Null => false,
+        Value::Bool(v) => *v,
+        Value::Number(v) => *v != 0.0 && !v.is_nan(),
+        Value::String(v) => !v.is_empty(),
+        _ => true,
+    }
+}
+fn string(value: &Value) -> Result<&str> {
+    if let Value::String(value) = value {
+        Ok(value)
+    } else {
+        Err("expected a string".into())
+    }
+}
+fn number(value: &Value) -> Result<f64> {
+    Ok(match value {
+        Value::Number(v) => *v,
+        Value::Undefined => f64::NAN,
+        Value::Null => 0.0,
+        Value::Bool(v) => f64::from(*v),
+        Value::String(v) => {
+            let v = v.trim();
+            if v.is_empty() {
+                0.0
+            } else if v == "Infinity" || v == "+Infinity" {
+                f64::INFINITY
+            } else if v == "-Infinity" {
+                f64::NEG_INFINITY
+            } else if let Some(v) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                radix_number(v, 16)
+            } else if let Some(v) = v.strip_prefix("0b").or_else(|| v.strip_prefix("0B")) {
+                radix_number(v, 2)
+            } else if let Some(v) = v.strip_prefix("0o").or_else(|| v.strip_prefix("0O")) {
+                radix_number(v, 8)
+            } else {
+                if v.chars()
+                    .any(|c| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+                {
+                    f64::NAN
+                } else {
+                    v.parse().unwrap_or(f64::NAN)
+                }
+            }
+        }
+        _ => return Err("numeric conversion of objects is unsupported".into()),
+    })
+}
+fn integer(value: &Value) -> Result<f64> {
+    let n = number(value)?;
+    Ok(if n.is_nan() || n == 0.0 {
+        0.0
+    } else {
+        n.trunc()
+    })
+}
+fn radix_number(text: &str, radix: u32) -> f64 {
+    if text.is_empty() {
+        return f64::NAN;
+    }
+    let mut value = 0.0;
+    for ch in text.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            return f64::NAN;
+        };
+        value = value * radix as f64 + digit as f64;
+    }
+    value
+}
+fn uint32(value: &Value) -> Result<u32> {
+    let n = number(value)?;
+    Ok(if !n.is_finite() || n == 0.0 {
+        0
+    } else {
+        n.trunc().rem_euclid(4294967296.0) as u32
+    })
+}
+fn key(value: &Value) -> Result<String> {
+    match value {
+        Value::String(v) => Ok(v.clone()),
+        Value::Number(_) => Ok(value.display()),
+        _ => Err("property keys require strings or numbers".into()),
+    }
+}
+fn array(value: &Value) -> Result<&Rc<RefCell<Array>>> {
+    if let Value::Array(v) = value {
+        Ok(v)
+    } else {
+        Err("operation requires an ordinary array".into())
+    }
+}
+fn object(value: &Value) -> Result<&Rc<RefCell<Object>>> {
+    if let Value::Object(v) = value {
+        Ok(v)
+    } else {
+        Err("operation requires an object".into())
+    }
+}
+fn array_index(key: &str) -> Option<usize> {
+    let n = key.parse::<usize>().ok()?;
+    (n.to_string() == key && n < u32::MAX as usize).then_some(n)
+}
+fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
+    if matches!(value, Value::Undefined) {
+        return Ok(default);
+    }
+    let n = integer(value)?;
+    Ok(if n < 0.0 {
+        (len as f64 + n).max(0.0) as usize
+    } else {
+        n.min(len as f64) as usize
+    })
+}
+fn property(value: &Rc<RefCell<Object>>, key: &str) -> Result<Option<Property>> {
+    let mut current = Some(value.clone());
+    for _ in 0..MAX_PROTOTYPES {
+        let Some(node) = current else {
+            return Ok(None);
+        };
+        let node = node
+            .try_borrow()
+            .map_err(|_| "object is already borrowed")?;
+        if let Some(p) = node.properties.iter().find(|p| p.key == key) {
+            return Ok(Some(p.clone()));
+        }
+        current = node.prototype.clone();
+    }
+    Err("prototype chain exceeds 64 levels".into())
+}
+
+impl Registry {
+    pub fn storage_bytes(&self) -> usize {
+        let objects = self
+            .objects
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|o| {
+                let o = o.borrow();
+                std::mem::size_of::<Object>()
+                    + o.properties.iter().map(Property::bytes).sum::<usize>()
+                    + o.private
+                        .iter()
+                        .map(|(_, value)| {
+                            VALUE_BYTES
+                                + std::mem::size_of::<Rc<RefCell<Object>>>()
+                                + value.string_bytes()
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        objects
+            + self
+                .arrays
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|a| {
+                    let a = a.borrow();
+                    std::mem::size_of::<Array>()
+                        + a.items.len() * VALUE_BYTES
+                        + a.items
+                            .iter()
+                            .flatten()
+                            .map(Value::string_bytes)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+    fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
+        if additional > MAX_STRING_STORAGE_BYTES
+            || self
+                .storage_bytes()
+                .saturating_add(other)
+                .saturating_add(additional)
+                > MAX_STRING_STORAGE_BYTES
+        {
+            Err("managed value storage exceeds 4 MiB".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn room(&mut self, additional: usize, other: usize) -> Result<()> {
+        self.objects.retain(|v| v.strong_count() > 0);
+        self.arrays.retain(|v| v.strong_count() > 0);
+        if self.objects.len() + self.arrays.len() >= MAX_CONTAINERS {
+            return Err("ordinary object/array limit exceeded (1024)".into());
+        }
+        self.check_growth(additional, other)
+    }
+    fn new_object(
+        &mut self,
+        prototype: Option<Rc<RefCell<Object>>>,
+        other: usize,
+    ) -> Result<Value> {
+        self.room(std::mem::size_of::<Object>(), other)?;
+        let o = Rc::new(RefCell::new(Object {
+            properties: Vec::new(),
+            prototype,
+            constructor: None,
+            private: Vec::new(),
+        }));
+        self.objects.push(Rc::downgrade(&o));
+        Ok(Value::Object(o))
+    }
+    fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
+        if items.len() > MAX_ITEMS {
+            return Err("ordinary array exceeds 65536 elements".into());
+        }
+        let bytes = std::mem::size_of::<Array>()
+            + items.len() * VALUE_BYTES
+            + items
+                .iter()
+                .flatten()
+                .map(Value::string_bytes)
+                .sum::<usize>();
+        self.room(bytes, other)?;
+        let a = Rc::new(RefCell::new(Array { items }));
+        self.arrays.push(Rc::downgrade(&a));
+        Ok(Value::Array(a))
+    }
+    fn copied_array(&mut self, items: &[Option<Value>], other: usize) -> Result<Value> {
+        if items.len() > MAX_ITEMS {
+            return Err("ordinary array exceeds 65536 elements".into());
+        }
+        self.room(
+            std::mem::size_of::<Array>()
+                + items.len() * VALUE_BYTES
+                + items
+                    .iter()
+                    .flatten()
+                    .map(Value::string_bytes)
+                    .sum::<usize>(),
+            other,
+        )?;
+        self.new_array(items.to_vec(), other)
+    }
+    fn put(
+        &mut self,
+        object: &Rc<RefCell<Object>>,
+        property: Property,
+        other: usize,
+    ) -> Result<()> {
+        if property.key.len() > MAX_STRING_BYTES {
+            return Err("property key exceeds 65536 bytes".into());
+        }
+        let previous = object
+            .borrow()
+            .properties
+            .iter()
+            .find(|p| p.key == property.key)
+            .map_or(0, Property::bytes);
+        self.check_growth(property.bytes().saturating_sub(previous), other)?;
+        let mut object = object.borrow_mut();
+        if let Some(existing) = object.properties.iter_mut().find(|p| p.key == property.key) {
+            *existing = property;
+        } else {
+            if object.properties.len() >= MAX_ITEMS {
+                return Err("object exceeds 65536 properties".into());
+            }
+            object.properties.push(property);
+        }
+        Ok(())
+    }
+    fn set(&mut self, target: &Value, key: String, value: Value, other: usize) -> Result<Value> {
+        match target {
+            Value::Object(o) => {
+                if let Some(p) = property(o, &key)? {
+                    if p.accessor {
+                        return Err("accessor assignment requires its setter invocation".into());
+                    }
+                    if !p.writable {
+                        return Err("cannot assign a read-only property".into());
+                    }
+                }
+                let mut p = o
+                    .borrow()
+                    .properties
+                    .iter()
+                    .find(|p| p.key == key)
+                    .cloned()
+                    .unwrap_or_else(|| Property::data(key, Value::Undefined));
+                p.value = value.clone();
+                self.put(o, p, other)?;
+            }
+            Value::Array(a) => {
+                if key == "length" {
+                    let n = number(&value)?;
+                    if !n.is_finite() || n.fract() != 0.0 || !(0.0..=MAX_ITEMS as f64).contains(&n)
+                    {
+                        return Err("array length must be an integer from 0 through 65536".into());
+                    }
+                    let old = a.borrow().items.len();
+                    self.check_growth((n as usize).saturating_sub(old) * VALUE_BYTES, other)?;
+                    a.borrow_mut().items.resize(n as usize, None);
+                } else {
+                    let index =
+                        array_index(&key).ok_or("arrays support indexed properties and length")?;
+                    if index >= MAX_ITEMS {
+                        return Err("ordinary array exceeds 65536 elements".into());
+                    }
+                    let old = a.borrow().items.len();
+                    let old_bytes = a
+                        .borrow()
+                        .items
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .map_or(0, Value::string_bytes);
+                    self.check_growth(
+                        (index + 1).saturating_sub(old) * VALUE_BYTES
+                            + value.string_bytes().saturating_sub(old_bytes),
+                        other,
+                    )?;
+                    let mut a = a.borrow_mut();
+                    if index >= a.items.len() {
+                        a.items.resize(index + 1, None);
+                    }
+                    a.items[index] = Some(value.clone());
+                }
+            }
+            _ => return Err("property assignment requires an object or array".into()),
+        }
+        Ok(value)
+    }
+    pub fn clear(&mut self) {
+        // Break retained object/array cycles at reset/disposal. Unreachable cycles
+        // count against the live quota until then; no tracing GC is claimed.
+        let objects: Vec<_> = self.objects.iter().filter_map(Weak::upgrade).collect();
+        let arrays: Vec<_> = self.arrays.iter().filter_map(Weak::upgrade).collect();
+        for object in objects {
+            let mut o = object.borrow_mut();
+            o.properties.clear();
+            o.prototype = None;
+            o.constructor = None;
+            o.private.clear();
+        }
+        for array in arrays {
+            array.borrow_mut().items.clear();
+        }
+        self.objects.clear();
+        self.arrays.clear();
+    }
+    pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+        if !valid_value_operation(op, args.len()) {
+            return Err("invalid ordinary value operation or argument count".into());
+        }
+        let result = match op {
+            0 => self.new_object(
+                match args[0] {
+                    Value::Null | Value::Undefined => None,
+                    v => Some(object(v)?.clone()),
+                },
+                other,
+            )?,
+            1 => get(args[0], &key(args[1])?)?,
+            2 => self.set(args[0], key(args[1])?, args[2].clone(), other)?,
+            3 => Value::Bool(has(args[0], &key(args[1])?)?),
+            4 => {
+                let keys = keys(args[0])?;
+                self.new_array(
+                    keys.into_iter().map(|v| Some(Value::String(v))).collect(),
+                    other,
+                )?
+            }
+            5 => self.new_array(args.iter().map(|v| Some((*v).clone())).collect(), other)?,
+            6 | 9 => {
+                let a = array(args[0])?;
+                let count = a.borrow().items.len() + args.len() - 1;
+                if count > MAX_ITEMS {
+                    return Err("ordinary array exceeds 65536 elements".into());
+                }
+                self.check_growth(
+                    (args.len() - 1) * VALUE_BYTES
+                        + args[1..].iter().map(|v| v.string_bytes()).sum::<usize>(),
+                    other,
+                )?;
+                let items = args[1..].iter().map(|v| Some((*v).clone()));
+                if op == 6 {
+                    a.borrow_mut().items.extend(items);
+                } else {
+                    a.borrow_mut().items.splice(0..0, items);
+                }
+                Value::Number(count as f64)
+            }
+            7 | 8 => {
+                let a = array(args[0])?;
+                let mut a = a.borrow_mut();
+                if a.items.is_empty() {
+                    Value::Undefined
+                } else if op == 7 {
+                    a.items.pop().flatten().unwrap_or(Value::Undefined)
+                } else {
+                    a.items.remove(0).unwrap_or(Value::Undefined)
+                }
+            }
+            10 => {
+                let a = array(args[0])?.borrow();
+                let start = relative(args[1], a.items.len(), 0)?;
+                let end = relative(args[2], a.items.len(), a.items.len())?.max(start);
+                self.copied_array(&a.items[start..end], other)?
+            }
+            11 => {
+                let a = array(args[0])?;
+                let len = a.borrow().items.len();
+                let start = relative(args[1], len, 0)?;
+                let count = integer(args[2])?.max(0.0).min((len - start) as f64) as usize;
+                let new_len = len - count + args.len() - 3;
+                if new_len > MAX_ITEMS {
+                    return Err("ordinary array exceeds 65536 elements".into());
+                }
+                let result = self.copied_array(&a.borrow().items[start..start + count], other)?;
+                self.check_growth(
+                    (args.len() - 3) * VALUE_BYTES
+                        + args[3..].iter().map(|v| v.string_bytes()).sum::<usize>(),
+                    other,
+                )?;
+                a.borrow_mut().items.splice(
+                    start..start + count,
+                    args[3..].iter().map(|v| Some((*v).clone())),
+                );
+                result
+            }
+            12 | 13 => {
+                let a = array(args[0])?.borrow();
+                let start = relative(args[2], a.items.len(), 0)?;
+                let found=a.items.iter().enumerate().skip(start).find(|(_,v)|match v {Some(v)=>v==args[1]||(op==13&&matches!((v,args[1]),(Value::Number(x),Value::Number(y))if x.is_nan()&&y.is_nan())),None=>op==13&&matches!(args[1],Value::Undefined)}).map(|(i,_)|i);
+                if op == 12 {
+                    Value::Number(found.map_or(-1.0, |i| i as f64))
+                } else {
+                    Value::Bool(found.is_some())
+                }
+            }
+            14 => Value::String(join(
+                array(args[0])?,
+                if matches!(args[1], Value::Undefined) {
+                    ","
+                } else {
+                    string(args[1])?
+                },
+                0,
+            )?),
+            15 => {
+                array(args[0])?.borrow_mut().items.reverse();
+                args[0].clone()
+            }
+            16 => {
+                array(args[0])?;
+                let mut count = 0;
+                let mut bytes = std::mem::size_of::<Array>();
+                for arg in args {
+                    if let Value::Array(array) = arg {
+                        let array = array.borrow();
+                        count += array.items.len();
+                        bytes += array.items.len() * VALUE_BYTES
+                            + array
+                                .items
+                                .iter()
+                                .flatten()
+                                .map(Value::string_bytes)
+                                .sum::<usize>();
+                    } else {
+                        count += 1;
+                        bytes += VALUE_BYTES + arg.string_bytes();
+                    }
+                    if count > MAX_ITEMS {
+                        return Err("ordinary array exceeds 65536 elements".into());
+                    }
+                }
+                self.room(bytes, other)?;
+                let mut items = array(args[0])?.borrow().items.clone();
+                for arg in &args[1..] {
+                    match arg {
+                        Value::Array(a) => items.extend(a.borrow().items.iter().cloned()),
+                        v => items.push(Some((*v).clone())),
+                    };
+                    if items.len() > MAX_ITEMS {
+                        return Err("ordinary array exceeds 65536 elements".into());
+                    }
+                }
+                self.new_array(items, other)?
+            }
+            17 => {
+                object(args[0])?;
+                for source in &args[1..] {
+                    if matches!(source, Value::Null | Value::Undefined) {
+                        continue;
+                    }
+                    for k in keys(source)? {
+                        let value = get(source, &k)?;
+                        self.set(args[0], k, value, other)?;
+                    }
+                }
+                args[0].clone()
+            }
+            18 | 19 => {
+                if let Value::Object(o) = args[0] {
+                    property(o, &key(args[1])?)?.map_or(Value::Undefined, |p| {
+                        if p.accessor {
+                            if op == 18 {
+                                p.getter
+                            } else {
+                                p.setter
+                            }
+                        } else {
+                            Value::Undefined
+                        }
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
+            20 => {
+                let o = object(args[0])?;
+                let key = key(args[1])?;
+                for value in &args[2..4] {
+                    if !matches!(value, Value::Callable(_) | Value::Undefined) {
+                        return Err("accessors require functions or undefined".into());
+                    }
+                }
+                if o.borrow()
+                    .properties
+                    .iter()
+                    .any(|p| p.key == key && !p.configurable)
+                {
+                    return Err("property is not configurable".into());
+                }
+                let mut p = Property::data(key, Value::Undefined);
+                p.accessor = true;
+                p.getter = args[2].clone();
+                p.setter = args[3].clone();
+                if args.len() == 6 {
+                    p.enumerable = args[4].boolean()?;
+                    p.configurable = args[5].boolean()?;
+                }
+                self.put(o, p, other)?;
+                args[0].clone()
+            }
+            21 => object(args[0])?
+                .borrow()
+                .prototype
+                .as_ref()
+                .map_or(Value::Null, |p| Value::Object(p.clone())),
+            22 => {
+                let o = object(args[0])?;
+                let p = match args[1] {
+                    Value::Null => None,
+                    v => Some(object(v)?.clone()),
+                };
+                let mut current = p.clone();
+                for depth in 0..=MAX_PROTOTYPES {
+                    let Some(node) = current else {
+                        break;
+                    };
+                    if Rc::ptr_eq(o, &node) {
+                        return Err("cyclic prototype chain".into());
+                    }
+                    if depth == MAX_PROTOTYPES {
+                        return Err("prototype chain exceeds 64 levels".into());
+                    }
+                    current = node.borrow().prototype.clone();
+                }
+                o.borrow_mut().prototype = p;
+                args[0].clone()
+            }
+            23 => {
+                let proto = object(args[0])?;
+                let mut current = if let Value::Object(o) = args[1] {
+                    o.borrow().prototype.clone()
+                } else {
+                    None
+                };
+                let mut found = false;
+                for depth in 0..=MAX_PROTOTYPES {
+                    let Some(node) = current else {
+                        break;
+                    };
+                    if depth == MAX_PROTOTYPES {
+                        return Err("prototype chain exceeds 64 levels".into());
+                    }
+                    if Rc::ptr_eq(proto, &node) {
+                        found = true;
+                        break;
+                    }
+                    current = node.borrow().prototype.clone();
+                }
+                Value::Bool(found)
+            }
+            24 => {
+                let o = object(args[0])?;
+                let k = key(args[1])?;
+                if o.borrow()
+                    .properties
+                    .iter()
+                    .any(|p| p.key == k && !p.configurable)
+                {
+                    return Err("property is not configurable".into());
+                }
+                let mut p = Property::data(k, args[2].clone());
+                p.writable = args[3].boolean()?;
+                p.enumerable = args[4].boolean()?;
+                p.configurable = args[5].boolean()?;
+                self.put(o, p, other)?;
+                args[0].clone()
+            }
+            25 => {
+                let k = key(args[1])?;
+                match args[0] {
+                    Value::Object(o) => {
+                        let mut o = o.borrow_mut();
+                        if o.properties.iter().any(|p| p.key == k && !p.configurable) {
+                            return Err("property is not configurable".into());
+                        }
+                        o.properties.retain(|p| p.key != k);
+                    }
+                    Value::Array(a) => {
+                        if k == "length" {
+                            return Err("cannot delete array length".into());
+                        }
+                        if let Some(i) = array_index(&k) {
+                            if let Some(v) = a.borrow_mut().items.get_mut(i) {
+                                *v = None;
+                            }
+                        }
+                    }
+                    _ => return Err("delete requires an object or array".into()),
+                }
+                Value::Bool(true)
+            }
+            26 => {
+                if !matches!(args[0], Value::Callable(_)) {
+                    return Err("class initializer must be callable".into());
+                }
+                object(args[1])?;
+                let base = match args[2] {
+                    Value::Null | Value::Undefined => None,
+                    v => {
+                        let base = object(v)?;
+                        if base.borrow().constructor.is_none() {
+                            return Err("class base must be a class".into());
+                        }
+                        Some(base.clone())
+                    }
+                };
+                let value = self.new_object(base, other)?;
+                let o = object(&value)?;
+                o.borrow_mut().constructor = Some(args[0].clone());
+                let mut p = Property::data("prototype".into(), args[1].clone());
+                p.writable = false;
+                p.enumerable = false;
+                p.configurable = false;
+                self.put(o, p, other)?;
+                value
+            }
+            27 => object(args[0])?
+                .borrow()
+                .constructor
+                .clone()
+                .ok_or("value is not a class")?,
+            28 => {
+                Value::Bool(matches!(args[0],Value::Object(o)if o.borrow().constructor.is_some()))
+            }
+            29 => Value::Bool(!matches!(
+                args[0],
+                Value::Undefined
+                    | Value::Null
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Bool(_)
+            )),
+            30 | 31 | 45 | 46 => {
+                let target = object(args[0])?;
+                let brand = object(args[1])?;
+                let index = target
+                    .borrow()
+                    .private
+                    .iter()
+                    .position(|(key, _)| Rc::ptr_eq(key, brand));
+                match op {
+                    30 => {
+                        if index.is_some() {
+                            return Err("private field is already initialized".into());
+                        }
+                        if target.borrow().private.len() >= MAX_ITEMS {
+                            return Err("object exceeds 65536 private slots".into());
+                        }
+                        self.check_growth(
+                            VALUE_BYTES
+                                + std::mem::size_of::<Rc<RefCell<Object>>>()
+                                + args[2].string_bytes(),
+                            other,
+                        )?;
+                        target
+                            .borrow_mut()
+                            .private
+                            .push((brand.clone(), args[2].clone()));
+                        args[2].clone()
+                    }
+                    31 => target
+                        .borrow()
+                        .private
+                        .get(index.ok_or("private field receiver has the wrong brand")?)
+                        .unwrap()
+                        .1
+                        .clone(),
+                    45 => {
+                        let index = index.ok_or("private field receiver has the wrong brand")?;
+                        let old = target.borrow().private[index].1.string_bytes();
+                        self.check_growth(args[2].string_bytes().saturating_sub(old), other)?;
+                        target.borrow_mut().private[index].1 = args[2].clone();
+                        args[2].clone()
+                    }
+                    _ => Value::Bool(index.is_some()),
+                }
+            }
+            32 => Value::Bool(truthy(args[0])),
+            33 => Value::Bool(matches!(args[0], Value::Undefined | Value::Null)),
+            34 => Value::String(
+                match args[0] {
+                    Value::Undefined => "undefined",
+                    Value::Bool(_) => "boolean",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Callable(_) => "function",
+                    Value::Object(o) if o.borrow().constructor.is_some() => "function",
+                    _ => "object",
+                }
+                .into(),
+            ),
+            35 => Value::Number(number(args[0])?),
+            36 => Value::String(to_string(args[0], 0)?),
+            37..=43 => {
+                let a = uint32(args[0])?;
+                let b = if args.len() > 1 { uint32(args[1])? } else { 0 };
+                Value::Number(match op {
+                    37 => (a & b) as i32 as f64,
+                    38 => (a | b) as i32 as f64,
+                    39 => (a ^ b) as i32 as f64,
+                    40 => (!a) as i32 as f64,
+                    41 => a.wrapping_shl(b & 31) as i32 as f64,
+                    42 => ((a as i32) >> (b & 31)) as f64,
+                    _ => (a >> (b & 31)) as f64,
+                })
+            }
+            44 => Value::Number(number(args[0])?.powf(number(args[1])?)),
+            47 => Value::Bool(matches!(args[0], Value::Array(_))),
+            48 => Value::Bool(has_own(args[0], &key(args[1])?)?),
+            64..=79 => self.string_operation(op, args, other)?,
+            96..=115 => math(op, args)?,
+            128 => {
+                let mut text = String::new();
+                if json_value(args[0], &mut text, &mut Vec::new(), 0)? {
+                    Value::String(text)
+                } else {
+                    Value::Undefined
+                }
+            }
+            129 => JsonParser::new(string(args[0])?).parse(self, other)?,
+            _ => return Err("unsupported ordinary value operation".into()),
+        };
+        if result.string_bytes() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+        Ok(result)
+    }
+}
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn get(value: &Value, k: &str) -> Result<Value> {
+    match value {
+        Value::Error(error) => Ok(match k {
+            "name" => Value::String(error.name.into()),
+            "message" => Value::String(error.message.clone()),
+            "errors" => error.errors.clone().unwrap_or(Value::Undefined),
+            _ => Value::Undefined,
+        }),
+        Value::Object(o) => match property(o, k)? {
+            Some(p) if p.accessor && matches!(p.getter, Value::Undefined) => Ok(Value::Undefined),
+            Some(p) if p.accessor => Err("accessor read requires its getter invocation".into()),
+            Some(p) => Ok(p.value),
+            None => Ok(Value::Undefined),
+        },
+        Value::Array(a) => {
+            let a = a.borrow();
+            if k == "length" {
+                Ok(Value::Number(a.items.len() as f64))
+            } else {
+                Ok(array_index(k)
+                    .and_then(|i| a.items.get(i))
+                    .and_then(Option::as_ref)
+                    .cloned()
+                    .unwrap_or(Value::Undefined))
+            }
+        }
+        Value::String(s) => {
+            if k == "length" {
+                Ok(Value::Number(s.encode_utf16().count() as f64))
+            } else if let Some(i) = array_index(k) {
+                Ok(s.encode_utf16()
+                    .nth(i)
+                    .map(|v| utf16(&[v]).map(Value::String))
+                    .transpose()?
+                    .unwrap_or(Value::Undefined))
+            } else {
+                Ok(Value::Undefined)
+            }
+        }
+        Value::Null | Value::Undefined => Err("cannot read property of null or undefined".into()),
+        _ => Err("property read requires an ordinary object, array, or string".into()),
+    }
+}
+fn has(value: &Value, k: &str) -> Result<bool> {
+    match value {
+        Value::Object(o) => Ok(property(o, k)?.is_some()),
+        Value::Array(a) => Ok(k == "length"
+            || array_index(k)
+                .and_then(|i| a.borrow().items.get(i).map(Option::is_some))
+                .unwrap_or(false)),
+        _ => Err("in requires an object or array".into()),
+    }
+}
+fn has_own(value: &Value, k: &str) -> Result<bool> {
+    match value {
+        Value::Object(o) => Ok(o
+            .borrow()
+            .properties
+            .iter()
+            .any(|property| property.key == k)),
+        Value::Array(_) => has(value, k),
+        Value::String(s) => {
+            Ok(k == "length" || array_index(k).is_some_and(|i| i < s.encode_utf16().count()))
+        }
+        Value::Null | Value::Undefined => Err("Object.hasOwn requires a non-null value".into()),
+        _ => Ok(false),
+    }
+}
+fn keys(value: &Value) -> Result<Vec<String>> {
+    let mut keys: Vec<String> = match value {
+        Value::Object(o) => o
+            .borrow()
+            .properties
+            .iter()
+            .filter(|p| p.enumerable)
+            .map(|p| p.key.clone())
+            .collect(),
+        Value::Array(a) => a
+            .borrow()
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_some())
+            .map(|(i, _)| i.to_string())
+            .collect(),
+        Value::String(s) => (0..s.encode_utf16().count())
+            .map(|i| i.to_string())
+            .collect(),
+        _ => return Err("Object.keys requires an object or array".into()),
+    };
+    keys.sort_by(|a, b| match (array_index(a), array_index(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    });
+    Ok(keys)
+}
+fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
+    if depth > 32 {
+        return Err("array string conversion exceeds 32 levels or contains a cycle".into());
+    }
+    let mut text = String::new();
+    for (i, v) in array.borrow().items.iter().enumerate() {
+        if i > 0 {
+            text.push_str(sep);
+        }
+        if let Some(v) = v {
+            if !matches!(v, Value::Null | Value::Undefined) {
+                text.push_str(&to_string(v, depth + 1)?);
+            }
+        }
+        if text.len() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+    }
+    Ok(text)
+}
+fn to_string(value: &Value, depth: usize) -> Result<String> {
+    match value {
+        Value::Array(a) => join(a, ",", depth),
+        Value::Object(_) => Ok("[object Object]".into()),
+        v => Ok(v.display()),
+    }
+}
+
+fn utf16(units: &[u16]) -> Result<String> {
+    String::from_utf16(units)
+        .map_err(|_| "operation produces an unpaired UTF-16 surrogate (unsupported)".into())
+}
+fn position(value: &Value, len: usize, default: usize) -> Result<usize> {
+    if matches!(value, Value::Undefined) {
+        Ok(default)
+    } else {
+        Ok(integer(value)?.max(0.0).min(len as f64) as usize)
+    }
+}
+impl Registry {
+    fn string_operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+        if op == 79 {
+            return Ok(Value::String(utf16(
+                &args
+                    .iter()
+                    .map(|v| uint32(v).map(|v| v as u16))
+                    .collect::<Result<Vec<_>>>()?,
+            )?));
+        }
+        let s = string(args[0])?;
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let len = units.len();
+        Ok(match op {
+            64 => Value::Number(len as f64),
+            65 | 66 => {
+                let n = integer(args[1])?;
+                let unit = if n < 0.0 || n >= len as f64 {
+                    None
+                } else {
+                    units.get(n as usize)
+                };
+                if op == 66 {
+                    Value::Number(unit.map_or(f64::NAN, |v| *v as f64))
+                } else {
+                    Value::String(match unit {
+                        Some(v) => utf16(&[*v])?,
+                        None => String::new(),
+                    })
+                }
+            }
+            67 | 68 => {
+                let (mut a, mut b) = if op == 67 {
+                    (relative(args[1], len, 0)?, relative(args[2], len, len)?)
+                } else {
+                    (position(args[1], len, 0)?, position(args[2], len, len)?)
+                };
+                if op == 68 && a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                Value::String(utf16(&units[a..b.max(a)])?)
+            }
+            69..=72 => {
+                let needle: Vec<u16> = string(args[1])?.encode_utf16().collect();
+                let start = position(args[2], len, if op == 72 { len } else { 0 })?;
+                if op == 72 {
+                    Value::Bool(
+                        needle.len() <= start && units[start - needle.len()..start] == needle,
+                    )
+                } else {
+                    let found = if needle.is_empty() {
+                        Some(start)
+                    } else {
+                        units[start..]
+                            .windows(needle.len())
+                            .position(|v| v == needle)
+                            .map(|i| i + start)
+                    };
+                    if op == 69 {
+                        Value::Number(found.map_or(-1.0, |i| i as f64))
+                    } else if op == 70 {
+                        Value::Bool(found.is_some())
+                    } else {
+                        Value::Bool(found == Some(start))
+                    }
+                }
+            }
+            73 => Value::String(s.trim().trim_matches('\u{feff}').to_string()),
+            74 => Value::String(s.to_lowercase()),
+            75 => Value::String(s.to_uppercase()),
+            76 => {
+                let limit = if matches!(args[2], Value::Undefined) {
+                    u32::MAX
+                } else {
+                    uint32(args[2])?
+                } as usize;
+                let mut output = Vec::new();
+                if limit > 0 {
+                    if matches!(args[1], Value::Undefined) {
+                        output.push(Some(Value::String(s.into())));
+                    } else {
+                        let sep = string(args[1])?;
+                        if sep.is_empty() {
+                            for unit in units.iter().take(limit) {
+                                output.push(Some(Value::String(utf16(&[*unit])?)));
+                            }
+                        } else {
+                            for part in s.split(sep).take(limit) {
+                                output.push(Some(Value::String(part.into())));
+                                if output.len() > MAX_ITEMS {
+                                    return Err("split result exceeds 65536 elements".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.new_array(output, other)?
+            }
+            77 => {
+                let search = string(args[1])?;
+                let replacement = string(args[2])?;
+                if let Some(index) = s.find(search) {
+                    let before = &s[..index];
+                    let after = &s[index + search.len()..];
+                    let mut text = String::from(before);
+                    let mut chars = replacement.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        if ch == '$' {
+                            match chars.peek().copied() {
+                                Some('$') => {
+                                    chars.next();
+                                    text.push('$');
+                                }
+                                Some('&') => {
+                                    chars.next();
+                                    text.push_str(search);
+                                }
+                                Some('`') => {
+                                    chars.next();
+                                    text.push_str(before);
+                                }
+                                Some('\'') => {
+                                    chars.next();
+                                    text.push_str(after);
+                                }
+                                _ => text.push('$'),
+                            }
+                        } else {
+                            text.push(ch);
+                        }
+                        if text.len() > MAX_STRING_BYTES {
+                            return Err("produced string exceeds 65536 bytes".into());
+                        }
+                    }
+                    text.push_str(after);
+                    Value::String(text)
+                } else {
+                    Value::String(s.into())
+                }
+            }
+            78 => {
+                let n = integer(args[1])?;
+                if !n.is_finite()
+                    || n < 0.0
+                    || n > MAX_STRING_BYTES as f64
+                    || s.len().saturating_mul(n as usize) > MAX_STRING_BYTES
+                {
+                    return Err("invalid or oversized string repeat".into());
+                }
+                Value::String(s.repeat(n as usize))
+            }
+            _ => return Err("unknown string operation".into()),
+        })
+    }
+}
+fn math(op: usize, args: &[&Value]) -> Result<Value> {
+    if op == 112 {
+        return Ok(Value::Bool(
+            matches!(args[0],Value::Number(v)if v.is_finite()),
+        ));
+    }
+    if op == 113 {
+        return Ok(Value::Bool(matches!(args[0],Value::Number(v)if v.is_nan())));
+    }
+    if op == 114 {
+        return Ok(Value::Number(parse_int(
+            string(args[0])?,
+            uint32(args[1])? as i32,
+        )));
+    }
+    if op == 115 {
+        return Ok(Value::Number(parse_float(string(args[0])?)));
+    }
+    let values = args.iter().map(|v| number(v)).collect::<Result<Vec<_>>>()?;
+    let a = values.first().copied().unwrap_or(f64::NAN);
+    Ok(Value::Number(match op {
+        96 => a.abs(),
+        97 => a.floor(),
+        98 => a.ceil(),
+        99 => {
+            if a.fract() == 0.0 || !a.is_finite() {
+                a
+            } else if a >= -0.5 && a < 0.0 {
+                -0.0
+            } else {
+                let lower = a.floor();
+                if a - lower >= 0.5 {
+                    lower + 1.0
+                } else {
+                    lower
+                }
+            }
+        }
+        100 => a.trunc(),
+        101 | 102 => {
+            let mut result = if op == 101 {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+            for value in values {
+                if value.is_nan() {
+                    result = f64::NAN;
+                    break;
+                }
+                if op == 101 {
+                    if value < result || (value == 0.0 && result == 0.0 && value.is_sign_negative())
+                    {
+                        result = value;
+                    }
+                } else if value > result
+                    || (value == 0.0 && result == 0.0 && value.is_sign_positive())
+                {
+                    result = value;
+                }
+            }
+            result
+        }
+        103 => a.sqrt(),
+        104 => {
+            if a.is_nan() || a == 0.0 {
+                a
+            } else {
+                a.signum()
+            }
+        }
+        105 => a.sin(),
+        106 => a.cos(),
+        107 => a.tan(),
+        108 => a.ln(),
+        109 => a.exp(),
+        110 => uint32(args[0])?.wrapping_mul(uint32(args[1])?) as i32 as f64,
+        111 => uint32(args[0])?.leading_zeros() as f64,
+        _ => return Err("unknown Math operation".into()),
+    }))
+}
+fn parse_int(input: &str, mut radix: i32) -> f64 {
+    let mut text = input.trim_start();
+    let mut sign = 1.0;
+    if let Some(v) = text.strip_prefix('-') {
+        sign = -1.0;
+        text = v;
+    } else if let Some(v) = text.strip_prefix('+') {
+        text = v;
+    }
+    if radix != 0 && !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    if (radix == 0 || radix == 16) && (text.starts_with("0x") || text.starts_with("0X")) {
+        text = &text[2..];
+        radix = 16;
+    } else if radix == 0 {
+        radix = 10;
+    }
+    let mut count = 0;
+    let mut value = 0.0;
+    for ch in text.chars() {
+        let Some(n) = ch.to_digit(radix as u32) else {
+            break;
+        };
+        value = value * radix as f64 + n as f64;
+        count += 1;
+    }
+    if count == 0 {
+        f64::NAN
+    } else {
+        value * sign
+    }
+}
+fn parse_float(input: &str) -> f64 {
+    let text = input.trim_start();
+    if text.starts_with("Infinity") || text.starts_with("+Infinity") {
+        return f64::INFINITY;
+    }
+    if text.starts_with("-Infinity") {
+        return f64::NEG_INFINITY;
+    }
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    if bytes.first().is_some_and(|c| *c == b'+' || *c == b'-') {
+        end += 1;
+    }
+    let mut digits = 0;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        digits += 1;
+    }
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    let mantissa = end;
+    if bytes.get(end).is_some_and(|c| *c == b'e' || *c == b'E') {
+        end += 1;
+        if bytes.get(end).is_some_and(|c| *c == b'+' || *c == b'-') {
+            end += 1;
+        }
+        let start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if start == end {
+            end = mantissa;
+        }
+    }
+    text[..end].parse().unwrap_or(f64::NAN)
+}
+
+fn json_value(
+    value: &Value,
+    out: &mut String,
+    seen: &mut Vec<usize>,
+    depth: usize,
+) -> Result<bool> {
+    if depth > 32 {
+        return Err("JSON nesting exceeds 32 levels".into());
+    }
+    match value {
+        Value::Undefined | Value::Callable(_) => return Ok(false),
+        Value::Null => out.push_str("null"),
+        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Value::Number(v) => {
+            if v.is_finite() {
+                out.push_str(&value.display());
+            } else {
+                out.push_str("null");
+            }
+        }
+        Value::String(v) => super::json_string(out, v),
+        Value::Object(o) => {
+            let id = Rc::as_ptr(o) as usize;
+            if seen.contains(&id) {
+                return Err("JSON cannot serialize a cyclic value".into());
+            }
+            seen.push(id);
+            out.push('{');
+            let mut first = true;
+            for key in keys(value)? {
+                let val = get(value, &key)?;
+                if matches!(val, Value::Undefined | Value::Callable(_)) {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                super::json_string(out, &key);
+                out.push(':');
+                json_value(&val, out, seen, depth + 1)?;
+            }
+            out.push('}');
+            seen.pop();
+        }
+        Value::Array(a) => {
+            let id = Rc::as_ptr(a) as usize;
+            if seen.contains(&id) {
+                return Err("JSON cannot serialize a cyclic value".into());
+            }
+            seen.push(id);
+            out.push('[');
+            for (i, v) in a.borrow().items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(v) = v {
+                    if !json_value(v, out, seen, depth + 1)? {
+                        out.push_str("null");
+                    }
+                } else {
+                    out.push_str("null");
+                }
+            }
+            out.push(']');
+            seen.pop();
+        }
+        _ => return Err("JSON supports ordinary objects, arrays, and primitive values".into()),
+    }
+    if out.len() > MAX_STRING_BYTES {
+        return Err("JSON result exceeds 65536 bytes".into());
+    }
+    Ok(true)
+}
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+    fn space(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|v| matches!(v, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            self.pos += 1;
+        }
+    }
+    fn take(&mut self, value: u8) -> bool {
+        self.space();
+        if self.bytes.get(self.pos) == Some(&value) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn parse(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
+        let result = self.value(registry, other, 0)?;
+        self.space();
+        if self.pos != self.bytes.len() {
+            return Err("invalid JSON trailing input".into());
+        }
+        Ok(result)
+    }
+    fn text(&mut self) -> Result<String> {
+        if !self.take(b'"') {
+            return Err("invalid JSON string".into());
+        }
+        let mut units = Vec::new();
+        let mut start = self.pos;
+        loop {
+            let byte = *self.bytes.get(self.pos).ok_or("unterminated JSON string")?;
+            if byte == b'"' || byte == b'\\' {
+                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid JSON UTF-8")?;
+                units.extend(chunk.encode_utf16());
+                self.pos += 1;
+                if byte == b'"' {
+                    return utf16(&units);
+                }
+                let escaped = *self.bytes.get(self.pos).ok_or("invalid JSON escape")?;
+                self.pos += 1;
+                units.push(match escaped {
+                    b'"' => 34,
+                    b'\\' => 92,
+                    b'/' => 47,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => 10,
+                    b'r' => 13,
+                    b't' => 9,
+                    b'u' => {
+                        let raw = self
+                            .bytes
+                            .get(self.pos..self.pos + 4)
+                            .ok_or("invalid JSON unicode escape")?;
+                        self.pos += 4;
+                        let text =
+                            std::str::from_utf8(raw).map_err(|_| "invalid JSON unicode escape")?;
+                        u16::from_str_radix(text, 16).map_err(|_| "invalid JSON unicode escape")?
+                    }
+                    _ => return Err("invalid JSON escape".into()),
+                });
+                start = self.pos;
+            } else if byte < 32 {
+                return Err("invalid JSON string control character".into());
+            } else {
+                self.pos += 1;
+            }
+        }
+    }
+    fn value(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Result<Value> {
+        if depth > 32 {
+            return Err("JSON nesting exceeds 32 levels".into());
+        }
+        self.space();
+        let byte = *self.bytes.get(self.pos).ok_or("unexpected JSON end")?;
+        match byte {
+            b'"' => Ok(Value::String(self.text()?)),
+            b'{' => {
+                self.pos += 1;
+                let value = registry.new_object(None, other)?;
+                if self.take(b'}') {
+                    return Ok(value);
+                }
+                loop {
+                    let key = self.text()?;
+                    if !self.take(b':') {
+                        return Err("invalid JSON object separator".into());
+                    }
+                    let item = self.value(registry, other, depth + 1)?;
+                    registry.set(&value, key, item, other)?;
+                    if self.take(b'}') {
+                        break;
+                    }
+                    if !self.take(b',') {
+                        return Err("invalid JSON object delimiter".into());
+                    }
+                }
+                Ok(value)
+            }
+            b'[' => {
+                self.pos += 1;
+                let value = registry.new_array(Vec::new(), other)?;
+                if self.take(b']') {
+                    return Ok(value);
+                }
+                let mut i = 0;
+                loop {
+                    let item = self.value(registry, other, depth + 1)?;
+                    registry.set(&value, i.to_string(), item, other)?;
+                    i += 1;
+                    if self.take(b']') {
+                        break;
+                    }
+                    if !self.take(b',') {
+                        return Err("invalid JSON array delimiter".into());
+                    }
+                }
+                Ok(value)
+            }
+            b't' | b'f' | b'n' => {
+                let (token, value) = if byte == b't' {
+                    (&b"true"[..], Value::Bool(true))
+                } else if byte == b'f' {
+                    (&b"false"[..], Value::Bool(false))
+                } else {
+                    (&b"null"[..], Value::Null)
+                };
+                if self.bytes.get(self.pos..self.pos + token.len()) != Some(token) {
+                    return Err("invalid JSON token".into());
+                }
+                self.pos += token.len();
+                Ok(value)
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                if self.bytes[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                if self.bytes.get(self.pos) == Some(&b'0') {
+                    self.pos += 1;
+                } else {
+                    let begin = self.pos;
+                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        self.pos += 1;
+                    }
+                    if begin == self.pos {
+                        return Err("invalid JSON number".into());
+                    }
+                }
+                if self.bytes.get(self.pos) == Some(&b'.') {
+                    self.pos += 1;
+                    let begin = self.pos;
+                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        self.pos += 1;
+                    }
+                    if begin == self.pos {
+                        return Err("invalid JSON fraction".into());
+                    }
+                }
+                if self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|c| *c == b'e' || *c == b'E')
+                {
+                    self.pos += 1;
+                    if self
+                        .bytes
+                        .get(self.pos)
+                        .is_some_and(|c| *c == b'+' || *c == b'-')
+                    {
+                        self.pos += 1;
+                    }
+                    let begin = self.pos;
+                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        self.pos += 1;
+                    }
+                    if begin == self.pos {
+                        return Err("invalid JSON exponent".into());
+                    }
+                }
+                let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid JSON number")?;
+                Ok(Value::Number(
+                    text.parse().map_err(|_| "invalid JSON number")?,
+                ))
+            }
+            _ => Err("invalid JSON value".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(value: f64) -> Value {
+        Value::Number(value)
+    }
+    fn s(value: &str) -> Value {
+        Value::String(value.into())
+    }
+    fn run(r: &mut Registry, op: usize, args: &[Value]) -> Value {
+        r.operation(op, &args.iter().collect::<Vec<_>>(), 0)
+            .unwrap()
+    }
+    #[test]
+    fn undefined_truthiness_and_javascript_integer_operations() {
+        let mut r = Registry::default();
+        assert_ne!(Value::Undefined, Value::Null);
+        for value in [
+            Value::Undefined,
+            Value::Null,
+            n(0.0),
+            n(-0.0),
+            n(f64::NAN),
+            s(""),
+        ] {
+            assert_eq!(run(&mut r, 32, &[value]), Value::Bool(false));
+        }
+        assert_eq!(run(&mut r, 34, &[Value::Undefined]), s("undefined"));
+        assert_eq!(run(&mut r, 43, &[n(-1.0), n(0.0)]), n(4294967295.0));
+        assert_eq!(run(&mut r, 41, &[n(1.0), n(33.0)]), n(2.0));
+        assert_eq!(run(&mut r, 42, &[n(4294967295.0), n(1.0)]), n(-1.0));
+        assert_eq!(run(&mut r, 37, &[n(4294967297.9), n(3.0)]), n(1.0));
+        assert_eq!(run(&mut r, 40, &[n(f64::INFINITY)]), n(-1.0));
+        let Value::Number(rounded) = run(&mut r, 99, &[n(-0.5)]) else {
+            panic!()
+        };
+        assert_eq!(rounded.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(run(&mut r, 110, &[n(4294967295.0), n(5.0)]), n(-5.0));
+    }
+    #[test]
+    fn objects_share_identity_and_inherit_without_copying() {
+        let mut r = Registry::default();
+        let proto = run(&mut r, 0, &[Value::Null]);
+        let first = run(&mut r, 0, &[proto.clone()]);
+        let second = run(&mut r, 0, &[proto.clone()]);
+        run(&mut r, 2, &[proto.clone(), s("value"), n(3.0)]);
+        assert_eq!(run(&mut r, 1, &[first.clone(), s("value")]), n(3.0));
+        run(&mut r, 2, &[first.clone(), s("value"), n(8.0)]);
+        assert_eq!(run(&mut r, 1, &[second.clone(), s("value")]), n(3.0));
+        assert_ne!(first, second);
+        assert_eq!(first.clone(), first);
+        assert_eq!(
+            run(&mut r, 23, &[proto.clone(), first.clone()]),
+            Value::Bool(true)
+        );
+        assert!(r
+            .operation(22, &[&proto, &first], 0)
+            .unwrap_err()
+            .contains("cyclic"));
+        run(
+            &mut r,
+            24,
+            &[
+                proto.clone(),
+                s("readonly"),
+                n(4.0),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+        );
+        assert!(r
+            .operation(2, &[&first, &s("readonly"), &n(2.0)], 0)
+            .unwrap_err()
+            .contains("read-only"));
+    }
+    #[test]
+    fn sparse_arrays_length_mutation_and_aliases() {
+        let mut r = Registry::default();
+        let a = run(&mut r, 5, &[n(1.0)]);
+        let alias = a.clone();
+        run(&mut r, 2, &[a.clone(), n(3.0), n(4.0)]);
+        assert_eq!(run(&mut r, 1, &[alias.clone(), s("length")]), n(4.0));
+        assert_eq!(run(&mut r, 1, &[alias.clone(), n(2.0)]), Value::Undefined);
+        assert_eq!(
+            run(&mut r, 13, &[a.clone(), Value::Undefined, n(0.0)]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run(&mut r, 12, &[a.clone(), Value::Undefined, n(0.0)]),
+            n(-1.0)
+        );
+        let slice = run(&mut r, 10, &[a.clone(), n(0.0), Value::Undefined]);
+        run(&mut r, 2, &[a.clone(), n(0.0), n(8.0)]);
+        assert_eq!(run(&mut r, 1, &[slice, n(0.0)]), n(1.0));
+        run(&mut r, 2, &[a.clone(), s("length"), n(1.0)]);
+        assert_eq!(run(&mut r, 14, &[a, s(",")]), s("8"));
+    }
+    #[test]
+    fn utf16_string_lengths_and_bounded_unicode_slices() {
+        let mut r = Registry::default();
+        assert_eq!(run(&mut r, 64, &[s("a😀b")]), n(4.0));
+        assert_eq!(run(&mut r, 67, &[s("a😀b"), n(1.0), n(3.0)]), s("😀"));
+        assert_eq!(run(&mut r, 66, &[s("😀"), n(0.0)]), n(0xd83d as f64));
+        assert!(r
+            .operation(65, &[&s("😀"), &n(0.0)], 0)
+            .unwrap_err()
+            .contains("unpaired"));
+        assert_eq!(run(&mut r, 69, &[s("😀ab"), s("a"), n(0.0)]), n(2.0));
+        assert_eq!(
+            run(&mut r, 77, &[s("abc"), s("b"), s("$`-$&-$'")]),
+            s("aa-b-cc")
+        );
+        assert_eq!(run(&mut r, 114, &[s("-0x10tail"), n(0.0)]), n(-16.0));
+        assert_eq!(run(&mut r, 115, &[s("  -12.5e2x")]), n(-1250.0));
+    }
+    #[test]
+    fn json_records_keep_proto_as_data_and_reject_invalid_inputs() {
+        let mut r = Registry::default();
+        let value = run(
+            &mut r,
+            129,
+            &[s(
+                "{\"items\":[1,true,null],\"__proto__\":4,\"name\":\"\\ud83d\\ude00\"}",
+            )],
+        );
+        assert_eq!(run(&mut r, 21, &[value.clone()]), Value::Null);
+        assert_eq!(run(&mut r, 1, &[value.clone(), s("__proto__")]), n(4.0));
+        assert_eq!(
+            run(&mut r, 128, &[value]),
+            s("{\"items\":[1,true,null],\"__proto__\":4,\"name\":\"😀\"}")
+        );
+        for text in [
+            "[1,]",
+            "{\"a\":1,}",
+            "01",
+            "1e",
+            "true false",
+            "\"\\ud800\"",
+        ] {
+            assert!(r.operation(129, &[&s(text)], 0).is_err(), "{text}");
+        }
+    }
+    #[test]
+    fn ordinary_cycles_are_bounded_and_broken_on_disposal() {
+        let mut r = Registry::default();
+        let a = run(&mut r, 5, &[]);
+        let o = run(&mut r, 0, &[Value::Null]);
+        run(&mut r, 6, &[a.clone(), o.clone()]);
+        run(&mut r, 2, &[o.clone(), s("array"), a.clone()]);
+        let wa = Rc::downgrade(array(&a).unwrap());
+        let wo = Rc::downgrade(object(&o).unwrap());
+        assert!(r.operation(128, &[&a], 0).unwrap_err().contains("cyclic"));
+        drop(a);
+        drop(o);
+        assert!(wa.upgrade().is_some());
+        assert!(r.storage_bytes() > 0);
+        r.clear();
+        assert!(wa.upgrade().is_none());
+        assert!(wo.upgrade().is_none());
+        assert_eq!(r.storage_bytes(), 0);
+    }
+    #[test]
+    fn container_and_payload_limits_precede_growth() {
+        let mut r = Registry::default();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONTAINERS {
+            held.push(run(&mut r, 0, &[Value::Null]));
+        }
+        assert!(r
+            .operation(0, &[&Value::Null], 0)
+            .unwrap_err()
+            .contains("1024"));
+        held.clear();
+        assert!(r.operation(0, &[&Value::Null], 0).is_ok());
+        let a = run(&mut r, 5, &[]);
+        assert!(r.operation(2, &[&a, &s("length"), &n(65537.0)], 0).is_err());
+        assert!(r
+            .operation(2, &[&a, &n(0.0), &s("payload")], MAX_STRING_STORAGE_BYTES)
+            .is_err());
+        assert_eq!(run(&mut r, 1, &[a, s("length")]), n(0.0));
+    }
+
+    #[test]
+    fn private_slots_require_identity_and_are_hidden_from_properties_and_prototypes() {
+        let mut r = Registry::default();
+        let brand = run(&mut r, 0, &[Value::Null]);
+        let fake = run(&mut r, 0, &[Value::Null]);
+        let target = run(&mut r, 0, &[Value::Null]);
+        let child = run(&mut r, 0, &[target.clone()]);
+        run(&mut r, 30, &[target.clone(), brand.clone(), n(7.0)]);
+        assert_eq!(run(&mut r, 31, &[target.clone(), brand.clone()]), n(7.0));
+        assert_eq!(
+            run(&mut r, 46, &[child.clone(), brand.clone()]),
+            Value::Bool(false)
+        );
+        assert!(r
+            .operation(31, &[&child, &brand], 0)
+            .unwrap_err()
+            .contains("wrong brand"));
+        assert!(r
+            .operation(31, &[&target, &fake], 0)
+            .unwrap_err()
+            .contains("wrong brand"));
+        assert!(r
+            .operation(30, &[&target, &brand, &n(8.0)], 0)
+            .unwrap_err()
+            .contains("already initialized"));
+        let keys = run(&mut r, 4, &[target.clone()]);
+        assert_eq!(run(&mut r, 1, &[keys, s("length")]), n(0.0));
+        run(&mut r, 45, &[target.clone(), brand.clone(), n(9.0)]);
+        assert_eq!(run(&mut r, 31, &[target, brand]), n(9.0));
+    }
+
+    #[test]
+    fn own_membership_excludes_inherited_properties_and_distinguishes_array_holes() {
+        let mut r = Registry::default();
+        let prototype = run(&mut r, 0, &[Value::Null]);
+        run(
+            &mut r,
+            2,
+            &[prototype.clone(), s("inherited"), Value::Undefined],
+        );
+        let object = run(&mut r, 0, &[prototype]);
+        assert_eq!(
+            run(&mut r, 3, &[object.clone(), s("inherited")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run(&mut r, 48, &[object.clone(), s("inherited")]),
+            Value::Bool(false)
+        );
+        run(&mut r, 2, &[object.clone(), s("own"), Value::Undefined]);
+        assert_eq!(
+            run(&mut r, 48, &[object.clone(), s("own")]),
+            Value::Bool(true)
+        );
+        let array = run(&mut r, 5, &[Value::Undefined]);
+        run(&mut r, 2, &[array.clone(), s("length"), n(2.0)]);
+        assert_eq!(run(&mut r, 48, &[array.clone(), n(0.0)]), Value::Bool(true));
+        assert_eq!(
+            run(&mut r, 48, &[array.clone(), n(1.0)]),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            run(&mut r, 48, &[array.clone(), s("length")]),
+            Value::Bool(true)
+        );
+        assert_eq!(run(&mut r, 47, &[array]), Value::Bool(true));
+        assert_eq!(run(&mut r, 47, &[object]), Value::Bool(false));
+        assert_eq!(run(&mut r, 48, &[s("word"), n(1.0)]), Value::Bool(true));
+    }
+
+    #[test]
+    fn descriptor_flags_and_class_brand_cannot_be_forged_with_properties() {
+        let mut r = Registry::default();
+        let proto = run(&mut r, 0, &[Value::Null]);
+        let fake = run(&mut r, 0, &[Value::Null]);
+        run(&mut r, 2, &[fake.clone(), s("constructor"), n(1.0)]);
+        assert_eq!(run(&mut r, 28, &[fake.clone()]), Value::Bool(false));
+        assert!(r.operation(27, &[&fake], 0).is_err());
+        let init = Value::Callable(Rc::new(super::super::async_state::Callable::Function {
+            function: 0,
+            captures: Vec::new(),
+        }));
+        let class = run(&mut r, 26, &[init.clone(), proto.clone(), Value::Null]);
+        assert_eq!(run(&mut r, 27, &[class.clone()]), init);
+        assert_eq!(run(&mut r, 34, &[class.clone()]), s("function"));
+        assert!(r
+            .operation(2, &[&class, &s("prototype"), &fake], 0)
+            .unwrap_err()
+            .contains("read-only"));
+        assert!(r
+            .operation(25, &[&class, &s("prototype")], 0)
+            .unwrap_err()
+            .contains("configurable"));
+        run(
+            &mut r,
+            20,
+            &[
+                proto.clone(),
+                s("writeOnly"),
+                Value::Undefined,
+                Value::Undefined,
+            ],
+        );
+        assert_eq!(run(&mut r, 1, &[proto, s("writeOnly")]), Value::Undefined);
+        assert_eq!(
+            run(&mut r, 99, &[n(4503599627370497.0)]),
+            n(4503599627370497.0)
+        );
+        let Value::Number(invalid) = run(&mut r, 35, &[s("inf")]) else {
+            panic!()
+        };
+        assert!(invalid.is_nan());
+    }
+}

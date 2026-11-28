@@ -696,7 +696,7 @@ impl Registry {
 }
 
 fn null(v: &Value) -> bool {
-    matches!(v, Value::Null)
+    matches!(v, Value::Null | Value::Undefined)
 }
 fn string(v: &Value) -> Result<&str> {
     if let Value::String(v) = v {

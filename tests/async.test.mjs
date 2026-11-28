@@ -154,7 +154,6 @@ test('invalid asynchronous forms fail explicitly instead of dropping work', () =
 		`setTimeout('console.log(1)',1);`,
 		`setTimeout(()=>{},1,42);`,
 		`const date=new Date();date.getFullYear();`,
-		`Promise.all([Promise.resolve(1)]);`,
-		`const object={callback:()=>1};object.callback();`,
+		`Promise.all(new Set([Promise.resolve(1)]));`,
 	]) assert.throws(() => compile(source), /assignable|argument|unsupported|supports|literal|configuration/i, source);
 });

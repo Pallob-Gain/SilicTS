@@ -151,8 +151,9 @@ test('SDK method and callback declarations define UART dispatch without compiler
 	const bindings = join(directory, 'sdk/hardware/uart/bindings.mjs');
 	let metadata = readFileSync(bindings, 'utf8');
 	for (const [previous, replacement] of [['read', 'receiveByte'], ['write', 'send'], ['onData', 'onChunk'], ['onReadable', 'onBytes']]) {
-		assert.equal(metadata.split(`member: '${previous}'`).length, 2);
-		metadata = metadata.replace(`member: '${previous}'`, `member: '${replacement}'`);
+		// Read/write have both legacy static and ordinary opaque-handle bindings.
+		assert.equal(metadata.split(`member: '${previous}'`).length, ['read', 'write'].includes(previous) ? 3 : 2);
+		metadata = metadata.replaceAll(`member: '${previous}'`, `member: '${replacement}'`);
 	}
 	writeFileSync(bindings, metadata);
 	const copied = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);

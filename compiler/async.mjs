@@ -3,7 +3,8 @@ import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
-const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
+	ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
 const ancestor = (node, parent) => { for (let current = node; current; current = current.parent) if (current === parent) return true; return false; };
 const owner = node => { for (let current = node.parent; current; current = current.parent) if (isFunction(current) || ts.isSourceFile(current)) return current; };
 
@@ -11,22 +12,23 @@ export class AsyncLanguage {
 	constructor(compiler) {
 		this.compiler = compiler;
 		this.captured = new Set();
-		this.scanCaptures(compiler.sourceFile);
+		for(const source of compiler.graph.files) this.scanCaptures(source);
 	}
 	scanCaptures(root) {
 		const reachable = new Set();
 		const visit = node => {
+			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node))return;
 			// Declaring an unused helper does not materialize its environment.
 			if (ts.isFunctionDeclaration(node)) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 				const fn = this.compiler.graph.functionDeclaration(node);
 				if (fn && this.compiler.graph.functions.has(fn) && !reachable.has(fn)) {
-					reachable.add(fn); visit(fn.body);
+					reachable.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
 				}
 			}
 			if (ts.isIdentifier(node)) {
-				const symbol = this.compiler.checker.getSymbolAtLocation(node), declaration = symbol?.valueDeclaration;
-				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)) && owner(declaration) !== owner(node))
+				const symbol = this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(node)), declaration = symbol?.valueDeclaration;
+				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration)) && owner(declaration) !== owner(node))
 					this.captured.add(symbol);
 			}
 			ts.forEachChild(node, visit);
@@ -47,9 +49,17 @@ export class AsyncLanguage {
 	isPromise(type) { return type.getSymbol()?.name === 'Promise' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
 	isDate(type) { return type.getSymbol()?.name === 'Date' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
 	isCallable(type) { return this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0; }
+	promiseOperation(fn,kind,values,node) {
+		this.use(fn,node);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,13);
+		return fn.callValues(OP.PROMISE_OP,kind,values,node);
+	}
 	staticSetup(node, seen = new Set()) {
-		if (this.compiler.staticShape(node) || this.compiler.resourceCall(node) ||
+		if (!node) return false;
+		if(this.compiler.graph.isFunctionNamespace(node))return true;
+		if (this.compiler.resourceCall(node) ||
 			this.compiler.isApiCall(node, '@uvm/core', 'state') || this.compiler.isApiCall(node, '@uvm/ui', 'state')) return true;
+		if (ts.isObjectLiteralExpression(node)) return false;
+		if (this.compiler.staticShape(node) && !this.compiler.libraryLanguage?.object(this.compiler.checker.getTypeAtLocation(node))) return true;
 		if (ts.isIdentifier(node)) {
 			const symbol = this.compiler.resolveSymbol(node), declaration = this.compiler.graph.constants.get(symbol);
 			if (!declaration || seen.has(symbol)) return false;
@@ -80,15 +90,21 @@ export class AsyncLanguage {
 		const functions = fn.componentContext?.callables ?? compiler.callableFunctions;
 		let callee = functions.get(declaration);
 		if (callee) return callee;
-		if (!declaration.body || declaration.typeParameters?.length || declaration.asteriskToken ||
-			declaration.modifiers?.some(modifier => ![ts.SyntaxKind.AsyncKeyword, ts.SyntaxKind.ExportKeyword].includes(modifier.kind)))
-			fn.fail(declaration, 'Callbacks require a function body without generic parameters or generators');
-		for (const parameter of declaration.parameters) if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer || parameter.questionToken)
-			fn.fail(parameter, 'Callback parameters require simple names without defaults, rest, or destructuring');
+		if (!declaration.body || declaration.asteriskToken ||
+			declaration.modifiers?.some(modifier => ![ts.SyntaxKind.AsyncKeyword, ts.SyntaxKind.ExportKeyword,ts.SyntaxKind.DefaultKeyword].includes(modifier.kind)))
+			fn.fail(declaration, 'Callbacks require a function body without generators');
+		const parameters=[...declaration.parameters].filter(parameter=>parameter.name?.text!=='this');
+		let thisUsed=false;
+		const scanThis=item=>{if(item!==declaration.body&&isFunction(item)&&!ts.isArrowFunction(item))return;if(item.kind===ts.SyntaxKind.ThisKeyword)thisUsed=true;ts.forEachChild(item,scanThis);};
+		scanThis(declaration.body);
+		const captureThis=ts.isArrowFunction(declaration)&&thisUsed&&fn.thisRegister!==undefined;
+		const receivesThis=!ts.isArrowFunction(declaration)&&(thisUsed||declaration.parameters.some(parameter=>parameter.name?.text==='this'));
 		const captures = new Map(), visitedFunctions = new Set([declaration]);
+		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
+		if(lexicalClass){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
 			if (ts.isIdentifier(item)) {
-				const symbol = compiler.checker.getSymbolAtLocation(item), target = symbol?.valueDeclaration;
+				const symbol = compiler.graph.resolve(compiler.checker.getSymbolAtLocation(item)), target = symbol?.valueDeclaration;
 				if (target && !ancestor(target, declaration)) {
 					const local = fn.localSymbol(symbol) ?? this.startup?.localSymbol(symbol);
 					if (local) captures.set(symbol, local);
@@ -99,16 +115,22 @@ export class AsyncLanguage {
 			}
 			ts.forEachChild(item, visit);
 		};
+		for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);
 		visit(declaration.body);
-		if (captures.size + declaration.parameters.length > 32) fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
+		if (captures.size + Number(captureThis) + Number(receivesThis) + parameters.length > 32) fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
 		callee = compiler.makeFunction(declaration.name?.text ?? `callback_${compiler.functions.length}`);
 		callee.componentContext = fn.componentContext;
+		callee.classContext=lexicalClass;callee.classStatic=lexicalClass?fn.classStatic:undefined;
 		callee.stateSymbols = fn.stateSymbols;
 		callee.async = asyncModifier(declaration);
-		callee.captureCount = captures.size;
+		callee.captureThis=captureThis;callee.receivesThis=receivesThis;
+		callee.captureCount = captures.size+Number(captureThis);
 		callee.captureSymbols = [...captures.keys()];
+		const rest=parameters.findIndex(parameter=>parameter.dotDotDotToken);
+		callee.restIndex=rest<0?255:callee.captureCount+Number(receivesThis)+rest;
+		if(receivesThis||captureThis||rest>=0||parameters.some(parameter=>parameter.initializer||parameter.questionToken||!ts.isIdentifier(parameter.name))) compiler.minimumVersion=Math.max(compiler.minimumVersion,13);
 		functions.set(declaration, callee);
-		compiler.callables.push({ fn: callee.id, arity: captures.size + declaration.parameters.length });
+		compiler.callables.push({ fn: callee.id, arity: callee.captureCount + Number(receivesThis) + parameters.length });
 		compiler.callableQueue.push({ declaration, fn: callee, captures });
 		if (callee.async || captures.size) this.use(fn, node);
 		return callee;
@@ -121,6 +143,7 @@ export class AsyncLanguage {
 			if (!local?.cell) fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
 			return local.register;
 		});
+		if(callee.captureThis){const cell=fn.register(node);fn.emit(OP.CELL,cell,fn.thisRegister);values.push(cell);}
 		fn.calls.add(callee.id); fn.callSites.push({ function: callee.id, node });
 		return fn.callValues(OP.CLOSURE, callee.id, values, node);
 	}
@@ -170,16 +193,26 @@ export class AsyncLanguage {
 			const local = fn.local(expression);
 			if (local && this.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
 				this.use(fn, node);
-				return fn.call(OP.INVOKE, fn.expression(expression), args, node);
+				return this.compiler.libraryLanguage.invoke(fn,fn.expression(expression),args,node);
 			}
 		}
 		if (!ts.isPropertyAccessExpression(expression) || expression.questionDotToken) return;
 		const receiver = expression.expression, name = expression.name.text;
 		if (this.global(receiver, 'Promise')) {
 			this.use(fn, node);
-			if (!['resolve', 'reject'].includes(name) || args.length > 1) fn.fail(node, 'Promise supports resolve(value), reject(reason), and constructor executors');
-			const value = args.length ? fn.expression(args[0]) : fn.loadConstant(null, node), result = fn.register(node);
+			if(['all','race','allSettled','any'].includes(name)){
+				if(args.length!==1||ts.isSpreadElement(args[0])||!this.compiler.libraryLanguage.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,`Promise.${name} requires one ordinary array; general iterables are unsupported`);
+				return this.promiseOperation(fn,{all:2,race:3,allSettled:4,any:5}[name],[fn.expression(args[0])],node);
+			}
+			if (!['resolve', 'reject'].includes(name) || args.length > 1 || args.some(ts.isSpreadElement)) fn.fail(node, 'Unsupported Promise static operation');
+			const value = args.length ? fn.expression(args[0]) : fn.implicitReturnValue(node), result = fn.register(node);
 			fn.emit(name === 'resolve' ? OP.PROMISE_RESOLVE : OP.PROMISE_REJECT, result, value); return result;
+		}
+		if(this.isPromise(this.compiler.checker.getTypeAtLocation(receiver))){
+			if(!['then','catch','finally'].includes(name)||args.length>(name==='then'?2:1)||args.some(ts.isSpreadElement))fn.fail(node,'Promise values support then(onFulfilled?, onRejected?), catch(onRejected?), and finally(onFinally?)');
+			const promise=fn.expression(receiver),handlers=args.map(argument=>fn.expression(argument)),missing=()=>this.compiler.libraryLanguage.undefined(fn,node);
+			if(name==='finally')return this.promiseOperation(fn,1,[promise,handlers[0]??missing()],node);
+			return this.promiseOperation(fn,0,[promise,name==='catch'?missing():handlers[0]??missing(),name==='catch'?handlers[0]??missing():handlers[1]??missing()],node);
 		}
 		if (this.global(receiver, 'Date')) {
 			this.use(fn, node);

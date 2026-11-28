@@ -119,14 +119,17 @@ function saveLibrary(project,manifest,lockEntry) {
 	return {...manifest,directory};
 }
 async function clangPath(explicit){return (await import('./aot.mjs')).findClang(explicit);}
-export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[]}) {
+export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host']}) {
+	if(!Array.isArray(targets)||!targets.length)throw new Error('Native library targets must be a nonempty array of host or esp32s3');
+	for(const target of targets)if(!['host','esp32s3'].includes(target))throw new Error(`Unsupported native library target ${String(target)}; expected host or esp32s3`);
+	targets=[...new Set(targets)];
 	project=path.resolve(project);header=path.resolve(project,header);
 	includeDirectories=includeDirectories.map(file=>path.resolve(project,file));
 	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines});
 	const files=[header,...sources.map(file=>path.resolve(project,file))];
 	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(project,file),digest(fs.readFileSync(file))])}));
-	const manifest=normalizedManifest(identifier(name??path.basename(header,path.extname(header))),{header,language,className,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,revision,rejected:discovered.rejected},discovered.exports);
-	return saveLibrary(project,manifest,{provider:'local',header:relative(project,header),sources:files.slice(1).map(file=>relative(project,file)),revision});
+	const manifest=normalizedManifest(identifier(name??path.basename(header,path.extname(header))),{header,language,className,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected},discovered.exports);
+	return saveLibrary(project,manifest,{provider:'local',header:relative(project,header),sources:files.slice(1).map(file=>relative(project,file)),targets,revision});
 }
 export async function addArduino(project,name,{version,recipe:recipePath,clang}={}) {
 	project=path.resolve(project);const id=identifier(name);
@@ -184,8 +187,9 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 export async function libraryCommand(args,project=process.cwd()) {
 	const [command,...rest]=args;
 	const options={sources:[],includeDirectories:[],defines:[]},positional=[];
-	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines'};
-	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
-	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],options);else if(command==='bind'&&positional.length===1)result=await bindLibrary(project,{...options,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS]');
+	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets'};
+	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(flag==='targets')(options.targets??=[]).push(value);else if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
+	if(command==='add'&&options.targets)throw new Error('--target is supported by bind; Arduino target support is defined by its recipe');
+	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],options);else if(command==='bind'&&positional.length===1)result=await bindLibrary(project,{...options,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--target host|esp32s3 ...]');
 	console.log(`Bound ${result.exports.length} functions as ${result.module}`);for(const rejected of result.rejected??[])console.log(`Not bound: ${rejected.name}: ${rejected.reason}`);return result;
 }

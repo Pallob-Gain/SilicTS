@@ -1,7 +1,19 @@
 // uVM hardware module. Project license not yet selected.
 
-export interface SpiBus { readonly __spiBus: unique symbol }
-export interface I2cBus { readonly __i2cBus: unique symbol }
+export interface SpiBus {
+	readonly __spiBus: unique symbol;
+	/** Full-duplex transfer, 1..4096 bytes at 100 kHz..40 MHz. Drive chip select explicitly through GPIO. */
+	transfer(data: SerialBuffer | ArrayBuffer | ArrayBufferView, frequencyHz: number, mode: 0 | 1 | 2 | 3): SerialBuffer | null;
+}
+export interface I2cBus {
+	readonly __i2cBus: unique symbol;
+	/** Seven-bit address 0x08..0x77. False means NACK/timeout; invalid arguments remain fatal. */
+	write(address: number, data: SerialBuffer | ArrayBuffer | ArrayBufferView): boolean;
+	/** Read 1..4096 bytes. Null means NACK/timeout or no simulated response. */
+	read(address: number, length: number): SerialBuffer | null;
+	/** Write then read with a repeated START, without releasing the bus between phases. */
+	writeRead(address: number, data: SerialBuffer | ArrayBuffer | ArrayBufferView, length: number): SerialBuffer | null;
+}
 export interface GpioInput {
 	readonly __uvmGpio: unique symbol;
 	read(): boolean;

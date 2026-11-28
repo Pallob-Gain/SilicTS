@@ -9,3 +9,5 @@ uint8_t byteValue(uint8_t value);
 
 // Deliberately unsupported: ownership of returned storage is unspecified.
 const char* borrowedText();
+//loop test in native
+int32_t loopTest(int32_t count);

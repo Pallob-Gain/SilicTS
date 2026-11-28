@@ -7,6 +7,7 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/spi_master.h"
+#include "driver/i2c_master.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
@@ -30,6 +31,10 @@ static int panel_bus = -1;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
 static const esp_partition_t *asset_partition;
+static bool generic_spi_owned[2];
+static int generic_spi_pins[2][3] = {{-1,-1,-1},{-1,-1,-1}};
+static i2c_master_bus_handle_t generic_i2c[2];
+static int generic_i2c_pins[2][2] = {{-1,-1},{-1,-1}};
 
 double uvm_wall_time_ms(void) {
     struct timeval now;
@@ -108,6 +113,77 @@ void uvm_uart_close(uint32_t port) {
     }
 }
 
+/* SilicTS bus transactions execute synchronously on the runtime owner thread.
+ * No transaction or application buffer outlives this call. Configuration is
+ * supplied only from the already validated static hardware description. */
+static int32_t bus_transaction_result(esp_err_t error) {
+    if (error == ESP_OK) return 0;
+    if (error == ESP_ERR_TIMEOUT || error == ESP_FAIL || error == ESP_ERR_NOT_FOUND) return 1;
+    return error;
+}
+
+int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso, uint32_t hz, uint32_t mode, const uint8_t *tx, uint8_t *rx, uint32_t length) {
+    if ((port != 2 && port != 3) || !valid_pin(sck) || !valid_pin(mosi) || (miso >= 0 && !valid_pin(miso)) || hz < 100000 || hz > 40000000 || mode > 3 || !tx || !rx || length == 0 || length > 4096) return ESP_ERR_INVALID_ARG;
+    const unsigned index = port - 2;
+    spi_host_device_t host = port == 2 ? SPI2_HOST : SPI3_HOST;
+    if (panel_bus == host) {
+        if (panel_pins[0] != sck || panel_pins[1] != mosi || panel_pins[2] != miso) return ESP_ERR_INVALID_STATE;
+    } else if (generic_spi_owned[index]) {
+        if (generic_spi_pins[index][0] != sck || generic_spi_pins[index][1] != mosi || generic_spi_pins[index][2] != miso) return ESP_ERR_INVALID_STATE;
+    } else {
+        spi_bus_config_t config = { .mosi_io_num=mosi, .miso_io_num=miso, .sclk_io_num=sck, .quadwp_io_num=-1, .quadhd_io_num=-1, .max_transfer_sz=4096 };
+        esp_err_t error = spi_bus_initialize(host, &config, SPI_DMA_CH_AUTO);
+        if (error != ESP_OK) return error;
+        generic_spi_owned[index] = true;
+        generic_spi_pins[index][0] = sck; generic_spi_pins[index][1] = mosi; generic_spi_pins[index][2] = miso;
+    }
+    spi_device_interface_config_t config = { .clock_speed_hz=(int)hz, .mode=mode, .spics_io_num=-1, .queue_size=1 };
+    spi_device_handle_t device = NULL;
+    esp_err_t error = spi_bus_add_device(host, &config, &device);
+    if (error != ESP_OK) return error;
+    spi_transaction_t transaction = { .length=(size_t)length * 8, .tx_buffer=tx, .rx_buffer=rx };
+    /* At the minimum supported clock, 4096 bytes takes less than 330 ms. */
+    error = spi_device_polling_transmit(device, &transaction);
+    esp_err_t removed = spi_bus_remove_device(device);
+    return removed == ESP_OK ? bus_transaction_result(error) : removed;
+}
+
+int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length) {
+    if (port > 1 || !valid_pin(sda) || !valid_pin(scl) || sda == scl || hz < 1 || hz > 1000000 || address < 0x08 || address > 0x77 || tx_length > 4096 || rx_length > 4096 || (tx_length && !tx) || (rx_length && !rx) || (!tx_length && !rx_length)) return ESP_ERR_INVALID_ARG;
+    if (generic_i2c[port]) {
+        if (generic_i2c_pins[port][0] != (int)sda || generic_i2c_pins[port][1] != (int)scl) return ESP_ERR_INVALID_STATE;
+    } else {
+        i2c_master_bus_config_t config = { .i2c_port=(i2c_port_num_t)port, .sda_io_num=(gpio_num_t)sda, .scl_io_num=(gpio_num_t)scl, .clk_source=I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt=7, .flags.enable_internal_pullup=true };
+        esp_err_t error = i2c_new_master_bus(&config, &generic_i2c[port]);
+        if (error != ESP_OK) return error;
+        generic_i2c_pins[port][0] = sda; generic_i2c_pins[port][1] = scl;
+    }
+    i2c_device_config_t config = { .dev_addr_length=I2C_ADDR_BIT_LEN_7, .device_address=address, .scl_speed_hz=hz };
+    i2c_master_dev_handle_t device = NULL;
+    esp_err_t error = i2c_master_bus_add_device(generic_i2c[port], &config, &device);
+    if (error != ESP_OK) return error;
+    if (tx_length && rx_length) error = i2c_master_transmit_receive(device, tx, tx_length, rx, rx_length, 1000);
+    else if (tx_length) error = i2c_master_transmit(device, tx, tx_length, 1000);
+    else error = i2c_master_receive(device, rx, rx_length, 1000);
+    esp_err_t removed = i2c_master_bus_rm_device(device);
+    return removed == ESP_OK ? bus_transaction_result(error) : removed;
+}
+
+void uvm_buses_close(void) {
+    for (unsigned i=0; i<2; i++) {
+        if (generic_i2c[i]) { i2c_del_master_bus(generic_i2c[i]); generic_i2c[i] = NULL; }
+        if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : SPI3_HOST); generic_spi_owned[i] = false; }
+        for (unsigned j=0; j<2; j++) {
+            if (generic_i2c_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_i2c_pins[i][j]);
+            generic_i2c_pins[i][j] = -1;
+        }
+        for (unsigned j=0; j<3; j++) {
+            if (generic_spi_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_spi_pins[i][j]);
+            generic_spi_pins[i][j] = -1;
+        }
+    }
+}
+
 static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *context) {
     (void)io; (void)event;
     BaseType_t wake = pdFALSE;
@@ -142,7 +218,7 @@ int32_t uvm_display_open(uint32_t port, uint32_t width, uint32_t height, int32_t
     transfer_pixels = heap_caps_malloc(transfer_capacity, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     transfer_done = xSemaphoreCreateBinary();
     if (!transfer_pixels || !transfer_done) { uvm_display_close(); return ESP_ERR_NO_MEM; }
-    spi_bus_config_t bus = { .mosi_io_num = mosi, .miso_io_num = miso, .sclk_io_num = sck, .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = (int)transfer_capacity };
+    spi_bus_config_t bus = { .mosi_io_num = mosi, .miso_io_num = miso, .sclk_io_num = sck, .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = (int)(transfer_capacity < 4096 ? 4096 : transfer_capacity) };
     esp_err_t error = spi_bus_initialize(host, &bus, SPI_DMA_CH_AUTO);
     if (error != ESP_OK) { uvm_display_close(); return error; }
     panel_bus = host;
