@@ -14,6 +14,8 @@ The [documentation index](docs/README.md) links the implementation contracts and
 
 ## Compilation and execution
 
+Track supported language features and remaining work in the [feature implementation tracker](docs/feature-status.md), with separate implemented, partial, and not-yet-implemented statuses.
+
 SilicTS is the platform name. **uVM** remains the name of the intermediate bytecode format and its interpreter, and compiled packages keep the **`.uvm`** extension.
 
 ```mermaid
@@ -168,7 +170,7 @@ npm run build:headless
 node tools/silicts.mjs run out/headless.uvm
 ```
 
-This example creates an output and an input, writes the output, and uses global `console.log` to record their simulated values. No logging import is needed. The CLI detects that it has neither a display nor UARTs, prints the startup snapshot, and exits without opening a window. Applications with timers stay alive until their scheduled work ends; run `npm run sim:timers` for async/await, intervals, cancellation, Date, and `timer.getMicroseconds()`. See the [async guide](docs/async-guide.md). GPIO interrupt callbacks remain future work. `inspect` validates a package and prints its configuration without executing startup. Snapshots include `application`, `gpio`, per-command `logs`, `serial`, and `serialTx`. For a generic desktop display without physical wiring, use `npm run build:desktop` and run `out/desktop.uvm`.
+This example creates an output and an input, writes the output, and uses global `console.log` to record their simulated values. No logging import is needed. The CLI detects that it has neither a display nor UARTs, prints the startup snapshot, and exits without opening a window. Applications with timers stay alive until their scheduled work ends; run `npm run sim:timers` for async/await, intervals, cancellation, Date, and `timer.getMicroseconds()`. See the [async guide](docs/async-guide.md). GPIO edge callbacks are supported through `input.onChange`; see the [GPIO workbench](docs/gpios-guide.md). `inspect` validates a package and prints its configuration without executing startup. Snapshots include `application`, `gpio`, per-command `logs`, `serial`, and `serialTx`. For a generic desktop display without physical wiring, use `npm run build:desktop` and run `out/desktop.uvm`.
 
 To keep a display-free application open in the hardware inspector, use `node tools/silicts.mjs run out/headless.uvm --gui`. This opens the diagnostic tabs and bottom Console pane without adding an application display. Input controls change virtual pin levels without rerunning startup; registered GPIO edge callbacks run on the runtime owner.
 

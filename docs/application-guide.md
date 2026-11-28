@@ -101,7 +101,7 @@ node tools/silicts.mjs run out/counter.uvm
 
 `npm run build:counter` and `npm run sim` are shortcuts for the build and run steps. The startup message appears in the always-visible **Console** pane at the bottom of the simulator. Drag the divider above it to resize the pane; it remains visible when you switch inspector tabs. `console.error(...)` messages appear in red; logging an error does not stop the application.
 
-One display and one root component are currently supported. A created display must be passed to `render`. Hardware setup is static configuration; resources are initialized before startup bytecode runs. Nested components and runtime resource creation are not supported yet.
+One display and one root component are currently supported. A created display must be passed to `render`. Hardware setup is static configuration; resources are initialized before startup bytecode runs. Named child components expand at compile time; see [static component composition](modules-guide.md#static-component-composition). Dynamic widget creation and runtime resource creation remain unsupported. The [feature tracker](feature-status.md) records the current language and UI subset.
 
 Resource handles are known valid after build-time configuration checks. Direct conditions on a handle are true and `!handle` is false; they do not detect a missing physical device. Invalid resource declarations fail compilation and cannot be recovered with runtime `try/catch`.
 
@@ -262,7 +262,7 @@ These features select at least UVM4 and work in startup, click handlers, and UAR
 
 ## Logging
 
-Use global `console.log(...)` for ordinary messages and `console.error(...)` for error-level messages. No import is required. Calls accept zero or more supported scalar values; UVM4 also supports Error values and caught `unknown` values; UVM7 adds diagnostic hexadecimal formatting for received buffers. `any`, undefined, and general objects are rejected. Logging is available in startup and event handlers, including UART data/readable callbacks. UART `write(...)` sends serial bytes separately from diagnostic logs.
+Use global `console.log(...)` for ordinary messages and `console.error(...)` for error-level messages. No import is required. Calls accept zero or more supported scalar values; UVM4 also supports Error values and caught `unknown` values; UVM7 adds diagnostic hexadecimal formatting for received buffers. Arbitrary `any` values and general objects are rejected. In the bootstrap runtime, `undefined` currently shares the internal null representation and prints as `null`; see [console and runtime status](error-handling.md#console-and-runtime-status). Logging is available in startup and event handlers, including UART data/readable callbacks. UART `write(...)` sends serial bytes separately from diagnostic logs.
 
 ```ts
 console.log('Count:', 3, true, null);

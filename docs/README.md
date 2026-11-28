@@ -1,5 +1,7 @@
 # SilicTS documentation
 
+For a current checklist of implemented, partial, and missing features, see the [feature implementation tracker](feature-status.md). It separates TypeScript/JavaScript support from platform capabilities and records restrictions, evidence, and how to update each status.
+
 SilicTS currently compiles a restricted TypeScript/TSX application into a verified bytecode package and executes it in a Rust desktop runtime. Display support is optional, and PNGs used by Image widgets can be embedded or kept as compiled external resources, with on-demand image reads and a bounded image cache. Target profiles, SPI/I2C wiring, and UART declarations are validated; GPIO levels are simulated and UART `onData` callbacks receive immutable byte buffers through Windows COM pairs or Linux/POSIX PTYs. TCP is an explicit optional transport. Explicit throw/catch/finally and Error values support application recovery, with visible panic diagnostics and reset for uncaught exceptions or fatal VM traps. Fatal traps bypass application catch/finally. The reference ESP-IDF host integrates physical GPIO/UART and an LVGL ST7789 display; execution on a chosen board and hardware performance measurements remain to be validated.
 
 ## Build and use applications
@@ -15,6 +17,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
+| [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
