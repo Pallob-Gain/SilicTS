@@ -1,0 +1,12 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/http/client",
+		"$(MODDABLE)/modules/data/mp3"
+	],
+	"modules": {
+		"*": "./mp3streamer"
+	},
+	"preload": [
+		"mp3streamer"
+	]
+}

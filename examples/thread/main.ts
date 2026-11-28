@@ -1,0 +1,1 @@
+//example thread usage with uVM: creating, managing, and synchronizing threads, handling thread priorities, mutexes locks, Atomic operations, and more

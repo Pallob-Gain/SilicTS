@@ -1,0 +1,37 @@
+{
+	"config": {
+		"API_KEY": "API_KEY",
+		"HOME": "HOME_ADDRESS",
+		"WORK": "WORK_ADDRESS"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(MODDABLE)/modules/crypt/tls.json",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"creation": {
+		"static": 98304
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"./directions"
+		]
+	},
+	"resources":{
+		"*-mask": [
+			"./assets/masks/*"
+		],
+		"*": [
+			"$(MODULES)/crypt/data/ca233"
+		]
+	},
+	"platforms": {
+		"esp32/m5paper": {},
+		"...": {
+			"error": "Platform not supported - esp32/m5paper only"
+		}
+	}
+}

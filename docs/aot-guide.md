@@ -1,0 +1,118 @@
+# LLVM ahead-of-time compilation
+
+SilicTS can compile a verified `.uvm` package into a native desktop executable through LLVM. The existing TypeScript/TSX compiler still produces the portable package first. The AOT compiler translates its functions and control flow into LLVM IR, and the native linker combines the resulting object code with Rust runtime support. Application source is not evaluated during this process, and no generated C application is involved.
+
+```text
+TypeScript / TSX → .uvm → verified intermediate representation → LLVM IR
+                                                                  ↓
+                                                     native object + runtime
+                                                                  ↓
+                                                        desktop executable
+```
+
+## Requirements
+
+Use the repository's existing Node.js and Rust requirements, the native linker for your Rust host, and LLVM/Clang 20. The initial Windows toolchain is LLVM 20.1.8 with the `x86_64-pc-windows-msvc` Rust host. A host AOT build does not need GTK because it uses the command-line runtime.
+
+Select Clang with `--clang PATH`, `UVM_CLANG`, or `UVM_LLVM_DIR` pointing to the toolchain root. The build also checks the repository cache at `.cache/llvm/20.1.8/bin/clang.exe` on Windows and the system path. Tools are invoked with argument arrays; paths containing spaces are supported. A toolchain mismatch should fail before executable publication.
+
+The workspace's portable Windows compiler was extracted from the official LLVM release without running its installer or changing the machine PATH:
+
+- Release: [LLVM 20.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-20.1.8).
+- Asset: `LLVM-20.1.8-win64.exe`.
+- SHA256: `3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b`.
+
+Downloaded tools, emitted IR, objects, executables, and benchmark output belong in ignored cache/output directories and must not be committed.
+
+## Build a native application
+
+```sh
+node tools/silicts.mjs build examples/aot/main.ts --target desktop -o out/aot.uvm
+node tools/silicts.mjs aot out/aot.uvm -o out/aot.exe --opt 2 --emit-ir out/aot.ll
+```
+
+Use `out/aot` instead of `out/aot.exe` on Linux. `npm run build:aot` builds the same example package. AOT currently targets the build machine's Rust host ABI. The package's hardware profile describes simulated resources; compiling a package containing an ESP32-S3 reference profile on Windows does not create ESP32-S3 firmware.
+
+`--opt` selects LLVM optimization level `0`, `1`, `2`, `3`, `s`, or `z`. `--emit-ir` retains an inspectable copy of the LLVM IR. These options do not remove application limits or change number/exception semantics. `--target host` selects the desktop native host. Use the separate `firmware` command for ESP32-S3 firmware, as described in the [firmware guide](../platforms/esp32s3/README.md).
+
+The resulting executable implements the existing JSON snapshot and command protocol. It executes startup and accepts commands such as `snapshot`, `reset`, and `dispose` through standard input, allowing the same command sequences to test interpreted and native execution. It does not open the GTK simulator or create serial monitor devices by itself.
+
+For example, in PowerShell:
+
+```powershell
+.\out\aot.exe --inspect
+"quit" | .\out\aot.exe --budget 100000
+```
+
+The executable embeds its verified package, including metadata, constants, and bytecode used for validation; execution uses the generated native functions. It does not need the original `.uvm` file at launch. Embedded image pixels remain indexed rather than eagerly copied into runtime RAM. External compiled assets are validated and copied one at a time beside the executable in `assets/`; keep that directory with the executable when moving it. Image reads retain the existing per-asset bounds.
+
+The adjacent `NAME.exe.aot.json` (or `NAME.aot.json` for a native output without `.exe`) records the LLVM/Rust versions, target, optimization, package SHA256, object/executable sizes, external asset paths, and lowering/codegen/link timings. The manifest is build information; runtime validation uses the embedded package and generated function identity.
+
+## What is shared with the interpreter
+
+UVM1-10 packages retain their existing encodings. UVM11 adds managed binary-memory operations; see the [buffer guide](buffer-guide.md) for the supported source API and limits. The generated functions use native control flow and direct helper calls. They share managed values, reference-counted identities, scalar state, reactive dependency tracking, GPIO operations, UART buffer operations, logging, and limits with the interpreter.
+
+Application `throw`, `catch`, and `finally` keep their defined ordering across helper calls. Uncaught throws follow the panic/reset path. Fatal instruction, type, allocation, and call-depth traps remain uncatchable and skip application `finally`; host/runtime resource cleanup still runs. Generated code uses explicit status results across the native interface instead of Rust/C++ stack unwinding.
+
+The native interface is C-compatible but does not expose Rust memory layouts. [AOT ABI version 2](spec/aot-abi-v2.md) passes an opaque context to generated functions and returns `OK = 0`, `THROWN = 1`, `TRAP = 2`, or `SUSPENDED = 3`. Async functions resume through native instruction blocks; the runtime retains their registers between segments. Every instruction charges the same budget and records its source bytecode position before executing. Generated code and the package must match the function count and executable fingerprint before mounting. That fingerprint detects accidental mismatches; it is not a signature or authentication mechanism. Rebuild older ABI v1 native output before attaching it to the current runtime; UVM1–9 portable packages remain compatible.
+
+Built-in GPIO imports and UART instructions share the same execution services as linked native libraries. `add arduino TFT_eSPI` installs the pinned Arduino library and its binding recipe; `bind` discovers supported functions from a C/C++ header using Clang. The AOT build verifies package imports against generated signature metadata, compiles the selected wrappers and library sources, and links their Rust registry into the executable. Target-only libraries fail explicitly on a host without an implementation. See the [native library guide](native-libraries-guide.md) for supported signatures, ownership, and examples.
+
+## Check the toolchain
+
+```sh
+node tools/aot-probe.mjs
+node tools/aot-probe.mjs --clang "C:/path/to/LLVM/bin/clang.exe"
+```
+
+The host probe generates a small LLVM function, compiles it to a native object, links it to a Rust caller, and checks that execution returns the expected result. The command saves source, object, executable, and `report.json` in a fresh directory under `.cache/aot-probes/`; `--output DIRECTORY` selects a different parent directory. It never replaces existing probe files.
+
+`npm run probe:aot` invokes the host probe. `npm run test:aot` runs the focused AOT comparisons; the full `npm test` and `cargo test --workspace` remain required for changes spanning compiler/runtime contracts.
+
+For an installed Espressif toolchain, explicitly select its compiler and GNU linker:
+
+```sh
+node tools/aot-probe.mjs --esp-clang "C:/Espressif/esp-clang/bin/clang.exe" --esp-linker "C:/Espressif/xtensa-esp-elf/bin/xtensa-esp32s3-elf-ld.exe"
+```
+
+The optional check requests `xtensa-esp-elf` with CPU `esp32s3`, emits an object, and attempts relocatable linking. Without those tools the report says `not-configured`. A successful probe establishes only the tested compiler/object/linker combination. It does not prove Rust runtime, ESP-IDF, C++ library, physical peripheral, or firmware-image compatibility. See [Espressif's toolchain documentation](https://docs.espressif.com/projects/rust/book/getting-started/toolchain.html) for the separate Xtensa Rust/LLVM requirements.
+
+The initial Windows probe passed with Espressif Clang `20.1.1` (`esp-20.1.1_20250829`) and GNU ld `2.43.1` from the `esp-14.2.0_20241119` toolchain. Both the generated and linked files are little-endian ELF32 Xtensa relocatable objects. The portable archives were verified against official release metadata:
+
+| Archive | SHA256 |
+| --- | --- |
+| `clang-esp-20.1.1_20250829-x86_64-w64-mingw32.tar.xz` | `f40d7fa0efa399d129b675585355a7ef42a3492188d743e8e089b6038fcc0da1` |
+| `xtensa-esp-elf-14.2.0_20241119-x86_64-w64-mingw32.zip` | `62ae704777d73c30689efff6e81178632a1ca44d1a2d60f4621eb997e040e028` |
+
+Compiler metadata is available in the [Espressif LLVM release](https://github.com/espressif/llvm-project/releases/tag/esp-20.1.1_20250829); the GNU archive hash is recorded in [ESP-IDF v5.5's tool manifest](https://github.com/espressif/esp-idf/blob/v5.5/tools/tools.json). Downloading these tools does not install ESP-IDF or complete the embedded runtime port.
+
+## Measure performance
+
+```sh
+node tools/benchmark-aot.mjs
+node tools/benchmark-aot.mjs --iterations 1000 --samples 7 --warmup 100 --opt 2
+```
+
+`npm run bench:aot` runs the benchmark with its defaults. The benchmark compares an optimized interpreter and native application using the same package, workload, and limits. It covers arithmetic loops, ordinary helper calls, and GPIO helpers. Each run checks equivalent snapshots and instruction counts before accepting measurements, alternates interpreter/native sample order, and reports the median plus the observed range. Results and generated artifacts go to `out/aot-benchmark/`; `--output DIRECTORY` selects another location.
+
+Timing covers repeated in-process application reset/startup, including managed frames, runtime checks, and simulated resources. It excludes compilation, process startup, package loading, warmup, snapshot serialization, and stdout. `results.json` includes toolchain/host details, raw sample times, iteration counts, package/executable sizes, build timings, and logs. Helper-call overhead, bounds checks, value management, and logging can dominate small workloads; LLVM AOT does not promise a speedup for every program.
+
+For an existing package, both native and interpreted command-line hosts accept `--benchmark N --warmup N --command "reset"` or `--command "click WIDGET_ID"`. These commands time execution without serializing a snapshot per iteration. The final benchmark response includes the final observable snapshot. Use identical packages, command sequences, and budgets for comparisons; a changed workload is not an AOT speed comparison.
+
+Desktop results are not ESP32-S3 timing, RAM, flash, or display measurements. The GTK4 simulator uses LVGL to render the application framebuffer; GTK retains the inspector and window controls. The firmware build uses the same LVGL scene renderer with partial RGB565 display transfers. Other graphics libraries are optional native bindings and must not claim the same display or pins at the same time.
+
+### Initial Windows baseline
+
+The first measured backend uses shared runtime helpers for managed values and exact instruction checks. On this workspace's Intel Core i9-12900HK, Windows x64, LLVM 20.1.8 at `-O2`, and Rust 1.97.1, the median times were:
+
+| Workload | Interpreter, microseconds/run | LLVM AOT, microseconds/run | Native executable bytes |
+| --- | ---: | ---: | ---: |
+| Arithmetic, 1,000 loop iterations | 237.3 | 239.5 | 398,848 |
+| Helper calls, 500 loop iterations | 192.9 | 215.3 | 399,872 |
+| GPIO helpers, 500 loop iterations | 214.7 | 239.4 | 400,896 |
+
+Each result uses seven alternating interpreter/native samples, 1,000 command iterations per sample, and 100 warmup iterations. Package loading, process launch, compilation, snapshot serialization and output are excluded. Managed frame allocation, reset, limits and application operations are included. The release interpreter executable was 357,376 bytes; native sizes include the Rust host/runtime and embedded validation package. These are desktop executable sizes, not firmware estimates.
+
+This baseline shows approximate parity for arithmetic and about 12% longer execution for the helper workloads. It does not establish a performance gain from AOT. Runtime-helper boundaries and scalar specialization are candidates for subsequent profiling and optimization. The local `out/aot-benchmark/results.json` report records raw samples, instruction counts, sizes, toolchains and build timings; rerunning `npm run bench:aot` replaces it with a fresh measurement.
+
+The architectural decision is recorded in [0011: LLVM AOT](decisions/0011-llvm-aot.md).

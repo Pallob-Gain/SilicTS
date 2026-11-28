@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/wss/client"
+	],
+	"platforms": {
+		"...": {
+			"warning": "WebSockets manifest moved to $(MODDABLE)/modules/embedded/network/wss/client"
+		}
+	}
+}

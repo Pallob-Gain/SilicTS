@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/analog",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/analog/manifest.json moved to $(MODDABLE)/modules/embedded/io/analog"
+		}
+	}
+}

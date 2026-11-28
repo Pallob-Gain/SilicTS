@@ -1,0 +1,22 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"platforms": {
+		"esp32": {
+			"include": [
+				"$(MODDABLE)/build/devices/esp32/modules/ota"
+			]
+		},
+		"...": {
+			"error": "HTTP OTA unsupported target"
+		}
+	}
+}

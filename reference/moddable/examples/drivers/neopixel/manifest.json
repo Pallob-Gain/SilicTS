@@ -1,0 +1,16 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/drivers/neopixel"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"config": {
+		"led": {
+			"rainbow": false
+		}
+	}
+}

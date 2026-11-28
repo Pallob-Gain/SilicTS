@@ -1,0 +1,15 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/data/logical",
+		"$(MODULES)/crypt/digest",
+		"$(MODDABLE)/modules/network/socket"
+	],
+	"modules": {
+		"*": [
+			"./websocket"
+		]
+	},
+	"preload": "websocket",
+	"warning": "** ECMA-419 WebSocket Client recommended over classic 'websocket' module **"
+}

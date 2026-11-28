@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/wifi",
+		"$(MODDABLE)/modules/network/net",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	}
+}

@@ -1,0 +1,44 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/drivers/ili9341",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_pixelsout.json"
+	],
+	"modules": {
+		"*": "./main",
+		"commodetto/readJPEG": "$(COMMODETTO)/commodettoReadJPEG",
+		"commodetto/loadJPEG": "$(COMMODETTO)/commodettoLoadJPEG"
+	},
+	"resources": {
+		"*-alpha": [
+			"./steps",
+			"./progress-overlay"
+		],
+		"*-mask": [
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-16",
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-28"
+		]
+	},
+	"bundle": {
+		"id": "tech.moddable.m5stickc-pedometer",
+		"devices": [
+			"esp32/m5stick_c",
+			"esp32/m5stick_cplus"
+		],
+		"icon": "./icon.png"
+	},
+	"platforms": {
+		"esp32/m5stick_c" :{
+			"config": {
+				"rotation":90
+			}
+		},
+		"esp32/m5stick_cplus":{
+			"config": {
+				"rotation":0
+			}
+		}
+	}
+}

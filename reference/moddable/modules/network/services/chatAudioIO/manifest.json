@@ -1,0 +1,52 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/base/worker",
+		"$(EMBEDDED)/io",
+		"$(EMBEDDED)/io/socket/tcp/tls",
+		"$(MODDABLE)/modules/data/headers",
+		"$(EMBEDDED)/network/https/client",
+		"$(EMBEDDED)/network/wss/client",
+		"$(EMBEDDED)/io/audio/in",
+		"$(EMBEDDED)/io/audio/out",
+		"$(MODDABLE)/modules/data/text/encoder"
+	],
+	"data": { 
+		"*": [
+			"$(MODULES)/crypt/data/ca35",
+			"$(MODULES)/crypt/data/ca109",
+			"$(MODULES)/crypt/data/ca222",
+			"$(MODULES)/crypt/data/ca233",
+			"$(MODULES)/crypt/data/ca236"
+		]
+	},
+	"defines": {
+		"audioIn": {
+			"bitsPerSample": 16,
+			"numChannels": 1,
+			"sampleRate": 24000
+		},
+		"audioOut": {
+			"bitsPerSample": 16,
+			"numChannels": 1,
+			"sampleRate": 24000
+		},
+		"task": {
+			"queueLength": 20
+		}
+	},
+	"modules": {
+		"*": [
+			"./ChatAudioIO",
+			"./workers/*"
+		],
+		"ChatAudioIO/Codecs": "./codecs/audio-codecs"
+	},
+	"preload": [
+		"ChatAudioIO",
+		"ChatAudioIO/Codecs",
+		"ChatWorker",
+		"ChatWebSocketWorker",
+		"JSONBase64Parser",
+		"alaw-encode"
+	]
+}

@@ -1,0 +1,26 @@
+{
+	"build": {
+		"NAME": "interrupt-mpu9250"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/sensors/mpu9250",
+		"$(MODDABLE)/modules/drivers/sensors/ak8963"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"platforms": {
+		"esp": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		},
+		"esp32": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		}
+	}
+}

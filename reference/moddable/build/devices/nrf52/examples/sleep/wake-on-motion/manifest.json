@@ -1,0 +1,19 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/pins/digital",
+		"$(MODDABLE)/modules/pins/i2c",
+		"$(EMBEDDED)/system"
+	],
+	"modules": {
+		"*": [
+			"./main",
+			"$(MODULES)/drivers/lis3dh/*"
+		],
+		"pins/smbus": "$(MODULES)/pins/smbus/smbus"
+	},
+	"preload": [
+		"lis3dh",
+		"pins/smbus"
+	]
+}

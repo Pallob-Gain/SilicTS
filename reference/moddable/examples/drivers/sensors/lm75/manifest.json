@@ -1,0 +1,22 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/sensors/lm75"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"platforms": {
+		"esp": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		},
+		"esp32": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		}
+	}
+}

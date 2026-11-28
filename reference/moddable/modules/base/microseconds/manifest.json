@@ -1,0 +1,6 @@
+{
+	"modules": {
+		"config/microseconds": "./microseconds"
+	},
+	"preload": "config/microseconds"
+}

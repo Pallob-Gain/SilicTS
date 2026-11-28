@@ -1,0 +1,12 @@
+{
+	"build": {
+		"NAME": "scan-client"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io/bluetoothle/central"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

@@ -1,0 +1,24 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/http",
+		"$(MODULES)/network/websocket",
+		"$(MODULES)/files/zip",
+		"$(MODULES)/files/preference"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		],
+		"bridge/*": "$(MODDABLE)/contributed/httpbridge/modules/*",
+		"model":"site/public/model"
+		},
+	"preload": [
+		"model",
+		"bridge/httpzip"
+	],
+	"data": {
+		"*": "./site/dist/site"
+	}
+}

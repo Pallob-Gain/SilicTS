@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/bluetoothle/central/mac",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ble/client/mac/manifest.json moved to $(MODDABLE)/modules/embedded/io/bluetoothle/central/mac"
+		}
+	}
+}

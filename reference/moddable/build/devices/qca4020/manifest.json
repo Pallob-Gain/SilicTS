@@ -1,0 +1,34 @@
+{
+	"build": {
+		"MAKE_FRAGMENT": "$(BUILD)/devices/qca4020/make.qca4020.mk"
+	},
+	"modules": {
+		"*": [
+			"$(MODULES)/base/time/*",
+			"$(MODULES)/base/time/esp/*",
+			"$(MODULES)/base/timer/*",
+			"$(MODULES)/base/timer/mc/*"
+		]
+	},
+	"creation": {
+		"static": 32768,
+		"chunk": {
+			"initial": 1536,
+			"incremental": 512
+		},
+		"heap": {
+			"initial": 512,
+			"incremental": 64
+		},
+		"stack": 256
+	},
+	"preload": [
+		"time",
+		"timer"
+	],
+	"platforms": {
+		"qca4020/*": {
+			"include": "$(SUBPLATFORMMANIFEST)"
+		}
+	}
+}

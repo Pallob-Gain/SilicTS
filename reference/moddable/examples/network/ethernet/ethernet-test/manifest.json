@@ -1,0 +1,23 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/network/ethernet/manifest_net_ethernet.json",
+		"$(MODDABLE)/modules/network/net"
+	],
+	"modules": {
+		"~": [
+			"$(MODDABLE)/modules/network/ethernet/esp32/setup/ethernet",
+			"$(BUILD)/devices/esp32/setup/network"
+		],
+		"*": [
+			"./main"
+		]
+	},
+	"platforms": {
+		"esp32": {},
+		"...": {
+			"error": "Platform not supported"
+		}
+	}
+}
+

@@ -1,0 +1,12 @@
+{
+	"include": [
+		"../../../../data/text/decoder",
+		"../../all"
+	],
+	"modules": {
+		"web/textdecoderstream": "./TextDecoderStream"
+	},
+	"preload": [
+		"web/textdecoderstream"
+	]
+}

@@ -1,0 +1,56 @@
+{
+	"include": [
+		"$(MODULES)/drivers/peripherals/backlight",
+		"$(MODULES)/drivers/peripherals/button",
+		"$(MODULES)/drivers/peripherals/led/pwm",
+		"$(MODDABLE)/modules/drivers/st7789",
+		"$(IO)/digital",
+		"$(IO)/pwm"
+	],
+	"modules": {
+		"setup/target": "./setup-target"
+	},
+	"preload": [
+		"setup/target"
+	],
+	"config": {
+		"screen": "st7789",
+		"touch": "",
+		"display_power_pin": "22"
+	},
+	"defines": {
+		"i2c": {
+			"sda_pin": 24,
+			"scl_pin": 21
+		},
+		"spi": {
+			"mosi_pin": 3,
+			"sck_pin": 2,
+			"buffersize": 540
+		},
+		"ili9341": {
+			"hz": 20000000,
+			"width": 240,
+			"height": 135,
+			"cs_pin": 5,
+			"dc_pin": 1,
+			"rst_pin": 0,
+			"spi_port": 0,
+			"column_offset": 40,
+			"row_offset": 53,
+			"registers": [
+				"0x01, 0,",
+				"0xff, 150,",
+				"0x36, 1, 0x70,",
+				"0x3A, 1, 0x05,",
+				"0x21, 0,",
+				"0x11, 0,",
+				"0x29, 0,",
+				"0xff, 100,",
+				"0x2B, 4, 0x00, 0x35, 0x00, 0xbb,",
+				"0x2A, 4, 0x00, 0x28, 0x01, 0x17,",
+				"0xff, 100,"
+			]
+		}
+	}
+}

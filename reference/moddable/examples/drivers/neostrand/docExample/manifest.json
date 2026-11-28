@@ -1,0 +1,33 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/pins/digital/monitor",
+
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/mdns",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/drivers/neopixel/*",
+			"$(MODULES)/drivers/neostrand/*",
+			"./main"
+		],
+		"piu/Timeline": "$(MODULES)/piu/All/piuTimeline"
+	},
+	"preload": [
+		"neopixel",
+		"neostrand",
+		"piu/Timeline"
+	],
+    "platforms": {
+        "esp32": {
+            "modules": {
+                "*": "$(MODULES)/drivers/neopixel/esp32/*"
+            }
+        },
+        "...": {
+            "error": "unsupported platform"
+        }
+    }
+}

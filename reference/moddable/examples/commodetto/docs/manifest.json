@@ -1,0 +1,35 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(COMMODETTO)/jpeg",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_pixelsout.json"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"resources": {
+		"*": [
+			"./envelope",
+			"./lvb",
+			"./pattern1",
+			"./envelope-gray",
+			"./mask_circle",
+			"./mask_square",
+			"./girl",
+			"./palatino_36",
+			"./OpenSans-SemiboldItalic-18",
+			"./OpenSans-BoldItalic-52"
+		]
+
+	},
+	"data": {
+		"*": [
+			"./piano",
+			"./piano2",
+			"./test",
+			"./rgba16-4444"
+		]
+	}
+}

@@ -1,0 +1,18 @@
+{
+	"build": {
+		"NAME": "console-pzem-004t"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/pzem-004t",
+		"$(EMBEDDED)/io/serial"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"config": {
+		"receive": 26,
+		"transmit": 27,
+		"port": 2
+	}
+}

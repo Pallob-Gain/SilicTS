@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(COMMODETTO)/manifest_bitmap.json",
+		"$(COMMODETTO)/manifest_dither.json",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/spi"
+	],
+	"modules": {
+		"*": "./*"
+	},
+	"preload": [
+		"gdew0154m09"
+	]
+}

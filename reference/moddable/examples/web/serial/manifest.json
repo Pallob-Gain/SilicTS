@@ -1,0 +1,18 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/data/text/decoder",
+		"$(MODDABLE)/modules/web/serial"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"defines": {
+		"main": {
+			"async": 1
+		}
+	}
+}

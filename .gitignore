@@ -1,0 +1,10 @@
+/node_modules/
+/target/
+/out/
+/.cache/
+/.uvm/
+**/__pycache__/
+*.pyc
+*.simulator.json
+# Ignore Windows desktop configuration files (del /s /ah desktop.ini)
+**/desktop.ini

@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+// uVM linked-firmware artifact verification. Project license not selected.
+// Inspects files only; this tool never connects to or flashes hardware.
+import { readFile, writeFile } from 'node:fs/promises';
+import { resolve, dirname, join, basename } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { ensureEspTools } from './setup-esp.mjs';
+import { crc32 } from '../compiler/bytecode.mjs';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+
+function run(file,args,env) {
+	const result=spawnSync(file,args,{env,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:16*1024*1024});
+	if(result.error||result.status!==0)throw new Error(result.error?.message??result.stderr);
+	return result.stdout;
+}
+function check(value,message){if(!value)throw new Error(message);}
+export async function verifyFirmware(directory,tools) {
+	directory=resolve(directory);
+	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
+	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
+	check(elf.subarray(0,4).equals(Buffer.from([127,69,76,70]))&&elf[4]===1&&elf[5]===1&&elf.readUInt16LE(18)===94,'Expected a little-endian 32-bit Xtensa ELF');
+	check(image[0]===0xe9,'Expected an ESP firmware image');
+	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
+	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
+	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
+	let externalBytes=0;const externalAssets=[];
+	if(manifest.externalAssetBytes) {
+		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
+		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');
+		check(merged.subarray(0x310000,0x310000+assets.length).equals(assets),'Merged resource partition differs from assets.bin');
+		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
+		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+		const description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
+		let offset=0;
+		for(const asset of description.assets.filter(asset=>asset.storage==='external')) {
+			offset+=(4-offset%4)%4;
+			const bytes=assets.subarray(offset,offset+asset.byteLength);
+			check(bytes.length===asset.byteLength&&crc32(bytes)===asset.crc32,`Flash asset checksum mismatch: ${asset.path}`);
+			externalAssets.push({path:asset.path,flashOffset:0x310000+offset,byteLength:bytes.length,crc32:asset.crc32});offset+=bytes.length;
+		}
+		check(offset===assets.length,'Resource partition has unexpected trailing bytes');
+	}
+	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
+	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
+	const aotFunctions=(symbols.match(/\bT uvm_aot_fn_\d+/g)??[]).length;
+	check(manifest.mode==='aot'?aotFunctions>0:aotFunctions===0,'Native application symbols disagree with execution mode');
+	check(symbols.includes(' T uvm_firmware_main')&&symbols.includes(' T uvm_gpio_write')&&symbols.includes(' T lv_obj_create'),'Missing firmware host, physical GPIO, or LVGL implementation');
+	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
+	if(manifest.nativeLibraries.length)check(nativeFunctions>0,'Missing imported native library wrappers');
+	const tftImplementationLinked=symbols.includes(' T TFT_eSPI::fillRect(')&&symbols.includes(' T TFT_eSPI::init(');
+	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
+	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
+	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
+	return {directory,mode:manifest.mode,architecture:'xtensa',packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+	try {
+		const args=process.argv.slice(2),outputIndex=args.indexOf('--output');let output;
+		if(outputIndex>=0){output=args[outputIndex+1];check(output,'Missing --output value');args.splice(outputIndex,2);}
+		check(args.length,'Usage: node tools/verify-firmware.mjs DIRECTORY... [--output REPORT.json]');
+		const tools=await ensureEspTools();const builds=[];
+		for(const directory of args)builds.push(await verifyFirmware(directory,tools));
+		const report={format:'uvm-firmware-verification-v1',builds};
+		if(output)await writeFile(resolve(output),JSON.stringify(report,null,'\t')+'\n');
+		console.log(JSON.stringify(report,null,'\t'));
+	} catch(error){console.error(error.message);process.exitCode=1;}
+}

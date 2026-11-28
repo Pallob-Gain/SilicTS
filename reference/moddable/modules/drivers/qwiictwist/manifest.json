@@ -1,0 +1,8 @@
+{
+    "include": [
+        "$(MODULES)/pins/smbus"
+    ],
+    "modules": {
+        "qwiictwist": "./qwiictwist"
+    }
+}

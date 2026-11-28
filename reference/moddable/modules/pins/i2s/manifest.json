@@ -1,0 +1,32 @@
+{
+	"modules": {
+		"pins/audioout": "$(MODULES)/pins/i2s/audioout",
+		"*": [
+			"./sbc_decoder",
+			"./dvi_adpcm_decode"
+		]
+	},
+	"preload": [
+		"pins/audioout"
+	],
+	"platforms": {
+		"esp32": {
+            "dependency": [
+                { "idf": "esp_driver_dac" },
+                { "idf": "esp_driver_i2s" }
+            ]
+		},
+		"pico": {
+			"modules": {
+				"*": [
+					"$(PICO_EXTRAS_DIR)/src/rp2_common/pico_audio_i2s/*",
+					"$(PICO_EXTRAS_DIR)/src/rp2_common/pico_audio_i2s/include/",
+					"$(PICO_EXTRAS_DIR)/src/common/pico_audio/audio.cpp",
+					"$(PICO_EXTRAS_DIR)/src/common/pico_audio/include/",
+					"$(PICO_EXTRAS_DIR)/src/common/pico_util_buffer/*",
+					"$(PICO_EXTRAS_DIR)/src/common/pico_util_buffer/include/"
+				]
+			}
+		}
+	}
+}

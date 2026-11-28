@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/manifests/win",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/manifests/win/manifest.json moved to $(MODDABLE)/modules/embedded/io/manifests/win"
+		}
+	}
+}

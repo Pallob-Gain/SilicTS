@@ -1,0 +1,13 @@
+{
+	"build": {
+		"NAME": "simple-ccs811"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/sensors/ccs811"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

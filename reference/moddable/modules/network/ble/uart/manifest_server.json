@@ -1,0 +1,15 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/network/ble/manifest_server.json"
+	],
+	"modules": {
+		"*": [
+			"./uartserver"
+		]
+	},
+	"ble":{
+		"*": [
+			"../../../../modules/network/ble/uart/bleservices/*"
+		]
+	}
+}

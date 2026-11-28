@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/flash/esp32",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/flash/esp32/manifest.json moved to $(MODDABLE)/modules/embedded/storage/flash/esp32"
+		}
+	}
+}

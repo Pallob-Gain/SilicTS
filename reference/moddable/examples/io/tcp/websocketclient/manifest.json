@@ -1,0 +1,13 @@
+{
+	"build": {
+		"NAME": "websocketclient-tcp"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(EMBEDDED)/network/ws/client"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

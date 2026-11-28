@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/image/in/camera",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/imagein/camera/manifest.json moved to $(MODDABLE)/modules/embedded/io/image/in/camera"
+		}
+	}
+}

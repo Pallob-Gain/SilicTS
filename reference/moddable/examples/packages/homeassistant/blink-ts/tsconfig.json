@@ -1,0 +1,16 @@
+{
+  "extends": "@moddable/typings/tsconfig.base.json",
+  "compilerOptions": {
+    "incremental": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "sourceMap": true,
+    "types": [
+      "./node_modules/@moddable/typings/xs",
+      "./node_modules/@moddable/typings/mcpack"
+    ]
+  },
+  "include": [
+    "src/**/*.ts"
+  ]
+}

@@ -1,0 +1,369 @@
+// uVM native execution contract. Project license has not yet been selected.
+//! Versioned, opaque ABI shared by the LLVM backend and the portable runtime.
+//!
+//! Compiled code is trusted executable code, not a sandbox boundary. The package
+//! verifier still runs before native attachment. Neither Rust value layouts nor
+//! pointers to application-managed objects cross this interface.
+
+use super::{execution::Machine, Package};
+
+pub const ABI_VERSION: u32 = 2;
+pub const OK: i32 = 0;
+pub const THROWN: i32 = 1;
+pub const TRAP: i32 = 2;
+pub const SUSPENDED: i32 = 3;
+
+/// Only pointers to this opaque, invocation-scoped object cross the native ABI.
+#[repr(C)]
+pub struct Context {
+    _private: [u8; 0],
+}
+
+/// A compiled function operates on the current managed frame in `Context`.
+pub type NativeFunction = unsafe extern "C" fn(*mut Context) -> i32;
+
+#[derive(Clone, Debug)]
+pub struct Instruction {
+    pub opcode: u8,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Handler {
+    pub start: usize,
+    pub end: usize,
+    pub catch_pc: usize,
+    pub register: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub arity: usize,
+    pub captures: usize,
+    pub is_async: bool,
+    pub name: String,
+    pub registers: usize,
+    pub code: Vec<Instruction>,
+    pub handlers: Vec<Handler>,
+    pub handler_at: Vec<Option<usize>>,
+}
+
+/// An owned inspection snapshot. Editing it cannot change a verified package.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub abi_version: u32,
+    pub fingerprint: u64,
+    pub functions: Vec<Function>,
+}
+
+/// Trusted, statically linked native functions for one verified program.
+#[derive(Clone, Debug)]
+pub struct CompiledProgram {
+    pub(crate) fingerprint: u64,
+    pub(crate) functions: Vec<NativeFunction>,
+}
+
+impl CompiledProgram {
+    /// Attach trusted native code generated for the indicated executable IR.
+    ///
+    /// # Safety
+    /// Every function must implement ABI_VERSION, use only its matching verified
+    /// instructions/registers, charge exactly one tick per instruction, preserve
+    /// frame/exception ownership, and return an ABI status. Function IDs must
+    /// match `Package::aot_ir()`. Native pointers must remain valid for the entire
+    /// runtime lifetime. The fingerprint detects mistakes; it authenticates
+    /// neither native code nor untrusted packages.
+    pub unsafe fn new(fingerprint: u64, functions: Vec<NativeFunction>) -> Self {
+        Self {
+            fingerprint,
+            functions,
+        }
+    }
+
+    pub(crate) fn validate(&self, package: &Package) -> Result<(), String> {
+        if self.functions.len() != package.functions.len()
+            || self.fingerprint != fingerprint(package)
+        {
+            return Err("native code does not match the verified package".into());
+        }
+        Ok(())
+    }
+}
+
+impl Package {
+    /// Export verified code for an AOT backend without exposing mutable runtime
+    /// internals or reading image pixels. All supported package versions use the
+    /// same executable IR.
+    pub fn aot_ir(&self) -> Program {
+        Program {
+            abi_version: ABI_VERSION,
+            fingerprint: fingerprint(self),
+            functions: self
+                .functions
+                .iter()
+                .map(|function| Function {
+                    arity: function.arity,
+                    captures: function.captures,
+                    is_async: function.is_async,
+                    name: function.name.clone(),
+                    registers: function.registers,
+                    code: function
+                        .code
+                        .iter()
+                        .map(|instruction| Instruction {
+                            opcode: instruction.opcode,
+                            a: instruction.a,
+                            b: instruction.b,
+                            c: instruction.c,
+                        })
+                        .collect(),
+                    handlers: function
+                        .handlers
+                        .iter()
+                        .map(|handler| Handler {
+                            start: handler.start,
+                            end: handler.end,
+                            catch_pc: handler.catch_pc,
+                            register: handler.register,
+                        })
+                        .collect(),
+                    handler_at: function.handler_at.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+// Stable, architecture-independent identity of executable metadata and literal
+// values. This is an accidental-mismatch guard, not a cryptographic signature.
+fn fingerprint(package: &Package) -> u64 {
+    struct Identity(u64);
+    impl Identity {
+        fn bytes(&mut self, bytes: &[u8]) {
+            for byte in bytes {
+                self.0 ^= u64::from(*byte);
+                self.0 = self.0.wrapping_mul(0x100000001b3);
+            }
+        }
+        fn number(&mut self, value: usize) {
+            self.bytes(&(value as u64).to_le_bytes());
+        }
+        fn text(&mut self, value: &str) {
+            self.number(value.len());
+            self.bytes(value.as_bytes());
+        }
+        fn value(&mut self, value: &super::Value) {
+            match value {
+                super::Value::Null => self.number(0),
+                super::Value::Number(number) => {
+                    self.number(1);
+                    self.bytes(&number.to_bits().to_le_bytes());
+                }
+                super::Value::Bool(value) => {
+                    self.number(2);
+                    self.number(usize::from(*value));
+                }
+                super::Value::String(text) => {
+                    self.number(3);
+                    self.text(text);
+                }
+                _ => unreachable!("verified package literals are scalar values"),
+            }
+        }
+    }
+    let mut hash = Identity(0xcbf29ce484222325);
+    hash.number(ABI_VERSION as usize);
+    hash.number(package.constants.len());
+    for value in &package.constants {
+        hash.value(value);
+    }
+    hash.number(package.states.len());
+    for state in &package.states {
+        hash.text(&state.name);
+        hash.value(&state.initial);
+    }
+    hash.number(package.functions.len());
+    for function in &package.functions {
+        hash.text(&function.name);
+        hash.number(function.arity);
+        hash.number(function.captures);
+        hash.number(usize::from(function.is_async));
+        hash.number(function.registers);
+        hash.number(function.code.len());
+        for instruction in &function.code {
+            hash.number(instruction.opcode as usize);
+            hash.number(instruction.a);
+            hash.number(instruction.b);
+            hash.number(instruction.c);
+        }
+        hash.number(function.handlers.len());
+        for handler in &function.handlers {
+            hash.number(handler.start);
+            hash.number(handler.end);
+            hash.number(handler.catch_pc);
+            hash.number(handler.register);
+        }
+    }
+    hash.number(package.native_imports.len());
+    for import in &package.native_imports {
+        hash.text(import.name());
+        hash.number(import.arity());
+        hash.text(&import.signature_identity());
+    }
+    if let Some(callables) = &package.callables {
+        hash.number(callables.len());
+        for callable in callables {
+            hash.number(callable.map_or(0, |arity| arity + 1));
+        }
+    } else {
+        hash.number(0);
+    }
+    if let Some(hardware) = &package.hardware {
+        if !hardware.peripherals.is_empty() || !hardware.interrupts.is_empty() {
+            let mut metadata = String::new();
+            hardware.json(&mut metadata, package.on_data.as_deref());
+            hash.text(&metadata);
+        }
+    }
+    hash.0
+}
+
+// All entry points below have one safety contract: ctx is the live, exclusive
+// invocation pointer supplied to a trusted NativeFunction; indices and ordering
+// come from that function's validated IR. Helpers never retain ctx. They return
+// explicit status values and never use language unwinding for application throws.
+unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
+    &mut *ctx.cast::<Machine<'a>>()
+}
+
+/// Charge one original instruction and record its diagnostic position.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_tick(ctx: *mut Context, function: u32, pc: u32) -> i32 {
+    machine(ctx).tick(function as usize, pc as usize)
+}
+
+/// Read a strict Boolean: 0=false, 1=true, 2=trap.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_condition(ctx: *mut Context, register: u32) -> i32 {
+    machine(ctx).condition(register as usize)
+}
+
+/// Move the return register into the invocation's managed result slot.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_return(ctx: *mut Context, register: u32) -> i32 {
+    machine(ctx).return_value(register as usize)
+}
+
+/// Create an explicit application throw.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_throw(ctx: *mut Context, register: u32) -> i32 {
+    machine(ctx).throw_value(register as usize)
+}
+
+/// Transfer the outstanding exception into a statically selected catch slot.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_catch(ctx: *mut Context, register: u32) -> i32 {
+    machine(ctx).catch_value(register as usize)
+}
+
+/// Prepare bounded managed parameters before a direct native function call.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_prepare_call(
+    ctx: *mut Context,
+    callee: u32,
+    destination: u32,
+    window: u32,
+) -> i32 {
+    machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
+}
+
+/// Release a callee frame and transfer its return value or exception.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_finish_call(ctx: *mut Context, status: i32) -> i32 {
+    machine(ctx).finish_call(status)
+}
+
+macro_rules! operation {
+    ($name:ident, $opcode:literal) => {
+        /// Execute this operation using the shared, bounded runtime services.
+        /// # Safety
+        /// See the module's native execution contract.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
+            machine(ctx).perform::<$opcode>(a as usize, b as usize, c as usize)
+        }
+    };
+}
+
+operation!(uvm_aot_const, 0);
+operation!(uvm_aot_load_state, 1);
+operation!(uvm_aot_store_state, 2);
+operation!(uvm_aot_move, 3);
+operation!(uvm_aot_add, 4);
+operation!(uvm_aot_sub, 5);
+operation!(uvm_aot_mul, 6);
+operation!(uvm_aot_div, 7);
+operation!(uvm_aot_mod, 8);
+operation!(uvm_aot_eq, 9);
+operation!(uvm_aot_lt, 10);
+operation!(uvm_aot_le, 11);
+operation!(uvm_aot_not, 12);
+operation!(uvm_aot_neg, 13);
+operation!(uvm_aot_text, 17);
+operation!(uvm_aot_log, 18);
+operation!(uvm_aot_gpio_write, 19);
+operation!(uvm_aot_gpio_read, 20);
+operation!(uvm_aot_serial_read, 21);
+operation!(uvm_aot_serial_write, 22);
+operation!(uvm_aot_new_error, 23);
+operation!(uvm_aot_error_message, 24);
+operation!(uvm_aot_error_name, 25);
+operation!(uvm_aot_is_error, 26);
+operation!(uvm_aot_log_error, 28);
+operation!(uvm_aot_serial_data, 29);
+operation!(uvm_aot_buffer_length, 30);
+operation!(uvm_aot_buffer_get, 31);
+operation!(uvm_aot_buffer_text, 32);
+operation!(uvm_aot_gpio_handle, 34);
+operation!(uvm_aot_native_call, 35);
+
+/// Resume only at a verified saved continuation boundary.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_resume_pc(ctx: *mut Context) -> u32 {
+    machine(ctx).resume_pc() as u32
+}
+operation!(uvm_aot_closure, 36);
+operation!(uvm_aot_cell, 37);
+operation!(uvm_aot_cell_get, 38);
+operation!(uvm_aot_cell_set, 39);
+operation!(uvm_aot_invoke, 40);
+operation!(uvm_aot_async_call, 41);
+operation!(uvm_aot_await, 42);
+operation!(uvm_aot_promise_new, 43);
+operation!(uvm_aot_promise_resolve, 44);
+operation!(uvm_aot_promise_reject, 45);
+operation!(uvm_aot_set_timer, 46);
+operation!(uvm_aot_clear_timer, 47);
+operation!(uvm_aot_date_now, 48);
+operation!(uvm_aot_monotonic_us, 49);
+operation!(uvm_aot_date_new, 50);
+operation!(uvm_aot_date_get, 51);
+operation!(uvm_aot_date_parse, 52);
+operation!(uvm_aot_date_utc, 53);
+operation!(uvm_aot_buffer_op, 54);

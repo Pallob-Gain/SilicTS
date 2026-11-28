@@ -1,0 +1,15 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/peripherals/pcf8563",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"strip": [ ],
+	"modules": {
+		"*": "./main"
+	},
+	"config": {
+		"AlarmPin": 16
+	}
+}

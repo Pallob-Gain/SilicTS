@@ -1,0 +1,17 @@
+{
+	"build": {
+		"NAME": "httpserver-mdns"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/mdns",
+		"$(MODDABLE)/modules/network/net",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	}
+}

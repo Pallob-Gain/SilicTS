@@ -1,0 +1,22 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/hc-sr04",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/pulsewidth"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"platforms": {
+		"esp32": {
+			"config": {
+				"triggerPins": [13, 14, 27],
+				"echoPin": 12
+			}
+		},
+		"...": {
+			"error": "pulse width unsupported"
+		}
+	}
+}

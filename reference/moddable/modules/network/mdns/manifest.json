@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/data/dns",
+		"$(MODDABLE)/modules/network/net",
+		"$(MODDABLE)/modules/network/socket"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/network/mdns/*"
+		]
+	},
+	"preload": "mdns",
+	"warning": "** ECMA-419 DNS-SD recommended over classic 'mdns' module **"
+}

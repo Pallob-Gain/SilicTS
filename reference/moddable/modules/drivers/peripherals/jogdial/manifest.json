@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/pulsecount"
+	],
+	"modules": {
+		"jogdial": "$(MODULES)/drivers/peripherals/jogdial/*"
+	},
+	"preload": "jogdial"
+}

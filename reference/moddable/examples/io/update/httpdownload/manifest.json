@@ -1,0 +1,22 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(EMBEDDED)/network/https/client",
+		"$(EMBEDDED)/storage/flash",
+		"$(EMBEDDED)/update"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"data": {
+		"*": [
+			"$(MODULES)/crypt/data/ca109"
+		]
+	},
+	"defines": {
+		"ota": {
+			"autosplit": 1
+		}
+	}
+}

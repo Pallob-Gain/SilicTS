@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODULES)/pins/smbus"
+	],
+	"modules": {
+		"mcp9808": "$(MODULES)/drivers/mcp9808/*"
+	},
+	"preload": [
+		"mcp9808"
+	]
+}

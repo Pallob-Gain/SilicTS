@@ -1,0 +1,10 @@
+{
+	"warning": "** ECMA-419 SMBus recommended over classic 'pins/smbus' module **",
+	"include": [
+		"$(MODULES)/pins/i2c"
+	],
+	"modules": {
+		"pins/smbus": "$(MODULES)/pins/smbus/smbus"
+	},
+	"preload": "pins/smbus"
+}

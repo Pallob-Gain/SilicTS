@@ -1,0 +1,22 @@
+{
+	"build": {
+		"PICO_BOARD": "pico_w",
+		"PICO_BOARD_FILE": "$(PICO_SDK_DIR)/src/boards/include/boards/pico_w.h",
+		"WIFI_GPIO":"1"
+	},
+	"modules": {
+		"*": [
+			"$(PICO_SDK_DIR)/src/rp2_common/pico_cyw43_driver/cyw43_bus_pio_spi.pio"
+		]
+	},
+	"config": {
+		"screen": "",
+		"touch": ""
+	},
+	"defines": {
+		"i2c": {
+			"sda_pin": 2,
+			"scl_pin": 3
+		}
+	}
+}

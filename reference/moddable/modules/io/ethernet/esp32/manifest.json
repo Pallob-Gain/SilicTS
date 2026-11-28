@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/interface/ethernet/esp32",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ethernet/esp32/manifest.json moved to $(MODDABLE)/modules/embedded/network/interface/ethernet/esp32"
+		}
+	}
+}

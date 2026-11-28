@@ -1,0 +1,40 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/ili9341",
+		"$(MODDABLE)/modules/drivers/xpt2046",
+		"$(COMMODETTO)/manifest_bitmap.json",
+		"$(COMMODETTO)/manifest_parserle.json"
+	],
+	"modules": {
+		"*": [
+			"./main",
+			"$(MODULES)/files/preference/*"
+		],
+		"commodetto/Poco": "$(COMMODETTO)/commodettoPoco",
+		"commodetto/cfe": "$(COMMODETTO)/cfeBMF",
+		"commodetto/*": "$(COMMODETTO)/commodettoPocoBlit"
+	},
+	"preload": [
+		"commodetto/*",
+		"preference"
+	],
+	"resources":{
+		"*-mask": [
+			"./assets/crosshair",
+			"./assets/success"
+		]
+	},
+	"defines": {
+		"xpt2046": {
+			"raw": true
+		}
+	},
+	"platforms": {
+		"esp": {
+			"modules": {
+				"*": "$(MODULES)/files/preference/esp/*"
+			}
+		}
+	}
+}

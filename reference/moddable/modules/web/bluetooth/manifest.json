@@ -1,0 +1,9 @@
+{
+	"include": [
+		"$(EMBEDDED)/io/bluetoothle/central"
+	],
+	"modules": {
+		"*": "./web-bluetooth"
+	},
+	"preload": "web-bluetooth"
+}

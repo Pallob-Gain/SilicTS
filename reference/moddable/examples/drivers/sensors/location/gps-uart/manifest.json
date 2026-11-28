@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODULES)/drivers/sensors/location/gps-uart",
+		"$(MODULES)/data/location/nmea"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

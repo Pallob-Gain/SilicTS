@@ -1,0 +1,11 @@
+{
+	"include": [
+		"../domexception"
+	],
+	"modules": {
+		"web/abortsignal": "./AbortSignal"
+	},
+	"preload": [
+		"web/abortsignal"
+	]
+}

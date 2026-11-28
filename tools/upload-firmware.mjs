@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+// uVM explicit firmware upload command. Project license not selected.
+import { lstat, open, readFile, unlink } from 'node:fs/promises';
+import { dirname, resolve, join, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { ensureEspTools } from './setup-esp.mjs';
+import { verifyFirmware } from './verify-firmware.mjs';
+import { assertFirmwareOutputPath } from './firmware-validation.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const FLASH_BYTES = 8 * 1024 * 1024;
+const layouts = new Map([
+	[0, { name: 'bootloader', limit: 0x8000 }],
+	[0x8000, { name: 'partition table', limit: 0x1000 }],
+	[0x10000, { name: 'application', limit: 0x300000 }],
+	[0x310000, { name: 'assets', limit: 0x4f0000 }],
+]);
+
+export function parseUpload(args, cwd = process.cwd()) {
+	const options = { directory: resolve(cwd, 'out/firmware-device'), baud: 460800, dryRun: false };
+	const seen = new Set();
+	for (let index = 0; index < args.length; index++) {
+		const argument = args[index];
+		if (argument === '--dry-run') {
+			if (seen.has(argument)) throw new Error('Repeated --dry-run');
+			seen.add(argument); options.dryRun = true;
+		} else if (['--port', '--baud', '--directory', '--dir'].includes(argument)) {
+			const key = argument === '--directory' || argument === '--dir' ? 'directory' : argument;
+			if (seen.has(key)) throw new Error(key === 'directory' ? 'Specify only one firmware directory' : `Repeated ${argument}`);
+			seen.add(key);
+			const value = args[++index];
+			if (!value || value.startsWith('-')) throw new Error(`Missing ${argument} value`);
+			if (key === 'directory') {
+				options.directory = resolve(cwd, value);
+			} else if (argument === '--port') {
+				if (!/^COM[1-9][0-9]{0,3}$/i.test(value) && (!/^\/dev\/[A-Za-z0-9._/-]+$/.test(value) || value.split('/').some(part => part === '..' || part === '.'))) throw new Error('Port must be COM36 or an explicit /dev/... serial device');
+				options.port = /^COM/i.test(value) ? value.toUpperCase() : value;
+			} else {
+				if (!/^[0-9]+$/.test(value) || ![115200, 230400, 460800, 921600].includes(Number(value))) throw new Error('Baud must be 115200, 230400, 460800, or 921600');
+				options.baud = Number(value);
+			}
+		} else if (argument.startsWith('-')) throw new Error(`Unknown upload option: ${argument}`);
+		else {
+			if (seen.has('directory')) throw new Error('Specify only one firmware directory');
+			options.directory = resolve(cwd, argument); seen.add('directory');
+		}
+	}
+	if (!options.port) throw new Error('Upload requires --port COM36 (or an explicit /dev/... device)');
+	return options;
+}
+
+async function regularFile(directory, file, maximum) {
+	await assertFirmwareOutputPath(directory, file);
+	const metadata = await lstat(file);
+	if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size < 1 || metadata.size > maximum) throw new Error(`Invalid upload file size or type: ${file}`);
+	const bytes = await readFile(file);
+	if (bytes.length !== metadata.size || bytes.length > maximum) throw new Error(`Upload file changed while reading: ${file}`);
+	return bytes;
+}
+
+/** Validate the exact reference flash layout and its consistency with the verified merged image. */
+export async function prepareFlashSegments(directory) {
+	directory = resolve(directory);
+	const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
+	if (manifest.format !== 'uvm-firmware-v1' || manifest.target !== 'uvm-esp32s3-reference' || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires a reference ESP32-S3 firmware manifest');
+	if (manifest.flashFiles.length < 3 || manifest.flashFiles.length > 4) throw new Error('Invalid reference flash segment count');
+	const merged = await regularFile(directory, join(directory, 'firmware-merged.bin'), FLASH_BYTES);
+	const segments = [], seen = new Set();
+	for (const entry of manifest.flashFiles) {
+		if (typeof entry.offset !== 'string' || !/^0x[0-9a-f]+$/i.test(entry.offset) || typeof entry.file !== 'string') throw new Error('Invalid flash segment descriptor');
+		const offset = Number.parseInt(entry.offset.slice(2), 16), layout = layouts.get(offset);
+		if (!layout || seen.has(offset)) throw new Error('Invalid or duplicate reference flash offset');
+		seen.add(offset);
+		const file = resolve(directory, entry.file);
+		const bytes = await regularFile(directory, file, layout.limit);
+		if (offset + bytes.length > FLASH_BYTES || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${layout.name} differs from the verified merged image; regenerate this firmware build before uploading`);
+		segments.push({ offset, file, bytes: bytes.length, name: layout.name });
+	}
+	for (const offset of [0, 0x8000, 0x10000]) if (!seen.has(offset)) throw new Error('Bootloader, partition table and application are required');
+	if (Boolean(manifest.externalAssetBytes) !== seen.has(0x310000)) throw new Error('External asset manifest and flash segments disagree');
+	const assets = segments.find(segment => segment.offset === 0x310000);
+	if (assets && assets.bytes !== manifest.externalAssetBytes) throw new Error('External asset flash length disagrees with manifest');
+	return segments.sort((a, b) => a.offset - b.offset);
+}
+
+export function buildFlashArgs(options, segments) {
+	return ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--baud', String(options.baud),
+		'--before', 'default_reset', '--after', 'hard_reset', 'write_flash', '--flash_mode', 'keep', '--flash_freq', 'keep', '--flash_size', 'keep',
+		...segments.flatMap(segment => [`0x${segment.offset.toString(16)}`, segment.file])];
+}
+
+export function validateConnectedBoard(output) {
+	if (!/Chip (?:is|type:)\s*ESP32-S3\b/i.test(output)) throw new Error('The selected serial port did not report an ESP32-S3');
+	const match = /Detected flash size:\s*(\d+)\s*MB/i.exec(output);
+	if (!match || Number(match[1]) < 8) throw new Error('Reference firmware requires at least 8 MiB of detected flash');
+	return { chip: 'esp32s3', flashMiB: Number(match[1]) };
+}
+
+function run(file, args, env, capture = false) {
+	const result = spawnSync(file, args, { cwd: root, env, windowsHide: true, encoding: 'utf8',
+		stdio: capture ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'], timeout: 300000, maxBuffer: 8 * 1024 * 1024 });
+	if (result.error) throw result.error;
+	if (result.status !== 0) throw new Error(`${basename(file)} failed (${result.status}): ${result.stderr ?? result.stdout ?? ''}`);
+	return result.stdout ?? '';
+}
+
+/** Explicit upload only: builds never call this function and no serial device is selected implicitly. */
+export async function uploadFirmware(options) {
+	const directory = resolve(options.directory);
+	const lockPath = join(directory, '.build.lock');
+	await assertFirmwareOutputPath(directory, lockPath);
+	const lock = await open(lockPath, 'wx').catch(error => {
+		if (error.code === 'EEXIST') throw new Error(`Firmware is being built or uploaded: ${directory}. Check for another process before removing .build.lock.`);
+		throw error;
+	});
+	try {
+		await lock.writeFile(String(process.pid));
+		const tools = await ensureEspTools();
+		const segments = await prepareFlashSegments(directory);
+		const verification = await verifyFirmware(directory, tools);
+		const args = buildFlashArgs(options, segments);
+		console.log(`Verified ${verification.mode} firmware: ${directory}`);
+		for (const segment of segments) console.log(`  ${segment.name}: 0x${segment.offset.toString(16)}, ${segment.bytes} bytes`);
+		if (options.dryRun) {
+			console.log('Dry run: no serial device opened and no flash written.');
+			console.log(JSON.stringify({ executable: tools.python, arguments: args }, null, '\t'));
+			return { verification, segments, uploaded: false };
+		}
+		console.log(`Checking ESP32-S3 on ${options.port}...`);
+		const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
+		process.stdout.write(probe);
+		const board = validateConnectedBoard(probe);
+		console.log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);
+		run(tools.python, args, tools.env);
+		console.log(`Firmware uploaded and verified on ${options.port}; board reset requested.`);
+		return { verification, segments, board, uploaded: true };
+	} finally { await lock.close(); await unlink(lockPath); }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) {
+		console.log('Usage: node tools/upload-firmware.mjs [BUILD_DIRECTORY] --port COM36 [--baud 460800] [--dry-run]\nUse --directory PATH (or --dir PATH) instead of the positional BUILD_DIRECTORY.\nThe directory is the complete generated firmware build, including firmware.json and its binaries.\nRelative and absolute paths are accepted; quote paths containing spaces.\nDefault build: out/firmware-device. Uploads existing artifacts without rebuilding or erasing the entire flash.');
+	} else {
+		try { await uploadFirmware(parseUpload(process.argv.slice(2))); }
+		catch (error) { console.error(`uVM upload: ${error.message}`); process.exitCode = 1; }
+	}
+}

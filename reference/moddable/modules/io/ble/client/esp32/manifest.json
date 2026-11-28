@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/bluetoothle/central/esp32",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ble/client/esp32/manifest.json moved to $(MODDABLE)/modules/embedded/io/bluetoothle/central/esp32"
+		}
+	}
+}

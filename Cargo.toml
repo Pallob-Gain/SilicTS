@@ -1,0 +1,8 @@
+[workspace]
+members = ["runtime", "platforms/desktop-rust", "platforms/lvgl", "aot"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

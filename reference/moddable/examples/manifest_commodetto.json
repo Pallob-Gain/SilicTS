@@ -1,0 +1,66 @@
+{
+	"include": [
+		"$(EMBEDDED)/display",
+		"$(COMMODETTO)/manifest_bitmap.json",
+		"$(COMMODETTO)/manifest_parsebmf.json",
+		"$(COMMODETTO)/manifest_parsebmp.json",
+		"$(COMMODETTO)/manifest_parserle.json"
+	],
+	"modules": {
+		"commodetto/Poco": "$(COMMODETTO)/commodettoPoco",
+		"commodetto/PocoCore": "$(COMMODETTO)/commodettoPocoCore",
+		"commodetto/*": "$(COMMODETTO)/commodettoPocoBlit",
+		"commodetto/cfe": "$(COMMODETTO)/cfeBMF"
+	},
+	"preload": "commodetto/*",
+	"platforms": {
+		"esp": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/esp/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"esp32": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/esp32/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"pico": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/pico/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"gecko": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/gecko/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"qca4020": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/gecko/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"nrf52": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/nrf52/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"pebble": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/pebble/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		},
+		"zephyr": {
+			"modules": {
+				"setup/commodetto": "$(BUILD)/devices/zephyr/setup/commodetto"
+			},
+			"preload": "setup/commodetto"
+		}
+	}
+}

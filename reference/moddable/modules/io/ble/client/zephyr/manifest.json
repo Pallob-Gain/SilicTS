@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/bluetoothle/central/zephyr",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ble/client/zephyr/manifest.json moved to $(MODDABLE)/modules/embedded/io/bluetoothle/central/zephyr"
+		}
+	}
+}

@@ -1,0 +1,17 @@
+{
+	"include": [
+		"$(MODULES)/network/http",
+		"$(MODULES)/network/mdns"
+	],
+	"modules": {
+		"*": "./webthings"
+	},
+	"preload": [
+		"webthings"
+	],
+	"platforms": {
+		"...": {
+			"warning": "Web Thing API support deprecated"
+		}
+	}
+}

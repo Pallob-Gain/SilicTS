@@ -1,0 +1,19 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/network/ble/manifest_client.json",
+		"$(MODDABLE)/modules/network/ble/manifest_server.json"
+	],
+	"modules": {
+		"*": [
+			"./amsclient"
+		]
+	},
+	"preload": [
+		"amsclient"
+	],
+	"platforms": {
+		"gecko/blue": {
+			"error": "application not supported on this platform"
+		}
+	}
+}

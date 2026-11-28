@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/ws/client",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ws/client/manifest.json moved to $(MODDABLE)/modules/embedded/network/ws/client"
+		}
+	}
+}

@@ -1,0 +1,221 @@
+/* uVM retained LVGL widgets. Project license not yet selected. */
+#include "uvm_lvgl.h"
+#include "lvgl.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define UVM_MAX_WIDGETS 4096
+#define UVM_MAX_FONTS 64
+typedef struct {
+    lv_obj_t *obj, *child;
+    lv_image_dsc_t image;
+    uint32_t kind;
+    int32_t parent;
+} widget_slot;
+typedef struct { int32_t size, bold; lv_font_t *font, *fallback; } font_slot;
+struct uvm_lvgl {
+    lv_display_t *display;
+    uint8_t *draw_buffer;
+    uint32_t width, height, bpp, count, font_count;
+    widget_slot *widgets;
+    font_slot fonts[UVM_MAX_FONTS];
+    const uint8_t *regular, *bold;
+    size_t regular_size, bold_size;
+    uvm_lvgl_flush_fn flush;
+    void *user;
+};
+static int initialized;
+
+static void flush_pixels(lv_display_t *display, const lv_area_t *area, uint8_t *pixels) {
+    uvm_lvgl *ctx = lv_display_get_user_data(display);
+    size_t length = (size_t)(area->x2-area->x1+1) * (size_t)(area->y2-area->y1+1) * ctx->bpp;
+    /* The application display has an opaque background. Normalize XRGB padding
+     * for hosts (such as Cairo) that consume opaque BGRA8888 pixels. */
+    if(ctx->bpp==4) for(size_t i=3;i<length;i+=4) pixels[i]=255;
+    ctx->flush(ctx->user, area->x1, area->y1, area->x2, area->y2, pixels, length);
+    lv_display_flush_ready(display);
+}
+static const lv_font_t *font(uvm_lvgl *ctx, int32_t size, int32_t bold) {
+    if(size < 1) size=1;
+    for(uint32_t i=0;i<ctx->font_count;i++)
+        if(ctx->fonts[i].size==size && ctx->fonts[i].bold==bold) return ctx->fonts[i].font;
+    if(ctx->font_count == UVM_MAX_FONTS) return NULL;
+    font_slot *slot=&ctx->fonts[ctx->font_count];
+    slot->font=lv_tiny_ttf_create_data_ex(bold?ctx->bold:ctx->regular,
+        bold?ctx->bold_size:ctx->regular_size,size,LV_FONT_KERNING_NORMAL,0);
+    if(!slot->font) return NULL;
+    if(bold) {
+        slot->fallback=lv_tiny_ttf_create_data_ex(ctx->regular,ctx->regular_size,size,LV_FONT_KERNING_NORMAL,0);
+        if(!slot->fallback) { lv_tiny_ttf_destroy(slot->font); slot->font=NULL; return NULL; }
+        slot->font->fallback=slot->fallback;
+    }
+    slot->size=size; slot->bold=bold; ctx->font_count++;
+    return slot->font;
+}
+uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
+    uvm_lvgl_flush_fn flush,void *user,const uint8_t *regular,size_t regular_size,
+    const uint8_t *bold,size_t bold_size) {
+    if(!width || width>4096 || !height || height>4096 || format>1 || !flush || !regular || !bold) return NULL;
+    if(!initialized) { lv_init(); initialized=1; }
+    uvm_lvgl *ctx=calloc(1,sizeof(*ctx));
+    if(!ctx) return NULL;
+    ctx->width=width; ctx->height=height; ctx->bpp=format?2:4; ctx->flush=flush; ctx->user=user;
+    ctx->regular=regular; ctx->regular_size=regular_size; ctx->bold=bold; ctx->bold_size=bold_size;
+    size_t draw_size=(size_t)width*(height<32?height:32)*ctx->bpp;
+    ctx->draw_buffer=malloc(draw_size);
+    if(!ctx->draw_buffer) { free(ctx); return NULL; }
+    ctx->display=lv_display_create(width,height);
+    if(!ctx->display) { free(ctx->widgets); free(ctx->draw_buffer); free(ctx); return NULL; }
+    lv_display_set_color_format(ctx->display,format?LV_COLOR_FORMAT_RGB565:LV_COLOR_FORMAT_XRGB8888);
+    lv_display_set_buffers(ctx->display,ctx->draw_buffer,NULL,draw_size,LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_user_data(ctx->display,ctx);
+    lv_display_set_flush_cb(ctx->display,flush_pixels);
+    lv_obj_t *screen=lv_display_get_screen_active(ctx->display);
+    lv_obj_remove_style_all(screen);
+    lv_obj_set_style_bg_color(screen,lv_color_hex(0x101820),0);
+    lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
+    lv_obj_remove_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
+    return ctx;
+}
+void uvm_lvgl_clear_images(uvm_lvgl *ctx) {
+    for(uint32_t i=0;i<ctx->count;i++) {
+        widget_slot *slot=&ctx->widgets[i];
+        if(slot->kind==3 && slot->child) lv_image_set_src(slot->child,NULL);
+        memset(&slot->image,0,sizeof(slot->image));
+    }
+}
+void uvm_lvgl_set_flush(uvm_lvgl *ctx,uvm_lvgl_flush_fn flush,void *user) {
+    ctx->flush=flush; ctx->user=user;
+}
+void uvm_lvgl_clear(uvm_lvgl *ctx) {
+    if(!ctx) return;
+    lv_obj_clean(lv_display_get_screen_active(ctx->display));
+    free(ctx->widgets); ctx->widgets=NULL; ctx->count=0;
+    for(uint32_t i=0;i<ctx->font_count;i++) {
+        lv_tiny_ttf_destroy(ctx->fonts[i].font);
+        if(ctx->fonts[i].fallback) lv_tiny_ttf_destroy(ctx->fonts[i].fallback);
+    }
+    memset(ctx->fonts,0,sizeof(ctx->fonts)); ctx->font_count=0;
+}
+void uvm_lvgl_destroy(uvm_lvgl *ctx) {
+    if(!ctx) return;
+    lv_display_delete(ctx->display);
+    for(uint32_t i=0;i<ctx->font_count;i++) {
+        lv_tiny_ttf_destroy(ctx->fonts[i].font);
+        if(ctx->fonts[i].fallback) lv_tiny_ttf_destroy(ctx->fonts[i].fallback);
+    }
+    free(ctx->widgets); free(ctx->draw_buffer); free(ctx);
+}
+int uvm_lvgl_begin(uvm_lvgl *ctx,uint32_t count) {
+    if(count>UVM_MAX_WIDGETS) return 0;
+    if(count!=ctx->count) {
+        uvm_lvgl_clear(ctx);
+        if(count) { ctx->widgets=calloc(count,sizeof(widget_slot)); if(!ctx->widgets) return 0; }
+    }
+    ctx->count=count;
+    lv_display_set_default(ctx->display);
+    return 1;
+}
+int uvm_lvgl_measure(uvm_lvgl *ctx,const char *text,int32_t size,int32_t bold,int32_t *width,int32_t *height) {
+    const lv_font_t *face=font(ctx,size,bold);
+    if(!face) return 0;
+    lv_point_t result;
+    lv_text_get_size(&result,text,face,0,0,LV_COORD_MAX,LV_TEXT_FLAG_EXPAND);
+    *width=result.x; *height=result.y; return 1;
+}
+static void colors(lv_obj_t *obj,uint32_t color,lv_style_selector_t part,int text) {
+    if(text) {
+        lv_obj_set_style_text_color(obj,lv_color_hex(color&0xffffff),part);
+        lv_obj_set_style_text_opa(obj,color>>24,part);
+    } else {
+        lv_obj_set_style_bg_color(obj,lv_color_hex(color&0xffffff),part);
+        lv_obj_set_style_bg_opa(obj,color>>24,part);
+    }
+}
+int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
+    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>5) return 0;
+    widget_slot *slot=&ctx->widgets[v->id];
+    lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
+    if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
+    if(!slot->obj) {
+        slot->kind=v->kind; slot->parent=v->parent;
+        slot->obj=v->kind==2?lv_button_create(parent):
+            v->kind==4?lv_bar_create(parent):v->kind==5?lv_arc_create(parent):lv_obj_create(parent);
+        if(!slot->obj) return 0;
+        lv_obj_remove_style_all(slot->obj);
+        lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
+        if(v->kind==1 || v->kind==2 || v->kind==5) slot->child=lv_label_create(slot->obj);
+        if(v->kind==3) slot->child=lv_image_create(slot->obj);
+        if(slot->child) { lv_obj_remove_style_all(slot->child); lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_SCROLLABLE); }
+        if(v->kind==4) { lv_bar_set_range(slot->obj,0,10000); lv_obj_set_style_anim_duration(slot->obj,0,0); }
+        if(v->kind==5) {
+            lv_arc_set_range(slot->obj,0,10000); lv_arc_set_bg_angles(slot->obj,0,360);
+            lv_arc_set_rotation(slot->obj,270); lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
+    lv_obj_t *obj=slot->obj;
+    if(v->hidden) { lv_obj_add_flag(obj,LV_OBJ_FLAG_HIDDEN); return 1; }
+    lv_obj_remove_flag(obj,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(obj,v->x,v->y); lv_obj_set_size(obj,v->width,v->height);
+    lv_obj_set_style_pad_all(obj,0,0);
+    lv_obj_set_style_border_width(obj,v->border_width,0);
+    lv_obj_set_style_border_color(obj,lv_color_hex(v->border&0xffffff),0);
+    lv_obj_set_style_border_opa(obj,v->border>>24,0);
+    lv_obj_set_style_radius(obj,v->radius,0);
+    if(v->kind<4) colors(obj,v->background,0,0);
+    if(v->kind==4) {
+        colors(obj,v->background,LV_PART_MAIN,0); colors(obj,v->foreground,LV_PART_INDICATOR,0);
+        lv_obj_set_style_radius(obj,LV_RADIUS_CIRCLE,LV_PART_MAIN|LV_STATE_DEFAULT);
+        lv_obj_set_style_radius(obj,LV_RADIUS_CIRCLE,LV_PART_INDICATOR|LV_STATE_DEFAULT);
+        lv_bar_set_value(obj,v->value,LV_ANIM_OFF);
+    }
+    if(v->kind==5) {
+        int32_t thickness=(v->width<v->height?v->width:v->height)*85/1000;
+        if(thickness<1) thickness=1;
+        lv_obj_set_style_arc_width(obj,thickness,LV_PART_MAIN);
+        lv_obj_set_style_arc_width(obj,thickness,LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(obj,lv_color_hex(v->background&0xffffff),LV_PART_MAIN);
+        lv_obj_set_style_arc_color(obj,lv_color_hex(v->foreground&0xffffff),LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(obj,v->background>>24,LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(obj,v->foreground>>24,LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(obj,1,LV_PART_INDICATOR);
+        lv_arc_set_value(obj,v->value);
+    }
+    if(v->kind==1 || v->kind==2 || v->kind==5) {
+        const lv_font_t *face=font(ctx,v->kind==5?v->height*24/100:v->font_size,v->bold);
+        if(!face) return 0;
+        lv_label_set_text(slot->child,v->text?v->text:"");
+        lv_obj_set_style_text_font(slot->child,face,0);
+        colors(slot->child,v->foreground,0,1);
+        lv_label_set_long_mode(slot->child,LV_LABEL_LONG_CLIP);
+        lv_obj_set_width(slot->child,LV_SIZE_CONTENT);
+        lv_obj_set_height(slot->child,LV_SIZE_CONTENT);
+        lv_obj_align(slot->child,v->align==1?LV_ALIGN_LEFT_MID:v->align==2?LV_ALIGN_RIGHT_MID:LV_ALIGN_CENTER,
+            v->align==1?v->padding-v->border_width:v->align==2?v->border_width-v->padding:0,0);
+    }
+    if(v->kind==3 && v->pixels) {
+        slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
+        slot->image.header.cf=LV_COLOR_FORMAT_ARGB8888;
+        slot->image.header.w=v->image_width; slot->image.header.h=v->image_height;
+        slot->image.header.stride=v->image_width*4;
+        slot->image.data_size=(uint32_t)v->image_width*v->image_height*4;
+        slot->image.data=v->pixels;
+        lv_image_set_src(slot->child,&slot->image);
+        lv_image_set_antialias(slot->child,0);
+        int32_t w=v->width,h=v->height;
+        if(v->fit!=2) {
+            int64_t sx=(int64_t)w*65536/v->image_width, sy=(int64_t)h*65536/v->image_height;
+            int64_t scale=v->fit==1?(sx>sy?sx:sy):(sx<sy?sx:sy);
+            w=(int32_t)(v->image_width*scale/65536); h=(int32_t)(v->image_height*scale/65536);
+        }
+        lv_obj_set_size(slot->child,w,h);
+        lv_image_set_inner_align(slot->child,LV_IMAGE_ALIGN_STRETCH);
+        lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
+    }
+    return 1;
+}
+void uvm_lvgl_render(uvm_lvgl *ctx) {
+    lv_obj_invalidate(lv_display_get_screen_active(ctx->display));
+    lv_refr_now(ctx->display);
+}

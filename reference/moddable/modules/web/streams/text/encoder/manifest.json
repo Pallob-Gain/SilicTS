@@ -1,0 +1,12 @@
+{
+	"include": [
+		"../../../../data/text/encoder",
+		"../../all"
+	],
+	"modules": {
+		"web/textencoderstream": "./TextEncoderStream"
+	},
+	"preload": [
+		"web/textencoderstream"
+	]
+}

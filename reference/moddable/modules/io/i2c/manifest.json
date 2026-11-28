@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/i2c",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/i2c/manifest.json moved to $(MODDABLE)/modules/embedded/io/i2c"
+		}
+	}
+}

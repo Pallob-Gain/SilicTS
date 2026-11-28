@@ -1,0 +1,14 @@
+{
+	"build": {
+		"NAME": "qrcode-data"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/commodetto/qrcode",
+		"$(MODDABLE)/modules/data/qrcode"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

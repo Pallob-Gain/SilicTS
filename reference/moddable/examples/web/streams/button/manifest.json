@@ -1,0 +1,22 @@
+{
+	"build": {
+		"NAME": "button-web-streams"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/web/streams/all"
+	],
+	"creation": {
+		"stack": 1024
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"..//modules/iostreams"
+		]
+	},
+	"preload": [
+		"iostreams"
+	]
+}

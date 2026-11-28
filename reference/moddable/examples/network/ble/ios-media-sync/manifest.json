@@ -1,0 +1,40 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/network/ble/ams-client",
+		"$(MODDABLE)/modules/crypt/tls.json",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_pixelsout.json",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		],
+		"commodetto/readJPEG": "$(COMMODETTO)/commodettoReadJPEG"
+	},
+	"resources": {
+		"*-mask": [
+			"./note",
+			"./pause",
+			"./play",
+			"./previous",
+			"./next",
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-18",
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Regular-18"
+		],
+		"*": [
+			"$(MODULES)/crypt/data/ca107"
+		]
+	},
+	"config": {
+		"sntp": "pool.ntp.org"
+	},
+	"platforms": {
+		"gecko/blue": {
+			"error": "application not supported on this platform"
+		}
+	}
+}

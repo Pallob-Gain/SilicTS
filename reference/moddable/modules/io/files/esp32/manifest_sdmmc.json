@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/files/esp32/manifest_sdmmc.json",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/files/esp32/manifest_sdmmc.json moved to $(MODDABLE)/modules/embedded/storage/files/esp32/manifest_sdmmc.json"
+		}
+	}
+}

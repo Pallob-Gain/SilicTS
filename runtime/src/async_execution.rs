@@ -1,0 +1,540 @@
+// uVM shared resumable execution services. Project license not selected.
+impl Machine<'_> {
+    pub(super) fn resume_pc(&self) -> usize {
+        self.resume
+    }
+    fn run_current(&mut self) -> i32 {
+        if *self.live_strings
+            + self.register_strings
+            + self.suspended_strings
+            + self.native.retained_storage_bytes()
+            > MAX_STRING_STORAGE_BYTES
+        {
+            return self.trap("live string storage exceeds 4 MiB");
+        }
+        if let Some(compiled) = self.compiled {
+            let function = compiled.functions[self.function_id];
+            let context = (self as *mut Machine<'_>).cast::<Context>();
+            unsafe { function(context) }
+        } else {
+            self.interpret()
+        }
+    }
+    fn call_values(
+        &mut self,
+        function: usize,
+        values: Vec<Value>,
+        force_async: bool,
+    ) -> std::result::Result<Value, ExecutionError> {
+        if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
+            return Err("call stack depth exceeds 32 frames".into());
+        }
+        let target = &self.functions[function];
+        let asynchronous = force_async || target.is_async;
+        let completion = if asynchronous {
+            Some(self.native.asynchronous.promise()?)
+        } else {
+            None
+        };
+        let mut registers = vec![None; target.registers];
+        for i in 0..target.arity {
+            registers[i] = Some(values.get(i).cloned().unwrap_or(Value::Null));
+        }
+        let strings = registers.iter().flatten().map(Value::string_bytes).sum();
+        self.native.asynchronous.depth += 1;
+        let mut child = Machine {
+            functions: self.functions,
+            imports: self.imports,
+            constants: self.constants,
+            states: self.states,
+            changed: self.changed,
+            budget: self.budget,
+            metrics: self.metrics,
+            live_strings: self.live_strings,
+            native: self.native,
+            function_id: function,
+            registers,
+            register_strings: strings,
+            suspended: Vec::new(),
+            suspended_strings: self.suspended_strings + self.register_strings,
+            dependencies: vec![0; self.dependencies.len()],
+            returned: None,
+            error: None,
+            failure_function: function,
+            failure_pc: 0,
+            resume: 0,
+            base_depth: self.base_depth + self.suspended.len() + 1,
+            compiled: self.compiled,
+            completion: completion.clone(),
+        };
+        let status = child.run_current();
+        let value = child.returned.take().unwrap_or(Value::Null);
+        let error = child.error.take();
+        for (ours, theirs) in self.dependencies.iter_mut().zip(&child.dependencies) {
+            *ours |= *theirs;
+        }
+        let failed_function = child.failure_function;
+        let failed_pc = child.failure_pc;
+        drop(child);
+        self.native.asynchronous.depth -= 1;
+        if status == TRAP {
+            self.failure_function = failed_function;
+            self.failure_pc = failed_pc;
+            return Err(error.unwrap_or_else(|| "invalid async execution completion".into()));
+        }
+        if let Some(promise) = completion {
+            if status == OK {
+                async_state::settle(&promise, value, false)
+            } else if status == THROWN {
+                if let Some(ExecutionError::Thrown(value)) = error {
+                    async_state::settle(&promise, value, true)
+                } else {
+                    return Err("missing async exception".into());
+                }
+            } else if status != SUSPENDED {
+                return Err("invalid async status".into());
+            }
+            Ok(Value::Promise(promise))
+        } else if status == OK {
+            Ok(value)
+        } else {
+            Err(error.unwrap_or_else(|| "synchronous function attempted to suspend".into()))
+        }
+    }
+    fn invoke_values(
+        &mut self,
+        callable: Value,
+        mut values: Vec<Value>,
+    ) -> std::result::Result<Value, ExecutionError> {
+        let Value::Callable(callable) = callable else {
+            return Err("value is not callable".into());
+        };
+        match &*callable {
+            async_state::Callable::Resolver { promise, reject } => {
+                async_state::settle(
+                    promise,
+                    values.into_iter().next().unwrap_or(Value::Null),
+                    *reject,
+                );
+                Ok(Value::Null)
+            }
+            async_state::Callable::Function { function, captures } => {
+                let mut all = captures.clone();
+                all.append(&mut values);
+                self.call_values(*function, all, false)
+            }
+        }
+    }
+    fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
+            // Scalar reads and Date/clock primitives cannot increase the retained heap.
+            // Mutable operations validate the combined active/suspended/retained quota.
+            if matches!(OPCODE, 36 | 37 | 40..=45)
+                && *self.live_strings
+                    + self.register_strings
+                    + self.suspended_strings
+                    + self.native.retained_storage_bytes()
+                    > MAX_STRING_STORAGE_BYTES
+            {
+                return Err("live string storage exceeds 4 MiB".into());
+            }
+            Ok(value)
+        });
+        match result {
+            Ok(Some(value)) => match self.assign(a, value) {
+                Ok(()) => OK,
+                Err(e) => self.trap(e),
+            },
+            Ok(None) => {
+                if OPCODE == 42 {
+                    SUSPENDED
+                } else {
+                    OK
+                }
+            }
+            Err(ExecutionError::Thrown(value)) => {
+                self.error = Some(ExecutionError::Thrown(value));
+                THROWN
+            }
+            Err(ExecutionError::Trap(message)) => self.trap(message),
+        }
+    }
+    fn async_value<const OPCODE: u8>(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+    ) -> std::result::Result<Option<Value>, ExecutionError> {
+        let get = |id| register(&self.registers, id).cloned();
+        let args = |window| -> Result<Vec<Value>> {
+            arguments(window, self.registers.len())
+                .ok_or("invalid async argument window")?
+                .map(get)
+                .collect()
+        };
+        let value = match OPCODE {
+            36 => {
+                let captures = args(c)?;
+                if captures.len() != self.functions[b].captures {
+                    return Err("closure capture count mismatch".into());
+                }
+                self.native
+                    .asynchronous
+                    .callable(async_state::Callable::Function {
+                        function: b,
+                        captures,
+                    })?
+            }
+            37 => self.native.asynchronous.cell(if b == 65535 {
+                Value::Uninitialized
+            } else {
+                get(b)?
+            })?,
+            38 => {
+                let Value::Cell(cell) = get(b)? else {
+                    return Err("expected a captured variable".into());
+                };
+                let value = cell.borrow().clone();
+                if matches!(value, Value::Uninitialized) {
+                    return Err("Cannot access lexical variable before initialization".into());
+                }
+                value
+            }
+            39 => {
+                let Value::Cell(cell) = get(a)? else {
+                    return Err("expected a captured variable".into());
+                };
+                let value = get(b)?;
+                let grows = value.string_bytes() > cell.borrow().string_bytes();
+                *cell.borrow_mut() = value;
+                if grows
+                    && *self.live_strings
+                        + self.register_strings
+                        + self.suspended_strings
+                        + self.native.retained_storage_bytes()
+                        > MAX_STRING_STORAGE_BYTES
+                {
+                    return Err("live string storage exceeds 4 MiB".into());
+                }
+                return Ok(None);
+            }
+            40 => {
+                let callable = get(b)?;
+                let values = args(c)?;
+                self.invoke_values(callable, values)?
+            }
+            41 => {
+                let values = args(c)?;
+                if !self.functions[b].is_async {
+                    return Err("async call requires async function".into());
+                }
+                self.call_values(b, values, true)?
+            }
+            42 => {
+                if !self.suspended.is_empty() {
+                    return Err("synchronous call cannot suspend".into());
+                }
+                let Some(completion) = self.completion.clone() else {
+                    return Err("await requires an async frame".into());
+                };
+                if self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC {
+                    return Err("suspended async task limit exceeded (256)".into());
+                }
+                let operand = get(b)?;
+                let waiting = if let Value::Promise(p) = operand {
+                    p
+                } else {
+                    let p = self.native.asynchronous.promise()?;
+                    async_state::settle(&p, operand, false);
+                    p
+                };
+                waiting.borrow_mut().handled = true;
+                let registered_order = self.native.asynchronous.next_order();
+                let ready_order = if matches!(
+                    async_state::settlement(&waiting),
+                    async_state::Settlement::Pending
+                ) {
+                    0
+                } else {
+                    registered_order
+                };
+                self.native.asynchronous.tasks.push_back(async_state::Task {
+                    function: self.function_id,
+                    registers: std::mem::take(&mut self.registers),
+                    pc: self.failure_pc + 1,
+                    await_pc: self.failure_pc,
+                    destination: a,
+                    ready_order,
+                    registered_order,
+                    waiting,
+                    completion,
+                });
+                self.register_strings = 0;
+                return Ok(None);
+            }
+            43 => {
+                let executor = get(b)?;
+                let promise = self.native.asynchronous.promise()?;
+                let resolve =
+                    self.native
+                        .asynchronous
+                        .callable(async_state::Callable::Resolver {
+                            promise: promise.clone(),
+                            reject: false,
+                        })?;
+                let reject =
+                    self.native
+                        .asynchronous
+                        .callable(async_state::Callable::Resolver {
+                            promise: promise.clone(),
+                            reject: true,
+                        })?;
+                match self.invoke_values(executor, vec![resolve, reject]) {
+                    Ok(_) => {}
+                    Err(ExecutionError::Thrown(v)) => async_state::settle(&promise, v, true),
+                    Err(error) => return Err(error),
+                }
+                Value::Promise(promise)
+            }
+            44 | 45 => {
+                let value = get(b)?;
+                if OPCODE == 44 && matches!(value, Value::Promise(_)) {
+                    value
+                } else {
+                    let p = self.native.asynchronous.promise()?;
+                    async_state::settle(&p, value, OPCODE == 45);
+                    Value::Promise(p)
+                }
+            }
+            46 => {
+                let callback = get(b)?;
+                let delay = get(c & 65535)?.number()?;
+                self.native
+                    .asynchronous
+                    .timer(callback, delay, c >> 16 != 0)?
+            }
+            47 => {
+                let value = get(a)?;
+                if matches!(value, Value::Null) {
+                    return Ok(None);
+                }
+                let id = value.number()?;
+                self.native
+                    .asynchronous
+                    .timers
+                    .retain(|timer| timer.id as f64 != id);
+                return Ok(None);
+            }
+            48 => Value::Number(self.native.wall_time_ms()?),
+            49 => Value::Number(self.native.monotonic_us()?),
+            50 => {
+                let input = get(b)?;
+                Value::Date(Rc::new(date::clip(match input {
+                    Value::Date(ms) => *ms,
+                    Value::String(s) => date::parse(&s),
+                    Value::Null => 0.,
+                    Value::Bool(b) => f64::from(b),
+                    Value::Number(n) => n,
+                    _ => return Err("unsupported Date constructor value".into()),
+                })))
+            }
+            51 => {
+                let Value::Date(ms) = get(b)? else {
+                    return Err("Date method requires a Date value".into());
+                };
+                date::get(*ms, c)?
+            }
+            52 => {
+                let Value::String(s) = get(b)? else {
+                    return Err("Date.parse requires a string".into());
+                };
+                Value::Number(date::parse(&s))
+            }
+            53 => Value::Number(date::utc(&args(c)?)?),
+            _ => return Err("invalid async operation".into()),
+        };
+        Ok(Some(value))
+    }
+}
+
+pub(super) fn poll(
+    package: &Package,
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+    compiled: Option<&CompiledProgram>,
+) -> std::result::Result<(), ExecutionFailure> {
+    let fail = |error: ExecutionError, function: usize, pc: usize| ExecutionFailure {
+        error,
+        function: package
+            .functions
+            .get(function)
+            .map_or("<async>", |f| f.name.as_str())
+            .into(),
+        pc,
+    };
+    // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
+    let mut ran_timer = false;
+    for _ in 0..1024 {
+        let ready_task = native
+            .asynchronous
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| async_state::ready_order(t).map(|order| (i, order)))
+            .min_by_key(|(_, order)| *order);
+        if let Some((index, key)) = native.asynchronous.adoption_job() {
+            if ready_task.is_none_or(|(_, task_key)| key < task_key) {
+                native.asynchronous.run_adoption(index);
+                if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
+                }
+                continue;
+            }
+        }
+        let task_index = ready_task.map(|(i, _)| i);
+        let (function, registers, pc, completion, callback) = if let Some(index) = task_index {
+            let mut task = native.asynchronous.tasks.remove(index).unwrap();
+            match async_state::settlement(&task.waiting) {
+                async_state::Settlement::Fulfilled(value) => {
+                    task.registers[task.destination] = Some(value)
+                }
+                async_state::Settlement::Rejected(value) => {
+                    if let Some(handler) =
+                        package.functions[task.function].handler_at[task.await_pc]
+                    {
+                        let handler = &package.functions[task.function].handlers[handler];
+                        task.registers[handler.register] = Some(value);
+                        task.pc = handler.catch_pc;
+                    } else {
+                        async_state::settle(&task.completion, value, true);
+                        continue;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            (
+                task.function,
+                task.registers,
+                task.pc,
+                Some(task.completion),
+                None,
+            )
+        } else {
+            if let Some(value) = native.asynchronous.rejected() {
+                return Err(fail(ExecutionError::Thrown(value), 0, 0));
+            }
+            if ran_timer {
+                break;
+            }
+            ran_timer = true;
+            // A timer is a new task: return after its following microtask checkpoint.
+            let now = std::time::Instant::now();
+            let Some(index) = native
+                .asynchronous
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.deadline <= now)
+                .min_by_key(|(_, t)| (t.deadline, t.id))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let callback = native.asynchronous.timers[index].callback.clone();
+            if let Some(interval) = native.asynchronous.timers[index].interval {
+                native.asynchronous.timers[index].deadline = now + interval
+            } else {
+                native.asynchronous.timers.remove(index);
+            }
+            // A placeholder function only supplies scratch registers for invoke; its code is never dispatched.
+            (
+                0,
+                vec![None; package.functions[0].registers],
+                0,
+                None,
+                Some(callback),
+            )
+        };
+        let strings = registers.iter().flatten().map(Value::string_bytes).sum();
+        let mut machine = Machine {
+            functions: &package.functions,
+            imports: &package.native_imports,
+            constants: &package.constants,
+            states,
+            changed,
+            budget,
+            metrics,
+            live_strings,
+            native,
+            function_id: function,
+            registers,
+            register_strings: strings,
+            suspended: Vec::new(),
+            suspended_strings: 0,
+            dependencies: vec![0; package.states.len().div_ceil(64)],
+            returned: None,
+            error: None,
+            failure_function: function,
+            failure_pc: pc,
+            resume: pc,
+            base_depth: 0,
+            compiled,
+            completion: completion.clone(),
+        };
+        if let Some(callback) = callback {
+            if let Err(error) = machine.invoke_values(callback, Vec::new()) {
+                return Err(fail(error, machine.failure_function, machine.failure_pc));
+            }
+        } else {
+            let status = machine.run_current();
+            if status == TRAP {
+                return Err(fail(
+                    machine
+                        .error
+                        .take()
+                        .unwrap_or_else(|| "invalid async completion".into()),
+                    machine.failure_function,
+                    machine.failure_pc,
+                ));
+            }
+            if let Some(completion) = completion {
+                if status == OK {
+                    async_state::settle(
+                        &completion,
+                        machine.returned.take().unwrap_or(Value::Null),
+                        false,
+                    )
+                } else if status == THROWN {
+                    if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
+                        async_state::settle(&completion, value, true)
+                    } else {
+                        return Err(fail("missing async exception".into(), function, pc));
+                    }
+                } else if status != SUSPENDED {
+                    return Err(fail("invalid async status".into(), function, pc));
+                }
+            }
+        }
+    }
+    native
+        .asynchronous
+        .check_storage()
+        .map_err(|e| fail(e.into(), 0, 0))?;
+    if native.asynchronous.adoption_job().is_none()
+        && !native.asynchronous.tasks.iter().any(|t| {
+            !matches!(
+                async_state::settlement(&t.waiting),
+                async_state::Settlement::Pending
+            )
+        })
+    {
+        if let Some(value) = native.asynchronous.rejected() {
+            return Err(fail(ExecutionError::Thrown(value), 0, 0));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,18 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/data/headers",
+		"$(MODDABLE)/modules/data/text/decoder",
+		"$(MODDABLE)/modules/data/url",
+		"$(EMBEDDED)/network/https/client"
+	],
+	"modules": {
+		"*": [
+			"./fetch",
+			"../../modules/streams"
+		]
+	},
+	"preload": [
+		"fetch",
+		"streams"
+	]
+}

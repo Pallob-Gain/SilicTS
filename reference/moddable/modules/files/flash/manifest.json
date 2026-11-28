@@ -1,0 +1,40 @@
+{
+	"platforms": {
+		"esp": {
+			"modules": {
+				"*": [
+					"./flash",
+					"./esp/flash"
+				]
+			},
+			"preload": [
+				"flash"
+			]		
+		},
+		"esp32": {
+			"modules": {
+				"*": [
+					"./flash",
+					"./esp32/flash"
+				]
+			},
+			"preload": [
+				"flash"
+			]		,
+			"dependency": [
+				{ "idf": "app_update" }
+			]
+		},
+		"nrf52": {
+			"modules": {
+				"*": [
+					"./flash",
+					"./nrf52/flash"
+				]
+			},
+			"preload": [
+				"flash"
+			]		
+		}
+	}
+}

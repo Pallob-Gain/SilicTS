@@ -1,0 +1,62 @@
+{
+	"build": {
+		"ESP32_SUBCLASS": "esp32s3",
+		"USE_USB": "2",
+		"SDKCONFIGPATH": "./sdkconfig",
+		"PARTITIONS_FILE_FOR_TARGET": "./sdkconfig/partitions.csv",
+        "PROGRAMMING_MODE_MESSAGE": "INSTRUCTIONS: Press and hold the IO0 button and press then release the RST button.",
+        "BEFORE_DEBUGGING_MESSAGE": "Press and release the RST button."
+	},
+	"include": [
+		"$(MODDABLE)/modules/drivers/gc9a01",
+		"$(MODULES)/drivers/peripherals/backlight",
+		"$(MODULES)/drivers/peripherals/button",
+		"$(IO)/digital",
+		"$(IO)/pwm"
+	],
+	"modules": {
+		"setup/target": "./setup-target"
+	},
+	"preload": [
+		"setup/target"
+	],
+	"config": {
+		"screen": "ili9341"
+	},
+	"creation": {
+		"static": 0,
+		"chunk": {
+			"initial": 78848,
+			"incremental": 0
+		},
+		"heap": {
+			"initial": 4928,
+			"incremental": 0
+		},
+		"stack": 512
+	},
+	"defines": {
+		"i2c": {
+			"sda_pin": 43,
+			"scl_pin": 44
+		},
+		"spi": {
+			"mosi_pin": 2,
+			"sck_pin":  3
+		},
+		"ili9341": {
+			"width": 128,
+			"height": 128,
+			"spi_port": "SPI3_HOST",
+			"column_offset": 2,
+			"row_offset": 1,
+			"hz": 40000000,
+			"cs_pin": 5,
+			"dc_pin": 6,
+			"rst_pin": 1,
+			"backlight_pin": 10,
+			"backlight_on": 0,
+			"flipy": 1
+		}
+	}
+}

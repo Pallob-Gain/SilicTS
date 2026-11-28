@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/pulsecount",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/pulsecount/manifest.json moved to $(MODDABLE)/modules/embedded/io/pulsecount"
+		}
+	}
+}

@@ -1,0 +1,18 @@
+# uVM LVGL renderer. Project license not yet selected.
+[package]
+name = "uvm-lvgl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+external-native = []
+
+[dependencies]
+serde_json = "1"
+
+[build-dependencies]
+cc = "=1.2.60"
+
+[dev-dependencies]
+uvm-runtime = { path = "../../runtime" }

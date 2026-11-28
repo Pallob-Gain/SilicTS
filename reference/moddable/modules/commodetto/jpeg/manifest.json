@@ -1,0 +1,35 @@
+{
+	"include": [
+		"$(COMMODETTO)/manifest_bitmap.json",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_pixelsout.json"
+	],
+	"platforms": {
+		"esp32": {
+			"modules": {
+				"commodetto/readJPEG": "./esp32/commodettoReadJPEG",
+				"commodetto/loadJPEG": "./esp32/commodettoLoadJPEG"
+			},
+			"preload": [
+				"commodetto/readJPEG",
+				"commodetto/loadJPEG"
+			],
+			"dependency": [ {
+				"name": "esp_new_jpeg",
+				"version": "^0.5.0",
+				"includes": [
+				]
+			}]
+		},
+		"...": {
+			"modules": {
+				"commodetto/readJPEG": "$(COMMODETTO)/commodettoReadJPEG",
+				"commodetto/loadJPEG": "$(COMMODETTO)/commodettoLoadJPEG"
+			},
+			"preload": [
+				"commodetto/readJPEG",
+				"commodetto/loadJPEG"
+			]
+		}
+	}
+}

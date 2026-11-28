@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/mqtt/client"
+	],
+	"platforms": {
+		"...": {
+			"warning": "MQTT Client manifest moved to $(MODDABLE)/modules/embedded/network/mqtt/client"
+		}
+	}
+}

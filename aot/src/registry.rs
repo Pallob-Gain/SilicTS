@@ -1,0 +1,128 @@
+// uVM build-time native binding signatures. Project license not yet selected.
+// This file loads data only; native library code is never executed by the compiler.
+use std::io::Read;
+use std::path::Path;
+use uvm_runtime::native::{Binding, Call, Type};
+
+unsafe extern "C" fn metadata_only(_: *mut Call) -> i32 {
+    1
+}
+
+fn kind(value: &str) -> Result<Type, String> {
+    match value {
+        "void" => Ok(Type::Void),
+        "number" => Ok(Type::Number),
+        "boolean" => Ok(Type::Boolean),
+        "string" => Ok(Type::String),
+        "buffer" => Ok(Type::Buffer),
+        _ => Err(format!("unsupported native signature type {value}")),
+    }
+}
+
+fn name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+}
+
+pub fn load(path: Option<&Path>) -> Result<&'static [Binding], String> {
+    let Some(path) = path else {
+        return Ok(&[]);
+    };
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err("native registry must be a regular file of at most 1 MiB".into());
+    }
+    let mut text = String::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| error.to_string())?;
+    if text.len() > 1024 * 1024 {
+        return Err("native registry exceeds 1 MiB".into());
+    }
+    parse(&text)
+}
+
+fn parse(text: &str) -> Result<&'static [Binding], String> {
+    let mut bindings = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 5 || !name(fields[0]) || !name(fields[2]) {
+            return Err("invalid native registry record".into());
+        }
+        if !names.insert(fields[0]) {
+            return Err("duplicate native registry name".into());
+        }
+        let version = fields[1]
+            .parse::<u16>()
+            .ok()
+            .filter(|version| *version > 0)
+            .ok_or("invalid native binding version")?;
+        let parameters = if fields[3].is_empty() {
+            Vec::new()
+        } else {
+            fields[3]
+                .split(',')
+                .map(kind)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if parameters.len() > 32 || parameters.contains(&Type::Void) {
+            return Err("invalid native binding parameters".into());
+        }
+        let result = kind(fields[4])?;
+        bindings.push(Binding {
+            name: Box::leak(fields[0].to_string().into_boxed_str()),
+            version,
+            library: Box::leak(fields[2].to_string().into_boxed_str()),
+            parameters: Box::leak(parameters.into_boxed_slice()),
+            result,
+            invoke: metadata_only,
+            dispose: None,
+        });
+        if bindings.len() > 256 {
+            return Err("native registry exceeds 256 bindings".into());
+        }
+    }
+    // The compiler process owns this bounded metadata until it exits. It cannot
+    // invoke descriptors; the linked host replaces them with actual bindings.
+    Ok(Box::leak(bindings.into_boxed_slice()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_versioned_library_signatures_without_executing_them() {
+        let bindings = parse(
+            "example.add\t2\texample\tnumber,number\tnumber\nexample.reset\t1\texample\t\tvoid\n",
+        )
+        .unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].version, 2);
+        assert_eq!(bindings[0].parameters, &[Type::Number, Type::Number]);
+        assert_eq!(bindings[1].result, Type::Void);
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsupported_native_metadata() {
+        for invalid in [
+            "x\t0\tx\t\tvoid",
+            "x\t1\tx\tvoid\tnumber",
+            "x\t1\tx\tpointer\tvoid",
+            "x\t1\tx\t\tvoid\nx\t2\tx\t\tvoid",
+            "../x\t1\tx\t\tobject",
+            "x\t1\tx\t\tvoid\textra",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        let too_many = (0..257)
+            .map(|i| format!("example.f{i}\t1\texample\t\tvoid\n"))
+            .collect::<String>();
+        assert!(parse(&too_many).is_err());
+    }
+}

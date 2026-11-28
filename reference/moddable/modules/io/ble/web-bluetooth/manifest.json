@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/web/bluetooth"
+	],
+	"platforms": {
+		"...": {
+			"warning": "Web Bluetooth manifest moved to $(MODDABLE)/modules/web/bluetooth"
+		}
+	}
+}

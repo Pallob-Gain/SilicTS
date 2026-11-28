@@ -1,0 +1,8 @@
+{
+	"modules": {
+		"*": [
+			"./pocostatic"
+		]
+	},
+	"preload": "pocostatic"
+}

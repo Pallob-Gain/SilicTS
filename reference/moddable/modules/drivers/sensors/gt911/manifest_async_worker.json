@@ -1,0 +1,17 @@
+{
+	"include": [
+		"$(MODULES)/base/worker",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"modules": {
+		"embedded:sensor/Touch/GT911": "./gt911_async_worker",
+		"gt911/#worker": "./gt911_worker",
+		"gt911/#sync": "./gt911"
+	},
+	"preload": [
+		"embedded:sensor/Touch/GT911",
+		"gt911/#worker",
+		"gt911/#sync"
+	]
+}

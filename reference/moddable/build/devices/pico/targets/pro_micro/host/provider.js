@@ -1,0 +1,79 @@
+/*
+ * Copyright (c) 2022-2026  Moddable Tech, Inc.
+ *
+ *   This file is part of the Moddable SDK Runtime.
+ *
+ *   The Moddable SDK Runtime is free software: you can redistribute it and/or modify
+ *   it under the terms of the GNU Lesser General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   The Moddable SDK Runtime is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU Lesser General Public License for more details.
+ *
+ *   You should have received a copy of the GNU Lesser General Public License
+ *   along with the Moddable SDK Runtime.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+import LEDneopixel from "led/neopixel";
+import NeoPixel from "neopixel";
+
+const device = {
+	i2c: {
+		default: {
+			io: "I2C",
+			data: 16,
+			clock: 17,
+			port: 0
+		}
+	},
+	serial: {
+		default: {
+			io: "Serial",
+			receive: 9,
+			transmit: 8
+		}
+	},
+	spi: {
+		default: {
+			io: "SPI",
+			clock: 22,
+			in: 20,
+			out: 23,
+			port: 0
+		}
+	},
+	analog: {
+		default: {
+			io: "Analog",
+			pin: 26
+		}
+	},
+	pin: {
+		led: 25
+	},
+	peripheral: {
+		led: {
+			Default: class {
+				constructor(options) {
+					return new LEDneopixel({
+						...options,
+						neopixels: {
+							io: NeoPixel,
+							length: 1,
+							pin: device.pin.led,
+							order: "GRB",
+							brightness: 32
+						}
+					});
+				}
+			}
+		}
+	}
+};
+
+export default device;
+

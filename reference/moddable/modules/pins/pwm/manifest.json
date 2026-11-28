@@ -1,0 +1,35 @@
+{
+	"warning": "** ECMA-419 PWM recommended over classic 'pins/pwm' module **",
+	"modules": {
+		"pins/pwm": "$(MODULES)/pins/pwm/pwm"
+	},
+	"preload": "pins/pwm",
+	"platforms": {
+		"esp": {
+			"modules": {
+				"*": "$(MODULES)/pins/pwm/esp/*"
+			}
+		},
+		"esp32": {
+			"modules": {
+				"*": "$(MODULES)/pins/pwm/esp32/*"
+			},
+			"dependency": [
+				{ "idf": "esp_driver_ledc" }
+			]
+		},
+		"nrf52": {
+			"modules": {
+				"*": "$(MODULES)/pins/pwm/nrf52/*"
+			}
+		},
+		"pico": {
+			"modules": {
+				"*": "$(MODULES)/pins/pwm/pico/*"
+			}
+		},
+		"...": {
+			"error": "pins/pwm module unsupported"
+		}
+	}
+}

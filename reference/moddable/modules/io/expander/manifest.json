@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/drivers/peripherals/mcp23x17",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/expander/manifest.json moved to $(MODDABLE)/modules/drivers/peripherals/mcp23x17"
+		}
+	}
+}

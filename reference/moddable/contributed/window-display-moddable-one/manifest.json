@@ -1,0 +1,58 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_convert.json",
+		"$(COMMODETTO)/manifest_pixelsout.json"
+	],
+	"creation": {
+		"stack": 350
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"./assets",
+			"./screens"
+		]
+	},
+	"preload": [
+		"main",
+		"assets",
+		"screens"
+	],
+	"resources": {
+		"*": [
+			"./assets/rectangle"
+		],
+		"*-color": [
+			"./assets/feathers"
+		],
+		"*-mask": [
+			"./fonts/open-sans-28-date+color",
+			"./fonts/open-sans-50-one",
+			"./assets/circle",
+			"./assets/crosshair",
+			"./assets/dot",
+			"./assets/moddable-box",
+			"./assets/moddable-close-box",
+			"./assets/moddable-text",
+			"./assets/scroller"
+		]
+	},
+	"bundle": {
+		"id": "tech.moddable.window-display-moddable-one",
+		"devices": [
+			"wasm",
+			"esp/moddable_one",
+			"esp/moddable_display_1",
+			"esp32/moddable_two",
+			"esp32/moddable_display_2",
+			"esp32/m5stack",
+			"esp32/m5stack_core2",
+			"esp32/m5stack_fire"
+		],
+		"icon": "./store/icon.png"
+	}
+}

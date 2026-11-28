@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/web/webstorage"
+	],
+	"platforms": {
+		"...": {
+			"warning": "Web Storage manifest moved to $(MODDABLE)/modules/web/webstorage"
+		}
+	}
+}

@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/manifests/pico",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/manifests/pico/manifest.json moved to $(MODDABLE)/modules/embedded/io/manifests/pico"
+		}
+	}
+}

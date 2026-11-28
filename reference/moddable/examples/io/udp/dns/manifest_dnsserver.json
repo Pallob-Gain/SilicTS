@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/dns/server"
+	],
+	"platforms": {
+		"...": {
+			"warning": "DNS Server manifest moved to $(MODDABLE)/modules/embedded/network/dns/server"
+		}
+	}
+}

@@ -1,0 +1,23 @@
+{
+	"modules": {
+		"ota": "./ota"
+	},
+	"preload": [
+		"ota"
+	],
+    "platforms": {
+		"esp32": {
+			"defines": {
+				"ota": {
+					"autosplit": 1
+				}
+			},
+			"dependency": [
+				{ "idf": "app_update" }
+			]
+		},
+		"...": {
+			"error": "ESP32 OTA is not supported on this platform"
+		}
+	}
+}

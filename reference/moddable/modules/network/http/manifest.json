@@ -1,0 +1,15 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/socket"
+	],
+	"modules": {
+		"*": [
+			"./http"
+		]
+	},
+	"preload": [
+		"http"
+	],
+	"warning": "** ECMA-419 HTTP Client and Server recommended over classic 'http' module **"
+}

@@ -1,0 +1,10 @@
+{
+	"include": "$(EMBEDDED)/io",
+	"modules": {
+		"embedded:RTC/DS1307": "$(MODDABLE)/modules/drivers/peripherals/ds1307/ds1307"
+	},
+	"preload": [
+		"embedded:RTC/DS1307"
+	]
+}
+

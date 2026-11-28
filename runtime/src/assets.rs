@@ -1,0 +1,355 @@
+// uVM prototype. Project license has not yet been selected.
+//! Validated immutable image descriptors and bounded on-demand RGBA reads.
+
+use super::{crc32, json_string, PackageRead, Reader, Result, Widget};
+use std::cell::RefCell;
+use std::fmt::{self, Write};
+use std::io::{Read, SeekFrom};
+
+pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EXTERNAL_ASSET_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ASSETS: usize = 128;
+
+/// Platform-owned resolver. The VM only requests validated generated paths;
+/// implementations must confine reads to their intended asset storage.
+pub trait ExternalAssetSource {
+    fn open(&self, path: &str) -> Result<Box<dyn Read>>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetStorage {
+    Embedded,
+    External { path: String, checksum: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetDescriptor {
+    pub id: usize,
+    pub width: usize,
+    pub height: usize,
+    pub byte_length: usize,
+    pub storage: AssetStorage,
+}
+
+#[derive(Debug)]
+pub(super) struct Asset {
+    pub width: usize,
+    pub height: usize,
+    // Only the backwards-compatible from_bytes loader retains embedded data.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(super) enum Location {
+    Embedded { offset: u64, checksum: u32 },
+    External { path: String, checksum: u32 },
+}
+
+#[derive(Debug)]
+pub(super) struct ImageRef {
+    pub asset: usize,
+    pub fit: u8,
+}
+
+#[derive(Default)]
+pub(super) struct Assets {
+    pub items: Vec<Asset>,
+    pub images: Vec<Option<ImageRef>>,
+    pub locations: Vec<Option<Location>>,
+    pub package_source: Option<RefCell<Box<dyn PackageRead>>>,
+    pub external_source: Option<Box<dyn ExternalAssetSource>>,
+}
+
+impl fmt::Debug for Assets {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Assets")
+            .field("items", &self.items)
+            .field("images", &self.images)
+            .field("locations", &self.locations)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn valid_external_path(path: &str) -> bool {
+    path.len() == 77
+        && path.starts_with("assets/")
+        && path.ends_with(".rgba8")
+        && path.as_bytes()[7..71]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+impl Assets {
+    pub fn read(reader: &mut Reader<'_>, widgets: &[Widget], version: usize) -> Result<Self> {
+        let mut items = Vec::new();
+        let mut locations = Vec::new();
+        let mut embedded_total = 0;
+        let mut external_total = 0;
+        let mut total = 0;
+        for _ in 0..reader.count(MAX_ASSETS, "assets")? {
+            let kind = reader.u8()?;
+            if kind > 1 || (kind == 1 && version < 8) {
+                return Err("unsupported asset kind".into());
+            }
+            let width = reader.u16()?;
+            let height = reader.u16()?;
+            let length = reader.u32()?;
+            if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
+                return Err("asset dimensions must be 1..1024".into());
+            }
+            let expected = width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or("asset dimensions overflow")?;
+            if length != expected {
+                return Err("RGBA8 asset byte length must equal width * height * 4".into());
+            }
+            if length > MAX_EXTERNAL_ASSET_BYTES - total {
+                return Err("total asset pixels exceed 64 MiB".into());
+            }
+            total += length;
+            let (data, location) = if kind == 1 {
+                if length > MAX_EXTERNAL_ASSET_BYTES - external_total {
+                    return Err("external assets exceed 64 MiB".into());
+                }
+                external_total += length;
+                let path_length = reader.u32()?;
+                if path_length != 77 {
+                    return Err("invalid external asset path".into());
+                }
+                let path = String::from_utf8(reader.bytes(path_length)?)
+                    .map_err(|_| "invalid external asset path")?;
+                if !valid_external_path(&path) {
+                    return Err("invalid external asset path".into());
+                }
+                let checksum = reader.u32()? as u32;
+                (Vec::new(), Some(Location::External { path, checksum }))
+            } else {
+                if length > MAX_ASSET_BYTES - embedded_total {
+                    return Err("embedded assets exceed 4 MiB".into());
+                }
+                embedded_total += length;
+                if reader.indexed_pixels {
+                    let offset = (reader.position + 16) as u64;
+                    let checksum = reader.pixel_checksum(length)?;
+                    (Vec::new(), Some(Location::Embedded { offset, checksum }))
+                } else {
+                    (reader.bytes(length)?, None)
+                }
+            };
+            items.push(Asset {
+                width,
+                height,
+                data,
+            });
+            locations.push(location);
+        }
+        let mut images: Vec<Option<ImageRef>> = (0..widgets.len()).map(|_| None).collect();
+        for _ in 0..reader.count(4096, "image references")? {
+            let widget = reader.u16()?;
+            let asset = reader.u16()?;
+            let fit = reader.u8()?;
+            if widgets.get(widget).is_none_or(|widget| widget.kind != 3)
+                || images[widget].is_some()
+                || asset >= items.len()
+                || fit > 2
+            {
+                return Err("invalid or duplicate image reference".into());
+            }
+            images[widget] = Some(ImageRef { asset, fit });
+        }
+        if widgets
+            .iter()
+            .enumerate()
+            .any(|(id, widget)| widget.kind == 3 && images[id].is_none())
+        {
+            return Err("every Image needs exactly one asset reference".into());
+        }
+        Ok(Self {
+            items,
+            images,
+            locations,
+            ..Self::default()
+        })
+    }
+
+    pub fn descriptors(&self) -> Vec<AssetDescriptor> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(id, asset)| AssetDescriptor {
+                id,
+                width: asset.width,
+                height: asset.height,
+                byte_length: asset.width * asset.height * 4,
+                storage: match self.locations.get(id).and_then(Option::as_ref) {
+                    Some(Location::External { path, checksum }) => AssetStorage::External {
+                        path: path.clone(),
+                        checksum: *checksum,
+                    },
+                    _ => AssetStorage::Embedded,
+                },
+            })
+            .collect()
+    }
+
+    pub fn load(&self, id: usize) -> Result<Vec<u8>> {
+        let asset = self.items.get(id).ok_or("invalid asset ID")?;
+        let length = asset.width * asset.height * 4;
+        match self.locations.get(id).and_then(Option::as_ref) {
+            Some(Location::Embedded { offset, checksum }) => {
+                let source = self
+                    .package_source
+                    .as_ref()
+                    .ok_or("missing package asset source")?;
+                let mut source = source
+                    .try_borrow_mut()
+                    .map_err(|_| "package asset source is in use")?;
+                source
+                    .seek(SeekFrom::Start(*offset))
+                    .map_err(|error| format!("cannot seek asset: {error}"))?;
+                let mut bytes = vec![0; length];
+                source
+                    .read_exact(&mut bytes)
+                    .map_err(|error| format!("cannot read asset: {error}"))?;
+                if crc32(&bytes) != *checksum {
+                    return Err("asset checksum mismatch".into());
+                }
+                Ok(bytes)
+            }
+            Some(Location::External { path, checksum }) => {
+                let source = self
+                    .external_source
+                    .as_ref()
+                    .ok_or("external asset source is not configured")?;
+                let mut source = source.open(path)?;
+                let mut bytes = vec![0; length];
+                source
+                    .read_exact(&mut bytes)
+                    .map_err(|error| format!("cannot read external asset: {error}"))?;
+                let mut extra = [0; 1];
+                if source
+                    .read(&mut extra)
+                    .map_err(|error| format!("cannot read external asset: {error}"))?
+                    != 0
+                {
+                    return Err("external asset byte length mismatch".into());
+                }
+                if crc32(&bytes) != *checksum {
+                    return Err("asset checksum mismatch".into());
+                }
+                Ok(bytes)
+            }
+            None => Ok(asset.data.clone()),
+        }
+    }
+
+    fn descriptor_json(&self, id: usize, output: &mut String) {
+        let asset = &self.items[id];
+        let _ = write!(
+            output,
+            "{{\"id\":{id},\"kind\":\"rgba8\",\"width\":{},\"height\":{},\"byteLength\":{}",
+            asset.width,
+            asset.height,
+            asset.width * asset.height * 4
+        );
+        if let Some(Location::External { path, checksum }) =
+            self.locations.get(id).and_then(Option::as_ref)
+        {
+            output.push_str(",\"storage\":\"external\",\"path\":");
+            json_string(output, path);
+            let _ = write!(output, ",\"crc32\":{checksum}");
+        }
+    }
+
+    pub fn json(&self, output: &mut String) {
+        output.push('[');
+        for id in 0..self.items.len() {
+            if id != 0 {
+                output.push(',');
+            }
+            self.descriptor_json(id, output);
+            output.push('}');
+        }
+        output.push(']');
+    }
+
+    pub fn data_json(&self, id: Option<usize>) -> Result<String> {
+        if id.is_some_and(|id| id >= self.items.len()) {
+            return Err("invalid asset ID".into());
+        }
+        if id.is_none()
+            && self
+                .items
+                .iter()
+                .map(|asset| asset.width * asset.height * 4)
+                .sum::<usize>()
+                > MAX_ASSET_BYTES
+        {
+            return Err("bulk assets exceed 4 MiB; request one asset ID at a time".into());
+        }
+        let mut output = String::from(if id.is_some() {
+            "{\"type\":\"asset\",\"asset\":"
+        } else {
+            "{\"type\":\"assets\",\"assets\":["
+        });
+        let indices = id.map_or(0..self.items.len(), |id| id..id + 1);
+        for (index, id) in indices.enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            let bytes = self.load(id)?;
+            self.descriptor_json(id, &mut output);
+            output.push_str(",\"data\":\"");
+            base64(&mut output, &bytes);
+            output.push_str("\"}");
+        }
+        output.push_str(if id.is_some() { "}" } else { "]}" });
+        Ok(output)
+    }
+}
+
+fn base64(output: &mut String, bytes: &[u8]) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        output.push(ALPHABET[usize::from(first >> 2)] as char);
+        output.push(ALPHABET[usize::from(((first & 3) << 4) | (second >> 4))] as char);
+        output.push(if chunk.len() > 1 {
+            ALPHABET[usize::from(((second & 15) << 2) | (third >> 6))] as char
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            ALPHABET[usize::from(third & 63)] as char
+        } else {
+            '='
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_handles_padding_and_binary_bytes() {
+        for (bytes, expected) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0, 255, 128], "AP+A"),
+        ] {
+            let mut output = String::new();
+            base64(&mut output, bytes);
+            assert_eq!(output, expected);
+        }
+    }
+}

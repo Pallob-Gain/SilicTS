@@ -1,0 +1,13 @@
+{
+	"build": {
+		"NAME": "poll-mpu6050"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/mpu6050",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

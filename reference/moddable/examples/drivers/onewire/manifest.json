@@ -1,0 +1,42 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/drivers/onewire"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"preload": [
+		"DS18X20"
+	],
+	"platforms": {
+		"esp": {
+			"config": {
+				"onewire": {
+					"pin": 4
+				}
+			},
+			"defines": {
+				"onewire": {
+					"driver_gpio": "GPIO"
+				}
+			}
+		},
+		"esp32": {
+			"config": {
+				"onewire": {
+					"pin": 16
+				}
+			}
+		},
+		"win": {
+			"config": {
+				"onewire": {
+					"pin": 1
+				}
+			}
+		}
+	}
+}

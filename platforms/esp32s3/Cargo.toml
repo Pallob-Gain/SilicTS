@@ -1,0 +1,23 @@
+# uVM ESP32-S3 firmware runtime. Project license not yet selected.
+[package]
+name = "uvm-esp32s3"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+uvm-runtime = { path = "../../runtime" }
+uvm-lvgl = { path = "../lvgl", features = ["external-native"] }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = false
+panic = "abort"
+

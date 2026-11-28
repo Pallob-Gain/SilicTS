@@ -1,0 +1,77 @@
+{
+	"warning": "** ECMA-419 Wi-Fi network interface recommended over classic 'wifi' module **",
+    "platforms": {
+        "esp": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/*",
+                    "$(MODULES)/network/wifi/esp/*"
+                ]
+            }
+        },
+        "esp32": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/esp32/*"
+                ]
+            },
+			"dependency": [
+				{ "idf": "esp_wifi" }
+			],
+			"esp32Config": {
+				"CONFIG_ESP_WIFI_SOFTAP_SUPPORT": "y",
+				"CONFIG_LWIP_DHCPS": "y"
+			}
+        },
+        "pico": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/pico/*"
+                ]
+            }
+        },
+        "nrf52": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/nrf52/*"
+                ]
+            },
+            "warning": "No Wi-Fi on nRF52" 
+        },
+        "lin": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/sim/*"
+                ]
+            }
+        },
+        "mac": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/sim/*"
+                ]
+            }
+        },
+        "win": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/sim/*"
+                ]
+            }
+        },
+        "qca4020": {
+            "modules": {
+                "*": [
+                    "$(MODULES)/network/wifi/*",
+                    "$(MODULES)/network/wifi/qca4020/*"
+                ]
+            }
+        },
+        "...": {
+            "error": "wifi - unsupported platform"
+        }
+    },
+    "preload": [
+        "wifi"
+    ]
+}

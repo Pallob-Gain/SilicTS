@@ -1,0 +1,18 @@
+{
+	"build": {
+		"NAME": "analog-pins"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/pins/analog"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"resources":{
+		"*-mask": [
+			"$(MODDABLE)/examples/assets/fonts/myFont"
+	   ]
+	}
+}

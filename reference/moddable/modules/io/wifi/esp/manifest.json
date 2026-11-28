@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/interface/wifi/esp",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/wifi/esp/manifest.json moved to $(MODDABLE)/modules/embedded/network/interface/wifi/esp"
+		}
+	}
+}

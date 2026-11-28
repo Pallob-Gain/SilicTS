@@ -1,0 +1,21 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/crypt/tls.json",
+		"$(MODULES)/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"resources": {
+		"*": [
+			"$(MODULES)/crypt/data/ca233"
+		]
+	},
+	"config": {
+		"sntp": "pool.ntp.org"
+	}
+}

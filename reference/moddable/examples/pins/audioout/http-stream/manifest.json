@@ -1,0 +1,38 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"./manifest_sbcstreamer.json",
+		"./manifest_wavstreamer.json"
+	],
+	"creation": {
+		"static": 32768,
+		"chunk": {
+			"initial": 1536,
+			"incremental": 512
+		},
+		"heap": {
+			"initial": 512,
+			"incremental": 64
+		}
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"./calculatePower"
+		],
+		"pins/*": [
+			"$(MODULES)/pins/i2s/*"
+		]
+	},
+	"defines": {
+		"audioOut": {
+			"bitsPerSample": 16,
+			"numChannels": 1,
+			"sampleRate": 16000,
+			"queueLength": 24
+		}
+	},
+	"config": {
+		"startupSound": false
+	}
+}

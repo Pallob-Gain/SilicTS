@@ -1,0 +1,13 @@
+{
+	"build": {
+		"NAME": "polling-apds9301"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/apds9301",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

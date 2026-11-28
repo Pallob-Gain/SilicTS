@@ -1,0 +1,27 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"resources":{
+		"*-alpha": [
+			"./assets/icons-alpha",
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Regular-52",
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-20"
+		]
+	},
+	"platforms": {
+		"esp/switch_science_reflective_lcd": {
+			"config": {
+				"rotation": 180
+			}
+		}
+	}
+}

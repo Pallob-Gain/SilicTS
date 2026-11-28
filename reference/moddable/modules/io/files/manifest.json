@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/files",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/files/manifest.json moved to $(MODDABLE)/modules/embedded/storage/files"
+		}
+	}
+}

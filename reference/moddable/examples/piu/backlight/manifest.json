@@ -1,0 +1,39 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(MODDABLE)/modules/base/modules"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"resources":{
+		"*": [
+			"./island"
+		],
+		"*-mask": [
+			"./led-dim",
+			"./led-bright"
+		]
+	},
+	"defines": {
+		"audioOut": {
+			"streams": 2
+		}
+	},
+	"platforms": {
+		"esp32/moddable_six": {
+			"include": "$(MODDABLE)/modules/pins/i2s"
+		},
+		"mac/moddable_six": {
+			"include": "$(MODDABLE)/modules/pins/i2s"
+		}
+	},
+	"bundle": {
+		"id": "tech.moddable.backlight",
+		"devices": [
+			"esp32/moddable_two",
+			"esp32/moddable_display_2"
+		]
+	}
+}

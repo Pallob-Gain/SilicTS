@@ -1,0 +1,51 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/drivers/ili9341",
+		"$(MODDABLE)/modules/drivers/xpt2046"
+	],
+	"config": {
+		"screen": "ili9341",
+		"touch": "xpt2046"
+	},
+	"creation": {
+		"static": 0,
+		"chunk": {
+			"initial": 78848,
+			"incremental": 0
+		},
+		"heap": {
+			"initial": 4928,
+			"incremental": 0
+		},
+		"stack": 512
+	},
+	"defines": {
+		"spi": {
+			"port": "SPI3_HOST",
+			"mosi_pin": 23,
+			"miso_pin": 19,
+			"sck_pin": 18
+		},
+		"ili9341": {
+			"hz": 40000000,
+			"cs_pin": 5,
+			"dc_pin": 27,
+			"backlight_pin": 33,
+			"backlight_on": 1,
+			"spi_port": "SPI3_HOST"
+		},
+		"xpt2046": {
+			"hz": 2000000,
+			"cs_pin": 16,
+			"spi_port": "SPI3_HOST",
+			"raw_left": 250,
+			"raw_right": 3600,
+			"raw_top": 250,
+			"raw_bottom": 3600,
+			"zthreshold": 100,
+			"miso_delay": 150
+		}
+	}
+}
+
+

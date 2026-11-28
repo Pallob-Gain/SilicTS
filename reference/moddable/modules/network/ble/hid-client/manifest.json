@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/files/preference",
+		"$(MODDABLE)/modules/network/ble/manifest_client.json"
+	],
+	"modules": {
+		"*": [
+			"./hidclient"
+		]
+	}
+}

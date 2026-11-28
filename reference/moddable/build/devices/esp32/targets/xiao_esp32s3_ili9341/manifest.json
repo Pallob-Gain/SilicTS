@@ -1,0 +1,54 @@
+{
+	"build": {
+		"ESP32_SUBCLASS": "esp32s3",
+		"USE_USB": "2",
+		"SDKCONFIGPATH": "./sdkconfig",
+		"PARTITIONS_FILE_FOR_TARGET": "./sdkconfig/partitions.csv",
+		"PROGRAMMING_MODE_MESSAGE": "INSTRUCTIONS: Hold the B button and press then release the R button.",
+		"BEFORE_DEBUGGING_MESSAGE": "Press and release the R button."
+	},
+	"include": [
+		"$(MODULES)/drivers/peripherals/button",
+		"$(MODULES)/drivers/ili9341",
+		"$(IO)/digital"
+	],
+	"modules": {
+		"setup/target": "./setup-target"
+	},
+	"preload": [
+		"setup/target"
+	],
+	"config": {
+		"screen": "ili9341",
+		"touch": "",
+		"led_pin": 21
+	},
+	"creation": {
+		"static": 0,
+		"chunk": {
+			"initial": 78848,
+			"incremental": 0
+		},
+		"heap": {
+			"initial": 4928,
+			"incremental": 0
+		},
+		"stack": 512
+	},
+	"defines": {
+		"i2c": {
+			"sda_pin": 5,
+			"scl_pin": 6
+		},
+		"spi": {
+			"miso_pin": 8,
+			"mosi_pin": 9,
+			"sck_pin": 7
+		},
+		"ili9341": {
+			"cs_pin": 44,
+			"dc_pin": 43,
+			"spi_port": "SPI3_HOST"
+		}
+	}
+}

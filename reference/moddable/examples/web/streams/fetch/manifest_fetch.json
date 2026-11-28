@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/web/fetch/streams"
+	],
+	"platforms": {
+		"...": {
+			"warning": "fetch (web streams) manifest moved to $(MODDABLE)/modules/web/fetch/streams"
+		}
+	}
+}

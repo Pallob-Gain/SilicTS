@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/pwm",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/pwm/manifest.json moved to $(MODDABLE)/modules/embedded/io/pwm"
+		}
+	}
+}

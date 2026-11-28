@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/dns/server",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/dns/server/manifest.json moved to $(MODDABLE)/modules/embedded/network/dns/server"
+		}
+	}
+}

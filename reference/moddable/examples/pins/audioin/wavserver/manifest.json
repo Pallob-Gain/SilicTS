@@ -1,0 +1,34 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"*": [
+			  "./main",
+			  "$(MODULES)/pins/audioin/*",
+			  "$(MODULES)/network/http/*"
+		]
+	},
+	"defines": {
+		"audioIn": {
+			"sampleRate": 8000,
+			"bitsPerSample": 8
+		}
+	},
+	"preload": [
+		"main",
+		"audioin"
+	],
+	"platforms": {
+		"esp32": {
+			"modules": {
+				"*": "$(MODULES)/pins/audioin/esp32/*"
+			}
+		},
+		"...": {
+			"error": "audioin unsupported"
+		}
+	}
+}

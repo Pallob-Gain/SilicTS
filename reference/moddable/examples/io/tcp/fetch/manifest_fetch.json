@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/web/fetch"
+	],
+	"platforms": {
+		"...": {
+			"warning": "fetch manifest moved to $(MODDABLE)/modules/web/fetch"
+		}
+	}
+}

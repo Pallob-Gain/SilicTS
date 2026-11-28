@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/web/streams/all"
+	],
+	"modules": {
+		"web/serial": "./webserial"
+	},
+	"preload": "web/serial"
+}

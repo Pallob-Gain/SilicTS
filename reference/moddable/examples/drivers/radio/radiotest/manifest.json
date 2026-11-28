@@ -1,0 +1,37 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/base/sleep"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/pins/digital/monitor/*",
+			"./main"
+		]
+	},
+	"strip": "*",
+	"platforms": {
+		"gecko/mighty": {
+			"modules": {
+				"*": [
+					"$(MODULES)/pins/digital/monitor/gecko/*",
+					"$(MODULES)/drivers/radio/*"
+				]
+			}
+		},
+		"esp": {
+			"include": [
+				"$(MODULES)/pins/spi",
+				"$(MODULES)/drivers/radio/nrf24"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/pins/digital/monitor/esp/*",
+					"$(MODULES)/pins/spi/*",
+					"$(MODULES)/pins/spi/esp/*"
+				]
+			}
+		}
+	}
+}

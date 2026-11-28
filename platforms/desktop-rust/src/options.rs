@@ -1,0 +1,241 @@
+// uVM native simulator arguments. Project license not yet selected.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub package: PathBuf,
+    pub budget: u64,
+    pub asset_cache_mib: u32,
+    pub hardware: Option<String>,
+    pub display: Option<(u32, u32)>,
+    pub serial: BTreeMap<u8, String>,
+    pub smoke: bool,
+    pub gui: bool,
+    pub help: bool,
+}
+
+impl Options {
+    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\n";
+
+    pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut options = Self {
+            package: PathBuf::new(),
+            budget: uvm_runtime::DEFAULT_BUDGET,
+            asset_cache_mib: 4,
+            hardware: None,
+            display: None,
+            serial: BTreeMap::new(),
+            smoke: false,
+            gui: false,
+            help: false,
+        };
+        let mut arguments = arguments.into_iter();
+        let mut seen = BTreeSet::new();
+        while let Some(argument) = arguments.next() {
+            if argument == "--help" || argument == "-h" {
+                options.help = true;
+                return Ok(options);
+            }
+            if argument.starts_with('-') {
+                if argument != "--serial" && !seen.insert(argument.clone()) {
+                    return Err(format!("Duplicate option: {argument}"));
+                }
+                match argument.as_str() {
+                    "--gui" => options.gui = true,
+                    "--smoke-test" => options.smoke = true,
+                    "--hardware" | "--display" | "--budget" | "--serial" | "--asset-cache-mib" => {
+                        let value = arguments
+                            .next()
+                            .filter(|value| !value.starts_with("--"))
+                            .ok_or_else(|| format!("Missing value for {argument}"))?;
+                        match argument.as_str() {
+                            "--hardware" => {
+                                if !matches!(value.as_str(), "esp32s3" | "desktop") {
+                                    return Err("Hardware must be esp32s3 or desktop".into());
+                                }
+                                options.hardware = Some(value);
+                            }
+                            "--display" => options.display = Some(parse_display(&value)?),
+                            "--asset-cache-mib" => {
+                                options.asset_cache_mib = value
+                                    .parse::<u32>()
+                                    .ok()
+                                    .filter(|n| (1..=64).contains(n))
+                                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                                    .ok_or("Asset cache must be an integer from 1 to 64 MiB")?;
+                            }
+                            "--budget" => {
+                                options.budget = value
+                                    .parse::<u64>()
+                                    .ok()
+                                    .filter(|value| *value > 0)
+                                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                                    .ok_or("Budget must be a positive integer")?;
+                            }
+                            "--serial" => {
+                                let (port, endpoint) = parse_serial(&value)?;
+                                if options.serial.insert(port, endpoint).is_some() {
+                                    return Err(format!(
+                                        "UART{port} has more than one serial mapping"
+                                    ));
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => return Err(format!("Unknown option: {argument}")),
+                }
+            } else if options.package.as_os_str().is_empty() {
+                options.package = PathBuf::from(argument);
+            } else {
+                return Err(format!("Unexpected argument: {argument}"));
+            }
+        }
+        if options.package.as_os_str().is_empty() {
+            return Err("A compiled package path is required; use --help for usage".into());
+        }
+        validate_serial(&options.serial)?;
+        Ok(options)
+    }
+}
+
+pub fn parse_display(value: &str) -> Result<(u32, u32), String> {
+    let error = "Display must be WIDTHxHEIGHT with integer dimensions from 1 to 4096";
+    let (width, height) = value.trim().split_once(['x', 'X']).ok_or(error)?;
+    let dimension = |value: &str| -> Result<u32, String> {
+        if value.is_empty() || value.len() > 4 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(error.into());
+        }
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=4096).contains(value))
+            .ok_or_else(|| error.into())
+    };
+    Ok((dimension(width)?, dimension(height)?))
+}
+
+fn valid_com(value: &str) -> bool {
+    value.strip_prefix("COM").is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.len() <= 4
+            && !digits.starts_with('0')
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+pub fn parse_serial(value: &str) -> Result<(u8, String), String> {
+    let error = "Serial mapping must be UART1=auto, UART1=pty, UART1=COM11:COM12, UART1=COM11 or UART1=tcp:PORT";
+    let (uart, endpoint) = value.split_once('=').ok_or(error)?;
+    let uart = uart.to_ascii_uppercase();
+    let port = match uart.as_str() {
+        "UART0" => 0,
+        "UART1" => 1,
+        "UART2" => 2,
+        _ => return Err(error.into()),
+    };
+    let lower = endpoint.to_ascii_lowercase();
+    if lower == "auto" || lower == "pty" {
+        return Ok((port, lower));
+    }
+    if let Some(number) = lower.strip_prefix("tcp:") {
+        if number.is_empty()
+            || number.len() > 5
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(error.into());
+        }
+        return Ok((
+            port,
+            format!("tcp:{}", number.parse::<u16>().map_err(|_| error)?),
+        ));
+    }
+    let upper = endpoint.to_ascii_uppercase();
+    let sides: Vec<_> = upper.split(':').collect();
+    if !(1..=2).contains(&sides.len()) || sides.iter().any(|side| !valid_com(side)) {
+        return Err(error.into());
+    }
+    if sides.len() == 2 && sides[0] == sides[1] {
+        return Err("Simulator and monitor COM ports must differ".into());
+    }
+    Ok((port, upper))
+}
+
+pub fn validate_serial(mappings: &BTreeMap<u8, String>) -> Result<(), String> {
+    let mut claimed = BTreeSet::new();
+    for (port, endpoint) in mappings {
+        let (_, normalized) = parse_serial(&format!("UART{port}={endpoint}"))?;
+        if normalized.starts_with("COM") {
+            for side in normalized.split(':') {
+                if !claimed.insert(side.to_owned()) {
+                    return Err(
+                        "A COM port can connect to only one UART, including the monitor side"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(values: &[&str]) -> Result<Options, String> {
+        Options::parse(values.iter().map(|value| (*value).to_owned()))
+    }
+    #[test]
+    fn native_options_are_bounded_and_do_not_select_tcp_implicitly() {
+        let options = parse(&[
+            "app.uvm",
+            "--display",
+            " 0800X0480 ",
+            "--serial",
+            "uart1=com11:com12",
+        ])
+        .unwrap();
+        assert_eq!(options.display, Some((800, 480)));
+        assert_eq!(options.serial.get(&1).unwrap(), "COM11:COM12");
+        assert!(parse(&["app.uvm"]).unwrap().serial.is_empty());
+        assert_eq!(parse(&["app.uvm"]).unwrap().asset_cache_mib, 4);
+        assert_eq!(
+            parse(&["app.uvm", "--asset-cache-mib", "64"])
+                .unwrap()
+                .asset_cache_mib,
+            64
+        );
+        assert!(parse(&["--help"]).unwrap().help);
+        for values in [
+            &["app.uvm", "--display", "0x480"][..],
+            &["app.uvm", "--budget", "0"],
+            &["app.uvm", "--budget", "+1"],
+            &["app.uvm", "--serial", "UART1=tcp:65536"],
+            &["app.uvm", "--serial", "UART1=auto\n"],
+            &["app.uvm", "--gui", "--gui"],
+            &["app.uvm", "--asset-cache-mib", "0"],
+            &["app.uvm", "--asset-cache-mib", "65"],
+            &["app.uvm", "--asset-cache-mib", "+4"],
+            &["app.uvm", "--asset-cache-mib", "1.5"],
+        ] {
+            assert!(parse(values).is_err(), "{values:?}");
+        }
+    }
+    #[test]
+    fn both_com_pair_sides_are_reserved_across_uart_mappings() {
+        for second in ["UART2=COM12", "UART2=COM13:COM11", "UART2=COM12:COM13"] {
+            assert!(
+                parse(&[
+                    "app.uvm",
+                    "--serial",
+                    "UART1=COM11:COM12",
+                    "--serial",
+                    second
+                ])
+                .is_err()
+            );
+        }
+        assert!(parse(&["app.uvm", "--serial", "UART1=COM11:COM11"]).is_err());
+    }
+}

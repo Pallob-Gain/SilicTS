@@ -1,0 +1,70 @@
+
+{
+    "build": {
+		
+	},
+    "config": {
+		"ethernet": true
+	},
+    "platforms": {
+        "esp32": {
+           "build": {
+               "ETHERNET": "$(MODDABLE)/modules/network/ethernet"
+	        },
+			"dependency": [
+				{
+					"name": "enc28j60",
+					"version": "^1.0.1",
+					"includes": [
+						"include"
+					]
+				}
+			],
+			"include": [
+                "$(MODULES)/pins/spi/manifest.json"
+            ],
+            "modules": { 
+                "*": [
+                    "$(ETHERNET)/*",
+                    "$(ETHERNET)/esp32/*",
+					"$(ETHERNET)/esp32/drivers/enc28j60/*"
+                ]
+            }
+	    },
+        "lin": {
+            "include": "$(MODULES)/network/wifi/manifest.json"
+        },
+        "mac": {
+            "include": "$(MODULES)/network/wifi/manifest.json"
+        },
+        "win": {
+            "include": "$(MODULES)/network/wifi/manifest.json"
+        },
+        "...": {
+            "error": "ethernet - unsupported platform"
+        }
+    },
+    "preload": [
+       
+    ],
+    "defines": {
+        "ethernet": {
+        	"enc28j60": 1,
+        	"w5500": 0,
+			"hostname":"\"Moddable\"",
+            "hz": 6000000,
+            "int_pin": 33,
+            "spi": {
+            	"command_bits": 3,
+				"address_bits": 5,
+                "cs_pin": 27,
+                "port": "SPI3_HOST",
+                "miso_pin": 35,
+                "mosi_pin": 26,
+                "sck_pin": 0,
+                "polling_ms": 0,
+				"dma_ch": 3
+            }
+        }
+    }
+}

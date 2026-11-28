@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/web/mqtt"
+	],
+	"platforms": {
+		"...": {
+			"warning": "MQTT manifest moved to $(MODDABLE)/modules/web/mqtt"
+		}
+	}
+}

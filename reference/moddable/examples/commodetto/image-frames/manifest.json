@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/commodetto/colorcell",
+		"$(COMMODETTO)/manifest_readstream.json"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"resources": {
+		"*": "$(MODDABLE)/examples/assets/images/cell-flag"
+	}
+}

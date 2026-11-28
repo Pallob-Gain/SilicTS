@@ -1,0 +1,15 @@
+{
+	"build": {
+		"NAME": "httpserver-http"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/http"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	}
+}

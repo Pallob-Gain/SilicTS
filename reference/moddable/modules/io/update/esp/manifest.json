@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/update/esp",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/update/esp/manifest.json moved to $(MODDABLE)/modules/embedded/update/esp"
+		}
+	}
+}

@@ -1,0 +1,76 @@
+{
+	"defines": {
+		"ls013b4dn04": {
+			"width": 400,
+			"height": 240
+		}
+	},
+	"preload": [
+		"ls013b4dn04"
+	],
+	"platforms": {
+		"esp": {
+			"include": [
+				"$(MODULES)/pins/spi"
+
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/drivers/ls013b4dn04/*",
+					"$(MODULES)/pins/digital/esp/modGPIO",
+					"$(MODULES)/commodetto/commodettoBitmap.h"
+				]
+			},
+			"defines": {
+				"ls013b4dn04": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "#HSPI"
+				}
+			}
+		},
+		"esp32": {
+			"include": [
+				"$(MODULES)/pins/spi"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/drivers/ls013b4dn04/*",
+					"$(MODULES)/pins/digital/esp32/modGPIO",
+					"$(MODULES)/commodetto/commodettoBitmap.h"
+				]
+			},
+			"defines": {
+				"ls013b4dn04": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "HSPI_HOST"
+				}
+			}
+		},
+		"gecko": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/drivers/ls013b4dn04/*",
+					"$(MODULES)/commodetto/commodettoBitmap.h"
+				]
+			}
+		},
+		"nrf52": {
+			"include": [
+				"$(MODULES)/pins/spi"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/drivers/ls013b4dn04/*",
+					"$(MODULES)/pins/digital/nrf52/modGPIO",
+					"$(MODULES)/commodetto/commodettoBitmap.h"
+				]
+			}
+		}
+	}
+}

@@ -1,0 +1,34 @@
+{
+	"build": {
+		"NAME": "bounce-lsm303dlhc"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/modules/drivers/ili9341",
+		"$(MODDABLE)/modules/drivers/sensors/lis3dh",
+		"$(MODDABLE)/modules/drivers/sensors/hmc5883",
+		"$(EMBEDDED)/io"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"config": {
+		"orientation": "180"
+	},
+	"preload": [
+		"pins/*"
+	],
+	"resources": {
+		"*": "./ball",
+		"*-mask": "$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-18"
+	},
+	"platforms": {
+		"esp/moddable_one": {
+		},
+		"esp32/moddable_two": {
+		}
+	}
+}

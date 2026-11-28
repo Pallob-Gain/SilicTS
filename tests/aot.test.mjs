@@ -1,0 +1,300 @@
+// uVM LLVM native/interpreter equivalence tests. Project license not yet selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, writeFile, readFile, rm, rename, readdir, stat } from 'node:fs/promises';
+import { dirname, resolve, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
+import { findClang, parseAot, buildAot } from '../tools/aot.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const output = join(root, 'out');
+const suffix = process.platform === 'win32' ? '.exe' : '';
+let clang, missing;
+try { clang = findClang(); } catch (error) { missing = error.message; }
+
+function processResult(executable, args = [], commands = []) {
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
+		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: [...commands, 'quit', ''].join('\n') });
+	assert.equal(result.error, undefined, result.error?.message);
+	return { status: result.status, stdout: result.stdout, stderr: result.stderr,
+		replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+}
+
+test('AOT command rejects ambiguous or unsupported options', () => {
+	assert.throws(() => parseAot([]), /requires/);
+	assert.throws(() => parseAot(['app.uvm', '--opt', 'fast']), /optimization/);
+	assert.throws(() => parseAot(['app.uvm', '--target', 'esp32s3']), /firmware/);
+	assert.throws(() => parseAot(['app.uvm', '-o', 'a.exe', '--output', 'b.exe']), /Repeated/);
+	assert.throws(() => parseAot(['app.uvm', '--clang']), /Missing/);
+	assert.equal(parseAot(['app.uvm', '--opt', '0']).opt, '0');
+});
+
+test('LLVM AOT executes the same verified packages as the interpreter', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 300000,
+}, async t => {
+	assert.ok(clang, missing);
+	await mkdir(output, { recursive: true });
+	const directory = await mkdtemp(join(output, 'aot-test-'));
+	let sequence = 0, runtime, build = true;
+	async function compile(binary, opt = '2', assets = []) {
+		const id = sequence++;
+		const input = join(directory, `app-${id}.uvm`);
+		await writeFile(input, binary);
+		for (const asset of assets) {
+			await mkdir(join(directory, 'assets'), { recursive: true });
+			await writeFile(join(directory, asset.path), asset.data);
+		}
+		const result = await buildAot({ input, output: join(directory, `app-${id}${suffix || '.native'}`),
+			clang, opt, emitIr: join(directory, `app-${id}.ll`) }, { build, quiet: true });
+		build = false;
+		runtime = result.runtime;
+		return { ...result, input, ir: join(directory, `app-${id}.ll`) };
+	}
+	function equal(app, commands = [], args = []) {
+		const interpreted = processResult(runtime, [app.input, ...args], commands);
+		const compiled = processResult(app.output, args, commands);
+		assert.equal(compiled.status, interpreted.status, compiled.stderr);
+		assert.deepEqual(compiled.replies, interpreted.replies);
+		assert.equal(compiled.stderr, interpreted.stderr);
+		return compiled;
+	}
+	try {
+		await t.test('all examples preserve startup, reactive callbacks, GPIO, serial and reset', async () => {
+			for (const [name, entry, commands] of [
+				['headless', 'main.ts', ['gpio 1 0', 'reset', 'dispose', 'reset']],
+				['counter', 'main.ts', ['click 3', 'click 3', 'click 4', 'click 5', 'reset']],
+				['modules', 'main.tsx', ['click 3', 'click 3', 'dispose', 'reset']],
+				['serial', 'main.ts', ['serial 0 48656c6c6f00ff', 'serial 0 0d0a', 'reset']],
+				['exceptions', 'main.tsx', ['click 3', 'reset']],
+				['smart-hub', 'main.ts', ['click 10', 'reset']],
+			]) {
+				const artifact = compileFileArtifact(join(root, 'examples', name, entry),
+					{ target: ['headless', 'counter', 'serial'].includes(name) ? 'uvm-esp32s3-reference' : 'desktop' });
+				const app = await compile(artifact.binary, '2', artifact.assets);
+				const result = equal(app, commands);
+				assert.equal(result.replies[0].faulted, false, name);
+				assert.equal(app.manifest.backend, 'llvm');
+				const ir = await readFile(app.ir, 'utf8');
+				assert.match(ir, /define i32 @uvm_aot_fn_/);
+				assert.doesNotMatch(ir, /@.*(?:interpret|execute_bytecode)/);
+			}
+		});
+
+		await t.test('legacy UVM1 UI and UVM3 serial callbacks retain native execution compatibility', async () => {
+			const legacy = compileFileArtifact(join(root, 'examples', 'counter', 'app.tsx'));
+			assert.equal(legacy.binary.toString('ascii', 0, 4), 'UVM1');
+			assert.equal(equal(await compile(legacy.binary), ['click 3', 'click 4', 'reset']).status, 0);
+			const serial = compileSource(`import {uart} from '@uvm/hardware';
+				const port=uart.open({port:'UART1',pins:{tx:17,rx:18}});
+				port.onReadable(()=>{let byte=port.read();while(byte!==null){port.write(byte);byte=port.read();}});`,
+			{ fileName: join(directory, 'legacy.ts') });
+			assert.equal(serial.toString('ascii', 0, 4), 'UVM3');
+			assert.equal(equal(await compile(serial), ['serial 0 00017fff', 'reset']).status, 0);
+		});
+
+		await t.test('scalar operations, direct helper calls and error identity match at O0 and O2', async () => {
+			const binary = compileSource(`
+				function arithmetic(x:number,y:number):number{let n=0;while(n<4){x=x+y;n++;}return -x%3;}
+				function identity(error:Error):Error{return error;}
+				const error=new Error('same');console.log(identity(error)===error,error.name,error.message,error instanceof Error);
+				console.log(arithmetic(2,3), 5-2, 5*2, 5/2, 5%2, 2<=2, 2<1, !false);
+				console.log(0/0,1/0,1/-0,(0/0)===(0/0),'x'+3,true,null);
+				function answer():number{try{throw 'discarded';}finally{return 9;}}
+				console.log(answer());`, { fileName: join(directory, 'scalar.ts') });
+			for (const opt of ['0', '2']) {
+				const result = equal(await compile(binary, opt));
+				assert.equal(result.status, 0);
+				assert.ok(result.replies[0].logs.includes('true Error same true'));
+			}
+		});
+
+		await t.test('cross-function catches, rethrows and finalizer replacement preserve order', async () => {
+			const binary = compileSource(`
+				function leaf(error:Error):number{try{throw error;}finally{console.log('leaf finally');}}
+				function middle(error:Error):number{try{return leaf(error);}catch(caught){console.log('middle',caught===error);throw caught;}finally{console.log('middle finally');}}
+				try{middle(new Error('original'));}catch(error){console.log('outer',error);}finally{console.log('outer finally');}
+				function replace():number{try{return 1;}finally{throw new Error('replacement');}}
+				try{replace();}catch(error){console.log(error);}
+				try{try{throw 'first';}finally{throw 'last';}}catch(error){console.log(error);}
+			`, { fileName: join(directory, 'finally.ts') });
+			const result = equal(await compile(binary));
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, ['leaf finally', 'middle true', 'middle finally', 'outer Error: original', 'outer finally', 'Error: replacement', 'last']);
+		});
+
+		await t.test('for loops in helpers preserve continue increments and nearest-loop breaks at O0 and O2', async () => {
+			const binary = compileSource(`
+				function total(n:number):number {
+					let value=0;
+					for(let i=0;i<n;i++) {
+						if(i===1)continue;
+						if(i===5)break;
+						value+=i;
+					}
+					return value;
+				}
+				function nested():number {
+					let value=0;
+					for(let i=0;i<3;i++) {
+						let j=0;
+						while(true) { j++; if(j===1)continue; value+=i+j; break; }
+					}
+					return value;
+				}
+				console.log(total(10),nested());
+				let i=0;for(;;){i++;if(i<3)continue;break;}console.log(i);
+			`, { fileName: join(directory, 'loops.ts') });
+			for (const opt of ['0', '2']) {
+				const result = equal(await compile(binary, opt), ['reset']);
+				assert.equal(result.status, 0);
+				assert.deepEqual(result.replies[0].logs, ['9 9', '3']);
+			}
+		});
+
+		await t.test('loop exits unwind finalizers and replace pending completions identically', async () => {
+			const binary = compileSource(`
+				function cleanup():number {
+					for(let i=0;i<3;i++) {
+						try { try { if(i===0)continue; break; } finally { console.log('inner',i); } }
+						finally { console.log('outer',i); }
+					}
+					return 7;
+				}
+				function replaceReturn():number {
+					for(let i=0;i<3;i++) { try { return 10; } finally { if(i<2)continue; break; } }
+					return 20;
+				}
+				function retainReturn():number {
+					try { return 42; } finally { for(let i=0;i<3;i++) { if(i===0)continue; break; } }
+				}
+				console.log(cleanup(),replaceReturn(),retainReturn());
+				for(;;) { try { throw 'discarded'; } finally { break; } }
+				console.log('throw replaced');
+				try { for(let i=0;i<2;i++) { try { continue; } finally { throw 'replacement'; } } }
+				catch(error) { console.log(error); }
+			`, { fileName: join(directory, 'loop-finally.ts') });
+			const result = equal(await compile(binary), ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs,
+				['inner 0', 'outer 0', 'inner 1', 'outer 1', '7 20 42', 'throw replaced', 'replacement']);
+		});
+
+		await t.test('unlimited startup, optional yielding and watchdog ownership match native execution', async () => {
+			const binary = compileSource(`import {scheduler,watchdog,type Watchdog} from '@uvm/system';
+				function work(wdt:Watchdog):number {
+					let sum=0;
+					try { for(let i=0;i<1000000;i++) {sum+=i;if(i%10000===0){scheduler.yield();wdt.feed();}} return sum; }
+					finally { console.log('cleanup'); }
+				}
+				const wdt=watchdog.start({timeoutMs:10000});console.log(work(wdt));wdt.stop();
+			`, { fileName: join(directory, 'system.ts') });
+			const result = equal(await compile(binary), ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, ['cleanup', '499999500000']);
+			assert.ok(result.replies[0].metrics.instructions > 10000000);
+		});
+
+		await t.test('watchdog timeout bypasses catch/finally in interpreter and AOT without yielding', async () => {
+			const binary = compileSource(`import {watchdog} from '@uvm/system';
+				watchdog.start({timeoutMs:20});
+				try { while(true){} } catch(error) { console.log('must not catch'); } finally { console.log('must not finalize'); }
+			`, { fileName: join(directory, 'watchdog-timeout.ts') });
+			const app = await compile(binary);
+			// Wall-clock expiry can occur after different instruction counts in
+			// each backend. Compare observable failure semantics, not timing.
+			for (const result of [processResult(runtime, [app.input]), processResult(app.output)]) {
+				assert.equal(result.status, 1, result.stderr);
+				assert.equal(result.replies[0].disposed, true);
+				assert.equal(result.replies[0].faulted, true);
+				assert.equal(result.replies[0].failure.kind, 'runtime');
+				assert.equal(result.replies[0].failure.message, 'application watchdog timeout');
+				assert.deepEqual(result.replies[0].logs, []);
+			}
+		});
+
+		await t.test('uncaught exceptions panic, clean resources and reset identically', async () => {
+			const app = await compile(compileSource(`import {gpio} from '@uvm/hardware';const led=gpio.output({pin:7});
+				led.write(true);try{throw new Error('panic');}finally{console.error('cleanup');}`,
+			{ fileName: join(directory, 'panic.ts') }));
+			const result = equal(app, ['snapshot', 'reset']);
+			assert.equal(result.status, 1);
+			assert.equal(result.replies[0].faulted, true);
+			assert.deepEqual(result.replies[0].gpio, []);
+			assert.deepEqual(result.replies[0].logs, ['cleanup']);
+		});
+
+		await t.test('every instruction budget boundary preserves side effects and fatal trap behavior', async () => {
+			const app = await compile(compileSource(`
+				function sum(n:number):number{let value=0;for(;n>0;n--){if(n===2)continue;value+=n;}return value;}
+				try{console.log('before');console.log(sum(3));}finally{console.log('finally');}`,
+			{ fileName: join(directory, 'budget.ts') }));
+			const count = equal(app).replies[0].metrics.instructions;
+			for (let budget = 1; budget <= count + 1; budget++) equal(app, [], ['--budget', String(budget)]);
+		});
+
+		await t.test('recursion depth and string limits remain fatal and bounded', async () => {
+			for (const source of [
+				`function recurse(n:number):number{return recurse(n+1);}try{recurse(0);}finally{console.log('must not run');}`,
+				`function grow(text:string):string{return text+text;}let text='x';try{while(true){text=grow(text);}}finally{console.log('must not run');}`,
+			]) {
+				const app = await compile(compileSource(source, { fileName: join(directory, 'limits.ts') }));
+				const result = equal(app);
+				assert.equal(result.status, 1);
+				assert.equal(result.replies[0].failure.kind, 'runtime');
+				assert.deepEqual(result.replies[0].logs, []);
+			}
+		});
+
+		await t.test('serial buffers cross helper calls with unchanged binary bytes and callback lifetime', async () => {
+			const app = await compile(compileSource(`import {uart,type SerialBuffer} from '@uvm/hardware';
+				const port=uart.open({port:'UART1',pins:{tx:17,rx:18}});
+				function checksum(buffer:SerialBuffer):number{let value=0;let i=0;while(i<buffer.length){value+=buffer[i];i++;}return value;}
+				port.onData((buffer)=>{console.log(buffer.length,checksum(buffer),buffer.toString('hex'));port.write(buffer);});`,
+			{ fileName: join(directory, 'serial.ts') }));
+			const result = equal(app, ['serial 0 00017fff', 'serial 0 68c3a9', 'reset']);
+			assert.equal(result.status, 0);
+		});
+
+		await t.test('native executable relocates with external assets and does not need source package', async () => {
+			const artifact = compileFileArtifact(join(root, 'examples', 'assets', 'main.tsx'), { assets: 'external' });
+			const app = await compile(artifact.binary, '2', artifact.assets);
+			const expected = equal(app, ['asset 0']).replies;
+			const relocated = join(directory, 'relocated');
+			await mkdir(relocated);
+			const moved = join(relocated, `app${suffix || '.native'}`);
+			await buildAot({ input: app.input, output: moved, clang }, { build: false, quiet: true });
+			await rename(app.input, `${app.input}.moved`);
+			assert.deepEqual(processResult(moved, [], ['asset 0']).replies, expected);
+			for (const asset of artifact.assets) assert.equal((await stat(join(relocated, asset.path))).size, asset.data.length);
+			// Missing pixels do not prevent startup; their error is deferred until requested.
+			await rm(join(relocated, artifact.assets[0].path));
+			const missing = processResult(moved, [], ['asset 0']);
+			assert.equal(missing.replies[0].faulted, false);
+			assert.equal(missing.replies[1].type, 'error');
+		});
+
+		await t.test('benchmark protocol excludes serialization and reports matching instruction totals', async () => {
+			const app = await compile(compileSource(`let n=0;while(n<20){n++;}console.log(n);`, { fileName: join(directory, 'bench.ts') }));
+			const args = ['--benchmark', '5', '--warmup', '1'];
+			const a = processResult(runtime, [app.input, ...args]).replies[0];
+			const b = processResult(app.output, args).replies[0];
+			assert.equal(a.type, 'benchmark'); assert.equal(b.backend, 'llvm-aot');
+			assert.equal(a.instructions, b.instructions);
+			assert.deepEqual(a.snapshot, b.snapshot);
+			assert.ok(a.elapsedNs > 0 && b.elapsedNs > 0);
+		});
+
+		await t.test('invalid packages never produce an executable and private build directories are removed', async () => {
+			const input = join(directory, 'invalid.uvm');
+			await writeFile(input, Buffer.from('not a package'));
+			await assert.rejects(buildAot({ input, clang, output: join(directory, `bad${suffix || '.native'}`) }, { build: false, quiet: true }), /package|header|truncated/i);
+			assert.ok((await readdir(directory)).every(name => !name.startsWith('.uvm-aot-')));
+		});
+	} finally {
+		assert.equal(dirname(resolve(directory)), output);
+		await rm(directory, { recursive: true, force: true });
+	}
+});

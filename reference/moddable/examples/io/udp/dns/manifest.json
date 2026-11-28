@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(EMBEDDED)/network/dns/resolver",
+		"$(MODDABLE)/modules/network/net"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

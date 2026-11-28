@@ -1,0 +1,13 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/http/server",
+		"$(EMBEDDED)/network/http/server/route/serversentevents",
+		"$(EMBEDDED)/network/http/server/route/static",
+		"$(EMBEDDED)/network/http/server/route/ws/handshake"
+	],
+	"platforms": {
+		"...": {
+			"warning": "HTTP Server manifest moved to $(MODDABLE)/modules/embedded/network/http/server"
+		}
+	}
+}

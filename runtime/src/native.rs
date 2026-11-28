@@ -1,0 +1,594 @@
+// uVM versioned native capability bridge. Project license not yet selected.
+// Application code receives opaque identities; no scalar is a native pointer.
+use super::{hardware::Hardware, NativeState, Reader, Result, Value, MAX_STRING_BYTES};
+use std::ffi::c_void;
+use std::rc::Rc;
+
+/// Stable native-library ABI. Library code is trusted linked code; application
+/// values never contain pointers and cannot create native capabilities.
+pub const LIBRARY_ABI_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Void,
+    Number,
+    Boolean,
+    String,
+    Buffer,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AbiValue {
+    pub kind: u32,
+    pub number: f64,
+    pub data: *const u8,
+    pub len: usize,
+}
+
+impl Default for AbiValue {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            number: 0.0,
+            data: std::ptr::null(),
+            len: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct Call {
+    pub abi_version: u32,
+    pub arguments: *const AbiValue,
+    pub argument_count: usize,
+    pub result: AbiValue,
+    pub state: *mut *mut c_void,
+    pub error: *const u8,
+    pub error_len: usize,
+}
+
+/// A build-approved symbol. This registry is supplied before package decoding.
+/// Function pointers and returned byte ranges must obey the native ABI for the
+/// entire runtime lifetime. Descriptors may only be made from trusted bindings.
+#[derive(Debug)]
+pub struct Binding {
+    pub name: &'static str,
+    pub version: u16,
+    pub library: &'static str,
+    pub parameters: &'static [Type],
+    pub result: Type,
+    pub invoke: unsafe extern "C" fn(*mut Call) -> i32,
+    pub dispose: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[derive(Debug)]
+struct LibraryState {
+    library: &'static str,
+    state: *mut c_void,
+    dispose: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+impl Drop for LibraryState {
+    fn drop(&mut self) {
+        if !self.state.is_null() {
+            if let Some(dispose) = self.dispose {
+                // SAFETY: only the trusted library owns this per-mount pointer.
+                unsafe { dispose(self.state) };
+            }
+            self.state = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ExternalState {
+    slots: Vec<LibraryState>,
+}
+
+fn value_type(value: &Value) -> Option<Type> {
+    match value {
+        Value::Null => Some(Type::Void),
+        Value::Number(_) => Some(Type::Number),
+        Value::Bool(_) => Some(Type::Boolean),
+        Value::String(_) => Some(Type::String),
+        Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_) => Some(Type::Buffer),
+        _ => None,
+    }
+}
+
+fn external(
+    binding: &'static Binding,
+    values: &[&Value],
+    state: &mut ExternalState,
+) -> Result<Value> {
+    if values.len() != binding.parameters.len() || values.len() > 32 {
+        return Err("native call argument count mismatch".into());
+    }
+    let mut arguments = Vec::with_capacity(values.len());
+    let mut borrowed_buffers = Vec::with_capacity(values.len());
+    for (value, expected) in values.iter().zip(binding.parameters) {
+        if value_type(value) != Some(*expected) {
+            return Err("native library argument type mismatch".into());
+        }
+        let mut argument = AbiValue::default();
+        match value {
+            Value::Null => {}
+            Value::Number(number) => {
+                argument.kind = 1;
+                argument.number = *number;
+            }
+            Value::Bool(value) => {
+                argument.kind = 2;
+                argument.number = f64::from(*value);
+            }
+            Value::String(value) => {
+                argument.kind = 3;
+                argument.data = value.as_ptr();
+                argument.len = value.len();
+            }
+            Value::Buffer(value) => {
+                argument.kind = 4;
+                argument.data = value.as_ptr();
+                argument.len = value.len();
+            }
+            value @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
+                borrowed_buffers.push(super::buffers::bytes(value)?);
+                let bytes = borrowed_buffers.last().unwrap().as_ref();
+                argument.kind = 4;
+                argument.data = bytes.as_ptr();
+                argument.len = bytes.len();
+            }
+            _ => return Err("unsupported native library argument".into()),
+        }
+        arguments.push(argument);
+    }
+    let index = if let Some(index) = state
+        .slots
+        .iter()
+        .position(|slot| slot.library == binding.library)
+    {
+        index
+    } else {
+        if state.slots.len() >= 64 {
+            return Err("native library state limit exceeded".into());
+        }
+        state.slots.push(LibraryState {
+            library: binding.library,
+            state: std::ptr::null_mut(),
+            dispose: binding.dispose,
+        });
+        state.slots.len() - 1
+    };
+    let mut call = Call {
+        abi_version: LIBRARY_ABI_VERSION,
+        arguments: arguments.as_ptr(),
+        argument_count: arguments.len(),
+        result: AbiValue::default(),
+        state: &mut state.slots[index].state,
+        error: std::ptr::null(),
+        error_len: 0,
+    };
+    // SAFETY: descriptors are trusted statically linked native bindings. Inputs
+    // remain borrowed and valid only for this synchronous call; results are copied.
+    let status = unsafe { (binding.invoke)(&mut call) };
+    if status != 0 {
+        if call.error_len > MAX_STRING_BYTES || (call.error_len > 0 && call.error.is_null()) {
+            return Err("invalid native library diagnostic".into());
+        }
+        let message = if call.error_len == 0 {
+            "native library call failed".into()
+        } else {
+            String::from_utf8_lossy(unsafe {
+                std::slice::from_raw_parts(call.error, call.error_len)
+            })
+            .into_owned()
+        };
+        return Err(message);
+    }
+    let result = call.result;
+    match (binding.result, result.kind) {
+        (Type::Void, 0) => Ok(Value::Null),
+        (Type::Number, 1) => Ok(Value::Number(result.number)),
+        (Type::Boolean, 2) if result.number == 0.0 || result.number == 1.0 => {
+            Ok(Value::Bool(result.number != 0.0))
+        }
+        (Type::String, 3)
+            if result.len <= MAX_STRING_BYTES && (result.len == 0 || !result.data.is_null()) =>
+        {
+            let bytes = if result.len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(result.data, result.len) }
+            };
+            Ok(Value::String(
+                std::str::from_utf8(bytes)
+                    .map_err(|_| "native library returned invalid UTF-8")?
+                    .to_owned(),
+            ))
+        }
+        (Type::Buffer, 4)
+            if result.len <= MAX_STRING_BYTES && (result.len == 0 || !result.data.is_null()) =>
+        {
+            let bytes = if result.len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(result.data, result.len) }
+            };
+            Ok(Value::Buffer(Rc::from(bytes)))
+        }
+        _ => Err("native library result violates its declared type or size".into()),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Import {
+    GpioRead,
+    Peripheral(super::peripherals::Operation),
+    GpioWrite,
+    SchedulerYield,
+    ClockMicroseconds,
+    WatchdogStart,
+    WatchdogFeed,
+    WatchdogStop,
+    External(&'static Binding),
+}
+
+impl PartialEq for Import {
+    fn eq(&self, other: &Self) -> bool {
+        self.name() == other.name() && self.version() == other.version()
+    }
+}
+impl Eq for Import {}
+
+impl Import {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GpioRead => "uvm.gpio.read",
+            Self::Peripheral(op) => op.name(),
+            Self::GpioWrite => "uvm.gpio.write",
+            Self::SchedulerYield => "uvm.scheduler.yield",
+            Self::ClockMicroseconds => "uvm.clock.microseconds",
+            Self::WatchdogStart => "uvm.watchdog.start",
+            Self::WatchdogFeed => "uvm.watchdog.feed",
+            Self::WatchdogStop => "uvm.watchdog.stop",
+            Self::External(binding) => binding.name,
+        }
+    }
+    pub fn arity(self) -> usize {
+        match self {
+            Self::GpioRead => 1,
+            Self::Peripheral(op) => op.arity(),
+            Self::GpioWrite => 2,
+            Self::SchedulerYield | Self::ClockMicroseconds => 0,
+            Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
+            Self::External(binding) => binding.parameters.len(),
+        }
+    }
+    pub fn version(self) -> u16 {
+        match self {
+            Self::External(binding) => binding.version,
+            _ => 1,
+        }
+    }
+    pub fn signature_identity(self) -> String {
+        match self {
+            Self::External(binding) => format!(
+                "{}:{}:{}:{:?}:{:?}",
+                binding.name, binding.version, binding.library, binding.parameters, binding.result
+            ),
+            _ => format!("{}:{}:{}", self.name(), self.version(), self.arity()),
+        }
+    }
+}
+
+pub(super) fn read_imports(
+    reader: &mut Reader<'_>,
+    registry: &'static [Binding],
+) -> Result<Vec<Import>> {
+    if registry.len() > 256 {
+        return Err("native registry exceeds 256 bindings".into());
+    }
+    for (index, binding) in registry.iter().enumerate() {
+        if binding.name.is_empty()
+            || binding.name.len() > 128
+            || binding.library.is_empty()
+            || binding.library.len() > 128
+            || binding.parameters.len() > 32
+            || binding.parameters.contains(&Type::Void)
+            || binding.version == 0
+            || binding.name.starts_with("uvm.")
+            || registry[..index]
+                .iter()
+                .any(|item| item.name == binding.name && item.version == binding.version)
+        {
+            return Err("invalid or duplicate native registry descriptor".into());
+        }
+        if registry[..index].iter().any(|item| {
+            item.library == binding.library
+                && item.dispose.map(|fn_| fn_ as usize) != binding.dispose.map(|fn_| fn_ as usize)
+        }) {
+            return Err("native library descriptors disagree about disposal".into());
+        }
+    }
+    let mut imports = Vec::new();
+    for _ in 0..reader.count(64, "native imports")? {
+        let length = reader.u32()?;
+        if length > 128 {
+            return Err("native import name exceeds 128 bytes".into());
+        }
+        let name =
+            String::from_utf8(reader.bytes(length)?).map_err(|_| "invalid native import UTF-8")?;
+        let version = reader.u16()?;
+        let import = match (name.as_str(), version) {
+            ("uvm.gpio.read", 1) => Import::GpioRead,
+            ("uvm.gpio.write", 1) => Import::GpioWrite,
+            ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
+            ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
+            ("uvm.watchdog.start", 1) => Import::WatchdogStart,
+            ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
+            ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
+            _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
+                Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
+            }
+            _ => match registry
+                .iter()
+                .find(|binding| binding.name == name && usize::from(binding.version) == version)
+            {
+                Some(binding) => Import::External(binding),
+                None => return Err("unsupported native import name or version".into()),
+            },
+        };
+        if imports.contains(&import) {
+            return Err("duplicate native import".into());
+        }
+        imports.push(import);
+    }
+    Ok(imports)
+}
+
+#[derive(Debug)]
+pub(super) struct GpioHandle {
+    resource: usize,
+    pin: usize,
+    output: bool,
+}
+
+impl GpioHandle {
+    pub fn display(&self) -> String {
+        format!("<GPIO {}>", self.pin)
+    }
+}
+
+pub(super) fn gpio_handles(hardware: &Hardware) -> Vec<Rc<GpioHandle>> {
+    hardware
+        .gpios
+        .iter()
+        .enumerate()
+        .map(|(resource, gpio)| {
+            Rc::new(GpioHandle {
+                resource,
+                pin: gpio.pin,
+                output: gpio.direction == 1,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn invoke(
+    import: Import,
+    arguments: &[&Value],
+    native: &mut NativeState,
+) -> Result<Value> {
+    if arguments.len() != import.arity() {
+        return Err("native call argument count mismatch".into());
+    }
+    if let Import::External(binding) = import {
+        return external(binding, arguments, &mut native.external_states);
+    }
+    match import {
+        Import::Peripheral(op) => return super::peripherals::invoke(op, arguments, native),
+        Import::SchedulerYield => return native.scheduler_yield(),
+        Import::ClockMicroseconds => return native.monotonic_us().map(Value::Number),
+        Import::WatchdogStart => return native.watchdog_start(arguments[0]),
+        Import::WatchdogFeed => return native.watchdog_feed(arguments[0]),
+        Import::WatchdogStop => return native.watchdog_stop(arguments[0]),
+        _ => {}
+    }
+    let Value::Gpio(handle) = arguments[0] else {
+        return Err("native GPIO operation requires an opaque GPIO handle".into());
+    };
+    let current = native
+        .gpio_handles
+        .get(handle.resource)
+        .ok_or("GPIO handle is unavailable")?;
+    if !Rc::ptr_eq(handle, current) {
+        return Err("GPIO handle is stale or belongs to another application".into());
+    }
+    match import {
+        Import::GpioRead => Ok(Value::Bool(native.gpio_read(handle.resource)?)),
+        Import::GpioWrite => {
+            if !handle.output {
+                return Err("native GPIO write requires an output handle".into());
+            }
+            let value = arguments[1].boolean()?;
+            native.gpio_write(handle.resource, value)?;
+            Ok(Value::Null)
+        }
+        _ => unreachable!("other bindings were handled above"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DISPOSED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn counter(call: *mut Call) -> i32 {
+        let call = unsafe { &mut *call };
+        let state = unsafe { &mut *call.state };
+        if state.is_null() {
+            *state = Box::into_raw(Box::new(0_u32)).cast();
+        }
+        let value = unsafe { &mut *state.cast::<u32>() };
+        *value += 1;
+        call.result = AbiValue {
+            kind: 1,
+            number: f64::from(*value),
+            ..AbiValue::default()
+        };
+        0
+    }
+    unsafe extern "C" fn dispose(state: *mut c_void) {
+        drop(unsafe { Box::from_raw(state.cast::<u32>()) });
+        DISPOSED.fetch_add(1, Ordering::SeqCst);
+    }
+    static COUNTER: Binding = Binding {
+        name: "test.counter",
+        version: 1,
+        library: "counter",
+        parameters: &[],
+        result: Type::Number,
+        invoke: counter,
+        dispose: Some(dispose),
+    };
+
+    #[test]
+    fn native_library_state_is_owned_by_one_mount_and_disposed_once() {
+        let before = DISPOSED.load(Ordering::SeqCst);
+        let mut state = ExternalState::default();
+        assert_eq!(
+            external(&COUNTER, &[], &mut state).unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            external(&COUNTER, &[], &mut state).unwrap(),
+            Value::Number(2.0)
+        );
+        drop(state);
+        assert_eq!(DISPOSED.load(Ordering::SeqCst), before + 1);
+        let mut fresh = ExternalState::default();
+        assert_eq!(
+            external(&COUNTER, &[], &mut fresh).unwrap(),
+            Value::Number(1.0)
+        );
+        drop(fresh);
+        assert_eq!(DISPOSED.load(Ordering::SeqCst), before + 2);
+    }
+
+    unsafe extern "C" fn echo(call: *mut Call) -> i32 {
+        let call = unsafe { &mut *call };
+        call.result = unsafe { *call.arguments };
+        0
+    }
+    static ECHO: Binding = Binding {
+        name: "test.echo",
+        version: 1,
+        library: "echo",
+        parameters: &[Type::Buffer],
+        result: Type::Buffer,
+        invoke: echo,
+        dispose: None,
+    };
+    #[test]
+    fn buffers_are_borrowed_for_the_call_and_results_are_copied() {
+        let input = Value::Buffer(Rc::from(&b"abc\0\xff"[..]));
+        let output = external(&ECHO, &[&input], &mut ExternalState::default()).unwrap();
+        let (Value::Buffer(input), Value::Buffer(output)) = (input, output) else {
+            unreachable!()
+        };
+        assert_eq!(input.as_ref(), output.as_ref());
+        assert!(!Rc::ptr_eq(&input, &output));
+        assert!(external(&ECHO, &[&Value::Number(1.0)], &mut ExternalState::default()).is_err());
+    }
+
+    #[test]
+    fn native_binary_views_borrow_exact_ranges_and_copy_results() {
+        let mut registry = super::super::buffers::Registry::default();
+        let whole = registry
+            .operation(
+                16,
+                &[&Value::String("abcdef".into()), &Value::Null, &Value::Null],
+                0,
+            )
+            .unwrap();
+        let subset = registry
+            .operation(10, &[&whole, &Value::Number(1.0), &Value::Number(4.0)], 0)
+            .unwrap();
+        let backing = registry.operation(6, &[&whole], 0).unwrap();
+        let result = external(&ECHO, &[&subset], &mut ExternalState::default()).unwrap();
+        let entire = external(&ECHO, &[&backing], &mut ExternalState::default()).unwrap();
+        registry
+            .operation(8, &[&subset, &Value::Number(0.0), &Value::Number(88.0)], 0)
+            .unwrap();
+        assert_eq!(
+            super::super::buffers::bytes(&result).unwrap().as_ref(),
+            b"bcd"
+        );
+        assert_eq!(
+            super::super::buffers::bytes(&entire).unwrap().as_ref(),
+            b"abcdef"
+        );
+        assert_eq!(
+            super::super::buffers::bytes(&whole).unwrap().as_ref(),
+            b"aXcdef"
+        );
+
+        unsafe extern "C" fn two_aliases(call: *mut Call) -> i32 {
+            let call = unsafe { &mut *call };
+            let arguments = unsafe { std::slice::from_raw_parts(call.arguments, 2) };
+            let first = unsafe { std::slice::from_raw_parts(arguments[0].data, arguments[0].len) };
+            let second = unsafe { std::slice::from_raw_parts(arguments[1].data, arguments[1].len) };
+            assert_eq!(first, &second[1..4]);
+            call.result = arguments[0];
+            0
+        }
+        static BOTH: Binding = Binding {
+            name: "test.aliases",
+            version: 1,
+            library: "aliases",
+            parameters: &[Type::Buffer, Type::Buffer],
+            result: Type::Buffer,
+            invoke: two_aliases,
+            dispose: None,
+        };
+        let both = external(&BOTH, &[&subset, &whole], &mut ExternalState::default()).unwrap();
+        assert_eq!(
+            super::super::buffers::bytes(&both).unwrap().as_ref(),
+            b"Xcd"
+        );
+    }
+
+    unsafe extern "C" fn invalid_result(call: *mut Call) -> i32 {
+        unsafe {
+            (*call).result = AbiValue {
+                kind: 3,
+                len: 1,
+                ..AbiValue::default()
+            }
+        };
+        0
+    }
+    static INVALID: Binding = Binding {
+        name: "test.invalid",
+        version: 1,
+        library: "invalid",
+        parameters: &[],
+        result: Type::String,
+        invoke: invalid_result,
+        dispose: None,
+    };
+    #[test]
+    fn null_or_mistyped_native_results_are_fatal_errors() {
+        assert!(external(&INVALID, &[], &mut ExternalState::default())
+            .unwrap_err()
+            .contains("declared type or size"));
+        assert!(external(
+            &COUNTER,
+            &[&Value::Bool(true)],
+            &mut ExternalState::default()
+        )
+        .unwrap_err()
+        .contains("argument count"));
+    }
+}

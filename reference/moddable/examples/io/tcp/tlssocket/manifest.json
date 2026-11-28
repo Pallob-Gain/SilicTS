@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/io/socket/tcp/tls"
+	],
+	"platforms": {
+		"...": {
+			"warning": "TLS Client manifest moved to $(MODDABLE)/modules/embedded/io/socket/tcp/tls"
+		}
+	}
+}

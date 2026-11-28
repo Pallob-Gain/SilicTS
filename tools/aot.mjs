@@ -1,0 +1,207 @@
+// uVM LLVM AOT build orchestration. Project license not yet selected.
+import { existsSync } from 'node:fs';
+import { constants as fsConstants } from 'node:fs';
+import { mkdir, mkdtemp, open, lstat, realpath, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { dirname, basename, resolve, join, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { crc32 } from '../compiler/bytecode.mjs';
+import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const LLVM_MAJOR = 20;
+export const LLVM_VERSION = '20.1.8';
+const executableSuffix = process.platform === 'win32' ? '.exe' : '';
+
+function run(command, args, options = {}) {
+	const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', windowsHide: true,
+		timeout: 180000, maxBuffer: 8 * 1024 * 1024, ...options });
+	if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
+	if (result.status !== 0) throw new Error(`${basename(command)} failed (${result.status ?? result.signal}):\n${result.stderr || result.stdout || ''}`);
+	return result.stdout;
+}
+
+export function inspectClang(path) {
+	const version = run(path, ['--version'], { timeout: 10000 }).trim().split(/\r?\n/)[0];
+	const match = /clang version (\d+)\.(\d+)\.(\d+)/i.exec(version);
+	if (!match) throw new Error(`Could not identify LLVM Clang: ${version}`);
+	return { path, version, major: Number(match[1]), target: run(path, ['-dumpmachine'], { timeout: 10000 }).trim() };
+}
+
+export function findClang(explicit) {
+	const requested = explicit ?? process.env.UVM_CLANG;
+	if (requested) { inspectClang(requested); return requested; }
+	const candidates = [
+		process.env.UVM_LLVM_DIR && join(process.env.UVM_LLVM_DIR, 'bin', `clang${executableSuffix}`),
+		join(root, '.cache', 'llvm', LLVM_VERSION, 'bin', `clang${executableSuffix}`),
+		'clang',
+		...(process.platform === 'win32' ? ['C:/Program Files/LLVM/bin/clang.exe'] : []),
+	].filter(Boolean);
+	for (const candidate of candidates) {
+		try { if (inspectClang(candidate).major === LLVM_MAJOR) return candidate; } catch {}
+	}
+	throw new Error(`LLVM ${LLVM_MAJOR} is required for AOT (tested with ${LLVM_VERSION}). Install LLVM or set UVM_CLANG to clang's executable path. See docs/aot-guide.md.`);
+}
+
+export function parseAot(args) {
+	const result = { command: 'aot', opt: '2' };
+	const names = { '-o': 'output', '--output': 'output', '--clang': 'clang', '--opt': 'opt', '--emit-ir': 'emitIr', '--target': 'target' };
+	const seen = new Set();
+	for (let i = 0; i < args.length; i++) {
+		const argument = args[i];
+		if (names[argument]) {
+			const key = names[argument];
+			if (seen.has(key)) throw new Error(`Repeated AOT option: ${argument}`);
+			seen.add(key);
+			const value = args[++i];
+			if (!value || value.startsWith('-')) throw new Error(`Missing value for ${argument}`);
+			result[key] = ['output', 'emitIr'].includes(key) ? resolve(value) : value;
+		} else if (argument.startsWith('-')) throw new Error(`Unknown AOT option: ${argument}`);
+		else if (result.input) throw new Error(`Unexpected AOT argument: ${argument}`);
+		else result.input = resolve(argument);
+	}
+	if (!result.input) throw new Error('aot requires a compiled .uvm package');
+	if (!['0', '1', '2', '3', 's', 'z'].includes(result.opt)) throw new Error('AOT optimization must be 0, 1, 2, 3, s, or z');
+	if (result.target && result.target !== 'host') throw new Error('Use --target host for desktop AOT, or the firmware command for an ESP32-S3 ELF and flash image.');
+	return result;
+}
+
+async function regularDestination(file) {
+	try {
+		const metadata = await lstat(file);
+		if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error(`Output must be a regular file, not a link: ${file}`);
+	} catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function boundedRead(file, maximum, expected) {
+	const metadata = await lstat(file);
+	if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error(`Input must be a regular file, not a link: ${file}`);
+	const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+	try {
+		const current = await handle.stat();
+		if (!current.isFile() || current.size > maximum || (expected !== undefined && current.size !== expected)) throw new Error(`Invalid file size: ${file}`);
+		const data = Buffer.alloc(current.size);
+		let offset = 0;
+		while (offset < data.length) {
+			const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+			if (!bytesRead) throw new Error(`Input changed while being read: ${file}`);
+			offset += bytesRead;
+		}
+		if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead) throw new Error(`Input grew while being read: ${file}`);
+		return data;
+	} finally { await handle.close(); }
+}
+
+async function copyAssets(packageDirectory, outputDirectory, assets) {
+	const external = assets.filter(asset => asset.storage === 'external');
+	if (!external.length) return;
+	const source = join(packageDirectory, 'assets');
+	const destination = join(outputDirectory, 'assets');
+	await mkdir(destination, { recursive: true });
+	for (const directory of [source, destination]) {
+		const metadata = await lstat(directory);
+		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(`Asset directory must not be a link: ${directory}`);
+		if (dirname(await realpath(directory)) !== await realpath(dirname(directory))) throw new Error(`Asset directory escapes its package: ${directory}`);
+	}
+	for (const asset of external) {
+		if (!/^assets\/[0-9a-f]{64}\.rgba8$/.test(asset.path) || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 4 || asset.byteLength > 4 * 1024 * 1024)
+			throw new Error('Invalid external asset descriptor');
+		const file = join(packageDirectory, asset.path);
+		if (dirname(await realpath(file)) !== await realpath(source)) throw new Error(`Asset escapes its package: ${file}`);
+		const bytes = await boundedRead(file, 4 * 1024 * 1024, asset.byteLength);
+		if (crc32(bytes) !== asset.crc32) throw new Error(`Asset checksum mismatch: ${file}`);
+		const target = join(outputDirectory, asset.path);
+		if (existsSync(target)) {
+			const previous = await boundedRead(target, bytes.length, bytes.length);
+			if (!previous.equals(bytes)) throw new Error(`Asset collision: ${target}`);
+			continue;
+		}
+		const temporary = join(destination, `.uvm-aot-${randomUUID()}.tmp`);
+		await writeFile(temporary, bytes, { flag: 'wx' });
+		try { await link(temporary, target); } finally { await unlink(temporary); }
+	}
+}
+
+/** Build a self-contained host executable. External asset pixels remain lazy sidecars. */
+export async function buildAot(options, { build = true, quiet = false } = {}) {
+	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
+	const input = resolve(options.input);
+	if (extname(input).toLowerCase() !== '.uvm') throw new Error('aot takes a compiled .uvm package; use build for TypeScript source');
+	const output = resolve(options.output ?? join(dirname(input), `${basename(input, extname(input))}${executableSuffix || '.native'}`));
+	if (output.toLowerCase() === input.toLowerCase() || extname(output).toLowerCase() === '.uvm') throw new Error('Native output must differ from the .uvm package');
+	if (process.platform === 'win32' && extname(output).toLowerCase() !== '.exe') throw new Error('Windows AOT output must have an .exe extension');
+	if (options.emitIr && [input, output, `${output}.aot.json`].some(path => path.toLowerCase() === resolve(options.emitIr).toLowerCase())) throw new Error('LLVM IR output must differ from package, executable and manifest');
+	const opt = options.opt ?? '2';
+	if (!['0', '1', '2', '3', 's', 'z'].includes(opt)) throw new Error('Invalid AOT optimization level');
+	const clang = findClang(options.clang);
+	const llvm = inspectClang(clang);
+	if (llvm.major !== LLVM_MAJOR) throw new Error(`AOT requires LLVM ${LLVM_MAJOR}; found ${llvm.version}`);
+	const rustc = process.env.RUSTC ?? 'rustc';
+	const rustVersion = run(rustc, ['-vV']);
+	const triple = /^host:\s*(\S+)/m.exec(rustVersion)?.[1];
+	if (!triple || !/^(x86_64|aarch64)-(pc-windows-msvc|unknown-linux-gnu|apple-darwin)$/.test(triple)) throw new Error(`Unsupported native host target: ${triple}`);
+	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target');
+	if (build) run('cargo', ['build', '--release', '-p', 'uvm-runtime', '-p', 'uvm-aot'], { stdio: ['ignore', quiet ? 'pipe' : 'inherit', quiet ? 'pipe' : 'inherit'] });
+	const emitter = join(target, 'release', `uvm-aot${executableSuffix}`);
+	const runtime = join(target, 'release', `uvm-runtime${executableSuffix}`);
+	const library = join(target, 'release', 'libuvm_runtime.rlib');
+	const binary = await boundedRead(input, 8 * 1024 * 1024);
+	await mkdir(dirname(output), { recursive: true });
+	await regularDestination(output);
+	await regularDestination(`${output}.aot.json`);
+	if (options.emitIr) { await mkdir(dirname(resolve(options.emitIr)), { recursive: true }); await regularDestination(resolve(options.emitIr)); }
+	const scratch = await mkdtemp(join(dirname(output), '.uvm-aot-'));
+	try {
+		const snapshot = join(scratch, 'application.uvm');
+		const ir = join(scratch, 'application.ll');
+		const host = join(scratch, 'application.rs');
+		const object = join(scratch, process.platform === 'win32' ? 'application.obj' : 'application.o');
+		const executable = join(scratch, `application${executableSuffix}`);
+		await writeFile(snapshot, binary, { flag: 'wx' });
+		const start = performance.now();
+		const projectRoot = resolve(options.projectRoot ?? process.cwd());
+		const metadata = await nativeRegistryForProject(projectRoot, { directory: scratch });
+		const registryArgs = metadata?.registryTsv ? ['--native-registry', metadata.registryTsv] : [];
+		const description = JSON.parse(run(emitter, [snapshot, '--describe', ...registryArgs]));
+		const native = await prepareNativeBuild(projectRoot, {
+			target: 'host', directory: scratch, clang,
+			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
+		});
+		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
+		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple, ...nativeArgs]);
+		const emitted = performance.now();
+		// Clang parses and verifies LLVM IR before optimization and native emission.
+		run(clang, ['--target=' + triple, '-Wno-override-module', '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
+		const compiled = performance.now();
+		run(rustc, ['--edition=2021', '--crate-name', 'uvm_aot_application', host,
+			'--extern', `uvm_runtime=${library}`, '-L', `dependency=${join(target, 'release', 'deps')}`,
+			'-C', 'opt-level=2', '-C', 'codegen-units=1', '-C', 'lto=thin', '-C', 'strip=symbols', '-C', `link-arg=${object}`,
+			...(native?.objects ?? []).flatMap(file => ['-C', `link-arg=${file}`]),
+			...(native?.linkLibraries ?? []).flatMap(name => ['-l', name]),
+			...(native?.linkArgs ?? []).flatMap(argument => ['-C', `link-arg=${argument}`]), '-o', executable]);
+		const linked = performance.now();
+		// Validate the linked registry and executable identity without running application startup.
+		const linkedDescription = JSON.parse(run(executable, ['--inspect']));
+		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
+		await copyAssets(dirname(input), dirname(output), description.assets ?? []);
+		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
+			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
+			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
+			nativeLibraries: native?.libraries ?? [],
+			externalAssets: (description.assets ?? []).filter(asset => asset.storage === 'external').map(asset => asset.path),
+			buildMs: { lowering: emitted - start, codegen: compiled - emitted, linking: linked - compiled } };
+		// Stage all artifacts before publication. Each file is replaced atomically;
+		// the optional IR/manifest/executable set is not a filesystem transaction.
+		await writeFile(join(scratch, 'manifest.json'), JSON.stringify(manifest, null, '\t') + '\n');
+		if (options.emitIr) await rename(ir, resolve(options.emitIr));
+		await rename(executable, output);
+		await rename(join(scratch, 'manifest.json'), `${output}.aot.json`);
+		if (!quiet) console.log(`LLVM AOT compiled ${input}\n${output} (${manifest.executableBytes} bytes, ${triple}, -O${opt})`);
+		return { output, runtime, manifest };
+	} finally {
+		// Only remove the exclusively-created directory immediately inside the output directory.
+		if (dirname(resolve(scratch)) !== dirname(output) || !basename(scratch).startsWith('.uvm-aot-')) throw new Error('Invalid AOT temporary directory');
+		await rm(scratch, { recursive: true, force: true });
+	}
+}

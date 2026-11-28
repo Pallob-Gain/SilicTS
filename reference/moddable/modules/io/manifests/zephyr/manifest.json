@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/manifests/zephyr",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/manifests/zephyr/manifest.json moved to $(MODDABLE)/modules/embedded/io/manifests/zephyr"
+		}
+	}
+}

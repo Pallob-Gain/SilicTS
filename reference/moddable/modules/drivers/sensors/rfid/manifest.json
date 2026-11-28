@@ -1,0 +1,12 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/data/text/encoder",
+		"$(MODDABLE)/modules/data/text/decoder"
+	],
+	"modules": {
+		"embedded:sensor/RFID/ndef": "./ndef"
+	},
+	"preload": [
+		"embedded:sensor/RFID/ndef"
+	]
+}

@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/manifests/nrf52",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/manifests/nrf52/manifest.json moved to $(MODDABLE)/modules/embedded/io/manifests/nrf52"
+		}
+	}
+}

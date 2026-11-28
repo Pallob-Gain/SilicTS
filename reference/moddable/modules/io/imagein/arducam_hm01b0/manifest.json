@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/image/in/arducam_hm01b0",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/imagein/arducam_hm01b0/manifest.json moved to $(MODDABLE)/modules/embedded/io/image/in/arducam_hm01b0"
+		}
+	}
+}

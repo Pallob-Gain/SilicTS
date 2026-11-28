@@ -1,0 +1,12 @@
+{
+	"include": [
+		"../../../data/zlib/manifest_inflate.json",
+		"../all"
+	],
+	"modules": {
+		"web/decompressionstream": "./DecompressionStream"
+	},
+	"preload": [
+		"web/decompressionstream"
+	]
+}

@@ -1,0 +1,21 @@
+{
+	"include": [
+		"$(MODULES)/pins/smbus"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/drivers/rtc/rtc",
+			"$(MODULES)/drivers/rtc/ds1307",
+			"$(MODULES)/drivers/rtc/ds3231",
+			"$(MODULES)/drivers/rtc/rv3028",
+			"$(MODULES)/drivers/rtc/bm8563"
+		]
+	},
+	"preload": [
+		"ds1307",
+		"ds3231",
+		"rv3028",
+		"bm8563",
+		"rtc"
+	]
+}

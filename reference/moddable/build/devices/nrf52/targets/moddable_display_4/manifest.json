@@ -1,0 +1,10 @@
+{
+	"include": "../moddable_four",
+	"config": {
+		"driverRotation": 180
+	},
+	"modules": {
+		"config/provider": "../moddable_four/host/provider"
+	},
+	"preload": "config/provider"
+}

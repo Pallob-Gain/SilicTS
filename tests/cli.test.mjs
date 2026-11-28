@@ -1,0 +1,106 @@
+// uVM simulator CLI validation. Project license not yet selected.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compileSource } from "../compiler/index.mjs";
+import { nativeSimulatorStub } from "./native_simulator_stub.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+test("preview options reject invalid values before accessing a package or launching a helper", () => {
+	for (const [options, message] of [
+		[["--hardware", "unknown"], /Hardware must/],
+		[["--display", "0x480"], /Display must/],
+		[["--display", "4097x480"], /Display must/],
+		[["--display", "480.5x320"], /Display must/],
+		[["--display", "800"], /Display must/],
+		[["--display"], /Missing value/],
+		[["--asset-cache-mib", "0"], /Asset cache must/],
+		[["--asset-cache-mib", "65"], /Asset cache must/],
+		[["--asset-cache-mib", "1.5"], /Asset cache must/],
+		[["--asset-cache-mib"], /Missing value/],
+		[["--headless", "--asset-cache-mib", "4"], /requires the graphical simulator/],
+		[["--headless", "--display", "800x480"], /require the graphical simulator/],
+		[["--headless", "--hardware", "esp32s3"], /require the graphical simulator/],
+		[["--serial", "UART3=COM11"], /Serial mapping must/],
+		[["--serial", "UART1=COM0"], /Serial mapping must/],
+		[["--serial", "UART1=tcp:65536"], /Serial mapping must/],
+		[["--serial", "UART1=auto\n"], /Serial mapping must/],
+		[["--serial", "UART1=COM11:COM11"], /ports must differ/],
+		[["--serial", "UART1=COM11:COM0"], /Serial mapping must/],
+		[["--serial", "UART1=COM11", "--serial", "UART1=COM12"], /more than one serial mapping/],
+		[["--serial", "UART1=COM11", "--serial", "UART2=COM11"], /COM port can connect to only one UART/],
+		[["--serial", "UART1=COM11:COM12", "--serial", "UART2=COM12:COM13"], /COM port can connect to only one UART/],
+		[["--serial", "UART1=COM11:COM12", "--serial", "UART2=COM13:COM11"], /COM port can connect to only one UART/],
+		[["--headless", "--serial", "UART1=COM11"], /--serial requires the graphical simulator/],
+	]) {
+		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "run", "missing-package.uvm", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, message);
+		assert.doesNotMatch(result.stderr, /ENOENT/);
+	}
+});
+
+test("native serial mappings parse without an implicit TCP selection", () => {
+	for (const mapping of ["UART1=auto", "uart1=PTY", "UART1=COM11:COM12", "UART1=COM11", "UART1=tcp:0"]) {
+		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "run", "missing-package.uvm", "--serial", mapping], { cwd: root, encoding: "utf8", timeout: 5000 });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /ENOENT/);
+		assert.doesNotMatch(result.stderr, /Serial mapping must/);
+	}
+	const help = spawnSync(process.execPath, ["tools/uvm.mjs", "--help"], { cwd: root, encoding: "utf8", timeout: 5000 });
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /default to native OS serial/);
+	assert.match(help.stdout, /TCP is opt-in/);
+	assert.match(help.stdout, /COM12 in your serial monitor/);
+});
+
+test("hardware and display options belong to run, not application compilation", () => {
+	for (const options of [["--hardware", "desktop"], ["--display", "320x240"], ["--gui"], ["--serial", "UART1=COM11"], ["--simulator", "native-host"], ["--asset-cache-mib", "4"]]) {
+		const result = spawnSync(process.execPath, ["tools/uvm.mjs", "build", "missing-source.tsx", ...options], { cwd: root, encoding: "utf8", timeout: 5000 });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /Simulator options cannot be used with build/);
+	}
+});
+
+test("GUI mode is explicit and cannot be combined with headless execution or inspection", () => {
+	for (const [args, message] of [
+		[["run", "missing-package.uvm", "--gui", "--headless"], /either --gui or --headless/],
+		[["inspect", "missing-package.uvm", "--gui"], /inspect accepts only/],
+		[["inspect", "missing-package.uvm", "--serial", "UART1=COM11"], /inspect accepts only/],
+		[["inspect", "missing-package.uvm", "--simulator", "native-host"], /inspect accepts only/],
+		[["inspect", "missing-package.uvm", "--asset-cache-mib", "4"], /inspect accepts only/],
+		[["run", "missing-package.uvm", "--headless", "--simulator", "native-host"], /--simulator requires the graphical simulator/],
+	]) {
+		const result = spawnSync(process.execPath, ["tools/uvm.mjs", ...args], { cwd: root, encoding: "utf8", timeout: 5000 });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, message);
+		assert.doesNotMatch(result.stderr, /ENOENT/);
+	}
+});
+
+test("GUI launch uses the native simulator override and forwards options without Python or a runtime helper", () => {
+	const output = join(root, "out"); mkdirSync(output, { recursive: true });
+	const temporary = mkdtempSync(join(output, "native-cli-test-"));
+	try {
+		const file = join(temporary, "app.uvm");
+		writeFileSync(file, compileSource(`import {View,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';const display=createDisplay({driver:'virtual',width:320,height:240});function Screen(){return <View/>;}render(Screen,{display});`, { fileName: "main.tsx" }));
+		const native = nativeSimulatorStub(temporary);
+		const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target"), "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
+		const env = { ...process.env, UVM_PYTHON: join(temporary, "python-does-not-exist"), UVM_SIMULATOR: join(temporary, "wrong-simulator") };
+		const explicit = spawnSync(process.execPath, ["tools/uvm.mjs", "run", file, "--runtime", runtime, "--simulator", native,
+			"--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"], { cwd: root, env, encoding: "utf8", timeout: 10000 });
+		assert.equal(explicit.status, 0, explicit.stderr);
+		assert.deepEqual(explicit.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file, "--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"]);
+		const automatic = spawnSync(process.execPath, ["tools/uvm.mjs", "run", file, "--runtime", runtime],
+			{ cwd: root, env: { ...env, UVM_SIMULATOR: native }, encoding: "utf8", timeout: 10000 });
+		assert.equal(automatic.status, 0, automatic.stderr);
+		assert.deepEqual(automatic.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file]);
+	} finally {
+		assert.equal(dirname(resolve(temporary)), output);
+		rmSync(temporary, { recursive: true, force: true });
+	}
+});

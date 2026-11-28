@@ -1,0 +1,10 @@
+{
+  "include": [
+    "$(EMBEDDED)/io",
+    "$(EMBEDDED)/network/http/client"
+  ],
+  "modules": {
+    "*": ["./sbcstreamer"]
+  },
+  "preload": ["sbcstreamer"]
+}

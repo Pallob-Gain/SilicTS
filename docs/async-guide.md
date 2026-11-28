@@ -1,0 +1,97 @@
+# Async functions, timers, and clocks
+
+SilicTS compiles async functions, timer callbacks, and their captured local variables into the application package. The interpreter and LLVM AOT execute the same scheduler semantics; the simulator never evaluates application TypeScript or JavaScript source.
+
+```ts
+import { timer } from '@silicts/system';
+
+async function pause(milliseconds: number): Promise<void> {
+	await new Promise<void>(resolve => setTimeout(resolve, milliseconds));
+}
+
+const start = timer.getMicroseconds();
+console.log('Calendar time:', Date.now());
+await pause(1000);
+console.log('Elapsed microseconds:', timer.getMicroseconds() - start);
+```
+
+Build and run the complete [timers example](../examples/timers/main.ts):
+
+```powershell
+npm.cmd run sim:timers
+# Or open its console and hardware inspector:
+node tools/silicts.mjs run out/timers.uvm --gui
+
+# Compile the same package to native LLVM machine code:
+node tools/silicts.mjs aot out/timers.uvm -o out/timers.exe
+# An executable also accepts interactive runtime commands on stdin.
+out/timers.exe
+
+# Build reference firmware without uploading it:
+node tools/silicts.mjs firmware out/timers.uvm -o out/timers-device
+```
+
+## Execution and timers
+
+An async function starts immediately and returns a Promise. `await` suspends that function, retaining its locals and pending `finally` completions. Other ready application work can then run. Resuming an `await` uses the Promise job queue, including when the awaited value is already settled. Ordinary synchronous code continues running until it returns or reaches an `await`; a timer cannot interrupt an infinite synchronous loop.
+
+`setTimeout(callback, milliseconds)` schedules one callback. `setInterval(callback, milliseconds)` repeats until cancelled. Both return a numeric timer identity. `clearTimeout(id)` and `clearInterval(id)` cancel either kind; clearing an inactive identity does nothing. Delays are scheduling requests, not deadlines or promises of microsecond precision. Timer callbacks and serial/UI callbacks run on the same application execution owner, never concurrently.
+
+```ts
+let ticks = 0;
+const interval = setInterval(() => {
+	ticks++;
+	console.log('Tick', ticks);
+	if (ticks === 3) clearInterval(interval);
+}, 1000);
+```
+
+Closures share captured bindings, so the callback above sees and updates the same `ticks` variable. Creating a closure is not equivalent to taking a snapshot of each captured scalar.
+
+Reset, Stop, disposal, and panic release scheduled timers, suspended functions, and queued jobs. A previous application mount cannot resume after reset. The simulator keeps GTK responsive on its main thread and runs application segments on its execution worker. Firmware polls scheduled work between hardware/USB service passes. Headless hosts emit additional snapshots when scheduled work produces output or state changes. The CLI streams those snapshots and waits while timers or ready jobs remain; Ctrl+C ends the run. An unresolved Promise without a timer or other event source does not keep a headless process alive.
+
+## Exceptions and cleanup
+
+Throwing inside an async function rejects its Promise. Awaiting that Promise throws at the `await`, allowing the surrounding `catch` and `finally` to run. A `finally` block can itself await. A throw or return inside the finalizer replaces the pending completion according to the existing language rules. Unhandled rejections use the runtime panic path and `console.error`; fatal resource, instruction-budget, cancellation, and watchdog failures bypass application handlers.
+
+```ts
+async function check(): Promise<void> {
+	try {
+		await new Promise<void>((resolve, reject) => {
+			setTimeout(() => reject(new Error('Timed operation failed')), 20);
+		});
+	} catch (error) {
+		if (error instanceof Error) console.error(error.message);
+	} finally {
+		await new Promise<void>(resolve => setTimeout(resolve, 10));
+		console.log('Cleanup completed');
+	}
+}
+await check();
+```
+
+Timers and Promise operations are effects and cannot run inside reactive UI binding expressions. Keep side effects in startup, event callbacks, or functions they call; update scalar state to trigger rendering.
+
+## Clock domains
+
+| API | Unit and origin | Use |
+| --- | --- | --- |
+| `Date.now()` | Whole milliseconds since the Unix epoch, using the platform calendar clock | Dates, timestamps |
+| `timer.getMicroseconds()` from `@silicts/system` | Monotonic microseconds, with a platform-specific origin | Elapsed-time measurements |
+
+The desktop calendar clock follows the operating system. The ESP32 implementation reads `gettimeofday()`; firmware does not automatically set the calendar clock or configure network time. Calendar time can change when the system is synchronized. The monotonic clock is unaffected by those adjustments. On ESP32 it reads `esp_timer_get_time()` and starts near boot; a deep-sleep restart starts a new time origin. See the official ESP-IDF [system time](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/system/system_time.html) and [high-resolution timer](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/esp_timer.html) documentation.
+
+The desktop monotonic origin is the process's first clock read and survives application reset. Microseconds describe the clock's unit. They do not imply that a JavaScript timer callback or the simulator is scheduled with one-microsecond accuracy. Use a difference between readings in the same boot/process, rather than comparing the monotonic reading with `Date.now()`.
+
+## Implemented language subset
+
+- Async named functions, async arrows/function expressions, top-level await, and async UI/UART callbacks are supported. Nested function declarations remain unsupported; use an arrow for a local callback.
+- Promise support includes constructor executors, `Promise.resolve`, `Promise.reject`, and await. Promise `.then`, `.catch`, `.finally`, combinators such as `.all`/`.race`, and arbitrary thenable objects remain unsupported. Use `try`/`catch`/`finally` around `await` for error handling.
+- Timers accept a function and optional numeric delay. String handlers and extra callback arguments are unsupported. Capture values in an arrow instead. Delays outside 1..2147483647, including NaN, use 1 ms; fractional delays are truncated. Overdue intervals coalesce instead of building an unbounded backlog.
+- `new Date()`, `new Date(milliseconds)`, copying a Date, and supported ISO strings create read-only Date values. `Date.parse`, `Date.UTC`, `getTime`, `valueOf`, `toISOString`, `toJSON`, and the UTC getters are implemented. Parsing supports four-digit `YYYY-MM-DD` dates and timestamps with `T`, hours 00–23, minutes, seconds, optional fractional seconds, and explicit `Z` or `±HH:MM`. Local-time getters, calendar-component constructors, Date mutation, locale formatting, extended-year parsing, and non-ISO parsing remain unsupported. The runtime's Date timezone is UTC, so `getTimezoneOffset()` returns zero. Invalid Date values produce NaN timestamps and null through `toJSON`; ISO conversion of an invalid value is a runtime error.
+- Runtime `undefined` continues to use the prototype's internal null representation. General JavaScript objects, arrays, implicit coercions, and arbitrary imported top-level side effects are not added.
+- Timer/Promise closures can capture lexical variables by reference. Static UI/UART callback roots retain their previous startup-capture restrictions; use scalar `state(...)` for shared application data. A serial callback's own immutable buffer and local variables can survive an await or be captured by its nested timer callback.
+
+Live Promises, callback values, captured cells, suspended tasks, and timers each have a limit of 256. Functions have at most 32 parameters and captures combined and 32 active call frames. Retained values participate in the managed payload limit. Limit violations are fatal runtime errors with normal host cleanup. A poll handles a bounded microtask checkpoint so host recovery can run even when async work continually creates more ready jobs. See [UVM10](spec/package-v10.md) for exact encoding and verification rules.
+
+`scheduler.yield()` remains synchronous: it gives platform work time to run and then resumes the same active call stack. Use `await` for application-level suspension. Neither yielding, awaiting, nor timer callbacks implicitly feed an application watchdog. Applications that take watchdog ownership must arrange their own feeds or stop it explicitly.

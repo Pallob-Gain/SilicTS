@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/flash/mac",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/flash/mac/manifest.json moved to $(MODDABLE)/modules/embedded/storage/flash/mac"
+		}
+	}
+}

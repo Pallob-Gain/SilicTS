@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/si7020",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

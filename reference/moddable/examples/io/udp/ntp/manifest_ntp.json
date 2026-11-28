@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(EMBEDDED)/network/ntp/client"
+	],
+	"platforms": {
+		"...": {
+			"warning": "NTP Client manifest moved to $(MODDABLE)/modules/embedded/network/ntp/client"
+		}
+	}
+}

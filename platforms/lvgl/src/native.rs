@@ -1,0 +1,251 @@
+// uVM safe, serialized LVGL bridge. Project license not yet selected.
+use std::{
+    ffi::{CString, c_char, c_void},
+    marker::PhantomData,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Mutex,
+};
+
+static LVGL: Mutex<()> = Mutex::new(());
+static REGULAR: &[u8] = include_bytes!(concat!(env!("UVM_LVGL_SOURCE"), "/fonts/DejaVuSans.ttf"));
+static BOLD: &[u8] = include_bytes!(concat!(
+    env!("UVM_LVGL_SOURCE"),
+    "/fonts/Montserrat-Bold.ttf"
+));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Bgra8888,
+    Rgb565,
+}
+impl PixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        if self == Self::Rgb565 { 2 } else { 4 }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub x1: u32,
+    pub y1: u32,
+    pub x2: u32,
+    pub y2: u32,
+}
+impl Area {
+    pub fn width(self) -> usize {
+        (self.x2 - self.x1 + 1) as usize
+    }
+    pub fn height(self) -> usize {
+        (self.y2 - self.y1 + 1) as usize
+    }
+}
+
+type Flush = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, *const u8, usize);
+#[repr(C)]
+pub(crate) struct Widget {
+    pub id: u32,
+    pub parent: i32,
+    pub kind: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub hidden: u32,
+    pub foreground: u32,
+    pub background: u32,
+    pub border: u32,
+    pub font_size: i32,
+    pub bold: i32,
+    pub align: i32,
+    pub padding: i32,
+    pub radius: i32,
+    pub border_width: i32,
+    pub value: i32,
+    pub fit: i32,
+    pub image_width: i32,
+    pub image_height: i32,
+    pub text: *const c_char,
+    pub pixels: *const u8,
+}
+unsafe extern "C" {
+    fn uvm_lvgl_create(
+        w: u32,
+        h: u32,
+        format: u32,
+        flush: Flush,
+        user: *mut c_void,
+        regular: *const u8,
+        regular_size: usize,
+        bold: *const u8,
+        bold_size: usize,
+    ) -> *mut c_void;
+    fn uvm_lvgl_destroy(ctx: *mut c_void);
+    fn uvm_lvgl_clear(ctx: *mut c_void);
+    fn uvm_lvgl_clear_images(ctx: *mut c_void);
+    fn uvm_lvgl_begin(ctx: *mut c_void, count: u32) -> i32;
+    fn uvm_lvgl_measure(
+        ctx: *mut c_void,
+        text: *const c_char,
+        size: i32,
+        bold: i32,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
+    fn uvm_lvgl_upsert(ctx: *mut c_void, widget: *const Widget) -> i32;
+    fn uvm_lvgl_set_flush(ctx: *mut c_void, flush: Flush, user: *mut c_void);
+    fn uvm_lvgl_render(ctx: *mut c_void);
+}
+unsafe extern "C" fn discard(
+    _: *mut c_void,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: *const u8,
+    _: usize,
+) {
+}
+pub(crate) fn string(text: &str) -> CString {
+    CString::new(text.replace('\0', "\u{fffd}")).unwrap()
+}
+
+pub(crate) struct Display {
+    handle: NonNull<c_void>,
+    pub width: u32,
+    pub height: u32,
+    _main_thread: PhantomData<Rc<()>>,
+}
+impl Display {
+    pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self, String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        let handle = unsafe {
+            uvm_lvgl_create(
+                width,
+                height,
+                if format == PixelFormat::Rgb565 { 1 } else { 0 },
+                discard,
+                std::ptr::null_mut(),
+                REGULAR.as_ptr(),
+                REGULAR.len(),
+                BOLD.as_ptr(),
+                BOLD.len(),
+            )
+        };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or("Cannot allocate LVGL display")?,
+            width,
+            height,
+            _main_thread: PhantomData,
+        })
+    }
+    pub fn clear(&self) {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            uvm_lvgl_clear(self.handle.as_ptr());
+        }
+    }
+    pub fn clear_images(&self) {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            uvm_lvgl_clear_images(self.handle.as_ptr());
+        }
+    }
+    pub fn measure(&self, text: &str, size: f64, bold: bool) -> Result<super::Point, String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        let (mut width, mut height) = (0, 0);
+        let text = string(text);
+        if unsafe {
+            uvm_lvgl_measure(
+                self.handle.as_ptr(),
+                text.as_ptr(),
+                size.round() as i32,
+                i32::from(bold),
+                &mut width,
+                &mut height,
+            )
+        } == 0
+        {
+            return Err("LVGL font budget exceeded (64 size/weight combinations)".into());
+        }
+        Ok(super::Point::new(f64::from(width), f64::from(height)))
+    }
+    pub fn begin(&self, count: usize) -> Result<(), String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe { uvm_lvgl_begin(self.handle.as_ptr(), count as u32) } == 0 {
+            return Err("LVGL widget limit exceeded".into());
+        }
+        Ok(())
+    }
+    pub fn upsert(&self, widget: &Widget) -> Result<(), String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe { uvm_lvgl_upsert(self.handle.as_ptr(), widget) } == 0 {
+            return Err("Cannot update LVGL widget or font budget exceeded".into());
+        }
+        Ok(())
+    }
+    pub fn render(
+        &self,
+        mut flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        struct State<F> {
+            flush: F,
+            error: Option<String>,
+        }
+        unsafe extern "C" fn callback<F: FnMut(Area, &[u8]) -> Result<(), String>>(
+            user: *mut c_void,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            pixels: *const u8,
+            length: usize,
+        ) {
+            let state = unsafe { &mut *(user as *mut State<F>) };
+            if state.error.is_some() {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (state.flush)(
+                    Area {
+                        x1: x1 as u32,
+                        y1: y1 as u32,
+                        x2: x2 as u32,
+                        y2: y2 as u32,
+                    },
+                    unsafe { std::slice::from_raw_parts(pixels, length) },
+                )
+            }));
+            state.error = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some("LVGL flush callback panicked".into()),
+            };
+        }
+        fn run<F: FnMut(Area, &[u8]) -> Result<(), String>>(
+            display: &Display,
+            flush: F,
+        ) -> Result<(), String> {
+            let mut state = State { flush, error: None };
+            let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+            unsafe {
+                uvm_lvgl_set_flush(
+                    display.handle.as_ptr(),
+                    callback::<F>,
+                    (&mut state as *mut State<F>).cast(),
+                );
+                uvm_lvgl_render(display.handle.as_ptr());
+                uvm_lvgl_set_flush(display.handle.as_ptr(), discard, std::ptr::null_mut());
+            }
+            state.error.map_or(Ok(()), Err)
+        }
+        run(self, &mut flush)
+    }
+}
+impl Drop for Display {
+    fn drop(&mut self) {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            uvm_lvgl_destroy(self.handle.as_ptr());
+        }
+    }
+}

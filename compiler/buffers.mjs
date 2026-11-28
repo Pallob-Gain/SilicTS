@@ -1,0 +1,223 @@
+// uVM binary memory language lowering. Project license not yet selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+
+const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer'];
+const widths = [1, 1, 1, 2, 2, 4, 4, 4, 8];
+const numericKinds = { Int8: 0, Uint8: 1, UInt8: 1, Int16: 3, Uint16: 4, UInt16: 4, Int32: 5, Uint32: 6, UInt32: 6, Float32: 7, Float: 7, Float64: 8, Double: 8 };
+const unwrap = node => {
+	while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+	return node;
+};
+
+export class BufferLanguage {
+	constructor(compiler) {
+		this.compiler = compiler;
+		this.types = new Map(); this.constructors = new Map();
+		for (const source of compiler.program.getSourceFiles()) {
+			const sdk = source.fileName.replaceAll('\\', '/').endsWith('/sdk/buffer.d.ts');
+			if (!sdk && !compiler.program.isSourceFileDefaultLibrary(source)) continue;
+			for (const statement of source.statements) {
+				if (ts.isInterfaceDeclaration(statement) && names.includes(statement.name.text))
+					this.types.set(compiler.checker.getSymbolAtLocation(statement.name), names.indexOf(statement.name.text));
+				if (ts.isVariableStatement(statement)) for (const declaration of statement.declarationList.declarations)
+					if (ts.isIdentifier(declaration.name) && names.includes(declaration.name.text))
+						this.constructors.set(compiler.checker.getSymbolAtLocation(declaration.name), names.indexOf(declaration.name.text));
+			}
+		}
+	}
+	kind(type) { return this.types.get(type.getSymbol()); }
+	isType(type) { return this.kind(type) !== undefined; }
+	isBinary(type) { return (type.isUnion() ? type.types : [type]).every(item => this.isType(item) || this.compiler.isSerialBufferType(item)); }
+	constructorKind(node) {
+		node = unwrap(node);
+		if (!ts.isIdentifier(node)) return undefined;
+		const symbol = this.compiler.checker.getSymbolAtLocation(node);
+		const api = this.compiler.graph.apiSymbols.get(symbol);
+		if (api?.module === '@uvm/buffer' && api.name === 'Buffer') return 10;
+		return this.constructors.get(symbol);
+	}
+	use(fn, node) {
+		if (fn.pure) fn.fail(node, 'Reactive bindings cannot access mutable binary memory');
+		fn.effectful = true;
+		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 11);
+	}
+	op(fn, code, values, node) { this.use(fn, node); return fn.callValues(OP.BUFFER_OP, code, values, node); }
+	constant(fn, value, node) { return fn.loadConstant(value, node); }
+	value(fn, node) { return node ? fn.expression(node) : this.constant(fn, null, this.compiler.sourceFile); }
+	args(fn, node, min, max) {
+		const args = node.arguments ?? [];
+		if (node.questionDotToken || node.typeArguments?.length || args.length < min || args.length > max || args.some(ts.isSpreadElement))
+			fn.fail(node, `This binary memory operation requires ${min === max ? min : `${min}–${max}`} arguments without spread or generic calls`);
+		return [...args];
+	}
+	string(node) {
+		if (!node) return false;
+		const type = this.compiler.checker.getTypeAtLocation(node);
+		const members = (type.isUnion() ? type.types : [type]).filter(item => !(item.flags & ts.TypeFlags.Undefined));
+		const string = members.some(item => item.flags & ts.TypeFlags.StringLike);
+		if (string && members.some(item => !(item.flags & ts.TypeFlags.StringLike)))
+			this.compiler.fail(node, 'Buffer encoding overloads require a statically known string or numeric argument type');
+		return string;
+	}
+	literal(fn, node, kind, elements = node.elements) {
+		this.use(fn, node);
+		if (elements.some(element => ts.isSpreadElement(element) || ts.isOmittedExpression(element))) fn.fail(node, 'Binary array literals cannot contain holes or spreads');
+		const result = this.op(fn, 2, [this.constant(fn, kind, node), this.constant(fn, elements.length, node), this.constant(fn, null, node), this.constant(fn, null, node)], node);
+		// Reuse a store argument window, keeping large literal buffers below the register limit.
+		const base = fn.register(node), index = fn.register(node), value = fn.register(node), ignored = fn.register(node);
+		fn.emit(OP.MOVE, base, result);
+		for (let i = 0; i < elements.length; i++) {
+			const element = unwrap(elements[i]); fn.assertType(element, 'number');
+			fn.emit(OP.CONST, index, this.compiler.constant(i, node));
+			if (ts.isNumericLiteral(element)) fn.emit(OP.CONST, value, this.compiler.constant(Number(element.text), element));
+			else fn.emit(OP.MOVE, value, fn.expression(element));
+			fn.emit(OP.BUFFER_OP, ignored, 8, (3 << 16) | base);
+		}
+		return result;
+	}
+	source(fn, node, literalKind = 8) {
+		return node && ts.isArrayLiteralExpression(unwrap(node)) ? this.literal(fn, unwrap(node), literalKind) : this.value(fn, node);
+	}
+	construct(fn, node) {
+		const kind = this.constructorKind(node.expression);
+		if (kind === undefined) return undefined;
+		this.use(fn, node);
+		if (kind === 10) fn.fail(node, 'Use Buffer.alloc or Buffer.from instead of new Buffer');
+		const args = this.args(fn, node, kind === 9 || kind === 11 ? 1 : 0, kind === 11 ? 1 : 3);
+		if (kind === 11) return this.op(fn, 0, [fn.expression(args[0])], node);
+		if (args[0] && ts.isArrayLiteralExpression(unwrap(args[0]))) {
+			if (kind === 9 || args.length !== 1) fn.fail(node, 'Typed array literals require one constructor argument');
+			return this.literal(fn, unwrap(args[0]), kind);
+		}
+		return this.op(fn, 2, [this.constant(fn, kind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
+	}
+	property(fn, node) {
+		if (!ts.isPropertyAccessExpression(node)) return undefined;
+		const staticKind = this.constructorKind(node.expression);
+		if (staticKind !== undefined) {
+			if (node.name.text === 'BYTES_PER_ELEMENT' && staticKind < 9 && !node.questionDotToken) return this.constant(fn, widths[staticKind], node);
+			fn.fail(node, 'Unsupported binary memory constructor property');
+		}
+		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
+		if (kind === undefined) return undefined;
+		if (node.questionDotToken) fn.fail(node, 'Optional binary memory access is unsupported');
+		if (node.name.text === 'BYTES_PER_ELEMENT' && kind < 9) { this.use(fn, node); fn.expression(node.expression); return this.constant(fn, widths[kind], node); }
+		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[node.name.text];
+		if (op === undefined || (kind === 11 && op !== 4) || (kind === 9 && op === 3)) fn.fail(node, 'Unsupported binary memory property');
+		return this.op(fn, op, [fn.expression(node.expression)], node);
+	}
+	reference(fn, node) {
+		node = unwrap(node);
+		if (!ts.isElementAccessExpression(node)) return undefined;
+		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
+		if (kind === undefined) return undefined;
+		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
+		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
+		return [fn.expression(node.expression), fn.expression(node.argumentExpression)];
+	}
+	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.op(fn, 7, ref, node) : undefined; }
+	update(fn, node) {
+		const ref = this.reference(fn, node.operand);
+		if (!ref) return undefined;
+		const old = this.op(fn, 7, ref, node), one = this.constant(fn, 1, node), value = fn.register(node);
+		fn.emit(node.operator === ts.SyntaxKind.PlusPlusToken ? OP.ADD : OP.SUB, value, old, one);
+		this.op(fn, 8, [...ref, value], node);
+		return ts.isPostfixUnaryExpression(node) ? old : value;
+	}
+	binary(fn, node) {
+		const kind = node.operatorToken.kind;
+		if (kind === ts.SyntaxKind.InstanceOfKeyword) {
+			const target = this.constructorKind(node.right);
+			if (target !== undefined) return this.op(fn, 29, [fn.expression(node.left), this.constant(fn, target, node)], node);
+			return undefined;
+		}
+		const compounds = new Map([[ts.SyntaxKind.PlusEqualsToken, OP.ADD], [ts.SyntaxKind.MinusEqualsToken, OP.SUB], [ts.SyntaxKind.AsteriskEqualsToken, OP.MUL], [ts.SyntaxKind.SlashEqualsToken, OP.DIV], [ts.SyntaxKind.PercentEqualsToken, OP.MOD]]);
+		if (kind !== ts.SyntaxKind.EqualsToken && !compounds.has(kind)) return undefined;
+		const ref = this.reference(fn, node.left);
+		if (!ref) return undefined;
+		fn.assertType(node.right, 'number');
+		let value;
+		if (kind === ts.SyntaxKind.EqualsToken) value = fn.expression(node.right);
+		else {
+			const old = this.op(fn, 7, ref, node), right = fn.expression(node.right); value = fn.register(node);
+			fn.emit(compounds.get(kind), value, old, right);
+		}
+		this.op(fn, 8, [...ref, value], node); return value;
+	}
+	call(fn, node) {
+		const expression = unwrap(node.expression);
+		if (!ts.isPropertyAccessExpression(expression)) return undefined;
+		const staticKind = this.constructorKind(expression.expression), name = expression.name.text;
+		if (staticKind !== undefined) {
+			this.use(fn, node);
+			if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
+			if (staticKind === 11 && name === 'isView') { const args = this.args(fn, node, 1, 1); return this.op(fn, 21, args.map(arg => fn.expression(arg)), node); }
+			if (staticKind < 9 && (name === 'of' || name === 'from')) {
+				if (name === 'of') { this.args(fn, node, 0, 65535); return this.literal(fn, node, staticKind, node.arguments); }
+				const args = this.args(fn, node, 1, 1);
+				if (ts.isArrayLiteralExpression(unwrap(args[0]))) return this.literal(fn, unwrap(args[0]), staticKind);
+				return this.op(fn, 2, [this.constant(fn, staticKind, node), fn.expression(args[0]), this.constant(fn, null, node), this.constant(fn, null, node)], node);
+			}
+			if (staticKind !== 10) fn.fail(node, `Unsupported ${names[staticKind]}.${name} operation`);
+			if (name === 'concat') {
+				const args = this.args(fn, node, 1, 2), list = unwrap(args[0]);
+				if (!ts.isArrayLiteralExpression(list) || list.elements.length > 31 || list.elements.some(ts.isSpreadElement)) fn.fail(node, 'Buffer.concat requires an array literal of at most 31 buffers without spread');
+				const values = list.elements.map(element => fn.expression(element));
+				return this.op(fn, 18, [this.value(fn, args[1]), ...values], node);
+			}
+			const operations = { alloc: [17, 1, 3], from: [16, 1, 3], byteLength: [19, 1, 2], isBuffer: [20, 1, 1], compare: [25, 2, 2] };
+			const operation = operations[name];
+			if (!operation) fn.fail(node, `Unsupported Buffer.${name} operation`);
+			const [op, min, count] = operation, args = this.args(fn, node, min, count);
+			const values = Array.from({ length: count }, (_, index) => name === 'from' && index === 0 ? this.source(fn, args[index], 1) : this.value(fn, args[index]));
+			return this.op(fn, op, values, node);
+		}
+		const kind = this.kind(this.compiler.checker.getTypeAtLocation(expression.expression));
+		if (kind === undefined) return undefined;
+		this.use(fn, node);
+		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
+		const object = fn.expression(expression.expression);
+		if (kind === 9 || kind === 10) {
+			const match = kind === 9 ? /^(get|set)(Int8|Uint8|Int16|Uint16|Int32|Uint32|Float32|Float64)$/.exec(name) : /^(read|write)(UInt8|Uint8|Int8|UInt16|Uint16|Int16|UInt32|Uint32|Int32|Float|Double)(LE|BE)?$/.exec(name);
+			if (match) {
+				const write = match[1] === 'set' || match[1] === 'write', numeric = numericKinds[match[2]], width = widths[numeric];
+				if (kind === 10 && ((width > 1 && !match[3]) || (width === 1 && match[3]))) fn.fail(node, 'Numeric Buffer methods require the appropriate LE/BE suffix');
+				const args = this.args(fn, node, kind === 9 ? (write ? 2 : 1) : (write ? 1 : 0), kind === 9 ? (write ? 3 : 2) : (write ? 2 : 1));
+				const registers = args.map(arg => fn.expression(arg));
+				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, 0, node);
+				const value = write ? registers[kind === 10 ? 0 : 1] : undefined;
+				const endian = kind === 10 ? this.constant(fn, match[3] === 'LE', node) : (registers[write ? 2 : 1] ?? this.constant(fn, false, node));
+				return this.op(fn, write ? 27 : 26, [object, this.constant(fn, numeric, node), offset, ...(write ? [value] : []), endian], node);
+			}
+		}
+		if (kind === 11) {
+			if (name !== 'slice') fn.fail(node, 'ArrayBuffer supports only slice and byteLength');
+			const args = this.args(fn, node, 1, 2); return this.op(fn, 1, [object, this.value(fn, args[0]), this.value(fn, args[1])], node);
+		}
+		if (kind === 9) fn.fail(node, `Unsupported DataView.${name} operation`);
+		if (name === 'toString' && kind === 10) { const args = this.args(fn, node, 0, 3); return this.op(fn, 15, [object, ...Array.from({ length: 3 }, (_, index) => this.value(fn, args[index]))], node); }
+		if (name === 'toString' || name === 'join') { const args = this.args(fn, node, 0, name === 'join' ? 1 : 0); return this.op(fn, 28, [object, this.value(fn, args[0])], node); }
+		if (name === 'fill') {
+			const args = this.args(fn, node, 1, kind === 10 ? 4 : 3);
+			const values = args.map(arg => fn.expression(arg)), nil = this.constant(fn, null, node);
+			let start = values[1] ?? nil, end = values[2] ?? nil, encoding = values[3] ?? nil;
+			if (kind === 10 && this.string(args[1])) { encoding = start; start = nil; end = nil; }
+			else if (kind === 10 && this.string(args[2])) { encoding = end; end = nil; }
+			return this.op(fn, 11, [object, values[0], start, end, encoding], node);
+		}
+		if (name === 'set') { const args = this.args(fn, node, 1, 2); return this.op(fn, 12, [object, this.source(fn, args[0]), this.value(fn, args[1])], node); }
+		if (name === 'write' && kind === 10) {
+			const args = this.args(fn, node, 1, 4), values = args.map(arg => fn.expression(arg)), nil = this.constant(fn, null, node);
+			let offset = values[1] ?? nil, length = values[2] ?? nil, encoding = values[3] ?? nil;
+			if (this.string(args[1])) { encoding = offset; offset = nil; length = nil; }
+			else if (this.string(args[2])) { encoding = length; length = nil; }
+			return this.op(fn, 22, [object, values[0], offset, length, encoding], node);
+		}
+		const operations = { slice: [9, 0, 2], subarray: [10, 0, 2], copyWithin: [13, 2, 3], reverse: [14, 0, 0], at: [30, 1, 1], ...(kind === 10 ? { copy: [23, 1, 4], equals: [24, 1, 1], compare: [25, 1, 1] } : {}) };
+		const operation = operations[name];
+		if (!operation) fn.fail(node, `Unsupported ${names[kind]}.${name} operation`);
+		const [op, min, count] = operation, args = this.args(fn, node, min, count);
+		return this.op(fn, op, [object, ...Array.from({ length: count }, (_, index) => this.value(fn, args[index]))], node);
+	}
+}

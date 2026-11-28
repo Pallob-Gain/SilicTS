@@ -1,0 +1,9 @@
+{
+	"include": [
+		"$(EMBEDDED)/io/digital"
+	],
+	"modules": {
+		"button": "$(MODULES)/drivers/peripherals/button/*"
+	},
+	"preload": "button"
+}

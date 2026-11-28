@@ -1,0 +1,13 @@
+{
+	"build": {
+		"NAME": "poll-hmc5883"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/sensors/hmc5883"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

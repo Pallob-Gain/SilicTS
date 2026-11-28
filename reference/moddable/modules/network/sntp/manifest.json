@@ -1,0 +1,16 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/net",
+		"$(MODDABLE)/modules/network/socket"
+	],
+	"modules": {
+		"*": [
+			"./*"
+		]
+	},
+	"preload": [
+		"sntp"
+	],
+	"warning": "** ECMA-419 NTP Client recommended over classic 'sntp' module **"
+}

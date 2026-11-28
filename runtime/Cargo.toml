@@ -1,0 +1,14 @@
+[package]
+name = "uvm-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental uVM bytecode interpreter and desktop protocol host"
+publish = false
+
+[lib]
+name = "uvm_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uvm-runtime"
+path = "src/main.rs"

@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/files/esp32/manifest_fat.json",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/files/esp32/manifest_fat.json moved to $(MODDABLE)/modules/embedded/storage/files/esp32/manifest_fat.json"
+		}
+	}
+}

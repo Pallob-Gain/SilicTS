@@ -1,0 +1,9 @@
+{
+	"modules": {
+		"embedded:RTC/BM8563": "$(MODDABLE)/modules/drivers/peripherals/bm8563/bm8563"
+	},
+	"preload": [
+		"embedded:RTC/BM8563"
+	]
+}
+

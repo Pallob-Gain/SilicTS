@@ -1,0 +1,2697 @@
+// uVM prototype. Project license has not yet been selected.
+//! Verified scalar bytecode, bounded execution, and renderer-independent reactivity.
+
+use std::collections::VecDeque;
+use std::fmt::Write;
+use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
+
+pub mod aot;
+mod async_state;
+mod buffers;
+pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
+mod date;
+mod execution;
+mod hardware;
+pub mod native;
+mod peripherals;
+pub mod platform;
+mod system;
+use hardware::Hardware;
+pub use system::ExecutionControl;
+mod assets;
+use assets::Assets;
+pub use assets::{
+    AssetDescriptor, AssetStorage, ExternalAssetSource, MAX_ASSETS, MAX_ASSET_BYTES,
+    MAX_EXTERNAL_ASSET_BYTES,
+};
+
+pub const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_EXECUTABLE_BYTES: usize = 1024 * 1024;
+pub const MAX_STRING_BYTES: usize = 65536;
+pub const MAX_STRING_STORAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Zero disables the optional instruction budget. Memory and stack limits remain.
+pub const DEFAULT_BUDGET: u64 = 0;
+pub const MAX_SERIAL_CHUNK_BYTES: usize = 256;
+pub const MAX_SERIAL_RX_BYTES: usize = 4096;
+pub const MAX_SERIAL_TX_BYTES: usize = 65536;
+pub const MAX_CALL_DEPTH: usize = 32;
+pub const MAX_CALL_ARGUMENTS: usize = 32;
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug)]
+struct ErrorValue {
+    name: &'static str,
+    message: String,
+}
+
+#[derive(Clone, Debug)]
+enum Value {
+    Uninitialized,
+    Null,
+    Number(f64),
+    Bool(bool),
+    String(String),
+    Error(Rc<ErrorValue>),
+    Buffer(Rc<[u8]>),
+    ArrayBuffer(Rc<buffers::Backing>),
+    ByteView(Rc<buffers::View>),
+    Gpio(Rc<native::GpioHandle>),
+    Peripheral(Rc<peripherals::Handle>),
+    Watchdog(Rc<system::WatchdogHandle>),
+    Cell(Rc<std::cell::RefCell<Value>>),
+    Callable(Rc<async_state::Callable>),
+    Promise(Rc<std::cell::RefCell<async_state::Promise>>),
+    Date(Rc<f64>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
+            (Self::Buffer(a), Self::Buffer(b)) => Rc::ptr_eq(a, b),
+            (Self::ArrayBuffer(a), Self::ArrayBuffer(b)) => Rc::ptr_eq(a, b),
+            (Self::ByteView(a), Self::ByteView(b)) => Rc::ptr_eq(a, b),
+            (Self::Gpio(a), Self::Gpio(b)) => Rc::ptr_eq(a, b),
+            (Self::Peripheral(a), Self::Peripheral(b)) => Rc::ptr_eq(a, b),
+            (Self::Watchdog(a), Self::Watchdog(b)) => Rc::ptr_eq(a, b),
+            (Self::Cell(a), Self::Cell(b)) => Rc::ptr_eq(a, b),
+            (Self::Callable(a), Self::Callable(b)) => Rc::ptr_eq(a, b),
+            (Self::Promise(a), Self::Promise(b)) => Rc::ptr_eq(a, b),
+            (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Value {
+    fn string_bytes(&self) -> usize {
+        match self {
+            Self::String(value) => value.len(),
+            Self::Error(value) => value.message.len(),
+            // Conservatively charge each live alias against the existing
+            // aggregate value-storage budget, despite sharing immutable bytes.
+            Self::Buffer(value) => value.len(),
+            _ => 0,
+        }
+    }
+    fn same_type(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    // State changes use SameValue semantics: signed zeros are observable through
+    // arithmetic, while writing NaN repeatedly should not dirty subscriptions.
+    // Instruction EQ continues to use strict scalar equality via PartialEq.
+    fn same_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Number(left), Self::Number(right)) => {
+                (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits()
+            }
+            _ => self == other,
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Gpio(handle) => handle.display(),
+            Self::Peripheral(handle) => handle.display(),
+            Self::Watchdog(_) => "<Watchdog>".into(),
+            Self::Cell(_) => "<Cell>".into(),
+            Self::Callable(_) => "[Function]".into(),
+            Self::Promise(_) => "[object Promise]".into(),
+            Self::Date(time) => date::iso(**time).unwrap_or_else(|_| "Invalid Date".into()),
+            Self::ArrayBuffer(value) => {
+                format!("<ArrayBuffer byteLength={}>", value.bytes.borrow().len())
+            }
+            Self::ByteView(value) => value.display(),
+            Self::Uninitialized => "<uninitialized>".into(),
+            Self::Null => "null".into(),
+            Self::Bool(value) => value.to_string(),
+            Self::String(value) => value.clone(),
+            Self::Error(value) if value.message.is_empty() => value.name.into(),
+            Self::Error(value) => format!("{}: {}", value.name, value.message),
+            Self::Buffer(value) => {
+                let mut output = String::from("<Buffer");
+                for byte in value.iter() {
+                    let _ = write!(output, " {byte:02x}");
+                }
+                output.push('>');
+                output
+            }
+            Self::Number(value) if value.is_nan() => "NaN".into(),
+            Self::Number(value) if *value == f64::INFINITY => "Infinity".into(),
+            Self::Number(value) if *value == f64::NEG_INFINITY => "-Infinity".into(),
+            Self::Number(value) if *value == 0.0 => "0".into(),
+            Self::Number(value) => value.to_string(),
+        }
+    }
+
+    fn number(&self) -> Result<f64> {
+        if let Self::Number(value) = self {
+            Ok(*value)
+        } else {
+            Err("expected a number".into())
+        }
+    }
+
+    fn boolean(&self) -> Result<bool> {
+        if let Self::Bool(value) = self {
+            Ok(*value)
+        } else {
+            Err("expected a boolean".into())
+        }
+    }
+
+    fn json(&self, output: &mut String) {
+        match self {
+            Self::Null => output.push_str("null"),
+            Self::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+            Self::Number(value) if value.is_finite() => {
+                let _ = write!(output, "{value}");
+            }
+            _ => json_string(output, &self.display()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Instruction {
+    opcode: u8,
+    a: usize,
+    b: usize,
+    c: usize,
+}
+
+#[derive(Debug)]
+struct Handler {
+    start: usize,
+    end: usize,
+    catch_pc: usize,
+    register: usize,
+}
+
+#[derive(Debug)]
+struct Function {
+    arity: usize,
+    captures: usize,
+    is_async: bool,
+    name: String,
+    registers: usize,
+    code: Vec<Instruction>,
+    handlers: Vec<Handler>,
+    handler_at: Vec<Option<usize>>,
+}
+
+#[derive(Debug)]
+struct State {
+    name: String,
+    initial: Value,
+}
+
+#[derive(Clone, Debug)]
+struct Progress {
+    variant: u8,
+    value: f64,
+}
+
+#[derive(Clone, Debug)]
+struct Widget {
+    kind: u8,
+    parent: Option<usize>,
+    text: String,
+    style: String,
+    visible: Option<bool>,
+    progress: Option<Progress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Property {
+    Text,
+    Visible,
+    Value,
+}
+
+impl Property {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Visible => "visible",
+            Self::Value => "value",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Binding {
+    widget: usize,
+    function: usize,
+    property: Property,
+}
+
+/// Verified bytecode and metadata with immutable or indexed pixel backing.
+/// External pixels are validated on demand. Fields stay private so invalid
+/// bytecode cannot be constructed through the public execution API.
+#[derive(Debug)]
+pub struct Package {
+    constants: Vec<Value>,
+    states: Vec<State>,
+    functions: Vec<Function>,
+    widgets: Vec<Widget>,
+    bindings: Vec<Binding>,
+    events: Vec<Option<usize>>,
+    startup: Option<usize>,
+    hardware: Option<Hardware>,
+    assets: Assets,
+    // None preserves the pre-UVM7 metadata shape; Some includes null entries.
+    on_data: Option<Vec<Option<usize>>>,
+    callables: Option<Vec<Option<usize>>>,
+    native_imports: Vec<native::Import>,
+}
+
+trait PackageRead: Read + Seek {}
+impl<T: Read + Seek> PackageRead for T {}
+
+struct Reader<'a> {
+    source: &'a mut dyn PackageRead,
+    position: usize,
+    limit: usize,
+    boundary_error: &'static str,
+    indexed_pixels: bool,
+    checksum: u32,
+}
+
+impl Reader<'_> {
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<()> {
+        let end = self
+            .position
+            .checked_add(bytes.len())
+            .ok_or("length overflow")?;
+        if end > self.limit {
+            return Err(self.boundary_error.into());
+        }
+        self.source
+            .read_exact(bytes)
+            .map_err(|error| format!("cannot read package: {error}"))?;
+        self.position = end;
+        crc32_update(&mut self.checksum, bytes);
+        Ok(())
+    }
+
+    fn bytes(&mut self, count: usize) -> Result<Vec<u8>> {
+        if count > self.limit.saturating_sub(self.position) {
+            return Err(self.boundary_error.into());
+        }
+        let mut bytes = vec![0; count];
+        self.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        let mut bytes = [0; 1];
+        self.read_exact(&mut bytes)?;
+        Ok(bytes[0])
+    }
+
+    fn u16(&mut self) -> Result<usize> {
+        let mut bytes = [0; 2];
+        self.read_exact(&mut bytes)?;
+        Ok(u16::from_le_bytes(bytes) as usize)
+    }
+
+    fn u32(&mut self) -> Result<usize> {
+        let mut bytes = [0; 4];
+        self.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes) as usize)
+    }
+
+    fn count(&mut self, maximum: usize, label: &str) -> Result<usize> {
+        let count = self.u16()?;
+        if count > maximum {
+            return Err(format!("too many {label}"));
+        }
+        Ok(count)
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let count = self.u32()?;
+        if count > MAX_STRING_BYTES {
+            return Err("string exceeds 65536 bytes".into());
+        }
+        String::from_utf8(self.bytes(count)?).map_err(|_| "invalid UTF-8".into())
+    }
+
+    fn pixel_checksum(&mut self, mut count: usize) -> Result<u32> {
+        let mut buffer = [0; 8192];
+        let mut checksum = u32::MAX;
+        while count > 0 {
+            let amount = count.min(buffer.len());
+            self.read_exact(&mut buffer[..amount])?;
+            crc32_update(&mut checksum, &buffer[..amount]);
+            count -= amount;
+        }
+        Ok(!checksum)
+    }
+}
+
+fn constant_string(constants: &[Value], index: usize) -> Result<String> {
+    match constants.get(index) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        _ => Err("expected a string constant reference".into()),
+    }
+}
+
+fn add_string_storage(total: &mut usize, amount: usize) -> Result<()> {
+    if amount > MAX_STRING_STORAGE_BYTES.saturating_sub(*total) {
+        return Err("string storage exceeds 4 MiB".into());
+    }
+    *total += amount;
+    Ok(())
+}
+
+fn crc32_update(value: &mut u32, bytes: &[u8]) {
+    for byte in bytes {
+        *value ^= u32::from(*byte);
+        for _ in 0..8 {
+            *value = (*value >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(*value & 1)));
+        }
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut value = u32::MAX;
+    crc32_update(&mut value, bytes);
+    !value
+}
+
+impl Package {
+    /// Validated, immutable wiring for a platform host.
+    pub fn hardware(&self) -> Option<&platform::HardwareDescription> {
+        self.hardware.as_ref()
+    }
+    /// Validated metadata only: does not allocate application resources or run
+    /// startup. Hosts can select a renderer without executing the program twice.
+    pub fn description_json(&self) -> String {
+        let mut output = String::from("{\"type\":\"package\",\"application\":");
+        if let Some(hardware) = &self.hardware {
+            hardware.json(&mut output, self.on_data.as_deref());
+        } else {
+            output.push_str("null");
+        }
+        output.push_str(",\"assets\":");
+        self.assets.json(&mut output);
+        if let Some(callables) = &self.callables {
+            output.push_str(",\"callables\":[");
+            let mut comma = false;
+            for (function, arity) in callables.iter().enumerate() {
+                if let Some(arity) = arity {
+                    if comma {
+                        output.push(',');
+                    }
+                    comma = true;
+                    let _ = write!(output, "{{\"function\":{function},\"arity\":{arity}}}");
+                }
+            }
+            output.push_str("],\"nativeImports\":[");
+            for (id, import) in self.native_imports.iter().enumerate() {
+                if id != 0 {
+                    output.push(',');
+                }
+                output.push_str("{\"name\":");
+                json_string(&mut output, import.name());
+                let _ = write!(output, ",\"version\":{}}}", import.version());
+            }
+            output.push(']');
+        }
+        output.push('}');
+        output
+    }
+
+    /// Metadata is always available without loading pixels or executing code.
+    pub fn asset_descriptors(&self) -> Vec<AssetDescriptor> {
+        self.assets.descriptors()
+    }
+
+    pub fn set_asset_source(&mut self, source: Box<dyn ExternalAssetSource>) {
+        self.assets.external_source = Some(source);
+    }
+
+    /// Loads exactly one verified image; no image cache is held by the VM.
+    pub fn read_asset(&self, id: usize) -> Result<Vec<u8>> {
+        self.assets.load(id)
+    }
+
+    pub fn load_asset(&self, id: usize) -> Result<Vec<u8>> {
+        self.read_asset(id)
+    }
+
+    pub fn assets_json(&self) -> String {
+        self.assets
+            .data_json(None)
+            .unwrap_or_else(|error| error_json(&error))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_with_registry(bytes, &[])
+    }
+
+    /// Native bindings are supplied by the trusted host before package validation.
+    pub fn from_bytes_with_registry(
+        bytes: &[u8],
+        registry: &'static [native::Binding],
+    ) -> Result<Self> {
+        Self::from_source(&mut std::io::Cursor::new(bytes), false, registry)
+    }
+
+    /// Streams verification and retains an indexed source for lazy image reads.
+    /// The source must remain readable and seekable for the package lifetime.
+    pub fn from_reader<R: Read + Seek + 'static>(source: R) -> Result<Self> {
+        Self::from_reader_with_registry(source, &[])
+    }
+
+    pub fn from_reader_with_registry<R: Read + Seek + 'static>(
+        source: R,
+        registry: &'static [native::Binding],
+    ) -> Result<Self> {
+        let mut source: Box<dyn PackageRead> = Box::new(source);
+        let mut package = Self::from_source(source.as_mut(), true, registry)?;
+        package.assets.package_source = Some(std::cell::RefCell::new(source));
+        Ok(package)
+    }
+
+    fn from_source(
+        source: &mut dyn PackageRead,
+        indexed_pixels: bool,
+        registry: &'static [native::Binding],
+    ) -> Result<Self> {
+        let file_length = source
+            .seek(SeekFrom::End(0))
+            .map_err(|error| error.to_string())?;
+        if file_length > MAX_PACKAGE_BYTES as u64 {
+            return Err("package exceeds 8 MiB".into());
+        }
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        let mut header = Reader {
+            source,
+            position: 0,
+            limit: file_length as usize,
+            boundary_error: "truncated package",
+            indexed_pixels,
+            checksum: u32::MAX,
+        };
+        let version = match header.bytes(4)?.as_slice() {
+            b"UVM1" => 1,
+            b"UVM2" => 2,
+            b"UVM3" => 3,
+            b"UVM4" => 4,
+            b"UVM5" => 5,
+            b"UVM6" => 6,
+            b"UVM7" => 7,
+            b"UVM8" => 8,
+            b"UVM9" => 9,
+            b"UVMA" => 10,
+            b"UVMB" => 11,
+            b"UVMC" => 12,
+            _ => return Err("invalid package magic".into()),
+        };
+        if header.u16()? != version || header.u16()? != version {
+            return Err("unsupported package version or native ABI".into());
+        }
+        if version < 5 && file_length > MAX_EXECUTABLE_BYTES as u64 {
+            return Err("UVM1..4 package exceeds 1 MiB".into());
+        }
+        let length = header.u32()?;
+        let checksum = header.u32()? as u32;
+        if length > (file_length as usize).saturating_sub(16) {
+            return Err("truncated package".into());
+        }
+        if length + 16 != file_length as usize {
+            return Err("trailing package bytes".into());
+        }
+        if header.pixel_checksum(length)? != checksum {
+            return Err("package checksum mismatch".into());
+        }
+        header
+            .source
+            .seek(SeekFrom::Start(16))
+            .map_err(|error| error.to_string())?;
+        let mut reader = Reader {
+            source: header.source,
+            position: 0,
+            limit: length.min(MAX_EXECUTABLE_BYTES - 16),
+            boundary_error: if length > MAX_EXECUTABLE_BYTES - 16 {
+                "package executable prefix exceeds 1 MiB"
+            } else {
+                "truncated package"
+            },
+            indexed_pixels,
+            checksum: u32::MAX,
+        };
+        let constant_count = reader.u16()?;
+        if constant_count == 0 {
+            return Err("constant pool is empty".into());
+        }
+        let mut constants = Vec::new();
+        let mut decoded_strings = 0;
+        for _ in 0..constant_count {
+            let value = match reader.u8()? {
+                0 => Value::Null,
+                1 => {
+                    let mut encoded = [0; 8];
+                    encoded.copy_from_slice(&reader.bytes(8)?);
+                    let value = f64::from_le_bytes(encoded);
+                    if !value.is_finite() {
+                        return Err("non-finite numeric constant".into());
+                    }
+                    Value::Number(value)
+                }
+                2 => match reader.u8()? {
+                    0 => Value::Bool(false),
+                    1 => Value::Bool(true),
+                    _ => return Err("invalid boolean constant".into()),
+                },
+                3 => Value::String(reader.string()?),
+                _ => return Err("unknown constant tag".into()),
+            };
+            add_string_storage(&mut decoded_strings, value.string_bytes())?;
+            constants.push(value);
+        }
+        let state_count = reader.count(1024, "states")?;
+        let mut states = Vec::new();
+        for _ in 0..state_count {
+            let name = constant_string(&constants, reader.u16()?)?;
+            let initial = constants
+                .get(reader.u16()?)
+                .ok_or("invalid state constant")?
+                .clone();
+            add_string_storage(&mut decoded_strings, name.len() + initial.string_bytes())?;
+            states.push(State { name, initial });
+        }
+        let function_count = reader.count(4096, "functions")?;
+        let mut functions = Vec::new();
+        for _ in 0..function_count {
+            let name = constant_string(&constants, reader.u16()?)?;
+            add_string_storage(&mut decoded_strings, name.len())?;
+            let registers = reader.u16()?;
+            if !(1..=256).contains(&registers) {
+                return Err("function register count must be 1..256".into());
+            }
+            let count = reader.u32()?;
+            if !(1..=65536).contains(&count) {
+                return Err("function instruction count must be 1..65536".into());
+            }
+            // Reject impossible counts before allocating instruction storage.
+            if count > (reader.limit - reader.position) / 8 {
+                return Err("truncated function instructions".into());
+            }
+            let mut code = Vec::with_capacity(count);
+            for _ in 0..count {
+                code.push(Instruction {
+                    opcode: reader.u8()?,
+                    a: reader.u8()? as usize,
+                    b: reader.u16()?,
+                    c: reader.u32()?,
+                });
+            }
+            let function = Function {
+                arity: 0,
+                captures: 0,
+                is_async: false,
+                name,
+                registers,
+                code,
+                handlers: Vec::new(),
+                handler_at: vec![None; count],
+            };
+            functions.push(function);
+        }
+        let widget_count = reader.count(4096, "widgets")?;
+        if widget_count == 0 && version == 1 {
+            return Err("package needs a root View".into());
+        }
+        let mut widgets: Vec<Widget> = Vec::new();
+        for id in 0..widget_count {
+            let kind = reader.u8()?;
+            let parent = reader.u16()?;
+            let text = constant_string(&constants, reader.u16()?)?;
+            let style = constant_string(&constants, reader.u16()?)?;
+            add_string_storage(&mut decoded_strings, text.len() + style.len())?;
+            if kind > 4 || (kind == 3 && version < 5) || (kind == 4 && version < 6) {
+                return Err("invalid widget kind".into());
+            }
+            if matches!(kind, 3 | 4) && !text.is_empty() {
+                return Err("Image and Progress widgets cannot contain text".into());
+            }
+            let parent = if id == 0 {
+                if kind != 0 || parent != 65535 {
+                    return Err("widget 0 must be the root View".into());
+                }
+                None
+            } else {
+                if parent >= id || widgets[parent].kind != 0 {
+                    return Err("widget parent must be an earlier View".into());
+                }
+                Some(parent)
+            };
+            if !valid_style_json(&style) {
+                return Err("widget style must be a JSON object (maximum nesting 32)".into());
+            }
+            widgets.push(Widget {
+                kind,
+                parent,
+                text,
+                style,
+                visible: None,
+                progress: None,
+            });
+        }
+        let binding_count = reader.count(4096, "bindings")?;
+        let mut bindings = Vec::new();
+        let mut bound = vec![false; widget_count];
+        for _ in 0..binding_count {
+            let widget = reader.u16()?;
+            let function = reader.u16()?;
+            if widget >= widget_count || !matches!(widgets[widget].kind, 1 | 2) || bound[widget] {
+                return Err("invalid or duplicate text binding".into());
+            }
+            let function_record = functions.get(function).ok_or("invalid binding function")?;
+            verify_binding(function_record)?;
+            bound[widget] = true;
+            bindings.push(Binding {
+                widget,
+                function,
+                property: Property::Text,
+            });
+        }
+        let event_count = reader.count(4096, "events")?;
+        let mut events = vec![None; widget_count];
+        for _ in 0..event_count {
+            let widget = reader.u16()?;
+            let function = reader.u16()?;
+            if widget >= widget_count || widgets[widget].kind != 2 || events[widget].is_some() {
+                return Err("invalid or duplicate click event".into());
+            }
+            if function >= functions.len() {
+                return Err("invalid event function".into());
+            }
+            events[widget] = Some(function);
+        }
+        let (startup, mut hardware) = if version >= 2 {
+            let startup = reader.u16()?;
+            if startup >= functions.len() {
+                return Err("invalid startup function".into());
+            }
+            let hardware = Hardware::read(
+                &mut reader,
+                &mut decoded_strings,
+                widget_count,
+                version,
+                functions.len(),
+            )?;
+            (Some(startup), Some(hardware))
+        } else {
+            (None, None)
+        };
+        if version >= 4 {
+            for _ in 0..reader.count(4096, "exception handlers")? {
+                let function = functions
+                    .get_mut(reader.u16()?)
+                    .ok_or("invalid exception handler function")?;
+                function.handlers.push(Handler {
+                    start: reader.u32()?,
+                    end: reader.u32()?,
+                    catch_pc: reader.u32()?,
+                    register: reader.u16()?,
+                });
+            }
+        }
+        // Only pixel records may extend beyond the original executable budget.
+        reader.limit = length;
+        reader.boundary_error = "truncated package";
+        let assets = if version >= 5 {
+            Assets::read(&mut reader, &widgets, version)?
+        } else {
+            Assets::default()
+        };
+        if version >= 6 {
+            let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
+            for _ in 0..count {
+                let widget = reader.u16()?;
+                let property = reader.u8()?;
+                let function = reader.u16()?;
+                let record = widgets
+                    .get_mut(widget)
+                    .ok_or("invalid property binding widget")?;
+                if bound[widget] {
+                    return Err("duplicate property binding".into());
+                }
+                let property = match property {
+                    0 if record.kind == 0 && widget != 0 => {
+                        record.visible = Some(true);
+                        Property::Visible
+                    }
+                    1 if record.kind == 4 => Property::Value,
+                    _ => return Err("invalid property binding kind or target".into()),
+                };
+                verify_binding(
+                    functions
+                        .get(function)
+                        .ok_or("invalid property binding function")?,
+                )?;
+                bound[widget] = true;
+                bindings.push(Binding {
+                    widget,
+                    function,
+                    property,
+                });
+            }
+            for _ in 0..reader.count(4096, "Progress descriptors")? {
+                let widget = reader.u16()?;
+                let variant = reader.u8()?;
+                let record = widgets
+                    .get_mut(widget)
+                    .ok_or("invalid Progress descriptor widget")?;
+                if record.kind != 4 || record.progress.is_some() || variant > 1 {
+                    return Err("invalid or duplicate Progress descriptor".into());
+                }
+                record.progress = Some(Progress {
+                    variant,
+                    value: 0.0,
+                });
+            }
+            if widgets
+                .iter()
+                .enumerate()
+                .any(|(id, widget)| widget.kind == 4 && (!bound[id] || widget.progress.is_none()))
+            {
+                return Err("every Progress requires one value binding and descriptor".into());
+            }
+        }
+        let on_data = if version >= 7 {
+            let hardware = hardware
+                .as_ref()
+                .ok_or("onData requires hardware metadata")?;
+            let mut callbacks = vec![None; hardware.uarts.len()];
+            for _ in 0..reader.count(3, "onData callbacks")? {
+                let uart = reader.u16()?;
+                let function = reader.u16()?;
+                let slot = callbacks
+                    .get_mut(uart)
+                    .ok_or("invalid onData UART resource")?;
+                if slot.is_some() || hardware.uarts[uart].on_readable.is_some() {
+                    return Err("UART cannot have duplicate or mixed receive callbacks".into());
+                }
+                if function >= functions.len() {
+                    return Err("invalid UART onData function".into());
+                }
+                if startup == Some(function)
+                    || events.contains(&Some(function))
+                    || bindings.iter().any(|binding| binding.function == function)
+                    || hardware
+                        .uarts
+                        .iter()
+                        .any(|uart| uart.on_readable == Some(function))
+                {
+                    return Err(
+                        "onData function cannot be shared with another callback kind or startup"
+                            .into(),
+                    );
+                }
+                *slot = Some(function);
+            }
+            Some(callbacks)
+        } else {
+            None
+        };
+        let (callables, native_imports) = if version >= 9 {
+            let mut callables = vec![None; functions.len()];
+            for _ in 0..reader.count(4096, "callable functions")? {
+                let id = reader.u16()?;
+                let arity = reader.u8()? as usize;
+                let function = functions.get(id).ok_or("invalid callable function")?;
+                if callables[id].is_some() {
+                    return Err("duplicate callable function".into());
+                }
+                if arity > MAX_CALL_ARGUMENTS || arity > function.registers {
+                    return Err("invalid callable arity".into());
+                }
+                if startup == Some(id)
+                    || events.contains(&Some(id))
+                    || bindings.iter().any(|binding| binding.function == id)
+                    || hardware.as_ref().is_some_and(|hardware| {
+                        hardware
+                            .uarts
+                            .iter()
+                            .any(|uart| uart.on_readable == Some(id))
+                    })
+                    || on_data
+                        .as_ref()
+                        .is_some_and(|callbacks| callbacks.contains(&Some(id)))
+                {
+                    return Err(
+                        "callable function cannot also be an application callback or startup"
+                            .into(),
+                    );
+                }
+                callables[id] = Some(arity);
+            }
+            (
+                Some(callables),
+                native::read_imports(&mut reader, registry)?,
+            )
+        } else {
+            (None, Vec::new())
+        };
+        if version >= 10 {
+            if reader.u16()? != functions.len() {
+                return Err("invalid async function metadata count".into());
+            }
+            for function in &mut functions {
+                function.captures = reader.u8()? as usize;
+                let flags = reader.u8()?;
+                if flags > 1 {
+                    return Err("invalid async function flags".into());
+                }
+                function.is_async = flags == 1;
+            }
+        }
+        if version >= 12 {
+            let description = hardware
+                .as_mut()
+                .ok_or("peripherals require hardware metadata")?;
+            peripherals::read(&mut reader, description)?;
+            description.validate(widgets.len(), functions.len())?;
+            let mut callbacks = std::collections::BTreeSet::new();
+            for irq in &description.interrupts {
+                let id = irq.function;
+                if !callbacks.insert(id)
+                    || startup == Some(id)
+                    || events.contains(&Some(id))
+                    || bindings.iter().any(|binding| binding.function == id)
+                    || callables.as_ref().is_some_and(|table| table[id].is_some())
+                    || on_data
+                        .as_ref()
+                        .is_some_and(|table| table.contains(&Some(id)))
+                    || description
+                        .uarts
+                        .iter()
+                        .any(|uart| uart.on_readable == Some(id))
+                    || functions[id].is_async
+                    || functions[id].captures != 0
+                {
+                    return Err("GPIO interrupt function cannot be shared, async, or capture runtime locals".into());
+                }
+            }
+        } else if native_imports
+            .iter()
+            .any(|import| matches!(import, native::Import::Peripheral(_)))
+        {
+            return Err("peripheral native imports require UVM12".into());
+        }
+        for (id, function) in functions.iter_mut().enumerate() {
+            function.arity = callables
+                .as_deref()
+                .and_then(|v| v.get(id))
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+            if function.captures > function.arity {
+                return Err("invalid closure capture count".into());
+            }
+        }
+        if reader.position != length {
+            return Err("trailing payload bytes".into());
+        }
+        if !reader.checksum != checksum {
+            return Err("package checksum mismatch during parsing".into());
+        }
+        for (id, function) in functions.iter_mut().enumerate() {
+            if function
+                .code
+                .iter()
+                .any(|instruction| instruction.opcode == 29)
+                && !on_data
+                    .as_ref()
+                    .is_some_and(|callbacks| callbacks.contains(&Some(id)))
+            {
+                return Err("SERIAL_DATA is only valid in a registered onData function".into());
+            }
+            prepare_handlers(function)?;
+            verify_function_full(
+                function,
+                constants.len(),
+                states.len(),
+                hardware.as_ref(),
+                version,
+                callables
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .get(id)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0),
+                callables.as_deref().unwrap_or(&[]),
+                &native_imports,
+            )?;
+        }
+        if version >= 9 {
+            verify_binding_calls(&functions, &bindings)?;
+        }
+        for binding in &bindings {
+            if functions[binding.function].is_async {
+                return Err("reactive bindings cannot be async".into());
+            }
+        }
+        for function in &functions {
+            for instruction in &function.code {
+                match instruction.opcode {
+                    33 if functions[instruction.b].is_async
+                        || functions[instruction.b].captures != 0 =>
+                    {
+                        return Err(
+                            "ordinary CALL requires a synchronous function without captures".into(),
+                        )
+                    }
+                    41 if !functions[instruction.b].is_async
+                        || functions[instruction.b].captures != 0 =>
+                    {
+                        return Err("ASYNC_CALL requires an async function without captures".into())
+                    }
+                    36 if arguments(instruction.c, function.registers).unwrap().len()
+                        != functions[instruction.b].captures =>
+                    {
+                        return Err("closure capture count mismatch".into())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            constants,
+            states,
+            functions,
+            widgets,
+            bindings,
+            events,
+            startup,
+            hardware,
+            assets,
+            on_data,
+            callables,
+            native_imports,
+        })
+    }
+}
+
+type Registers = [u64; 4];
+
+fn verify_binding(function: &Function) -> Result<()> {
+    if function
+        .code
+        .iter()
+        .any(|instruction| matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54))
+    {
+        return Err("binding functions cannot STORE_STATE or use native instructions".into());
+    }
+    Ok(())
+}
+
+fn verify_binding_calls(functions: &[Function], bindings: &[Binding]) -> Result<()> {
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); functions.len()];
+    let mut impure = vec![false; functions.len()];
+    let mut queue = VecDeque::new();
+    for (id, function) in functions.iter().enumerate() {
+        impure[id] = verify_binding(function).is_err();
+        if impure[id] {
+            queue.push_back(id);
+        }
+        for instruction in &function.code {
+            if instruction.opcode == 33 {
+                callers[instruction.b].push(id);
+            }
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        for caller in &callers[id] {
+            if !impure[*caller] {
+                impure[*caller] = true;
+                queue.push_back(*caller);
+            }
+        }
+    }
+    if bindings.iter().any(|binding| impure[binding.function]) {
+        return Err(
+            "binding call graph cannot STORE_STATE, throw, log, or use native instructions".into(),
+        );
+    }
+    Ok(())
+}
+
+fn arguments(c: usize, registers: usize) -> Option<std::ops::Range<usize>> {
+    let base = c & 0xffff;
+    let count = c >> 16;
+    (count <= MAX_CALL_ARGUMENTS
+        && (count != 0 || base == 0)
+        && base <= registers
+        && count <= registers - base)
+        .then_some(base..base + count)
+}
+
+fn prepare_handlers(function: &mut Function) -> Result<()> {
+    let mut order: Vec<_> = (0..function.handlers.len()).collect();
+    order.sort_by_key(|id| {
+        (
+            function.handlers[*id].start,
+            std::cmp::Reverse(function.handlers[*id].end),
+        )
+    });
+    let mut stack: Vec<usize> = Vec::new();
+    for &id in &order {
+        let handler = &function.handlers[id];
+        if handler.start >= handler.end
+            || handler.end > function.code.len()
+            || handler.catch_pc >= function.code.len()
+            || (handler.start..handler.end).contains(&handler.catch_pc)
+            || handler.register >= function.registers
+        {
+            return Err("invalid exception handler range, target, or register".into());
+        }
+        while stack
+            .last()
+            .is_some_and(|parent| function.handlers[*parent].end <= handler.start)
+        {
+            stack.pop();
+        }
+        if let Some(&parent) = stack.last() {
+            let outer = &function.handlers[parent];
+            if handler.end > outer.end || (handler.start == outer.start && handler.end == outer.end)
+            {
+                return Err("exception handler ranges must be disjoint or properly nested".into());
+            }
+        }
+        stack.push(id);
+        if stack.len() > 32 {
+            return Err("exception handler nesting exceeds 32".into());
+        }
+    }
+    stack.clear();
+    let mut next = 0;
+    function.handler_at.fill(None);
+    for pc in 0..function.code.len() {
+        while stack
+            .last()
+            .is_some_and(|id| function.handlers[*id].end <= pc)
+        {
+            stack.pop();
+        }
+        while next < order.len() && function.handlers[order[next]].start == pc {
+            stack.push(order[next]);
+            next += 1;
+        }
+        function.handler_at[pc] = stack.last().copied();
+    }
+    Ok(())
+}
+
+fn writes(instruction: &Instruction) -> Option<usize> {
+    match instruction.opcode {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=54 => {
+            Some(instruction.a)
+        }
+        _ => None,
+    }
+}
+
+fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
+    match instruction.opcode {
+        2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 => [Some(instruction.a), None],
+        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 => [Some(instruction.b), None],
+        4..=11 | 31 => [Some(instruction.b), Some(instruction.c)],
+        37 if instruction.b == 65535 => [None, None],
+        37 | 38 | 40 | 42..=45 | 50..=52 => [Some(instruction.b), None],
+        39 => [Some(instruction.a), Some(instruction.b)],
+        46 => [Some(instruction.b), Some(instruction.c & 65535)],
+        47 => [Some(instruction.a), None],
+        _ => [None, None],
+    }
+}
+
+fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
+    let instruction = &function.code[pc];
+    let count = function.code.len();
+    match instruction.opcode {
+        14 => [Some(instruction.c), None],
+        15 => [Some(instruction.c), Some(pc + 1)],
+        16 => [None, None],
+        27 => [
+            function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
+            None,
+        ],
+        33 | 40 | 42 | 43 => [
+            Some(pc + 1),
+            function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
+        ],
+        _ => [Some((pc + 1).min(count)), None],
+    }
+}
+
+#[cfg(test)]
+fn verify_function(function: &Function, constants: usize, states: usize) -> Result<()> {
+    verify_function_with_hardware(function, constants, states, None, 1)
+}
+
+#[cfg(test)]
+fn verify_function_with_hardware(
+    function: &Function,
+    constants: usize,
+    states: usize,
+    hardware: Option<&Hardware>,
+    version: usize,
+) -> Result<()> {
+    verify_function_full(function, constants, states, hardware, version, 0, &[], &[])
+}
+
+fn verify_function_full(
+    function: &Function,
+    constants: usize,
+    states: usize,
+    hardware: Option<&Hardware>,
+    version: usize,
+    parameters: usize,
+    callables: &[Option<usize>],
+    imports: &[native::Import],
+) -> Result<()> {
+    let count = function.code.len();
+    for (pc, instruction) in function.code.iter().enumerate() {
+        let Instruction { opcode, a, b, c } = *instruction;
+        let valid = match opcode {
+            0 => a < function.registers && b < constants && c == 0,
+            1 | 2 => a < function.registers && b < states && c == 0,
+            3 | 12 | 13 | 17 => a < function.registers && b < function.registers && c == 0,
+            4..=11 => a < function.registers && b < function.registers && c < function.registers,
+            14 => a == 0 && b == 0 && c < count,
+            15 => a < function.registers && b == 0 && c < count,
+            16 => a < function.registers && b == 0 && c == 0,
+            18 => hardware.is_some() && a < function.registers && b == 0 && c == 0,
+            19 => {
+                a < function.registers
+                    && c == 0
+                    && hardware
+                        .and_then(|hardware| hardware.gpios.get(b))
+                        .is_some_and(|gpio| gpio.direction == 1)
+            }
+            20 => {
+                a < function.registers
+                    && c == 0
+                    && hardware.is_some_and(|hardware| b < hardware.gpios.len())
+            }
+            21 | 22 => {
+                a < function.registers
+                    && c == 0
+                    && hardware.is_some_and(|hardware| b < hardware.uarts.len())
+            }
+            23..=26 => version >= 4 && a < function.registers && b < function.registers && c == 0,
+            27 | 28 => version >= 4 && a < function.registers && b == 0 && c == 0,
+            29 => version >= 7 && a < function.registers && b == 0 && c == 0,
+            30 => version >= 7 && a < function.registers && b < function.registers && c == 0,
+            31 => {
+                version >= 7
+                    && a < function.registers
+                    && b < function.registers
+                    && c < function.registers
+            }
+            32 => version >= 7 && a < function.registers && b < function.registers && c <= 1,
+            33 => {
+                version >= 9
+                    && a < function.registers
+                    && arguments(c, function.registers).is_some_and(|arguments| {
+                        callables.get(b).copied().flatten() == Some(arguments.len())
+                    })
+            }
+            34 => {
+                version >= 9
+                    && a < function.registers
+                    && c == 0
+                    && hardware.is_some_and(|hardware| b < hardware.gpios.len())
+            }
+            35 => {
+                version >= 9
+                    && a < function.registers
+                    && arguments(c, function.registers).is_some_and(|arguments| {
+                        imports
+                            .get(b)
+                            .is_some_and(|import| import.arity() == arguments.len())
+                    })
+            }
+            36 => {
+                version >= 10
+                    && a < function.registers
+                    && arguments(c, function.registers).is_some()
+                    && callables.get(b).is_some_and(Option::is_some)
+            }
+            37 => {
+                version >= 10
+                    && a < function.registers
+                    && (b == 65535 || b < function.registers)
+                    && c == 0
+            }
+            38..=39 | 43..=45 | 50 | 52 => {
+                version >= 10 && a < function.registers && b < function.registers && c == 0
+            }
+            40 => {
+                version >= 10
+                    && a < function.registers
+                    && b < function.registers
+                    && arguments(c, function.registers).is_some()
+            }
+            41 => {
+                version >= 10
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len()))
+            }
+            42 => {
+                version >= 10
+                    && function.is_async
+                    && a < function.registers
+                    && b < function.registers
+                    && c == 0
+            }
+            46 => {
+                version >= 10
+                    && a < function.registers
+                    && b < function.registers
+                    && (c & 65535) < function.registers
+                    && (c >> 16) <= 1
+            }
+            47..=49 => version >= 10 && a < function.registers && b == 0 && c == 0,
+            51 => version >= 10 && a < function.registers && b < function.registers && c <= 11,
+            53 => {
+                version >= 10
+                    && a < function.registers
+                    && b == 0
+                    && arguments(c, function.registers).is_some_and(|v| (1..=7).contains(&v.len()))
+            }
+            54 => {
+                version >= 11
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|v| valid_buffer_operation(b, v.len()))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("invalid instruction in {} at {pc}", function.name));
+        }
+    }
+    // A monotone intersection analysis handles back edges and branch merges.
+    // None means unreachable, rather than an initialized or uninitialized set.
+    let mut inputs: Vec<Option<Registers>> = vec![None; count];
+    let mut initial = [0; 4];
+    for register in 0..parameters {
+        initial[register / 64] |= 1 << (register % 64);
+    }
+    inputs[0] = Some(initial);
+    let mut queue = VecDeque::from([0]);
+    let mut queued = vec![false; count];
+    queued[0] = true;
+    while let Some(pc) = queue.pop_front() {
+        queued[pc] = false;
+        let mut output = inputs[pc].expect("only reachable instructions are queued");
+        if let Some(register) = writes(&function.code[pc]) {
+            output[register / 64] |= 1 << (register % 64);
+        }
+        if function.code[pc].opcode == 27 {
+            if let Some(handler) = function.handler_at[pc] {
+                let register = function.handlers[handler].register;
+                output[register / 64] |= 1 << (register % 64);
+            }
+        }
+        for (edge, successor) in successors(function, pc).into_iter().enumerate() {
+            let Some(successor) = successor else {
+                continue;
+            };
+            if successor >= count {
+                return Err(format!("reachable fallthrough in {}", function.name));
+            }
+            // CALL may throw before writing its destination. Only the catch
+            // register is definitely initialized on that exceptional edge.
+            let edge_output = if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43) && edge == 1
+            {
+                let mut exceptional = inputs[pc].unwrap();
+                let handler = function.handler_at[pc].unwrap();
+                let register = function.handlers[handler].register;
+                exceptional[register / 64] |= 1 << (register % 64);
+                exceptional
+            } else {
+                output
+            };
+            let merged = if let Some(previous) = inputs[successor] {
+                std::array::from_fn(|i| previous[i] & edge_output[i])
+            } else {
+                edge_output
+            };
+            if inputs[successor] != Some(merged) {
+                inputs[successor] = Some(merged);
+                if !queued[successor] {
+                    queued[successor] = true;
+                    queue.push_back(successor);
+                }
+            }
+        }
+    }
+
+    for (pc, input) in inputs.iter().enumerate() {
+        if let Some(input) = input {
+            let instruction = &function.code[pc];
+            let call_arguments = if matches!(instruction.opcode, 33 | 35 | 36 | 40 | 41 | 53 | 54) {
+                arguments(instruction.c, function.registers).unwrap()
+            } else {
+                0..0
+            };
+            for register in reads(instruction)
+                .into_iter()
+                .flatten()
+                .chain(call_arguments)
+            {
+                if input[register / 64] & (1 << (register % 64)) == 0 {
+                    return Err(format!(
+                        "uninitialized register in {} at {pc}",
+                        function.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_bit(bits: &mut [u64], id: usize) {
+    bits[id / 64] |= 1 << (id % 64);
+}
+
+fn intersects(left: &[u64], right: &[u64]) -> bool {
+    left.iter().zip(right).any(|(a, b)| a & b != 0)
+}
+
+#[derive(Default)]
+struct Metrics {
+    instructions: u64,
+    bindings_evaluated: usize,
+}
+
+#[derive(Default)]
+struct SerialState {
+    rx: VecDeque<u8>,
+    tx: Vec<u8>,
+    committed: usize,
+}
+
+#[derive(Default)]
+struct NativeState {
+    system: system::SystemState,
+    asynchronous: async_state::Scheduler,
+    buffers: buffers::Registry,
+    platform: Option<platform::SharedHardware>,
+    gpio_pins: Vec<u16>,
+    external_states: native::ExternalState,
+    gpio_values: Vec<bool>,
+    gpio_handles: Vec<Rc<native::GpioHandle>>,
+    peripherals: peripherals::State,
+    logs: Vec<String>,
+    log_levels: Vec<&'static str>,
+    log_bytes: usize,
+    serial: Vec<SerialState>,
+    serial_ports: Vec<u8>,
+    serial_tx_bytes: usize,
+    serial_data: Option<Rc<[u8]>>,
+}
+
+impl NativeState {
+    fn retained_storage_bytes(&self) -> usize {
+        self.asynchronous.storage_bytes() + self.buffers.storage_bytes()
+    }
+}
+
+fn register(registers: &[Option<Value>], id: usize) -> Result<&Value> {
+    registers
+        .get(id)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| "uninitialized register".into())
+}
+
+#[derive(Debug)]
+enum ExecutionError {
+    Trap(String),
+    Thrown(Value),
+}
+
+impl From<String> for ExecutionError {
+    fn from(message: String) -> Self {
+        Self::Trap(message)
+    }
+}
+
+impl From<&str> for ExecutionError {
+    fn from(message: &str) -> Self {
+        Self::Trap(message.into())
+    }
+}
+
+#[derive(Debug)]
+struct ExecutionFailure {
+    error: ExecutionError,
+    function: String,
+    pc: usize,
+}
+
+#[derive(Debug)]
+struct Failure {
+    kind: &'static str,
+    name: &'static str,
+    message: String,
+    function: String,
+    pc: usize,
+    phase: &'static str,
+}
+
+impl Failure {
+    fn execution(failure: ExecutionFailure, phase: &'static str) -> Self {
+        let (kind, name, mut message) = match failure.error {
+            ExecutionError::Trap(message) => ("runtime", "RuntimeError", message),
+            ExecutionError::Thrown(Value::Error(error)) => {
+                ("exception", error.name, error.message.clone())
+            }
+            ExecutionError::Thrown(value) => ("exception", "ThrownValue", value.display()),
+        };
+        // Diagnostic storage is independent of the exhausted application quota.
+        if message.len() > MAX_STRING_BYTES {
+            let mut end = MAX_STRING_BYTES;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+        }
+        Self {
+            kind,
+            name,
+            message,
+            function: failure.function,
+            pc: failure.pc,
+            phase,
+        }
+    }
+}
+
+#[cfg(test)]
+fn execute(
+    function: &Function,
+    constants: &[Value],
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    execution::execute(
+        std::slice::from_ref(function),
+        0,
+        &[],
+        constants,
+        states,
+        changed,
+        budget,
+        metrics,
+        live_strings,
+        native,
+        None,
+    )
+}
+
+fn execute_entry(
+    package: &Package,
+    entry: usize,
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+    compiled: Option<&aot::CompiledProgram>,
+) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    execution::execute(
+        &package.functions,
+        entry,
+        &package.native_imports,
+        &package.constants,
+        states,
+        changed,
+        budget,
+        metrics,
+        live_strings,
+        native,
+        compiled,
+    )
+}
+
+/// One mounted application. Native resource ownership stays in the platform host.
+pub struct Runtime {
+    package: Package,
+    compiled: Option<aot::CompiledProgram>,
+    platform: Option<platform::SharedHardware>,
+    budget: u64,
+    control: ExecutionControl,
+    states: Vec<Value>,
+    widgets: Vec<Widget>,
+    dependencies: Vec<Vec<u64>>,
+    updates: Vec<(usize, Property, Value)>,
+    metrics: Metrics,
+    disposed: bool,
+    faulted: bool,
+    failure: Option<Failure>,
+    live_strings: usize,
+    native: NativeState,
+}
+
+impl Runtime {
+    pub fn asset_descriptors(&self) -> Vec<AssetDescriptor> {
+        self.package.asset_descriptors()
+    }
+    pub fn read_asset(&self, id: usize) -> Result<Vec<u8>> {
+        self.package.read_asset(id)
+    }
+    pub fn load_asset(&self, id: usize) -> Result<Vec<u8>> {
+        self.read_asset(id)
+    }
+    pub fn new(package: Package, budget: u64) -> Result<Self> {
+        Self::new_controlled(package, budget, ExecutionControl::default())
+    }
+
+    /// Construct and execute on an owned worker, with out-of-thread cancellation.
+    pub fn new_controlled(
+        package: Package,
+        budget: u64,
+        control: ExecutionControl,
+    ) -> Result<Self> {
+        Self::mount(package, budget, None, None, control)
+    }
+
+    /// Execute statically linked native functions for this verified package.
+    /// The unsafe CompiledProgram constructor establishes the native ABI contract.
+    pub fn new_aot(package: Package, budget: u64, compiled: aot::CompiledProgram) -> Result<Self> {
+        Self::new_aot_controlled(package, budget, compiled, ExecutionControl::default())
+    }
+
+    pub fn new_aot_controlled(
+        package: Package,
+        budget: u64,
+        compiled: aot::CompiledProgram,
+        control: ExecutionControl,
+    ) -> Result<Self> {
+        compiled.validate(&package)?;
+        Self::mount(package, budget, Some(compiled), None, control)
+    }
+
+    /// Mount a package with physical hardware. Simulator mounts use `new`/`new_aot`.
+    pub fn new_platform(
+        package: Package,
+        budget: u64,
+        compiled: Option<aot::CompiledProgram>,
+        hardware: Box<dyn platform::PlatformHardware>,
+    ) -> Result<Self> {
+        Self::new_platform_controlled(
+            package,
+            budget,
+            compiled,
+            hardware,
+            ExecutionControl::default(),
+        )
+    }
+
+    pub fn new_platform_controlled(
+        package: Package,
+        budget: u64,
+        compiled: Option<aot::CompiledProgram>,
+        hardware: Box<dyn platform::PlatformHardware>,
+        control: ExecutionControl,
+    ) -> Result<Self> {
+        if let Some(program) = &compiled {
+            program.validate(&package)?;
+        }
+        if package.hardware.is_none() {
+            return Err("physical execution requires an explicit hardware profile".into());
+        }
+        Self::mount(
+            package,
+            budget,
+            compiled,
+            Some(Rc::new(std::cell::RefCell::new(hardware))),
+            control,
+        )
+    }
+
+    fn mount(
+        package: Package,
+        budget: u64,
+        compiled: Option<aot::CompiledProgram>,
+        platform: Option<platform::SharedHardware>,
+        control: ExecutionControl,
+    ) -> Result<Self> {
+        let mut runtime = Self {
+            package,
+            compiled,
+            platform,
+            budget,
+            control,
+            states: Vec::new(),
+            widgets: Vec::new(),
+            dependencies: Vec::new(),
+            updates: Vec::new(),
+            metrics: Metrics::default(),
+            disposed: true,
+            faulted: false,
+            failure: None,
+            live_strings: 0,
+            native: NativeState::default(),
+        };
+        runtime.reset();
+        Ok(runtime)
+    }
+
+    /// Replace the cancellation generation only on the execution owner while
+    /// idle, immediately before reset. The previous watchdog is disposed first.
+    pub fn set_execution_control(&mut self, control: ExecutionControl) {
+        self.release();
+        self.control = control.clone();
+        self.native.system = system::SystemState::with_control(control);
+    }
+
+    /// Poll between commands so an armed watchdog also expires while idle.
+    /// Returns true only when this call transitions the application to a fault.
+    pub fn poll_system(&mut self) -> bool {
+        if !self.disposed && !self.faulted {
+            if let Some(error) = self.control.failure() {
+                self.platform_failure(error.into(), "system");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Run ready timer callbacks and promise continuations on the VM owner thread.
+    pub fn poll_events(&mut self) -> bool {
+        if self.poll_system() {
+            return true;
+        }
+        if self.disposed || self.faulted {
+            return false;
+        }
+        if self.poll_gpio() {
+            return true;
+        }
+        if !self.native.asynchronous.ready() {
+            if let Some(value) = self.native.asynchronous.rejected() {
+                self.clear_command();
+                self.fail(Failure::execution(
+                    ExecutionFailure {
+                        error: ExecutionError::Thrown(value),
+                        function: "<promise>".into(),
+                        pc: 0,
+                    },
+                    "async",
+                ));
+                return true;
+            }
+            return false;
+        }
+        self.clear_command();
+        let mut changed = vec![0; self.states.len().div_ceil(64)];
+        let result = execution::poll(
+            &self.package,
+            &mut self.states,
+            &mut changed,
+            self.budget,
+            &mut self.metrics,
+            &mut self.live_strings,
+            &mut self.native,
+            self.compiled.as_ref(),
+        );
+        if let Err(error) = result {
+            self.fail(Failure::execution(error, "async"));
+        } else if let Err(error) = self.flush(Some(&changed)) {
+            self.fail(Failure::execution(error, "binding"));
+        } else if let Err(error) = self.commit_platform_serial() {
+            self.platform_failure(error, "async");
+        }
+        true
+    }
+    /// An unresolved promise alone does not keep a host alive.
+    pub fn has_pending_events(&self) -> bool {
+        !self.disposed
+            && !self.faulted
+            && (self.native.asynchronous.pending() || self.native.peripherals.pending())
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// Instruction accounting for the most recent command (including bindings).
+    pub fn instruction_count(&self) -> u64 {
+        self.metrics.instructions
+    }
+
+    /// Run a repeatable workload without including JSON serialization in timings.
+    /// Uses the same command boundaries, resource cleanup, and budget as the
+    /// interactive protocol. Only reset and click are benchmark operations.
+    pub fn benchmark_command(&mut self, command: &str) -> Result<()> {
+        let mut parts = command.split_whitespace();
+        let verb = parts.next();
+        let argument = parts.next();
+        if parts.next().is_some() {
+            return Err("benchmark command must be reset or click ID".into());
+        }
+        let click = match (verb, argument) {
+            (Some("reset"), None) => None,
+            (Some("click"), Some(id))
+                if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Some(id.parse::<usize>().map_err(|_| "invalid widget ID")?)
+            }
+            _ => return Err("benchmark command must be reset or click ID".into()),
+        };
+        self.clear_command();
+        if let Some(id) = click {
+            self.click(id)?;
+        } else {
+            self.reset();
+        }
+        if self.faulted {
+            return Err(self
+                .failure
+                .as_ref()
+                .map_or("application faulted", |failure| failure.message.as_str())
+                .into());
+        }
+        Ok(())
+    }
+
+    fn clear_command(&mut self) {
+        self.metrics = Metrics::default();
+        self.live_strings -= self
+            .updates
+            .iter()
+            .map(|(_, _, value)| value.string_bytes())
+            .sum::<usize>();
+        self.updates.clear();
+        self.live_strings -= self.native.log_bytes;
+        self.native.logs.clear();
+        self.native.log_levels.clear();
+        self.native.log_bytes = 0;
+        for serial in &mut self.native.serial {
+            serial.tx.clear();
+            serial.committed = 0;
+        }
+        self.native.serial_tx_bytes = 0;
+        self.native.serial_data = None;
+    }
+
+    fn release(&mut self) {
+        let platform = self.native.platform.take();
+        self.states.clear();
+        self.widgets.clear();
+        self.dependencies.clear();
+        self.updates.clear();
+        self.disposed = true;
+        self.live_strings = 0;
+        self.native = NativeState::default();
+        if let Some(platform) = platform {
+            platform.borrow_mut().shutdown();
+        }
+    }
+
+    fn fail(&mut self, failure: Failure) {
+        let logs = std::mem::take(&mut self.native.logs);
+        let log_levels = std::mem::take(&mut self.native.log_levels);
+        let log_bytes = self.native.log_bytes;
+        self.release();
+        self.faulted = true;
+        self.failure = Some(failure);
+        self.native.logs = logs;
+        self.native.log_levels = log_levels;
+        self.native.log_bytes = log_bytes;
+        self.live_strings = log_bytes;
+    }
+
+    fn reset(&mut self) {
+        self.release();
+        self.control.clear_watchdog();
+        self.native.system = system::SystemState::with_control(self.control.clone());
+        self.clear_command();
+        self.faulted = false;
+        self.failure = None;
+        self.states = self
+            .package
+            .states
+            .iter()
+            .map(|state| state.initial.clone())
+            .collect();
+        self.widgets = self.package.widgets.clone();
+        self.live_strings = self.states.iter().map(Value::string_bytes).sum::<usize>()
+            + self
+                .widgets
+                .iter()
+                .map(|widget| widget.text.len() + widget.style.len())
+                .sum::<usize>();
+        if self.live_strings > MAX_STRING_STORAGE_BYTES {
+            self.fail(Failure::execution(
+                ExecutionFailure {
+                    error: "live string storage exceeds 4 MiB".into(),
+                    function: "<mount>".into(),
+                    pc: 0,
+                },
+                "startup",
+            ));
+            return;
+        }
+        self.dependencies =
+            vec![vec![0; self.states.len().div_ceil(64)]; self.package.bindings.len()];
+        self.disposed = false;
+        if let Some(hardware) = &self.package.hardware {
+            self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
+            self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
+            self.native.gpio_handles = native::gpio_handles(hardware);
+            self.native.peripherals = peripherals::State::configure(hardware);
+            self.native.serial = hardware
+                .uarts
+                .iter()
+                .map(|_| SerialState::default())
+                .collect();
+            self.native.serial_ports = hardware.uarts.iter().map(|uart| uart.port).collect();
+            if let Some(platform) = &self.platform {
+                self.native.platform = Some(platform.clone());
+                let configured = platform.borrow_mut().configure(hardware);
+                if let Err(error) = configured {
+                    self.platform_failure(error, "startup");
+                    return;
+                }
+                self.native.peripherals.physical_events();
+                for irq in &hardware.interrupts {
+                    let level = platform
+                        .borrow_mut()
+                        .gpio_read(hardware.gpios[irq.gpio].pin as u16);
+                    match level {
+                        Ok(level) => self.native.gpio_values[irq.gpio] = level,
+                        Err(error) => {
+                            self.platform_failure(error, "startup");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(startup) = self.package.startup {
+            let mut changed = vec![0; self.states.len().div_ceil(64)];
+            if let Err(error) = execute_entry(
+                &self.package,
+                startup,
+                &mut self.states,
+                &mut changed,
+                self.budget,
+                &mut self.metrics,
+                &mut self.live_strings,
+                &mut self.native,
+                self.compiled.as_ref(),
+            ) {
+                self.fail(Failure::execution(error, "startup"));
+                return;
+            }
+        }
+        if let Err(error) = self.flush(None) {
+            self.fail(Failure::execution(error, "binding"));
+        } else if let Err(error) = self.commit_platform_serial() {
+            self.platform_failure(error, "startup");
+        }
+    }
+
+    fn platform_failure(&mut self, message: String, phase: &'static str) {
+        self.fail(Failure::execution(
+            ExecutionFailure {
+                error: ExecutionError::Trap(message),
+                function: "<platform>".into(),
+                pc: 0,
+            },
+            phase,
+        ));
+    }
+
+    fn commit_platform_serial(&mut self) -> Result<()> {
+        self.native.commit_serial()
+    }
+
+    fn flush(&mut self, changed: Option<&[u64]>) -> std::result::Result<(), ExecutionFailure> {
+        for (id, binding) in self.package.bindings.iter().enumerate() {
+            if changed.is_some_and(|changed| !intersects(&self.dependencies[id], changed)) {
+                continue;
+            }
+            self.metrics.bindings_evaluated += 1;
+            let mut unused_changes = vec![0; self.states.len().div_ceil(64)];
+            let (value, dependencies, return_pc) = execute_entry(
+                &self.package,
+                binding.function,
+                &mut self.states,
+                &mut unused_changes,
+                self.budget,
+                &mut self.metrics,
+                &mut self.live_strings,
+                &mut self.native,
+                self.compiled.as_ref(),
+            )?;
+            self.dependencies[id] = dependencies;
+            let binding_failure = |message: &str| ExecutionFailure {
+                error: message.into(),
+                function: self.package.functions[binding.function].name.clone(),
+                pc: return_pc,
+            };
+            match binding.property {
+                Property::Text => {
+                    let text = value.display();
+                    if changed.is_none() || self.widgets[binding.widget].text != text {
+                        let next = self.live_strings - self.widgets[binding.widget].text.len()
+                            + text.len() * 2;
+                        if next > MAX_STRING_STORAGE_BYTES {
+                            return Err(binding_failure("live string storage exceeds 4 MiB"));
+                        }
+                        self.widgets[binding.widget].text = text.clone();
+                        self.updates
+                            .push((binding.widget, Property::Text, Value::String(text)));
+                        self.live_strings = next;
+                    }
+                }
+                Property::Visible => {
+                    let Value::Bool(visible) = value else {
+                        return Err(binding_failure("visible binding must return a boolean"));
+                    };
+                    let previous = self.widgets[binding.widget].visible;
+                    if changed.is_none() || previous != Some(visible) {
+                        self.widgets[binding.widget].visible = Some(visible);
+                        self.updates.push((
+                            binding.widget,
+                            Property::Visible,
+                            Value::Bool(visible),
+                        ));
+                    }
+                }
+                Property::Value => {
+                    let Value::Number(value) = value else {
+                        return Err(binding_failure(
+                            "Progress value binding must return a finite number from 0 to 100",
+                        ));
+                    };
+                    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+                        return Err(binding_failure(
+                            "Progress value binding must return a finite number from 0 to 100",
+                        ));
+                    }
+                    let progress = self.widgets[binding.widget]
+                        .progress
+                        .as_mut()
+                        .expect("verified Progress descriptor");
+                    if changed.is_none() || progress.value != value {
+                        progress.value = value;
+                        self.updates
+                            .push((binding.widget, Property::Value, Value::Number(value)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn click(&mut self, widget: usize) -> Result<()> {
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        let function = self
+            .package
+            .events
+            .get(widget)
+            .copied()
+            .flatten()
+            .ok_or("widget has no click handler")?;
+        let mut ancestor = self.widgets[widget].parent;
+        while let Some(id) = ancestor {
+            if self.widgets[id].visible == Some(false) {
+                return Err("widget is hidden by an ancestor View".into());
+            }
+            ancestor = self.widgets[id].parent;
+        }
+        self.event(function, "click");
+        Ok(())
+    }
+
+    // All external application callbacks share this execution/flush boundary.
+    // No native output is exposed to the host until both have completed.
+    fn event(&mut self, function: usize, phase: &'static str) {
+        let mut changed = vec![0; self.states.len().div_ceil(64)];
+        let result = execute_entry(
+            &self.package,
+            function,
+            &mut self.states,
+            &mut changed,
+            self.budget,
+            &mut self.metrics,
+            &mut self.live_strings,
+            &mut self.native,
+            self.compiled.as_ref(),
+        );
+        // A delivered chunk exists only for this synchronous callback. Bindings
+        // cannot observe it, and faults/reset/disposal release the same context.
+        self.native.serial_data = None;
+        if let Err(error) = result {
+            self.fail(Failure::execution(error, phase));
+        } else if let Err(error) = self.flush(Some(&changed)) {
+            self.fail(Failure::execution(error, "binding"));
+        } else if let Err(error) = self.commit_platform_serial() {
+            self.platform_failure(error, phase);
+        }
+    }
+
+    fn set_input(&mut self, pin: usize, value: bool) -> Result<()> {
+        if self.platform.is_some() {
+            return Err("physical GPIO inputs must be driven by the connected hardware".into());
+        }
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        let hardware = self
+            .package
+            .hardware
+            .as_ref()
+            .ok_or("application has no GPIO resources")?;
+        let id = hardware
+            .gpios
+            .iter()
+            .position(|gpio| gpio.pin == pin && gpio.direction == 0)
+            .ok_or("pin is not a declared input GPIO")?;
+        let old = self.native.gpio_values[id];
+        self.native.gpio_values[id] = value;
+        let timestamp_us = self.native.monotonic_us()? as u64;
+        if let Err(error) = self.native.peripherals.enqueue(
+            id,
+            old,
+            peripherals::GpioEvent {
+                pin: pin as u16,
+                level: value,
+                timestamp_us,
+            },
+        ) {
+            self.platform_failure(error, "gpio");
+            return Ok(());
+        }
+        self.deliver_gpio();
+        Ok(())
+    }
+
+    fn serial_input(&mut self, port: usize, hex: &str) -> Result<()> {
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        let (id, handler) = self
+            .package
+            .hardware
+            .as_ref()
+            .and_then(|hardware| {
+                hardware.uarts.iter().enumerate().find_map(|(id, uart)| {
+                    (usize::from(uart.port) == port).then_some((id, uart.on_readable))
+                })
+            })
+            .ok_or("port is not a declared UART")?;
+        if hex.is_empty()
+            || hex.len() > MAX_SERIAL_CHUNK_BYTES * 2
+            || hex.len() % 2 != 0
+            || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("serial input requires 1..256 bytes of even-length hexadecimal".into());
+        }
+        let on_data = self
+            .package
+            .on_data
+            .as_ref()
+            .and_then(|callbacks| callbacks[id]);
+        let serial = &mut self.native.serial[id];
+        if on_data.is_none() && hex.len() / 2 > MAX_SERIAL_RX_BYTES - serial.rx.len() {
+            return Err("UART RX FIFO exceeds 4096 bytes".into());
+        }
+        // Validate the entire chunk and its capacity before changing the FIFO.
+        let nibble = |byte: u8| match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => byte - b'A' + 10,
+        };
+        let bytes = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]));
+        if let Some(function) = on_data {
+            self.native.serial_data = Some(bytes.collect::<Vec<_>>().into());
+            self.event(function, "serial");
+        } else {
+            serial.rx.extend(bytes);
+        }
+        if on_data.is_none() {
+            if let Some(function) = handler {
+                self.event(function, "serial");
+            }
+        }
+        Ok(())
+    }
+
+    /// Initial snapshot includes mount updates; the `snapshot` command clears
+    /// command metrics and updates before producing its reply.
+    pub fn snapshot_json(&self) -> Result<String> {
+        let mut output = String::from("{\"type\":\"snapshot\",\"states\":[");
+        for (id, value) in self.states.iter().enumerate() {
+            if id != 0 {
+                output.push(',');
+            }
+            let _ = write!(output, "{{\"id\":{id},\"name\":");
+            json_string(&mut output, &self.package.states[id].name);
+            output.push_str(",\"value\":");
+            value.json(&mut output);
+            output.push('}');
+        }
+        output.push_str("],\"widgets\":[");
+        for (id, widget) in self.widgets.iter().enumerate() {
+            if id != 0 {
+                output.push(',');
+            }
+            let _ = write!(
+                output,
+                "{{\"id\":{id},\"kind\":\"{}\",\"parent\":",
+                ["View", "Text", "Button", "Image", "Progress"][widget.kind as usize]
+            );
+            if let Some(parent) = widget.parent {
+                let _ = write!(output, "{parent}");
+            } else {
+                output.push_str("null");
+            }
+            output.push_str(",\"text\":");
+            json_string(&mut output, &widget.text);
+            output.push_str(",\"style\":");
+            json_string(&mut output, &widget.style);
+            if let Some(visible) = widget.visible {
+                let _ = write!(output, ",\"visible\":{visible}");
+            }
+            if let Some(progress) = &widget.progress {
+                let _ = write!(
+                    output,
+                    ",\"value\":{},\"variant\":\"{}\"",
+                    progress.value,
+                    ["bar", "ring"][progress.variant as usize]
+                );
+            }
+            if let Some(image) = self.package.assets.images.get(id).and_then(Option::as_ref) {
+                let _ = write!(
+                    output,
+                    ",\"asset\":{},\"fit\":\"{}\"",
+                    image.asset,
+                    ["contain", "cover", "stretch"][image.fit as usize]
+                );
+            }
+            output.push('}');
+        }
+        output.push_str("],\"updates\":[");
+        for (index, (id, property, value)) in self.updates.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            let _ = write!(
+                output,
+                "{{\"id\":{id},\"property\":\"{}\",\"value\":",
+                property.name()
+            );
+            value.json(&mut output);
+            output.push('}');
+        }
+        let subscriptions: u32 = self
+            .dependencies
+            .iter()
+            .flatten()
+            .map(|word| word.count_ones())
+            .sum();
+        let _ = write!(output, "],\"metrics\":{{\"instructions\":{},\"bindingsEvaluated\":{},\"subscriptions\":{},\"widgetCount\":{}}},\"disposed\":{}",
+            self.metrics.instructions, self.metrics.bindings_evaluated, subscriptions, self.widgets.len(), self.disposed);
+        output.push_str(",\"application\":");
+        if let Some(hardware) = &self.package.hardware {
+            hardware.json(&mut output, self.package.on_data.as_deref());
+        } else {
+            output.push_str("null");
+        }
+        output.push_str(",\"gpio\":[");
+        if let Some(hardware) = &self.package.hardware {
+            for (id, value) in self.native.gpio_values.iter().enumerate() {
+                if id != 0 {
+                    output.push(',');
+                }
+                let gpio = &hardware.gpios[id];
+                let _ = write!(
+                    output,
+                    "{{\"id\":{id},\"pin\":{},\"direction\":\"{}\",\"value\":{value}}}",
+                    gpio.pin,
+                    if gpio.direction == 0 {
+                        "input"
+                    } else {
+                        "output"
+                    }
+                );
+            }
+        }
+        output.push_str("],\"logs\":[");
+        for (index, message) in self.native.logs.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            json_string(&mut output, message);
+        }
+        output.push_str("],\"logLevels\":[");
+        for (index, level) in self.native.log_levels.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            json_string(&mut output, level);
+        }
+        output.push_str("],\"serial\":[");
+        if let Some(hardware) = &self.package.hardware {
+            for (id, serial) in self.native.serial.iter().enumerate() {
+                if id != 0 {
+                    output.push(',');
+                }
+                let _ = write!(
+                    output,
+                    "{{\"id\":{id},\"port\":{},\"rxPending\":{}}}",
+                    hardware.uarts[id].port,
+                    serial.rx.len()
+                );
+            }
+        }
+        output.push_str("],\"serialTx\":[");
+        if let Some(hardware) = &self.package.hardware {
+            let mut first = true;
+            for (id, serial) in self.native.serial.iter().enumerate() {
+                if serial.tx.is_empty() {
+                    continue;
+                }
+                if !first {
+                    output.push(',');
+                }
+                first = false;
+                let _ = write!(output, "{{\"port\":{},\"data\":\"", hardware.uarts[id].port);
+                for byte in &serial.tx {
+                    let _ = write!(output, "{byte:02x}");
+                }
+                output.push_str("\"}");
+            }
+        }
+        let _ = write!(output, "],\"faulted\":{},\"failure\":", self.faulted);
+        if let Some(failure) = &self.failure {
+            output.push_str("{\"kind\":");
+            json_string(&mut output, failure.kind);
+            output.push_str(",\"name\":");
+            json_string(&mut output, failure.name);
+            output.push_str(",\"message\":");
+            json_string(&mut output, &failure.message);
+            output.push_str(",\"function\":");
+            json_string(&mut output, &failure.function);
+            let _ = write!(output, ",\"pc\":{},\"phase\":", failure.pc);
+            json_string(&mut output, failure.phase);
+            output.push('}');
+        } else {
+            output.push_str("null");
+        }
+        self.native.peripherals.json(&mut output);
+        output.push_str(",\"assets\":");
+        self.package.assets.json(&mut output);
+        output.push('}');
+        Ok(output)
+    }
+
+    /// None means quit. All other inputs produce exactly one JSON reply.
+    pub fn command(&mut self, command: &str) -> Option<String> {
+        self.poll_system();
+        if command.trim() == "assets" {
+            return Some(self.package.assets_json());
+        }
+        if let Some(id) = command
+            .trim()
+            .strip_prefix("asset")
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace))
+        {
+            let id = id.trim();
+            let parsed = (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| id.parse::<usize>().ok())
+                .flatten();
+            return Some(match parsed {
+                Some(id) => self
+                    .package
+                    .assets
+                    .data_json(Some(id))
+                    .unwrap_or_else(|error| error_json(&error)),
+                None => error_json("invalid asset ID"),
+            });
+        }
+        self.clear_command();
+        let mut parts = command.split_whitespace();
+        let verb = parts.next().unwrap_or("");
+        let first = parts.next();
+        let extra = parts.next();
+        let result = if parts.next().is_some() {
+            Err("invalid command".into())
+        } else {
+            match (verb, first, extra) {
+                ("quit", None, None) => return None,
+                ("snapshot", None, None) => Ok(()),
+                ("reset", None, None) => {
+                    self.reset();
+                    Ok(())
+                }
+                ("dispose", None, None) => {
+                    self.release();
+                    self.faulted = false;
+                    self.failure = None;
+                    Ok(())
+                }
+                ("click", Some(id), None)
+                    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    match id.parse::<usize>() {
+                        Ok(id) => self.click(id),
+                        Err(_) => Err("invalid widget ID".into()),
+                    }
+                }
+                ("gpio", Some(pin), Some(value))
+                    if !pin.is_empty()
+                        && pin.bytes().all(|byte| byte.is_ascii_digit())
+                        && matches!(value, "0" | "1") =>
+                {
+                    match pin.parse::<usize>() {
+                        Ok(pin) => self.set_input(pin, value == "1"),
+                        Err(_) => Err("invalid GPIO pin".into()),
+                    }
+                }
+                ("adc" | "pcnt" | "wire", Some(pin), Some(value))
+                    if pin.bytes().all(|b| b.is_ascii_digit())
+                        && value.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    match (pin.parse::<usize>(), value.parse::<usize>()) {
+                        (Ok(pin), Ok(value)) => self.peripheral_command(verb, pin, Some(value)),
+                        _ => Err("invalid peripheral value".into()),
+                    }
+                }
+                ("unwire", Some(pin), None) => match pin.parse::<usize>() {
+                    Ok(pin) => self.peripheral_command(verb, pin, None),
+                    _ => Err("invalid peripheral pin".into()),
+                },
+                ("serial", Some(port), Some(hex))
+                    if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    match port.parse::<usize>() {
+                        Ok(port) => self.serial_input(port, hex),
+                        Err(_) => Err("invalid UART port".into()),
+                    }
+                }
+                _ => Err("invalid command".into()),
+            }
+        };
+        Some(match result.and_then(|_| self.snapshot_json()) {
+            Ok(snapshot) => snapshot,
+            Err(error) => error_json(&error),
+        })
+    }
+}
+
+fn json_string(output: &mut String, value: &str) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{08}' => output.push_str("\\b"),
+            '\u{0c}' => output.push_str("\\f"),
+            value if value < '\u{20}' => {
+                let _ = write!(output, "\\u{:04x}", value as u32);
+            }
+            value => output.push(value),
+        }
+    }
+    output.push('"');
+}
+
+impl Drop for NativeState {
+    fn drop(&mut self) {
+        // Library destructors may still need the physical driver. Release their
+        // state before shutting down the application's hardware resources.
+        drop(std::mem::take(&mut self.external_states));
+        if let Some(platform) = self.platform.take() {
+            platform.borrow_mut().shutdown();
+        }
+    }
+}
+
+pub fn error_json(message: &str) -> String {
+    let mut output = String::from("{\"type\":\"error\",\"message\":");
+    json_string(&mut output, message);
+    output.push('}');
+    output
+}
+
+// Styles are opaque to the VM, but the package promises syntactically valid JSON
+// objects. This bounded recognizer does not evaluate or interpret their values.
+fn valid_style_json(text: &str) -> bool {
+    struct Json<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl Json<'_> {
+        fn whitespace(&mut self) {
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                self.pos += 1;
+            }
+        }
+        fn take(&mut self, byte: u8) -> bool {
+            self.whitespace();
+            if self.bytes.get(self.pos) == Some(&byte) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn string(&mut self) -> bool {
+            if !self.take(b'"') {
+                return false;
+            }
+            while let Some(&byte) = self.bytes.get(self.pos) {
+                self.pos += 1;
+                match byte {
+                    b'"' => return true,
+                    0..=31 => return false,
+                    b'\\' => {
+                        let Some(&escaped) = self.bytes.get(self.pos) else {
+                            return false;
+                        };
+                        self.pos += 1;
+                        if escaped == b'u' {
+                            for _ in 0..4 {
+                                if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit) {
+                                    return false;
+                                }
+                                self.pos += 1;
+                            }
+                        } else if !matches!(
+                            escaped,
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                        ) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn number(&mut self) -> bool {
+            if self.bytes.get(self.pos) == Some(&b'-') {
+                self.pos += 1;
+            }
+            match self.bytes.get(self.pos) {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.bytes.get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                let start = self.pos;
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return false;
+                }
+            }
+            if self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+            {
+                self.pos += 1;
+                if self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+                {
+                    self.pos += 1;
+                }
+                let start = self.pos;
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return false;
+                }
+            }
+            true
+        }
+        fn value(&mut self, depth: usize) -> bool {
+            if depth > 32 {
+                return false;
+            }
+            self.whitespace();
+            match self.bytes.get(self.pos).copied() {
+                Some(b'"') => self.string(),
+                Some(b'{') => self.object(depth + 1),
+                Some(b'[') => {
+                    self.pos += 1;
+                    if self.take(b']') {
+                        return true;
+                    }
+                    loop {
+                        if !self.value(depth + 1) {
+                            return false;
+                        }
+                        if self.take(b']') {
+                            return true;
+                        }
+                        if !self.take(b',') {
+                            return false;
+                        }
+                    }
+                }
+                Some(b't' | b'f' | b'n') => {
+                    let literal: &[u8] = match self.bytes[self.pos] {
+                        b't' => b"true",
+                        b'f' => b"false",
+                        _ => b"null",
+                    };
+                    if self.bytes[self.pos..].starts_with(literal) {
+                        self.pos += literal.len();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(b'-' | b'0'..=b'9') => self.number(),
+                _ => false,
+            }
+        }
+        fn object(&mut self, depth: usize) -> bool {
+            if depth > 32 || !self.take(b'{') {
+                return false;
+            }
+            if self.take(b'}') {
+                return true;
+            }
+            loop {
+                if !self.string() || !self.take(b':') || !self.value(depth) {
+                    return false;
+                }
+                if self.take(b'}') {
+                    return true;
+                }
+                if !self.take(b',') {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut parser = Json {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let valid = parser.object(1);
+    parser.whitespace();
+    valid && parser.pos == parser.bytes.len()
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod tests_v2;
+
+#[cfg(test)]
+mod tests_v3;
+
+#[cfg(test)]
+mod tests_v4;
+
+#[cfg(test)]
+mod tests_v5;
+
+#[cfg(test)]
+mod tests_v6;
+
+#[cfg(test)]
+mod tests_v7;
+
+#[cfg(test)]
+mod tests_finally;
+
+#[cfg(test)]
+mod tests_v8;
+
+#[cfg(test)]
+mod tests_v9;
+
+#[cfg(test)]
+mod tests_aot;
+
+#[cfg(test)]
+mod tests_platform;

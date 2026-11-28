@@ -1,0 +1,1391 @@
+// uVM bounded byte storage and JavaScript binary views. Project license not selected.
+use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
+use std::cell::{Ref, RefCell};
+use std::rc::{Rc, Weak};
+
+pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_BACKINGS: usize = 256;
+const MAX_VIEWS: usize = 1024;
+const WIDTHS: [usize; 11] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1];
+
+pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
+    const ARITIES: [usize; 31] = [
+        1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2, 2,
+    ];
+    if operation == 18 {
+        (1..=32).contains(&arguments)
+    } else {
+        ARITIES
+            .get(operation)
+            .is_some_and(|arity| *arity == arguments)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Backing {
+    pub bytes: RefCell<Vec<u8>>,
+    length: usize,
+}
+#[derive(Debug)]
+pub(super) struct View {
+    pub backing: Rc<Backing>,
+    pub kind: usize,
+    pub offset: usize,
+    pub length: usize,
+}
+impl View {
+    fn width(&self) -> usize {
+        WIDTHS[self.kind]
+    }
+    fn byte_length(&self) -> usize {
+        self.length * self.width()
+    }
+    pub fn display(&self) -> String {
+        if self.kind == 10 {
+            use std::fmt::Write;
+            let data = self.backing.bytes.borrow();
+            let mut text = "<Buffer".to_string();
+            for byte in data[self.offset..self.offset + self.byte_length()]
+                .iter()
+                .take(50)
+            {
+                let _ = write!(text, " {byte:02x}");
+            }
+            if self.length > 50 {
+                text.push_str(" ...");
+            }
+            text.push('>');
+            text
+        } else {
+            format!(
+                "<{} byteLength={}>",
+                [
+                    "Int8Array",
+                    "Uint8Array",
+                    "Uint8ClampedArray",
+                    "Int16Array",
+                    "Uint16Array",
+                    "Int32Array",
+                    "Uint32Array",
+                    "Float32Array",
+                    "Float64Array",
+                    "DataView"
+                ][self.kind],
+                self.byte_length()
+            )
+        }
+    }
+}
+
+// Native calls retain a read borrow for their entire synchronous duration. No
+// native code may retain these pointers, mutate them, or reenter application code.
+pub(super) enum Bytes<'a> {
+    Fixed(&'a [u8]),
+    Shared(Ref<'a, Vec<u8>>, usize, usize),
+}
+impl AsRef<[u8]> for Bytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Fixed(v) => v,
+            Self::Shared(v, start, len) => &v[*start..*start + *len],
+        }
+    }
+}
+pub(super) fn bytes(value: &Value) -> Result<Bytes<'_>> {
+    match value {
+        Value::Buffer(v) => Ok(Bytes::Fixed(v)),
+        Value::ArrayBuffer(v) => Ok(Bytes::Shared(v.bytes.borrow(), 0, v.length)),
+        Value::ByteView(v) => Ok(Bytes::Shared(
+            v.backing.bytes.borrow(),
+            v.offset,
+            v.byte_length(),
+        )),
+        _ => Err("expected a buffer or binary view".into()),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Registry {
+    backings: Vec<Weak<Backing>>,
+    views: Vec<Weak<View>>,
+}
+impl Registry {
+    fn scratch(&self, size: usize, other: usize) -> Result<()> {
+        if size > MAX_BUFFER_BYTES
+            || other
+                .saturating_add(self.storage_bytes())
+                .saturating_add(size)
+                > MAX_STRING_STORAGE_BYTES
+        {
+            Err("buffer scratch exceeds live value storage limit (4 MiB)".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn storage_bytes(&self) -> usize {
+        self.backings
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|b| b.length)
+            .sum()
+    }
+    fn allocate(&mut self, length: usize, other_bytes: usize) -> Result<Rc<Backing>> {
+        self.backings.retain(|b| b.strong_count() > 0);
+        if length > MAX_BUFFER_BYTES {
+            return Err("buffer allocation exceeds 1 MiB".into());
+        }
+        if self.backings.len() >= MAX_BACKINGS {
+            return Err("live buffer allocation limit exceeded (256)".into());
+        }
+        if other_bytes
+            .saturating_add(self.storage_bytes())
+            .saturating_add(length)
+            > MAX_STRING_STORAGE_BYTES
+        {
+            return Err("live value storage exceeds 4 MiB".into());
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| "buffer allocation failed")?;
+        bytes.resize(length, 0);
+        let backing = Rc::new(Backing {
+            bytes: RefCell::new(bytes),
+            length,
+        });
+        self.backings.push(Rc::downgrade(&backing));
+        Ok(backing)
+    }
+    fn view(
+        &mut self,
+        backing: Rc<Backing>,
+        kind: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<Value> {
+        let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
+        let size = length
+            .checked_mul(width)
+            .ok_or("binary view length overflow")?;
+        if offset % width != 0 || offset > backing.length || size > backing.length - offset {
+            return Err("binary view offset or length is out of bounds or unaligned".into());
+        }
+        self.views.retain(|v| v.strong_count() > 0);
+        if self.views.len() >= MAX_VIEWS {
+            return Err("live binary view limit exceeded (1024)".into());
+        }
+        let view = Rc::new(View {
+            backing,
+            kind,
+            offset,
+            length,
+        });
+        self.views.push(Rc::downgrade(&view));
+        Ok(Value::ByteView(view))
+    }
+    fn owned(&mut self, kind: usize, length: usize, other: usize) -> Result<Value> {
+        let size = length
+            .checked_mul(*WIDTHS.get(kind).ok_or("invalid binary view kind")?)
+            .ok_or("buffer length overflow")?;
+        let backing = self.allocate(size, other)?;
+        self.view(backing, kind, 0, length)
+    }
+    fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
+        let result = self.owned(kind, source.len(), other)?;
+        view(&result)?
+            .backing
+            .bytes
+            .borrow_mut()
+            .copy_from_slice(source);
+        Ok(result)
+    }
+
+    pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+        if !valid_buffer_operation(op, args.len()) {
+            return Err("invalid buffer operation arguments".into());
+        }
+        let number = |v: usize| args[v].number();
+        match op {
+            0 => Ok(Value::ArrayBuffer(
+                self.allocate(index(args[0], 0)?, other)?,
+            )),
+            1 => {
+                let Value::ArrayBuffer(source) = args[0] else {
+                    return Err("ArrayBuffer.slice requires an ArrayBuffer".into());
+                };
+                let (start, end) = range(args[1], args[2], source.length)?;
+                let result = self.allocate(end - start, other)?;
+                result
+                    .bytes
+                    .borrow_mut()
+                    .copy_from_slice(&source.bytes.borrow()[start..end]);
+                Ok(Value::ArrayBuffer(result))
+            }
+            2 => {
+                let kind = index(args[0], 0)?;
+                let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
+                match args[1] {
+                    Value::ArrayBuffer(backing) => {
+                        let offset = index(args[2], 0)?;
+                        if offset > backing.length {
+                            return Err("binary view offset is out of bounds".into());
+                        }
+                        let available = backing.length - offset;
+                        if null(args[3]) && available % width != 0 {
+                            return Err("binary view byte length must be aligned".into());
+                        }
+                        let length = index(args[3], available / width)?;
+                        self.view(backing.clone(), kind, offset, length)
+                    }
+                    _ if kind == 9 => Err("DataView requires an ArrayBuffer".into()),
+                    Value::Number(_) | Value::Null => self.owned(kind, index(args[1], 0)?, other),
+                    source => {
+                        let length = element_length(source)?;
+                        let result = self.owned(kind, length, other)?;
+                        let dest = view(&result)?;
+                        if let Value::ByteView(source) = source {
+                            if source.kind == kind {
+                                dest.backing.bytes.borrow_mut().copy_from_slice(
+                                    &source.backing.bytes.borrow()
+                                        [source.offset..source.offset + source.byte_length()],
+                                );
+                                return Ok(result);
+                            }
+                        }
+                        for i in 0..length {
+                            set(dest, i, element(source, i)?)?;
+                        }
+                        Ok(result)
+                    }
+                }
+            }
+            3 => Ok(Value::Number(element_length(args[0])? as f64)),
+            4 => Ok(Value::Number(bytes(args[0])?.as_ref().len() as f64)),
+            5 => Ok(Value::Number(view(args[0])?.offset as f64)),
+            6 => Ok(Value::ArrayBuffer(view(args[0])?.backing.clone())),
+            7 | 30 => {
+                let source = view(args[0])?;
+                if source.kind == 9 {
+                    return Err("DataView has no indexed elements".into());
+                }
+                let mut n = number(1)?;
+                if op == 30 {
+                    n = if n.is_nan() { 0.0 } else { n.trunc() };
+                    if n < 0.0 {
+                        n += source.length as f64;
+                    }
+                }
+                if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= source.length as f64 {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Number(get(source, n as usize)?))
+            }
+            8 => {
+                let target = view(args[0])?;
+                let n = number(1)?;
+                let value = number(2)?;
+                if target.kind == 9 {
+                    return Err("DataView has no indexed elements".into());
+                }
+                if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n < target.length as f64 {
+                    set(target, n as usize, value)?;
+                }
+                Ok(args[2].clone())
+            }
+            9 | 10 => {
+                let source = view(args[0])?;
+                indexed(source)?;
+                let (start, end) = range(args[1], args[2], source.length)?;
+                if op == 10 || source.kind == 10 {
+                    self.view(
+                        source.backing.clone(),
+                        source.kind,
+                        source.offset + start * source.width(),
+                        end - start,
+                    )
+                } else {
+                    let result = self.owned(source.kind, end - start, other)?;
+                    view(&result)?.backing.bytes.borrow_mut().copy_from_slice(
+                        &source.backing.bytes.borrow()[source.offset + start * source.width()
+                            ..source.offset + end * source.width()],
+                    );
+                    Ok(result)
+                }
+            }
+            11 => {
+                let target = view(args[0])?;
+                indexed(target)?;
+                let (start, end) = if target.kind == 10 {
+                    strict_range(args[2], args[3], target.length)?
+                } else {
+                    range(args[2], args[3], target.length)?
+                };
+                if target.kind == 10 && matches!(args[1], Value::String(_)) {
+                    let text = string(args[1])?;
+                    self.scratch(text.len().saturating_mul(2), other)?;
+                    let pattern = if text.is_empty() {
+                        vec![0]
+                    } else {
+                        encode(text, encoding(args[4])?)?
+                    };
+                    if pattern.is_empty() && start < end {
+                        return Err("Buffer.fill pattern must not be empty".into());
+                    }
+                    let mut data = target.backing.bytes.borrow_mut();
+                    for i in start..end {
+                        data[target.offset + i] = pattern[(i - start) % pattern.len()];
+                    }
+                } else if target.kind == 10 && matches!(args[1], Value::ByteView(_)) {
+                    let source = byte_array(args[1])?;
+                    if source.length == 0 && start < end {
+                        return Err("Buffer.fill pattern must not be empty".into());
+                    }
+                    if Rc::ptr_eq(&source.backing, &target.backing) {
+                        self.scratch(source.length, other)?;
+                        let mut snapshot = Vec::new();
+                        snapshot
+                            .try_reserve_exact(source.length)
+                            .map_err(|_| "buffer fill allocation failed")?;
+                        snapshot.extend_from_slice(
+                            &source.backing.bytes.borrow()
+                                [source.offset..source.offset + source.length],
+                        );
+                        let mut data = target.backing.bytes.borrow_mut();
+                        for i in start..end {
+                            data[target.offset + i] = snapshot[(i - start) % snapshot.len()];
+                        }
+                    } else {
+                        let pattern = source.backing.bytes.borrow();
+                        let mut data = target.backing.bytes.borrow_mut();
+                        for i in start..end {
+                            data[target.offset + i] =
+                                pattern[source.offset + (i - start) % source.length];
+                        }
+                    }
+                } else {
+                    let value = if null(args[1]) { 0.0 } else { number(1)? };
+                    for i in start..end {
+                        set(target, i, value)?;
+                    }
+                }
+                Ok(args[0].clone())
+            }
+            12 => {
+                let target = view(args[0])?;
+                indexed(target)?;
+                let length = element_length(args[1])?;
+                let offset = index(args[2], 0)?;
+                if offset > target.length || length > target.length - offset {
+                    return Err("TypedArray.set source exceeds destination length".into());
+                }
+                // Snapshot only on shared storage; disjoint arrays need no temporary allocation.
+                if let Value::ByteView(source) = args[1] {
+                    if source.kind == target.kind {
+                        let dest = target.offset + offset * target.width();
+                        let end = source.offset + source.byte_length();
+                        if Rc::ptr_eq(&source.backing, &target.backing) {
+                            target
+                                .backing
+                                .bytes
+                                .borrow_mut()
+                                .copy_within(source.offset..end, dest);
+                        } else {
+                            target.backing.bytes.borrow_mut()[dest..dest + source.byte_length()]
+                                .copy_from_slice(
+                                    &source.backing.bytes.borrow()[source.offset..end],
+                                );
+                        }
+                        return Ok(Value::Null);
+                    }
+                    if Rc::ptr_eq(&source.backing, &target.backing) {
+                        let size = source.byte_length();
+                        if other
+                            .saturating_add(self.storage_bytes())
+                            .saturating_add(size)
+                            > MAX_STRING_STORAGE_BYTES
+                        {
+                            return Err(
+                                "buffer copy scratch exceeds live value storage limit (4 MiB)"
+                                    .into(),
+                            );
+                        }
+                        let mut snapshot = Vec::new();
+                        snapshot
+                            .try_reserve_exact(size)
+                            .map_err(|_| "buffer copy allocation failed")?;
+                        snapshot.extend_from_slice(
+                            &source.backing.bytes.borrow()[source.offset..source.offset + size],
+                        );
+                        for i in 0..length {
+                            let start = i * source.width();
+                            let value = read_number(
+                                &snapshot[start..start + source.width()],
+                                source.kind,
+                                cfg!(target_endian = "little"),
+                            );
+                            set(target, offset + i, value)?;
+                        }
+                        return Ok(Value::Null);
+                    }
+                }
+                for i in 0..length {
+                    set(target, offset + i, element(args[1], i)?)?;
+                }
+                Ok(Value::Null)
+            }
+            13 => {
+                let target = view(args[0])?;
+                indexed(target)?;
+                let dest = relative(args[1], target.length, 0)?;
+                let (start, end) = range(args[2], args[3], target.length)?;
+                let count = (end - start).min(target.length - dest);
+                let width = target.width();
+                target.backing.bytes.borrow_mut().copy_within(
+                    target.offset + start * width..target.offset + (start + count) * width,
+                    target.offset + dest * width,
+                );
+                Ok(args[0].clone())
+            }
+            14 => {
+                let target = view(args[0])?;
+                indexed(target)?;
+                let mut data = target.backing.bytes.borrow_mut();
+                for i in 0..target.length / 2 {
+                    for b in 0..target.width() {
+                        data.swap(
+                            target.offset + i * target.width() + b,
+                            target.offset + (target.length - 1 - i) * target.width() + b,
+                        );
+                    }
+                }
+                Ok(args[0].clone())
+            }
+            15 => {
+                let target = buffer(args[0])?;
+                let (start, end) = text_range(args[2], args[3], target.length)?;
+                let data = target.backing.bytes.borrow();
+                Ok(Value::String(decode(
+                    &data[target.offset + start..target.offset + end],
+                    encoding(args[1])?,
+                )?))
+            }
+            16 => match args[0] {
+                Value::String(text) => {
+                    self.scratch(text.len().saturating_mul(2), other)?;
+                    let data = encode(text, encoding(args[1])?)?;
+                    self.copy_bytes(&data, 10, other.saturating_add(data.capacity()))
+                }
+                Value::ArrayBuffer(backing) => {
+                    let offset = index(args[1], 0)?;
+                    if offset > backing.length {
+                        return Err("Buffer.from offset exceeds ArrayBuffer".into());
+                    }
+                    let length = index(args[2], backing.length - offset)?;
+                    self.view(backing.clone(), 10, offset, length)
+                }
+                source => {
+                    let length = element_length(source)?;
+                    let result = self.owned(10, length, other)?;
+                    for i in 0..length {
+                        set(view(&result)?, i, element(source, i)?)?;
+                    }
+                    Ok(result)
+                }
+            },
+            17 => {
+                let size = number(0)?;
+                if !size.is_finite() || size < 0.0 {
+                    return Err("Buffer.alloc size is out of range".into());
+                }
+                let result = self.owned(10, index(args[0], 0)?, other)?;
+                if !null(args[1]) {
+                    self.operation(
+                        11,
+                        &[&result, args[1], &Value::Null, &Value::Null, args[2]],
+                        other,
+                    )?;
+                }
+                Ok(result)
+            }
+            18 => {
+                let mut sum = 0usize;
+                for source in &args[1..] {
+                    byte_array(source)?;
+                    sum = sum
+                        .checked_add(bytes(source)?.as_ref().len())
+                        .ok_or("Buffer.concat length overflow")?;
+                }
+                let length = index(args[0], sum)?;
+                let result = self.owned(10, length, other)?;
+                let mut target = view(&result)?.backing.bytes.borrow_mut();
+                let mut offset = 0;
+                for source in &args[1..] {
+                    let source = bytes(source)?;
+                    let count = source.as_ref().len().min(length - offset);
+                    target[offset..offset + count].copy_from_slice(&source.as_ref()[..count]);
+                    offset += count;
+                }
+                drop(target);
+                Ok(result)
+            }
+            19 => Ok(Value::Number(match args[0] {
+                Value::String(text) => encoded_length(text, encoding(args[1])?)?,
+                value => bytes(value)?.as_ref().len(),
+            } as f64)),
+            20 => Ok(Value::Bool(
+                matches!(args[0], Value::ByteView(v) if v.kind == 10),
+            )),
+            21 => Ok(Value::Bool(matches!(args[0], Value::ByteView(_)))),
+            22 => {
+                let target = buffer(args[0])?;
+                let text = string(args[1])?;
+                let enc = encoding(args[4])?;
+                let offset = index(args[2], 0)?;
+                if offset > target.length {
+                    return Err("Buffer.write offset is out of bounds".into());
+                }
+                let length = index(args[3], target.length - offset)?.min(target.length - offset);
+                self.scratch(text.len().saturating_mul(2), other)?;
+                let data = encode(text, enc)?;
+                let mut count = length.min(data.len());
+                if enc == Encoding::Utf8 {
+                    while !text.is_char_boundary(count) {
+                        count -= 1;
+                    }
+                }
+                if enc == Encoding::Utf16 {
+                    count -= count % 2;
+                }
+                target.backing.bytes.borrow_mut()
+                    [target.offset + offset..target.offset + offset + count]
+                    .copy_from_slice(&data[..count]);
+                Ok(Value::Number(count as f64))
+            }
+            23 => {
+                let source = buffer(args[0])?;
+                let target = byte_array(args[1])?;
+                let dest = index(args[2], 0)?;
+                let start = index(args[3], 0)?;
+                let end = index(args[4], source.length)?.min(source.length);
+                if start > source.length {
+                    return Err("Buffer.copy source start is out of bounds".into());
+                }
+                let count = end
+                    .saturating_sub(start)
+                    .min(target.length.saturating_sub(dest));
+                if count > 0 {
+                    if Rc::ptr_eq(&source.backing, &target.backing) {
+                        target.backing.bytes.borrow_mut().copy_within(
+                            source.offset + start..source.offset + start + count,
+                            target.offset + dest,
+                        );
+                    } else {
+                        target.backing.bytes.borrow_mut()
+                            [target.offset + dest..target.offset + dest + count]
+                            .copy_from_slice(
+                                &source.backing.bytes.borrow()
+                                    [source.offset + start..source.offset + start + count],
+                            );
+                    }
+                }
+                Ok(Value::Number(count as f64))
+            }
+            24 | 25 => {
+                byte_array(args[0])?;
+                byte_array(args[1])?;
+                let a = bytes(args[0])?;
+                let b = bytes(args[1])?;
+                if op == 24 {
+                    Ok(Value::Bool(a.as_ref() == b.as_ref()))
+                } else {
+                    Ok(Value::Number(match a.as_ref().cmp(b.as_ref()) {
+                        std::cmp::Ordering::Less => -1.0,
+                        std::cmp::Ordering::Equal => 0.0,
+                        std::cmp::Ordering::Greater => 1.0,
+                    }))
+                }
+            }
+            26 | 27 => {
+                let target = view(args[0])?;
+                if target.kind != 9 && target.kind != 10 {
+                    return Err("numeric byte access requires DataView or Buffer".into());
+                }
+                let kind = index(args[1], 0)?;
+                if kind >= 9 || kind == 2 {
+                    return Err("invalid numeric buffer type".into());
+                }
+                let offset = if target.kind == 10 {
+                    exact_index(args[2], 0)?
+                } else {
+                    index(args[2], 0)?
+                };
+                let width = WIDTHS[kind];
+                if offset > target.byte_length() || width > target.byte_length() - offset {
+                    return Err("numeric buffer offset is out of bounds".into());
+                }
+                let little = if null(args[if op == 26 { 3 } else { 4 }]) {
+                    false
+                } else {
+                    args[if op == 26 { 3 } else { 4 }].boolean()?
+                };
+                if op == 26 {
+                    Ok(Value::Number(read_number(
+                        &target.backing.bytes.borrow()
+                            [target.offset + offset..target.offset + offset + width],
+                        kind,
+                        little,
+                    )))
+                } else {
+                    let value = number(3)?;
+                    if target.kind == 10 && kind <= 6 {
+                        let bits = (width * 8) as i32;
+                        let signed = matches!(kind, 0 | 3 | 5);
+                        let min = if signed { -2f64.powi(bits - 1) } else { 0.0 };
+                        let max = if signed {
+                            2f64.powi(bits - 1) - 1.0
+                        } else {
+                            2f64.powi(bits) - 1.0
+                        };
+                        if value.is_infinite() || value < min || value > max {
+                            return Err("Buffer numeric write value is out of range".into());
+                        }
+                    }
+                    write_number(
+                        &mut target.backing.bytes.borrow_mut()
+                            [target.offset + offset..target.offset + offset + width],
+                        kind,
+                        value,
+                        little,
+                    );
+                    Ok(if target.kind == 10 {
+                        Value::Number((offset + width) as f64)
+                    } else {
+                        Value::Null
+                    })
+                }
+            }
+            28 => {
+                let source = view(args[0])?;
+                indexed(source)?;
+                let separator = if null(args[1]) { "," } else { string(args[1])? };
+                let mut text = String::new();
+                for i in 0..source.length {
+                    let item = Value::Number(get(source, i)?).display();
+                    let extra = item.len() + if i == 0 { 0 } else { separator.len() };
+                    if text.len() + extra > MAX_STRING_BYTES {
+                        return Err("produced string exceeds 65536 bytes".into());
+                    }
+                    if i != 0 {
+                        text.push_str(separator);
+                    }
+                    text.push_str(&item);
+                }
+                Ok(Value::String(text))
+            }
+            29 => {
+                let kind = index(args[1], 0)?;
+                Ok(Value::Bool(match args[0] {
+                    Value::ArrayBuffer(_) => kind == 11,
+                    Value::ByteView(v) => v.kind == kind || (kind == 1 && v.kind == 10),
+                    _ => false,
+                }))
+            }
+            _ => Err("unknown buffer operation".into()),
+        }
+    }
+}
+
+fn null(v: &Value) -> bool {
+    matches!(v, Value::Null)
+}
+fn string(v: &Value) -> Result<&str> {
+    if let Value::String(v) = v {
+        Ok(v)
+    } else {
+        Err("expected a string".into())
+    }
+}
+fn index(v: &Value, default: usize) -> Result<usize> {
+    if null(v) {
+        return Ok(default);
+    }
+    let n = v.number()?;
+    if n.is_nan() {
+        return Ok(0);
+    }
+    if !n.is_finite() || n.trunc() < 0.0 || n >= usize::MAX as f64 {
+        return Err("buffer index or length is out of bounds".into());
+    }
+    Ok(n.trunc() as usize)
+}
+fn exact_index(v: &Value, default: usize) -> Result<usize> {
+    if null(v) {
+        return Ok(default);
+    }
+    let n = v.number()?;
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= usize::MAX as f64 {
+        return Err("Buffer numeric offset must be an integer within its bounds".into());
+    }
+    Ok(n as usize)
+}
+fn relative(v: &Value, len: usize, default: usize) -> Result<usize> {
+    if null(v) {
+        return Ok(default);
+    }
+    let n = v.number()?;
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    Ok(if n < 0.0 {
+        (len as f64 + n).max(0.0).min(len as f64) as usize
+    } else {
+        n.min(len as f64) as usize
+    })
+}
+fn range(start: &Value, end: &Value, len: usize) -> Result<(usize, usize)> {
+    let start = relative(start, len, 0)?;
+    Ok((start, relative(end, len, len)?.max(start)))
+}
+fn strict_range(start: &Value, end: &Value, len: usize) -> Result<(usize, usize)> {
+    let start = index(start, 0)?;
+    let end = index(end, len)?;
+    if start > len || end > len {
+        Err("buffer range is out of bounds".into())
+    } else {
+        Ok((start, end.max(start)))
+    }
+}
+fn text_range(start: &Value, end: &Value, len: usize) -> Result<(usize, usize)> {
+    let clamp = |v: &Value, default| -> Result<usize> {
+        if null(v) {
+            return Ok(default);
+        }
+        let n = v.number()?;
+        Ok(if n.is_nan() {
+            0
+        } else {
+            n.trunc().max(0.0).min(len as f64) as usize
+        })
+    };
+    let start = clamp(start, 0)?;
+    Ok((start, clamp(end, len)?.max(start)))
+}
+fn view(value: &Value) -> Result<&View> {
+    if let Value::ByteView(v) = value {
+        Ok(v)
+    } else {
+        Err("expected a binary view".into())
+    }
+}
+fn indexed(value: &View) -> Result<()> {
+    if value.kind == 9 {
+        Err("DataView has no indexed elements".into())
+    } else {
+        Ok(())
+    }
+}
+fn buffer(value: &Value) -> Result<&View> {
+    let v = view(value)?;
+    if v.kind == 10 {
+        Ok(v)
+    } else {
+        Err("expected a Buffer".into())
+    }
+}
+fn byte_array(value: &Value) -> Result<&View> {
+    let v = view(value)?;
+    if matches!(v.kind, 1 | 10) {
+        Ok(v)
+    } else {
+        Err("expected a Buffer or Uint8Array".into())
+    }
+}
+fn element_length(value: &Value) -> Result<usize> {
+    match value {
+        Value::ByteView(v) => {
+            indexed(v)?;
+            Ok(v.length)
+        }
+        Value::Buffer(v) => Ok(v.len()),
+        _ => Err("expected a typed array or byte buffer".into()),
+    }
+}
+fn element(value: &Value, index: usize) -> Result<f64> {
+    match value {
+        Value::ByteView(v) => get(v, index),
+        Value::Buffer(v) => Ok(v[index] as f64),
+        _ => Err("expected a typed array or byte buffer".into()),
+    }
+}
+fn get(v: &View, index: usize) -> Result<f64> {
+    indexed(v)?;
+    let start = v.offset + index * v.width();
+    Ok(read_number(
+        &v.backing.bytes.borrow()[start..start + v.width()],
+        v.kind,
+        cfg!(target_endian = "little"),
+    ))
+}
+fn set(v: &View, index: usize, value: f64) -> Result<()> {
+    indexed(v)?;
+    let start = v.offset + index * v.width();
+    write_number(
+        &mut v.backing.bytes.borrow_mut()[start..start + v.width()],
+        v.kind,
+        value,
+        cfg!(target_endian = "little"),
+    );
+    Ok(())
+}
+fn read_number(bytes: &[u8], kind: usize, little: bool) -> f64 {
+    let mut raw = [0u8; 8];
+    if little {
+        raw[..bytes.len()].copy_from_slice(bytes)
+    } else {
+        for (i, b) in bytes.iter().rev().enumerate() {
+            raw[i] = *b
+        }
+    }
+    let n = u64::from_le_bytes(raw);
+    match kind {
+        0 => (n as i8) as f64,
+        1 | 2 | 10 => (n as u8) as f64,
+        3 => (n as i16) as f64,
+        4 => (n as u16) as f64,
+        5 => (n as i32) as f64,
+        6 => (n as u32) as f64,
+        7 => f32::from_bits(n as u32) as f64,
+        8 => f64::from_bits(n),
+        _ => unreachable!(),
+    }
+}
+fn write_number(bytes: &mut [u8], kind: usize, value: f64, little: bool) {
+    let bits = match kind {
+        7 => (value as f32).to_bits() as u64,
+        8 => value.to_bits(),
+        2 => {
+            if value.is_nan() || value <= 0.0 {
+                0
+            } else if value >= 255.0 {
+                255
+            } else {
+                let floor = value.floor();
+                let frac = value - floor;
+                if frac > 0.5 || (frac == 0.5 && floor as u8 % 2 != 0) {
+                    floor as u64 + 1
+                } else {
+                    floor as u64
+                }
+            }
+        }
+        _ => {
+            if !value.is_finite() {
+                0
+            } else {
+                value
+                    .trunc()
+                    .rem_euclid(2f64.powi((bytes.len() * 8) as i32)) as u64
+            }
+        }
+    };
+    let raw = bits.to_le_bytes();
+    let len = bytes.len();
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = raw[if little { i } else { len - 1 - i }]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Utf8,
+    Hex,
+    Base64,
+    Latin1,
+    Ascii,
+    Utf16,
+}
+fn encoding(v: &Value) -> Result<Encoding> {
+    if null(v) {
+        return Ok(Encoding::Utf8);
+    }
+    Ok(match string(v)?.to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" => Encoding::Utf8,
+        "hex" => Encoding::Hex,
+        "base64" => Encoding::Base64,
+        "latin1" | "binary" => Encoding::Latin1,
+        "ascii" => Encoding::Ascii,
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Encoding::Utf16,
+        _ => return Err("unsupported buffer encoding".into()),
+    })
+}
+fn encoded_length(text: &str, enc: Encoding) -> Result<usize> {
+    Ok(match enc {
+        Encoding::Utf8 => text.len(),
+        Encoding::Hex => text.len() / 2,
+        Encoding::Base64 => encode(text, enc)?.len(),
+        Encoding::Latin1 | Encoding::Ascii => text.encode_utf16().count(),
+        Encoding::Utf16 => text.encode_utf16().count() * 2,
+    })
+}
+fn encode(text: &str, enc: Encoding) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(text.len().saturating_mul(2))
+        .map_err(|_| "buffer encoding allocation failed")?;
+    match enc {
+        Encoding::Utf8 => out.extend_from_slice(text.as_bytes()),
+        Encoding::Latin1 | Encoding::Ascii => out.extend(text.encode_utf16().map(|c| c as u8)),
+        Encoding::Utf16 => {
+            for c in text.encode_utf16() {
+                out.extend_from_slice(&c.to_le_bytes())
+            }
+        }
+        Encoding::Hex => {
+            for pair in text.as_bytes().chunks_exact(2) {
+                let Some(a) = hex(pair[0]) else { break };
+                let Some(b) = hex(pair[1]) else { break };
+                out.push(a * 16 + b)
+            }
+        }
+        Encoding::Base64 => {
+            let (mut bits, mut count) = (0u32, 0);
+            for b in text.bytes() {
+                let n = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    b'=' => break,
+                    _ => continue,
+                };
+                bits = (bits << 6) | u32::from(n);
+                count += 6;
+                if count >= 8 {
+                    count -= 8;
+                    out.push((bits >> count) as u8)
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+fn decode(bytes: &[u8], enc: Encoding) -> Result<String> {
+    let max = match enc {
+        Encoding::Hex => bytes.len().saturating_mul(2),
+        Encoding::Base64 => bytes.len().div_ceil(3).saturating_mul(4),
+        Encoding::Latin1 => bytes.len().saturating_mul(2),
+        Encoding::Utf8 => bytes.len().saturating_mul(3),
+        Encoding::Utf16 => bytes.len().saturating_mul(2),
+        Encoding::Ascii => bytes.len(),
+    };
+    // UTF decoders may expand malformed sequences, so build incrementally below.
+    if matches!(enc, Encoding::Hex | Encoding::Base64 | Encoding::Ascii) && max > MAX_STRING_BYTES {
+        return Err("produced string exceeds 65536 bytes".into());
+    }
+    let mut out = String::new();
+    out.try_reserve(max.min(MAX_STRING_BYTES))
+        .map_err(|_| "buffer text allocation failed")?;
+    let mut push = |c: char| -> Result<()> {
+        if out.len() + c.len_utf8() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+        out.push(c);
+        Ok(())
+    };
+    match enc {
+        Encoding::Utf8 => {
+            // Decode bounded chunks without first allocating a complete lossy string.
+            let mut remaining = bytes;
+            while !remaining.is_empty() {
+                match std::str::from_utf8(remaining) {
+                    Ok(valid) => {
+                        for c in valid.chars() {
+                            push(c)?
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        let valid = std::str::from_utf8(&remaining[..error.valid_up_to()]).unwrap();
+                        for c in valid.chars() {
+                            push(c)?
+                        }
+                        push('\u{fffd}')?;
+                        let consumed = error.valid_up_to()
+                            + error
+                                .error_len()
+                                .unwrap_or(remaining.len() - error.valid_up_to());
+                        remaining = &remaining[consumed..]
+                    }
+                }
+            }
+        }
+        Encoding::Utf16 => {
+            for c in char::decode_utf16(
+                bytes
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]])),
+            ) {
+                push(c.unwrap_or('\u{fffd}'))?
+            }
+        }
+        Encoding::Latin1 | Encoding::Ascii => {
+            for b in bytes {
+                push(char::from(if enc == Encoding::Ascii {
+                    *b & 127
+                } else {
+                    *b
+                }))?
+            }
+        }
+        Encoding::Hex => {
+            const DIGITS: &[u8] = b"0123456789abcdef";
+            for b in bytes {
+                push(DIGITS[(b >> 4) as usize] as char)?;
+                push(DIGITS[(b & 15) as usize] as char)?
+            }
+        }
+        Encoding::Base64 => {
+            const DIGITS: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for p in bytes.chunks(3) {
+                let n = ((p[0] as u32) << 16)
+                    | ((p.get(1).copied().unwrap_or(0) as u32) << 8)
+                    | p.get(2).copied().unwrap_or(0) as u32;
+                push(DIGITS[((n >> 18) & 63) as usize] as char)?;
+                push(DIGITS[((n >> 12) & 63) as usize] as char)?;
+                push(if p.len() > 1 {
+                    DIGITS[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                })?;
+                push(if p.len() > 2 {
+                    DIGITS[(n & 63) as usize] as char
+                } else {
+                    '='
+                })?
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(value: usize) -> Value {
+        Value::Number(value as f64)
+    }
+    fn invoke(registry: &mut Registry, op: usize, args: &[Value]) -> Value {
+        registry
+            .operation(op, &args.iter().collect::<Vec<_>>(), 0)
+            .unwrap()
+    }
+    fn array(
+        registry: &mut Registry,
+        kind: usize,
+        backing: Value,
+        offset: usize,
+        length: usize,
+    ) -> Value {
+        invoke(registry, 2, &[n(kind), backing, n(offset), n(length)])
+    }
+
+    #[test]
+    fn backing_identity_alias_lifetime_and_unique_accounting() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(16)]);
+        let array = array(&mut registry, 1, backing.clone(), 2, 8);
+        let alias = invoke(&mut registry, 10, &[array.clone(), n(2), n(6)]);
+        assert_eq!(invoke(&mut registry, 6, &[alias.clone()]), backing);
+        invoke(&mut registry, 8, &[alias.clone(), n(0), n(255)]);
+        assert_eq!(invoke(&mut registry, 7, &[array.clone(), n(2)]), n(255));
+        let copy = invoke(&mut registry, 9, &[array.clone(), n(0), n(8)]);
+        invoke(&mut registry, 8, &[array.clone(), n(2), n(9)]);
+        assert_eq!(invoke(&mut registry, 7, &[copy.clone(), n(2)]), n(255));
+        assert_eq!(registry.storage_bytes(), 24);
+        drop(backing);
+        drop(array);
+        drop(copy);
+        assert_eq!(registry.storage_bytes(), 16);
+        drop(alias);
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn buffer_aliases_copy_constructors_and_pattern_overlap() {
+        let mut registry = Registry::default();
+        let buffer = invoke(
+            &mut registry,
+            16,
+            &[Value::String("abcdef".into()), Value::Null, Value::Null],
+        );
+        let alias = invoke(&mut registry, 9, &[buffer.clone(), n(2), n(4)]);
+        let copy = invoke(
+            &mut registry,
+            16,
+            &[alias.clone(), Value::Null, Value::Null],
+        );
+        invoke(
+            &mut registry,
+            11,
+            &[
+                buffer.clone(),
+                alias.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        );
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), b"cdcdcd");
+        assert_eq!(bytes(&copy).unwrap().as_ref(), b"cd");
+        invoke(&mut registry, 8, &[alias, n(0), n(88)]);
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), b"cdXdcd");
+        assert_eq!(bytes(&copy).unwrap().as_ref(), b"cd");
+        invoke(
+            &mut registry,
+            11,
+            &[
+                buffer.clone(),
+                Value::String(String::new()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        );
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), &[0; 6]);
+    }
+
+    #[test]
+    fn cross_width_overlapping_set_snapshots_original_elements() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(8)]);
+        let source = array(&mut registry, 4, backing.clone(), 0, 3);
+        for (index, value) in [257, 514, 771].into_iter().enumerate() {
+            invoke(&mut registry, 8, &[source.clone(), n(index), n(value)]);
+        }
+        let target = array(&mut registry, 1, backing, 2, 4);
+        invoke(&mut registry, 12, &[target.clone(), source, n(0)]);
+        assert_eq!(&bytes(&target).unwrap().as_ref()[..3], &[1, 2, 3]);
+        let nan = invoke(&mut registry, 2, &[n(7), n(4), Value::Null, Value::Null]);
+        let data = view(&nan).unwrap();
+        data.backing.bytes.borrow_mut()[..4].copy_from_slice(&0x7fa12345u32.to_ne_bytes());
+        let alias = invoke(&mut registry, 10, &[nan.clone(), n(0), n(1)]);
+        invoke(&mut registry, 12, &[nan.clone(), alias, n(1)]);
+        let bytes = bytes(&nan).unwrap();
+        assert_eq!(&bytes.as_ref()[..4], &bytes.as_ref()[4..8]);
+    }
+
+    #[test]
+    fn numeric_coercions_endianness_and_index_bounds() {
+        let mut registry = Registry::default();
+        let clamped = invoke(&mut registry, 2, &[n(2), n(6), Value::Null, Value::Null]);
+        for (index, value) in [-1.0, 0.5, 1.5, 2.5, 255.5, f64::NAN]
+            .into_iter()
+            .enumerate()
+        {
+            invoke(
+                &mut registry,
+                8,
+                &[clamped.clone(), n(index), Value::Number(value)],
+            );
+        }
+        assert_eq!(bytes(&clamped).unwrap().as_ref(), &[0, 0, 2, 2, 255, 0]);
+        assert_eq!(
+            invoke(&mut registry, 7, &[clamped.clone(), n(6)]),
+            Value::Null
+        );
+        invoke(&mut registry, 8, &[clamped, n(100), n(9)]);
+        let backing = invoke(&mut registry, 0, &[n(8)]);
+        let view = array(&mut registry, 9, backing, 0, 8);
+        assert_eq!(
+            invoke(
+                &mut registry,
+                27,
+                &[view.clone(), n(6), n(1), n(0x12345678), Value::Bool(false)]
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            &bytes(&view).unwrap().as_ref()[1..5],
+            &[0x12, 0x34, 0x56, 0x78]
+        );
+        assert_eq!(
+            invoke(
+                &mut registry,
+                26,
+                &[view.clone(), n(6), n(1), Value::Bool(true)]
+            ),
+            n(0x78563412)
+        );
+        assert!(registry
+            .operation(26, &[&view, &n(8), &n(1), &Value::Null], 0)
+            .is_err());
+        let buffer = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
+        assert!(registry
+            .operation(26, &[&buffer, &n(1), &Value::Number(0.5), &Value::Null], 0)
+            .is_err());
+        assert_eq!(
+            invoke(
+                &mut registry,
+                27,
+                &[
+                    buffer,
+                    n(6),
+                    n(0),
+                    Value::Number(f64::NAN),
+                    Value::Bool(true)
+                ]
+            ),
+            n(4)
+        );
+    }
+
+    #[test]
+    fn byte_text_encodings_and_write_never_split_utf8() {
+        let mut registry = Registry::default();
+        for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Latin1] {
+            assert_eq!(
+                decode(&encode("é", encoding).unwrap(), encoding).unwrap(),
+                "é"
+            );
+        }
+        assert_eq!(encode("aafz", Encoding::Hex).unwrap(), &[0xaa]);
+        assert_eq!(
+            encode("AAEC/v8=", Encoding::Base64).unwrap(),
+            &[0, 1, 2, 254, 255]
+        );
+        assert_eq!(
+            decode(&[0, 1, 2, 254, 255], Encoding::Base64).unwrap(),
+            "AAEC/v8="
+        );
+        let buffer = invoke(&mut registry, 17, &[n(2), Value::Null, Value::Null]);
+        assert_eq!(
+            invoke(
+                &mut registry,
+                22,
+                &[
+                    buffer.clone(),
+                    Value::String("€".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null
+                ]
+            ),
+            n(0)
+        );
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), &[0, 0]);
+        assert_eq!(
+            decode(&[0xf0, 0x28, 0x8c, 0x28], Encoding::Utf8).unwrap(),
+            "�(�("
+        );
+        assert!(decode(&vec![0; MAX_STRING_BYTES], Encoding::Hex).is_err());
+    }
+
+    #[test]
+    fn allocation_and_view_limits_are_bounded_and_reclaimable() {
+        let mut registry = Registry::default();
+        assert!(registry.allocate(MAX_BUFFER_BYTES + 1, 0).is_err());
+        let values = (0..4)
+            .map(|_| registry.allocate(MAX_BUFFER_BYTES, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(registry.storage_bytes(), MAX_STRING_STORAGE_BYTES);
+        assert!(registry.allocate(1, 0).is_err());
+        drop(values);
+        assert_eq!(registry.storage_bytes(), 0);
+        assert!(registry.allocate(1, MAX_STRING_STORAGE_BYTES).is_err());
+        let backing = registry.allocate(0, 0).unwrap();
+        let views = (0..MAX_VIEWS)
+            .map(|_| registry.view(backing.clone(), 1, 0, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert!(registry.view(backing.clone(), 1, 0, 0).is_err());
+        drop(views);
+        assert!(registry.view(backing, 1, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn machine_combines_buffers_with_retained_async_strings() {
+        use crate::tests::{function, instruction};
+        let mut native = crate::NativeState::default();
+        let cells = (0..48)
+            .map(|_| {
+                native
+                    .asynchronous
+                    .cell(Value::String("x".repeat(MAX_STRING_BYTES)))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let code = function(
+            vec![
+                instruction(0, 0, 0, 0),
+                instruction(54, 1, 0, 1 << 16),
+                instruction(16, 1, 0, 0),
+            ],
+            2,
+        );
+        let mut metrics = crate::Metrics::default();
+        let mut live = 0;
+        let backing = crate::execute(
+            &code,
+            &[n(MAX_BUFFER_BYTES)],
+            &mut [],
+            &mut [],
+            0,
+            &mut metrics,
+            &mut live,
+            &mut native,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(native.retained_storage_bytes(), MAX_STRING_STORAGE_BYTES);
+        let failure = crate::execute(
+            &code,
+            &[n(1)],
+            &mut [],
+            &mut [],
+            0,
+            &mut metrics,
+            &mut live,
+            &mut native,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(failure.error, crate::ExecutionError::Trap(message) if message.contains("4 MiB"))
+        );
+        let string_code = function(vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)], 1);
+        let failure = crate::execute(
+            &string_code,
+            &[Value::String("hello".into())],
+            &mut [],
+            &mut [],
+            0,
+            &mut metrics,
+            &mut live,
+            &mut native,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(failure.error, crate::ExecutionError::Trap(message) if message.contains("4 MiB"))
+        );
+        drop(cells);
+        assert_eq!(native.retained_storage_bytes(), MAX_BUFFER_BYTES);
+        assert!(crate::execute(
+            &string_code,
+            &[Value::String("hello".into())],
+            &mut [],
+            &mut [],
+            0,
+            &mut metrics,
+            &mut live,
+            &mut native
+        )
+        .is_ok());
+        drop(backing);
+        assert_eq!(native.retained_storage_bytes(), 0);
+    }
+}

@@ -1,0 +1,134 @@
+{
+	"warning": "** ECMA-419 Key-Value Storage recommended over classic 'preferences' module **",
+	"platforms": {
+		"esp": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/esp/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]		
+		},
+		"pico": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/esp/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]		
+		},
+		"zephyr": {
+			"error": "Preferences module unsupported. Use ECMA-419 Key-Value storage instead"
+		},
+		"esp32": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/esp32/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"gecko": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/gecko/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"nrf52": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/esp/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]		
+		},
+		"mac": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/mac/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"cli-mac": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/mac/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"win": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/win/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"cli-win": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/*",
+					"$(MODULES)/files/preference/win/*"
+				]
+			},
+			"preload": [
+				"preference"
+			]
+		},
+		"lin": {
+			"include": [
+				"$(MODULES)/files/file"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/lin/*"
+				]
+			}
+		},
+		"cli-lin": {
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/lin/*"
+				]
+			}
+		},
+		"wasm": {
+			"include": [
+				"$(MODULES)/files/file"
+			],
+			"modules": {
+				"*": [
+					"$(MODULES)/files/preference/lin/*"
+				]
+			}
+		}
+	}
+}

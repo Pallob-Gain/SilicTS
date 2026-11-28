@@ -1,0 +1,92 @@
+// uVM SDK binding and static resource registry. Project license not yet selected.
+// Only repository-owned SDK descriptors run here; application source is never evaluated.
+import path from 'node:path';
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+
+export class BindingRegistry {
+	natives = new Map();
+	nativeMethods = new Map();
+	resources = new Map();
+	methods = new Map();
+	callbacks = new Map();
+	nativeTypes = new Map();
+	nativeSources = new Set();
+	records = Object.create(null);
+	#issued = new WeakMap();
+	constructor(program, checker, { natives, resources, methods, callbacks }) {
+		const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+		const exported = descriptor => {
+			const source = program.getSourceFile(descriptor.source);
+			const module = source && checker.getSymbolAtLocation(source);
+			return resolve(module && checker.getExportsOfModule(module).find(symbol => symbol.name === descriptor.export));
+		};
+		const member = descriptor => {
+			const source = program.getSourceFile(descriptor.source);
+			const declaration = source?.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === descriptor.type);
+			if (!declaration) return {};
+			const type = checker.getTypeAtLocation(declaration);
+			return { type: type.getSymbol(), member: type.getProperty(descriptor.member) };
+		};
+		for (const binding of natives) {
+			if (binding.options && (!Array.isArray(binding.options) || binding.options.length !== binding.parameters.length ||
+				binding.options.some(key => typeof key !== 'string') || new Set(binding.options).size !== binding.options.length))
+				throw new Error('Native options projection must name one unique field for each parameter');
+			this.nativeSources.add(path.resolve(binding.source));
+			const symbol = exported(binding);
+			if (symbol) this.natives.set(symbol, binding);
+			for (const descriptor of binding.methods ?? []) {
+				const found = member(descriptor);
+				if (found.type) {
+					const kind = binding.parameters[0], existing = this.nativeTypes.get(found.type);
+					if (!kind || (existing && existing !== kind)) throw new Error('Conflicting native handle type declaration');
+					this.nativeTypes.set(found.type, kind);
+				}
+				if (found.member) this.nativeMethods.set(found.member, binding);
+			}
+		}
+		for (const binding of resources) {
+			this.nativeSources.add(path.resolve(binding.source));
+			const symbol = exported(binding);
+			if (symbol) this.resources.set(symbol, binding);
+			if (!Object.hasOwn(this.records, binding.collection)) this.records[binding.collection] = binding.singleton ? null : [];
+		}
+		for (const [bindings, table] of [[methods, this.methods], [callbacks, this.callbacks]]) {
+			for (const binding of bindings) {
+				if (table === this.methods) {
+					// This ABI has two static resource instruction layouts: a value
+					// result with no arguments, or one argument with a void result.
+					// Reject other layouts rather than silently dropping arguments.
+					const arity = binding.result === 'void' ? 1 : 0;
+					if (!Array.isArray(binding.parameters) || binding.parameters.length !== arity || !Object.hasOwn(OP, binding.opcode))
+						throw new Error(`Invalid SDK static binding ${binding.member}: resource instructions require zero arguments for a value result or one argument for void, and a known opcode`);
+				}
+				const found = member(binding);
+				if (found.member) table.set(found.member, binding);
+			}
+		}
+	}
+	isHandle(value) { return value !== null && typeof value === 'object' && this.#issued.has(value); }
+	kind(value) { return this.isHandle(value) ? this.#issued.get(value).kind : undefined; }
+	resource(value, expectedKind) {
+		const issued = this.isHandle(value) ? this.#issued.get(value) : undefined;
+		return issued && (expectedKind === undefined || issued.kind === expectedKind) ? issued.metadata : undefined;
+	}
+	record(value) { return this.isHandle(value) ? this.#issued.get(value).record : undefined; }
+	materialization(value) { return this.isHandle(value) ? this.#issued.get(value).materialize : undefined; }
+	open(binding, value) {
+		const collection = this.records[binding.collection];
+		if (binding.singleton && collection !== null) throw new Error(binding.duplicateMessage ?? 'Only one resource of this kind is supported');
+		if (!binding.singleton && !Array.isArray(collection)) throw new Error('Invalid SDK resource collection');
+		const context = Object.freeze({ resource: (value, kind) => this.resource(value, kind) });
+		const record = binding.configure(value, context);
+		if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('SDK resource configuration must produce a descriptor');
+		const index = binding.singleton ? 0 : collection.length;
+		const metadata = Object.freeze({ ...binding.handle, index });
+		const handle = Object.freeze(Object.create(null));
+		this.#issued.set(handle, { kind: binding.handleKind, metadata, record, materialize: binding.materialize });
+		if (binding.singleton) this.records[binding.collection] = record;
+		else collection.push(record);
+		return handle;
+	}
+}

@@ -1,0 +1,13 @@
+// uVM GPIO native contracts. Project license not yet selected.
+import type { GpioInput, GpioOutput } from './types';
+
+export interface GpioInputOptions { pin: number; pull?: 'none' | 'up' | 'down'; edge?: 'rising' | 'falling' | 'both'; debounceMs?: number }
+export interface GpioOutputOptions { pin: number; initial?: boolean }
+
+/** Static resource declarations: options must be known during compilation. */
+export function input(options: GpioInputOptions): GpioInput;
+export function output(options: GpioOutputOptions): GpioOutput;
+
+/** Runtime operations linked by the SDK native binding catalog. */
+export function gpioRead(pin: GpioInput): boolean;
+export function gpioWrite(pin: GpioOutput, value: boolean): void;

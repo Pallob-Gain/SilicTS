@@ -1,0 +1,12 @@
+{
+	"build": {
+		"NAME": "blink-pins"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/pins/digital"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

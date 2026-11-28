@@ -1,0 +1,17 @@
+[package]
+name = "uvm-aot"
+version = "0.1.0"
+edition = "2021"
+description = "uVM verified package to LLVM ahead-of-time compiler"
+publish = false
+
+[dependencies]
+uvm-runtime = { path = "../runtime" }
+
+[lib]
+name = "uvm_aot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uvm-aot"
+path = "src/main.rs"

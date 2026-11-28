@@ -1,0 +1,48 @@
+{
+	"defines": {
+		"lpm013m126a": {
+			"width": 176,
+			"height": 176,
+			"dither": false
+		}
+	},
+	"preload": [
+		"lpm013m126a"
+	],
+	"platforms": {
+		"esp": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi",
+				"$(COMMODETTO)/manifest_bitmap.json"
+			],
+			"modules": {
+				"*": "$(MODULES)/drivers/lpm013m126a/*"
+			},
+			"defines": {
+				"lpm013m126a": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "#HSPI"
+				}
+			}
+		},
+		"esp32": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi",
+				"$(COMMODETTO)/manifest_bitmap.json"
+			],
+			"modules": {
+				"*": "$(MODULES)/drivers/lpm013m126a/*"
+			},
+			"defines": {
+				"lpm013m126a": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "HSPI_HOST"
+				}
+			}
+		}
+	}
+}

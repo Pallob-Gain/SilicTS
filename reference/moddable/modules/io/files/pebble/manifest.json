@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/files/pebble",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/files/pebble/manifest.json moved to $(MODDABLE)/modules/embedded/storage/files/pebble"
+		}
+	}
+}

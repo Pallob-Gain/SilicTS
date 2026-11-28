@@ -1,0 +1,40 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(MODDABLE)/modules/piu/MC/outline"
+	],
+	"config": {
+		"rotation": 90
+	},
+	"defines": {
+		"XS_MODS": 1
+	},
+	"creation": {
+		"static": 32768,
+		"chunk": {
+			"initial": 1536,
+			"incremental": 512
+		},
+		"heap": {
+			"initial": 512,
+			"incremental": 64
+		},
+		"keys": {
+			"available": 256
+		},
+		"stack": 256
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"$(MODULES)/base/modules/*"
+		]
+	},
+	"strip": "[]",
+	"resources":{
+		"*-alpha": [
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-18"
+		]
+	}
+}

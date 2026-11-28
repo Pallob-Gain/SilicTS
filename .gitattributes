@@ -1,0 +1,37 @@
+# Preserve original CRLF blobs when the intact Moddable SDK is relocated.
+"reference/moddable/build/devices/nrf52/config/FreeRTOSConfig.h" -text
+"reference/moddable/build/devices/nrf52/config/app_usbd_cdc_acm.c" -text
+"reference/moddable/build/devices/nrf52/config/sdk_config.h" -text
+"reference/moddable/build/devices/nrf52/xsProj/hex/ble_app_hrs_freertos_pca10040_s132.hex" -text
+"reference/moddable/build/devices/nrf52/xsProj/hex/ble_app_hrs_freertos_pca10056_s140.hex" -text
+"reference/moddable/build/devices/nrf52/xsProj/hex/license.txt" -text
+"reference/moddable/build/devices/nrf52/xsProj/moddable_startup_nrf52840.S" -text
+"reference/moddable/build/devices/nrf52/xsProj/pca10056/s140/ses/flash_placement.xml" -text
+"reference/moddable/build/devices/nrf52/xsProj/pca10056/s140/ses/xsproj_Debug.jlink" -text
+"reference/moddable/build/devices/nrf52/xsProj/pca10056/s140/ses/xsproj_Release.jlink" -text
+"reference/moddable/build/devices/nrf52/xsProj/xsproj.eww" -text
+"reference/moddable/build/devices/pico/lib/sparkfun-pico/sparkfun_pico/tlsf/include/tlsf.h" -text
+"reference/moddable/build/devices/pico/lib/sparkfun-pico/sparkfun_pico/tlsf/tlsf.c" -text
+"reference/moddable/build/makefiles/win/parallel_build.bat" -text
+"reference/moddable/build/makefiles/win/serial2xsbug.mak" -text
+"reference/moddable/build/makefiles/win/tools.mak" -text
+"reference/moddable/documentation/devices/nrf52.md" -text
+"reference/moddable/documentation/xs/XS Scopes.md" -text
+"reference/moddable/examples/commodetto/jpeghttp/main.js" -text
+"reference/moddable/examples/network/http/httpserverresource/bartleby.txt" -text
+"reference/moddable/licenses/OFL.txt" -text
+"reference/moddable/modules/commodetto/miniz.c" -text
+"reference/moddable/modules/commodetto/picojpeg.h" -text
+"reference/moddable/modules/data/zlib/miniz.c" -text
+"reference/moddable/modules/drivers/bmp280/gecko/bmp280.c" -text
+"reference/moddable/tools/adpcm-lib.c" -text
+"reference/moddable/tools/adpcm-lib.h" -text
+"reference/moddable/tools/mcconfig/nmake.win.mk" -text
+"reference/moddable/tools/mcconfig/nmake.x-cli-win.mk" -text
+"reference/moddable/tools/mcconfig/nmake.x-win.mk" -text
+"reference/moddable/tools/tool.c" -text
+"reference/moddable/tools/tool.js" -text
+"reference/moddable/xs/makefiles/win/xsc.mak" -text
+"reference/moddable/xs/makefiles/win/xsid.mak" -text
+"reference/moddable/xs/makefiles/win/xsl.mak" -text
+"reference/moddable/xs/makefiles/win/xst.mak" -text

@@ -1,0 +1,9 @@
+{
+	"include": [
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/peripherals/qwiic_alphanumeric"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

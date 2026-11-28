@@ -1,0 +1,57 @@
+{
+	"name": "silicts",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"typecheck": "tsc --project tsconfig.json",
+		"build:gpios:package": "node tools/silicts.mjs build examples/gpios/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm",
+		"build:gpios": "npm run build:gpios:package && node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device",
+		"sim:gpios": "npm run build:gpios:package && node tools/silicts.mjs run out/gpios.uvm --gui",
+		"upload:gpios": "npm run upload:binary -- --directory out/gpios-device --port COM45",
+		"build:runtime": "cargo build -p uvm-runtime",
+		"build:buffer:package": "node tools/silicts.mjs build examples/buffer/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm",
+		"build:buffer": "npm run build:buffer:package && node tools/silicts.mjs firmware out/buffer.uvm -o out/buffer-device",
+		"upload:buffer": "npm run upload:binary -- --directory out/buffer-device --port COM45",
+		"sim:buffer": "npm run build:buffer:package && node tools/silicts.mjs run out/buffer.uvm --gui",
+		"build:timers": "node tools/silicts.mjs build examples/timers/main.ts --target uvm-esp32s3-reference -o out/timers.uvm && node tools/silicts.mjs firmware out/timers.uvm -o out/timers-device",
+		"sim:timers": "npm run build:timers && node tools/silicts.mjs run out/timers.uvm",
+		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45",
+		"build:firmware": "node tools/silicts.mjs build examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/firmware.uvm && node tools/silicts.mjs firmware out/firmware.uvm -o out/firmware-device",
+		"upload:binary": "node tools/upload-firmware.mjs",
+		"upload:firmware": "npm run upload:binary -- --directory out/firmware-device --port COM45",
+		"upload:loop": "npm run upload:binary -- --directory out/loop-device --port COM45",
+		"build:aot": "node tools/silicts.mjs build examples/aot/main.ts -o out/aot.uvm && node tools/silicts.mjs aot out/aot.uvm --emit-ir out/aot.ll",
+		"test:aot": "node --test tests/aot.test.mjs",
+		"bench:aot": "node tools/benchmark-aot.mjs",
+		"probe:aot": "node tools/aot-probe.mjs",
+		"build:simulator": "cargo build -p uvm-simulator",
+		"build:counter": "node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm",
+		"build:loop": "node tools/silicts.mjs build examples/loop/main.ts --target uvm-esp32s3-reference -o out/loop.uvm && node tools/silicts.mjs firmware  out/loop.uvm -o out/loop-device",
+		"build:headless": "node tools/silicts.mjs build examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm",
+		"build:desktop": "node tools/silicts.mjs build examples/desktop/main.ts --target desktop -o out/desktop.uvm",
+		"build:peripherals": "node tools/silicts.mjs build examples/peripherals/main.tsx --target uvm-esp32s3-reference -o out/peripherals.uvm",
+		"build:serial": "node tools/silicts.mjs build examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
+		"build:exceptions": "node tools/silicts.mjs build examples/exceptions/main.tsx --target desktop -o out/exceptions.uvm",
+		"build:assets": "node tools/silicts.mjs build examples/assets/main.tsx --target desktop  -o out/assets.uvm",
+		"build:smart-hub": "node tools/silicts.mjs build examples/smart-hub/main.ts --target desktop --assets external -o out/smart-hub.uvm",
+		"build:modules": "node tools/silicts.mjs build examples/modules/main.tsx --target desktop -o out/modules.uvm",
+		"sim:modules": "npm run build:modules && node tools/silicts.mjs run out/modules.uvm",
+		"sim:smart-hub": "npm run build:smart-hub && node tools/silicts.mjs run out/smart-hub.uvm",
+		"sim:loop": "node tools/silicts.mjs run out/loop.uvm",
+		"sim": "node tools/silicts.mjs run out/counter.uvm",
+		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test tests/*.test.mjs",
+		"test:gui": "npm run build:counter && node tools/silicts.mjs run out/counter.uvm --smoke-test && node tools/silicts.mjs run out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && node tools/silicts.mjs run out/headless.uvm --gui --smoke-test && npm run build:peripherals && node tools/silicts.mjs run out/peripherals.uvm --smoke-test && npm run build:serial && node tools/silicts.mjs run out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && node tools/silicts.mjs run out/exceptions.uvm --smoke-test && npm run build:assets && node tools/silicts.mjs run out/assets.uvm --smoke-test && npm run build:smart-hub && node tools/silicts.mjs run out/smart-hub.uvm --smoke-test && npm run build:modules && node tools/silicts.mjs run out/modules.uvm --smoke-test",
+		"setup:firmware": "node tools/setup-esp.mjs --install"
+	},
+	"dependencies": {
+		"pngjs": "7.0.0",
+		"typescript": "5.9.3"
+	},
+	"bin": {
+		"silicts": "tools/silicts.mjs"
+	}
+}

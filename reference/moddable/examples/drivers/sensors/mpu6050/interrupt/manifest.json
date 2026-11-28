@@ -1,0 +1,26 @@
+{
+	"build": {
+		"NAME": "interrupt-mpu6050"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/mpu6050",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/i2c"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"platforms": {
+		"esp": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		},
+		"esp32": {
+			"config": {
+				"interrupt_pin": 13
+			}
+		}
+	}
+}

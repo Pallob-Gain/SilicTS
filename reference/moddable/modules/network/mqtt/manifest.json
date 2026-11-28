@@ -1,0 +1,16 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/websocket",
+		"$(MODDABLE)/modules/network/socket"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/network/mqtt/*"
+		]
+	},
+	"preload": [
+		"mqtt"
+	],
+	"warning": "** ECMA-419 MQTT Client recommended over classic 'mqtt' module **"
+}

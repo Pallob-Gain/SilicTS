@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/bluetoothle/peripheral",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ble/server/manifest.json moved to $(MODDABLE)/modules/embedded/io/bluetoothle/peripheral"
+		}
+	}
+}

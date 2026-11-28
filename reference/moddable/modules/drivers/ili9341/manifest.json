@@ -1,0 +1,29 @@
+{
+	"include": [
+		"$(MODULES)/pins/spi",
+		"$(COMMODETTO)/manifest_bitmap.json"
+	],
+	"defines": {
+		"ili9341": {
+			"width": 240,
+			"height": 320,
+			"hz": 40000000
+		}
+	},
+	"modules": {
+		"*": "$(MODULES)/drivers/ili9341/*"
+	},
+	"platforms": {
+		"mac": {},
+		"win": {},
+		"lin": {},
+		"...": {
+			"modules": {
+				"*": "$(MODULES)/pins/digital/$(PLATFORM)/modGPIO"
+			}
+		}
+	},
+	"preload": [
+		"ili9341"
+	]
+}

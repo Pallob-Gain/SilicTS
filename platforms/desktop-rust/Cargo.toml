@@ -1,0 +1,22 @@
+# uVM native simulator. Project license not yet selected.
+[package]
+name = "uvm-simulator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Native Rust desktop simulator for compiled uVM applications"
+publish = false
+
+[dependencies]
+uvm-runtime = { path = "../../runtime" }
+uvm-lvgl = { path = "../lvgl" }
+gtk = { package = "gtk4", version = "=0.11.5", features = ["v4_8"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "=4.10.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Registry"] }

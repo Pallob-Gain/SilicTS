@@ -1,0 +1,19 @@
+{
+	"build": {
+		"NAME": "clock-commodetto"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/examples/manifest_net.json"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"resources": {
+		"*-alpha": "./digits"
+	},
+	"config": {
+		"sntp": "pool.ntp.org"
+	}
+}

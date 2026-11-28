@@ -1,0 +1,1445 @@
+// uVM native retained renderer. Project license not yet selected.
+// Application expressions and events execute only in the portable VM.
+mod native;
+pub use native::{Area, PixelFormat};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    pub fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+    fn splat(value: f64) -> Self {
+        Self::new(value, value)
+    }
+}
+impl std::ops::Add for Point {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+impl std::ops::Sub for Point {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+impl std::ops::Mul<f64> for Point {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub min: Point,
+    pub max: Point,
+}
+
+impl Rect {
+    pub const NOTHING: Self = Self {
+        min: Point::ZERO,
+        max: Point::ZERO,
+    };
+    pub fn from_min_size(min: Point, size: Point) -> Self {
+        Self {
+            min,
+            max: min + size,
+        }
+    }
+    pub fn from_center_size(center: Point, size: Point) -> Self {
+        Self::from_min_size(center - size * 0.5, size)
+    }
+    pub fn from_min_max(min: Point, max: Point) -> Self {
+        Self { min, max }
+    }
+    pub fn width(self) -> f64 {
+        (self.max.x - self.min.x).max(0.0)
+    }
+    pub fn height(self) -> f64 {
+        (self.max.y - self.min.y).max(0.0)
+    }
+    pub fn size(self) -> Point {
+        Point::new(self.width(), self.height())
+    }
+    pub fn center(self) -> Point {
+        (self.min + self.max) * 0.5
+    }
+    pub fn contains(self, point: Point) -> bool {
+        self.is_positive()
+            && point.x >= self.min.x
+            && point.x < self.max.x
+            && point.y >= self.min.y
+            && point.y < self.max.y
+    }
+    pub fn is_positive(self) -> bool {
+        self.max.x > self.min.x && self.max.y > self.min.y
+    }
+    fn shrink(self, value: f64) -> Self {
+        Self::from_min_max(
+            self.min + Point::splat(value),
+            self.max - Point::splat(value),
+        )
+    }
+    fn intersect(self, rhs: Self) -> Self {
+        Self::from_min_max(
+            Point::new(self.min.x.max(rhs.min.x), self.min.y.max(rhs.min.y)),
+            Point::new(self.max.x.min(rhs.max.x), self.max.y.min(rhs.max.y)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Color {
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+}
+
+impl Color {
+    const fn rgb(red: u8, green: u8, blue: u8) -> Self {
+        Self::rgba(red, green, blue, 255)
+    }
+    const fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> Self {
+        Self {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+    fn argb(self) -> u32 {
+        (u32::from(self.alpha) << 24)
+            | (u32::from(self.red) << 16)
+            | (u32::from(self.green) << 8)
+            | u32::from(self.blue)
+    }
+}
+
+pub const DEFAULT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WIDGETS: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct Asset {
+    size: [usize; 2],
+    byte_length: usize,
+}
+
+struct CachedImage {
+    pixels: Vec<u8>,
+    byte_length: usize,
+    last_used: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    id: usize,
+    parent: Option<usize>,
+    kind: String,
+    text: String,
+    style: Value,
+    visible: bool,
+    value: f64,
+    variant: String,
+    asset: Option<usize>,
+    fit: String,
+    children: Vec<usize>,
+    font_size: f64,
+    bold: bool,
+    color: Color,
+    background: Color,
+    border: Color,
+}
+
+fn number(style: &Value, key: &str, default: f64) -> f64 {
+    style.get(key).and_then(Value::as_f64).unwrap_or(default)
+}
+
+fn word<'a>(value: &'a Value, key: &str, default: &'a str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn color(value: &str) -> Result<Color, String> {
+    if let Some(hex) = value.strip_prefix('#') {
+        let expanded = match hex.len() {
+            3 | 4 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
+            6 | 8 => hex.to_owned(),
+            _ => return Err(format!("Unsupported color {value}")),
+        };
+        if !expanded.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("Unsupported color {value}"));
+        }
+        let channels: Vec<_> = expanded
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        return Ok(Color::rgba(
+            channels[0],
+            channels[1],
+            channels[2],
+            *channels.get(3).unwrap_or(&255),
+        ));
+    }
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "transparent" => Color::rgba(0, 0, 0, 0),
+        "black" => Color::rgb(0, 0, 0),
+        "white" => Color::rgb(255, 255, 255),
+        "red" => Color::rgb(255, 0, 0),
+        "green" => Color::rgb(0, 128, 0),
+        "lime" => Color::rgb(0, 255, 0),
+        "blue" => Color::rgb(0, 0, 255),
+        "yellow" => Color::rgb(255, 255, 0),
+        "cyan" | "aqua" => Color::rgb(0, 255, 255),
+        "magenta" | "fuchsia" => Color::rgb(255, 0, 255),
+        "gray" | "grey" => Color::rgb(128, 128, 128),
+        "silver" => Color::rgb(192, 192, 192),
+        "orange" => Color::rgb(255, 165, 0),
+        "purple" => Color::rgb(128, 0, 128),
+        "pink" => Color::rgb(255, 192, 203),
+        "navy" => Color::rgb(0, 0, 128),
+        "teal" => Color::rgb(0, 128, 128),
+        "olive" => Color::rgb(128, 128, 0),
+        "maroon" => Color::rgb(128, 0, 0),
+        "brown" => Color::rgb(165, 42, 42),
+        _ => {
+            return Err(format!(
+                "Unsupported color {value}; use a hexadecimal color"
+            ));
+        }
+    })
+}
+
+fn parse_style(text: &str) -> Result<Value, String> {
+    let style: Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid widget style: {e}"))?;
+    let entries = style.as_object().ok_or("Widget style must be an object")?;
+    for (key, value) in entries {
+        match key.as_str() {
+            "flex" | "fontSize" | "padding" | "gap" | "width" | "height" | "borderRadius"
+            | "borderWidth" => {
+                let n = value.as_f64().ok_or("Style dimension must be numeric")?;
+                if !n.is_finite() || !(0.0..=4096.0).contains(&n) {
+                    return Err("Style dimension must be within 0..4096".into());
+                }
+            }
+            "backgroundColor" | "color" | "borderColor" => {
+                color(value.as_str().ok_or("Style color must be text")?)?;
+            }
+            "flexDirection" if matches!(value.as_str(), Some("row" | "column")) => {}
+            "alignItems"
+                if matches!(
+                    value.as_str(),
+                    Some("flex-start" | "center" | "flex-end" | "stretch")
+                ) => {}
+            "justifyContent"
+                if matches!(value.as_str(), Some("flex-start" | "center" | "flex-end")) => {}
+            "fontWeight" if matches!(value.as_str(), Some("normal" | "bold")) => {}
+            "textAlign" if matches!(value.as_str(), Some("left" | "center" | "right")) => {}
+            _ => return Err(format!("Unsupported widget style {key}")),
+        }
+    }
+    Ok(style)
+}
+
+fn decode_assets(reply: &Value) -> Result<BTreeMap<usize, Asset>, String> {
+    if reply["type"] != "asset-index" {
+        return Err("Expected metadata-only asset index".into());
+    }
+    decode_asset_records(&reply["assets"])
+}
+
+fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, String> {
+    let records = records.as_array().ok_or("Assets must be an array")?;
+    if records.len() > 128 {
+        return Err("Too many image assets".into());
+    }
+    let mut assets = BTreeMap::new();
+    let mut total = 0;
+    let mut embedded = 0;
+    for (id, record) in records.iter().enumerate() {
+        if record["id"].as_u64() != Some(id as u64) || record["kind"] != "rgba8" {
+            return Err("Invalid image asset identity".into());
+        }
+        let width = record["width"]
+            .as_u64()
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or("Invalid image width")? as usize;
+        let height = record["height"]
+            .as_u64()
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or("Invalid image height")? as usize;
+        let length = width * height * 4;
+        total += length;
+        if record["storage"] != "external" {
+            if !record["storage"].is_null() && record["storage"] != "embedded" {
+                return Err("Invalid image storage kind".into());
+            }
+            embedded += length;
+        }
+        if total > MAX_CACHE_BYTES
+            || embedded > DEFAULT_CACHE_BYTES
+            || record["byteLength"].as_u64() != Some(length as u64)
+        {
+            return Err("Invalid image byte budget".into());
+        }
+        if record.get("data").is_some() {
+            return Err("Asset index must not contain decoded image data".into());
+        }
+        assets.insert(
+            id,
+            Asset {
+                size: [width, height],
+                byte_length: length,
+            },
+        );
+    }
+    Ok(assets)
+}
+
+pub struct Renderer {
+    assets: BTreeMap<usize, Asset>,
+    nodes: Vec<Node>,
+    textures: BTreeMap<usize, CachedImage>,
+    cache_bytes: usize,
+    resident_bytes: usize,
+    use_clock: u64,
+    rects: Vec<Option<Rect>>,
+    hit_rects: Vec<Option<Rect>>,
+    clips: Vec<Rect>,
+    input_enabled: bool,
+    pub scale: f64,
+    display: Option<native::Display>,
+    format: PixelFormat,
+}
+
+impl Renderer {
+    pub fn new(assets: &Value) -> Result<Self, String> {
+        Self::with_cache_budget(assets, DEFAULT_CACHE_BYTES)
+    }
+
+    pub fn with_cache_budget(assets: &Value, cache_bytes: usize) -> Result<Self, String> {
+        Self::with_decoded_assets(decode_assets(assets)?, cache_bytes)
+    }
+
+    /// Initialize from a runtime snapshot's metadata. Asset pixels remain lazy;
+    /// the snapshot's `assets` array is not an `asset-index` protocol response.
+    pub fn from_snapshot_with_cache_budget(
+        snapshot: &Value,
+        cache_bytes: usize,
+    ) -> Result<Self, String> {
+        if snapshot["type"] != "snapshot" {
+            return Err("Expected runtime snapshot".into());
+        }
+        Self::with_decoded_assets(decode_asset_records(&snapshot["assets"])?, cache_bytes)
+    }
+
+    fn with_decoded_assets(
+        assets: BTreeMap<usize, Asset>,
+        cache_bytes: usize,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_CACHE_BYTES).contains(&cache_bytes) {
+            return Err("Image cache must be nonzero and at most 64 MiB".into());
+        }
+        Ok(Self {
+            assets,
+            nodes: Vec::new(),
+            textures: BTreeMap::new(),
+            cache_bytes,
+            resident_bytes: 0,
+            use_clock: 0,
+            rects: Vec::new(),
+            hit_rects: Vec::new(),
+            clips: Vec::new(),
+            input_enabled: false,
+            scale: 1.0,
+            display: None,
+            format: PixelFormat::Bgra8888,
+        })
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(display) = &self.display {
+            display.clear();
+        }
+        self.nodes.clear();
+        self.rects.clear();
+        self.hit_rects.clear();
+        self.clips.clear();
+        self.input_enabled = false;
+        self.clear_textures();
+    }
+
+    pub fn clear_textures(&mut self) {
+        if let Some(display) = &self.display {
+            display.clear_images();
+        }
+        self.textures.clear();
+        self.resident_bytes = 0;
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+    pub fn cache_budget(&self) -> usize {
+        self.cache_bytes
+    }
+    pub fn asset_count(&self) -> usize {
+        self.assets.len()
+    }
+
+    fn cache_visible(
+        &mut self,
+        visible: &BTreeSet<usize>,
+        mut load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let working_bytes: usize = visible.iter().map(|id| self.assets[id].byte_length).sum();
+        if working_bytes > self.cache_bytes {
+            self.clear_textures();
+            return Err(format!(
+                "Visible images need {working_bytes} RGBA bytes, but the image cache allows {} bytes. Increase --asset-cache-mib or reduce visible images.",
+                self.cache_bytes
+            ));
+        }
+        let missing: usize = visible
+            .iter()
+            .filter(|id| !self.textures.contains_key(*id))
+            .map(|id| self.assets[id].byte_length)
+            .sum();
+        while self.resident_bytes + missing > self.cache_bytes {
+            let id = self
+                .textures
+                .iter()
+                .filter(|(id, _)| !visible.contains(*id))
+                .min_by_key(|(_, texture)| texture.last_used)
+                .map(|(id, _)| *id)
+                .ok_or("No unused texture can be evicted")?;
+            self.resident_bytes -= self.textures.remove(&id).unwrap().byte_length;
+        }
+        self.use_clock = self.use_clock.saturating_add(1);
+        for id in visible {
+            if let Some(texture) = self.textures.get_mut(id) {
+                texture.last_used = self.use_clock;
+                continue;
+            }
+            let asset = &self.assets[id];
+            let mut pixels = match load(*id) {
+                Ok(pixels) if pixels.len() == asset.byte_length => pixels,
+                Ok(_) => {
+                    self.clear_textures();
+                    return Err(format!("Image asset {id} has an invalid pixel length"));
+                }
+                Err(error) => {
+                    self.clear_textures();
+                    return Err(format!("Cannot load image asset {id}: {error}"));
+                }
+            };
+            // LVGL uses straight-alpha BGRA8888; convert in place, keeping one pixel allocation.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            self.resident_bytes += asset.byte_length;
+            self.textures.insert(
+                *id,
+                CachedImage {
+                    pixels,
+                    byte_length: asset.byte_length,
+                    last_used: self.use_clock,
+                },
+            );
+        }
+        Ok(())
+    }
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+    pub fn image_count(&self) -> usize {
+        self.textures.len()
+    }
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<usize> {
+        if !self.input_enabled || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let point = Point::new(x, y);
+        self.nodes
+            .iter()
+            .rev()
+            .find(|node| {
+                node.kind == "Button"
+                    && self
+                        .hit_rects
+                        .get(node.id)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|rect| rect.contains(point))
+            })
+            .map(|node| node.id)
+    }
+    pub fn node_rect(&self, id: usize) -> Option<Rect> {
+        self.rects.get(id).copied().flatten()
+    }
+    /// Clipped physical canvas rectangle, suitable for synthetic pointer input.
+    pub fn hit_rect(&self, id: usize) -> Option<Rect> {
+        self.hit_rects.get(id).copied().flatten()
+    }
+    pub fn visible_buttons(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .filter(|node| node.kind == "Button" && self.is_visible(node.id))
+            .map(|node| node.id)
+            .collect()
+    }
+    pub fn is_visible(&self, id: usize) -> bool {
+        let mut cursor = Some(id);
+        while let Some(id) = cursor {
+            let Some(node) = self.nodes.get(id) else {
+                return false;
+            };
+            if !node.visible {
+                return false;
+            }
+            cursor = node.parent;
+        }
+        true
+    }
+
+    pub fn sync(&mut self, snapshot: &Value) -> Result<(), String> {
+        let records = snapshot["widgets"]
+            .as_array()
+            .ok_or("Snapshot widgets must be an array")?;
+        if records.len() > MAX_WIDGETS {
+            return Err("Too many renderer widgets".into());
+        }
+        let mut nodes: Vec<Node> = Vec::with_capacity(records.len());
+        for (id, record) in records.iter().enumerate() {
+            if record["id"].as_u64() != Some(id as u64) {
+                return Err("Widgets must have consecutive IDs".into());
+            }
+            let parent = if record["parent"].is_null() {
+                None
+            } else {
+                Some(record["parent"].as_u64().ok_or("Invalid parent")? as usize)
+            };
+            if id == 0 && parent.is_some()
+                || id > 0 && parent.is_none()
+                || parent.is_some_and(|p| p >= id || nodes[p].kind != "View")
+            {
+                return Err("Widget parent must be an earlier View with one root".into());
+            }
+            let kind = record["kind"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "View" | "Text" | "Button" | "Image" | "Progress"))
+                .ok_or("Invalid widget kind")?
+                .to_owned();
+            if id == 0 && kind != "View" {
+                return Err("Root widget must be a View".into());
+            }
+            let style = parse_style(record["style"].as_str().ok_or("Missing widget style")?)?;
+            let keys = style.as_object().unwrap();
+            if kind != "View"
+                && ["gap", "flexDirection", "alignItems", "justifyContent"]
+                    .iter()
+                    .any(|key| keys.contains_key(*key))
+            {
+                return Err("Only View supports container styles".into());
+            }
+            if !matches!(kind.as_str(), "View" | "Button")
+                && ["borderRadius", "borderWidth", "borderColor"]
+                    .iter()
+                    .any(|key| keys.contains_key(*key))
+            {
+                return Err("Only View and Button support borders".into());
+            }
+            for (key, maximum) in [("borderRadius", 128.0), ("borderWidth", 16.0)] {
+                if let Some(n) = style.get(key).and_then(Value::as_f64) {
+                    if n.fract() != 0.0 || n > maximum {
+                        return Err(format!("Invalid {key}"));
+                    }
+                }
+            }
+            if kind == "Image" || kind == "Progress" {
+                for key in keys.keys() {
+                    if !matches!(key.as_str(), "width" | "height" | "backgroundColor")
+                        && !(kind == "Progress" && key == "color")
+                    {
+                        return Err(format!("Unsupported {kind} style {key}"));
+                    }
+                }
+                for key in ["width", "height"] {
+                    if let Some(n) = style.get(key).and_then(Value::as_f64) {
+                        if n.fract() != 0.0 || !(1.0..=1024.0).contains(&n) {
+                            return Err(format!("Invalid {kind} {key}"));
+                        }
+                    }
+                }
+            }
+            let text = record["text"]
+                .as_str()
+                .filter(|s| s.len() <= 65536)
+                .ok_or("Invalid widget text")?
+                .to_owned();
+            if matches!(kind.as_str(), "Image" | "Progress") && !text.is_empty() {
+                return Err("Image and Progress cannot contain text".into());
+            }
+            if kind != "Image" && (record.get("asset").is_some() || record.get("fit").is_some()) {
+                return Err("Only Image can reference an image asset".into());
+            }
+            if kind != "Progress"
+                && (record.get("value").is_some() || record.get("variant").is_some())
+            {
+                return Err("Only Progress can have value and variant".into());
+            }
+            let visible = if let Some(value) = record.get("visible") {
+                if kind != "View" || id == 0 {
+                    return Err("Only non-root Views have visibility".into());
+                }
+                value.as_bool().ok_or("Visibility must be Boolean")?
+            } else {
+                true
+            };
+            let ancestor = parent.map(|p| &nodes[p]);
+            let inherited_color = ancestor.map_or(Color::rgb(234, 242, 247), |n| n.color);
+            let inherited_background = ancestor.map_or(Color::rgb(16, 24, 32), |n| n.background);
+            let foreground = style
+                .get("color")
+                .map(|v| color(v.as_str().unwrap()))
+                .transpose()?
+                .unwrap_or(inherited_color);
+            let background = style
+                .get("backgroundColor")
+                .map(|v| color(v.as_str().unwrap()))
+                .transpose()?
+                .unwrap_or(if kind == "Button" {
+                    Color::rgb(40, 66, 88)
+                } else {
+                    inherited_background
+                });
+            let border = style
+                .get("borderColor")
+                .map(|v| color(v.as_str().unwrap()))
+                .transpose()?
+                .unwrap_or(foreground);
+            let font_size =
+                number(&style, "fontSize", ancestor.map_or(16.0, |n| n.font_size)).max(1.0);
+            let bold = word(
+                &style,
+                "fontWeight",
+                if ancestor.is_some_and(|n| n.bold) {
+                    "bold"
+                } else {
+                    "normal"
+                },
+            ) == "bold";
+            let asset = if kind == "Image" {
+                let id = record["asset"].as_u64().ok_or("Invalid Image reference")? as usize;
+                if !self.assets.contains_key(&id) {
+                    return Err("Image references a missing asset".into());
+                }
+                Some(id)
+            } else {
+                None
+            };
+            let fit = word(record, "fit", "contain").to_owned();
+            if asset.is_some() && !matches!(fit.as_str(), "contain" | "cover" | "stretch") {
+                return Err("Invalid Image fit".into());
+            }
+            let value = if kind == "Progress" {
+                record["value"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+                    .ok_or("Invalid Progress value")? as f64
+            } else {
+                0.0
+            };
+            let variant = word(record, "variant", "bar").to_owned();
+            if kind == "Progress" && !matches!(variant.as_str(), "bar" | "ring") {
+                return Err("Invalid Progress variant".into());
+            }
+            nodes.push(Node {
+                id,
+                parent,
+                kind,
+                text,
+                style,
+                visible,
+                value,
+                variant,
+                asset,
+                fit,
+                children: Vec::new(),
+                font_size,
+                bold,
+                color: foreground,
+                background,
+                border,
+            });
+            if let Some(parent) = parent {
+                nodes[parent].children.push(id);
+            }
+        }
+        if self.nodes.len() != nodes.len()
+            || self.nodes.iter().zip(&nodes).any(|(old, new)| {
+                old.kind != new.kind || old.variant != new.variant || old.parent != new.parent
+            })
+        {
+            if let Some(display) = &self.display {
+                display.clear();
+            }
+        }
+        self.nodes = nodes;
+        self.rects = vec![None; self.nodes.len()];
+        self.hit_rects = vec![None; self.nodes.len()];
+        self.clips = vec![Rect::NOTHING; self.nodes.len()];
+        if self.nodes.is_empty() {
+            self.clear_textures();
+        }
+        Ok(())
+    }
+
+    fn sizes(&self) -> Result<Vec<Point>, String> {
+        let mut sizes = vec![Point::ZERO; self.nodes.len()];
+        for node in self.nodes.iter().rev() {
+            let pad = number(&node.style, "padding", 0.0)
+                .max(number(&node.style, "borderWidth", 0.0))
+                .max(if node.kind == "View" {
+                    number(&node.style, "borderRadius", 0.0)
+                } else {
+                    0.0
+                });
+            let mut size = match node.kind.as_str() {
+                "View" => {
+                    let row = word(&node.style, "flexDirection", "column") == "row";
+                    let children: Vec<_> = node
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|id| self.nodes[*id].visible)
+                        .collect();
+                    let gap =
+                        number(&node.style, "gap", 0.0) * children.len().saturating_sub(1) as f64;
+                    let mut size = Point::ZERO;
+                    for child in children {
+                        if row {
+                            size.x += sizes[child].x;
+                            size.y = size.y.max(sizes[child].y);
+                        } else {
+                            size.y += sizes[child].y;
+                            size.x = size.x.max(sizes[child].x);
+                        }
+                    }
+                    if row {
+                        size.x += gap;
+                    } else {
+                        size.y += gap;
+                    }
+                    size + Point::splat(pad * 2.0)
+                }
+                "Image" => {
+                    let source = &self.assets[&node.asset.unwrap()];
+                    match (
+                        node.style.get("width").and_then(Value::as_f64),
+                        node.style.get("height").and_then(Value::as_f64),
+                    ) {
+                        (Some(w), None) => {
+                            Point::new(w, w * source.size[1] as f64 / source.size[0] as f64)
+                        }
+                        (None, Some(h)) => {
+                            Point::new(h * source.size[0] as f64 / source.size[1] as f64, h)
+                        }
+                        _ => Point::new(source.size[0] as f64, source.size[1] as f64),
+                    }
+                }
+                "Progress" if node.variant == "ring" => Point::splat(96.0),
+                "Progress" => Point::new(160.0, 12.0),
+                _ => {
+                    self.display
+                        .as_ref()
+                        .unwrap()
+                        .measure(&node.text, node.font_size, node.bold)?
+                        + Point::splat(pad * 2.0)
+                }
+            };
+            size.x = number(&node.style, "width", size.x).max(1.0);
+            size.y = number(&node.style, "height", size.y).max(1.0);
+            sizes[node.id] = size;
+        }
+        Ok(sizes)
+    }
+
+    fn layout(&mut self, logical: Point, sizes: &[Point]) {
+        self.rects.fill(None);
+        self.hit_rects.fill(None);
+        if self.nodes.is_empty() {
+            return;
+        }
+        let root = &self.nodes[0];
+        let root_size = Point::new(
+            number(&root.style, "width", logical.x),
+            number(&root.style, "height", logical.y),
+        );
+        self.rects[0] = Some(Rect::from_min_size((logical - root_size) * 0.5, root_size));
+        self.clips[0] = Rect::from_min_size(Point::ZERO, logical);
+        for id in 0..self.nodes.len() {
+            let Some(rect) = self.rects[id] else {
+                continue;
+            };
+            let node = &self.nodes[id];
+            if !node.visible {
+                self.rects[id] = None;
+                continue;
+            }
+            if node.kind != "View" {
+                continue;
+            }
+            let pad = number(&node.style, "padding", 0.0)
+                .max(number(&node.style, "borderWidth", 0.0))
+                .max(number(&node.style, "borderRadius", 0.0));
+            let inner = rect.shrink(pad.min(rect.width().min(rect.height()) * 0.5));
+            let row = word(&node.style, "flexDirection", "column") == "row";
+            let align = word(&node.style, "alignItems", "flex-start");
+            let children: Vec<_> = node
+                .children
+                .iter()
+                .copied()
+                .filter(|child| self.nodes[*child].visible)
+                .collect();
+            let gap = number(&node.style, "gap", 0.0);
+            let axis = |size: Point| if row { size.x } else { size.y };
+            let cross = |size: Point| if row { size.y } else { size.x };
+            let used: f64 = children
+                .iter()
+                .map(|child| axis(sizes[*child]))
+                .sum::<f64>()
+                + gap * children.len().saturating_sub(1) as f64;
+            let extra = (axis(inner.size()) - used).max(0.0);
+            let flex: f64 = children
+                .iter()
+                .map(|child| number(&self.nodes[*child].style, "flex", 0.0))
+                .sum();
+            let mut cursor = if flex > 0.0 {
+                0.0
+            } else {
+                match word(&node.style, "justifyContent", "flex-start") {
+                    "center" => extra * 0.5,
+                    "flex-end" => extra,
+                    _ => 0.0,
+                }
+            };
+            for child in children {
+                let weight = number(&self.nodes[child].style, "flex", 0.0);
+                let mut size = sizes[child];
+                if flex > 0.0 && weight > 0.0 {
+                    if row {
+                        size.x += extra * weight / flex;
+                    } else {
+                        size.y += extra * weight / flex;
+                    }
+                }
+                if align == "stretch" || weight > 0.0 {
+                    if row && self.nodes[child].style.get("height").is_none() {
+                        size.y = inner.height();
+                    } else if !row && self.nodes[child].style.get("width").is_none() {
+                        size.x = inner.width();
+                    }
+                }
+                let offset = match align {
+                    "center" => (cross(inner.size()) - cross(size)) * 0.5,
+                    "flex-end" => cross(inner.size()) - cross(size),
+                    _ => 0.0,
+                };
+                let min = inner.min
+                    + if row {
+                        Point::new(cursor, offset)
+                    } else {
+                        Point::new(offset, cursor)
+                    };
+                self.rects[child] = Some(Rect::from_min_size(min, size));
+                self.clips[child] = self.clips[id].intersect(rect);
+                cursor += axis(size) + gap;
+            }
+        }
+    }
+
+    /// Select the native flush format before the first frame. Firmware uses RGB565.
+    pub fn set_pixel_format(&mut self, format: PixelFormat) {
+        if self.format != format {
+            self.display = None;
+            self.format = format;
+        }
+    }
+
+    /// Render the retained scene through actual LVGL widgets, using a 32-row draw buffer.
+    /// The host consumes each flush synchronously; firmware needs no full framebuffer.
+    pub fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        enabled: bool,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.render_viewport(
+            [f64::from(width), f64::from(height)],
+            width,
+            height,
+            enabled,
+            Rect::from_min_size(Point::ZERO, Point::new(f64::from(width), f64::from(height))),
+            load,
+            flush,
+        )
+    }
+
+    pub fn render_viewport(
+        &mut self,
+        viewport: [f64; 2],
+        width: u32,
+        height: u32,
+        enabled: bool,
+        physical_clip: Rect,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.input_enabled = false;
+        self.hit_rects.fill(None);
+        if !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+            || viewport
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err("Invalid renderer viewport or logical display dimensions".into());
+        }
+        if viewport[0] == 0.0 || viewport[1] == 0.0 {
+            return Ok(());
+        }
+        if self
+            .display
+            .as_ref()
+            .is_none_or(|display| display.width != width || display.height != height)
+        {
+            self.display = Some(native::Display::new(width, height, self.format)?);
+        }
+        // Detach image descriptors before evicting or replacing their owned pixel buffers.
+        self.display.as_ref().unwrap().clear_images();
+        let logical = Point::new(f64::from(width), f64::from(height));
+        let available = Point::new(viewport[0], viewport[1]);
+        self.scale = (available.x / logical.x)
+            .min(available.y / logical.y)
+            .clamp(0.001, 4.0);
+        let display_rect = Rect::from_center_size(available * 0.5, logical * self.scale);
+        let physical_clip = physical_clip.intersect(Rect::from_min_size(Point::ZERO, available));
+        let sizes = self.sizes()?;
+        self.layout(logical, &sizes);
+        let scale = self.scale;
+        let transform = |rect: Rect| {
+            Rect::from_min_size(display_rect.min + rect.min * scale, rect.size() * scale)
+        };
+        let visible: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let asset = node.asset?;
+                let rect = transform(self.rects[node.id]?);
+                let clip = transform(self.clips[node.id])
+                    .intersect(display_rect)
+                    .intersect(physical_clip);
+                rect.intersect(clip).is_positive().then_some(asset)
+            })
+            .collect();
+        self.cache_visible(&visible, load)?;
+        let display = self.display.as_ref().unwrap();
+        display.begin(self.nodes.len())?;
+        for node in &self.nodes {
+            let rect = self.rects[node.id].unwrap_or(Rect::NOTHING);
+            let hit = transform(self.clips[node.id].intersect(rect))
+                .intersect(display_rect)
+                .intersect(physical_clip);
+            let hidden = !hit.is_positive();
+            if !hidden {
+                self.hit_rects[node.id] = Some(hit);
+            }
+            let parent_rect = node
+                .parent
+                .and_then(|id| self.rects[id])
+                .unwrap_or(Rect::NOTHING);
+            // LVGL positions children from the parent's content origin, which
+            // already includes its border. uVM rectangles use absolute pixels.
+            let parent_border = node
+                .parent
+                .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
+            let kind = match node.kind.as_str() {
+                "Text" => 1,
+                "Button" => 2,
+                "Image" => 3,
+                "Progress" if node.variant == "ring" => 5,
+                "Progress" => 4,
+                _ => 0,
+            };
+            let (foreground, background) = if node.kind == "Progress" {
+                (
+                    node.style
+                        .get("color")
+                        .map(|value| color(value.as_str().unwrap()).unwrap())
+                        .unwrap_or(Color::rgb(100, 214, 177)),
+                    node.style
+                        .get("backgroundColor")
+                        .map(|value| color(value.as_str().unwrap()).unwrap())
+                        .unwrap_or(Color::rgb(48, 65, 82)),
+                )
+            } else {
+                (node.color, node.background)
+            };
+            let text = native::string(&if kind == 5 {
+                format!("{:.0}%", node.value)
+            } else {
+                node.text.clone()
+            });
+            let texture = node.asset.and_then(|id| self.textures.get(&id));
+            let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
+            display.upsert(&native::Widget {
+                id: node.id as u32,
+                parent: node.parent.map_or(-1, |id| id as i32),
+                kind,
+                x: (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
+                y: (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
+                width: rect.width().round().max(1.0) as i32,
+                height: rect.height().round().max(1.0) as i32,
+                hidden: u32::from(hidden),
+                foreground: foreground.argb(),
+                background: background.argb(),
+                border: node.border.argb(),
+                font_size: node.font_size.round() as i32,
+                bold: i32::from(node.bold),
+                align: match word(&node.style, "textAlign", "center") {
+                    "left" => 1,
+                    "right" => 2,
+                    _ => 0,
+                },
+                padding: number(&node.style, "padding", 0.0).round() as i32,
+                radius: number(&node.style, "borderRadius", 0.0).round() as i32,
+                border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
+                value: (node.value * 100.0).round() as i32,
+                fit: match node.fit.as_str() {
+                    "cover" => 1,
+                    "stretch" => 2,
+                    _ => 0,
+                },
+                image_width: source[0] as i32,
+                image_height: source[1] as i32,
+                text: text.as_ptr(),
+                pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
+            })?;
+        }
+        display.render(flush)?;
+        self.input_enabled = enabled;
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn empty() -> Renderer {
+        Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap()
+    }
+    fn node(id: usize, parent: Option<usize>, kind: &str, style: Value) -> Value {
+        json!({"id":id,"parent":parent,"kind":kind,"text":"","style":style.to_string()})
+    }
+
+    #[test]
+    fn hidden_views_do_not_allocate_space_or_expose_descendant_buttons() {
+        let mut renderer = empty();
+        let mut hidden = node(1, Some(0), "View", json!({"height":90}));
+        hidden["visible"] = json!(false);
+        renderer.sync(&json!({"widgets":[node(0,None,"View",json!({"padding":10,"gap":5})),hidden,node(2,Some(1),"Button",json!({})),node(3,Some(0),"Button",json!({"height":30}))]})).unwrap();
+        renderer.layout(
+            Point::new(200.0, 100.0),
+            &[
+                Point::ZERO,
+                Point::splat(90.0),
+                Point::splat(20.0),
+                Point::new(100.0, 30.0),
+            ],
+        );
+        assert_eq!(renderer.visible_buttons(), vec![3]);
+        assert_eq!(renderer.node_rect(3).unwrap().min, Point::new(10.0, 10.0));
+        assert!(renderer.node_rect(2).is_none());
+    }
+
+    #[test]
+    fn row_flex_gap_and_alignment_use_logical_pixels() {
+        let mut renderer = empty();
+        renderer.sync(&json!({"widgets":[node(0,None,"View",json!({"padding":10,"gap":10,"flexDirection":"row","alignItems":"center"})),node(1,Some(0),"Button",json!({"width":40,"height":20})),node(2,Some(0),"View",json!({"flex":1}))]})).unwrap();
+        renderer.layout(
+            Point::new(200.0, 100.0),
+            &[Point::ZERO, Point::new(40.0, 20.0), Point::new(20.0, 20.0)],
+        );
+        assert_eq!(
+            renderer.node_rect(1).unwrap(),
+            Rect::from_min_size(Point::new(10.0, 40.0), Point::new(40.0, 20.0))
+        );
+        assert_eq!(renderer.node_rect(2).unwrap().width(), 130.0);
+        assert_eq!(renderer.node_rect(2).unwrap().height(), 80.0);
+    }
+
+    #[test]
+    fn asset_metadata_rejects_pixels_and_invalid_dimensions_without_decoding() {
+        let reply = index(1);
+        assert_eq!(decode_assets(&reply).unwrap()[&0].byte_length, 4);
+        let mut bad = reply.clone();
+        bad["assets"][0]["byteLength"] = json!(8);
+        assert!(decode_assets(&bad).is_err());
+        let mut bad = reply.clone();
+        bad["assets"][0]["data"] = json!("retained pixels must not enter metadata");
+        assert!(decode_assets(&bad).is_err());
+        let mut bad = reply;
+        bad["assets"][0]["width"] = json!(1025);
+        assert!(decode_assets(&bad).is_err());
+    }
+
+    fn index(count: usize) -> Value {
+        json!({"type":"asset-index","assets":(0..count).map(|id|
+            json!({"id":id,"kind":"rgba8","width":1,"height":1,"byteLength":4}))
+            .collect::<Vec<_>>()})
+    }
+    fn image(id: usize, parent: usize, asset: usize) -> Value {
+        let mut result = node(id, Some(parent), "Image", json!({}));
+        result["asset"] = json!(asset);
+        result["fit"] = json!("contain");
+        result
+    }
+
+    #[test]
+    fn image_cache_loads_on_demand_reuses_visible_textures_and_evicts_unused_lru() {
+        let mut renderer = Renderer::with_cache_budget(&index(3), 8).unwrap();
+        assert_eq!(renderer.resident_bytes(), 0);
+        assert_eq!(renderer.texture_count(), 0);
+        let mut reads = Vec::new();
+        for ids in [vec![0, 1], vec![0], vec![2], vec![1]] {
+            renderer
+                .cache_visible(&ids.into_iter().collect(), |id| {
+                    reads.push(id);
+                    Ok(vec![255, 0, 128, 0])
+                })
+                .unwrap();
+            assert!(renderer.resident_bytes() <= 8);
+            assert!(renderer.texture_count() <= 2);
+        }
+        assert_eq!(reads, [0, 1, 2, 1]);
+        assert_eq!(
+            renderer.textures.keys().copied().collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(renderer.resident_bytes(), 8);
+        renderer.clear();
+        assert_eq!(renderer.resident_bytes(), 0);
+        assert_eq!(renderer.texture_count(), 0);
+    }
+
+    #[test]
+    fn visible_working_set_overflow_and_failed_reads_clear_cache_without_overshoot() {
+        let mut renderer = Renderer::with_cache_budget(&index(3), 8).unwrap();
+        renderer
+            .cache_visible(&[0].into(), |_| Ok(vec![0; 4]))
+            .unwrap();
+        let error = renderer
+            .cache_visible(&[0, 1, 2].into(), |_| {
+                panic!("Must check the working set before reading")
+            })
+            .unwrap_err();
+        assert!(error.contains("Visible images need 12") && error.contains("--asset-cache-mib"));
+        assert_eq!(renderer.resident_bytes(), 0);
+        assert_eq!(renderer.texture_count(), 0);
+        for failure in [Ok(vec![0; 3]), Err("missing external file".into())] {
+            assert!(
+                renderer
+                    .cache_visible(&[0].into(), |_| failure.clone())
+                    .is_err()
+            );
+            assert_eq!(renderer.resident_bytes(), 0);
+        }
+        renderer
+            .cache_visible(&[0].into(), |_| Ok(vec![0; 4]))
+            .unwrap();
+        renderer
+            .sync(&json!({"widgets":[],"faulted":true,"disposed":true}))
+            .unwrap();
+        assert_eq!(renderer.resident_bytes(), 0);
+        assert_eq!(renderer.texture_count(), 0);
+    }
+
+    fn frame(
+        renderer: &mut Renderer,
+        width: u32,
+        height: u32,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+    ) -> Vec<u8> {
+        let mut frame = vec![0; (width * height * 4) as usize];
+        renderer
+            .render(width, height, true, load, |area, pixels| {
+                for row in 0..area.height() {
+                    let offset = ((area.y1 as usize + row) * width as usize + area.x1 as usize) * 4;
+                    let length = area.width() * 4;
+                    frame[offset..offset + length]
+                        .copy_from_slice(&pixels[row * length..(row + 1) * length]);
+                }
+                Ok(())
+            })
+            .unwrap();
+        frame
+    }
+    fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> u32 {
+        u32::from_ne_bytes(
+            pixels[(y * width + x) * 4..(y * width + x + 1) * 4]
+                .try_into()
+                .unwrap(),
+        )
+    }
+    #[test]
+    fn lvgl_renders_actual_widgets_images_and_progress() {
+        let index = json!({"type":"asset-index","assets":[{"id":0,"kind":"rgba8","width":3,"height":1,"byteLength":12}]});
+        for fit in ["contain", "cover", "stretch"] {
+            let mut renderer = Renderer::new(&index).unwrap();
+            let mut picture = image(1, 0, 0);
+            picture["fit"] = json!(fit);
+            picture["style"] = json!("{\"width\":6,\"height\":6,\"backgroundColor\":\"#000000\"}");
+            renderer
+                .sync(&json!({"widgets":[node(0,None,"View",json!({})),picture]}))
+                .unwrap();
+            let pixels = frame(&mut renderer, 6, 6, |_| {
+                Ok(vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255])
+            });
+            if fit == "contain" {
+                assert_eq!(pixel(&pixels, 6, 0, 0), 0xff000000);
+                assert_eq!(pixel(&pixels, 6, 0, 2), 0xffff0000);
+                assert_eq!(pixel(&pixels, 6, 5, 3), 0xff0000ff);
+            } else if fit == "cover" {
+                assert_eq!(pixel(&pixels, 6, 0, 0), 0xff00ff00);
+                assert_eq!(pixel(&pixels, 6, 2, 3), 0xff00ff00);
+            } else {
+                assert_eq!(pixel(&pixels, 6, 0, 0), 0xffff0000);
+                assert_eq!(pixel(&pixels, 6, 5, 5), 0xff0000ff);
+            }
+        }
+    }
+    #[test]
+    fn lvgl_partial_rgb565_flush_needs_no_full_framebuffer() {
+        let mut renderer = empty();
+        renderer.set_pixel_format(PixelFormat::Rgb565);
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({"backgroundColor":"#ff0000"}))]}))
+            .unwrap();
+        let mut pixels = 0;
+        let mut flushes = 0;
+        renderer
+            .render(
+                320,
+                240,
+                true,
+                |_| panic!("no images"),
+                |area, bytes| {
+                    assert!(area.height() <= 32);
+                    assert_eq!(bytes.len(), area.width() * area.height() * 2);
+                    assert!(
+                        bytes
+                            .chunks_exact(2)
+                            .all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800)
+                    );
+                    pixels += area.width() * area.height();
+                    flushes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(pixels, 320 * 240);
+        assert!(flushes >= 8);
+    }
+    #[test]
+    fn lvgl_text_and_button_update_and_hit_testing() {
+        let mut renderer = empty();
+        let mut button = node(
+            1,
+            Some(0),
+            "Button",
+            json!({"padding":4,"fontSize":18,"width":100,"height":40}),
+        );
+        button["text"] = json!("Next \u{2192}");
+        let mut snapshot = json!({"widgets":[node(0,None,"View",json!({"padding":8})),button]});
+        renderer.sync(&snapshot).unwrap();
+        let first = frame(&mut renderer, 128, 64, |_| panic!("no images"));
+        let center = renderer.hit_rect(1).unwrap().center();
+        assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
+        assert!(
+            first
+                .chunks_exact(4)
+                .any(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
+        );
+        snapshot["widgets"][1]["text"] = json!("Changed");
+        renderer.sync(&snapshot).unwrap();
+        let second = frame(&mut renderer, 128, 64, |_| panic!("no images"));
+        assert_ne!(first, second);
+    }
+    #[test]
+    fn image_cache_uses_one_straight_alpha_bgra_allocation() {
+        let mut renderer = Renderer::new(&index(1)).unwrap();
+        renderer
+            .cache_visible(&[0].into(), |_| Ok(vec![255, 128, 0, 128]))
+            .unwrap();
+        assert_eq!(renderer.textures[&0].pixels, [0, 128, 255, 128]);
+        assert_eq!(renderer.resident_bytes(), 4);
+    }
+    #[test]
+    fn hidden_and_clipped_images_never_load() {
+        let mut renderer = Renderer::with_cache_budget(&index(3), 4).unwrap();
+        let mut hidden = node(3, Some(0), "View", json!({}));
+        hidden["visible"] = json!(false);
+        renderer.sync(&json!({"widgets":[node(0,None,"View",json!({})),image(1,0,0),image(2,0,0),hidden,image(4,3,1),node(5,Some(0),"View",json!({"height":20})),image(6,0,2)]})).unwrap();
+        let mut reads = Vec::new();
+        frame(&mut renderer, 10, 10, |id| {
+            reads.push(id);
+            Ok(vec![255, 0, 128, 0])
+        });
+        assert_eq!(reads, [0]);
+        assert_eq!(renderer.resident_bytes(), 4);
+    }
+    #[test]
+    fn progress_native_bar_endpoints_and_ring_labels_update() {
+        for variant in ["bar", "ring"] {
+            let mut renderer = empty();
+            let mut progress = node(
+                1,
+                Some(0),
+                "Progress",
+                json!({"width":80,"height":80,"color":"#00ff00","backgroundColor":"#ff0000"}),
+            );
+            progress["variant"] = json!(variant);
+            progress["value"] = json!(0);
+            let mut snapshot = json!({"widgets":[node(0,None,"View",json!({})),progress]});
+            renderer.sync(&snapshot).unwrap();
+            let empty = frame(&mut renderer, 80, 80, |_| panic!("no images"));
+            snapshot["widgets"][1]["value"] = json!(100);
+            renderer.sync(&snapshot).unwrap();
+            let full = frame(&mut renderer, 80, 80, |_| panic!("no images"));
+            assert_ne!(empty, full);
+            if variant == "bar" {
+                assert_eq!(pixel(&empty, 80, 40, 40), 0xffff0000);
+                assert_eq!(pixel(&full, 80, 40, 40), 0xff00ff00);
+            } else {
+                assert!(
+                    full.chunks_exact(4)
+                        .filter(|p| p[1] > 200 && p[2] < 50)
+                        .count()
+                        > empty
+                            .chunks_exact(4)
+                            .filter(|p| p[1] > 200 && p[2] < 50)
+                            .count()
+                );
+            }
+        }
+    }
+    #[test]
+    fn zoom_keeps_logical_metrics_and_errors_disable_input() {
+        let mut renderer = empty();
+        let mut button = node(1, Some(0), "Button", json!({"padding":4,"fontSize":18}));
+        button["text"] = json!("Next");
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({"padding":8})),button]}))
+            .unwrap();
+        let mut initial = None;
+        for size in [100.0, 200.0, 300.0] {
+            renderer
+                .render_viewport(
+                    [size, size],
+                    100,
+                    100,
+                    true,
+                    Rect::from_min_size(Point::ZERO, Point::splat(size)),
+                    |_| panic!("no images"),
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            let logical = renderer.node_rect(1).unwrap();
+            assert_eq!(*initial.get_or_insert(logical), logical);
+            let center = renderer.hit_rect(1).unwrap().center();
+            assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
+        }
+        assert!(
+            renderer
+                .render(
+                    100,
+                    100,
+                    true,
+                    |_| panic!("no images"),
+                    |_, _| Err("display offline".into())
+                )
+                .is_err()
+        );
+        let center = renderer.hit_rect(1).unwrap().center();
+        assert_eq!(renderer.hit_test(center.x, center.y), None);
+        renderer.clear();
+        assert_eq!(renderer.texture_count(), 0);
+    }
+    #[test]
+    fn malformed_snapshot_preserves_current_tree_and_reset_releases_native_tree() {
+        let mut renderer = empty();
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({"backgroundColor":"#ff0000"}))]}))
+            .unwrap();
+        let before = frame(&mut renderer, 8, 8, |_| panic!("no images"));
+        assert!(
+            renderer
+                .sync(&json!({"widgets":[node(0,None,"Text",json!({}))]}))
+                .is_err()
+        );
+        assert_eq!(before, frame(&mut renderer, 8, 8, |_| panic!("no images")));
+        renderer.clear();
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({"backgroundColor":"#0000ff"}))]}))
+            .unwrap();
+        assert_eq!(
+            pixel(
+                &frame(&mut renderer, 8, 8, |_| panic!("no images")),
+                8,
+                4,
+                4
+            ),
+            0xff0000ff
+        );
+    }
+    #[test]
+    fn native_child_geometry_matches_layout_inside_borders() {
+        let mut renderer = empty();
+        renderer.sync(&json!({"widgets":[node(0,None,"View",json!({"borderWidth":4,"borderColor":"#ff0000","backgroundColor":"#000000"})),node(1,Some(0),"View",json!({"width":8,"height":8,"backgroundColor":"#0000ff"}))]})).unwrap();
+        let pixels = frame(&mut renderer, 24, 24, |_| panic!("no images"));
+        let rect = renderer.node_rect(1).unwrap();
+        assert_eq!(rect.min, Point::new(4.0, 4.0));
+        assert_eq!(pixel(&pixels, 24, 4, 4), 0xff0000ff);
+        assert_eq!(pixel(&pixels, 24, 11, 11), 0xff0000ff);
+        assert_eq!(pixel(&pixels, 24, 12, 12), 0xff000000);
+    }
+    #[test]
+    fn lvgl_composites_straight_alpha_assets_over_the_declared_background() {
+        let mut renderer = Renderer::new(&index(1)).unwrap();
+        let mut picture = image(1, 0, 0);
+        picture["style"] = json!("{\"width\":1,\"height\":1,\"backgroundColor\":\"#0000ff\"}");
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({})),picture]}))
+            .unwrap();
+        let pixels = frame(&mut renderer, 1, 1, |_| Ok(vec![255, 0, 0, 128]));
+        assert!((126..=129).contains(&pixels[0]));
+        assert_eq!(pixels[1], 0);
+        assert!((126..=129).contains(&pixels[2]));
+        assert_eq!(pixels[3], 255);
+    }
+}

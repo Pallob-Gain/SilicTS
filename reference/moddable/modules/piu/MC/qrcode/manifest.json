@@ -1,0 +1,10 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/commodetto/qrcode",
+		"$(MODDABLE)/modules/data/qrcode"
+	],
+	"modules": {
+		"piu/QRCode": "./piuQRCode"
+	},
+	"preload": "piu/QRCode"
+}

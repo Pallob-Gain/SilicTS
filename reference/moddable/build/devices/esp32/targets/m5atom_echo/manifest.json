@@ -1,0 +1,61 @@
+{
+	"include": [
+		"$(EMBEDDED)/io/audio/out",
+		"$(MODULES)/drivers/peripherals/button",
+		"$(MODULES)/drivers/peripherals/led/neopixel",
+		"$(IO)/digital"
+	],
+	"build": {
+		"UPLOAD_SPEED": "1500000",
+		"DEBUGGER_SPEED": "1500000"
+	},
+	"config": {
+		"startupSound": "bflatmajor.maud"
+	},
+	"modules": {
+		"setup/target": "./setup-target"
+	},
+	"preload": [
+		"setup/target"
+	],
+	"creation": {
+		"static": 0,
+		"chunk": {
+			"initial": 78848,
+			"incremental": 0
+		},
+		"heap": {
+			"initial": 4928,
+			"incremental": 0
+		},
+		"stack": 512
+	},
+	"defines": {
+		"audioIn": {
+			"sampleRate": 11025,
+			"bitsPerSample": 16,
+			"i2s": {
+				"num": 0,
+				"bck_pin": 19,
+				"lr_pin": 33,
+				"datain": 23,
+				"pdm": 1
+			}
+		},
+		"audioOut": {
+			"bitsPerSample": 16,
+			"numChannels": 1,
+			"sampleRate": 11025,
+			"volume_divider": 1,
+			"i2s": {
+				"bitsPerSample": 16,
+				"bck_pin": 19,
+				"dataout_pin": 22,
+				"lr_pin": 33
+			}
+		}
+	},
+	"resources": {
+		"*": "$(MODDABLE)/examples/assets/sounds/bflatmajor"
+	}
+}

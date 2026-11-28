@@ -1,0 +1,42 @@
+{
+	"include": [
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/pins/i2s",
+		"$(MODULES)/pins/audioin"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/pins/digital/monitor/*",
+			"$(MODULES)/pins/digital/monitor/esp32/*"
+		],
+		"setup/target": "./setup-target"
+	},
+	"preload": [
+		"monitor",
+		"audioin",
+		"setup/target"
+	],
+	"creation": {
+		"static": 0,
+		"chunk": {
+			"initial": 78848,
+			"incremental": 0
+		},
+		"heap": {
+			"initial": 4928,
+			"incremental": 0
+		},
+		"stack": 512
+	},
+	"defines": {
+		"audioin": {
+			"sampleRate": 8000,
+			"bitsPerSample": 8,
+			"i2s": {
+				"bck_pin": 32,
+				"lr_in": 33,
+				"datain_pin": 27
+			}
+		}
+	}
+}

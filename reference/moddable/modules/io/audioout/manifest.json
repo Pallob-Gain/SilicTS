@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/audio/out",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/audioout/manifest.json moved to $(MODDABLE)/modules/embedded/io/audio/out"
+		}
+	}
+}

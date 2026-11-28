@@ -1,0 +1,11 @@
+{
+  "include": ["$(MODDABLE)/modules/pins/digital"],
+  "modules": {
+    "*": [
+      "./*"
+    ]
+  },
+  "preload": [
+    "hx711"
+  ]
+}

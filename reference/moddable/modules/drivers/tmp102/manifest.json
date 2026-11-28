@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODULES)/pins/smbus"
+	],
+	"modules": {
+		"tmp102": "$(MODULES)/drivers/tmp102/*"
+	},
+	"preload": [
+		"tmp102"
+	]
+}

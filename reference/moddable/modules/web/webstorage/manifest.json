@@ -1,0 +1,9 @@
+{
+	"include": [
+		"$(EMBEDDED)/storage/key-value"
+	],
+	"modules": {
+		"*": "./webstorage"
+	},
+	"preload": "webstorage"
+}

@@ -1,0 +1,11 @@
+{
+  "include": [
+    "$(EMBEDDED)/io",
+    "$(EMBEDDED)/network/http/client",
+    "$(MODDABLE)/modules/data/wavreader"
+  ],
+  "modules": {
+    "*": ["./wavstreamer"]
+  },
+  "preload": ["wavstreamer"]
+}

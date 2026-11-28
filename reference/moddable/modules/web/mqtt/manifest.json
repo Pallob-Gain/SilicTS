@@ -1,0 +1,12 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/data/url",
+		"$(EMBEDDED)/network/mqtts/client"
+	],
+	"modules": {
+		"mqtt/js": "./mqtt"
+	},
+	"preload": [
+		"mqtt/js"
+	]
+}

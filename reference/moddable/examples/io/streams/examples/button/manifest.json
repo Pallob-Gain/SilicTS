@@ -1,0 +1,23 @@
+{
+	"build": {
+		"NAME": "button-io-streams"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io"
+	],
+	"creation": {
+		"stack": 1024
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"../../modules/streams",
+			"../../modules/iostreams"
+		]
+	},
+	"preload": [
+		"streams",
+		"iostreams"
+	]
+}

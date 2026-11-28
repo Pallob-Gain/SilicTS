@@ -1,0 +1,32 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/network/ethernet/manifest_net_ethernet.json",
+		"$(MODDABLE)/modules/network/sntp",
+		"$(MODULES)/crypt/tls.json",
+		"$(MODULES)/network/http",
+		"$(MODDABLE)/modules/network/net",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"modules": {
+		"~": [
+			"$(MODDABLE)/modules/network/ethernet/esp32/setup/ethernet",
+			"$(BUILD)/devices/esp32/setup/network"
+		],
+		"*": [
+			"./main"
+		],
+		"ethernet/connection": "./ethernetconnection"
+	},
+	"resources": {
+		"*": [
+			"$(MODULES)/crypt/data/ca176"
+		]
+	},
+	"platforms": {
+		"esp32": {},
+		"...": {
+			"error": "Platform not supported"
+		}
+	}
+}

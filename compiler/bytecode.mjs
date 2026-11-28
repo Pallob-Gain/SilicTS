@@ -1,0 +1,178 @@
+// uVM prototype code. A project license has not yet been selected.
+
+export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE: 3,
+	ADD: 4, SUB: 5, MUL: 6, DIV: 7, MOD: 8, EQ: 9, LT: 10, LE: 11,
+	NOT: 12, NEG: 13, JUMP: 14, JUMP_FALSE: 15, RETURN: 16, TEXT: 17,
+	LOG: 18, GPIO_WRITE: 19, GPIO_READ: 20, SERIAL_READ: 21, SERIAL_WRITE: 22,
+	NEW_ERROR: 23, ERROR_MESSAGE: 24, ERROR_NAME: 25, IS_ERROR: 26, THROW: 27, LOG_ERROR: 28,
+	SERIAL_DATA: 29, BUFFER_LENGTH: 30, BUFFER_GET: 31, BUFFER_TEXT: 32,
+	CALL: 33, GPIO_HANDLE: 34, NATIVE_CALL: 35,
+	CLOSURE: 36, CELL: 37, CELL_GET: 38, CELL_SET: 39, INVOKE: 40,
+	ASYNC_CALL: 41, AWAIT: 42, PROMISE_NEW: 43, PROMISE_RESOLVE: 44, PROMISE_REJECT: 45,
+	SET_TIMER: 46, CLEAR_TIMER: 47, DATE_NOW: 48, MONOTONIC_US: 49,
+	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54 });
+
+export function crc32(bytes) {
+	let crc = 0xffffffff;
+	for (const byte of bytes) {
+		crc ^= byte;
+		for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+	}
+	return (crc ^ 0xffffffff) >>> 0;
+}
+
+class Writer {
+	parts = [];
+	u8(value) { const bytes = Buffer.alloc(1); bytes.writeUInt8(value); this.parts.push(bytes); }
+	u16(value) { const bytes = Buffer.alloc(2); bytes.writeUInt16LE(value); this.parts.push(bytes); }
+	u32(value) { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); this.parts.push(bytes); }
+	f64(value) { const bytes = Buffer.alloc(8); bytes.writeDoubleLE(value); this.parts.push(bytes); }
+	string(value) {
+		const bytes = Buffer.from(value, 'utf8');
+		if (bytes.length > 65536) throw new Error('A UTF-8 constant exceeds 65536 bytes');
+		this.u32(bytes.length); this.parts.push(bytes);
+	}
+	finish() { return Buffer.concat(this.parts); }
+}
+
+export function encodePackage(program) {
+	const writer = new Writer();
+	writer.u16(program.constants.length);
+	for (const constant of program.constants) {
+		if (constant === null) writer.u8(0);
+		else if (typeof constant === 'number') { writer.u8(1); writer.f64(constant); }
+		else if (typeof constant === 'boolean') { writer.u8(2); writer.u8(Number(constant)); }
+		else { writer.u8(3); writer.string(constant); }
+	}
+	writer.u16(program.states.length);
+	for (const state of program.states) { writer.u16(state.name); writer.u16(state.initial); }
+	writer.u16(program.functions.length);
+	for (const fn of program.functions) {
+		writer.u16(fn.name); writer.u16(Math.max(1, fn.registers)); writer.u32(fn.instructions.length);
+		for (const [opcode, a, b, c] of fn.instructions) {
+			writer.u8(opcode); writer.u8(a); writer.u16(b); writer.u32(c);
+		}
+	}
+	writer.u16(program.widgets.length);
+	for (const widget of program.widgets) {
+		writer.u8(widget.kind); writer.u16(widget.parent); writer.u16(widget.text); writer.u16(widget.style);
+	}
+	for (const list of [program.bindings, program.events]) {
+		writer.u16(list.length);
+		for (const entry of list) { writer.u16(entry.widget); writer.u16(entry.fn); }
+	}
+	const version = Math.max(program.minimumVersion ?? 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1);
+	if (version >= 2) {
+		const { target, chip, revision, buses, gpios, display } = program.application;
+		writer.u16(program.startup);
+		writer.string(target); writer.string(chip); writer.string(revision);
+		writer.u16(buses.length);
+		for (const bus of buses) {
+			const spi = bus.kind === 'spi';
+			writer.u8(spi ? 0 : 1); writer.u8(bus.port);
+			writer.u16(spi ? bus.pins.sck : bus.pins.sda);
+			writer.u16(spi ? bus.pins.mosi : bus.pins.scl);
+			writer.u16(spi ? (bus.pins.miso ?? 65535) : 65535);
+			writer.u32(bus.frequencyHz);
+		}
+		writer.u16(gpios.length);
+		for (const gpio of gpios) {
+			writer.u16(gpio.pin); writer.u8(gpio.direction === 'input' ? 0 : 1);
+			writer.u8(Number(gpio.initial)); writer.u8(['none', 'up', 'down'].indexOf(gpio.pull));
+		}
+		writer.u8(display ? 1 : 0);
+		if (display) {
+			writer.string(display.driver); writer.u16(display.width); writer.u16(display.height);
+			const connection = display.connection;
+			writer.u8(!connection ? 0 : connection.kind === 'spi' ? 1 : 2);
+			if (connection) {
+				writer.u16(connection.bus);
+				if (connection.kind === 'spi') {
+					writer.u16(connection.cs ?? 65535); writer.u16(connection.dc);
+					writer.u16(connection.reset ?? 65535); writer.u32(connection.frequencyHz); writer.u8(connection.mode);
+				} else {
+					writer.u8(connection.address); writer.u16(connection.reset ?? 65535);
+				}
+			}
+		}
+	}
+	if (version >= 3) {
+		const uarts = program.application.uarts ?? [];
+		writer.u16(uarts.length);
+		for (const uart of uarts) {
+			writer.u8(uart.port); writer.u16(uart.pins.tx); writer.u16(uart.pins.rx);
+			writer.u32(uart.baudRate); writer.u8(uart.dataBits);
+			writer.u8(['none', 'odd', 'even'].indexOf(uart.parity)); writer.u8(uart.stopBits);
+			writer.u16(uart.onReadable ?? 65535);
+		}
+	}
+	if (version >= 4) {
+		writer.u16(program.handlers.length);
+		for (const handler of program.handlers) {
+			writer.u16(handler.function); writer.u32(handler.start); writer.u32(handler.end);
+			writer.u32(handler.catchPC); writer.u16(handler.catchRegister);
+		}
+	}
+	if (version >= 5) {
+		if (writer.finish().length + 16 > 1048576) throw new Error('Application prefix exceeds 1 MiB before image assets');
+		writer.u16(program.assets.length);
+		for (const asset of program.assets) {
+			const external = asset.path !== undefined;
+			if (external && version < 8) throw new Error('External assets require UVM8');
+			writer.u8(external ? 1 : 0); writer.u16(asset.width); writer.u16(asset.height);
+			writer.u32(asset.data.length);
+			if (external) { writer.string(asset.path); writer.u32(asset.crc32); }
+			else writer.parts.push(asset.data);
+		}
+		writer.u16(program.imageRefs.length);
+		for (const image of program.imageRefs) {
+			writer.u16(image.widget); writer.u16(image.asset); writer.u8(image.fit);
+		}
+	}
+	if (version >= 6) {
+		if (program.bindings.length + program.propertyBindings.length > 4096) throw new Error('At most 4096 text and property bindings are supported');
+		writer.u16(program.propertyBindings.length);
+		for (const binding of program.propertyBindings) {
+			writer.u16(binding.widget); writer.u8(binding.property); writer.u16(binding.fn);
+		}
+		writer.u16(program.progress.length);
+		for (const progress of program.progress) { writer.u16(progress.widget); writer.u8(progress.variant); }
+	}
+	if (version >= 7) {
+		writer.u16(program.dataCallbacks.length);
+		for (const callback of program.dataCallbacks) { writer.u16(callback.uart); writer.u16(callback.fn); }
+	}
+	if (version >= 9) {
+		writer.u16(program.callables.length);
+		for (const callable of program.callables) { writer.u16(callable.fn); writer.u8(callable.arity); }
+		writer.u16(program.nativeImports.length);
+		for (const binding of program.nativeImports) { writer.string(binding.name); writer.u16(binding.version); }
+	}
+	if (version >= 10) {
+		writer.u16(program.functions.length);
+		for (const fn of program.functions) { writer.u8(fn.captureCount ?? 0); writer.u8(fn.async ? 1 : 0); }
+	}
+	if (version >= 12) {
+		const kinds = ['adc', 'ledc', 'pcnt', 'mcpwm', 'rmt'];
+		const peripherals = program.application.peripherals ?? [];
+		writer.u16(peripherals.length);
+		for (const peripheral of peripherals) {
+			writer.u8(kinds.indexOf(peripheral.kind)); writer.u16(peripheral.pin); writer.u8(peripheral.channel);
+			writer.u32(peripheral.frequency); writer.u8(peripheral.resolution); writer.f64(peripheral.initialDuty);
+			writer.u32(peripheral.filterNs); writer.u8(peripheral.attenuation);
+		}
+		const callbacks = program.application.gpios.flatMap((gpio, index) => gpio.onChange == null ? [] : [{ ...gpio, index }]);
+		writer.u16(callbacks.length);
+		for (const gpio of callbacks) {
+			writer.u16(gpio.index); writer.u16(gpio.onChange);
+			writer.u8(['none', 'rising', 'falling', 'both'].indexOf(gpio.edge)); writer.u16(gpio.debounceMs);
+		}
+	}
+	const payload = writer.finish();
+	const limit = version >= 5 ? 8 : 1;
+	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
+	const header = Buffer.alloc(16);
+	header.write(version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
+	return Buffer.concat([header, payload]);
+}

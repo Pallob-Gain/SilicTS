@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/pins/i2c"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/drivers/axp2101/*"
+		]
+	},
+	"preload": [
+		"axp2101"
+	]
+}

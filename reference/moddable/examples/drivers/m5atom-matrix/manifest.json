@@ -1,0 +1,15 @@
+{
+	"include": [
+		"$(EMBEDDED)/io"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"bundle": {
+		"id": "tech.moddable.m5atom-matrix",
+		"devices": [
+			"esp32/m5atom_matrix"
+		],
+		"icon": "./icon.png"
+	}
+}

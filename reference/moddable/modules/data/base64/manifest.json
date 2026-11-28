@@ -1,0 +1,16 @@
+{
+	"modules": {
+		"*": [
+			"./base64",
+			"./modBase64"
+		]
+	},
+	"preload": [
+		"base64"
+	],
+	"platforms": {
+		"...": {
+			"warning": "Base64 module deprecated. Use Uint8Array toBase64, fromBase64, setFromBase64"
+		}
+	}
+}

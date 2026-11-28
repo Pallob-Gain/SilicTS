@@ -1,0 +1,14 @@
+{
+	"include": [
+		"$(COMMODETTO)/manifest_bitmap.json",
+		"$(COMMODETTO)/manifest_dither.json",
+		"$(EMBEDDED)/io/digital",
+		"$(EMBEDDED)/io/spi"
+	],
+	"modules": {
+		"gdey037t03": "$(MODULES)/drivers/gdey037t03/gdey037t03"
+	},
+	"preload": [
+		"gdey037t03"
+	]
+}

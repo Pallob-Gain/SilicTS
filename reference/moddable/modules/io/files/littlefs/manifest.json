@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/storage/files/littlefs",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/files/littlefs/manifest.json moved to $(MODDABLE)/modules/embedded/storage/files/littlefs"
+		}
+	}
+}

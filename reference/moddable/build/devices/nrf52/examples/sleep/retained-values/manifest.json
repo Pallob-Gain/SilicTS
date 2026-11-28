@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/pins/digital",
+		"$(BUILD)/devices/nrf52/modules/sleep",
+		"$(EMBEDDED)/system"
+	],
+	"modules": {
+		"*": "./main"
+	}
+}

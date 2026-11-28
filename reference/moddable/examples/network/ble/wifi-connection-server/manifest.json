@@ -1,0 +1,28 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/wifi",
+		"$(MODDABLE)/modules/network/ble/manifest_server.json",
+		"$(MODDABLE)/modules/network/net"
+	],
+	"modules": {
+		"*": [
+			"./main",
+			"./wifiserver"
+		]
+	},
+	"preload": [
+		"wifiserver"
+	],
+	"ble":{
+		"*": [
+			"./bleservices/*"
+		]
+	},
+	"platforms": {
+		"gecko/blue": {
+			"error": "application not supported on this platform"
+		}
+	}
+}

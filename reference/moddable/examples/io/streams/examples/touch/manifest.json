@@ -1,0 +1,23 @@
+{
+	"build": {
+		"NAME": "touch-io-streams"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/modules/drivers/sensors/ft6206"
+	],
+	"creation": {
+		"stack": 1024
+	},
+	"modules": {
+		"*": [
+			"./main",
+			"../../modules/streams",
+			"../../modules/sensorstream"
+		]
+	},
+	"preload": [
+		"streams",
+		"sensorstream"
+	]
+}

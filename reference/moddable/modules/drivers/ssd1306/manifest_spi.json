@@ -1,0 +1,60 @@
+{
+	"defines": {
+		"ssd1306": {
+			"width": 128,
+			"height": 32,
+			"dither": false,
+			"spi": true,
+			"i2c": false
+		}
+	},
+	"preload": [
+		"ssd1306"
+	],
+	"platforms": {
+		"esp": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi",
+				"$(COMMODETTO)/manifest_bitmap.json"
+			],
+			"modules": {
+				"*": "$(MODULES)/drivers/ssd1306/*"
+			},
+			"defines": {
+				"ssd1306": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "#HSPI"
+				}
+			}
+		},
+		"esp32": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi",
+				"$(COMMODETTO)/manifest_bitmap.json"
+			],
+			"modules": {
+				"*": "$(MODULES)/drivers/ssd1306/*"
+			},
+			"defines": {
+				"ssd1306": {
+					"cs_pin": 4,
+					"dc_pin": 2,
+					"spi_port": "HSPI_HOST"
+				}
+			}
+		},
+		"pico": {
+			"include": [
+				"$(MODULES)/pins/digital",
+				"$(MODULES)/pins/spi",
+				"$(COMMODETTO)/manifest_bitmap.json"
+			],
+			"modules": {
+				"*": "$(MODULES)/drivers/ssd1306/*"
+			}
+		}
+	}
+}

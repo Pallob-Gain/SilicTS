@@ -1,0 +1,42 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/pins/digital/monitor"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"platforms": {
+		"esp": {
+			"config": {
+				"led1_pin": 2,
+				"button1_pin": 0
+			}
+		},
+		"esp32": {
+			"config": {
+				"led1_pin": 2,
+				"button1_pin": 0
+			}
+		},
+		"nrf52": {
+			"config": {
+				"led1_pin": 7,
+				"button1_pin": 13
+			}
+		},
+		"qca4020": {
+			"config": {
+				"led1_pin": 12,
+				"led2_pin": 13,
+				"button1_pin": 23
+			}
+		},
+		"...": {
+			"error": "need button and led pins"
+		}
+	}
+}

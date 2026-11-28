@@ -1,0 +1,677 @@
+// uVM shared interpreter/native execution services. Project license not selected.
+use super::aot::{CompiledProgram, Context, OK, SUSPENDED, THROWN, TRAP};
+use super::*;
+
+struct SuspendedFrame {
+    function: usize,
+    registers: Vec<Option<Value>>,
+    register_strings: usize,
+    destination: usize,
+}
+
+pub(super) struct Machine<'a> {
+    functions: &'a [Function],
+    imports: &'a [native::Import],
+    constants: &'a [Value],
+    states: &'a mut [Value],
+    changed: &'a mut [u64],
+    budget: u64,
+    metrics: &'a mut Metrics,
+    live_strings: &'a mut usize,
+    native: &'a mut NativeState,
+    function_id: usize,
+    registers: Vec<Option<Value>>,
+    register_strings: usize,
+    suspended: Vec<SuspendedFrame>,
+    suspended_strings: usize,
+    dependencies: Vec<u64>,
+    returned: Option<Value>,
+    error: Option<ExecutionError>,
+    failure_function: usize,
+    failure_pc: usize,
+    resume: usize,
+    base_depth: usize,
+    compiled: Option<&'a CompiledProgram>,
+    completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
+}
+
+impl Machine<'_> {
+    fn trap(&mut self, message: impl Into<String>) -> i32 {
+        self.error = Some(ExecutionError::Trap(message.into()));
+        TRAP
+    }
+
+    pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
+        self.failure_function = self.function_id;
+        self.failure_pc = pc;
+        if let Some(error) = self.native.system.control.failure() {
+            return self.trap(error);
+        }
+        if self.budget != 0 && self.metrics.instructions >= self.budget {
+            return self.trap("instruction budget exhausted");
+        }
+        // This checks bounds and code identity, without fetching an instruction
+        // or interpreting an opcode on the native execution path.
+        if function != self.function_id || pc >= self.functions[self.function_id].code.len() {
+            return self.trap("instruction pointer out of bounds");
+        }
+        self.metrics.instructions = self.metrics.instructions.saturating_add(1);
+        OK
+    }
+
+    fn assign(&mut self, id: usize, value: Value) -> Result<()> {
+        if value.string_bytes() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+        let destination = self.registers.get_mut(id).ok_or("invalid register")?;
+        let previous = destination.as_ref().map_or(0, Value::string_bytes);
+        let next = self.register_strings - previous + value.string_bytes();
+        if next > self.register_strings
+            && *self.live_strings
+                + self.suspended_strings
+                + next
+                + self.native.retained_storage_bytes()
+                > MAX_STRING_STORAGE_BYTES
+        {
+            return Err("live string storage exceeds 4 MiB".into());
+        }
+        self.register_strings = next;
+        *destination = Some(value);
+        Ok(())
+    }
+
+    pub(super) fn condition(&mut self, register_id: usize) -> i32 {
+        match register(&self.registers, register_id).and_then(Value::boolean) {
+            Ok(value) => i32::from(value),
+            Err(error) => self.trap(error),
+        }
+    }
+
+    pub(super) fn return_value(&mut self, register_id: usize) -> i32 {
+        match self.registers.get_mut(register_id).and_then(Option::take) {
+            Some(value) => {
+                self.returned = Some(value);
+                OK
+            }
+            None => self.trap("uninitialized register"),
+        }
+    }
+
+    pub(super) fn throw_value(&mut self, register_id: usize) -> i32 {
+        match register(&self.registers, register_id) {
+            Ok(value) => {
+                self.error = Some(ExecutionError::Thrown(value.clone()));
+                THROWN
+            }
+            Err(error) => self.trap(error),
+        }
+    }
+
+    pub(super) fn catch_value(&mut self, register_id: usize) -> i32 {
+        let Some(ExecutionError::Thrown(value)) = self.error.take() else {
+            return self.trap("native catch without an application exception");
+        };
+        match self.assign(register_id, value) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    pub(super) fn prepare_call(&mut self, callee: usize, destination: usize, window: usize) -> i32 {
+        match self.push_frame(callee, destination, window) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    fn push_frame(&mut self, callee: usize, destination: usize, window: usize) -> Result<()> {
+        if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
+            return Err("call stack depth exceeds 32 frames".into());
+        }
+        let range = arguments(window, self.registers.len()).ok_or("invalid call arguments")?;
+        let target = self.functions.get(callee).ok_or("invalid call target")?;
+        if destination >= self.registers.len() || range.len() > target.registers {
+            return Err("invalid call arguments".into());
+        }
+        let mut argument_strings = 0;
+        for id in range.clone() {
+            argument_strings += register(&self.registers, id)?.string_bytes();
+        }
+        if argument_strings > 0
+            && *self.live_strings
+                + self.suspended_strings
+                + self.register_strings
+                + argument_strings
+                + self.native.retained_storage_bytes()
+                > MAX_STRING_STORAGE_BYTES
+        {
+            return Err("live string storage exceeds 4 MiB".into());
+        }
+        let mut parameters = vec![None; target.registers];
+        for (parameter, id) in range.enumerate() {
+            parameters[parameter] = Some(register(&self.registers, id)?.clone());
+        }
+        self.suspended.push(SuspendedFrame {
+            function: self.function_id,
+            registers: std::mem::replace(&mut self.registers, parameters),
+            register_strings: self.register_strings,
+            destination,
+        });
+        self.suspended_strings += self.register_strings;
+        self.register_strings = argument_strings;
+        self.function_id = callee;
+        self.returned = None;
+        self.resume = 0;
+        Ok(())
+    }
+
+    pub(super) fn finish_call(&mut self, status: i32) -> i32 {
+        let Some(caller) = self.suspended.pop() else {
+            return self.trap("native return without a caller");
+        };
+        self.suspended_strings -= caller.register_strings;
+        self.registers = caller.registers;
+        self.register_strings = caller.register_strings;
+        self.function_id = caller.function;
+        match status {
+            OK => {
+                let Some(value) = self.returned.take() else {
+                    return self.trap("native function returned without a value");
+                };
+                match self.assign(caller.destination, value) {
+                    Ok(()) => OK,
+                    Err(error) => self.trap(error),
+                }
+            }
+            THROWN if matches!(self.error, Some(ExecutionError::Thrown(_))) => THROWN,
+            TRAP if matches!(self.error, Some(ExecutionError::Trap(_))) => TRAP,
+            _ => self.trap("invalid native function status"),
+        }
+    }
+
+    // Each native entry monomorphizes this method with one fixed opcode. There
+    // is no opcode argument or bytecode dispatch in generated native functions.
+    // The interpreter chooses the same specializations in its dispatch loop.
+    #[inline]
+    pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if OPCODE == 54 {
+            return match self.buffer_operation(a, b, c) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        if OPCODE >= 36 {
+            return self.async_operation::<OPCODE>(a, b, c);
+        }
+        match self.operation::<OPCODE>(a, b, c) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    fn buffer_operation(
+        &mut self,
+        destination: usize,
+        operation: usize,
+        window: usize,
+    ) -> Result<()> {
+        let range = arguments(window, self.registers.len()).ok_or("invalid buffer arguments")?;
+        let args = range
+            .map(|id| register(&self.registers, id))
+            .collect::<Result<Vec<_>>>()?;
+        let other_bytes = *self.live_strings
+            + self.register_strings
+            + self.suspended_strings
+            + self.native.asynchronous.storage_bytes();
+        let value = self
+            .native
+            .buffers
+            .operation(operation, &args, other_bytes)?;
+        self.assign(destination, value)
+    }
+
+    fn operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> Result<()> {
+        let constants = self.constants;
+        let states = &mut *self.states;
+        let changed = &mut *self.changed;
+        let dependencies = &mut self.dependencies;
+        let live_strings = &mut *self.live_strings;
+        let native = &mut *self.native;
+        let registers = &mut self.registers;
+        let register_strings = self.register_strings;
+        let suspended_strings = self.suspended_strings;
+        let function = &self.functions[self.function_id];
+        let imports = self.imports;
+        let result = match OPCODE {
+            0 => Some(constants[b].clone()),
+            1 => {
+                set_bit(dependencies, b);
+                Some(states[b].clone())
+            }
+            2 => {
+                let value = register(&registers, a)?;
+                if matches!(
+                    value,
+                    Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_)
+                ) {
+                    return Err("buffers cannot be stored in state".into());
+                }
+                if matches!(value, Value::Gpio(_) | Value::Peripheral(_)) {
+                    return Err("GPIO handles cannot be stored in state".into());
+                }
+                if matches!(value, Value::Watchdog(_)) {
+                    return Err("watchdog handles cannot be stored in state".into());
+                }
+                if !states[b].same_type(value) {
+                    return Err("state assignment changes its scalar type".into());
+                }
+                if !states[b].same_value(value) {
+                    let next = *live_strings - states[b].string_bytes() + value.string_bytes();
+                    if next > *live_strings
+                        && next
+                            + register_strings
+                            + suspended_strings
+                            + native.retained_storage_bytes()
+                            > MAX_STRING_STORAGE_BYTES
+                    {
+                        return Err("live string storage exceeds 4 MiB".into());
+                    }
+                    states[b] = value.clone();
+                    *live_strings = next;
+                    set_bit(changed, b);
+                }
+                None
+            }
+            3 => Some(register(&registers, b)?.clone()),
+            4 => {
+                let left = register(&registers, b)?;
+                let right = register(&registers, c)?;
+                if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
+                    let mut text = left.display();
+                    let suffix = right.display();
+                    if text.len() + suffix.len() > MAX_STRING_BYTES {
+                        return Err("produced string exceeds 65536 bytes".into());
+                    }
+                    text.push_str(&suffix);
+                    Some(Value::String(text))
+                } else {
+                    Some(Value::Number(left.number()? + right.number()?))
+                }
+            }
+            5..=8 => {
+                let left = register(&registers, b)?.number()?;
+                let right = register(&registers, c)?.number()?;
+                Some(Value::Number(match OPCODE {
+                    5 => left - right,
+                    6 => left * right,
+                    7 => left / right,
+                    _ => left % right,
+                }))
+            }
+            9 => Some(Value::Bool(
+                register(&registers, b)? == register(&registers, c)?,
+            )),
+            10 | 11 => {
+                let left = register(&registers, b)?.number()?;
+                let right = register(&registers, c)?.number()?;
+                Some(Value::Bool(if OPCODE == 10 {
+                    left < right
+                } else {
+                    left <= right
+                }))
+            }
+            12 => Some(Value::Bool(!register(&registers, b)?.boolean()?)),
+            13 => Some(Value::Number(-register(&registers, b)?.number()?)),
+            17 => Some(Value::String(register(&registers, b)?.display())),
+            18 | 28 => {
+                let text = register(&registers, a)?.display();
+                if native.logs.len() >= 256 || native.log_bytes + text.len() > 65536 {
+                    return Err("command log limit exceeded (256 entries / 65536 bytes)".into());
+                }
+                if *live_strings
+                    + register_strings
+                    + suspended_strings
+                    + text.len()
+                    + native.retained_storage_bytes()
+                    > MAX_STRING_STORAGE_BYTES
+                {
+                    return Err("live string storage exceeds 4 MiB".into());
+                }
+                native.log_bytes += text.len();
+                *live_strings += text.len();
+                native.logs.push(text);
+                native
+                    .log_levels
+                    .push(if OPCODE == 28 { "error" } else { "log" });
+                None
+            }
+            19 => {
+                let value = register(&registers, a)?.boolean()?;
+                native.gpio_write(b, value)?;
+                None
+            }
+            20 => Some(Value::Bool(native.gpio_read(b)?)),
+            21 => Some(
+                native
+                    .serial
+                    .get_mut(b)
+                    .ok_or("UART resource is unavailable")?
+                    .rx
+                    .pop_front()
+                    .map_or(Value::Null, |byte| Value::Number(f64::from(byte))),
+            ),
+            22 => {
+                let byte;
+                let borrowed;
+                let bytes: &[u8] = match register(&registers, a)? {
+                    Value::String(text) => text.as_bytes(),
+                    Value::Buffer(buffer) => buffer,
+                    value @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
+                        borrowed = buffers::bytes(value)?;
+                        borrowed.as_ref()
+                    }
+                    Value::Number(value)
+                        if value.is_finite()
+                            && (0.0..=255.0).contains(value)
+                            && value.fract() == 0.0 =>
+                    {
+                        byte = [*value as u8];
+                        &byte
+                    }
+                    _ => {
+                        return Err(
+                            "serial.write requires a string, serial buffer, or an integer byte (0..255)".into()
+                        )
+                    }
+                };
+                if bytes.len() > MAX_SERIAL_TX_BYTES - native.serial_tx_bytes {
+                    return Err("command serial TX limit exceeded (65536 bytes)".into());
+                }
+                native
+                    .serial
+                    .get_mut(b)
+                    .ok_or("UART resource is unavailable")?
+                    .tx
+                    .extend_from_slice(bytes);
+                native.serial_tx_bytes += bytes.len();
+                None
+            }
+            23 => {
+                let Value::String(message) = register(&registers, b)? else {
+                    return Err("new Error requires a string message".into());
+                };
+                Some(Value::Error(Rc::new(ErrorValue {
+                    name: "Error",
+                    message: message.clone(),
+                })))
+            }
+            24 | 25 => {
+                let Value::Error(error) = register(&registers, b)? else {
+                    return Err("Error property access requires an Error value".into());
+                };
+                Some(Value::String(if OPCODE == 24 {
+                    error.message.clone()
+                } else {
+                    error.name.into()
+                }))
+            }
+            26 => Some(Value::Bool(matches!(
+                register(&registers, b)?,
+                Value::Error(_)
+            ))),
+            29 => Some(Value::Buffer(
+                native
+                    .serial_data
+                    .as_ref()
+                    .ok_or("serial data is unavailable outside its callback")?
+                    .clone(),
+            )),
+            30..=32 => {
+                let Value::Buffer(buffer) = register(&registers, b)? else {
+                    return Err("buffer operation requires a serial buffer".into());
+                };
+                Some(match OPCODE {
+                    30 => Value::Number(buffer.len() as f64),
+                    31 => {
+                        let index = register(&registers, c)?.number()?;
+                        if !index.is_finite()
+                            || index.fract() != 0.0
+                            || index < 0.0
+                            || index >= buffer.len() as f64
+                        {
+                            return Err(
+                                "serial buffer index must be an integer within its length".into()
+                            );
+                        }
+                        Value::Number(f64::from(buffer[index as usize]))
+                    }
+                    _ if c == 0 => Value::String(String::from_utf8_lossy(buffer).into_owned()),
+                    _ => {
+                        let mut text = String::with_capacity(buffer.len() * 2);
+                        for byte in buffer.iter() {
+                            let _ = write!(text, "{byte:02x}");
+                        }
+                        Value::String(text)
+                    }
+                })
+            }
+            34 => Some(Value::Gpio(
+                native
+                    .gpio_handles
+                    .get(b)
+                    .ok_or("GPIO handle is unavailable")?
+                    .clone(),
+            )),
+            35 => {
+                let range =
+                    arguments(c, function.registers).ok_or("invalid native call arguments")?;
+                let arguments = range
+                    .map(|id| register(&registers, id))
+                    .collect::<Result<Vec<_>>>()?;
+                Some(native::invoke(
+                    *imports.get(b).ok_or("invalid native import")?,
+                    &arguments,
+                    native,
+                )?)
+            }
+            _ => return Err("invalid opcode".into()),
+        };
+        if let Some(value) = result {
+            self.assign(a, value)?;
+        }
+        Ok(())
+    }
+
+    fn interpret(&mut self) -> i32 {
+        let mut pc = self.resume;
+        loop {
+            if self.tick(self.function_id, pc) != OK {
+                return TRAP;
+            }
+            let Instruction { opcode, a, b, c } = self.functions[self.function_id].code[pc];
+            let status = match opcode {
+                14 => {
+                    pc = c;
+                    continue;
+                }
+                15 => match self.condition(a) {
+                    0 => {
+                        pc = c;
+                        continue;
+                    }
+                    1 => OK,
+                    _ => return TRAP,
+                },
+                16 => return self.return_value(a),
+                27 => self.throw_value(a),
+                33 => {
+                    if self.prepare_call(b, a, c) != OK {
+                        return TRAP;
+                    }
+                    let status = self.interpret();
+                    self.finish_call(status)
+                }
+                0 => self.perform::<0>(a, b, c),
+                1 => self.perform::<1>(a, b, c),
+                2 => self.perform::<2>(a, b, c),
+                3 => self.perform::<3>(a, b, c),
+                4 => self.perform::<4>(a, b, c),
+                5 => self.perform::<5>(a, b, c),
+                6 => self.perform::<6>(a, b, c),
+                7 => self.perform::<7>(a, b, c),
+                8 => self.perform::<8>(a, b, c),
+                9 => self.perform::<9>(a, b, c),
+                10 => self.perform::<10>(a, b, c),
+                11 => self.perform::<11>(a, b, c),
+                12 => self.perform::<12>(a, b, c),
+                13 => self.perform::<13>(a, b, c),
+                17 => self.perform::<17>(a, b, c),
+                18 => self.perform::<18>(a, b, c),
+                19 => self.perform::<19>(a, b, c),
+                20 => self.perform::<20>(a, b, c),
+                21 => self.perform::<21>(a, b, c),
+                22 => self.perform::<22>(a, b, c),
+                23 => self.perform::<23>(a, b, c),
+                24 => self.perform::<24>(a, b, c),
+                25 => self.perform::<25>(a, b, c),
+                26 => self.perform::<26>(a, b, c),
+                28 => self.perform::<28>(a, b, c),
+                29 => self.perform::<29>(a, b, c),
+                30 => self.perform::<30>(a, b, c),
+                31 => self.perform::<31>(a, b, c),
+                32 => self.perform::<32>(a, b, c),
+                34 => self.perform::<34>(a, b, c),
+                35 => self.perform::<35>(a, b, c),
+                36 => self.perform::<36>(a, b, c),
+                37 => self.perform::<37>(a, b, c),
+                38 => self.perform::<38>(a, b, c),
+                39 => self.perform::<39>(a, b, c),
+                40 => self.perform::<40>(a, b, c),
+                41 => self.perform::<41>(a, b, c),
+                42 => self.perform::<42>(a, b, c),
+                43 => self.perform::<43>(a, b, c),
+                44 => self.perform::<44>(a, b, c),
+                45 => self.perform::<45>(a, b, c),
+                46 => self.perform::<46>(a, b, c),
+                47 => self.perform::<47>(a, b, c),
+                48 => self.perform::<48>(a, b, c),
+                49 => self.perform::<49>(a, b, c),
+                50 => self.perform::<50>(a, b, c),
+                51 => self.perform::<51>(a, b, c),
+                52 => self.perform::<52>(a, b, c),
+                53 => self.perform::<53>(a, b, c),
+                54 => self.perform::<54>(a, b, c),
+                _ => self.trap("invalid opcode"),
+            };
+            if status == THROWN {
+                let function = &self.functions[self.function_id];
+                let Some(handler) = function.handler_at[pc] else {
+                    return THROWN;
+                };
+                let handler = &function.handlers[handler];
+                let catch_pc = handler.catch_pc;
+                if self.catch_value(handler.register) != OK {
+                    return TRAP;
+                }
+                pc = catch_pc;
+            } else if status != OK {
+                return status;
+            } else {
+                pc += 1;
+            }
+        }
+    }
+}
+
+pub(super) fn execute(
+    functions: &[Function],
+    entry: usize,
+    imports: &[native::Import],
+    constants: &[Value],
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+    compiled: Option<&CompiledProgram>,
+) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    let dependencies = vec![0; states.len().div_ceil(64)];
+    let mut machine = Machine {
+        functions,
+        imports,
+        constants,
+        states,
+        changed,
+        budget,
+        metrics,
+        live_strings,
+        native,
+        function_id: entry,
+        registers: vec![None; functions[entry].registers],
+        register_strings: 0,
+        suspended: Vec::new(),
+        suspended_strings: 0,
+        dependencies,
+        returned: None,
+        error: None,
+        failure_function: entry,
+        failure_pc: 0,
+        resume: 0,
+        base_depth: 0,
+        compiled,
+        completion: None,
+    };
+    if functions[entry].is_async {
+        match machine.native.asynchronous.promise() {
+            Ok(promise) => machine.completion = Some(promise),
+            Err(error) => {
+                return Err(ExecutionFailure {
+                    error: error.into(),
+                    function: functions[entry].name.clone(),
+                    pc: 0,
+                })
+            }
+        }
+    }
+    let status = if let Some(compiled) = compiled {
+        let context = (&mut machine as *mut Machine<'_>).cast::<Context>();
+        // SAFETY: CompiledProgram's constructor requires trusted ABI-compatible
+        // code; Runtime checked that its identity matches this verified package.
+        unsafe { (compiled.functions[entry])(context) }
+    } else {
+        machine.interpret()
+    };
+    if status == SUSPENDED && machine.error.is_none() {
+        return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+    }
+    if let Some(promise) = &machine.completion {
+        if status == THROWN {
+            if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
+                async_state::settle(promise, value, true);
+                return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+            }
+        }
+        if status == OK {
+            async_state::settle(
+                promise,
+                machine.returned.clone().unwrap_or(Value::Null),
+                false,
+            );
+        }
+    }
+    if status == OK && machine.error.is_none() && machine.suspended.is_empty() {
+        if let Some(value) = machine.returned.take() {
+            return Ok((value, machine.dependencies, machine.failure_pc));
+        }
+    }
+    Err(ExecutionFailure {
+        error: machine
+            .error
+            .take()
+            .unwrap_or_else(|| ExecutionError::Trap("invalid native execution completion".into())),
+        function: functions[machine.failure_function].name.clone(),
+        pc: machine.failure_pc,
+    })
+}
+include!("async_execution.rs");

@@ -1,0 +1,16 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/web/streams/all",
+		"$(MODULES)/web/streams/decompression",
+		"$(MODULES)/web/streams/text/decoder"
+	],
+	"creation": {
+		"stack": 1024
+	},
+	"modules": {
+		"*": [
+			"./main"
+		]
+	}
+}

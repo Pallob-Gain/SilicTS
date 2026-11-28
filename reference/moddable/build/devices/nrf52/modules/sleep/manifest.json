@@ -1,0 +1,13 @@
+{
+	"modules": {
+		"*": [
+			"$(BUILD)/devices/nrf52/modules/sleep/*",
+			"$(MODULES)/pins/digital/nrf52/modGPIO"
+		],
+		"setup/power": "$(BUILD)/devices/nrf52/setup/power"
+	},
+	"preload": [
+		"sleep",
+		"setup/power"
+	]
+}

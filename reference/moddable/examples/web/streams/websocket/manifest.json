@@ -1,0 +1,20 @@
+{
+	"build": {
+		"NAME": "websocket-web-streams"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/web/streams/all",
+		"$(MODULES)/web/streams/websocket"
+	],
+	"defines": {
+		"main": {
+			"async": 1
+		}
+	},
+	"modules": {
+		"*": [
+			"./main"
+		]
+	}
+}

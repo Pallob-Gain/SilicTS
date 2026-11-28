@@ -1,0 +1,26 @@
+{
+    "include": [
+        "$(MODDABLE)/examples/manifest_piu.json",
+        "$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(COMMODETTO)/manifest_bufferout.json",
+		"$(COMMODETTO)/manifest_convert.json",
+		"$(COMMODETTO)/manifest_pixelsout.json"
+    ],
+    "modules": {
+        "color-picker": "./color-picker"
+    },
+    "resources": {
+        "*-color": [
+            "./assets/color"
+        ],
+        "*-mask": [
+            "./assets/color-indicator"
+        ],
+        "*-alpha": [
+            "./assets/color-limiter"
+        ]
+    },
+    "preload": [
+        "color-picker"
+    ]
+}

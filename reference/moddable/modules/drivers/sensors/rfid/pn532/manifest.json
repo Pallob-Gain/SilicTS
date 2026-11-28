@@ -1,0 +1,11 @@
+{
+	"include": [
+		"$(MODDABLE)/modules/drivers/sensors/rfid"
+	],
+	"modules": {
+		"embedded:sensor/RFID/PN532": "./pn532"
+	},
+	"preload": [
+		"embedded:sensor/RFID/PN532"
+	]
+}

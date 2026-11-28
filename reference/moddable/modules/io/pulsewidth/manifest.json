@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/io/pulsewidth",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/pulsewidth/manifest.json moved to $(MODDABLE)/modules/embedded/io/pulsewidth"
+		}
+	}
+}

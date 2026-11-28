@@ -1,0 +1,21 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/network/http",
+		"$(MODULES)/network/websocket",
+		"$(MODULES)/files/zip"
+	],
+	"modules": {
+		"*": [
+			"./main"
+		],
+		"http/zipresource": "./httpzip"
+	},
+	"preload": [
+		"httpzip"
+	],
+	"data": {
+		"*": "./site"
+	}
+}

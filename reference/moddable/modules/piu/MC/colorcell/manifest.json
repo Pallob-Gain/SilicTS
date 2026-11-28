@@ -1,0 +1,7 @@
+{
+	"include": "$(MODDABLE)/modules/commodetto/colorcell",
+	"modules": {
+		"piu/Image": "./piuImage"
+	},
+	"preload": "piu/Image"
+}

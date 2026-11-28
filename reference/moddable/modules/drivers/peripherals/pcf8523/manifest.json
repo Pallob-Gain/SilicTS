@@ -1,0 +1,10 @@
+{
+	"include": "$(EMBEDDED)/io",
+	"modules": {
+		"embedded:RTC/PCF8523": "$(MODDABLE)/modules/drivers/peripherals/pcf8523/pcf8523"
+	},
+	"preload": [
+		"embedded:RTC/PCF8523"
+	]
+}
+

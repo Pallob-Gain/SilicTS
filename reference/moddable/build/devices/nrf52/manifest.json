@@ -1,0 +1,31 @@
+{
+	"include": [
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/base/time/*",
+			"$(MODULES)/base/time/esp/*",
+			"$(MODULES)/base/timer/*",
+			"$(MODULES)/base/timer/mc/*",
+			"$(EMBEDDED)/common/builtinCommon"
+		],
+		"lockdown/device": "$(EMBEDDED)/system/lockdowndevice"
+	},
+	"preload": [
+		"time",
+		"timer",
+		"lockdown/device",
+		"embedded:provider/builtin"
+	],
+	"platforms": {
+		"nrf52": {
+			"error": "nrf52 subplatform required (e.g. -p nrf52/moddable_four)"
+		},
+		"nrf52/*": {
+			"include": "$(SUBPLATFORMMANIFEST)",
+			"modules": {
+				"embedded:provider/builtin": "$(SUBPLATFORMDIRECTORY)/host/provider"
+			}
+		}
+	}
+}

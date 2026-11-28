@@ -1,0 +1,24 @@
+{
+	"build": {
+		"NAME": "websocketclient-websocket"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/network/websocket"
+	],
+	"modules": {
+		"*": [
+			"./main",
+			"$(MODULES)/data/base64/*",
+			"$(MODULES)/data/logical/*",
+			"$(MODULES)/crypt/digest/*",
+			"$(MODULES)/crypt/digest/kcl/*"
+		]
+	},
+	"preload": [
+		"base64",
+		"digest",
+		"logical"
+	]
+}

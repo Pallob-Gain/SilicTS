@@ -1,0 +1,34 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/examples/manifest_commodetto.json",
+		"$(MODDABLE)/contributed/serial/drivers/sim7100",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"creation": {
+		"static": 53000
+	},
+	"modules": {
+		"*": [
+			"./main"
+		],
+		"commodetto/readJPEG": "$(COMMODETTO)/commodettoReadJPEG"
+	},
+	"preload": [
+		"main"
+	],
+	"platforms": {
+		"esp32": {
+			"defines": {
+				"serial": {
+					"interface": { "UART": 2 },
+					"baud": 115200,
+					"config": { "dataBits": 8, "parity": "#N", "stopBits": 1 },
+					"tx_pin": 17,
+					"rx_pin": 16
+				}
+			}
+		}
+	}
+}

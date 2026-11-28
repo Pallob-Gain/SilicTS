@@ -1,0 +1,6 @@
+{
+	"include": [
+		"$(MODULES)/drivers/peripherals/button",
+		"$(MODULES)/drivers/peripherals/led/digital"
+	]
+}

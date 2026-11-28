@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/ntp/client",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/ntp/client/manifest.json moved to $(MODDABLE)/modules/embedded/network/ntp/client"
+		}
+	}
+}

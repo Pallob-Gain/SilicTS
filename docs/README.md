@@ -1,0 +1,68 @@
+# SilicTS documentation
+
+SilicTS currently compiles a restricted TypeScript/TSX application into a verified bytecode package and executes it in a Rust desktop runtime. Display support is optional, and PNGs used by Image widgets can be embedded or kept as compiled external resources, with on-demand image reads and a bounded image cache. Target profiles, SPI/I2C wiring, and UART declarations are validated; GPIO levels are simulated and UART `onData` callbacks receive immutable byte buffers through Windows COM pairs or Linux/POSIX PTYs. TCP is an explicit optional transport. Explicit throw/catch/finally and Error values support application recovery, with visible panic diagnostics and reset for uncaught exceptions or fatal VM traps. Fatal traps bypass application catch/finally. The reference ESP-IDF host integrates physical GPIO/UART and an LVGL ST7789 display; execution on a chosen board and hardware performance measurements remain to be validated.
+
+## Build and use applications
+
+Use `node tools/silicts.mjs` and `@silicts/*` in new applications. The original `tools/uvm.mjs` CLI and `@uvm/*` SDK imports remain supported aliases. uVM still names the bytecode format/interpreter, with unchanged `.uvm` packages, format versions, native ABI identifiers, Rust crate names, and target/environment configuration.
+
+For firmware, start with [firmware toolchain setup in the main README](../readme.md#set-up-the-firmware-toolchain). The automatic Windows x64 setup downloads pinned ESP-IDF, Rust, LLVM, and Xtensa tools into the repository cache; the first firmware build uses `--setup` to fetch its dependencies.
+
+First-time renderer setup is `python platforms/lvgl/setup.py`, which fetches and verifies the pinned LVGL source in the repository cache. The simulator remains Rust; Python is only a dependency setup tool.
+
+The LLVM AOT path compiles verified packages into native desktop executables or reference ESP32-S3 firmware using the same runtime semantics and limits. The GTK simulator uses the interpreter and renders application widgets through LVGL. ESP-IDF firmware uses physical GPIO/UART drivers and the shared LVGL renderer. Installed C/C++ libraries use generated bindings and an explicit target-specific link step.
+
+| Document | Contents |
+| --- | --- |
+| [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
+| [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
+| [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
+| [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
+| [ESP32-S3 firmware](firmware-guide.md) | ELF and flash image builds, reference wiring, physical GPIO/UART, ST7789 display and USB console |
+| [LVGL renderer](../platforms/lvgl/README.md) | Shared widget rendering, bounded image residency, desktop framebuffer and partial RGB565 output |
+| [Native libraries](native-libraries-guide.md) | Arduino installation, Clang signature discovery, generated wrappers, targets and ownership |
+| [Native-library ABI v1](spec/native-library-abi-v1.md) | Trusted registry, borrowed arguments, copied results, errors and per-mount disposal |
+| [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
+| [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
+| [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
+| [Async, timers, and clocks](async-guide.md) | Async/await, Promise executors, captured variables, timer cancellation, Date, and monotonic microseconds |
+| [GPIO and peripheral workbench](gpios-guide.md) | Digital I/O, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT, simulator controls and reference wiring |
+| [Buffers and binary data](buffer-guide.md) | ArrayBuffer storage, typed arrays, DataView, Buffer text/packet operations, sharing, copying, UART/native access, and bounds |
+| [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
+| [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
+| [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
+| [Desktop simulator](../platforms/desktop-rust/README.md) | Runtime/GPIO/Wiring/Serial inspector tabs, bottom Console pane, desktop transports, preview overrides, native layout, and smoke tests |
+| [Renderer contract](../gui/README.md) | Renderer responsibilities and separation from bytecode execution |
+
+## Implement the platform
+
+| Document | Contents |
+| --- | --- |
+| [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
+| [UVM12 package and protocol](spec/package-v12.md) | Peripheral resources, opaque native handles, GPIO edge callbacks and simulation commands |
+| [UVM11 package and protocol](spec/package-v11.md) | Managed binary storage/views and verified buffer operations |
+| [UVM10 package and protocol](spec/package-v10.md) | Resumable functions, closures, Promise jobs, timers, and clock operations |
+| [UVM9 package and protocol](spec/package-v9.md) | Callable metadata, ordinary calls, opaque GPIO handles, versioned native imports, and transitive binding verification |
+| [UVM8 package and protocol](spec/package-v8.md) | External asset manifests, streaming package reads, single-asset access, and cache bounds |
+| [UVM7 package and protocol](spec/package-v7.md) | Serial `onData` callbacks, immutable byte buffers, and direct event delivery |
+| [UVM6 package and protocol](spec/package-v6.md) | Boolean View visibility, numeric Progress bindings, retained page/input semantics, and typed updates |
+| [UVM5 package and protocol](spec/package-v5.md) | RGBA8 assets, Image references, package bounds, and read-only asset transfer |
+| [UVM4 package and protocol](spec/package-v4.md) | Exception handlers, Error instructions, log severity, shared panic snapshots, and recovery |
+| [UVM3 package and protocol](spec/package-v3.md) | UART records, serial instructions, bounded RX/TX, readable callbacks, and protocol fields |
+| [UVM2 package and protocol](spec/package-v2.md) | Entry-point startup, target resources, logging, GPIO, and inspection before UART/exception/image extensions |
+| [UVM1 package and protocol](spec/package-v1.md) | Legacy package layout and shared scalar execution semantics |
+| [Entry and hardware decision](decisions/0002-entry-and-hardware.md) | Current architecture and implementation boundaries |
+| [SDK modules and native bindings decision](decisions/0009-sdk-modules-and-native-bindings.md) | Executable TypeScript library code, trusted native declarations, and incremental SDK migration |
+| [SDK resource definitions decision](decisions/0010-sdk-resource-definitions.md) | Module-owned configuration/defaults, generic resource registration, and UART operation/callback metadata |
+| [LLVM AOT decision](decisions/0011-llvm-aot.md) | Native LLVM control flow, shared runtime semantics and reference ownership, explicit exception status, and host-first validation |
+| [Firmware, LVGL and native libraries decision](decisions/0012-firmware-lvgl-and-native-libraries.md) | Shared renderer, ESP-IDF host, trusted generated native bindings, and physical validation boundaries |
+| [UART and transport decision](decisions/0003-uart-and-desktop-transports.md) | VM event ownership, desktop serial endpoints, format compatibility, and driver boundary |
+| [Application exception decision](decisions/0004-application-exceptions.md) | Catchable throws, fatal VM limits, bounded failure diagnostics, and host cleanup |
+| [Embedded image decision](decisions/0005-embedded-image-assets.md) | Single-file assets, compile-time decoding, renderer ownership, and future device formats |
+| [Rust simulator decision](decisions/0006-rust-desktop-host.md) | In-process VM execution and Python migration; original egui UI superseded |
+| [GTK4 simulator decision](decisions/0008-gtk4-desktop-host.md) | GTK4 controls and native dependencies; historical Cairo/Pango canvas superseded by shared LVGL |
+| [Asset storage decision](decisions/0007-asset-storage-and-cache.md) | Embedded/external storage independent of bounded image residency |
+| [Original desktop decision](decisions/0001-desktop-prototype.md) | Historical first milestone and its continuing design choices |
+| [Project vision](vision.md) | Long-term goals, current progress, and remaining hardware/runtime milestones |
+
+The package specifications describe implemented contracts. The vision document labels future work separately. The custom `uvm-esp32s3-reference` profile supplies example wiring while the actual hardware is undecided; it does not identify a connected board.

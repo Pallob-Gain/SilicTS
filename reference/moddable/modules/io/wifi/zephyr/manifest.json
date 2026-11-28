@@ -1,0 +1,8 @@
+{
+	"include": "$(MODDABLE)/modules/embedded/network/interface/wifi/zephyr",
+	"platforms": {
+		"...": {
+			"warning": "$(MODDABLE)/modules/io/wifi/zephyr/manifest.json moved to $(MODDABLE)/modules/embedded/network/interface/wifi/zephyr"
+		}
+	}
+}

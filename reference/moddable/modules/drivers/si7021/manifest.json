@@ -1,0 +1,23 @@
+{
+	"include": [
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/pins/i2c"
+	],
+	"modules": {
+		"*": [
+			"$(MODULES)/drivers/si7021/*"
+		]
+	},
+	"preload": [
+		"si7021"
+	],
+	"platforms": {
+		"gecko": {
+			"modules": {
+				"*": [
+					"$(MODULES)/drivers/si7021/gecko/*"
+				]
+			}
+		}
+	}
+}

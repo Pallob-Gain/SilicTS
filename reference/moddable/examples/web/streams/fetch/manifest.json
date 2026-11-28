@@ -1,0 +1,24 @@
+{
+	"build": {
+		"NAME": "fetch-web-streams"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODULES)/web/streams/text/decoder",
+		"$(MODDABLE)/modules/web/fetch/streams"
+	],
+	"creation": {
+		"stack": 1024
+	},
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"data": {
+		"*": [
+			"$(MODULES)/crypt/data/ca222"
+		]
+	}
+}

@@ -1,0 +1,26 @@
+/* uVM ESP32-S3 peripheral bridge. Project license not yet selected. */
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge);
+/* 1 event, 0 empty, negative on overflow/invalid arguments. */
+int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timestamp_us);
+void uvm_gpio_interrupt_close_all(void);
+int32_t uvm_adc_open(uint32_t id, uint32_t pin, uint32_t attenuation);
+int32_t uvm_adc_read(uint32_t id, uint32_t *raw);
+int32_t uvm_ledc_open(uint32_t id, uint32_t pin, uint32_t channel, uint32_t frequency, uint32_t bits, double duty);
+int32_t uvm_mcpwm_open(uint32_t id, uint32_t pin, uint32_t group, uint32_t frequency, double duty);
+int32_t uvm_pwm_set_duty(uint32_t id, double duty);
+int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_ns);
+int32_t uvm_pcnt_read(uint32_t id, int32_t *count);
+int32_t uvm_pcnt_clear(uint32_t id);
+int32_t uvm_rmt_open(uint32_t id, uint32_t pin, uint32_t resolution_hz);
+int32_t uvm_rmt_transmit(uint32_t id, const uint8_t *bytes, uint32_t length);
+void uvm_peripherals_close_all(void);
+
+#ifdef __cplusplus
+}
+#endif

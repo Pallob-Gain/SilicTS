@@ -1,0 +1,13 @@
+{
+	"include": [
+		"$(COMMODETTO)/freetype"
+	],
+	"modules": {
+		"commodetto/outline": "./commodettoOutline",
+		"commodetto/pocoOutline": "./commodettoPocoOutline"
+	},
+	"preload": [
+		"commodetto/outline",
+		"commodetto/pocoOutline"
+	]
+}

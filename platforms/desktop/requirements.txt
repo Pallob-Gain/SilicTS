@@ -1,0 +1,2 @@
+# uVM Windows COM backend. Linux/POSIX PTYs use the Python standard library.
+pyserial==3.5

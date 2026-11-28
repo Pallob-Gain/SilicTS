@@ -1,0 +1,10 @@
+{
+	"include": "$(EMBEDDED)/io",
+	"modules": {
+		"embedded:RTC/MCP7940": "$(MODDABLE)/modules/drivers/peripherals/mcp7940/mcp7940"
+	},
+	"preload": [
+		"embedded:RTC/MCP7940"
+	]
+}
+

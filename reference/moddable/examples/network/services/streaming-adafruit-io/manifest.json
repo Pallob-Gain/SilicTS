@@ -1,0 +1,24 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(MODDABLE)/modules/crypt/tls.json",
+		"$(MODDABLE)/modules/network/http"
+	],
+	"config": {
+		"username": "YOUR_USERNAME_HERE",
+		"feedKey": "YOUR_FEED_KEY_HERE",
+		"AIOKey": "YOUR_AIO_KEY_HERE",
+		"sntp": "pool.ntp.org"
+	},
+	"modules": {
+		"*": [
+			"./main"
+		]
+	},
+	"resources": {
+		"*": [
+			"$(MODULES)/crypt/data/ca106"
+		]
+	}
+}

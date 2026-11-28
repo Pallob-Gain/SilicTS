@@ -1,0 +1,28 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_piu.json",
+		"$(MODDABLE)/modules/network/ethernet/manifest_net_ethernet.json",
+		"$(MODDABLE)/modules/network/net"
+	],
+	"modules": {
+		"~": [
+			"$(MODDABLE)/modules/network/ethernet/esp32/setup/ethernet",
+			"$(BUILD)/devices/esp32/setup/network"
+		],
+		"*": [
+			"./main"
+		]
+	},
+	"resources":{
+		"*-alpha": [
+			"$(MODDABLE)/examples/assets/fonts/OpenSans-Semibold-28"
+		]
+	},
+	"platforms": {
+		"esp32": {},
+		"...": {
+			"error": "Platform not supported"
+		}
+	}
+}

@@ -1,0 +1,27 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODULES)/pins/digital",
+		"$(MODULES)/pins/digital/monitor"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"preload": [
+		"pins/pulsecount"
+	],
+	"platforms":{
+		"nrf52": {
+			"modules": {
+				"pins/pulsecount": "$(MODULES)/pins/pulsecount/pulsecount",
+				"*": "$(MODULES)/pins/pulsecount/nrf52/*"
+			},
+			"preload": [
+				"pins/pulsecount"
+			]
+		},
+		"...": {
+			"error": "'pins/pulsecount' is not supported on this platform. Try ECMA-419 'embedded:io/pulsecount' instead"
+		}
+	}
+}

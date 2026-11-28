@@ -1,0 +1,17 @@
+{
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(MODDABLE)/examples/manifest_net.json",
+		"$(EMBEDDED)/network/https/client",
+		"$(MODDABLE)/modules/data/text/decoder"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"data": { 
+		"*": [
+			"$(MODULES)/crypt/data/ca236",
+			"$(MODULES)/crypt/data/ca170"
+		]
+	}
+}

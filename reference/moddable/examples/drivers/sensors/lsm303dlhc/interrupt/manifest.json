@@ -1,0 +1,28 @@
+{
+	"build": {
+		"NAME": "interrupt-lsm303dlhc"
+	},
+	"include": [
+		"$(MODDABLE)/examples/manifest_base.json",
+		"$(EMBEDDED)/io",
+		"$(MODDABLE)/modules/drivers/sensors/lis3dh",
+		"$(MODDABLE)/modules/drivers/sensors/hmc5883"
+	],
+	"modules": {
+		"*": "./main"
+	},
+	"platforms": {
+		"esp": {
+			"config": {
+				"magnetometer_data_ready": 13,
+				"motion_interrupt_pin": 12
+			}
+		},
+		"esp32": {
+			"config": {
+				"magnetometer_data_ready": 13,
+				"motion_interrupt_pin": 12
+			}
+		}
+	}
+}

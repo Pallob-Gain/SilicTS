@@ -1,0 +1,18 @@
+// uVM trusted SDK module and native binding catalog. Project license not selected.
+import * as hardware from './hardware/bindings.mjs';
+import * as display from './display/bindings.mjs';
+import * as system from './system/bindings.mjs';
+
+// Each SDK module contributes its own declarations and build configuration.
+// The compiler consumes these tables without a handwritten API-name switch.
+const modules = [hardware, display, system];
+const collect = key => Object.freeze(modules.flatMap(module => module[key] ?? []));
+// Public SilicTS imports and legacy uVM imports share exact source declarations.
+// Binding identity stays tied to those trusted declarations, never to alias text.
+export const SDK_MODULES = Object.freeze(Object.fromEntries(modules.flatMap(module =>
+	Object.entries(module.SDK_MODULES ?? {}).flatMap(([name, source]) =>
+		[[name.replace(/^@uvm\//, '@silicts/'), source], [name, source]]))));
+export const NATIVE_BINDINGS = collect('NATIVE_BINDINGS');
+export const RESOURCE_BINDINGS = collect('RESOURCE_BINDINGS');
+export const STATIC_METHOD_BINDINGS = collect('STATIC_METHOD_BINDINGS');
+export const STATIC_CALLBACK_BINDINGS = collect('STATIC_CALLBACK_BINDINGS');

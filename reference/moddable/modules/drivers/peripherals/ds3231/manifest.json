@@ -1,0 +1,10 @@
+{
+	"include": "$(EMBEDDED)/io",
+	"modules": {
+		"embedded:RTC/DS3231": "$(MODDABLE)/modules/drivers/peripherals/ds3231/ds3231"
+	},
+	"preload": [
+		"embedded:RTC/DS3231"
+	]
+}
+
