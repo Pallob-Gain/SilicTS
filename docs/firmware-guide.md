@@ -193,6 +193,29 @@ ESP image checksum/hash, package identity, and merged flash offsets. External
 resource payloads are checked against the compiled package CRCs. The report
 explicitly records that physical execution has not been tested.
 
+### Rust panic diagnostics
+
+Firmware uses Rust's `backtrace-trace-only` standard-library configuration.
+It keeps panic messages and raw stack addresses while leaving symbol-name lookup
+to the development computer. The builder preserves the normal `backtrace` and
+`panic-unwind` standard-library features alongside it; the selected firmware panic
+runtime still aborts. This does not change application `throw`/`catch`/`finally`,
+runtime error logs, ESP-IDF watchdogs, or desktop simulator diagnostics.
+
+Keep the exact `firmware.elf` with each deployed image. With the pinned Windows
+toolchain, decode a reported address as follows (replace the example address and
+firmware directory with the matching ones):
+
+```powershell
+& .cache/esp/tools/tools/xtensa-esp-elf/esp-14.2.0_20241119/xtensa-esp-elf/bin/xtensa-esp32s3-elf-addr2line.exe `
+  -pfiaC -e out/widgets-device/firmware.elf 0x42001234
+```
+
+The ELF is not the image uploaded to flash and may be much larger because it
+retains debugging information. Measure `firmware.bin` for application flash
+usage. See the [size audit](firmware-size-audit.md#implemented-follow-up-smaller-rust-diagnostics)
+for controlled savings and validation limits.
+
 ## Upload an existing build
 
 After building, select the generated firmware directory and the connected board's port:

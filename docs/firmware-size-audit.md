@@ -50,6 +50,52 @@ their historical extra drivers do not trigger the new absence checks. See
 remaining shared dependencies. Controlled build evidence is saved under ignored
 `out/size-gui-comparison/`.
 
+## Implemented follow-up: smaller Rust diagnostics
+
+Firmware builds now use the pinned Rust standard-library feature combination
+`backtrace,panic-unwind,backtrace-trace-only` with the existing aborting panic
+runtime. Panic messages and available raw stack addresses remain; resolving Rust
+function names happens on the host using the matching `firmware.elf`. This removes
+on-device DWARF/symbol lookup machinery without changing TypeScript exceptions,
+application instructions, logging level, watchdog policy or optimization level.
+Host simulator builds keep their usual standard library.
+
+| Controlled app | Before | Trace-only | Reduction |
+| --- | ---: | ---: | ---: |
+| Filesystem, no GUI/network | 1,363,392 | 1,205,936 | 157,456 bytes (11.55%) |
+| Complete Widgets demo, after driver selection | 2,243,360 | 2,085,056 | 158,304 bytes (7.06%) |
+
+Each pair used the same package, build directory, board, console, build options
+and sdkconfig. The Widgets pair retained 111,104 external asset bytes in both
+builds. The filesystem pair retained all 41 AOT functions with the same total
+148,498 function bytes and the unchanged 1,012-byte panic hook; backtrace and
+symbolization function text fell from 130,559 to 1,091 bytes. These symbol sums
+are evidence, not quantities to add to the image savings.
+
+The final Widgets image was uploaded to Hosyond on COM46. Device-console checks
+passed for all three tab selections, text changes, slider changes, reset restoring
+state and 30 seconds idle without reported renderer faults or watchdog resets.
+This tests native execution and renderer setup; physical finger gestures and an
+intentional Rust panic were not tested. Trace-only behavior was checked against
+the pinned Rust source and linked symbols. Keep the exact ELF when deploying so
+addresses can be decoded later; see [firmware diagnostics](firmware-guide.md#rust-panic-diagnostics).
+
+Validation completed with `UVM_REQUIRE_LLVM=1 npm.cmd test`: TypeScript checking,
+workspace builds, 360 Rust tests and 585 Node tests passed with no failures or
+skips. Firmware verification covered basic and complete GUI apps, both ILI9341
+and ST7789 without touch while reusing one output directory, older manifests,
+and a new headless interpreter build. That headless VM image was 857,344 bytes
+and linked no panel/touch/LVGL or SilicTS networking/filesystem adapters; its
+different execution mode means it is not a size comparison with the AOT images.
+
+Evidence is saved in ignored `out/size-runtime-result.json`,
+`out/size-runtime-symbol-result.json`,
+`out/size-widgets-diagnostics-comparison.json` and
+`out/size-widgets-device-probe.json`. Font subsetting, per-peripheral selection,
+individual-drive selection, AOT-only dispatch and finer network grouping remain
+unfinished. `optimize_for_size` standard-library algorithms and LTO were not
+changed by this experiment.
+
 ## What is already excluded
 
 - Bluetooth is absent from the inspected filesystem, Widgets and Wi-Fi dashboard builds: no `bt` component, enabled Bluetooth stack, controller archive or initialization symbol was found. Chip capability flags and Bluetooth ROM linker-script names do not mean a Bluetooth stack is included in the flash image.
