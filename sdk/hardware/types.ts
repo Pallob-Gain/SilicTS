@@ -14,10 +14,16 @@ export interface I2cBus {
 	/** Write then read with a repeated START, without releasing the bus between phases. */
 	writeRead(address: number, data: SerialBuffer | ArrayBuffer | ArrayBufferView, length: number): SerialBuffer | null;
 }
+export type GpioInterruptTrigger = 'rising' | 'falling' | 'both';
+
 export interface GpioInput {
 	readonly __uvmGpio: unique symbol;
 	read(): boolean;
-	/** Register an edge callback at entry top level; delivered on the VM owner thread. */
+	/** Declare an interrupt at entry top level. Callbacks run on the application owner, never inside the ISR. */
+	attachInterrupt(handler: (level: boolean) => void, trigger: GpioInterruptTrigger): void;
+	/** Disable this pin's interrupt and discard its pending callbacks. Safe to call repeatedly; reset restores declarations. */
+	removeInterrupt(): void;
+	/** @deprecated Use attachInterrupt(handler, trigger). The trigger here comes from gpio.input({ edge }). */
 	onChange(handler: (level: boolean) => void): void;
 }
 export interface GpioOutput extends GpioInput { write(value: boolean): void }

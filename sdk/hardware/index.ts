@@ -1,8 +1,8 @@
 // uVM hardware SDK entry module. Project license not yet selected.
 import { input, output } from './native';
-import { read, write, toggle } from './src/gpio';
+import { read, write, toggle, removeInterrupt } from './src/gpio';
 
-export type { GpioInput, GpioOutput, SpiBus, I2cBus, Uart, SerialBuffer } from './types';
+export type { GpioInput, GpioOutput, GpioInterruptTrigger, SpiBus, I2cBus, Uart, SerialBuffer } from './types';
 export type { GpioInputOptions, GpioOutputOptions } from './native';
 export { spi, open as openSpi } from './spi';
 export { i2c, open as openI2c } from './i2c';
@@ -12,7 +12,7 @@ export type { I2cOptions } from './i2c';
 export type { UartOptions } from './uart';
 export { adc, pwm, ledc, pcnt, mcpwm, rmt } from './peripherals';
 export type { Adc, Pwm, PulseCounter, MotorPwm, RemoteTransmitter, AdcOptions, PwmOptions, PulseCounterOptions, MotorPwmOptions, RemoteTransmitterOptions } from './peripherals';
-export { input, output, read, write, toggle };
+export { input, output, read, write, toggle, removeInterrupt };
 
 /** Static function namespace; each operation resolves to its own declaration. */
-export const gpio = { input, output, read, write, toggle };
+export const gpio = { input, output, read, write, toggle, removeInterrupt };

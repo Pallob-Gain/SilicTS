@@ -51,8 +51,8 @@ Simulation models resource state and explicit pulse events. It does not reproduc
 Import these namespaces from `@silicts/hardware`. Open resources at entry top level with static options; runtime methods can be called from helpers, timer callbacks, and GPIO callbacks. Handles are opaque, cannot be forged, and cannot enter scalar `state`.
 
 ```ts
-const input = gpio.input({ pin: 6, pull: 'up', edge: 'both', debounceMs: 30 });
-input.onChange((high) => console.log('Input level:', high));
+const input = gpio.input({ pin: 6, pull: 'up', debounceMs: 30 });
+input.attachInterrupt((high) => console.log('Input level:', high), 'both');
 
 const sensor = adc.open({ pin: 1, attenuationDb: 12 });
 const led = pwm.open({ pin: 4, frequencyHz: 1000, resolutionBits: 10 });
@@ -66,8 +66,9 @@ pulse.transmit(symbols);
 
 | API | Supported options and methods |
 | --- | --- |
-| `gpio.input` | Existing `pin`, `pull`; `edge` is `rising`, `falling`, or `both`; `debounceMs` is 0..60000 |
-| Input `onChange` | One synchronous arrow callback with a Boolean level parameter, registered at entry top level |
+| `gpio.input` | `pin`, optional `pull`; `debounceMs` is 0..60000 |
+| Input `attachInterrupt(handler, trigger)` | One synchronous arrow callback at entry top level. Optional Boolean level parameter; explicit static trigger: `rising`, `falling`, or `both` |
+| Input `removeInterrupt()` | Disable this pin's interrupt and discard its queued callbacks; repeat calls are harmless. Also available as `gpio.removeInterrupt(input)` or imported `removeInterrupt(input)` |
 | `adc.open` | ADC1 pins 1..10 subject to board reservations; attenuation 0, 2.5, 6, or 12 dB; `read()` returns 0..4095 |
 | `pwm.open` / `ledc.open` | Equivalent LEDC backend; `pin`, `frequencyHz`, optional `channel` 0..3, `resolutionBits` 1..14, `initialDuty` 0..1 |
 | PWM methods | `setDuty(fraction)` and `readDuty()`; the latter returns requested duty, while hardware resolution quantizes the waveform |
@@ -79,6 +80,22 @@ pulse.transmit(symbols);
 The compiler assigns unrequested controller slots and rejects exhausted capacity or conflicting pins, including conflicts with GPIO, buses, displays, UARTs, and other peripherals. LEDC uses at most four independently configured channel/timer pairs; MCPWM uses at most two groups; PCNT and RMT TX allow four each. LEDC frequency is 1..40000 Hz with a valid 80 MHz APB divider/resolution combination. MCPWM frequency is 50..20000 Hz and must divide its 1 MHz timer clock exactly.
 
 ## Events, bounds, and cleanup
+
+`'rising'` triggers on LOW → HIGH, `'falling'` on HIGH → LOW, and `'both'` on either transition. The callback receives the observed Boolean level; use `() => { ... }` when the level is not needed. Level-triggered HIGH/LOW modes are not exposed.
+
+For example, a one-shot interrupt removes itself after its first accepted edge:
+
+```ts
+const button = gpio.input({ pin: 6, pull: 'up', debounceMs: 30 });
+button.attachInterrupt(() => {
+	console.log('Button pressed once');
+	button.removeInterrupt();
+}, 'falling');
+```
+
+Removal is a runtime operation and may run in an ordinary helper, timer, or the interrupt callback itself. On ESP32 it disables and removes the pin's ISR subscription; the simulator stops dispatching that pin's events. Queued callbacks for other pins remain intact. The input remains readable, and removing an interrupt that is already removed or was never declared is a no-op. The currently executing callback finishes normally. Reset restores the compiled interrupt declarations.
+
+Registration remains static: put one `attachInterrupt` declaration at entry top level. Runtime reattachment or replacement of the callback is not supported yet. Legacy `onChange(handler)` and `gpio.input({ edge })` remain deprecated compatibility APIs; `attachInterrupt` uses its own explicit trigger, overriding the legacy `edge` setting. Do not register both names on the same input.
 
 Physical GPIO ISRs enqueue observations; they never execute TypeScript or allocate application values. The runtime owner dispatches callbacks between application turns, using the configured edge filter and minimum interval between accepted events. Debouncing is event suppression, not proof that an electrical input has stabilized. A long synchronous function delays callback delivery; the bounded event queue holds at most 64 observations. Queue overflow is a fatal diagnostic rather than silent event loss. Reset/disposal removes subscriptions and pending work.
 

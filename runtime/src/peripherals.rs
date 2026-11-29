@@ -189,8 +189,9 @@ pub(super) struct State {
     handles: Vec<Rc<Handle>>,
     status: Vec<Status>,
     interrupts: Vec<GpioInterrupt>,
+    interrupt_enabled: Vec<bool>,
     last_event: Vec<Option<u64>>,
-    queue: VecDeque<(usize, bool)>,
+    queue: VecDeque<(usize, usize, bool)>,
     pub event_level: Option<bool>,
     wires: Vec<(usize, usize)>,
     levels: Vec<Option<bool>>,
@@ -221,6 +222,7 @@ impl State {
                 })
                 .collect(),
             interrupts: hardware.interrupts.clone(),
+            interrupt_enabled: vec![true; hardware.interrupts.len()],
             last_event: vec![None; hardware.interrupts.len()],
             levels: hardware
                 .gpios
@@ -233,6 +235,20 @@ impl State {
     pub fn physical_events(&mut self) {
         for irq in &self.interrupts {
             self.levels[irq.gpio] = None;
+        }
+    }
+    pub fn interrupt_enabled(&self, gpio: usize) -> bool {
+        self.interrupts
+            .iter()
+            .enumerate()
+            .any(|(id, irq)| irq.gpio == gpio && self.interrupt_enabled[id])
+    }
+    pub fn remove_interrupt(&mut self, gpio: usize) {
+        if let Some(id) = self.interrupts.iter().position(|irq| irq.gpio == gpio) {
+            self.interrupt_enabled[id] = false;
+            self.last_event[id] = None;
+            self.queue
+                .retain(|(queued_gpio, _, _)| *queued_gpio != gpio);
         }
     }
     pub fn enqueue(&mut self, gpio: usize, _old: bool, event: GpioEvent) -> Result<()> {
@@ -249,7 +265,7 @@ impl State {
             .interrupts
             .iter()
             .enumerate()
-            .find(|(_, irq)| irq.gpio == gpio)
+            .find(|(id, irq)| irq.gpio == gpio && self.interrupt_enabled[*id])
         {
             if irq.edge != 3 && irq.edge != if event.level { 1 } else { 2 } {
                 return Ok(());
@@ -263,7 +279,7 @@ impl State {
                 return Err("GPIO event queue exceeds 64 entries".into());
             }
             self.last_event[id] = Some(event.timestamp_us);
-            self.queue.push_back((irq.function, event.level));
+            self.queue.push_back((gpio, irq.function, event.level));
         }
         Ok(())
     }
@@ -579,7 +595,7 @@ impl Runtime {
     }
     pub(super) fn deliver_gpio(&mut self) {
         // One callback per host turn prevents a noisy input starving timers/UI.
-        if let Some((function, level)) = self.native.peripherals.queue.pop_front() {
+        if let Some((_, function, level)) = self.native.peripherals.queue.pop_front() {
             self.native.peripherals.event_level = Some(level);
             self.event(function, "gpio");
             self.native.peripherals.event_level = None;
@@ -821,6 +837,153 @@ mod tests {
         assert!(state.enqueue(0, true, event(false, 65)).is_err());
     }
     #[test]
+    fn interrupt_removal_discards_only_that_pins_pending_callbacks() {
+        let mut hardware = hardware();
+        hardware.gpios.push(Gpio {
+            pin: 7,
+            direction: 0,
+            initial: true,
+            pull: 1,
+        });
+        hardware.interrupts.push(GpioInterrupt {
+            gpio: 1,
+            function: 2,
+            edge: 3,
+            debounce_ms: 0,
+        });
+        let mut state = State::configure(&hardware);
+        state.enqueue(0, true, event(false, 1)).unwrap();
+        state
+            .enqueue(
+                1,
+                true,
+                GpioEvent {
+                    pin: 7,
+                    level: false,
+                    timestamp_us: 2,
+                },
+            )
+            .unwrap();
+        state.enqueue(0, false, event(true, 3)).unwrap();
+        state.remove_interrupt(0);
+        state.remove_interrupt(0);
+        state.remove_interrupt(99);
+        assert!(!state.interrupt_enabled(0));
+        assert!(state.interrupt_enabled(1));
+        assert_eq!(
+            state.queue.iter().copied().collect::<Vec<_>>(),
+            [(1, 2, false)]
+        );
+        assert_eq!(state.last_event[0], None);
+        // Even stale observations or a noisy disconnected input cannot fill
+        // the callback queue once its subscription has been removed.
+        for time in 4..200 {
+            state.enqueue(0, true, event(time % 2 == 0, time)).unwrap();
+        }
+        assert_eq!(state.queue.len(), 1);
+        let reset = State::configure(&hardware);
+        assert!(reset.interrupt_enabled(0) && reset.interrupt_enabled(1));
+    }
+
+    fn remove_irq(runtime: &mut Runtime, input: &Value) -> Result<Value> {
+        crate::native::invoke(
+            crate::native::Import::GpioRemoveInterrupt,
+            &[input],
+            &mut runtime.native,
+            &runtime.package.assets,
+        )
+    }
+
+    #[test]
+    fn interrupt_native_removal_is_idempotent_and_reset_restores_subscription() {
+        let mut runtime = Runtime::new(application(), 1000).unwrap();
+        let input = Value::Gpio(runtime.native.gpio_handles[0].clone());
+        assert!(runtime
+            .command("gpio 6 0")
+            .unwrap()
+            .contains("\"logs\":[\"false\"]"));
+        remove_irq(&mut runtime, &input).unwrap();
+        remove_irq(&mut runtime, &input).unwrap();
+        assert!(runtime.command("gpio 6 1").unwrap().contains("\"logs\":[]"));
+        assert!(runtime.command("gpio 6 0").unwrap().contains("\"logs\":[]"));
+        runtime.command("reset").unwrap();
+        assert!(remove_irq(&mut runtime, &input)
+            .unwrap_err()
+            .contains("stale"));
+        assert!(runtime
+            .command("gpio 6 0")
+            .unwrap()
+            .contains("\"logs\":[\"false\"]"));
+        assert!(remove_irq(&mut runtime, &Value::Number(6.0))
+            .unwrap_err()
+            .contains("opaque"));
+
+        let mut output_package = application();
+        let hardware = output_package.hardware.as_mut().unwrap();
+        hardware.interrupts.clear();
+        hardware.gpios[0].direction = 1;
+        hardware.gpios[0].pull = 0;
+        let mut output_runtime = Runtime::new(output_package, 1000).unwrap();
+        let output = Value::Gpio(output_runtime.native.gpio_handles[0].clone());
+        assert!(remove_irq(&mut output_runtime, &output)
+            .unwrap_err()
+            .contains("input handle"));
+    }
+
+    #[test]
+    fn interrupt_removal_calls_physical_backend_once_and_keeps_other_pins_active() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Observations {
+            removed: Vec<u16>,
+            fail: bool,
+        }
+        struct Device(Rc<RefCell<Observations>>);
+        impl crate::platform::PlatformHardware for Device {
+            fn configure(&mut self, _: &Hardware) -> Result<()> {
+                Ok(())
+            }
+            fn gpio_read(&mut self, _: u16) -> Result<bool> {
+                Ok(true)
+            }
+            fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn gpio_remove_interrupt(&mut self, pin: u16) -> Result<()> {
+                let mut observed = self.0.borrow_mut();
+                if observed.fail {
+                    return Err("cannot remove interrupt".into());
+                }
+                observed.removed.push(pin);
+                Ok(())
+            }
+            fn shutdown(&mut self) {}
+        }
+        let observed = Rc::new(RefCell::new(Observations::default()));
+        let mut runtime = Runtime::new_platform(
+            application(),
+            1000,
+            None,
+            Box::new(Device(observed.clone())),
+        )
+        .unwrap();
+        let input = Value::Gpio(runtime.native.gpio_handles[0].clone());
+        observed.borrow_mut().fail = true;
+        assert!(remove_irq(&mut runtime, &input).is_err());
+        assert!(runtime.native.peripherals.interrupt_enabled(0));
+        observed.borrow_mut().fail = false;
+        remove_irq(&mut runtime, &input).unwrap();
+        remove_irq(&mut runtime, &input).unwrap();
+        assert_eq!(observed.borrow().removed, [6]);
+        runtime.command("reset").unwrap();
+        let input = Value::Gpio(runtime.native.gpio_handles[0].clone());
+        remove_irq(&mut runtime, &input).unwrap();
+        assert_eq!(observed.borrow().removed, [6, 6]);
+    }
+    #[test]
     fn physical_event_history_does_not_lose_first_or_repeated_selected_edges() {
         let mut hardware = hardware();
         hardware.interrupts[0].edge = 1;
@@ -832,7 +995,7 @@ mod tests {
         state.enqueue(0, true, event(true, 300)).unwrap();
         assert_eq!(
             state.queue.iter().copied().collect::<Vec<_>>(),
-            vec![(1, true), (1, true)]
+            vec![(0, 1, true), (0, 1, true)]
         );
     }
     #[test]

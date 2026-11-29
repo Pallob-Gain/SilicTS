@@ -32,3 +32,9 @@ export function configureOutput(value) {
 	if (typeof initial !== 'boolean') throw new Error('GPIO initial level must be a boolean');
 	return { pin, direction: 'output', initial, pull: 'none' };
 }
+
+export function configureInterrupt(record, [trigger]) {
+	if (record.direction !== 'input') throw new Error('attachInterrupt requires a GPIO input resource');
+	if (!['rising', 'falling', 'both'].includes(trigger)) throw new Error('Invalid GPIO interrupt trigger; expected rising, falling, or both');
+	return { edge: trigger };
+}

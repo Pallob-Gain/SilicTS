@@ -52,6 +52,7 @@ extern "C" {
     fn uvm_gpio_write(pin: u32, value: u32) -> i32;
     fn uvm_gpio_close(pin: u32);
     fn uvm_gpio_interrupt_open(pin: u32, edge: u32) -> i32;
+    fn uvm_gpio_interrupt_remove(pin: u32) -> i32;
     fn uvm_gpio_interrupt_next(pin: *mut u32, level: *mut u32, timestamp_us: *mut u64) -> i32;
     fn uvm_adc_open(id: u32, pin: u32, attenuation: u32) -> i32;
     fn uvm_adc_read(id: u32, raw: *mut u32) -> i32;
@@ -586,6 +587,12 @@ impl PlatformHardware for Hardware {
             }
         }
         Ok(events)
+    }
+    fn gpio_remove_interrupt(&mut self, pin: u16) -> Result<(), String> {
+        checked(
+            unsafe { uvm_gpio_interrupt_remove(pin.into()) },
+            "GPIO interrupt removal",
+        )
     }
     fn adc_read(&mut self, resource: u16) -> Result<u16, String> {
         let mut value = 0;

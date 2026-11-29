@@ -7,7 +7,7 @@ import { state } from '@silicts/core';
 
 // Digital input/output. A button connects GPIO6 to GND; its pull-up keeps it high.
 const status = gpio.output({ pin: target.pins.STATUS_LED, initial: false });
-const button = gpio.input({ pin: target.pins.BUTTON, pull: 'up', edge: 'both', debounceMs: 30 });
+const button = gpio.input({ pin: target.pins.BUTTON, pull: 'up', debounceMs: 30 });
 
 // Potentiometer wiper on ADC1/GPIO1. ADC reads are raw 12-bit counts, not voltage.
 const potentiometer = adc.open({ pin: target.pins.GPIO1, attenuationDb: 12 });
@@ -55,7 +55,7 @@ function sendBurst(): void {
 	console.log('RMT: sent 8 pulses on GPIO16; connect GPIO16 to GPIO15 to count them');
 }
 
-button.onChange((high) => {
+button.attachInterrupt((high) => {
 	console.log('GPIO interrupt: button is', high ? 'released' : 'pressed');
 	if (!high) {
 		presses.value++;
@@ -68,7 +68,10 @@ button.onChange((high) => {
 		sampleAndUpdate();
 		console.log('Button presses:', presses.value, '; motor enabled:', enabled.value, '; motor duty:', motor.readDuty());
 	}
-});
+}, 'both');
+
+// Call button.removeInterrupt() when this input should stop generating callbacks.
+// The input remains readable. Reset restores its declared interrupt.
 
 console.log('GPIO workbench: LED7, button6, ADC1, PWM4, LEDC5, MCPWM8, PCNT15, RMT16');
 console.log('Press/release GPIO6 to toggle the motor enable and send a pulse burst');

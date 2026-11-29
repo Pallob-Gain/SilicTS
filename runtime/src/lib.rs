@@ -1081,10 +1081,12 @@ impl Package {
                     return Err("GPIO interrupt function cannot be shared, async, or capture runtime locals".into());
                 }
             }
-        } else if native_imports
-            .iter()
-            .any(|import| matches!(import, native::Import::Peripheral(_)))
-        {
+        } else if native_imports.iter().any(|import| {
+            matches!(
+                import,
+                native::Import::Peripheral(_) | native::Import::GpioRemoveInterrupt
+            )
+        }) {
             return Err("peripheral native imports require UVM12".into());
         }
         for (id, function) in functions.iter_mut().enumerate() {

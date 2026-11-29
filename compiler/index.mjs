@@ -544,7 +544,7 @@ class BootstrapCompiler extends Compiler {
 			const fn = new FunctionCompiler(this, `${binding.functionName}_${index}`, false);
 			fn.async = callback.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 			if (fn.async) this.asyncLanguage.use(fn, callback);
-			for (let position = 0; position < binding.parameters.length; position++) {
+			for (let position = 0; position < callback.parameters.length; position++) {
 				const parameter = callback.parameters[position], register = fn.register(parameter);
 				const initializer = binding.parameters[position];
 				if (initializer.native) {
@@ -740,16 +740,17 @@ class BootstrapCompiler extends Compiler {
 		const binding = this.sdk.callbacks.get(this.checker.getSymbolAtLocation(expression.name));
 		if (!binding) return false;
 		const { handle } = this.staticReceiver(expression, binding), kind = binding.member;
-		if (node.questionDotToken || expression.questionDotToken || node.typeArguments?.length || node.arguments.length !== 1)
-			this.fail(node, `${kind} requires one arrow callback without optional or generic calls`);
+		const configurationCount = binding.configurationArguments ?? 0;
+		if (node.questionDotToken || expression.questionDotToken || node.typeArguments?.length || node.arguments.length !== 1 + configurationCount)
+			this.fail(node, `${kind} requires one arrow callback${configurationCount ? ` and ${configurationCount} static configuration argument(s)` : ''} without optional or generic calls`);
 		const callback = unwrap(node.arguments[0]);
 		if (!ts.isArrowFunction(callback) || callback.typeParameters?.length || callback.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword))
 			this.fail(callback, `${kind} requires an arrow function`);
 		if (binding.allowAsync === false && callback.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword))
 			this.fail(callback, `${kind} requires a synchronous callback`);
-		if (callback.parameters.length !== binding.parameters.length)
+		if (callback.parameters.length < (binding.minimumParameters ?? binding.parameters.length) || callback.parameters.length > binding.parameters.length)
 			this.fail(callback, `${kind} requires ${binding.parameters.length} simple callback parameter(s)`);
-		for (let index = 0; index < binding.parameters.length; index++) {
+		for (let index = 0; index < callback.parameters.length; index++) {
 			const parameter = callback.parameters[index], expected = binding.parameters[index].type;
 			if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.questionToken || parameter.initializer || parameter.modifiers?.length ||
 				!this.matchesBindingType(this.checker.getTypeAtLocation(parameter), expected))
@@ -757,6 +758,12 @@ class BootstrapCompiler extends Compiler {
 		}
 		const groups = this.callbackGroups.get(handle) ?? new Set();
 		if (groups.has(binding.exclusiveGroup)) this.fail(node, binding.duplicateMessage);
+		if (binding.configure) {
+			const configuration = node.arguments.slice(1).map(argument => this.staticValue(argument));
+			const record = this.sdk.record(handle);
+			try { Object.assign(record, binding.configure(record, configuration)); }
+			catch (error) { this.fail(node, error.message); }
+		}
 		groups.add(binding.exclusiveGroup); this.callbackGroups.set(handle, groups);
 		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion);
 		this.staticCallbacks.push({ binding, handle, callback });

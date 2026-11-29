@@ -80,7 +80,7 @@ static void gpio_edge(void *argument) {
     /* A reused native-library ISR service may execute on another core. Keep
      * the queue alive through enqueue while reset atomically detaches it. */
     portENTER_CRITICAL_ISR(&event_lock);
-    if (gpio_events && xQueueSendFromISR(gpio_events, &event, &awakened) != pdTRUE) {
+    if (interrupt_pins[pin] && gpio_events && xQueueSendFromISR(gpio_events, &event, &awakened) != pdTRUE) {
         gpio_overflow = true;
     }
     portEXIT_CRITICAL_ISR(&event_lock);
@@ -88,7 +88,7 @@ static void gpio_edge(void *argument) {
 }
 
 int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) {
-    if (!valid_pin(pin) || edge < 1 || edge > 3 || interrupt_pins[pin]) return ESP_ERR_INVALID_ARG;
+    if (!valid_pin(pin) || pin >= 49 || edge < 1 || edge > 3 || interrupt_pins[pin]) return ESP_ERR_INVALID_ARG;
     if (!gpio_events) {
         gpio_events = xQueueCreate(GPIO_QUEUE_LENGTH, sizeof(gpio_event));
         if (!gpio_events) return ESP_ERR_NO_MEM;
@@ -102,10 +102,41 @@ int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) {
      * rising-only/falling-only callbacks. Debouncing and requested-edge
      * selection happen on the VM owner; enqueue both physical transitions. */
     esp_err_t error = gpio_set_intr_type((gpio_num_t)pin, GPIO_INTR_ANYEDGE);
-    if (error == ESP_OK) error = gpio_isr_handler_add((gpio_num_t)pin, gpio_edge, (void *)(uintptr_t)pin);
-    if (error != ESP_OK) { gpio_intr_disable((gpio_num_t)pin); return error; }
+    portENTER_CRITICAL(&event_lock);
     interrupt_pins[pin] = true;
+    portEXIT_CRITICAL(&event_lock);
+    if (error == ESP_OK) error = gpio_isr_handler_add((gpio_num_t)pin, gpio_edge, (void *)(uintptr_t)pin);
+    if (error != ESP_OK) {
+        portENTER_CRITICAL(&event_lock);
+        interrupt_pins[pin] = false;
+        portEXIT_CRITICAL(&event_lock);
+        gpio_intr_disable((gpio_num_t)pin);
+        return error;
+    }
     return ESP_OK;
+}
+
+int32_t uvm_gpio_interrupt_remove(uint32_t pin) {
+    if (!valid_pin(pin) || pin >= 49) return ESP_ERR_INVALID_ARG;
+    if (!interrupt_pins[pin]) return ESP_OK;
+    /* An in-flight ISR on another core must not enqueue after this point.
+     * The shared queue/service stays alive for remaining inputs until shutdown. */
+    portENTER_CRITICAL(&event_lock);
+    interrupt_pins[pin] = false;
+    portEXIT_CRITICAL(&event_lock);
+    esp_err_t error = gpio_intr_disable((gpio_num_t)pin);
+    esp_err_t removed = gpio_isr_handler_remove((gpio_num_t)pin);
+    portENTER_CRITICAL(&event_lock);
+    if (gpio_events) {
+        UBaseType_t count = uxQueueMessagesWaiting(gpio_events);
+        for (UBaseType_t i = 0; i < count; ++i) {
+            gpio_event event;
+            if (xQueueReceive(gpio_events, &event, 0) != pdTRUE) break;
+            if (event.pin != pin) xQueueSend(gpio_events, &event, 0);
+        }
+    }
+    portEXIT_CRITICAL(&event_lock);
+    return error != ESP_OK ? error : removed;
 }
 
 int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timestamp_us) {
@@ -122,9 +153,7 @@ int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timest
 
 void uvm_gpio_interrupt_close_all(void) {
     for (uint32_t pin = 0; pin < 49; pin++) if (interrupt_pins[pin]) {
-        gpio_intr_disable((gpio_num_t)pin);
-        gpio_isr_handler_remove((gpio_num_t)pin);
-        interrupt_pins[pin] = false;
+        uvm_gpio_interrupt_remove(pin);
     }
     /* Native-library disposal precedes hardware teardown. Never uninstall a
      * service owned by another native integration. */

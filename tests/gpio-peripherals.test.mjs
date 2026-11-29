@@ -87,6 +87,68 @@ test('interrupt edge filters and debouncing suppress duplicate events', () => {
 	assert.deepEqual(debounced.replies.flatMap(reply => reply.logs ?? []), ['edge false', 'edge false']);
 });
 
+test('attachInterrupt uses its explicit rising/falling/both trigger instead of legacy input defaults', () => {
+	for (const [trigger, expected] of [
+		['rising', ['edge true']],
+		['falling', ['edge false', 'edge false']],
+		['both', ['edge false', 'edge true', 'edge false']],
+	]) {
+		const result = execute(compile(`import {gpio} from '@silicts/hardware';
+			const pin=gpio.input({pin:6,pull:'up',edge:'rising'});
+			const trigger='${trigger}';pin.attachInterrupt(level=>console.log('edge',level),trigger);`),
+			['gpio 6 0', 'gpio 6 0', 'gpio 6 1', 'gpio 6 0']);
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(result.replies.flatMap(reply => reply.logs ?? []), expected, trigger);
+	}
+});
+
+const removalSource = `import {gpio} from '@silicts/hardware';
+import type {GpioInput} from '@silicts/hardware';
+const first=gpio.input({pin:6,pull:'up'});
+const second=gpio.input({pin:5,pull:'up'});
+const unused=gpio.input({pin:4});
+function detach(pin:GpioInput):void{gpio.removeInterrupt(pin);}
+detach(unused);detach(unused);
+first.attachInterrupt(level=>{
+	console.log('first',level);detach(first);first.removeInterrupt();console.log('still readable',first.read());
+},'both');
+second.attachInterrupt(()=>console.log('second'),'falling');`;
+const removalCommands = ['gpio 6 0', 'gpio 6 1', 'gpio 6 0', 'gpio 5 0', 'gpio 5 1', 'gpio 5 0', 'reset', 'gpio 6 0'];
+
+test('removeInterrupt is idempotent, preserves GPIO input and unrelated pins, and reset restores registration', () => {
+	const result = execute(compile(removalSource), removalCommands);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.replies.map(reply => reply.logs ?? []), [
+		[], ['first false', 'still readable false'], [], [], ['second'], [], ['second'], [],
+		['first false', 'still readable false'],
+	]);
+	assert.equal(result.replies[2].gpio.find(pin => pin.pin === 6).value, true);
+	assert.equal(result.replies.every(reply => !reply.faulted), true);
+});
+
+test('startup removal suppresses new and legacy callbacks without removing the input resource', () => {
+	for (const registration of [
+		`pin.attachInterrupt(level=>console.log('unexpected',level),'both');`,
+		`pin.onChange(level=>console.log('unexpected',level));`,
+	]) {
+		const result = execute(compile(`import {gpio} from '@silicts/hardware';
+			const pin=gpio.input({pin:6,pull:'up'});${registration}
+			pin.removeInterrupt();pin.removeInterrupt();console.log('input',pin.read());`),
+			['gpio 6 0', 'gpio 6 1', 'reset', 'gpio 6 0']);
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(result.replies.flatMap(reply => reply.logs ?? []), ['input true', 'input true']);
+		assert.equal(result.replies.at(-1).gpio.find(pin => pin.pin === 6).value, false);
+	}
+});
+
+test('removeInterrupt rejects output handles at runtime', () => {
+	const result = execute(compile(`import {gpio} from '@silicts/hardware';
+		const pin=gpio.output({pin:7});pin.removeInterrupt();`));
+	assert.notEqual(result.status, 0);
+	assert.equal(result.replies[0].faulted, true);
+	assert.match(result.replies[0].failure.message, /input/);
+});
+
 test('runtime validates PWM duty and RMT payloads and releases resources on panic', () => {
 	for (const action of ['light.setDuty(1.01);', 'light.setDuty(0/0);', 'tx.transmit(new Uint8Array(3));', 'tx.transmit(new Uint32Array([0]));']) {
 		const file = compile(source + `try{${action}}catch(error){console.log('caught');}finally{console.log('finally');}`);
@@ -113,6 +175,21 @@ test('LLVM AOT peripheral callbacks, input injection and reset match the interpr
 	for (const opt of ['0', '2']) {
 		const app = await buildAot({ input, output: join(directory, `gpio-${opt}${process.platform === 'win32' ? '.exe' : '.native'}`), clang, opt }, { build: opt === '0', quiet: true });
 		const native = execute(input, commands, app.output, true);
+		assert.equal(native.status, 0, native.stderr);
+		assert.deepEqual(native.replies, interpreted.replies);
+	}
+});
+
+test('LLVM AOT GPIO interrupt removal and reset agree with interpreter at O0/O2', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 300000,
+}, async () => {
+	assert.ok(clang, missing);
+	const input = compile(removalSource);
+	const interpreted = execute(input, removalCommands);
+	assert.equal(interpreted.status, 0, interpreted.stderr);
+	for (const opt of ['0', '2']) {
+		const app = await buildAot({ input, output: join(directory, `gpio-remove-${opt}${process.platform === 'win32' ? '.exe' : '.native'}`), clang, opt }, { build: opt === '0', quiet: true });
+		const native = execute(input, removalCommands, app.output, true);
 		assert.equal(native.status, 0, native.stderr);
 		assert.deepEqual(native.replies, interpreted.replies);
 	}

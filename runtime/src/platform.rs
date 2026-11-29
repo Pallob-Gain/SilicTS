@@ -63,6 +63,11 @@ pub trait PlatformHardware {
     fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
         Ok(Vec::new())
     }
+    /// Disable one configured input interrupt and discard its queued events.
+    /// Other inputs and the GPIO level itself remain available.
+    fn gpio_remove_interrupt(&mut self, _pin: u16) -> Result<(), String> {
+        Err("GPIO interrupt removal is unsupported on this platform".into())
+    }
     /// Start a trusted asynchronous operation without blocking or reentering the
     /// runtime. The request owns its bytes; only the completion sender may cross
     /// to a worker/task. A failed start must release any partially acquired work.

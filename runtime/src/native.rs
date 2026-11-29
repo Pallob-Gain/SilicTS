@@ -228,6 +228,7 @@ pub(super) enum Import {
     Peripheral(super::peripherals::Operation),
     Io(super::io::Operation),
     GpioWrite,
+    GpioRemoveInterrupt,
     DisplayBrightness,
     SchedulerYield,
     ClockMicroseconds,
@@ -254,6 +255,7 @@ impl Import {
             Self::Peripheral(op) => op.name(),
             Self::Io(op) => op.name(),
             Self::GpioWrite => "uvm.gpio.write",
+            Self::GpioRemoveInterrupt => "uvm.gpio.removeInterrupt",
             Self::DisplayBrightness => "uvm.display.brightness.set",
             Self::SchedulerYield => "uvm.scheduler.yield",
             Self::ClockMicroseconds => "uvm.clock.microseconds",
@@ -272,6 +274,7 @@ impl Import {
             Self::Peripheral(op) => op.arity(),
             Self::Io(op) => op.arity(),
             Self::GpioWrite => 2,
+            Self::GpioRemoveInterrupt => 1,
             Self::DisplayBrightness => 1,
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
@@ -372,6 +375,7 @@ pub(super) fn read_imports(
         let import = match (name.as_str(), version) {
             ("uvm.gpio.read", 1) => Import::GpioRead,
             ("uvm.gpio.write", 1) => Import::GpioWrite,
+            ("uvm.gpio.removeInterrupt", 1) => Import::GpioRemoveInterrupt,
             ("uvm.display.brightness.set", 1) => Import::DisplayBrightness,
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
@@ -519,6 +523,20 @@ pub(super) fn invoke(
             }
             let value = arguments[1].boolean()?;
             native.gpio_write(handle.resource, value)?;
+            Ok(Value::Null)
+        }
+        Import::GpioRemoveInterrupt => {
+            if handle.output {
+                return Err("GPIO interrupt removal requires an input handle".into());
+            }
+            if native.peripherals.interrupt_enabled(handle.resource) {
+                if let Some(platform) = &native.platform {
+                    platform
+                        .borrow_mut()
+                        .gpio_remove_interrupt(handle.pin as u16)?;
+                }
+                native.peripherals.remove_interrupt(handle.resource);
+            }
             Ok(Value::Null)
         }
         _ => unreachable!("other bindings were handled above"),

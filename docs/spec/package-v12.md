@@ -62,6 +62,8 @@ ADC/PCNT injection and loopback commands are rejected on physical platforms. Inv
 
 ## AOT and platform lifecycle
 
+GPIO `attachInterrupt(handler, trigger)` reuses the existing GPIO callback table and numeric edge encoding without changing the package layout. Legacy `onChange` declarations remain readable. The built-in native import `uvm.gpio.removeInterrupt` version 1 takes one opaque input GPIO handle and returns void. It disables physical delivery and drops pending callbacks for that GPIO while preserving other pins, readable input state, and the immutable package declaration. It is idempotent for inputs without an active subscription; reset restores the declaration. This operation requires package version 12 or newer and a runtime that recognizes the import. No package-format or external C-library ABI change is required.
+
 AOT ABI version 2 remains unchanged. LLVM emits the existing direct native calls and callback functions; the interpreter and native functions share peripheral semantics. The compiled-program fingerprint includes the new peripheral and callback metadata, preventing attachment to a package with different hardware routing. Package and opcode validation still precede AOT compilation.
 
 Platform configuration owns ADC units, PWM channels/timers, PCNT units/channels, RMT channels/encoders, and GPIO interrupt subscriptions. Cleanup must tolerate partial initialization, remove only owned resources, stop outputs and transmissions, and keep driver-owned buffers alive until transmission has stopped. Native-library cleanup runs before hardware shutdown. Builds verify compilation/linking; physical signal quality and timing require separate board validation.

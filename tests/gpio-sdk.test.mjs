@@ -92,6 +92,40 @@ test('GPIO edge registration requires an input, one typed callback, and entry-le
 	]) assert.throws(() => compile(imports + source), error);
 });
 
+test('attachInterrupt declares an explicit trigger with optional level argument and removeInterrupt selects UVM12', () => {
+	for (const source of [
+		`const button=gpio.input({pin:6,pull:'up'});button.attachInterrupt(level=>console.log(level),'rising');`,
+		`const trigger='falling';const button=gpio.input({pin:6});button.attachInterrupt(()=>console.log('pressed'),trigger);`,
+		`const button=gpio.input({pin:6});button.attachInterrupt(level=>{},'both');button.removeInterrupt();`,
+		`const button=gpio.input({pin:6});button.removeInterrupt();`,
+	]) {
+		const binary = compile(imports + source);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMC');
+		assert.equal(binary.readUInt16LE(4), 12);
+	}
+});
+
+test('attachInterrupt validates trigger, callback and exclusive top-level pin ownership', () => {
+	for (const [source, error] of [
+		[`const pin=gpio.output({pin:7});pin.attachInterrupt(level=>{},'both');`, /input resource/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{});`, /arguments|trigger/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'high');`, /assignable|trigger/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt((level:number)=>{},'rising');`, /assignable|boolean/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt(async level=>{await Promise.resolve();},'both');`, /synchronous callback/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'rising');pin.attachInterrupt(level=>{},'falling');`, /Only one/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'both');pin.onChange(level=>{});`, /Only one/],
+		[`const pin=gpio.input({pin:6});pin.onChange(level=>{});pin.attachInterrupt(level=>{},'both');`, /Only one/],
+		[`const pin=gpio.input({pin:6});function subscribe(){pin.attachInterrupt(level=>{},'both');}subscribe();`, /entry top level/],
+		[`const pin=gpio.input({pin:6});function trigger():'both'{return 'both';}pin.attachInterrupt(level=>{},trigger());`, /static|literal|Unsupported/],
+	]) assert.throws(() => compile(imports + source), error);
+	assert.throws(() => compile(`${imports}import {View,Text,render} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';const pin=gpio.input({pin:6});
+		function detach():number{gpio.removeInterrupt(pin);return 1;}
+		function Screen(){return <View><Text>{detach()}</Text></View>;}
+		const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`),
+		/Reactive|reactive|pure|hardware/);
+});
+
 test('peripheral handles cannot enter state or hide hardware reads in reactive helpers', () => {
 	assert.throws(() => compile(`${imports}import {state} from '@uvm/core';const a=adc.open({pin:1});const s=state(a);`), /scalar|overload|assignable/);
 	assert.throws(() => compile(`${imports}import {View,Text,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';

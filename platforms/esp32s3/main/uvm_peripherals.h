@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge);
+int32_t uvm_gpio_interrupt_remove(uint32_t pin);
 /* 1 event, 0 empty, negative on overflow/invalid arguments. */
 int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timestamp_us);
 void uvm_gpio_interrupt_close_all(void);

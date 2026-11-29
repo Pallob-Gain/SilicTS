@@ -1,6 +1,6 @@
 // uVM GPIO SDK binding contribution. Project license not yet selected.
 import { fileURLToPath } from 'node:url';
-import { configureInput, configureOutput } from './resources.mjs';
+import { configureInput, configureOutput, configureInterrupt } from './resources.mjs';
 
 const source = relative => fileURLToPath(new URL(relative, import.meta.url));
 const native = source('./native.d.ts');
@@ -19,6 +19,11 @@ export const NATIVE_BINDINGS = Object.freeze([
 		legacyOpcode: 'GPIO_WRITE',
 		methods: [{ source: types, type: 'GpioOutput', member: 'write' }],
 	},
+	{
+		source: native, export: 'gpioRemoveInterrupt', id: 'uvm.gpio.removeInterrupt', version: 1,
+		parameters: ['gpio'], result: 'void', effect: 'hardware-write', minimumVersion: 12,
+		methods: [{ source: types, type: 'GpioInput', member: 'removeInterrupt' }],
+	},
 ]);
 
 export const RESOURCE_BINDINGS = Object.freeze([
@@ -27,9 +32,14 @@ export const RESOURCE_BINDINGS = Object.freeze([
 ]);
 
 export const STATIC_CALLBACK_BINDINGS = Object.freeze([
+	{ source: types, type: 'GpioInput', member: 'attachInterrupt', handleKind: 'gpio', exclusiveGroup: 'edge',
+		allowAsync: false, minimumParameters: 0, configurationArguments: 1, configure: configureInterrupt,
+		parameters: [{ type: 'boolean', native: { id: 'uvm.gpio.eventLevel', version: 1, minimumVersion: 12 } }],
+		functionName: 'gpio_interrupt', callbackField: 'onChange', minimumVersion: 12,
+		duplicateMessage: 'Only one interrupt callback may be declared per GPIO input (attachInterrupt or onChange)' },
 	{ source: types, type: 'GpioInput', member: 'onChange', handleKind: 'gpio', exclusiveGroup: 'edge',
 		allowAsync: false,
 		parameters: [{ type: 'boolean', native: { id: 'uvm.gpio.eventLevel', version: 1, minimumVersion: 12 } }],
 		functionName: 'gpio_change', callbackField: 'onChange', minimumVersion: 12,
-		duplicateMessage: 'Only one onChange callback may be declared per GPIO input' },
+		duplicateMessage: 'Only one interrupt callback may be declared per GPIO input (attachInterrupt or onChange)' },
 ]);
