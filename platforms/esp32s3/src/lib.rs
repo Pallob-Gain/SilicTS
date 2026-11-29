@@ -771,22 +771,13 @@ fn refresh(
     if runtime.is_faulted() {
         renderer.cancel_pointer();
     }
-    present(runtime, renderer, width, height)
+    // Apply application changes without presenting between callbacks. LVGL
+    // retains focus/scroll state and decides which regions need repainting.
+    renderer.update(width, height, !runtime.is_faulted())
 }
 #[cfg(feature = "gui")]
-fn present(
-    runtime: &Runtime,
-    renderer: &mut Renderer,
-    width: u32,
-    height: u32,
-) -> Result<(), String> {
-    // Native scrolling, focus and popup changes need pixels even when they do
-    // not change application state. Keep the retained scene and refresh its
-    // visible image working set without serializing/syncing another snapshot.
-    renderer.render(
-        width,
-        height,
-        !runtime.is_faulted(),
+fn present(runtime: &Runtime, renderer: &mut Renderer) -> Result<(), String> {
+    renderer.present(
         |id| runtime.read_asset(id),
         |area, pixels| {
             checked(
@@ -906,6 +897,16 @@ fn run() -> Result<(), String> {
     loop {
         #[cfg(feature = "gui")]
         {
+            // Advance LVGL timers on the execution owner even when there is
+            // no touch sample. Presentation happens once at the end of this
+            // loop, after application, UART and console events are applied.
+            if let Some((_, scene)) = renderer.as_mut() {
+                if let Err(error) = scene.prepare() {
+                    println!("console.error: Renderer failure: {error}");
+                    runtime.command("dispose");
+                    renderer = None;
+                }
+            }
             let (mut x, mut y) = (0u32, 0u32);
             match unsafe { uvm_touch_poll(&mut x, &mut y) } {
                 phase @ 1..=3 => {
@@ -914,7 +915,6 @@ fn run() -> Result<(), String> {
                         2 => renderer.pointer_move(x.into(), y.into()),
                         _ => renderer.pointer_up(x.into(), y.into()),
                     });
-                    let mut dispatched = event.is_some();
                     if let Some(event) = event {
                         command(
                             &mut runtime,
@@ -924,43 +924,6 @@ fn run() -> Result<(), String> {
                             &event.command(),
                         );
                     }
-                    // LVGL can produce more than one bounded native control
-                    // event for a pointer update. Deliver each on this owner
-                    // thread, outside the renderer/driver borrow.
-                    for _ in 0..32 {
-                        let Some(event) = renderer
-                            .as_mut()
-                            .and_then(|(_, renderer)| renderer.poll_native_event())
-                        else {
-                            break;
-                        };
-                        dispatched = true;
-                        command(
-                            &mut runtime,
-                            &control,
-                            &device,
-                            &mut renderer,
-                            &event.command(),
-                        );
-                    }
-                    // An application callback already syncs and presents the
-                    // scene through command(). Native-only gestures have no
-                    // callback: flush their scroll/focus/keyboard changes too.
-                    // The touch driver bounds changed samples to 50 Hz and
-                    // suppresses unchanged coordinates, so idle loops do not
-                    // redraw or repeatedly serialize the runtime state.
-                    if !dispatched {
-                        let display = device.borrow().display;
-                        if let (Some((width, height)), Some((_, scene))) =
-                            (display, renderer.as_mut())
-                        {
-                            if let Err(error) = present(&runtime, scene, width, height) {
-                                println!("console.error: Renderer failure: {error}");
-                                runtime.command("dispose");
-                                renderer = None;
-                            }
-                        }
-                    }
                 }
                 -1 => {
                     println!("console.error: Touch controller read failed; reset required");
@@ -968,6 +931,24 @@ fn run() -> Result<(), String> {
                     renderer = None;
                 }
                 _ => {}
+            }
+            // Timers and pointer input may both enqueue native control
+            // events. Deliver them outside renderer/driver borrows, with a
+            // bounded batch so UART, console and the scheduler still progress.
+            for _ in 0..32 {
+                let Some(event) = renderer
+                    .as_mut()
+                    .and_then(|(_, renderer)| renderer.poll_native_event())
+                else {
+                    break;
+                };
+                command(
+                    &mut runtime,
+                    &control,
+                    &device,
+                    &mut renderer,
+                    &event.command(),
+                );
             }
         }
         if runtime.poll_events() {
@@ -1011,6 +992,14 @@ fn run() -> Result<(), String> {
                 break;
             };
             command(&mut runtime, &control, &device, &mut renderer, &line);
+        }
+        #[cfg(feature = "gui")]
+        if let Some((_, scene)) = renderer.as_mut() {
+            if let Err(error) = present(&runtime, scene) {
+                println!("console.error: Renderer failure: {error}");
+                runtime.command("dispose");
+                renderer = None;
+            }
         }
         unsafe {
             uvm_delay(5);

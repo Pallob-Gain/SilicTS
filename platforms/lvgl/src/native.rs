@@ -4,10 +4,16 @@ use std::{
     marker::PhantomData,
     ptr::NonNull,
     rc::Rc,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
+    time::Instant,
 };
 
 static LVGL: Mutex<()> = Mutex::new(());
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+unsafe extern "C" fn monotonic_tick() -> u32 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
 static REGULAR: &[u8] = include_bytes!(concat!(env!("UVM_LVGL_SOURCE"), "/fonts/DejaVuSans.ttf"));
 static BOLD: &[u8] = include_bytes!(concat!(
     env!("UVM_LVGL_SOURCE"),
@@ -101,6 +107,7 @@ unsafe extern "C" {
         regular_size: usize,
         bold: *const u8,
         bold_size: usize,
+        tick: unsafe extern "C" fn() -> u32,
     ) -> *mut c_void;
     fn uvm_lvgl_destroy(ctx: *mut c_void);
     fn uvm_lvgl_clear(ctx: *mut c_void);
@@ -117,6 +124,17 @@ unsafe extern "C" {
     fn uvm_lvgl_upsert(ctx: *mut c_void, widget: *const Widget) -> i32;
     fn uvm_lvgl_set_flush(ctx: *mut c_void, flush: Flush, user: *mut c_void);
     fn uvm_lvgl_render(ctx: *mut c_void);
+    fn uvm_lvgl_prepare(ctx: *mut c_void) -> u32;
+    fn uvm_lvgl_update_layout(ctx: *mut c_void);
+    fn uvm_lvgl_needs_redraw(ctx: *mut c_void) -> i32;
+    fn uvm_lvgl_present(ctx: *mut c_void);
+    fn uvm_lvgl_set_image(
+        ctx: *mut c_void,
+        id: u32,
+        width: u32,
+        height: u32,
+        pixels: *const u8,
+    ) -> i32;
     fn uvm_lvgl_pointer(ctx: *mut c_void, x: i32, y: i32, pressed: i32);
     fn uvm_lvgl_cancel_pointer(ctx: *mut c_void);
     fn uvm_lvgl_poll_event(
@@ -164,6 +182,48 @@ pub(crate) struct Display {
     _main_thread: PhantomData<Rc<()>>,
 }
 impl Display {
+    pub fn prepare(&self) -> Result<u32, String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        Ok(unsafe { uvm_lvgl_prepare(self.handle.as_ptr()) })
+    }
+    pub fn update_layout(&self) -> Result<(), String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        unsafe { uvm_lvgl_update_layout(self.handle.as_ptr()) };
+        Ok(())
+    }
+    pub fn needs_redraw(&self) -> bool {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe { uvm_lvgl_needs_redraw(self.handle.as_ptr()) != 0 }
+    }
+    pub fn set_image(
+        &self,
+        id: usize,
+        size: [u32; 2],
+        pixels: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if let Some(pixels) = pixels {
+            let expected = (size[0] as usize)
+                .checked_mul(size[1] as usize)
+                .and_then(|count| count.checked_mul(4));
+            if size.contains(&0) || expected != Some(pixels.len()) {
+                return Err("Invalid native image dimensions or pixel length".into());
+            }
+        }
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe {
+            uvm_lvgl_set_image(
+                self.handle.as_ptr(),
+                id as u32,
+                size[0],
+                size[1],
+                pixels.map_or(std::ptr::null(), |pixels| pixels.as_ptr()),
+            )
+        } == 0
+        {
+            return Err("Cannot update native image source".into());
+        }
+        Ok(())
+    }
     pub fn pointer(&self, point: super::Point, pressed: bool) {
         let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
         unsafe {
@@ -266,6 +326,7 @@ impl Display {
                 REGULAR.len(),
                 BOLD.as_ptr(),
                 BOLD.len(),
+                monotonic_tick,
             )
         };
         Ok(Self {
@@ -322,6 +383,19 @@ impl Display {
     }
     pub fn render(
         &self,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.flush_frame(true, flush)
+    }
+    pub fn present(
+        &self,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.flush_frame(false, flush)
+    }
+    fn flush_frame(
+        &self,
+        full: bool,
         mut flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         struct State<F> {
@@ -360,6 +434,7 @@ impl Display {
         }
         fn run<F: FnMut(Area, &[u8]) -> Result<(), String>>(
             display: &Display,
+            full: bool,
             flush: F,
         ) -> Result<(), String> {
             let mut state = State { flush, error: None };
@@ -370,12 +445,16 @@ impl Display {
                     callback::<F>,
                     (&mut state as *mut State<F>).cast(),
                 );
-                uvm_lvgl_render(display.handle.as_ptr());
+                if full {
+                    uvm_lvgl_render(display.handle.as_ptr());
+                } else {
+                    uvm_lvgl_present(display.handle.as_ptr());
+                }
                 uvm_lvgl_set_flush(display.handle.as_ptr(), discard, std::ptr::null_mut());
             }
             state.error.map_or(Ok(()), Err)
         }
-        run(self, &mut flush)
+        run(self, full, &mut flush)
     }
 }
 impl Drop for Display {

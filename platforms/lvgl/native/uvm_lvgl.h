@@ -10,6 +10,7 @@ typedef struct uvm_lvgl uvm_lvgl;
 /* Inclusive coordinates; packed pixels, row-major. format: 0=BGRA8888, 1=RGB565 native endian.
  * The callback must consume/copy pixels synchronously. LVGL owns this partial buffer. */
 typedef void (*uvm_lvgl_flush_fn)(void *, int32_t, int32_t, int32_t, int32_t, const uint8_t *, size_t);
+typedef uint32_t (*uvm_lvgl_tick_fn)(void);
 /* Borrowed only for upsert; LVGL copies strings and chart samples. */
 typedef struct {
     uint32_t enabled, interactive, native_input;
@@ -30,7 +31,7 @@ typedef struct {
 } uvm_lvgl_widget;
 uvm_lvgl *uvm_lvgl_create(uint32_t width, uint32_t height, uint32_t format,
     uvm_lvgl_flush_fn flush, void *user, const uint8_t *regular, size_t regular_size,
-    const uint8_t *bold, size_t bold_size);
+    const uint8_t *bold, size_t bold_size, uvm_lvgl_tick_fn tick);
 void uvm_lvgl_destroy(uvm_lvgl *);
 void uvm_lvgl_set_flush(uvm_lvgl *, uvm_lvgl_flush_fn, void *);
 void uvm_lvgl_clear(uvm_lvgl *);
@@ -38,6 +39,8 @@ void uvm_lvgl_clear_images(uvm_lvgl *);
 int uvm_lvgl_begin(uvm_lvgl *, uint32_t count);
 int uvm_lvgl_measure(uvm_lvgl *, const char *, int32_t size, int32_t bold, int32_t *width, int32_t *height);
 int uvm_lvgl_upsert(uvm_lvgl *, const uvm_lvgl_widget *);
+/* Update a retained image source without changing layout/style. NULL detaches. */
+int uvm_lvgl_set_image(uvm_lvgl *, uint32_t id, uint32_t width, uint32_t height, const uint8_t *pixels);
 void uvm_lvgl_pointer(uvm_lvgl *, int32_t x, int32_t y, int32_t pressed);
 void uvm_lvgl_cancel_pointer(uvm_lvgl *);
 /* Event kinds: 1 click, 2 slider, 3 boolean, 4 number, 5 UTF-8 string. */
@@ -45,6 +48,13 @@ int uvm_lvgl_poll_event(uvm_lvgl *, uint32_t *id, uint32_t *kind, int32_t *numbe
 int uvm_lvgl_rect(uvm_lvgl *, uint32_t id, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
 int uvm_lvgl_keyboard_rect(uvm_lvgl *, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
 void uvm_lvgl_render(uvm_lvgl *);
+/* Advance native timers before resolving visible assets. Never flushes pixels. */
+uint32_t uvm_lvgl_prepare(uvm_lvgl *);
+/* Apply pending scene layout without advancing timers. */
+void uvm_lvgl_update_layout(uvm_lvgl *);
+int uvm_lvgl_needs_redraw(uvm_lvgl *);
+/* Flush only pending invalid areas. Does not run timers or force a full frame. */
+void uvm_lvgl_present(uvm_lvgl *);
 #ifdef __cplusplus
 }
 #endif

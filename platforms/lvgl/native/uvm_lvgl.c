@@ -1,6 +1,9 @@
 /* uVM retained LVGL widgets. Project license not yet selected. */
 #include "uvm_lvgl.h"
 #include "lvgl.h"
+/* Pinned LVGL 9.2.2: refresh one display without lv_refr_now's global animation
+ * step, which must finish before the visible image working set is resolved. */
+#include "src/core/lv_refr_private.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -20,6 +23,8 @@ typedef struct {
     lv_calendar_date_t date;
     lv_chart_series_t *series[8];
     uint32_t series_count, point_count;
+    int32_t image_fit, image_target_width, image_target_height;
+    int image_geometry_dirty, tab_selection_pending;
     char *options;
 } widget_slot;
 typedef struct { uint32_t id, kind; int32_t number; char *text; } input_event;
@@ -38,15 +43,25 @@ struct uvm_lvgl {
     lv_obj_t *keyboard;
     lv_obj_t *keyboard_scroll;
     lv_point_t point;
-    int pressed, updating;
+    int pressed, updating, dirty;
     input_event events[UVM_EVENT_COUNT];
     uint32_t event_count, event_bytes;
 };
 static int initialized;
 static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data) {
     uvm_lvgl *ctx=lv_indev_get_user_data(indev);
+    lv_display_set_default(ctx->display);
     data->point=ctx->point;
     data->state=ctx->pressed?LV_INDEV_STATE_PRESSED:LV_INDEV_STATE_RELEASED;
+}
+static void request_frame(lv_event_t *event) {
+    uvm_lvgl *ctx=lv_event_get_user_data(event);
+    ctx->dirty=1;
+    /* The built-in observer resumes this timer first. Keep refresh explicitly
+     * owned by present(), even when a global animation invalidates a display
+     * whose host currently has no flush callback installed. */
+    lv_timer_t *timer=lv_display_get_refr_timer(ctx->display);
+    if(timer) lv_timer_pause(timer);
 }
 static void clear_events(uvm_lvgl *ctx) {
     for(uint32_t i=0;i<ctx->event_count;i++) free(ctx->events[i].text);
@@ -81,9 +96,9 @@ static const lv_font_t *font(uvm_lvgl *ctx, int32_t size, int32_t bold) {
 }
 uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
     uvm_lvgl_flush_fn flush,void *user,const uint8_t *regular,size_t regular_size,
-    const uint8_t *bold,size_t bold_size) {
-    if(!width || width>4096 || !height || height>4096 || format>1 || !flush || !regular || !bold) return NULL;
-    if(!initialized) { lv_init(); initialized=1; }
+    const uint8_t *bold,size_t bold_size,uvm_lvgl_tick_fn tick) {
+    if(!width || width>4096 || !height || height>4096 || format>1 || !flush || !regular || !bold || !tick) return NULL;
+    if(!initialized) { lv_init(); lv_tick_set_cb(tick); initialized=1; }
     uvm_lvgl *ctx=calloc(1,sizeof(*ctx));
     if(!ctx) return NULL;
     ctx->width=width; ctx->height=height; ctx->bpp=format?2:4; ctx->flush=flush; ctx->user=user;
@@ -97,6 +112,9 @@ uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
     lv_display_set_buffers(ctx->display,ctx->draw_buffer,NULL,draw_size,LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_user_data(ctx->display,ctx);
     lv_display_set_flush_cb(ctx->display,flush_pixels);
+    lv_display_add_event_cb(ctx->display,request_frame,LV_EVENT_REFR_REQUEST,ctx);
+    lv_timer_pause(lv_display_get_refr_timer(ctx->display));
+    ctx->dirty=1;
     lv_obj_t *screen=lv_display_get_screen_active(ctx->display);
     lv_obj_remove_style_all(screen);
     lv_obj_set_style_bg_color(screen,lv_color_hex(0x101820),0);
@@ -272,42 +290,97 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_align(slot->child,v->align==1?LV_ALIGN_LEFT_MID:v->align==2?LV_ALIGN_RIGHT_MID:LV_ALIGN_CENTER,
             v->align==1?v->padding-v->border_width:v->align==2?v->border_width-v->padding:0,0);
     }
-    if(v->kind==3 && v->pixels) {
-        slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
-        slot->image.header.cf=LV_COLOR_FORMAT_ARGB8888;
-        slot->image.header.w=v->image_width; slot->image.header.h=v->image_height;
-        slot->image.header.stride=v->image_width*4;
-        slot->image.data_size=(uint32_t)v->image_width*v->image_height*4;
-        slot->image.data=v->pixels;
-        lv_image_set_src(slot->child,&slot->image);
-        lv_image_set_antialias(slot->child,0);
-        int32_t w=v->width,h=v->height;
-        if(v->fit!=2) {
-            int64_t sx=(int64_t)w*65536/v->image_width, sy=(int64_t)h*65536/v->image_height;
-            int64_t scale=v->fit==1?(sx>sy?sx:sy):(sx<sy?sx:sy);
-            w=(int32_t)(v->image_width*scale/65536); h=(int32_t)(v->image_height*scale/65536);
-        }
-        lv_obj_set_size(slot->child,w,h);
-        lv_image_set_inner_align(slot->child,LV_IMAGE_ALIGN_STRETCH);
-        lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
+    if(v->kind==3) {
+        if(slot->image_fit!=v->fit || slot->image_target_width!=v->width || slot->image_target_height!=v->height)
+            slot->image_geometry_dirty=1;
+        slot->image_fit=v->fit;
+        slot->image_target_width=v->width;
+        slot->image_target_height=v->height;
+        return uvm_lvgl_set_image(ctx,v->id,(uint32_t)v->image_width,(uint32_t)v->image_height,v->pixels);
     }
     return 1;
 }
-void uvm_lvgl_render(uvm_lvgl *ctx) {
+int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,const uint8_t *pixels) {
+    if(!ctx || id>=ctx->count) return 0;
     lv_display_set_default(ctx->display);
+    widget_slot *slot=&ctx->widgets[id];
+    if(slot->kind!=3 || !slot->child) return 0;
+    if(!pixels) {
+        if(slot->image.data) {
+            lv_image_set_src(slot->child,NULL);
+            memset(&slot->image,0,sizeof(slot->image));
+        }
+        return 1;
+    }
+    if(!width || !height || width>1024 || height>1024) return 0;
+    int changed=slot->image.data!=pixels || slot->image.header.w!=width || slot->image.header.h!=height;
+    if(!changed && !slot->image_geometry_dirty) return 1;
+    if(changed) {
+        slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
+        slot->image.header.cf=LV_COLOR_FORMAT_ARGB8888;
+        slot->image.header.w=width; slot->image.header.h=height;
+        slot->image.header.stride=width*4;
+        slot->image.data_size=width*height*4;
+        slot->image.data=pixels;
+        lv_image_set_src(slot->child,&slot->image);
+        lv_image_set_antialias(slot->child,0);
+    }
+    int32_t w=slot->image_target_width,h=slot->image_target_height;
+    if(slot->image_fit!=2) {
+        int64_t sx=(int64_t)w*65536/width, sy=(int64_t)h*65536/height;
+        int64_t scale=slot->image_fit==1?(sx>sy?sx:sy):(sx<sy?sx:sy);
+        w=(int32_t)(width*scale/65536); h=(int32_t)(height*scale/65536);
+    }
+    lv_obj_set_size(slot->child,w,h);
+    lv_image_set_inner_align(slot->child,LV_IMAGE_ALIGN_STRETCH);
+    lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
+    slot->image_geometry_dirty=0;
+    return 1;
+}
+static void apply_pending_tabs(uvm_lvgl *ctx) {
     ctx->updating++;
     for(uint32_t i=0;i<ctx->count;i++) {
         widget_slot *slot=&ctx->widgets[i];
-        if(slot->kind==15 && slot->obj && lv_tabview_get_tab_count(slot->obj) &&
-            lv_tabview_get_tab_active(slot->obj)!=slot->point_count)
-            lv_tabview_set_active(slot->obj,slot->point_count,LV_ANIM_OFF);
+        if(slot->kind==15 && slot->obj && slot->tab_selection_pending &&
+            slot->point_count<lv_tabview_get_tab_count(slot->obj)) {
+            if(lv_tabview_get_tab_active(slot->obj)!=slot->point_count)
+                lv_tabview_set_active(slot->obj,slot->point_count,LV_ANIM_OFF);
+            slot->tab_selection_pending=0;
+        }
     }
     ctx->updating--;
+}
+void uvm_lvgl_update_layout(uvm_lvgl *ctx) {
+    if(!ctx) return;
+    lv_display_set_default(ctx->display);
+    apply_pending_tabs(ctx);
     lv_obj_update_layout(lv_display_get_screen_active(ctx->display));
     if(ctx->keyboard) {
         lv_obj_t *textarea=lv_keyboard_get_textarea(ctx->keyboard);
         if(textarea && !lv_obj_is_visible(textarea)) hide_keyboard(ctx);
     }
+}
+void uvm_lvgl_render(uvm_lvgl *ctx) {
+    uvm_lvgl_update_layout(ctx);
     lv_obj_invalidate(lv_display_get_screen_active(ctx->display));
-    lv_refr_now(ctx->display);
+    uvm_lvgl_present(ctx);
+}
+
+uint32_t uvm_lvgl_prepare(uvm_lvgl *ctx) {
+    if(!ctx) return UINT32_MAX;
+    uvm_lvgl_update_layout(ctx);
+    uint32_t next=lv_timer_handler();
+    /* Timer callbacks can belong to a different live display. */
+    uvm_lvgl_update_layout(ctx);
+    return next;
+}
+int uvm_lvgl_needs_redraw(uvm_lvgl *ctx) {
+    return ctx && ctx->dirty;
+}
+void uvm_lvgl_present(uvm_lvgl *ctx) {
+    if(!ctx || !ctx->dirty) return;
+    lv_display_set_default(ctx->display);
+    /* Preserve a new invalidation raised during drawing for the next frame. */
+    ctx->dirty=0;
+    lv_display_refr_timer(lv_display_get_refr_timer(ctx->display));
 }

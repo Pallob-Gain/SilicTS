@@ -292,6 +292,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
         case 15:
             /* Reapplied after children exist, including the first frame. */
             slot->point_count=(uint32_t)c->selected;
+            slot->tab_selection_pending=1;
             if(lv_tabview_get_tab_count(obj) && lv_tabview_get_tab_active(obj)!=(uint32_t)c->selected)
                 lv_tabview_set_active(obj,(uint32_t)c->selected,LV_ANIM_OFF);
             break;
@@ -304,7 +305,6 @@ void uvm_lvgl_pointer(uvm_lvgl *ctx,int32_t x,int32_t y,int32_t pressed) {
     if(!ctx) return;
     lv_display_set_default(ctx->display);
     ctx->point.x=x; ctx->point.y=y; ctx->pressed=pressed!=0;
-    lv_tick_inc(16);
     lv_obj_update_layout(lv_display_get_screen_active(ctx->display));
     lv_indev_read(ctx->pointer);
 }

@@ -22,6 +22,9 @@ export function App() {
 Controls are controlled: the application assigns the event's value to state to retain
 the change. Programmatic binding updates do not call `onChange`. A callback may be
 async, using the same bounded runtime event and Promise machinery as other callbacks.
+If a callback leaves the value unchanged, the returned snapshot restores that value
+in the native control, even when the application snapshot otherwise matches the
+previous one.
 
 | Control | Reactive value | Static configuration / limits |
 | --- | --- | --- |
@@ -67,11 +70,21 @@ affected bindings, and returns updated values to the renderer. Reset/disposal cl
 pending events, focus, and native resources. AOT callbacks use the shared native
 execution ABI; LVGL drawing stays native in both interpreter and AOT applications.
 
-The ESP32 host also presents native-only touch changes such as scrolling, opening
-dropdowns, and showing or dismissing the keyboard. These do not require an
-application callback or a fresh runtime snapshot. Changed touch samples are
-bounded by the driver; an idle display is not continuously redrawn. Presentation
-still refreshes the visible image working set, so scrolling can load images lazily.
+The ESP32 host presents regions invalidated by LVGL, including scrolling, opening
+dropdowns, and showing or dismissing the keyboard. It also services LVGL timers
+while touch is idle, so caret blinking and inertial scrolling continue without an
+application callback or a fresh runtime snapshot. Application updates retain
+unchanged native widgets and their focus and scroll state.
+
+The renderer separates scene updates from presentation: `update` applies changed
+application values and geometry, `prepare` services native timers and layout, and
+`present` sends only invalidated regions to the display. The host drains native
+input after timer processing as well as touch, then presents the combined changes.
+An unchanged display with no active animation sends zero SPI pixel transfers;
+an active animation redraws its affected region. Presentation still refreshes the
+visible image working set, so scrolling can load images lazily without repeatedly
+reloading resident assets. The [renderer guide](../platforms/lvgl/README.md)
+documents the host interface and transfer-byte regression tests.
 
 The desktop protocol also accepts `input ID JSON`, with a Boolean, number, or quoted
 string matching the target control. It rejects invalid values and input targeting

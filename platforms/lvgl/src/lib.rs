@@ -6,6 +6,7 @@ mod controls;
 mod native;
 pub use native::{Area, PixelFormat};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -101,7 +102,7 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Color {
     red: u8,
     green: u8,
@@ -170,7 +171,7 @@ struct CachedImage {
     last_used: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Node {
     id: usize,
     parent: Option<usize>,
@@ -360,6 +361,10 @@ pub struct Renderer {
     native_pressed: bool,
     origin: Point,
     viewport_clip: Rect,
+    dirty_nodes: Vec<bool>,
+    applied_geometry: Vec<Option<[i32; 5]>>,
+    applied_enabled: Option<bool>,
+    observed_controls: RefCell<BTreeSet<usize>>,
 }
 
 impl Drop for Renderer {
@@ -418,6 +423,10 @@ impl Renderer {
             native_pressed: false,
             origin: Point::ZERO,
             viewport_clip: Rect::NOTHING,
+            dirty_nodes: Vec::new(),
+            applied_geometry: Vec::new(),
+            applied_enabled: None,
+            observed_controls: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -426,6 +435,10 @@ impl Renderer {
             display.clear();
         }
         self.nodes.clear();
+        self.dirty_nodes.clear();
+        self.applied_geometry.clear();
+        self.applied_enabled = None;
+        self.observed_controls.get_mut().clear();
         self.rects.clear();
         self.hit_rects.clear();
         self.input_rects.clear();
@@ -470,6 +483,13 @@ impl Renderer {
             .filter(|id| !self.textures.contains_key(*id))
             .map(|id| self.assets[id].byte_length)
             .sum();
+        // Native image descriptors borrow these allocations. Detach before
+        // eviction, but retain them on ordinary scroll/timer frames.
+        if self.resident_bytes + missing > self.cache_bytes {
+            if let Some(display) = &self.display {
+                display.clear_images();
+            }
+        }
         while self.resident_bytes + missing > self.cache_bytes {
             let id = self
                 .textures
@@ -551,7 +571,13 @@ impl Renderer {
         if !self.native_input || !self.input_enabled {
             return None;
         }
-        self.display.as_ref()?.poll_event()
+        let event = self.display.as_ref()?.poll_event()?;
+        let id = match &event {
+            InputEvent::Click(id) => *id,
+            InputEvent::Change { widget, .. } | InputEvent::Native { widget, .. } => *widget,
+        };
+        self.observed_controls.borrow_mut().insert(id);
+        Some(event)
     }
 
     pub fn uses_native_input(&self) -> bool {
@@ -673,8 +699,12 @@ impl Renderer {
     pub fn visible_sliders(&self) -> Vec<usize> {
         self.nodes
             .iter()
-            .filter(|node| node.kind == "Slider" && node.interactive && self.is_visible(node.id)
-                && (!self.native_input || self.hit_rect(node.id).is_some()))
+            .filter(|node| {
+                node.kind == "Slider"
+                    && node.interactive
+                    && self.is_visible(node.id)
+                    && (!self.native_input || self.hit_rect(node.id).is_some())
+            })
             .map(|node| node.id)
             .collect()
     }
@@ -697,8 +727,12 @@ impl Renderer {
     pub fn visible_buttons(&self) -> Vec<usize> {
         self.nodes
             .iter()
-            .filter(|node| node.kind == "Button" && node.interactive && self.is_visible(node.id)
-                && (!self.native_input || self.hit_rect(node.id).is_some()))
+            .filter(|node| {
+                node.kind == "Button"
+                    && node.interactive
+                    && self.is_visible(node.id)
+                    && (!self.native_input || self.hit_rect(node.id).is_some())
+            })
             .map(|node| node.id)
             .collect()
     }
@@ -945,7 +979,18 @@ impl Renderer {
                 display.clear();
             }
             self.cancel_pointer();
+            self.applied_geometry.clear();
         }
+        self.dirty_nodes = nodes
+            .iter()
+            .enumerate()
+            .map(|(id, node)| {
+                self.observed_controls.get_mut().contains(&id)
+                    || self.dirty_nodes.get(id).copied().unwrap_or(true)
+                    || self.nodes.get(id) != Some(node)
+            })
+            .collect();
+        self.observed_controls.get_mut().clear();
         self.native_input = nodes.iter().any(|n| controls::kind(&n.kind).is_some());
         self.nodes = nodes;
         if self.pointer.is_some_and(|capture| {
@@ -1182,8 +1227,107 @@ impl Renderer {
         height: u32,
         enabled: bool,
         physical_clip: Rect,
-        mut load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
         flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let result = (|| {
+            self.update_viewport(viewport, width, height, enabled, physical_clip)?;
+            if viewport.contains(&0.0) {
+                return Ok(());
+            }
+            self.prepare()?;
+            self.present_images(load)?;
+            if let Some(display) = &self.display {
+                // Full-frame compatibility for callers with a fresh destination.
+                display.render(flush)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.input_enabled = false;
+        }
+        result
+    }
+
+    /// Apply application changes without presenting. Unchanged native widgets
+    /// retain their styles, focus and scroll state without redundant upserts.
+    pub fn update(&mut self, width: u32, height: u32, enabled: bool) -> Result<(), String> {
+        self.update_viewport(
+            [f64::from(width), f64::from(height)],
+            width,
+            height,
+            enabled,
+            Rect::from_min_size(Point::ZERO, Point::new(f64::from(width), f64::from(height))),
+        )
+    }
+
+    /// Service LVGL timers on the display owner thread, independently of input.
+    /// Returns the next LVGL timer delay in milliseconds. This never flushes.
+    pub fn prepare(&mut self) -> Result<u32, String> {
+        self.display
+            .as_ref()
+            .map_or(Ok(u32::MAX), native::Display::prepare)
+    }
+
+    /// Present only regions invalidated by LVGL. Call prepare before this so
+    /// animations settle before the visible image working set is collected.
+    /// No application snapshot, layout reconstruction or full framebuffer is needed.
+    pub fn present(
+        &mut self,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self
+            .display
+            .as_ref()
+            .is_none_or(|display| !display.needs_redraw())
+        {
+            return Ok(());
+        }
+        let result = self
+            .present_images(load)
+            .and_then(|()| self.display.as_ref().unwrap().present(flush));
+        if result.is_err() {
+            self.input_enabled = false;
+        }
+        result
+    }
+
+    fn present_images(
+        &mut self,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let visible = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let asset = node.asset?;
+                self.hit_rect(node.id)?.is_positive().then_some(asset)
+            })
+            .collect();
+        self.cache_visible(&visible, load)?;
+        if let Some(display) = &self.display {
+            for node in &self.nodes {
+                if let Some(id) = node.asset {
+                    let size = self.assets[&id].size.map(|value| value as u32);
+                    display.set_image(
+                        node.id,
+                        size,
+                        self.textures.get(&id).map(|image| image.pixels.as_slice()),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn update_viewport(
+        &mut self,
+        viewport: [f64; 2],
+        width: u32,
+        height: u32,
+        enabled: bool,
+        physical_clip: Rect,
     ) -> Result<(), String> {
         self.input_enabled = false;
         self.hit_rects.fill(None);
@@ -1204,9 +1348,10 @@ impl Renderer {
             .is_none_or(|display| display.width != width || display.height != height)
         {
             self.display = Some(native::Display::new(width, height, self.format)?);
+            self.applied_geometry.clear();
+            self.applied_enabled = None;
         }
-        // Detach image descriptors before evicting or replacing their owned pixel buffers.
-        self.display.as_ref().unwrap().clear_images();
+        self.applied_geometry.resize(self.nodes.len(), None);
         let logical = Point::new(f64::from(width), f64::from(height));
         let available = Point::new(viewport[0], viewport[1]);
         self.scale = (available.x / logical.x)
@@ -1222,137 +1367,113 @@ impl Renderer {
         let transform = |rect: Rect| {
             Rect::from_min_size(display_rect.min + rect.min * scale, rect.size() * scale)
         };
-        let visible: BTreeSet<_> = self
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                let asset = node.asset?;
-                let rect = transform(self.rects[node.id]?);
-                let clip = transform(self.clips[node.id])
-                    .intersect(display_rect)
-                    .intersect(physical_clip);
-                rect.intersect(clip).is_positive().then_some(asset)
-            })
-            .collect();
-        if !self.native_input {
-            self.cache_visible(&visible, &mut load)?;
-        }
         self.display.as_ref().unwrap().begin(self.nodes.len())?;
-        // Native containers own scrolling and tab coordinates. Lay them out
-        // first, then load only images actually visible in those coordinates.
-        for pass in 0..if self.native_input { 2 } else { 1 } {
-            for node in &self.nodes {
-                if pass == 1 && node.asset.is_none() {
-                    continue;
-                }
-                let rect = self.rects[node.id].unwrap_or(Rect::NOTHING);
-                let hit = transform(self.clips[node.id].intersect(rect))
-                    .intersect(display_rect)
-                    .intersect(physical_clip);
-                let hidden = if self.native_input {
-                    !self.is_visible(node.id)
-                } else {
-                    !hit.is_positive()
-                };
-                if !hidden {
-                    self.hit_rects[node.id] = Some(hit);
-                    self.input_rects[node.id] = Some(transform(rect));
-                }
-                let parent_rect = node
-                    .parent
-                    .and_then(|id| self.rects[id])
-                    .unwrap_or(Rect::NOTHING);
-                // LVGL positions children from the parent's content origin, which
-                // already includes its border. uVM rectangles use absolute pixels.
-                let parent_border = node
-                    .parent
-                    .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
-                let kind = match node.kind.as_str() {
-                    "Text" => 1,
-                    "Button" => 2,
-                    "Image" => 3,
-                    "Progress" if node.variant == "ring" => 5,
-                    "Progress" => 4,
-                    "Slider" => 6,
-                    other => controls::kind(other).unwrap_or(0),
-                };
-                let (foreground, background) =
-                    if matches!(node.kind.as_str(), "Progress" | "Slider") {
-                        (
-                            node.style
-                                .get("color")
-                                .map(|value| color(value.as_str().unwrap()).unwrap())
-                                .unwrap_or(Color::rgb(100, 214, 177)),
-                            node.style
-                                .get("backgroundColor")
-                                .map(|value| color(value.as_str().unwrap()).unwrap())
-                                .unwrap_or(Color::rgb(48, 65, 82)),
-                        )
-                    } else {
-                        (node.color, node.background)
-                    };
-                let text = native::string(&if kind == 5 {
-                    format!("{:.0}%", node.value)
-                } else {
-                    node.text.clone()
-                });
-                // Native pass 0 only establishes geometry for visibility.
-                // Keep descriptors detached until cache eviction is complete.
-                let texture = if self.native_input && pass == 0 {
-                    None
-                } else {
-                    node.asset.and_then(|id| self.textures.get(&id))
-                };
-                let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
-                let control = controls::Data::new(node, self.native_input, node.enabled && enabled);
-                self.display.as_ref().unwrap().upsert(&native::Widget {
-                    id: node.id as u32,
-                    parent: node.parent.map_or(-1, |id| id as i32),
-                    kind,
-                    x: (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
-                    y: (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
-                    width: rect.width().round().max(1.0) as i32,
-                    height: rect.height().round().max(1.0) as i32,
-                    hidden: u32::from(hidden),
-                    foreground: foreground.argb(),
-                    background: background.argb(),
-                    border: node.border.argb(),
-                    font_size: node.font_size.round() as i32,
-                    bold: i32::from(node.bold),
-                    align: match word(&node.style, "textAlign", "center") {
-                        "left" => 1,
-                        "right" => 2,
-                        _ => 0,
-                    },
-                    padding: number(&node.style, "padding", 0.0).round() as i32,
-                    radius: number(&node.style, "borderRadius", 0.0).round() as i32,
-                    border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
-                    value: (node.value * 100.0).round() as i32,
-                    fit: match node.fit.as_str() {
-                        "cover" => 1,
-                        "stretch" => 2,
-                        _ => 0,
-                    },
-                    image_width: source[0] as i32,
-                    image_height: source[1] as i32,
-                    text: text.as_ptr(),
-                    pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
-                    control: &control.raw,
-                })?;
+        for node in &self.nodes {
+            let rect = self.rects[node.id].unwrap_or(Rect::NOTHING);
+            let hit = transform(self.clips[node.id].intersect(rect))
+                .intersect(display_rect)
+                .intersect(physical_clip);
+            let hidden = if self.native_input {
+                !self.is_visible(node.id)
+            } else {
+                !hit.is_positive()
+            };
+            if !hidden {
+                self.hit_rects[node.id] = Some(hit);
+                self.input_rects[node.id] = Some(transform(rect));
             }
-            if self.native_input && pass == 0 {
-                let visible = self
-                    .nodes
-                    .iter()
-                    .filter_map(|node| {
-                        let asset = node.asset?;
-                        self.hit_rect(node.id)?.is_positive().then_some(asset)
-                    })
-                    .collect();
-                self.cache_visible(&visible, &mut load)?;
+            let parent_rect = node
+                .parent
+                .and_then(|id| self.rects[id])
+                .unwrap_or(Rect::NOTHING);
+            // LVGL positions children from the parent's content origin, which
+            // already includes its border. uVM rectangles use absolute pixels.
+            let parent_border = node
+                .parent
+                .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
+            let geometry = [
+                (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
+                (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
+                rect.width().round().max(1.0) as i32,
+                rect.height().round().max(1.0) as i32,
+                i32::from(hidden),
+            ];
+            if !self.dirty_nodes[node.id]
+                && self.applied_geometry[node.id] == Some(geometry)
+                && self.applied_enabled == Some(enabled)
+            {
+                continue;
             }
+            let kind = match node.kind.as_str() {
+                "Text" => 1,
+                "Button" => 2,
+                "Image" => 3,
+                "Progress" if node.variant == "ring" => 5,
+                "Progress" => 4,
+                "Slider" => 6,
+                other => controls::kind(other).unwrap_or(0),
+            };
+            let (foreground, background) = if matches!(node.kind.as_str(), "Progress" | "Slider") {
+                (
+                    node.style
+                        .get("color")
+                        .map(|value| color(value.as_str().unwrap()).unwrap())
+                        .unwrap_or(Color::rgb(100, 214, 177)),
+                    node.style
+                        .get("backgroundColor")
+                        .map(|value| color(value.as_str().unwrap()).unwrap())
+                        .unwrap_or(Color::rgb(48, 65, 82)),
+                )
+            } else {
+                (node.color, node.background)
+            };
+            let text = native::string(&if kind == 5 {
+                format!("{:.0}%", node.value)
+            } else {
+                node.text.clone()
+            });
+            let texture = node.asset.and_then(|id| self.textures.get(&id));
+            let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
+            let control = controls::Data::new(node, self.native_input, node.enabled && enabled);
+            self.display.as_ref().unwrap().upsert(&native::Widget {
+                id: node.id as u32,
+                parent: node.parent.map_or(-1, |id| id as i32),
+                kind,
+                x: geometry[0],
+                y: geometry[1],
+                width: geometry[2],
+                height: geometry[3],
+                hidden: u32::from(hidden),
+                foreground: foreground.argb(),
+                background: background.argb(),
+                border: node.border.argb(),
+                font_size: node.font_size.round() as i32,
+                bold: i32::from(node.bold),
+                align: match word(&node.style, "textAlign", "center") {
+                    "left" => 1,
+                    "right" => 2,
+                    _ => 0,
+                },
+                padding: number(&node.style, "padding", 0.0).round() as i32,
+                radius: number(&node.style, "borderRadius", 0.0).round() as i32,
+                border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
+                value: (node.value * 100.0).round() as i32,
+                fit: match node.fit.as_str() {
+                    "cover" => 1,
+                    "stretch" => 2,
+                    _ => 0,
+                },
+                image_width: source[0] as i32,
+                image_height: source[1] as i32,
+                text: text.as_ptr(),
+                pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
+                control: &control.raw,
+            })?;
+            self.applied_geometry[node.id] = Some(geometry);
         }
-        self.display.as_ref().unwrap().render(flush)?;
+        self.dirty_nodes.fill(false);
+        self.applied_enabled = Some(enabled);
+        self.display.as_ref().unwrap().update_layout()?;
         self.input_enabled = enabled;
         if let Some(capture) = &mut self.pointer {
             if let Some(rect) = self.input_rects.get(capture.widget).copied().flatten() {
