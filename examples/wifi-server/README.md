@@ -35,6 +35,10 @@ if (!(Test-Path examples/wifi-server/config.ts)) { Copy-Item examples/wifi-serve
 
 The template selects `mode: 'station'` with placeholder router credentials. Replace them with your router's SSID/password. `config.ts` is ignored by Git; compiled credentials are still present in firmware. Station startup waits up to 15 seconds and prints the address assigned by the router. For a hotspot instead, select `mode: 'ap'` and choose its SSID/password; join that network and open the printed address, normally `http://192.168.4.1/`. The example serves port 80 on the device.
 
+The checked-in `config.d.ts` supplies editor types when local settings are absent;
+it contains no executable defaults. Builds still need `config.ts`. Automated
+dashboard tests use the public template instead of reading your private settings.
+
 For the **Hosyond ES3C28P** connected to **COM46**:
 
 ```powershell
