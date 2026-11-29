@@ -1,5 +1,7 @@
 # SilicTS contributor instructions
 
+UVM20 extends the package contracts below with independent physical touch calibration (`UVMK`, numeric version 20); see [package v20](docs/spec/package-v20.md). Optional `defaultTouch.orientation` and `createTouch({ orientation })` supply `swapXY`, `mirrorX`, and `mirrorY`. Apply axis swapping (including raw extents), then native-axis mirroring, then display rotation. Never copy LCD address-order mirrors to the touch sensor. Omitted/identity calibration preserves older package versions and behavior; explicit custom touch wiring does not inherit onboard sensor calibration. Simulated and console-injected points remain logical coordinates.
+
 This repository develops SilicTS, a TypeScript/TSX embedded application platform with native compilation and desktop simulation. uVM names its intermediate bytecode format and interpreter; packages retain the `.uvm` extension. The original Moddable SDK is preserved in `reference/moddable/`; its instructions apply within that reference tree. New SilicTS code does not run under XS or use Moddable manifests.
 
 - Keep compiler, portable runtime, renderer, and platform host responsibilities separate.

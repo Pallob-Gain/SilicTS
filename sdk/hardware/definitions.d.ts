@@ -38,6 +38,10 @@ declare module '@uvm/hardware/definitions' {
 			bus: { kind: 'spi'; port: number; pins: { sck: number; mosi: number; miso: number | null }; frequencyHz: number };
 			connection: { kind: 'spi'; cs: number; dc: number; reset: number | null; frequencyHz: number; mode: number };
 		});
-		defaultTouch?: { driver: 'virtual' } | { driver: 'ft6336g'; port: number; sda: number; scl: number; reset: number; interrupt: number; address: number };
+		defaultTouch?: { driver: 'virtual' } | {
+			driver: 'ft6336g'; port: number; sda: number; scl: number; reset: number; interrupt: number; address: number;
+			/** Sensor calibration: swap raw axes, then mirror native axes, before display rotation. */
+			orientation?: { swapXY?: boolean; mirrorX?: boolean; mirrorY?: boolean };
+		};
 	}
 }

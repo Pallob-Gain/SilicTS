@@ -200,7 +200,8 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 				throw new Error('Touch I2C address conflicts with the display');
 			touch = { driver: 'ft6336g', connection: { kind: 'i2c', bus: connection.bus, address: connection.address,
 				reset: pin(connection.reset, 'Touch reset', 'output', true),
-				interrupt: pin(connection.interrupt, 'Touch interrupt', 'input', true) } };
+				interrupt: pin(connection.interrupt, 'Touch interrupt', 'input', true) },
+				...(touch.orientation ? { orientation: touch.orientation } : {}) };
 		} else throw new Error(`Unsupported touch driver ${touch.driver}`);
 	}
 	return { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display,

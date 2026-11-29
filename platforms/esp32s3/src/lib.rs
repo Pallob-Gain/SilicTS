@@ -41,6 +41,7 @@ extern "C" {
         width: u32,
         height: u32,
         rotation: i32,
+        calibration_flags: u32,
     ) -> i32;
     #[cfg(feature = "gui")]
     fn uvm_touch_close();
@@ -419,13 +420,18 @@ impl PlatformHardware for Hardware {
                 return Err("Physical touch supports FT6336G over I2C".into());
             }
             // Panel mirror flags correct LCD address order, not FT6336G sensor
-            // coordinates. The controller reports its own native portrait frame;
+            // coordinates. Sensor axis swaps/mirrors use independent calibration;
             // only the application's rotation is shared with the display.
             let rotation = hardware
                 .display
                 .as_ref()
                 .and_then(|display| display.orientation)
                 .map_or(-1, |orientation| i32::from(orientation.rotation));
+            let calibration_flags = touch.orientation.as_ref().map_or(0, |orientation| {
+                u32::from(orientation.mirror_x)
+                    | (u32::from(orientation.mirror_y) << 1)
+                    | (u32::from(orientation.swap_xy) << 2)
+            });
             checked(
                 unsafe {
                     uvm_touch_open(
@@ -439,6 +445,7 @@ impl PlatformHardware for Hardware {
                         width,
                         height,
                         rotation,
+                        calibration_flags,
                     )
                 },
                 "Touch configure",

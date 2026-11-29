@@ -26,6 +26,12 @@ export type DisplayOptions = {
 	height?: number;
 	/** Clockwise degrees from calibrated upright; omitted values use the board default. */
 	rotation?: 0 | 90 | 180 | 270;
+	/** Native panel X-axis correction before rotation; overrides the board default, including false. */
+	mirrorX?: boolean;
+	/** Native panel Y-axis correction before rotation; overrides the board default, including false. */
+	mirrorY?: boolean;
+	/** Set both native-axis mirrors; individual mirrorX/mirrorY options take precedence. Does not swap axes. */
+	mirrorXY?: boolean;
 	/** Optional controller whose coordinates follow this display's orientation. */
 	touch?: Touch;
 } & (

@@ -3,7 +3,17 @@ import { fileURLToPath } from 'node:url';
 import { configuration } from '../hardware/configuration.mjs';
 
 export function configureDisplay(value, context) {
-	configuration(value, ['driver', 'width', 'height', 'rotation', 'touch', 'connection']);
+	configuration(value, ['driver', 'width', 'height', 'rotation', 'mirrorX', 'mirrorY', 'mirrorXY', 'touch', 'connection']);
+	for (const key of ['mirrorX', 'mirrorY', 'mirrorXY'])
+		if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean')
+			throw new Error(`Display ${key} must be boolean`);
+	// Expand the shorthand here so the package retains its existing two flags.
+	// Omitted flags remain absent until the matching board defaults are applied.
+	const mirrors = {};
+	for (const key of ['mirrorX', 'mirrorY']) {
+		if (Object.hasOwn(value, key)) mirrors[key] = value[key];
+		else if (Object.hasOwn(value, 'mirrorXY')) mirrors[key] = value.mirrorXY;
+	}
 	let touch;
 	if (Object.hasOwn(value, 'touch')) {
 		touch = context.resource(value.touch, 'touch');
@@ -25,7 +35,7 @@ export function configureDisplay(value, context) {
 			connection = { kind: 'i2c', bus: bus.index, address: info.address, reset: info.reset ?? null };
 		} else throw new Error('Unsupported display bus kind');
 	}
-	return { driver: value.driver, width: value.width, height: value.height, rotation: value.rotation,
+	return { driver: value.driver, width: value.width, height: value.height, rotation: value.rotation, ...mirrors,
 		...(touch ? { touch: touch.index } : {}), connection };
 }
 

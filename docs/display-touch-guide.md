@@ -120,20 +120,80 @@ it at runtime is not implemented.
 The physical adapter maps raw touch positions into this same logical viewport.
 Application handlers and injected simulator/console coordinates always use logical
 display pixels. Do not manually rotate touch coordinates in application code.
-The FT6336G sensor reports its own native portrait coordinate frame. It shares
-the display's application rotation, but does **not** inherit LCD address-order
-mirror flags. Applying Hosyond's LCD `mirrorX` to touch would reflect the hit areas
-vertically at 90 degrees.
+The FT6336G sensor has its own coordinate frame. It shares the display's
+application rotation, but does **not** inherit LCD address-order mirror flags.
+Applying Hosyond's LCD `mirrorX` to touch would reflect the hit areas vertically
+at 90 degrees.
 The desktop simulator presents the logical viewport upright; it does not emulate
 the physical mounting of a panel or rotate its host controls.
 
-Panel mounting mirrors, RGB/BGR order, and color inversion belong to the board's
-display defaults. Mounting mirrors apply in native portrait coordinates before
-the application's rotation. They are separate from the application's `rotation`. Inverted
-colors cannot be repaired by changing rotation. The Hosyond defaults include a
-panel correction (`mirrorX: true`, RGB color order, color inversion enabled);
-the example's RGB bars and touch buttons still
-need verification on the actual board revision.
+### Display mirror overrides
+
+`createDisplay` accepts optional Boolean `mirrorX`, `mirrorY`, and `mirrorXY`
+properties alongside `rotation`:
+
+```ts
+const display = createDisplay({
+	mirrorX: false, // Override the board's native X-axis correction.
+	mirrorY: true,
+	touch,
+});
+```
+
+`mirrorXY` is shorthand for setting both mirrors to the same value. An individual
+axis overrides the shorthand: `createDisplay({ mirrorXY: true, mirrorX: false })`
+resolves X to false and Y to true. Each axis resolves in this order: its explicit
+`mirrorX`/`mirrorY` value, explicit `mirrorXY`, the matching board display's mirror
+default, then false. Explicit false therefore clears a true board default.
+Unknown options and nonboolean mirror values fail compilation.
+
+These are static panel address-order corrections in native portrait axes, applied
+before application rotation. `mirrorXY` does not swap axes; rotation still controls
+the required logical width and height. The flags are independent of touch sensor
+calibration and do not change the simulator's logical viewport. Board corrections
+apply only when the selected driver and wiring match the onboard display. Custom
+wiring uses the supplied flags or false defaults.
+
+The resolved X/Y flags use the existing UVM17 fields; the shorthand adds no package
+field or format upgrade. Omitting all three options preserves board behavior.
+
+### Independent touch calibration
+
+Physical touch accepts optional `orientation` flags in `createTouch`:
+
+```ts
+// Use only the correction required by this physical sensor's mounting.
+const touch = createTouch({ orientation: { mirrorX: true } });
+const display = createDisplay({ touch });
+```
+
+The available flags are `swapXY`, `mirrorX`, and `mirrorY`. Each must be Boolean;
+unknown orientation keys are rejected. The physical adapter first swaps the raw
+axes and their extents when `swapXY` is true, then mirrors the calibrated native
+portrait X/Y axes, and finally applies the display's application rotation. Mirroring
+is therefore defined before rotation, not in the final logical viewport. Raw
+coordinates are checked against the sensor extents appropriate to the axis order.
+Simulator and console input already use logical coordinates and are not calibrated
+again. `virtual` and `none` touch drivers reject `orientation`, including all-false
+settings.
+
+Board descriptions can provide `defaultTouch.orientation`. Application flags
+override those defaults individually, including explicit `false`. Defaults apply
+only when selecting that board's touch driver without an explicit `connection`.
+A custom connection starts with all flags false, even if its wiring happens to
+match the onboard sensor; specify the required corrections on that `createTouch`
+call. Touch calibration never inherits `defaultDisplay.orientation`.
+
+Hosyond's touch defaults explicitly set all three flags to false, preserving its
+working mapping despite the LCD's separate `mirrorX: true` correction. Identity
+touch calibration is omitted from normalized metadata, preserving existing
+package encoding. Nonidentity touch calibration selects [UVM20](spec/package-v20.md).
+
+RGB/BGR order and color inversion remain board display calibration settings.
+Inverted colors cannot be repaired by changing rotation. The Hosyond defaults
+include a panel correction (`mirrorX: true`, RGB color order, color inversion
+enabled); the example's RGB bars and touch buttons still need verification on the
+actual board revision.
 
 A layout also needs to fit the viewport. Use a root such as
 `<View style={{ flex: 1, padding: 12 }}>` instead of fixing it to portrait dimensions

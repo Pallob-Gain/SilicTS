@@ -116,7 +116,7 @@ static int i2c_master_transmit_receive(void *d,const uint8_t *tx,size_t tn,uint8
 }
 static int i2c_master_receive(void *d,uint8_t *rx,size_t n,int timeout) { assert(d&&n&&timeout==1000);return step(); }
 ` + registry, String.raw`
-#define open_touch(w,h) uvm_touch_open(0,16,15,400000,0x38,18,17,w,h,-1)
+#define open_touch(w,h) uvm_touch_open(0,16,15,400000,0x38,18,17,w,h,-1,0)
 static void press_at(unsigned px,unsigned py,unsigned expected_x,unsigned expected_y) {
     uint32_t x=0,y=0;
     int expected_release=pressed?3:0;
@@ -128,8 +128,9 @@ static void press_at(unsigned px,unsigned py,unsigned expected_x,unsigned expect
 int main(void) {
     for(unsigned failure=1;failure<=7;failure++){
         steps=0;fail_at=failure;resets=0;
-        assert(open_touch(240,320)==ESP_FAIL);
+        assert(uvm_touch_open(0,16,15,400000,0x38,18,17,320,240,270,7)==ESP_FAIL);
         assert(!device_live&&!owned_pins&&reset_pin==-1&&interrupt_pin==-1);
+        assert(!touch_calibration&&!display_rotation&&!pressed);
         unsigned old=resets;uvm_touch_close();assert(resets==old);
         uvm_buses_close();assert(!bus_live&&!device_live);
     }
@@ -162,23 +163,33 @@ int main(void) {
     fail_at=0;assert(open_touch(320,240)==ESP_OK);assert(bus_creations==1);
     assert(uvm_touch_poll(&x,&y)==1&&x==99&&y==197);
     uvm_touch_close();assert(bus_live==1&&!device_live&&!owned_pins);
-    assert(uvm_touch_open(0,16,15,100000,0x38,-1,-1,240,320,-1)==ESP_OK);
+    assert(uvm_touch_open(0,16,15,100000,0x38,-1,-1,240,320,-1,0)==ESP_OK);
     assert(!owned_pins&&device_live==1);uvm_touch_close();
     uvm_buses_close();assert(!bus_live&&!device_live);
     assert(open_touch(241,320)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400001,0x38,-1,-1,240,320,0)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400000,0x39,-1,-1,240,320,0)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400000,0x38,16,17,240,320,0)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,90)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,45)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400001,0x38,-1,-1,240,320,0,0)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400000,0x39,-1,-1,240,320,0,0)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400000,0x38,16,17,240,320,0,0)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,90,0)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,45,0)==ESP_ERR_INVALID_ARG);
+    unsigned old_steps=steps;
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,8)==ESP_ERR_INVALID_ARG);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,UINT32_MAX)==ESP_ERR_INVALID_ARG);
+    assert(steps==old_steps&&!touch_calibration&&!display_rotation);
     assert(!bus_live&&!device_live&&!owned_pins);
     void *other=NULL;assert(uvm_i2c_device_open(0,16,15,100000,0x50,&other)==ESP_OK);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0)==ESP_OK);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
     assert(bus_live==1&&device_live==2);uvm_touch_close();
     assert(bus_live==1&&device_live==1);i2c_master_bus_rm_device(other);
     uvm_buses_close();assert(!bus_live&&!device_live);
     const unsigned rotations[4]={0,90,180,270};
-    const unsigned expected[4][2]={{42,99},{99,197},{197,220},{220,42}};
+    /* Literal asymmetric coordinates catch incorrect swap/mirror ordering. */
+    const unsigned expected[4][4][2]={
+        {{42,99},{99,197},{197,220},{220,42}},
+        {{197,99},{99,42},{42,220},{220,197}},
+        {{42,220},{220,197},{197,99},{99,42}},
+        {{197,220},{220,42},{42,99},{99,197}},
+    };
     const unsigned corners[4][2]={{0,0},{239,0},{0,319},{239,319}};
     const unsigned rotated_corners[4][4][2]={
         {{0,0},{239,0},{0,319},{239,319}},
@@ -186,17 +197,45 @@ int main(void) {
         {{239,319},{0,319},{239,0},{0,0}},
         {{319,0},{319,239},{0,0},{0,239}},
     };
-    for(unsigned i=0;i<4;i++) {
+    for(unsigned flags=0;flags<8;flags++)for(unsigned i=0;i<4;i++) {
         unsigned w=i%2?320:240,h=i%2?240:320;
-        assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,w,h,rotations[i])==ESP_OK);
-        press_at(42,99,expected[i][0],expected[i][1]);
-        for(unsigned j=0;j<4;j++)press_at(corners[j][0],corners[j][1],rotated_corners[i][j][0],rotated_corners[i][j][1]);
+        assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,w,h,rotations[i],flags)==ESP_OK);
+        press_at(flags&4?99:42,flags&4?42:99,expected[flags&3][i][0],expected[flags&3][i][1]);
+        for(unsigned j=0;j<4;j++) {
+            unsigned mapped=j^(flags&3);
+            press_at(corners[j][flags&4?1:0],corners[j][flags&4?0:1],
+                rotated_corners[i][mapped][0],rotated_corners[i][mapped][1]);
+        }
+        unsigned raw_w=flags&4?320:240,raw_h=flags&4?240:320;
+        frame[1]=raw_w>>8;frame[2]=raw_w;frame[3]=0;frame[4]=0;clock_us+=20000;
+        assert(uvm_touch_poll(&x,&y)==0);
+        frame[1]=0;frame[2]=0;frame[3]=raw_h>>8;frame[4]=raw_h;clock_us+=20000;
+        assert(uvm_touch_poll(&x,&y)==0);
+        x=1234;y=5678;
+        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,raw_w,0,&x,&y));
+        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,0,raw_h,&x,&y));
+        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,UINT32_MAX,UINT32_MAX,&x,&y));
+        assert(x==1234&&y==5678);
+        /* A rejected sample must preserve the last valid release coordinates. */
+        frame[0]=0;clock_us+=20000;
+        assert(uvm_touch_poll(&x,&y)==3);
+        assert(x==rotated_corners[i][3^(flags&3)][0]&&y==rotated_corners[i][3^(flags&3)][1]);
         uvm_touch_close();uvm_buses_close();
+        assert(!touch_calibration&&!display_rotation&&!pressed&&!next_poll);
     }
+    x=1234;y=5678;
+    assert(!uvm_touch_orientation_point(0,8,240,320,0,0,&x,&y));
+    assert(!uvm_touch_orientation_point(0,UINT32_MAX,240,320,0,0,&x,&y));
+    assert(!uvm_touch_orientation_point(45,0,240,320,0,0,&x,&y));
+    assert(!uvm_touch_orientation_point(0,0,0,320,0,0,&x,&y));
+    assert(!uvm_touch_orientation_point(0,4,240,0,0,0,&x,&y));
+    assert(!uvm_touch_orientation_point(0,0,240,320,0,0,NULL,&y));
+    assert(!uvm_touch_orientation_point(0,0,240,320,0,0,&x,NULL));
+    assert(x==1234&&y==5678);
     /* Regression from the physical Hosyond report: a row at logical Y=150
        must not activate at its mirrored Y=89. LCD mirrorX is not a sensor
        calibration. Check both horizontal halves independently. */
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,320,240,90)==ESP_OK);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,320,240,90,0)==ESP_OK);
     press_at(89,84,84,150);
     press_at(89,236,236,150);
     press_at(150,84,84,89);

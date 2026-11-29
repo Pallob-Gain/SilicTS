@@ -613,6 +613,7 @@ impl Package {
             b"UVMH" => 17,
             b"UVMI" => 18,
             b"UVMJ" => 19,
+            b"UVMK" => 20,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1156,6 +1157,13 @@ impl Package {
                     }
                 }
             }
+        }
+        if version >= 20 {
+            let description = hardware
+                .as_mut()
+                .ok_or("touch orientation requires hardware metadata")?;
+            description.read_touch_orientation(&mut reader)?;
+            description.validate(widgets.len(), functions.len())?;
         }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());

@@ -10,8 +10,17 @@ export interface TouchI2cConnection {
 	reset?: number;
 	interrupt?: number;
 }
+/** Physical sensor calibration, independent of LCD mounting corrections. */
+export interface TouchOrientation {
+	/** Swap raw axes before mirroring and the display's application rotation. */
+	swapXY?: boolean;
+	/** Mirror the calibrated native portrait X axis, after an optional swap. */
+	mirrorX?: boolean;
+	/** Mirror the calibrated native portrait Y axis, after an optional swap. */
+	mirrorY?: boolean;
+}
 export type TouchOptions =
 	/** Board default, or an inactive controller on a board without touch. */
-	{ driver?: undefined; connection?: TouchI2cConnection } |
-	{ driver: 'ft6336g'; connection?: TouchI2cConnection } |
-	{ driver: 'virtual' | 'none'; connection?: never };
+	{ driver?: undefined; connection?: TouchI2cConnection; orientation?: TouchOrientation } |
+	{ driver: 'ft6336g'; connection?: TouchI2cConnection; orientation?: TouchOrientation } |
+	{ driver: 'virtual' | 'none'; connection?: never; orientation?: never };

@@ -101,5 +101,9 @@ export default {
 		bus: { kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: 13 }, frequencyHz: 0 },
 		connection: { kind: 'spi', cs: 10, dc: 46, reset: null, frequencyHz: 20000000, mode: 0 },
 	},
-	defaultTouch: { driver: 'ft6336g', port: 0, sda: 16, scl: 15, reset: 18, interrupt: 17, address: 0x38 },
+	defaultTouch: {
+		driver: 'ft6336g', port: 0, sda: 16, scl: 15, reset: 18, interrupt: 17, address: 0x38,
+		// The sensor is already aligned; LCD mirrorX is an independent correction.
+		orientation: { swapXY: false, mirrorX: false, mirrorY: false },
+	},
 } satisfies BoardDefinition;

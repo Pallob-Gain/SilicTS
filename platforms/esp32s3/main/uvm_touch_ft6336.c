@@ -12,6 +12,7 @@
 
 static i2c_master_dev_handle_t touch;
 static uint32_t display_rotation;
+static uint32_t touch_calibration;
 static bool pressed;
 static uint32_t last_x, last_y;
 static int32_t reset_pin = -1, interrupt_pin = -1;
@@ -25,19 +26,21 @@ void uvm_touch_close(void) {
     pressed = false;
     last_x = last_y = 0;
     next_poll = 0;
+    display_rotation = touch_calibration = 0;
 }
 esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
     uint32_t address, int32_t reset, int32_t interrupt, uint32_t width, uint32_t height,
-    int32_t rotation) {
+    int32_t rotation, uint32_t calibration_flags) {
     uvm_touch_close();
     if (!((width == 240 && height == 320) || (width == 320 && height == 240)) ||
-        port > 1 || hz < 1 || hz > 400000 || address != 0x38 || reset < -1 || interrupt < -1 ||
+        port > 1 || hz < 1 || hz > 400000 || address != 0x38 || calibration_flags > 7 || reset < -1 || interrupt < -1 ||
         (reset >= 0 && ((uint32_t)reset == sda || (uint32_t)reset == scl || reset == interrupt)) ||
         (interrupt >= 0 && ((uint32_t)interrupt == sda || (uint32_t)interrupt == scl))) return ESP_ERR_INVALID_ARG;
     if (rotation == -1) rotation = width > height ? 90 : 0;
     if (!uvm_rotation_valid(rotation) ||
         ((rotation == 90 || rotation == 270) ? width != 320 || height != 240 : width != 240 || height != 320)) return ESP_ERR_INVALID_ARG;
     display_rotation = rotation;
+    touch_calibration = calibration_flags;
     esp_err_t error = ESP_OK;
     if (reset >= 0) {
         error = uvm_gpio_open(reset, 1, 0, 0);
@@ -79,11 +82,9 @@ int32_t uvm_touch_poll(uint32_t *x, uint32_t *y) {
     if (count > 2 || event == 3) return 0;
     uint32_t px = ((data[1] & 0x0F) << 8) | data[2];
     uint32_t py = ((data[3] & 0x0F) << 8) | data[4];
-    if (px >= 240 || py >= 320) return 0;
-    /* FT6336G reports native portrait coordinates independently of the LCD's
-     * address-order correction. Applying panel mirrorX here would reflect
-     * logical Y at 90 degrees and move button hit areas above their graphics. */
-    if (!uvm_orientation_point(display_rotation, 0, 240, 320, px, py, x, y)) return 0;
+    /* Sensor mounting is independent of the LCD's address-order correction.
+     * Explicit touch calibration precedes the shared logical display rotation. */
+    if (!uvm_touch_orientation_point(display_rotation, touch_calibration, 240, 320, px, py, x, y)) return 0;
     if (pressed && *x == last_x && *y == last_y) return 0;
     int32_t result = pressed ? 2 : 1;
     pressed = true;

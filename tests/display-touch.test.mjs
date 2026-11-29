@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { validateHardwareConfig } from '../hardware/catalog.mjs';
 import { resolveDisplayDefaults, resolveDisplayOrientation } from '../hardware/gui-defaults.mjs';
+import { configureDisplay } from '../sdk/display/bindings.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -38,6 +39,98 @@ function inspect(binary, commands) {
 	return result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
 }
 const defaults = `const display=createDisplay({width:240,height:320,rotation:0});const touch=createTouch({});render(App,{display,touch});`;
+
+test('display mirror options override board defaults per axis without changing the package contract', () => {
+	const source = options => `const touch=createTouch();const display=createDisplay({touch,${options}});render(App,{display});`;
+	const original = compile(source(''));
+	const originalTouch = inspect(original)[0].application.touch;
+	assert.deepEqual(compile(source('mirrorX:true,mirrorY:false')), original, 'Explicit board calibration preserves existing bytes');
+	for (const [options, expected] of [
+		['mirrorX:false', [false, false]], ['mirrorY:true', [true, true]],
+		['mirrorXY:false', [false, false]], ['mirrorXY:true', [true, true]],
+		['mirrorXY:true,mirrorX:false', [false, true]],
+		['mirrorY:false,mirrorXY:true', [true, false]],
+		['mirrorXY:false,mirrorY:true', [false, true]],
+		['mirrorX:true,mirrorXY:false', [true, false]],
+		['mirrorXY:true,mirrorX:false,mirrorY:false', [false, false]],
+	]) {
+		const binary = compile(source(options));
+		assert.equal(binary.readUInt16LE(4), 17, 'Mirror options reuse UVM17');
+		const metadata = inspect(binary)[0].application;
+		assert.deepEqual([metadata.display.mirrorX, metadata.display.mirrorY], expected, options);
+		assert.equal(metadata.display.rotation, 90);
+		assert.equal(metadata.display.colorOrder, 'rgb');
+		assert.equal(metadata.display.invertColor, true);
+		assert.equal(metadata.display.mirrorXY, undefined, 'Shorthand is expanded before encoding');
+		assert.deepEqual(metadata.touch, originalTouch, 'LCD overrides do not change touch calibration');
+		assert.deepEqual(binary, compile(source(`mirrorX:${expected[0]},mirrorY:${expected[1]}`)));
+	}
+	const mirrored = source('mirrorXY:true');
+	assert.deepEqual(compile(mirrored), compile(mirrored, hosyond, '@uvm'));
+	const [before, clicked, reset] = inspect(compile(mirrored), ['click 2', 'reset']);
+	assert.equal(before.widgets[1].text, '0');
+	assert.equal(clicked.widgets[1].text, '1');
+	assert.equal(reset.widgets[1].text, '0', 'Logical input remains independent of panel calibration');
+});
+
+test('display mirror overrides preserve rotation geometry and explicit external wiring', () => {
+	for (const rotation of [0, 90, 180, 270]) {
+		const landscape = rotation === 90 || rotation === 270;
+		const metadata = inspect(compile(`const display=createDisplay({width:${landscape ? 320 : 240},height:${landscape ? 240 : 320},
+			rotation:${rotation},mirrorX:false,mirrorY:true});render(App,{display});`))[0].application.display;
+		assert.deepEqual([metadata.rotation, metadata.mirrorX, metadata.mirrorY], [rotation, false, true]);
+	}
+	const metadata = inspect(compile(`const bus=spi.open({port:'SPI3',pins:{sck:12,mosi:11,miso:13}});
+		const display=createDisplay({driver:'ili9341',width:240,height:320,rotation:0,mirrorY:true,
+			connection:{bus,cs:10,dc:46}});render(App,{display});`))[0].application.display;
+	assert.deepEqual([metadata.mirrorX, metadata.mirrorY, metadata.colorOrder, metadata.invertColor], [false, true, 'bgr', false]);
+	assert.throws(() => compile(`const display=createDisplay({width:240,height:320,rotation:90,mirrorXY:true});render(App,{display});`), /logical dimensions/);
+});
+
+test('display mirror options require booleans even when another option would override them', () => {
+	for (const key of ['mirrorX', 'mirrorY', 'mirrorXY']) {
+		for (const value of [undefined, null, 0, 1, 'true', {}, []])
+			assert.throws(() => configureDisplay({ [key]: value }, {}), /must be boolean/);
+		assert.throws(() => compile(`const display=createDisplay({${key}:1});render(App,{display});`), /boolean|assignable/);
+	}
+	assert.throws(() => configureDisplay({ mirrorXY: 1, mirrorX: false, mirrorY: false }, {}), /must be boolean/);
+});
+
+test('optional touch calibration roundtrips independently of LCD calibration and preserves default packages', () => {
+	const source = orientation => `const touch=createTouch(${orientation});const display=createDisplay({touch});render(App,{display});`;
+	const original = compile(source('{}'));
+	assert.equal(original.readUInt16LE(4), 17);
+	for (const options of ['{orientation:{}}', '{orientation:{swapXY:false,mirrorX:false,mirrorY:false}}'])
+		assert.deepEqual(compile(source(options)), original, 'Identity calibration preserves the existing package');
+	assert.equal(inspect(original)[0].application.touch.orientation, undefined);
+	for (let flags = 1; flags < 8; flags++) {
+		const orientation = { mirrorX: Boolean(flags & 1), mirrorY: Boolean(flags & 2), swapXY: Boolean(flags & 4) };
+		const binary = compile(source(`{orientation:${JSON.stringify(orientation)}}`));
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMK');
+		assert.equal(binary.readUInt16LE(4), 20);
+		assert.equal(binary.readUInt16LE(6), 20);
+		assert.equal(binary.at(-1), flags);
+		const application = inspect(binary)[0].application;
+		assert.deepEqual(application.touch.orientation, orientation);
+		assert.equal(application.display.mirrorX, true, 'LCD calibration stays independent');
+		assert.equal(application.display.rotation, 90);
+	}
+	const mirrored = source('{orientation:{mirrorY:true}}');
+	assert.deepEqual(compile(mirrored), compile(mirrored, hosyond, '@uvm'), 'Legacy SDK alias shares the same binding');
+	const [before, clicked, reset] = inspect(compile(mirrored), ['click 2', 'reset']);
+	assert.equal(before.widgets[1].text, '0');
+	assert.equal(clicked.widgets[1].text, '1');
+	assert.equal(reset.widgets[1].text, '0', 'Logical simulator commands do not apply physical calibration');
+});
+
+test('touch calibration rejects invalid types and unavailable physical sensors', () => {
+	for (const orientation of ['{mirrorX:1}', '{mirrorY:"yes"}', '{swapXY:null}', '{flipX:true}'])
+		assert.throws(() => compile(`const touch=createTouch({orientation:${orientation}});const display=createDisplay({touch});render(App,{display});`),
+			/orientation|boolean|property|assignable|null/i);
+	for (const driver of ['virtual', 'none'])
+		assert.throws(() => compile(`const touch=createTouch({driver:'${driver}',orientation:{mirrorX:true}});const display=createDisplay({touch});render(App,{display});`, 'desktop'),
+			/orientation|physical|property|assignable/i);
+});
 
 function compileDisplayQueries(options = '{touch}', target = hosyond, scope = '@silicts') {
 	return compileSource(`import {render} from '${scope}/ui';import {display} from './display';

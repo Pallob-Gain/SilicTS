@@ -28,7 +28,13 @@ this declaration support does not add a physical SSD1306 firmware driver.
 Virtual displays retain arbitrary valid logical sizes.
 
 Rotation describes the application orientation. Mirror and color fields are
-resolved board/driver calibration; they are not additional public display options.
+resolved board/driver calibration. Applications can override native X/Y mirrors
+using `createDisplay({ mirrorX?, mirrorY?, mirrorXY? })`; color order and inversion
+remain board calibration settings. `mirrorXY` is a source-only shorthand for both
+mirrors and does not swap axes. Each axis resolves its individual option first,
+then the shorthand, then the matching board display default, then false. Explicit
+false overrides true. Only the resolved X/Y Boolean fields are encoded, so these
+source options require no package-layout change.
 Mounting mirrors apply in native portrait coordinates before application rotation.
 These are LCD address-order corrections, not touch-sensor calibration. FT6336G
 input uses the shared rotation with its own native portrait coordinates; it does
@@ -51,12 +57,15 @@ sharing the declared hardware bus table. Moving source-level attachment does not
 duplicate touch resources or change their ownership rules.
 
 Applications attach a separately configured touch handle with
-`createDisplay({ width?, height?, rotation?, touch? })` and call
+`createDisplay({ width?, height?, rotation?, mirrorX?, mirrorY?, mirrorXY?, touch? })` and call
 `render(App, { display })`. The older render-level touch option remains a deprecated
 source compatibility spelling; specifying touch at both locations is rejected.
 Omitted dimensions/rotation resolve from applicable board display defaults during
 compilation; the package always contains the resolved values. `createDisplay()`
 and `createTouch()` accept omitted options for board defaults.
+Mirror defaults likewise apply only to the matching onboard driver and wiring;
+custom wiring resolves omitted mirror flags to false. Display mirroring does not
+alter the independent touch calibration or logical simulator input.
 New bootstrap GUI builds select UVM17 even when rotation/touch is omitted.
 
 ## Compatibility

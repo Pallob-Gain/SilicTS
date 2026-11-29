@@ -64,6 +64,23 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		return compiled;
 	}
 	try {
+		await t.test('touch calibration metadata survives LLVM compilation and logical input/reset', async () => {
+			const binary = compileSource(`import {View,Text,Button,state,render} from '@silicts/ui';
+				import {createTouch} from '@silicts/touch';import {createDisplay} from '@silicts/display';
+				const touch=createTouch({orientation:{mirrorX:true,swapXY:true}});
+				const display=createDisplay({touch});render(App,{display});
+				function App(){const count=state(0);return <View><Text>{count.value}</Text>
+					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
+				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
+			});
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMK');
+			const app = await compile(binary);
+			const description = equal(app, [], ['--inspect']).replies[0];
+			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
+			const result = equal(app, ['click 2', 'reset']);
+			assert.equal(result.replies[1].widgets[1].text, '1');
+			assert.equal(result.replies[2].widgets[1].text, '0');
+		});
 		await t.test('native widget typed events and reactive chart arrays agree across LLVM and interpreter', async () => {
 			const binary = compileSource(`import {View,Text,Button,state,render} from '@silicts/ui';
 				import {TextInput,Switch,Chart} from '@silicts/widgets';import {createDisplay} from '@silicts/display';

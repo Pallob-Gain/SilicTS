@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 pub use super::hardware::{
     Bus, Connection, Display, DisplayOrientation, Gpio, Hardware as HardwareDescription,
-    ResolvedTouch, Touch, TouchConnection, Uart,
+    ResolvedTouch, Touch, TouchConnection, TouchOrientation, Uart,
 };
 pub use super::peripherals::{GpioEvent, GpioInterrupt, Peripheral};
 

@@ -34,6 +34,21 @@ The `hosyond-esp32s3-2.8cap` profile describes the user-specified Hosyond ES3C28
 
 Selecting its onboard display reserves the backlight. Select touch separately with `createTouch({})`, attach that handle in `createDisplay({ width, height, rotation, touch })`, and call `render(App, { display })`; touch claims its I2C bus and control pins. The display maps touch into its logical viewport for all four rotations. Omit the display's touch option or attach `createTouch({ driver: 'none' })` for a display-only application. Older packages retain their original orientation and implicit onboard touch behavior. Touch is a single-contact click interface, polled by the runtime owner; PWM brightness, drag, gestures, and multi-touch remain unimplemented. The original user wiring comment remains in the board file. No SD/audio driver support is implied by pin aliases.
 
+Physical sensor calibration belongs to `defaultTouch.orientation`, independently
+of `defaultDisplay.orientation`. The optional Boolean flags are `swapXY`,
+`mirrorX`, and `mirrorY`; Hosyond explicitly sets all three to false. Transform
+order is raw-axis swap with matching extents, native portrait-axis mirrors, then
+the display's application rotation. Display mirror flags never flow into touch.
+
+`createTouch({ orientation: { mirrorX: false } })` overrides one sensor default
+while retaining its other flags. Board calibration applies only to its selected
+touch driver with omitted connection; explicit touch wiring starts from false
+defaults and must supply any needed corrections. Unknown keys and nonboolean
+flags fail validation. Virtual/inactive touch accepts no orientation settings.
+All-false calibration is omitted from normalized hardware records to preserve
+older package encoding. See [touch calibration](../docs/display-touch-guide.md#independent-touch-calibration)
+for the public options and coordinate convention.
+
 Select a profile at build time:
 
 ```sh
@@ -94,7 +109,9 @@ Board `defaultDisplay` supplies optional `width`, `height`, and `rotation` direc
 
 Board geometry and orientation defaults apply only when the selected driver and connection match its onboard display. Custom wiring or another driver requires explicit dimensions and uses its own orientation. If no board/application rotation applies, TFT drivers choose portrait/square 0 or landscape 90, while virtual/SSD1306 use 0.
 
-Board `defaultDisplay.orientation` supplies panel calibration (`mirrorX`, `mirrorY`, `colorOrder`, `invertColor`). Mounting mirrors apply in native portrait coordinates before application rotation. Hosyond currently uses native `mirrorX: true`, RGB order, and inversion enabled; the physical test example checks these settings against the actual panel revision. These calibration fields are not application display options. UVM17 records the resolved values, while older packages retain their original orientation behavior.
+Board `defaultDisplay.orientation` supplies panel calibration (`mirrorX`, `mirrorY`, `colorOrder`, `invertColor`). Mounting mirrors apply in native portrait coordinates before application rotation. Hosyond currently uses native `mirrorX: true`, RGB order, and inversion enabled; the physical test example checks these settings against the actual panel revision.
+
+Applications can override either mirror with `createDisplay({ mirrorX: false, mirrorY: true })`. Optional `mirrorXY` supplies the same Boolean value for both axes; an individually supplied `mirrorX` or `mirrorY` takes precedence over it. Each omitted axis then inherits the matching onboard display's mirror default, or false for custom wiring. Explicit false clears a true default. `mirrorXY` does not swap axes or change logical dimensions. All three options are static Boolean settings and remain independent of `defaultTouch.orientation`. Color order and inversion stay in the board description. UVM17 records the two resolved mirrors using its existing fields; older packages retain their original behavior. See [display mirror overrides](../docs/display-touch-guide.md#display-mirror-overrides).
 
 `@silicts/core` supplies display-independent `state`; global `console.log(...values)` records scalar values without an import. A display-free application can initialize GPIO and run scalar logic without importing any UI API. Runtime snapshots show simulated GPIO values and bounded logs; see [logging](../docs/application-guide.md#logging) for the supported console subset. `gpio PIN 0|1` on the runtime protocol injects an input level. Reset releases and recreates application resources; dispose clears them.
 

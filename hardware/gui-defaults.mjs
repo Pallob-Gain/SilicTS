@@ -24,8 +24,21 @@ export function resolveGuiDefaults(board, buses, display, touch) {
 	}
 	if (touch != null) {
 		if (!display) throw new Error('A touch controller requires a rendered display');
+		if (typeof touch !== 'object' || Array.isArray(touch)) throw new Error('Expected a touch configuration object');
+		for (const key of Object.keys(touch))
+			if (!['driver', 'connection', 'orientation'].includes(key)) throw new Error(`Unsupported touch configuration property ${key}`);
 		const defaults = board.defaultTouch;
 		const driver = touch.driver ?? defaults?.driver ?? 'none';
+		const onboard = defaults?.driver === driver && !touch.connection;
+		if (driver === 'virtual' || driver === 'none') {
+			if (Object.hasOwn(touch, 'orientation') || (onboard && Object.hasOwn(defaults, 'orientation')))
+				throw new Error('Touch orientation requires a physical touch controller');
+		} else {
+			const orientation = resolveTouchOrientation(touch.orientation, onboard ? defaults.orientation : undefined);
+			// Keep identity calibration out of older normalized package records.
+			if (Object.values(orientation).some(Boolean)) touch.orientation = orientation;
+			else delete touch.orientation;
+		}
 		if (driver === 'none') {
 			if (touch.connection) throw new Error('A target without a touch driver cannot use touch wiring; specify a driver');
 			touch = null;
@@ -41,6 +54,21 @@ export function resolveGuiDefaults(board, buses, display, touch) {
 		}
 	}
 	return { display, touch };
+}
+
+/** Touch calibration uses sensor/native axes and never inherits LCD flags. */
+export function resolveTouchOrientation(options, defaults) {
+	const keys = ['swapXY', 'mirrorX', 'mirrorY'];
+	for (const value of [options, defaults]) {
+		if (value === undefined) continue;
+		if (!value || typeof value !== 'object' || Array.isArray(value))
+			throw new Error('Touch orientation must be a configuration object');
+		for (const key of Object.keys(value)) {
+			if (!keys.includes(key)) throw new Error(`Unsupported touch orientation property ${key}`);
+			if (typeof value[key] !== 'boolean') throw new Error(`Touch orientation.${key} must be boolean`);
+		}
+	}
+	return Object.fromEntries(keys.map(key => [key, options?.[key] ?? defaults?.[key] ?? false]));
 }
 
 /** Fill omitted options only for the selected board's own display. */

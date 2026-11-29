@@ -91,6 +91,15 @@ pub enum TouchConnection {
 pub struct Touch {
     pub driver: String,
     pub connection: TouchConnection,
+    /// Raw-controller calibration, before display rotation. Absent in UVM1..19.
+    pub orientation: Option<TouchOrientation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchOrientation {
+    pub mirror_x: bool,
+    pub mirror_y: bool,
+    pub swap_xy: bool,
 }
 
 /// Complete physical configuration for a host, including legacy board defaults.
@@ -101,6 +110,7 @@ pub struct ResolvedTouch {
     pub address: u8,
     pub reset: Option<usize>,
     pub interrupt: Option<usize>,
+    pub orientation: Option<TouchOrientation>,
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +243,7 @@ impl Hardware {
             hardware.touch = Some(Touch {
                 driver: "ft6336g".into(),
                 connection: TouchConnection::LegacyOnboard,
+                orientation: None,
             });
         }
         hardware.validate(widgets, functions)?;
@@ -259,11 +270,38 @@ impl Hardware {
                     },
                     _ => return Err("unknown touch connection".into()),
                 };
-                Some(Touch { driver, connection })
+                Some(Touch {
+                    driver,
+                    connection,
+                    orientation: None,
+                })
             }
             _ => return Err("touch presence must be 0 or 1".into()),
         };
         self.touch_explicit = true;
+        Ok(())
+    }
+
+    pub(super) fn read_touch_orientation(&mut self, reader: &mut Reader<'_>) -> Result<()> {
+        let flags = reader.u8()?;
+        if flags & !7 != 0 {
+            return Err("touch orientation has reserved flags".into());
+        }
+        if flags != 0 {
+            let touch = self
+                .touch
+                .as_mut()
+                .filter(|touch| {
+                    touch.driver == "ft6336g"
+                        && matches!(touch.connection, TouchConnection::I2c { .. })
+                })
+                .ok_or("touch orientation requires physical FT6336G touch")?;
+            touch.orientation = Some(TouchOrientation {
+                mirror_x: flags & 1 != 0,
+                mirror_y: flags & 2 != 0,
+                swap_xy: flags & 4 != 0,
+            });
+        }
         Ok(())
     }
 
@@ -328,6 +366,7 @@ impl Hardware {
                     address: *address,
                     reset: *reset,
                     interrupt: *interrupt,
+                    orientation: touch.orientation,
                 }))
             }
             TouchConnection::LegacyOnboard
@@ -348,6 +387,7 @@ impl Hardware {
                     address: 0x38,
                     reset: Some(18),
                     interrupt: Some(17),
+                    orientation: None,
                 }))
             }
             _ => Err("touch driver and connection are incompatible".into()),
@@ -538,6 +578,13 @@ impl Hardware {
         }
         if let Some(touch) = &self.touch {
             let display = self.display.as_ref().ok_or("touch requires a display")?;
+            if touch.orientation.is_some_and(|orientation| {
+                orientation.mirror_x || orientation.mirror_y || orientation.swap_xy
+            }) && (touch.driver != "ft6336g"
+                || !matches!(touch.connection, TouchConnection::I2c { .. }))
+            {
+                return Err("touch orientation requires physical FT6336G touch".into());
+            }
             if touch.driver == "virtual" {
                 if !desktop || !matches!(touch.connection, TouchConnection::Virtual) {
                     return Err("virtual touch requires desktop and no physical connection".into());
@@ -686,6 +733,13 @@ impl Hardware {
                         unreachable!("legacy touch cannot be explicit")
                     }
                 }
+                if let Some(orientation) = touch.orientation {
+                    let _ = write!(
+                        output,
+                        ",\"orientation\":{{\"mirrorX\":{},\"mirrorY\":{},\"swapXY\":{}}}",
+                        orientation.mirror_x, orientation.mirror_y, orientation.swap_xy
+                    );
+                }
                 output.push('}');
             } else {
                 output.push_str("null");
@@ -739,6 +793,7 @@ mod tests {
             touch: Some(Touch {
                 driver: "ft6336g".into(),
                 connection: TouchConnection::LegacyOnboard,
+                orientation: None,
             }),
             touch_explicit: false,
             target: "hosyond-esp32s3-2.8cap".into(),
@@ -1075,6 +1130,7 @@ mod tests {
         no_display.touch = Some(Touch {
             driver: "virtual".into(),
             connection: TouchConnection::Virtual,
+            orientation: None,
         });
         assert!(no_display
             .validate(0, 0)
@@ -1104,6 +1160,331 @@ mod tests {
         bytes[8..12].copy_from_slice(&(length as u32).to_le_bytes());
         bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
         bytes
+    }
+
+    fn calibration_hardware() -> Hardware {
+        let mut hardware = hosyond();
+        hardware.buses.push(Bus {
+            kind: 1,
+            port: 0,
+            pin_a: 16,
+            pin_b: 15,
+            pin_c: None,
+            frequency: 400_000,
+        });
+        hardware
+    }
+
+    /// Independent UVM17..20 suffix writer. Deliberately accepts malformed
+    /// calibration bytes so parser tests can keep payload length/CRC valid.
+    fn calibrated_package_bytes(
+        hardware: Hardware,
+        version: u16,
+        touch: &[u8],
+        calibration: &[u8],
+    ) -> Vec<u8> {
+        let orientation = hardware.display.as_ref().map(|display| {
+            display.orientation.unwrap_or(DisplayOrientation {
+                rotation: if display.width > display.height {
+                    90
+                } else {
+                    0
+                },
+                mirror_x: false,
+                mirror_y: false,
+                color_order: 0,
+                invert_color: false,
+            })
+        });
+        let mut bytes = package_bytes(hardware, 16, touch);
+        if let Some(orientation) = orientation {
+            bytes.extend_from_slice(&orientation_bytes(
+                orientation.rotation,
+                u8::from(orientation.mirror_x),
+                u8::from(orientation.mirror_y),
+                orientation.color_order,
+                u8::from(orientation.invert_color),
+            ));
+        } else {
+            bytes.push(0);
+        }
+        if version >= 19 {
+            bytes.extend_from_slice(&[0, 0]); // No native widget descriptors.
+        }
+        bytes.extend_from_slice(calibration);
+        bytes[..4].copy_from_slice(match version {
+            17 => b"UVMH",
+            18 => b"UVMI",
+            19 => b"UVMJ",
+            20 => b"UVMK",
+            _ => panic!("unsupported calibration test version"),
+        });
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        bytes[6..8].copy_from_slice(&version.to_le_bytes());
+        let length = bytes.len() - 16;
+        let checksum = crate::crc32(&bytes[16..]);
+        bytes[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn v20_touch_calibration_roundtrips_all_flags_and_display_rotations() {
+        let touch = touch_bytes("ft6336g", Some((1, 0x38, Some(18), Some(17))));
+        for rotation in [0, 90, 180, 270] {
+            for flags in 0..8_u8 {
+                let mut hardware = calibration_hardware();
+                let display = hardware.display.as_mut().unwrap();
+                if matches!(rotation, 90 | 270) {
+                    (display.width, display.height) = (320, 240);
+                }
+                display.orientation = Some(DisplayOrientation {
+                    rotation,
+                    mirror_x: true,
+                    mirror_y: true,
+                    color_order: 1,
+                    invert_color: true,
+                });
+                let bytes = calibrated_package_bytes(hardware, 20, &touch, &[flags]);
+                let package = crate::Package::from_bytes(&bytes).unwrap();
+                let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
+                assert_eq!(package.description_json(), indexed.description_json());
+                let expected = (flags != 0).then_some(TouchOrientation {
+                    mirror_x: flags & 1 != 0,
+                    mirror_y: flags & 2 != 0,
+                    swap_xy: flags & 4 != 0,
+                });
+                let hardware = package.hardware().unwrap();
+                assert_eq!(hardware.touch.as_ref().unwrap().orientation, expected);
+                assert_eq!(
+                    hardware.resolved_touch().unwrap().unwrap().orientation,
+                    expected
+                );
+                assert_eq!(
+                    hardware
+                        .display
+                        .as_ref()
+                        .unwrap()
+                        .orientation
+                        .unwrap()
+                        .rotation,
+                    rotation
+                );
+                let mut runtime = crate::Runtime::new(package, 100).unwrap();
+                let snapshot = runtime.snapshot_json().unwrap();
+                let description = indexed.description_json();
+                if let Some(orientation) = expected {
+                    let json = format!(
+                        "\"orientation\":{{\"mirrorX\":{},\"mirrorY\":{},\"swapXY\":{}}}",
+                        orientation.mirror_x, orientation.mirror_y, orientation.swap_xy
+                    );
+                    assert!(description.contains(&json));
+                    assert!(snapshot.contains(&json));
+                } else {
+                    assert!(!description.contains("\"orientation\":"));
+                    assert!(!snapshot.contains("\"orientation\":"));
+                }
+                runtime.command("click 2").unwrap();
+                assert_eq!(runtime.widgets[1].text, "Count: 1");
+            }
+        }
+    }
+
+    #[test]
+    fn v20_touch_calibration_rejects_bad_headers_reserved_flags_and_tail() {
+        let touch = touch_bytes("ft6336g", Some((1, 0x38, None, None)));
+        for flags in [8, 16, 32, 64, 128, 255] {
+            let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, &[flags]);
+            assert!(crate::Package::from_bytes(&bytes)
+                .unwrap_err()
+                .contains("reserved flags"));
+            assert!(crate::Package::from_reader(std::io::Cursor::new(bytes)).is_err());
+        }
+        for (tail, error) in [(&[][..], "truncated"), (&[1, 0][..], "trailing")] {
+            let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, tail);
+            assert!(crate::Package::from_bytes(&bytes)
+                .unwrap_err()
+                .contains(error));
+            assert!(crate::Package::from_reader(std::io::Cursor::new(bytes)).is_err());
+        }
+        let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, &[1]);
+        for index in [3, 4, 6] {
+            let mut bad = bytes.clone();
+            bad[index] = if index == 3 { b'J' } else { 19 };
+            assert!(crate::Package::from_bytes(&bad)
+                .unwrap_err()
+                .contains("version"));
+        }
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(crate::Package::from_bytes(&truncated)
+            .unwrap_err()
+            .contains("truncated"));
+        let mut corrupt = bytes;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(crate::Package::from_bytes(&corrupt)
+            .unwrap_err()
+            .contains("checksum"));
+    }
+
+    #[test]
+    fn v20_touch_calibration_requires_physical_touch_but_zero_preserves_old_metadata() {
+        let touch = touch_bytes("ft6336g", Some((1, 0x38, None, None)));
+        for version in [17, 18, 19] {
+            let old = crate::Package::from_bytes(&calibrated_package_bytes(
+                calibration_hardware(),
+                version,
+                &touch,
+                &[],
+            ))
+            .unwrap();
+            let zero = crate::Package::from_bytes(&calibrated_package_bytes(
+                calibration_hardware(),
+                20,
+                &touch,
+                &[0],
+            ))
+            .unwrap();
+            assert_eq!(old.description_json(), zero.description_json());
+            assert_eq!(
+                old.hardware()
+                    .unwrap()
+                    .resolved_touch()
+                    .unwrap()
+                    .unwrap()
+                    .orientation,
+                None
+            );
+            assert!(crate::Package::from_bytes(&calibrated_package_bytes(
+                calibration_hardware(),
+                version,
+                &touch,
+                &[1],
+            ))
+            .unwrap_err()
+            .contains("trailing"));
+        }
+        let mut desktop = calibration_hardware();
+        desktop.target = "desktop".into();
+        desktop.chip = "desktop".into();
+        let virtual_touch = touch_bytes("virtual", None);
+        let mut headless = calibration_hardware();
+        headless.display = None;
+        for (hardware, touch) in [
+            (calibration_hardware(), vec![0]),
+            (desktop, virtual_touch),
+            (headless, vec![0]),
+        ] {
+            let zero = crate::Package::from_bytes(&calibrated_package_bytes(
+                hardware.clone(),
+                20,
+                &touch,
+                &[0],
+            ))
+            .unwrap();
+            let old = crate::Package::from_bytes(&calibrated_package_bytes(
+                hardware.clone(),
+                19,
+                &touch,
+                &[],
+            ))
+            .unwrap();
+            assert_eq!(zero.description_json(), old.description_json());
+            assert!(crate::Package::from_bytes(&calibrated_package_bytes(
+                hardware,
+                20,
+                &touch,
+                &[1],
+            ))
+            .unwrap_err()
+            .contains("requires physical FT6336G"));
+        }
+        let mut legacy = hosyond();
+        legacy.touch.as_mut().unwrap().orientation = Some(TouchOrientation {
+            mirror_x: true,
+            mirror_y: false,
+            swap_xy: false,
+        });
+        assert!(legacy
+            .validate(3, 3)
+            .unwrap_err()
+            .contains("requires physical FT6336G"));
+    }
+
+    #[test]
+    fn v20_touch_calibration_reaches_platform_and_survives_reset_with_cleanup() {
+        use crate::platform::PlatformHardware;
+        use std::{cell::RefCell, rc::Rc};
+        #[derive(Default)]
+        struct Observations {
+            orientations: Vec<Option<TouchOrientation>>,
+            shutdowns: usize,
+            fail: bool,
+        }
+        struct Host(Rc<RefCell<Observations>>);
+        impl PlatformHardware for Host {
+            fn configure(&mut self, hardware: &Hardware) -> Result<()> {
+                let touch = hardware.resolved_touch()?.ok_or("missing touch")?;
+                let mut observed = self.0.borrow_mut();
+                observed.orientations.push(touch.orientation);
+                if observed.fail {
+                    Err("touch setup failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn gpio_read(&mut self, _: u16) -> Result<bool> {
+                Ok(false)
+            }
+            fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn shutdown(&mut self) {
+                self.0.borrow_mut().shutdowns += 1;
+            }
+        }
+        let expected = Some(TouchOrientation {
+            mirror_x: true,
+            mirror_y: true,
+            swap_xy: true,
+        });
+        let touch = touch_bytes("ft6336g", Some((1, 0x38, Some(18), Some(17))));
+        let package = crate::Package::from_bytes(&calibrated_package_bytes(
+            calibration_hardware(),
+            20,
+            &touch,
+            &[7],
+        ))
+        .unwrap();
+        let observed = Rc::new(RefCell::new(Observations::default()));
+        let mut runtime =
+            crate::Runtime::new_platform(package, 100, None, Box::new(Host(observed.clone())))
+                .unwrap();
+        assert_eq!(observed.borrow().orientations, [expected]);
+        runtime.command("dispose");
+        assert_eq!(observed.borrow().shutdowns, 1);
+        assert!(runtime.command("click 2").unwrap().contains("disposed"));
+        runtime.command("reset");
+        assert_eq!(observed.borrow().orientations, [expected, expected]);
+        assert!(!runtime.is_faulted());
+        observed.borrow_mut().fail = true;
+        runtime.command("reset");
+        assert!(runtime.is_faulted());
+        assert_eq!(
+            observed.borrow().orientations,
+            [expected, expected, expected]
+        );
+        assert_eq!(observed.borrow().shutdowns, 3);
+        assert!(runtime.widgets.is_empty());
+        observed.borrow_mut().fail = false;
+        runtime.command("reset");
+        assert!(!runtime.is_faulted());
+        assert_eq!(observed.borrow().orientations, [expected; 4]);
+        drop(runtime);
+        assert_eq!(observed.borrow().shutdowns, 4);
     }
 
     #[test]
