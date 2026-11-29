@@ -1,10 +1,39 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
 // Consume verified package metadata, preserving implicit touch in older packages.
 import { firmwareLegacyTouch } from './firmware-boards.mjs';
+import { resolveTarget, usesOnboardDisplay } from '../hardware/catalog.mjs';
+
+const peripheralComponents = Object.freeze({
+	adc: 'esp_adc',
+	'gpio-interrupt': 'esp_driver_gpio',
+	ledc: 'esp_driver_ledc',
+	mcpwm: 'esp_driver_mcpwm',
+	pcnt: 'esp_driver_pcnt',
+	rmt: 'esp_driver_rmt',
+});
+const resourceDrivers = Object.freeze({ adc: 'adc', ledc: 'ledc', mcpwm: 'mcpwm', pcnt: 'pcnt', rmt: 'rmt', encoder: 'pcnt', 'encoder-generator': 'rmt' });
+
+export function validatePeripheralDrivers(drivers) {
+	if (!Array.isArray(drivers) || drivers.some((driver, index) => typeof driver !== 'string' || !Object.hasOwn(peripheralComponents, driver)
+		|| (index > 0 && drivers[index - 1] >= driver))) throw new Error('Invalid firmware peripheral driver selection');
+	return drivers;
+}
 
 export function firmwareFeatures(description) {
 	const hardware = description.application;
 	const required = new Set();
+	const peripheralDrivers = new Set();
+	for (const peripheral of hardware?.peripherals ?? []) {
+		if (!Object.hasOwn(resourceDrivers, peripheral.kind)) throw new Error(`Unsupported ESP32 peripheral kind: ${peripheral.kind}`);
+		peripheralDrivers.add(resourceDrivers[peripheral.kind]);
+	}
+	if (hardware?.interrupts?.length) peripheralDrivers.add('gpio-interrupt');
+	// Full-brightness startup only uses GPIO. Include PWM for an actual linked
+	// brightness call on the onboard panel, never merely because a board has one.
+	if (hardware?.display && hardware.target && (description.nativeImports ?? []).some(binding => binding.name === 'uvm.display.brightness.set')) {
+		const board = resolveTarget(hardware.target);
+		if (board.defaultDisplay?.backlightPin !== undefined && usesOnboardDisplay(board, hardware.display, hardware.buses ?? [])) peripheralDrivers.add('ledc');
+	}
 	for (const binding of description.nativeImports ?? []) {
 		const match = /^silicts\.(wifi|net|tcp|http|udp|tls|ws)\./.exec(binding.name);
 		if (match) required.add(match[1]);
@@ -18,6 +47,7 @@ export function firmwareFeatures(description) {
 		filesystem: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.')),
 		filesystemDrivers: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'))
 			? [...new Set((description.application?.drives ?? []).map(drive => drive.type === 'sdcard' || drive.type === 'emmc' ? drive.connection?.kind === 'spi' ? 'sdspi' : 'sdmmc' : drive.type))].sort() : [],
+		peripheralDrivers: [...peripheralDrivers].sort(),
 	};
 }
 
@@ -25,15 +55,17 @@ export function validateFirmwareFeatures(features, description) {
 	const expected = firmwareFeatures(description);
 	const legacyKeys = ['gui', 'network', 'networkApis'];
 	const filesystemKeys = [...legacyKeys, 'filesystem', 'filesystemDrivers'];
+	const driverKeys = [...filesystemKeys, 'displayDriver', 'touchDriver'];
 	const keys = features && typeof features === 'object' ? Object.keys(features) : [];
-	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : Object.keys(expected);
+	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : Object.keys(expected);
 	if (!features || typeof features !== 'object' || Array.isArray(features)
 		|| keys.length !== schema.length || schema.some(key => !Object.hasOwn(features, key))
 		|| features.gui !== expected.gui || features.network !== expected.network
 		|| JSON.stringify(features.networkApis) !== JSON.stringify(expected.networkApis)
 		|| (features.filesystem ?? false) !== expected.filesystem
 		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)
-		|| (keys.length === 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))) {
+		|| (keys.length >= 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))
+		|| (keys.length === 8 && JSON.stringify(features.peripheralDrivers) !== JSON.stringify(expected.peripheralDrivers))) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
@@ -42,12 +74,18 @@ export function validateFirmwareFeatures(features, description) {
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
-export function firmwareComponents(features, { arduino = false, usbDfu = false } = {}) {
+export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [] } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
-	const requires = ['driver', 'esp_adc', 'esp_driver_i2c', 'esp_driver_ledc', 'esp_driver_mcpwm', 'esp_driver_pcnt', 'esp_driver_rmt', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
-	const defines = [];
+	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
+	const selectedPeripherals = new Set(validatePeripheralDrivers(features.peripheralDrivers));
+	const defines = Object.keys(peripheralComponents).map(driver => `UVM_PERIPHERAL_${driver.toUpperCase().replaceAll('-', '_')}=${selectedPeripherals.has(driver) ? 1 : 0}`);
+	for (const driver of selectedPeripherals) requires.push(peripheralComponents[driver]);
+	// Existing native manifests do not declare IDF components. Preserve their
+	// previous header access; their actual references still control final linkage.
+	if (!Array.isArray(nativeLibraries)) throw new Error('Invalid firmware native library selection');
+	if (arduino || nativeLibraries.length) requires.push('driver', 'esp_adc');
 	const cargoFeatures = [];
 	if (features.gui) {
 		if (!['st7789', 'ili9341'].includes(features.displayDriver)) throw new Error(`Unsupported ESP32 display driver: ${features.displayDriver}`);

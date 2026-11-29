@@ -8,6 +8,37 @@ The initial audit below records retained code and the remaining implementation
 sequence. The follow-up section records implemented changes and controlled
 before/after measurements separately from historical artifacts.
 
+## Implemented follow-up: peripheral driver selection
+
+ADC, LEDC, MCPWM, PCNT, RMT and GPIO-interrupt adapters now have independent build
+guards, selected from verified resource metadata and linked onboard brightness
+operations. Quadrature input selects PCNT; synchronized generation selects RMT.
+The Rust bridge retains small unsupported-operation stubs for omitted adapters.
+The builder requests direct ESP-IDF components, and artifact verification checks
+that unselected peripheral factory symbols are absent from the final ELF.
+Independent native libraries retain their existing component access.
+
+The following regression builds passed image/manifest/ELF verification on
+2026-11-29 with ESP-IDF 5.5.1 and LLVM AOT:
+
+| Program | Application bytes | Selected peripheral adapters |
+| --- | ---: | --- |
+| Minimal console-only reference application | 812,528 | None |
+| `examples/encoder` | 845,008 | GPIO interrupt, PCNT, RMT |
+| `examples/gpios` | 886,688 | ADC, GPIO interrupt, LEDC, MCPWM, PCNT, RMT |
+| `examples/display` on Hosyond | 1,969,904 | LEDC; ILI9341/FT6336G GUI separately selected |
+
+These are different programs and are not a controlled before/after comparison.
+Networking and filesystem support were absent from all four. Verification data
+is generated in `out/encoder-firmware-regression.json`; build logs use
+`out/encoder-{empty,gpios,display,final}-build.log`. No device was flashed.
+
+GPIO/UART/SPI/I2C remain common platform capabilities. ESP-IDF may compile
+transitive dependency archives that the linker subsequently discards; the checks
+prove linked-driver selection rather than zero compilation of unrelated SDK
+source. Runtime operation families and diagnostics remain further size work.
+The historical findings below describe the earlier, unpruned peripheral build.
+
 ## Implemented follow-up: selected GUI drivers and controls
 
 Firmware now selects the effective panel and touch driver from verified package

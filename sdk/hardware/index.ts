@@ -12,6 +12,7 @@ export type { I2cOptions } from './i2c';
 export type { UartOptions } from './uart';
 export { adc, pwm, ledc, pcnt, mcpwm, rmt } from './peripherals';
 export type { Adc, Pwm, PulseCounter, MotorPwm, RemoteTransmitter, AdcOptions, PwmOptions, PulseCounterOptions, MotorPwmOptions, RemoteTransmitterOptions } from './peripherals';
+export type { QuadratureEncoder, EncoderGenerator, EncoderDirection, QuadratureEncoderOptions, EncoderGeneratorOptions } from './peripherals';
 export { input, output, read, write, toggle, removeInterrupt };
 
 /** Static function namespace; each operation resolves to its own declaration. */

@@ -485,6 +485,9 @@ impl Hardware {
         }
         for peripheral in &self.peripherals {
             claim_pin(peripheral.pin)?;
+            if let Some(pin) = peripheral.pin_b {
+                claim_pin(pin)?;
+            }
         }
         super::peripherals::validate(self, functions)?;
         if self.display.is_some() != (widgets != 0) {

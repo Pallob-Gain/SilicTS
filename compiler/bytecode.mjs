@@ -72,7 +72,7 @@ export function encodePackage(program) {
 		| (Number(touchOrientation?.mirrorY === true) << 1)
 		| (Number(touchOrientation?.swapXY === true) << 2);
 	const version = Math.max(program.minimumVersion ?? 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
-		touchFlags ? 20 : 1);
+		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	if (version >= 2) {
 		const { target, chip, revision, buses, gpios, display } = program.application;
 		writer.u16(program.startup);
@@ -164,13 +164,14 @@ export function encodePackage(program) {
 		for (const fn of program.functions) { writer.u8(fn.captureCount ?? 0); writer.u8(fn.async ? 1 : 0); }
 	}
 	if (version >= 12) {
-		const kinds = ['adc', 'ledc', 'pcnt', 'mcpwm', 'rmt'];
+		const kinds = ['adc', 'ledc', 'pcnt', 'mcpwm', 'rmt', 'encoder', 'encoder-generator'];
 		const peripherals = program.application.peripherals ?? [];
 		writer.u16(peripherals.length);
 		for (const peripheral of peripherals) {
 			writer.u8(kinds.indexOf(peripheral.kind)); writer.u16(peripheral.pin); writer.u8(peripheral.channel);
 			writer.u32(peripheral.frequency); writer.u8(peripheral.resolution); writer.f64(peripheral.initialDuty);
 			writer.u32(peripheral.filterNs); writer.u8(peripheral.attenuation);
+			if (version >= 22) writer.u16(peripheral.pinB ?? 65535);
 		}
 		const callbacks = program.application.gpios.flatMap((gpio, index) => gpio.onChange == null ? [] : [{ ...gpio, index }]);
 		writer.u16(callbacks.length);
@@ -248,7 +249,7 @@ export function encodePackage(program) {
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

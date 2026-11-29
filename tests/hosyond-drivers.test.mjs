@@ -253,8 +253,8 @@ int main(void) {
 
 test('backlight lazily shares PWM ownership, preserves exact endpoints and releases failed setup', options, () => {
 	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_peripherals.c'), 'utf8');
-	const cleanup = source.slice(source.indexOf('        case LEDC:'), source.indexOf('        case MCPWM:'))
-		.replace('        case LEDC:', '').replace(/\s*break;\s*$/, '');
+	const cleanup = source.match(/        case LEDC:\r?\n([\s\S]*?)            break;/)?.[1];
+	assert.ok(cleanup, 'LEDC resource cleanup must remain available in the selected driver');
 	assert.ok(cleanup.includes('ledc_channels[state->data.ledc.channel] = false'));
 	assert.ok(!source.includes('memset(ledc_channels'));
 	check('backlight-driver-', 'uvm_peripherals.c', common + String.raw`
@@ -355,7 +355,12 @@ int main(void) {
     uvm_backlight_close();assert(!ledc_channels[0]&&!configured[0]);
     return 0;
 }
-`, source => source.slice(source.indexOf('/* The display shares'), source.indexOf('int32_t uvm_mcpwm_open(')));
+`, source => {
+	const start = source.indexOf('/* The display shares');
+	const end = source.indexOf('\n#else', start);
+	assert.ok(start >= 0 && end > start, 'Select the enabled LEDC implementation, excluding omitted-driver stubs');
+	return source.slice(start, end);
+});
 });
 
 test('ILI9341 honors color order, inversion and rotated panel addressing with fail-fast writes', options, () => {

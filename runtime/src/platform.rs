@@ -60,6 +60,20 @@ pub trait PlatformHardware {
     fn rmt_transmit(&mut self, _resource: u16, _bytes: &[u8]) -> Result<(), String> {
         Err("RMT is unsupported on this platform".into())
     }
+    fn encoder_generate(
+        &mut self,
+        _resource: u16,
+        _cycles: u32,
+        _direction: i32,
+    ) -> Result<(), String> {
+        Err("encoder generation is unsupported on this platform".into())
+    }
+    fn encoder_start(&mut self, _resource: u16, _direction: i32) -> Result<(), String> {
+        Err("encoder generation is unsupported on this platform".into())
+    }
+    fn encoder_stop(&mut self, _resource: u16) -> Result<(), String> {
+        Err("encoder generation is unsupported on this platform".into())
+    }
     fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
         Ok(Vec::new())
     }

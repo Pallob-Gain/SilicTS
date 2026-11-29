@@ -8,11 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include "driver/gpio.h"
+#if UVM_PERIPHERAL_LEDC
 #include "driver/ledc.h"
+#endif
+#if UVM_PERIPHERAL_MCPWM
 #include "driver/mcpwm_prelude.h"
+#endif
+#if UVM_PERIPHERAL_PCNT
 #include "driver/pulse_cnt.h"
+#endif
+#if UVM_PERIPHERAL_RMT
 #include "driver/rmt_tx.h"
+#endif
+#if UVM_PERIPHERAL_ADC
 #include "esp_adc/adc_oneshot.h"
+#endif
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -22,15 +32,25 @@
 #define MAX_RMT_SYMBOLS 256
 #define GPIO_QUEUE_LENGTH 64
 #define PCNT_LIMIT 32767
+/* Two hardware-counter windows below INT32_MAX. IDF accumulates into int in
+ * its ISR before invoking our callback, so stop before that arithmetic can
+ * overflow, including one pending-wrap compensation in pcnt_unit_get_count. */
+#define ENCODER_LIMIT 2147418112
 
-typedef enum { EMPTY, ADC, LEDC, PCNT, MCPWM, RMT } resource_kind;
+typedef enum { EMPTY, ADC, LEDC, PCNT, MCPWM, RMT, ENCODER_INPUT, ENCODER_OUTPUT } resource_kind;
 typedef struct {
     resource_kind kind;
-    uint32_t pin;
+    uint32_t pin, pin_b;
     bool enabled;
     union {
+        uint8_t unused;
+#if UVM_PERIPHERAL_ADC
         struct { adc_channel_t channel; } adc;
+#endif
+#if UVM_PERIPHERAL_LEDC
         struct { uint32_t channel, bits; bool timer; } ledc;
+#endif
+#if UVM_PERIPHERAL_MCPWM
         struct {
             mcpwm_timer_handle_t timer;
             mcpwm_oper_handle_t oper;
@@ -38,32 +58,56 @@ typedef struct {
             mcpwm_gen_handle_t generator;
             uint32_t period;
         } motor;
+#endif
+#if UVM_PERIPHERAL_PCNT
         struct {
             pcnt_unit_handle_t unit;
             pcnt_channel_handle_t channel;
+            pcnt_channel_handle_t channel_b;
             bool started;
             volatile bool overflow;
         } counter;
+#endif
+#if UVM_PERIPHERAL_RMT
         struct {
             rmt_channel_handle_t channel;
             rmt_encoder_handle_t encoder;
             rmt_symbol_word_t *symbols;
             uint32_t resolution;
         } pulse;
+        struct {
+            rmt_channel_handle_t channels[2];
+            rmt_encoder_handle_t encoders[2];
+            rmt_sync_manager_handle_t sync;
+            rmt_symbol_word_t symbols[2][2];
+            uint32_t frequency;
+            bool enabled[2], running;
+        } quadrature;
+#endif
     } data;
 } resource;
 
 static resource resources[MAX_RESOURCES];
+#if UVM_PERIPHERAL_ADC
 static adc_oneshot_unit_handle_t adc_unit;
+#endif
+#if UVM_PERIPHERAL_LEDC
 static bool ledc_channels[4];
+#endif
+#if UVM_PERIPHERAL_MCPWM
 static bool motor_groups[2];
+#endif
+#if UVM_PERIPHERAL_GPIO_INTERRUPT || UVM_PERIPHERAL_PCNT
 static portMUX_TYPE event_lock = portMUX_INITIALIZER_UNLOCKED;
+#endif
 
+#if UVM_PERIPHERAL_GPIO_INTERRUPT
 typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;
 static QueueHandle_t gpio_events;
 static bool interrupt_pins[49];
 static bool owns_gpio_service;
 static volatile bool gpio_overflow;
+#endif
 
 static bool valid_pin(uint32_t pin) {
     return pin < 64 && (UVM_BOARD_GPIO_MASK & (1ULL << pin)) != 0;
@@ -73,6 +117,7 @@ static bool valid_slot(uint32_t id, uint32_t pin) {
 }
 static bool valid_duty(double duty) { return isfinite(duty) && duty >= 0 && duty <= 1; }
 
+#if UVM_PERIPHERAL_GPIO_INTERRUPT
 static void gpio_edge(void *argument) {
     uint32_t pin = (uint32_t)(uintptr_t)argument;
     gpio_event event = { pin, (uint32_t)gpio_get_level((gpio_num_t)pin), (uint64_t)esp_timer_get_time() };
@@ -165,7 +210,16 @@ void uvm_gpio_interrupt_close_all(void) {
     portEXIT_CRITICAL(&event_lock);
     if (detached) vQueueDelete(detached);
 }
+#else
+int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_gpio_interrupt_remove(uint32_t pin) { return valid_pin(pin) && pin < 49 ? ESP_OK : ESP_ERR_INVALID_ARG; }
+int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timestamp_us) {
+    return pin && level && timestamp_us ? 0 : -1;
+}
+void uvm_gpio_interrupt_close_all(void) {}
+#endif
 
+#if UVM_PERIPHERAL_ADC
 int32_t uvm_adc_open(uint32_t id, uint32_t pin, uint32_t attenuation) {
     if (!valid_slot(id, pin) || pin > 10 || attenuation > 3) return ESP_ERR_INVALID_ARG;
     adc_unit_t unit;
@@ -191,7 +245,12 @@ int32_t uvm_adc_read(uint32_t id, uint32_t *raw) {
     if (error == ESP_OK) *raw = (uint32_t)value;
     return error;
 }
+#else
+int32_t uvm_adc_open(uint32_t id, uint32_t pin, uint32_t attenuation) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_adc_read(uint32_t id, uint32_t *raw) { return ESP_ERR_NOT_SUPPORTED; }
+#endif
 
+#if UVM_PERIPHERAL_LEDC
 /* The display shares the same tracked channel/timer pairs as application PWM.
  * Allocate lazily: legacy applications retain all four pairs at full brightness. */
 static int backlight_channel = -1;
@@ -280,7 +339,13 @@ int32_t uvm_ledc_open(uint32_t id, uint32_t pin, uint32_t channel, uint32_t freq
     state->enabled = true;
     return uvm_pwm_set_duty(id, duty);
 }
+#else
+int32_t uvm_ledc_open(uint32_t id, uint32_t pin, uint32_t channel, uint32_t frequency, uint32_t bits, double duty) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_backlight_set(uint32_t pin, double percent) { return ESP_ERR_NOT_SUPPORTED; }
+void uvm_backlight_close(void) {}
+#endif
 
+#if UVM_PERIPHERAL_MCPWM
 int32_t uvm_mcpwm_open(uint32_t id, uint32_t pin, uint32_t group, uint32_t frequency, double duty) {
     if (!valid_slot(id, pin) || group >= 2 || motor_groups[group] || frequency < 50 || frequency > 20000 ||
         1000000 % frequency || !valid_duty(duty)) return ESP_ERR_INVALID_ARG;
@@ -310,13 +375,19 @@ int32_t uvm_mcpwm_open(uint32_t id, uint32_t pin, uint32_t group, uint32_t frequ
     if (error == ESP_OK) error = uvm_pwm_set_duty(id, duty);
     return error;
 }
+#else
+int32_t uvm_mcpwm_open(uint32_t id, uint32_t pin, uint32_t group, uint32_t frequency, double duty) { return ESP_ERR_NOT_SUPPORTED; }
+#endif
 
 int32_t uvm_pwm_set_duty(uint32_t id, double duty) {
     if (id >= MAX_RESOURCES || !valid_duty(duty)) return ESP_ERR_INVALID_ARG;
     resource *state = &resources[id];
+#if UVM_PERIPHERAL_LEDC
     if (state->kind == LEDC && state->enabled) {
         return ledc_duty(state->data.ledc.channel, state->data.ledc.bits, duty);
     }
+#endif
+#if UVM_PERIPHERAL_MCPWM
     if (state->kind == MCPWM && state->enabled) {
         if (duty == 0 || duty == 1) return mcpwm_generator_set_force_level(state->data.motor.generator, duty == 1, true);
         uint32_t ticks = (uint32_t)llround(duty * state->data.motor.period);
@@ -326,40 +397,62 @@ int32_t uvm_pwm_set_duty(uint32_t id, double duty) {
         if (error == ESP_OK) error = mcpwm_generator_set_force_level(state->data.motor.generator, -1, true);
         return error;
     }
-    return ESP_ERR_INVALID_STATE;
+#endif
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
+#if UVM_PERIPHERAL_PCNT
 static bool count_limit(pcnt_unit_handle_t unit, const pcnt_watch_event_data_t *event, void *context) {
     (void)event;
     resource *state = context;
-    portENTER_CRITICAL_ISR(&event_lock); state->data.counter.overflow = true; portEXIT_CRITICAL_ISR(&event_lock);
+    int count = 0;
+    /* IDF documents get_count as ISR-safe and releases its accumulator lock
+     * before this callback. Inspect the compensated total, not a second count
+     * that could drift when a clear races with a pending watch observation. */
+    esp_err_t error = state->kind == ENCODER_INPUT ? pcnt_unit_get_count(unit, &count) : ESP_OK;
+    portENTER_CRITICAL_ISR(&event_lock);
+    bool overflow = state->kind == PCNT || error != ESP_OK || count <= -ENCODER_LIMIT || count >= ENCODER_LIMIT;
+    if (overflow) state->data.counter.overflow = true;
+    portEXIT_CRITICAL_ISR(&event_lock);
     /* pcnt_unit_stop is documented ISR-safe. Stop instead of silently wrapping. */
-    pcnt_unit_stop(unit);
+    if (overflow) pcnt_unit_stop(unit);
     return false;
 }
 
-int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_ns) {
-    if (!valid_slot(id, pin) || edge < 1 || edge > 3 || glitch_ns > 10000) return ESP_ERR_INVALID_ARG;
-    resource *state = &resources[id]; state->kind = PCNT; state->pin = pin;
+static int32_t pcnt_open(uint32_t id, uint32_t pin, uint32_t pin_b, bool encoder, uint32_t edge, uint32_t glitch_ns) {
+    if (!valid_slot(id, pin) || edge < 1 || edge > 3 || glitch_ns > 10000 ||
+        (encoder && (!valid_pin(pin_b) || pin == pin_b))) return ESP_ERR_INVALID_ARG;
+    resource *state = &resources[id]; state->kind = encoder ? ENCODER_INPUT : PCNT;
+    state->pin = pin; state->pin_b = pin_b;
     /* IDF get_count includes pending-overflow compensation with accumulation
      * enabled. The ISR flag alone can lag the hardware counter wrapping. */
     pcnt_unit_config_t config = { .low_limit = -PCNT_LIMIT, .high_limit = PCNT_LIMIT,
         .flags.accum_count = true };
     esp_err_t error = pcnt_new_unit(&config, &state->data.counter.unit);
     if (error != ESP_OK) return error;
-    pcnt_chan_config_t channel = { .edge_gpio_num = (int)pin, .level_gpio_num = -1 };
+    pcnt_chan_config_t channel = { .edge_gpio_num = (int)pin, .level_gpio_num = encoder ? (int)pin_b : -1 };
     error = pcnt_new_channel(state->data.counter.unit, &channel, &state->data.counter.channel);
     if (error == ESP_OK) error = pcnt_channel_set_edge_action(state->data.counter.channel,
-        edge == 2 ? PCNT_CHANNEL_EDGE_ACTION_HOLD : PCNT_CHANNEL_EDGE_ACTION_INCREASE,
+        encoder ? PCNT_CHANNEL_EDGE_ACTION_DECREASE : (edge == 2 ? PCNT_CHANNEL_EDGE_ACTION_HOLD : PCNT_CHANNEL_EDGE_ACTION_INCREASE),
         edge == 1 ? PCNT_CHANNEL_EDGE_ACTION_HOLD : PCNT_CHANNEL_EDGE_ACTION_INCREASE);
     if (error == ESP_OK) error = pcnt_channel_set_level_action(state->data.counter.channel,
-        PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_KEEP);
-    if (error == ESP_OK) error = gpio_set_pull_mode((gpio_num_t)pin, GPIO_PULLDOWN_ONLY);
+        PCNT_CHANNEL_LEVEL_ACTION_KEEP, encoder ? PCNT_CHANNEL_LEVEL_ACTION_INVERSE : PCNT_CHANNEL_LEVEL_ACTION_KEEP);
+    if (error == ESP_OK && encoder) {
+        pcnt_chan_config_t second = { .edge_gpio_num = (int)pin_b, .level_gpio_num = (int)pin };
+        error = pcnt_new_channel(state->data.counter.unit, &second, &state->data.counter.channel_b);
+        if (error == ESP_OK) error = pcnt_channel_set_edge_action(state->data.counter.channel_b,
+            PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE);
+        if (error == ESP_OK) error = pcnt_channel_set_level_action(state->data.counter.channel_b,
+            PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+        if (error == ESP_OK) error = gpio_set_pull_mode((gpio_num_t)pin_b, GPIO_FLOATING);
+    }
+    if (error == ESP_OK) error = gpio_set_pull_mode((gpio_num_t)pin, encoder ? GPIO_FLOATING : GPIO_PULLDOWN_ONLY);
     if (error == ESP_OK && glitch_ns) {
         pcnt_glitch_filter_config_t filter = { .max_glitch_ns = glitch_ns };
         error = pcnt_unit_set_glitch_filter(state->data.counter.unit, &filter);
     }
     if (error == ESP_OK) error = pcnt_unit_add_watch_point(state->data.counter.unit, PCNT_LIMIT);
+    if (error == ESP_OK && encoder) error = pcnt_unit_add_watch_point(state->data.counter.unit, -PCNT_LIMIT);
     pcnt_event_callbacks_t callbacks = { .on_reach = count_limit };
     if (error == ESP_OK) error = pcnt_unit_register_event_callbacks(state->data.counter.unit, &callbacks, state);
     if (error == ESP_OK) error = pcnt_unit_enable(state->data.counter.unit);
@@ -371,28 +464,50 @@ int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_
     return error;
 }
 
+int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_ns) {
+    return pcnt_open(id, pin, 0, false, edge, glitch_ns);
+}
+int32_t uvm_pcnt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t glitch_ns) {
+    return pcnt_open(id, pin_a, pin_b, true, 3, glitch_ns);
+}
+
 int32_t uvm_pcnt_read(uint32_t id, int32_t *count) {
-    if (id >= MAX_RESOURCES || resources[id].kind != PCNT || !count) return ESP_ERR_INVALID_ARG;
+    if (id >= MAX_RESOURCES || (resources[id].kind != PCNT && resources[id].kind != ENCODER_INPUT) || !count) return ESP_ERR_INVALID_ARG;
     resource *state = &resources[id];
     portENTER_CRITICAL(&event_lock); bool overflow = state->data.counter.overflow; portEXIT_CRITICAL(&event_lock);
     if (overflow) return ESP_ERR_INVALID_SIZE;
     int value = 0;
     esp_err_t error = pcnt_unit_get_count(state->data.counter.unit, &value);
     portENTER_CRITICAL(&event_lock); overflow = state->data.counter.overflow; portEXIT_CRITICAL(&event_lock);
-    if (overflow || (error == ESP_OK && (value < 0 || value >= PCNT_LIMIT))) return ESP_ERR_INVALID_SIZE;
+    int limit = state->kind == ENCODER_INPUT ? ENCODER_LIMIT : PCNT_LIMIT;
+    if (overflow || (error == ESP_OK && (value <= -limit || value >= limit ||
+        (state->kind == PCNT && value < 0)))) {
+        portENTER_CRITICAL(&event_lock); state->data.counter.overflow = true; portEXIT_CRITICAL(&event_lock);
+        pcnt_unit_stop(state->data.counter.unit);
+        return ESP_ERR_INVALID_SIZE;
+    }
     if (error == ESP_OK) *count = value;
     return error;
 }
 int32_t uvm_pcnt_clear(uint32_t id) {
-    if (id >= MAX_RESOURCES || resources[id].kind != PCNT) return ESP_ERR_INVALID_ARG;
+    if (id >= MAX_RESOURCES || (resources[id].kind != PCNT && resources[id].kind != ENCODER_INPUT)) return ESP_ERR_INVALID_ARG;
     resource *state = &resources[id];
     esp_err_t error = pcnt_unit_stop(state->data.counter.unit);
     if (error == ESP_OK) error = pcnt_unit_clear_count(state->data.counter.unit);
     if (error != ESP_OK) return error;
-    portENTER_CRITICAL(&event_lock); state->data.counter.overflow = false; portEXIT_CRITICAL(&event_lock);
+    portENTER_CRITICAL(&event_lock);
+    state->data.counter.overflow = false;
+    portEXIT_CRITICAL(&event_lock);
     return pcnt_unit_start(state->data.counter.unit);
 }
+#else
+int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_ns) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_pcnt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t glitch_ns) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_pcnt_read(uint32_t id, int32_t *count) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_pcnt_clear(uint32_t id) { return ESP_ERR_NOT_SUPPORTED; }
+#endif
 
+#if UVM_PERIPHERAL_RMT
 int32_t uvm_rmt_open(uint32_t id, uint32_t pin, uint32_t resolution_hz) {
     if (!valid_slot(id, pin) || resolution_hz != 1000000) return ESP_ERR_INVALID_ARG;
     resource *state = &resources[id]; state->kind = RMT; state->pin = pin;
@@ -434,11 +549,112 @@ int32_t uvm_rmt_transmit(uint32_t id, const uint8_t *bytes, uint32_t length) {
     return error;
 }
 
+int32_t uvm_rmt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t frequency_hz) {
+    if (!valid_slot(id, pin_a) || !valid_pin(pin_b) || pin_a == pin_b || frequency_hz < 10 ||
+        frequency_hz > 25000 || 250000 % frequency_hz) return ESP_ERR_INVALID_ARG;
+    resource *state = &resources[id];
+    state->kind = ENCODER_OUTPUT; state->pin = pin_a; state->pin_b = pin_b;
+    state->data.quadrature.frequency = frequency_hz;
+    for (uint32_t channel = 0; channel < 2; channel++) {
+        rmt_tx_channel_config_t config = {
+            .gpio_num = (gpio_num_t)(channel ? pin_b : pin_a), .clk_src = RMT_CLK_SRC_DEFAULT,
+            .resolution_hz = 1000000, .mem_block_symbols = 48, .trans_queue_depth = 1,
+        };
+        esp_err_t error = rmt_new_tx_channel(&config, &state->data.quadrature.channels[channel]);
+        rmt_copy_encoder_config_t encoder = {};
+        if (error == ESP_OK) error = rmt_new_copy_encoder(&encoder, &state->data.quadrature.encoders[channel]);
+        if (error == ESP_OK) error = rmt_enable(state->data.quadrature.channels[channel]);
+        if (error != ESP_OK) return error; /* close_all owns every partial allocation. */
+        state->data.quadrature.enabled[channel] = true;
+    }
+    rmt_sync_manager_config_t sync = { .tx_channel_array = state->data.quadrature.channels, .array_size = 2 };
+    return rmt_new_sync_manager(&sync, &state->data.quadrature.sync);
+}
+
+int32_t uvm_encoder_stop(uint32_t id) {
+    if (id >= MAX_RESOURCES || resources[id].kind != ENCODER_OUTPUT) return ESP_ERR_INVALID_ARG;
+    resource *state = &resources[id];
+    esp_err_t result = ESP_OK;
+    /* IDF's asynchronous TX stop returns each output to its configured idle
+     * level (zero). It can truncate a cycle; stop never claims an exact count.
+     * Payloads are owned by the resource until BOTH engines have stopped. */
+    for (uint32_t channel = 0; channel < 2; channel++) if (state->data.quadrature.enabled[channel]) {
+        esp_err_t error = rmt_disable(state->data.quadrature.channels[channel]);
+        if (error == ESP_OK) state->data.quadrature.enabled[channel] = false;
+        else if (result == ESP_OK) result = error;
+    }
+    if (result == ESP_OK) state->data.quadrature.running = false;
+    return result;
+}
+
+static int32_t encoder_transmit(uint32_t id, int32_t loops, int32_t direction) {
+    if (id >= MAX_RESOURCES || resources[id].kind != ENCODER_OUTPUT ||
+        (direction != 1 && direction != -1)) return ESP_ERR_INVALID_ARG;
+    resource *state = &resources[id];
+    if (state->data.quadrature.running || !state->data.quadrature.sync) return ESP_ERR_INVALID_STATE;
+    uint32_t quarter = 250000 / state->data.quadrature.frequency;
+    /* Four phases, two packed symbols per signal. A leads B by one quarter:
+     * 00 -> 10 -> 11 -> 01 -> 00, +4 with the PCNT cross-level actions.
+     * Reverse exchanges A/B. Equal quarter durations avoid inter-channel drift. */
+    const uint8_t phases[2][4] = { { 0, 1, 1, 0 }, { 0, 0, 1, 1 } };
+    for (uint32_t channel = 0; channel < 2; channel++) {
+        uint32_t signal = direction == 1 ? channel : 1 - channel;
+        for (uint32_t symbol = 0; symbol < 2; symbol++) {
+            state->data.quadrature.symbols[channel][symbol] = (rmt_symbol_word_t) {
+                .duration0 = quarter, .level0 = phases[signal][symbol * 2],
+                .duration1 = quarter, .level1 = phases[signal][symbol * 2 + 1],
+            };
+        }
+        if (!state->data.quadrature.enabled[channel]) {
+            esp_err_t error = rmt_enable(state->data.quadrature.channels[channel]);
+            if (error != ESP_OK) { uvm_encoder_stop(id); return error; }
+            state->data.quadrature.enabled[channel] = true;
+        }
+    }
+    esp_err_t error = rmt_sync_reset(state->data.quadrature.sync);
+    rmt_transmit_config_t config = { .loop_count = loops, .flags.eot_level = 0, .flags.queue_nonblocking = 1 };
+    for (uint32_t channel = 0; channel < 2 && error == ESP_OK; channel++) {
+        error = rmt_transmit(state->data.quadrature.channels[channel], state->data.quadrature.encoders[channel],
+            state->data.quadrature.symbols[channel], sizeof(state->data.quadrature.symbols[channel]), &config);
+    }
+    if (error != ESP_OK) { uvm_encoder_stop(id); return error; }
+    state->data.quadrature.running = true;
+    return ESP_OK;
+}
+
+int32_t uvm_encoder_start(uint32_t id, int32_t direction) {
+    return encoder_transmit(id, -1, direction);
+}
+
+int32_t uvm_encoder_generate(uint32_t id, uint32_t cycles, int32_t direction) {
+    if (id >= MAX_RESOURCES || resources[id].kind != ENCODER_OUTPUT || !cycles || cycles > 1023 ||
+        cycles > resources[id].data.quadrature.frequency) return ESP_ERR_INVALID_ARG;
+    /* S3 auto-stops at <=1023 loops without ISR batch restarts. Larger IDF
+     * batches restart channels independently and would lose phase alignment. */
+    esp_err_t error = encoder_transmit(id, (int32_t)cycles, direction);
+    if (error != ESP_OK) return error;
+    resource *state = &resources[id];
+    for (uint32_t channel = 0; channel < 2 && error == ESP_OK; channel++)
+        error = rmt_tx_wait_all_done(state->data.quadrature.channels[channel], 1100);
+    if (error != ESP_OK) { uvm_encoder_stop(id); return error; }
+    state->data.quadrature.running = false;
+    return ESP_OK;
+}
+#else
+int32_t uvm_rmt_open(uint32_t id, uint32_t pin, uint32_t resolution_hz) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_rmt_transmit(uint32_t id, const uint8_t *bytes, uint32_t length) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_rmt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t frequency_hz) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_encoder_generate(uint32_t id, uint32_t cycles, int32_t direction) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_encoder_start(uint32_t id, int32_t direction) { return ESP_ERR_NOT_SUPPORTED; }
+int32_t uvm_encoder_stop(uint32_t id) { return ESP_ERR_NOT_SUPPORTED; }
+#endif
+
 void uvm_peripherals_close_all(void) {
     uvm_gpio_interrupt_close_all();
     for (uint32_t id = 0; id < MAX_RESOURCES; id++) {
         resource *state = &resources[id];
         switch (state->kind) {
+#if UVM_PERIPHERAL_LEDC
         case LEDC:
             if (state->enabled) ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)state->data.ledc.channel, 0);
             if (state->data.ledc.timer) {
@@ -449,6 +665,8 @@ void uvm_peripherals_close_all(void) {
                 ledc_channels[state->data.ledc.channel] = false;
             }
             break;
+#endif
+#if UVM_PERIPHERAL_MCPWM
         case MCPWM:
             if (state->data.motor.generator) mcpwm_generator_set_force_level(state->data.motor.generator, 0, true);
             if (state->enabled) {
@@ -460,23 +678,43 @@ void uvm_peripherals_close_all(void) {
             if (state->data.motor.oper) mcpwm_del_operator(state->data.motor.oper);
             if (state->data.motor.timer) mcpwm_del_timer(state->data.motor.timer);
             break;
+#endif
+#if UVM_PERIPHERAL_PCNT
         case PCNT:
+        case ENCODER_INPUT:
             if (state->data.counter.started) pcnt_unit_stop(state->data.counter.unit);
             if (state->enabled) pcnt_unit_disable(state->data.counter.unit);
+            if (state->data.counter.channel_b) pcnt_del_channel(state->data.counter.channel_b);
             if (state->data.counter.channel) pcnt_del_channel(state->data.counter.channel);
             if (state->data.counter.unit) pcnt_del_unit(state->data.counter.unit);
             break;
+#endif
+#if UVM_PERIPHERAL_RMT
         case RMT:
             if (state->enabled) rmt_disable(state->data.pulse.channel);
             if (state->data.pulse.channel) rmt_del_channel(state->data.pulse.channel);
             if (state->data.pulse.encoder) rmt_del_encoder(state->data.pulse.encoder);
             free(state->data.pulse.symbols);
             break;
+        case ENCODER_OUTPUT:
+            uvm_encoder_stop(id);
+            if (state->data.quadrature.sync) rmt_del_sync_manager(state->data.quadrature.sync);
+            for (uint32_t channel = 0; channel < 2; channel++) {
+                if (state->data.quadrature.channels[channel]) rmt_del_channel(state->data.quadrature.channels[channel]);
+                if (state->data.quadrature.encoders[channel]) rmt_del_encoder(state->data.quadrature.encoders[channel]);
+            }
+            break;
+#endif
         default: break;
         }
         if (state->kind != EMPTY) gpio_reset_pin((gpio_num_t)state->pin);
+        if (state->kind == ENCODER_INPUT || state->kind == ENCODER_OUTPUT) gpio_reset_pin((gpio_num_t)state->pin_b);
         memset(state, 0, sizeof(*state));
     }
+#if UVM_PERIPHERAL_ADC
     if (adc_unit) { adc_oneshot_del_unit(adc_unit); adc_unit = NULL; }
+#endif
+#if UVM_PERIPHERAL_MCPWM
     memset(motor_groups, 0, sizeof(motor_groups));
+#endif
 }

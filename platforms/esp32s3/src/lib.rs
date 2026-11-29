@@ -60,10 +60,15 @@ extern "C" {
     fn uvm_mcpwm_open(id: u32, pin: u32, group: u32, frequency: u32, duty: f64) -> i32;
     fn uvm_pwm_set_duty(id: u32, duty: f64) -> i32;
     fn uvm_pcnt_open(id: u32, pin: u32, edge: u32, glitch_ns: u32) -> i32;
+    fn uvm_pcnt_encoder_open(id: u32, pin_a: u32, pin_b: u32, glitch_ns: u32) -> i32;
     fn uvm_pcnt_read(id: u32, count: *mut i32) -> i32;
     fn uvm_pcnt_clear(id: u32) -> i32;
     fn uvm_rmt_open(id: u32, pin: u32, resolution_hz: u32) -> i32;
     fn uvm_rmt_transmit(id: u32, bytes: *const u8, length: u32) -> i32;
+    fn uvm_rmt_encoder_open(id: u32, pin_a: u32, pin_b: u32, frequency_hz: u32) -> i32;
+    fn uvm_encoder_generate(id: u32, cycles: u32, direction: i32) -> i32;
+    fn uvm_encoder_start(id: u32, direction: i32) -> i32;
+    fn uvm_encoder_stop(id: u32) -> i32;
     fn uvm_peripherals_close_all();
     fn uvm_uart_open(
         port: u32,
@@ -343,6 +348,18 @@ impl PlatformHardware for Hardware {
                         peripheral.initial_duty,
                     ),
                     4 => uvm_rmt_open(id, pin, peripheral.frequency as u32),
+                    5 => uvm_pcnt_encoder_open(
+                        id,
+                        pin,
+                        peripheral.pin_b.unwrap_or(usize::MAX) as u32,
+                        peripheral.filter_ns as u32,
+                    ),
+                    6 => uvm_rmt_encoder_open(
+                        id,
+                        pin,
+                        peripheral.pin_b.unwrap_or(usize::MAX) as u32,
+                        peripheral.frequency as u32,
+                    ),
                     _ => return Err("Unsupported physical peripheral".into()),
                 }
             };
@@ -615,7 +632,7 @@ impl PlatformHardware for Hardware {
         let mut value = 0;
         checked(
             unsafe { uvm_pcnt_read(resource.into(), &mut value) },
-            "PCNT read (limit 32767; clear before overflow)",
+            "PCNT read (counter or encoder limit reached; clear to recover)",
         )?;
         Ok(value)
     }
@@ -626,6 +643,29 @@ impl PlatformHardware for Hardware {
         checked(
             unsafe { uvm_rmt_transmit(resource.into(), bytes.as_ptr(), bytes.len() as u32) },
             "RMT transmit",
+        )
+    }
+    fn encoder_generate(
+        &mut self,
+        resource: u16,
+        cycles: u32,
+        direction: i32,
+    ) -> Result<(), String> {
+        checked(
+            unsafe { uvm_encoder_generate(resource.into(), cycles, direction) },
+            "Quadrature encoder generate",
+        )
+    }
+    fn encoder_start(&mut self, resource: u16, direction: i32) -> Result<(), String> {
+        checked(
+            unsafe { uvm_encoder_start(resource.into(), direction) },
+            "Quadrature encoder start",
+        )
+    }
+    fn encoder_stop(&mut self, resource: u16) -> Result<(), String> {
+        checked(
+            unsafe { uvm_encoder_stop(resource.into()) },
+            "Quadrature encoder stop",
         )
     }
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String> {

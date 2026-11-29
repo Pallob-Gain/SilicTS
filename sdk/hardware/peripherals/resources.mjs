@@ -42,3 +42,24 @@ export function configureRmt(value) {
 	if (value.resolutionHz !== undefined && value.resolutionHz !== 1000000) throw new Error('RMT currently requires a 1000000 Hz tick resolution');
 	return { ...base('rmt', value.pin), frequency: 1000000 };
 }
+
+function encoderPins(value) {
+	configuration(value, ['a', 'b'], ['a', 'b']);
+	const pin = integer(value.a, 0, 63, 'Encoder phase A pin');
+	const pinB = integer(value.b, 0, 63, 'Encoder phase B pin');
+	if (pin === pinB) throw new Error('Encoder phases must use different pins');
+	return { pin, pinB };
+}
+export function configureEncoder(value) {
+	configuration(value, ['pins', 'filterNs'], ['pins']);
+	const pins = encoderPins(value.pins);
+	return { ...base('encoder', pins.pin), ...pins, resolution: 4,
+		filterNs: integer(value.filterNs ?? 1000, 0, 10000, 'PCNT filterNs') };
+}
+export function configureEncoderGenerator(value) {
+	configuration(value, ['pins', 'frequencyHz'], ['pins', 'frequencyHz']);
+	const pins = encoderPins(value.pins);
+	const frequency = integer(value.frequencyHz, 10, 25000, 'Encoder frequencyHz');
+	if (250000 % frequency !== 0) throw new Error('Encoder frequencyHz must divide 250000 exactly for equal quarter periods');
+	return { ...base('encoder-generator', pins.pin), ...pins, frequency };
+}

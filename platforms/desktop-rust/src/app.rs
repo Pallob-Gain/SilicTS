@@ -547,6 +547,16 @@ impl Simulator {
         }
         if self.smoke_phase == 0 {
             let declarations = self.session.snapshot["application"]["peripherals"].as_array();
+            if ["encoder", "encoder-generator"].iter().all(|kind| {
+                declarations.is_some_and(|items| items.iter().any(|p| p["kind"] == *kind))
+            }) && self.session.snapshot["gpio"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|p| p["direction"] == "input"))
+            {
+                self.smoke_action = "encoders".into();
+                self.smoke_phase = 1;
+                return Ok(None);
+            }
             if ["adc", "pcnt", "rmt"].iter().all(|kind| {
                 declarations.is_some_and(|items| items.iter().any(|p| p["kind"] == *kind))
             }) && self.session.snapshot["gpio"]
@@ -590,6 +600,42 @@ impl Simulator {
                 self.smoke_action = "mount".into();
             }
             self.smoke_phase = 1;
+            return Ok(None);
+        }
+        if self.smoke_action == "encoders" {
+            let values = self.session.snapshot["peripherals"]
+                .as_array()
+                .ok_or("Missing encoder snapshot")?;
+            let count = values
+                .iter()
+                .find(|p| p["kind"] == "encoder")
+                .ok_or("Missing encoder input")?["count"]
+                .as_i64()
+                .unwrap_or(0);
+            match self.smoke_phase {
+                1 if count != 4 => return Err("GTK signed encoder input was not applied".into()),
+                2 if self.session.snapshot["wires"]
+                    .as_array()
+                    .is_none_or(|wires| wires.len() != 2) =>
+                {
+                    return Err("GTK paired encoder loopback was not connected".into());
+                }
+                3 if count != 24 => {
+                    return Err("Forward/reverse RMT bursts did not reach the encoder".into());
+                }
+                4 => {
+                    for key in ["states", "widgets", "gpio", "peripherals", "wires"] {
+                        if self.session.snapshot[key] != self.smoke_initial[key] {
+                            return Err(format!("GTK reset did not restore {key}"));
+                        }
+                    }
+                    return Ok(Some(
+                        json!({"ok":true,"host":"rust-gtk4","renderer":"lvgl-9.2.2","action":"encoders","resetVerified":true,"gtkSignalsVerified":true,"encoderControlsVerified":true,"logicalDisplay":null}),
+                    ));
+                }
+                _ => {}
+            }
+            self.smoke_phase += 1;
             return Ok(None);
         }
         if self.smoke_action == "peripherals" {
@@ -1646,6 +1692,23 @@ impl Widgets {
                     .emit_by_name::<()>("drag-end", &[&(-rect.width()), &0.0f64]),
                 5 => self.reset.emit_clicked(),
                 _ => {}
+            }
+            return Ok(());
+        }
+        if action == "encoders" {
+            if phase != before {
+                if phase <= 2 {
+                    self.peripherals.encoder_smoke_action(phase)?;
+                } else if phase == 3 {
+                    self.pins
+                        .iter()
+                        .find(|pin| pin.input)
+                        .ok_or("Missing encoder GPIO trigger")?
+                        .button
+                        .emit_clicked();
+                } else if phase == 4 {
+                    self.reset.emit_clicked();
+                }
             }
             return Ok(());
         }

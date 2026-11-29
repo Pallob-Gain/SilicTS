@@ -19,10 +19,15 @@ int32_t uvm_pwm_set_duty(uint32_t id, double duty);
 int32_t uvm_backlight_set(uint32_t pin, double percent);
 void uvm_backlight_close(void);
 int32_t uvm_pcnt_open(uint32_t id, uint32_t pin, uint32_t edge, uint32_t glitch_ns);
+int32_t uvm_pcnt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t glitch_ns);
 int32_t uvm_pcnt_read(uint32_t id, int32_t *count);
 int32_t uvm_pcnt_clear(uint32_t id);
 int32_t uvm_rmt_open(uint32_t id, uint32_t pin, uint32_t resolution_hz);
 int32_t uvm_rmt_transmit(uint32_t id, const uint8_t *bytes, uint32_t length);
+int32_t uvm_rmt_encoder_open(uint32_t id, uint32_t pin_a, uint32_t pin_b, uint32_t frequency_hz);
+int32_t uvm_encoder_generate(uint32_t id, uint32_t cycles, int32_t direction);
+int32_t uvm_encoder_start(uint32_t id, int32_t direction);
+int32_t uvm_encoder_stop(uint32_t id);
 void uvm_peripherals_close_all(void);
 
 #ifdef __cplusplus

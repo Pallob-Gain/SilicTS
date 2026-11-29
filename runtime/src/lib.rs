@@ -648,6 +648,7 @@ impl Package {
             b"UVMJ" => 19,
             b"UVMK" => 20,
             b"UVML" => 21,
+            b"UVMM" => 22,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1058,7 +1059,7 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("peripherals require hardware metadata")?;
-            peripherals::read(&mut reader, description)?;
+            peripherals::read(&mut reader, description, version)?;
             description.validate(widgets.len(), functions.len())?;
             let mut callbacks = std::collections::BTreeSet::new();
             for irq in &description.interrupts {
@@ -1088,6 +1089,20 @@ impl Package {
             )
         }) {
             return Err("peripheral native imports require UVM12".into());
+        }
+        if version < 22
+            && native_imports.iter().any(|import| {
+                matches!(
+                    import,
+                    native::Import::Peripheral(
+                        peripherals::Operation::EncoderGenerate
+                            | peripherals::Operation::EncoderStart
+                            | peripherals::Operation::EncoderStop
+                    )
+                )
+            })
+        {
+            return Err("encoder native imports require UVM22".into());
         }
         for (id, function) in functions.iter_mut().enumerate() {
             function.arity = callables
@@ -2169,6 +2184,10 @@ impl Runtime {
         if self.disposed || self.faulted {
             return false;
         }
+        let peripheral_events = self.poll_encoders();
+        if peripheral_events {
+            self.clear_command();
+        }
         #[cfg(not(target_os = "espidf"))]
         self.native.network.poll();
         #[cfg(not(target_os = "espidf"))]
@@ -2182,7 +2201,7 @@ impl Runtime {
             self.platform_failure(error, "native async");
             return true;
         }
-        let native_events = self.poll_native_async();
+        let native_events = self.poll_native_async() || peripheral_events;
         if self.disposed || self.faulted {
             return native_events;
         }
@@ -2231,7 +2250,8 @@ impl Runtime {
             && !self.faulted
             && (self.native.asynchronous.pending()
                 || self.native.native_async.pending()
-                || self.native.peripherals.pending())
+                || self.native.peripherals.pending()
+                || self.native.peripherals.running_generator())
     }
 
     pub fn is_faulted(&self) -> bool {
@@ -3023,6 +3043,7 @@ impl Runtime {
     /// None means quit. All other inputs produce exactly one JSON reply.
     pub fn command(&mut self, command: &str) -> Option<String> {
         self.poll_system();
+        self.poll_encoders();
         if command
             .split_whitespace()
             .next()
@@ -3137,7 +3158,13 @@ impl Runtime {
                         _ => Err("invalid Slider ID or value".into()),
                     }
                 }
-                ("adc" | "pcnt" | "wire", Some(pin), Some(value))
+                ("encoder", Some(pin), Some(value)) => {
+                    match (pin.parse::<usize>(), value.parse::<i32>()) {
+                        (Ok(pin), Ok(edges)) => self.encoder_input(pin, edges),
+                        _ => Err("invalid encoder pin or signed edge count".into()),
+                    }
+                }
+                ("adc" | "pcnt" | "wire" | "encoder-wire", Some(pin), Some(value))
                     if pin.bytes().all(|b| b.is_ascii_digit())
                         && value.bytes().all(|b| b.is_ascii_digit()) =>
                 {
@@ -3146,7 +3173,7 @@ impl Runtime {
                         _ => Err("invalid peripheral value".into()),
                     }
                 }
-                ("unwire", Some(pin), None) => match pin.parse::<usize>() {
+                ("unwire" | "encoder-unwire", Some(pin), None) => match pin.parse::<usize>() {
                     Ok(pin) => self.peripheral_command(verb, pin, None),
                     _ => Err("invalid peripheral pin".into()),
                 },

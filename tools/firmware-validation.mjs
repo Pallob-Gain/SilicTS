@@ -85,7 +85,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	const filesystem=(description.nativeImports??[]).some(binding=>binding.name.startsWith('silicts.fs.'));
 	const validated=validateHardwareConfig(filesystem?{...hardware,drives:hardware.drives??[],hardwareRequirements:['drives']}:hardware),pins=new Set();
 	for(const gpio of validated.gpios)pins.add(gpio.pin);
-	for(const peripheral of validated.peripherals??[])pins.add(peripheral.pin);
+	for(const peripheral of validated.peripherals??[]){pins.add(peripheral.pin);if(peripheral.pinB!==undefined)pins.add(peripheral.pinB);}
 	for(const uart of validated.uarts??[]){pins.add(uart.pins.tx);pins.add(uart.pins.rx);}
 	for(const bus of validated.buses)for(const pin of Object.values(bus.pins))if(pin!==null)pins.add(pin);
 	for(const drive of validated.drives??[])for(const pin of Object.values(drive.connection?.pins??{}))if(pin!==null)pins.add(pin);

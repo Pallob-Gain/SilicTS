@@ -29,7 +29,7 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
 	const features = firmwareFeatures({ application: { target: 'hosyond-esp32s3-2.8cap', display: null }, nativeImports: [] });
-	assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: false, networkApis: [], filesystem: false, filesystemDrivers: [] });
+	assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: false, networkApis: [], filesystem: false, filesystemDrivers: [], peripheralDrivers: [] });
 	const component = firmwareComponents(features);
 	assert.equal(component.sources.some(name => /panel|touch|network/.test(name)), false);
 	assert.equal(component.requires.some(name => /esp_lcd|esp_wifi|esp_http_server|lwip/.test(name)), false);
@@ -92,7 +92,7 @@ test('only legacy packages with complete onboard display wiring inherit board to
 test('linked network bindings select the network group independently of GUI', () => {
 	for (const name of ['wifi', 'net', 'tcp', 'http', 'udp', 'tls', 'ws']) {
 		const features = firmwareFeatures({ nativeImports: [{ name: `silicts.${name}.operation` }] });
-		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [] });
+		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [], peripheralDrivers: [] });
 		const component = firmwareComponents(features);
 		assert.ok(component.sources.includes('uvm_network.c'));
 		assert.ok(component.requires.includes('esp_http_server'));
@@ -157,8 +157,10 @@ test('manifest feature reports cannot disable dependencies required by the packa
 test('legacy feature manifests remain valid while incomplete driver declarations are rejected', () => {
 	const description = { application: { display: { driver: 'st7789' }, touch: null } };
 	const expected = firmwareFeatures(description);
-	const { displayDriver, touchDriver, ...five } = expected;
+	const { peripheralDrivers, ...seven } = expected;
+	const { displayDriver, touchDriver, ...five } = seven;
 	const { filesystem, filesystemDrivers, ...three } = five;
+	assert.deepEqual(validateFirmwareFeatures(seven, description), expected);
 	assert.deepEqual(validateFirmwareFeatures(five, description), expected);
 	assert.deepEqual(validateFirmwareFeatures(three, description), expected);
 	for (const partial of [{ ...five, displayDriver }, { ...three, displayDriver, touchDriver },
@@ -166,7 +168,7 @@ test('legacy feature manifests remain valid while incomplete driver declarations
 		assert.throws(() => validateFirmwareFeatures(partial, description), /disagree/);
 	}
 	const fsDescription = { ...description, nativeImports: [{ name: 'silicts.fs.readFile' }] };
-	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, ...oldFilesystem } = firmwareFeatures(fsDescription);
+	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, peripheralDrivers: unusedPeripherals, ...oldFilesystem } = firmwareFeatures(fsDescription);
 	assert.deepEqual(validateFirmwareFeatures(oldFilesystem, fsDescription), firmwareFeatures(fsDescription));
 	assert.throws(() => validateFirmwareFeatures(three, fsDescription), /disagree/);
 });

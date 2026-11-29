@@ -52,6 +52,10 @@
 
 		"build:desktop": "npm run silicts:build -- examples/desktop/main.ts --target desktop -o out/desktop.uvm",
 
+		"build:encoder:package": "npm run silicts:build -- examples/encoder/main.ts --target uvm-esp32s3-reference -o out/encoder.uvm",
+		"build:encoder": "npm run build:encoder:package && npm run silicts:firmware -- out/encoder.uvm -o out/encoder-device",
+		"sim:encoder": "npm run build:encoder:package && npm run silicts:run -- out/encoder.uvm --gui",
+
 		"build:exceptions": "npm run silicts:build -- examples/exceptions/main.tsx --target desktop -o out/exceptions.uvm",
 
 		"build:firmware": "npm run silicts:build -- examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/firmware.uvm && npm run silicts:firmware -- out/firmware.uvm -o out/firmware-device",

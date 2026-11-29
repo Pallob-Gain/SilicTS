@@ -5,10 +5,14 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 pub const MAX_GPIO_EVENTS: usize = 64;
+// Leave two hardware-counter windows before i32 overflow for the driver's
+// accumulator/watchpoint stop path. Counts are x4 edges, not whole cycles.
+pub const ENCODER_COUNT_LIMIT: i32 = 2_147_418_112;
 #[derive(Clone, Debug)]
 pub struct Peripheral {
     pub kind: u8,
     pub pin: usize,
+    pub pin_b: Option<usize>,
     pub channel: u8,
     pub frequency: usize,
     pub resolution: u8,
@@ -30,7 +34,7 @@ pub struct GpioEvent {
     pub timestamp_us: u64,
 }
 
-pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware) -> Result<()> {
+pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware, version: usize) -> Result<()> {
     for _ in 0..reader.count(32, "peripheral resources")? {
         hardware.peripherals.push(Peripheral {
             kind: reader.u8()?,
@@ -41,6 +45,11 @@ pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware) -> Result<(
             initial_duty: f64::from_le_bytes(reader.bytes(8)?.try_into().unwrap()),
             filter_ns: reader.u32()?,
             attenuation: reader.u8()?,
+            pin_b: if version >= 22 {
+                Some(reader.u16()?).filter(|pin| *pin != 65535)
+            } else {
+                None
+            },
         });
     }
     for _ in 0..reader.count(64, "GPIO interrupt callbacks")? {
@@ -55,6 +64,7 @@ pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware) -> Result<(
 }
 pub(super) fn validate(hardware: &Hardware, functions: usize) -> Result<()> {
     let mut resources = BTreeSet::new();
+    let mut generators = 0;
     for p in &hardware.peripherals {
         if !p.initial_duty.is_finite() || !(0.0..=1.0).contains(&p.initial_duty) {
             return Err("invalid peripheral duty".into());
@@ -102,16 +112,46 @@ pub(super) fn validate(hardware: &Hardware, functions: usize) -> Result<()> {
                     && p.attenuation == 0
                     && p.initial_duty == 0.0
             }
+            5 => {
+                p.channel < 4
+                    && p.frequency == 0
+                    && p.resolution == 4
+                    && p.filter_ns <= 10_000
+                    && p.attenuation == 0
+                    && p.initial_duty == 0.0
+            }
+            6 => {
+                p.channel < 3
+                    && (10..=25_000).contains(&p.frequency)
+                    && 250_000 % p.frequency == 0
+                    && p.resolution == 0
+                    && p.filter_ns == 0
+                    && p.attenuation == 0
+                    && p.initial_duty == 0.0
+            }
             _ => false,
         };
-        if !valid {
+        if !valid || (p.kind >= 5) != p.pin_b.is_some() || p.pin_b == Some(p.pin) {
             return Err(format!(
                 "invalid peripheral resource configuration for kind {}",
                 p.kind
             ));
         }
-        if p.kind != 0 && !resources.insert((p.kind, p.channel)) {
+        let controller = match p.kind {
+            5 => 2,
+            6 => 4,
+            other => other,
+        };
+        if p.kind != 0 && !resources.insert((controller, p.channel)) {
             return Err("duplicate peripheral controller/channel".into());
+        }
+        if p.kind == 6 {
+            generators += 1;
+            if generators > 1 || !resources.insert((controller, p.channel + 1)) {
+                return Err(
+                    "encoder generator requires an exclusive RMT pair and sync manager".into(),
+                );
+            }
         }
     }
     let mut inputs = BTreeSet::new();
@@ -131,7 +171,15 @@ pub(super) fn validate(hardware: &Hardware, functions: usize) -> Result<()> {
     Ok(())
 }
 pub(super) fn kind_name(kind: u8) -> &'static str {
-    ["adc", "ledc", "pcnt", "mcpwm", "rmt"][kind as usize]
+    [
+        "adc",
+        "ledc",
+        "pcnt",
+        "mcpwm",
+        "rmt",
+        "encoder",
+        "encoder-generator",
+    ][kind as usize]
 }
 pub(super) fn configuration_json(hardware: &Hardware, output: &mut String) {
     if !hardware.peripherals.is_empty() {
@@ -140,7 +188,11 @@ pub(super) fn configuration_json(hardware: &Hardware, output: &mut String) {
             if id > 0 {
                 output.push(',');
             }
-            let _ = write!(output, "{{\"id\":{id},\"kind\":\"{}\",\"pin\":{},\"channel\":{},\"frequency\":{},\"resolution\":{},\"initialDuty\":{},\"filterNs\":{},\"attenuation\":{}}}",kind_name(p.kind),p.pin,p.channel,p.frequency,p.resolution,p.initial_duty,p.filter_ns,p.attenuation);
+            let _ = write!(output, "{{\"id\":{id},\"kind\":\"{}\",\"pin\":{},\"channel\":{},\"frequency\":{},\"resolution\":{},\"initialDuty\":{},\"filterNs\":{},\"attenuation\":{}",kind_name(p.kind),p.pin,p.channel,p.frequency,p.resolution,p.initial_duty,p.filter_ns,p.attenuation);
+            if let Some(pin) = p.pin_b {
+                let _ = write!(output, ",\"pinB\":{pin}");
+            }
+            output.push('}');
         }
         output.push(']');
     }
@@ -182,6 +234,11 @@ struct Status {
     transmissions: u64,
     symbols: usize,
     duration_us: f64,
+    running: bool,
+    direction: i32,
+    last_us: u64,
+    phase: u8,
+    overflow: bool,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -196,8 +253,79 @@ pub(super) struct State {
     wires: Vec<(usize, usize)>,
     levels: Vec<Option<bool>>,
     defer_next: bool,
+    encoder_notification_us: u64,
 }
 impl State {
+    // A complete positive cycle is 00 -> 10 -> 11 -> 01 -> 00.
+    // Aggregate edges instead of scheduling one host callback per pulse.
+    fn encoder_edges(&mut self, id: usize, edges: i64) {
+        let status = &mut self.status[id];
+        status.phase = (i64::from(status.phase) + edges.rem_euclid(4)).rem_euclid(4) as u8;
+        if status.overflow {
+            return;
+        }
+        let count = i64::from(status.count).saturating_add(edges);
+        let limit = i64::from(ENCODER_COUNT_LIMIT);
+        status.count = count.clamp(-limit, limit) as i32;
+        status.overflow = count <= -limit || count >= limit;
+    }
+    fn generator_edges(&mut self, id: usize, edges: i64) {
+        let output = &self.resources[id];
+        let a = output.pin;
+        let b = output.pin_b.unwrap();
+        self.status[id].phase =
+            (i64::from(self.status[id].phase) + edges.rem_euclid(4)).rem_euclid(4) as u8;
+        for target in 0..self.resources.len() {
+            let input = &self.resources[target];
+            if input.kind != 5 {
+                continue;
+            }
+            let ia = input.pin;
+            let ib = input.pin_b.unwrap();
+            let sign = if self.wires.contains(&(a, ia)) && self.wires.contains(&(b, ib)) {
+                1
+            } else if self.wires.contains(&(a, ib)) && self.wires.contains(&(b, ia)) {
+                -1
+            } else {
+                0
+            };
+            if sign != 0 {
+                self.encoder_edges(target, edges * sign);
+            }
+        }
+    }
+    fn advance_generators(&mut self, now_us: u64) -> bool {
+        let mut changed = false;
+        for id in 0..self.resources.len() {
+            if self.resources[id].kind != 6 || !self.status[id].running {
+                continue;
+            }
+            let quarter_us = 250_000 / self.resources[id].frequency as u64;
+            let edges = now_us.saturating_sub(self.status[id].last_us) / quarter_us;
+            if edges == 0 {
+                continue;
+            }
+            self.status[id].last_us += edges * quarter_us;
+            self.generator_edges(
+                id,
+                (edges.min(i64::MAX as u64) as i64) * i64::from(self.status[id].direction),
+            );
+            changed = true;
+        }
+        changed
+    }
+    fn generator_idle(&mut self, id: usize) {
+        // The physical stop disables A then B, each returning low. This can
+        // add edges or undo a partial edge; it never promises a whole cycle.
+        let edges = match self.status[id].phase {
+            1 => -1,
+            2 => 2,
+            3 => 1,
+            _ => 0,
+        };
+        self.generator_edges(id, edges);
+        self.status[id].running = false;
+    }
     pub fn configure(hardware: &Hardware) -> Self {
         Self {
             resources: hardware.peripherals.clone(),
@@ -300,6 +428,9 @@ impl State {
     pub fn pending(&self) -> bool {
         !self.queue.is_empty()
     }
+    pub fn running_generator(&self) -> bool {
+        self.status.iter().any(|status| status.running)
+    }
     pub fn json(&self, output: &mut String) {
         output.push_str(",\"peripherals\":[");
         for (id, (p, s)) in self.resources.iter().zip(&self.status).enumerate() {
@@ -312,6 +443,9 @@ impl State {
                 kind_name(p.kind),
                 p.pin
             );
+            if let Some(pin) = p.pin_b {
+                let _ = write!(output, ",\"pinB\":{pin}");
+            }
             match p.kind {
                 0 => {
                     let _ = write!(output, ",\"raw\":{}", s.raw);
@@ -319,8 +453,11 @@ impl State {
                 1 | 3 => {
                     let _ = write!(output, ",\"duty\":{}", s.duty);
                 }
-                2 => {
+                2 | 5 => {
                     let _ = write!(output, ",\"count\":{}", s.count);
+                    if p.kind == 5 {
+                        let _ = write!(output, ",\"overflow\":{}", s.overflow);
+                    }
                 }
                 4 => {
                     let _ = write!(
@@ -328,6 +465,10 @@ impl State {
                         ",\"transmissions\":{},\"symbolCount\":{},\"durationUs\":{}",
                         s.transmissions, s.symbols, s.duration_us
                     );
+                }
+                6 => {
+                    let _ = write!(output, ",\"running\":{},\"direction\":{},\"frequency\":{},\"transmissions\":{},\"durationUs\":{}",
+                        s.running, s.direction, p.frequency, s.transmissions, s.duration_us);
                 }
                 _ => {}
             }
@@ -354,6 +495,9 @@ pub(super) enum Operation {
     PcntClear,
     RmtTransmit,
     EventLevel,
+    EncoderGenerate,
+    EncoderStart,
+    EncoderStop,
 }
 impl Operation {
     pub fn name(self) -> &'static str {
@@ -366,12 +510,16 @@ impl Operation {
             Self::PcntClear => "uvm.pcnt.clear",
             Self::RmtTransmit => "uvm.rmt.transmit",
             Self::EventLevel => "uvm.gpio.eventLevel",
+            Self::EncoderGenerate => "uvm.encoder.generate",
+            Self::EncoderStart => "uvm.encoder.start",
+            Self::EncoderStop => "uvm.encoder.stop",
         }
     }
     pub fn arity(self) -> usize {
         match self {
             Self::EventLevel => 0,
-            Self::PwmSet | Self::RmtTransmit => 2,
+            Self::EncoderGenerate => 3,
+            Self::PwmSet | Self::RmtTransmit | Self::EncoderStart => 2,
             _ => 1,
         }
     }
@@ -388,6 +536,9 @@ impl Operation {
             Self::PcntClear,
             Self::RmtTransmit,
             Self::EventLevel,
+            Self::EncoderGenerate,
+            Self::EncoderStart,
+            Self::EncoderStop,
         ]
         .into_iter()
         .find(|op| op.name() == name)
@@ -417,11 +568,20 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
     let kinds: &[u8] = match op {
         Operation::AdcRead => &[0],
         Operation::PwmSet | Operation::PwmRead => &[1, 3],
-        Operation::PcntRead | Operation::PcntClear => &[2],
+        Operation::PcntRead | Operation::PcntClear => &[2, 5],
         Operation::RmtTransmit => &[4],
+        Operation::EncoderGenerate | Operation::EncoderStart | Operation::EncoderStop => &[6],
         _ => unreachable!(),
     };
     let id = native.peripherals.index(args[0], kinds)?;
+    let now = if native.platform.is_none() {
+        native.monotonic_us()? as u64
+    } else {
+        0
+    };
+    if native.platform.is_none() {
+        native.peripherals.advance_generators(now);
+    }
     match op {
         Operation::AdcRead => {
             if let Some(platform) = &native.platform {
@@ -447,7 +607,19 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
         Operation::PwmRead => Ok(Value::Number(native.peripherals.status[id].duty)),
         Operation::PcntRead => {
             if let Some(platform) = &native.platform {
-                native.peripherals.status[id].count = platform.borrow_mut().pcnt_read(id as u16)?;
+                let count = platform.borrow_mut().pcnt_read(id as u16)?;
+                let valid = if native.peripherals.resources[id].kind == 5 {
+                    count > -ENCODER_COUNT_LIMIT && count < ENCODER_COUNT_LIMIT
+                } else {
+                    (0..32767).contains(&count)
+                };
+                if !valid {
+                    return Err("platform pulse counter exceeded its supported range".into());
+                }
+                native.peripherals.status[id].count = count;
+            }
+            if native.peripherals.status[id].overflow {
+                return Err("encoder reached the signed PCNT limit; clear before reuse".into());
             }
             Ok(Value::Number(native.peripherals.status[id].count.into()))
         }
@@ -456,6 +628,65 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
                 platform.borrow_mut().pcnt_clear(id as u16)?;
             }
             native.peripherals.status[id].count = 0;
+            native.peripherals.status[id].overflow = false;
+            Ok(Value::Null)
+        }
+        Operation::EncoderStart | Operation::EncoderGenerate => {
+            if native.peripherals.status[id].running {
+                return Err("encoder generator is running; stop it first".into());
+            }
+            let direction = args[if op == Operation::EncoderGenerate {
+                2
+            } else {
+                1
+            }]
+            .number()?;
+            if direction != 1.0 && direction != -1.0 {
+                return Err("encoder direction must be 1 or -1".into());
+            }
+            let frequency = native.peripherals.resources[id].frequency;
+            if op == Operation::EncoderGenerate {
+                let cycles = args[1].number()?;
+                if !cycles.is_finite()
+                    || cycles.fract() != 0.0
+                    || !(1.0..=1023.0).contains(&cycles)
+                    || cycles > frequency as f64
+                {
+                    return Err(
+                        "encoder burst requires 1..1023 whole cycles and at most one second".into(),
+                    );
+                }
+                if let Some(platform) = &native.platform {
+                    platform.borrow_mut().encoder_generate(
+                        id as u16,
+                        cycles as u32,
+                        direction as i32,
+                    )?;
+                } else {
+                    native
+                        .peripherals
+                        .generator_edges(id, cycles as i64 * 4 * direction as i64);
+                }
+                let status = &mut native.peripherals.status[id];
+                status.transmissions = status.transmissions.saturating_add(1);
+                status.duration_us = cycles * 1_000_000.0 / frequency as f64;
+            } else {
+                if let Some(platform) = &native.platform {
+                    platform
+                        .borrow_mut()
+                        .encoder_start(id as u16, direction as i32)?;
+                }
+                native.peripherals.status[id].running = true;
+                native.peripherals.status[id].last_us = now;
+            }
+            native.peripherals.status[id].direction = direction as i32;
+            Ok(Value::Null)
+        }
+        Operation::EncoderStop => {
+            if let Some(platform) = &native.platform {
+                platform.borrow_mut().encoder_stop(id as u16)?;
+            }
+            native.peripherals.generator_idle(id);
             Ok(Value::Null)
         }
         Operation::RmtTransmit => {
@@ -547,6 +778,47 @@ fn validate_rmt(bytes: &[u8]) -> Result<(u64, Vec<(bool, u32)>)> {
 }
 
 impl Runtime {
+    pub(super) fn poll_encoders(&mut self) -> bool {
+        if self.disposed || self.faulted || self.native.platform.is_some() {
+            return false;
+        }
+        match self.native.monotonic_us() {
+            Ok(now) => {
+                let now = now as u64;
+                let state = &mut self.native.peripherals;
+                let changed = state.advance_generators(now);
+                // Counts are updated on every owner turn; inspector snapshots
+                // are bounded to 50 Hz instead of one output per pulse.
+                if changed && now.saturating_sub(state.encoder_notification_us) >= 20_000 {
+                    state.encoder_notification_us = now;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+    pub(super) fn encoder_input(&mut self, pin: usize, edges: i32) -> Result<()> {
+        if self.platform.is_some() {
+            return Err("physical encoders must be driven by connected hardware".into());
+        }
+        if self.disposed || self.faulted {
+            return Err("application is inactive; reset required".into());
+        }
+        if edges == 0 || !(-10000..=10000).contains(&edges) {
+            return Err("encoder injection requires -10000..-1 or 1..10000 signed x4 edges".into());
+        }
+        self.poll_encoders();
+        let state = &mut self.native.peripherals;
+        let id = state
+            .resources
+            .iter()
+            .position(|p| p.kind == 5 && p.pin == pin)
+            .ok_or("pin is not a declared encoder A input")?;
+        state.encoder_edges(id, i64::from(edges));
+        Ok(())
+    }
     pub(super) fn poll_gpio(&mut self) -> bool {
         let physical = if let Some(platform) = &self.native.platform {
             platform.borrow_mut().poll_gpio_events()
@@ -613,6 +885,7 @@ impl Runtime {
         if self.disposed || self.faulted {
             return Err("application is inactive; reset required".into());
         }
+        self.poll_encoders();
         let state = &mut self.native.peripherals;
         match (verb, value) {
             ("adc", Some(raw)) if raw <= 4095 => {
@@ -641,18 +914,58 @@ impl Runtime {
                 }
             }
             ("wire", Some(input)) => {
-                if !state.resources.iter().any(|p| p.kind == 4 && p.pin == pin)
-                    || !state
+                let pulse = state.resources.iter().any(|p| p.kind == 4 && p.pin == pin)
+                    && state
                         .resources
                         .iter()
-                        .any(|p| p.kind == 2 && p.pin == input)
-                {
+                        .any(|p| p.kind == 2 && p.pin == input);
+                let quadrature = state
+                    .resources
+                    .iter()
+                    .any(|p| p.kind == 6 && (p.pin == pin || p.pin_b == Some(pin)))
+                    && state
+                        .resources
+                        .iter()
+                        .any(|p| p.kind == 5 && (p.pin == input || p.pin_b == Some(input)));
+                if !pulse && !quadrature {
                     return Err(
-                        "simulation wires require declared RMT output and PCNT input".into(),
+                        "simulation wires require matching RMT/PCNT or encoder output/input pins"
+                            .into(),
                     );
                 }
-                state.wires.retain(|(output, _)| *output != pin);
+                state
+                    .wires
+                    .retain(|(output, destination)| *output != pin && *destination != input);
                 state.wires.push((pin, input));
+            }
+            ("encoder-wire", Some(input)) => {
+                let b = state
+                    .resources
+                    .iter()
+                    .find(|p| p.kind == 6 && p.pin == pin)
+                    .and_then(|p| p.pin_b)
+                    .ok_or("pin is not an encoder generator A output")?;
+                let ib = state
+                    .resources
+                    .iter()
+                    .find(|p| p.kind == 5 && p.pin == input)
+                    .and_then(|p| p.pin_b)
+                    .ok_or("pin is not an encoder A input")?;
+                state.wires.retain(|(output, destination)| {
+                    *output != pin && *output != b && *destination != input && *destination != ib
+                });
+                state.wires.extend([(pin, input), (b, ib)]);
+            }
+            ("encoder-unwire", None) => {
+                let b = state
+                    .resources
+                    .iter()
+                    .find(|p| p.kind == 6 && p.pin == pin)
+                    .and_then(|p| p.pin_b)
+                    .ok_or("pin is not an encoder generator A output")?;
+                state
+                    .wires
+                    .retain(|(output, _)| *output != pin && *output != b);
             }
             ("unwire", None) => state.wires.retain(|(output, _)| *output != pin),
             _ => return Err("invalid peripheral command value".into()),
@@ -694,6 +1007,7 @@ mod tests {
                 Peripheral {
                     kind: 0,
                     pin: 1,
+                    pin_b: None,
                     channel: 0,
                     frequency: 0,
                     resolution: 12,
@@ -704,6 +1018,7 @@ mod tests {
                 Peripheral {
                     kind: 1,
                     pin: 4,
+                    pin_b: None,
                     channel: 0,
                     frequency: 1000,
                     resolution: 10,
@@ -714,6 +1029,7 @@ mod tests {
                 Peripheral {
                     kind: 2,
                     pin: 15,
+                    pin_b: None,
                     channel: 0,
                     frequency: 0,
                     resolution: 1,
@@ -724,6 +1040,7 @@ mod tests {
                 Peripheral {
                     kind: 3,
                     pin: 8,
+                    pin_b: None,
                     channel: 0,
                     frequency: 20000,
                     resolution: 0,
@@ -734,6 +1051,7 @@ mod tests {
                 Peripheral {
                     kind: 4,
                     pin: 16,
+                    pin_b: None,
                     channel: 0,
                     frequency: 1000000,
                     resolution: 0,
@@ -790,6 +1108,297 @@ mod tests {
             })
             .collect::<Vec<_>>();
         Value::Buffer(bytes.into())
+    }
+    fn encoder_hardware() -> Hardware {
+        let mut hw = hardware();
+        hw.peripherals[2].kind = 5;
+        hw.peripherals[2].pin_b = Some(17);
+        hw.peripherals[2].resolution = 4;
+        hw.peripherals[4].kind = 6;
+        hw.peripherals[4].pin_b = Some(18);
+        hw.peripherals[4].frequency = 1000;
+        hw
+    }
+    #[test]
+    fn encoder_descriptor_claims_both_pins_and_shared_controllers() {
+        let good = encoder_hardware();
+        good.validate(0, 2).unwrap();
+        let mut bad = good.clone();
+        bad.peripherals[2].pin_b = Some(4);
+        assert!(bad.validate(0, 2).is_err());
+        let mut bad = good.clone();
+        bad.peripherals[2].pin_b = None;
+        assert!(bad.validate(0, 2).is_err());
+        let mut bad = good.clone();
+        bad.peripherals.push(Peripheral {
+            pin: 20,
+            channel: 1,
+            ..hardware().peripherals[4].clone()
+        });
+        assert!(
+            bad.validate(0, 2).is_err(),
+            "second RMT pair slot is reserved"
+        );
+        let mut bad = good.clone();
+        bad.peripherals.push(Peripheral {
+            pin: 20,
+            ..hardware().peripherals[2].clone()
+        });
+        assert!(
+            bad.validate(0, 2).is_err(),
+            "ordinary PCNT shares the encoder unit pool"
+        );
+        let mut bad = good;
+        bad.peripherals[4].frequency = 1234;
+        assert!(bad.validate(0, 2).is_err());
+    }
+    #[test]
+    fn encoder_loopback_counts_signed_x4_edges_and_swapped_phases() {
+        let mut state = State::configure(&encoder_hardware());
+        state.wires = vec![(16, 15), (18, 17)];
+        state.generator_edges(4, 40);
+        assert_eq!(state.status[2].count, 40);
+        state.generator_edges(4, -12);
+        assert_eq!(state.status[2].count, 28);
+        state.wires = vec![(16, 17), (18, 15)];
+        state.generator_edges(4, 8);
+        assert_eq!(state.status[2].count, 20);
+        state.wires.pop();
+        state.generator_edges(4, 8);
+        assert_eq!(
+            state.status[2].count, 20,
+            "paired loopback requires both phases"
+        );
+    }
+    #[test]
+    fn continuous_encoder_uses_elapsed_time_and_preserves_fractional_quarters() {
+        let mut state = State::configure(&encoder_hardware());
+        state.wires = vec![(16, 15), (18, 17)];
+        state.status[4].running = true;
+        state.status[4].direction = 1;
+        assert!(state.advance_generators(375));
+        assert_eq!(state.status[2].count, 1);
+        assert!(state.advance_generators(500));
+        assert_eq!(state.status[2].count, 2);
+        assert!(!state.advance_generators(501));
+        state.status[4].running = false;
+        assert!(!state.advance_generators(2000));
+        assert_eq!(state.status[2].count, 2);
+    }
+    #[test]
+    fn encoder_stop_returns_both_phases_low_before_restart() {
+        for phase in 0..4 {
+            let mut state = State::configure(&encoder_hardware());
+            state.wires = vec![(16, 15), (18, 17)];
+            state.generator_edges(4, phase);
+            state.status[4].running = true;
+            state.generator_idle(4);
+            assert_eq!(state.status[4].phase, 0);
+            assert!(!state.status[4].running);
+            assert_eq!(state.status[2].count, if phase < 2 { 0 } else { 4 });
+            let previous = state.status[2].count;
+            state.generator_idle(4);
+            assert_eq!(state.status[2].count, previous, "stop is idempotent");
+            state.generator_edges(4, -4);
+            assert_eq!(
+                state.status[2].count,
+                previous - 4,
+                "reversed restart begins at 00"
+            );
+        }
+    }
+    #[test]
+    fn encoder_accumulator_has_symmetric_bounds_without_wrapping() {
+        let mut state = State::configure(&encoder_hardware());
+        state.encoder_edges(2, 100_000);
+        state.encoder_edges(2, -200_000);
+        assert_eq!(state.status[2].count, -100_000);
+        state.encoder_edges(2, -i64::from(ENCODER_COUNT_LIMIT));
+        assert_eq!(state.status[2].count, -ENCODER_COUNT_LIMIT);
+        assert!(state.status[2].overflow);
+        state.encoder_edges(2, 1000);
+        assert_eq!(
+            state.status[2].count, -ENCODER_COUNT_LIMIT,
+            "stopped at overflow until clear"
+        );
+    }
+    #[test]
+    fn encoder_native_boundaries_clear_and_reset_invalidate_handles() {
+        let mut package = application();
+        package.hardware = Some(encoder_hardware());
+        let mut runtime = Runtime::new(package, 1000).unwrap();
+        assert!(!runtime
+            .command("encoder-wire 16 15")
+            .unwrap()
+            .contains("\"error\""));
+        let generator = handle(&mut runtime.native, 4);
+        let counter = handle(&mut runtime.native, 2);
+        invoke(
+            Operation::EncoderGenerate,
+            &[&generator, &Value::Number(10.0), &Value::Number(-1.0)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        assert_eq!(
+            invoke(Operation::PcntRead, &[&counter], &mut runtime.native).unwrap(),
+            Value::Number(-40.0)
+        );
+        invoke(Operation::PcntClear, &[&counter], &mut runtime.native).unwrap();
+        for cycles in [0.0, -1.0, 1.5, 1001.0, 1024.0, f64::INFINITY, f64::NAN] {
+            assert!(invoke(
+                Operation::EncoderGenerate,
+                &[&generator, &Value::Number(cycles), &Value::Number(1.0)],
+                &mut runtime.native
+            )
+            .is_err());
+        }
+        for direction in [0.0, 2.0, f64::NAN] {
+            assert!(invoke(
+                Operation::EncoderStart,
+                &[&generator, &Value::Number(direction)],
+                &mut runtime.native
+            )
+            .is_err());
+        }
+        invoke(
+            Operation::EncoderStart,
+            &[&generator, &Value::Number(1.0)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        assert!(runtime.has_pending_events());
+        assert!(invoke(
+            Operation::EncoderStart,
+            &[&generator, &Value::Number(-1.0)],
+            &mut runtime.native
+        )
+        .is_err());
+        assert!(invoke(
+            Operation::EncoderGenerate,
+            &[&generator, &Value::Number(1.0), &Value::Number(1.0)],
+            &mut runtime.native
+        )
+        .is_err());
+        invoke(Operation::EncoderStop, &[&generator], &mut runtime.native).unwrap();
+        invoke(Operation::EncoderStop, &[&generator], &mut runtime.native).unwrap();
+        assert!(!runtime.has_pending_events());
+        runtime
+            .native
+            .peripherals
+            .encoder_edges(2, i64::from(ENCODER_COUNT_LIMIT));
+        assert!(invoke(Operation::PcntRead, &[&counter], &mut runtime.native).is_err());
+        invoke(Operation::PcntClear, &[&counter], &mut runtime.native).unwrap();
+        assert_eq!(
+            invoke(Operation::PcntRead, &[&counter], &mut runtime.native).unwrap(),
+            Value::Number(0.0)
+        );
+        runtime.command("reset");
+        assert!(runtime.native.peripherals.wires.is_empty());
+        assert!(invoke(
+            Operation::EncoderStart,
+            &[&generator, &Value::Number(1.0)],
+            &mut runtime.native
+        )
+        .is_err());
+        runtime.command("dispose");
+        assert!(runtime.native.peripherals.resources.is_empty());
+    }
+    #[test]
+    fn encoder_native_dispatch_keeps_driver_state_on_failed_start() {
+        use std::cell::RefCell;
+        struct Device(Rc<RefCell<Vec<String>>>);
+        impl crate::platform::PlatformHardware for Device {
+            fn configure(&mut self, _: &Hardware) -> Result<()> {
+                Ok(())
+            }
+            fn gpio_read(&mut self, _: u16) -> Result<bool> {
+                Ok(true)
+            }
+            fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn encoder_generate(&mut self, id: u16, cycles: u32, direction: i32) -> Result<()> {
+                self.0
+                    .borrow_mut()
+                    .push(format!("generate:{id}:{cycles}:{direction}"));
+                Ok(())
+            }
+            fn encoder_start(&mut self, id: u16, direction: i32) -> Result<()> {
+                self.0.borrow_mut().push(format!("start:{id}:{direction}"));
+                if direction < 0 {
+                    Err("driver start failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn encoder_stop(&mut self, id: u16) -> Result<()> {
+                self.0.borrow_mut().push(format!("stop:{id}"));
+                Ok(())
+            }
+            fn pcnt_read(&mut self, id: u16) -> Result<i32> {
+                self.0.borrow_mut().push(format!("read:{id}"));
+                Ok(-50_000)
+            }
+            fn pcnt_clear(&mut self, id: u16) -> Result<()> {
+                self.0.borrow_mut().push(format!("clear:{id}"));
+                Ok(())
+            }
+            fn shutdown(&mut self) {
+                self.0.borrow_mut().push("shutdown".into());
+            }
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut package = application();
+        package.hardware = Some(encoder_hardware());
+        let mut runtime =
+            Runtime::new_platform(package, 1000, None, Box::new(Device(observed.clone()))).unwrap();
+        let generator = handle(&mut runtime.native, 4);
+        let counter = handle(&mut runtime.native, 2);
+        invoke(
+            Operation::EncoderGenerate,
+            &[&generator, &Value::Number(5.0), &Value::Number(-1.0)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        assert!(invoke(
+            Operation::EncoderStart,
+            &[&generator, &Value::Number(-1.0)],
+            &mut runtime.native
+        )
+        .is_err());
+        assert!(!runtime.native.peripherals.status[4].running);
+        invoke(
+            Operation::EncoderStart,
+            &[&generator, &Value::Number(1.0)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        invoke(Operation::EncoderStop, &[&generator], &mut runtime.native).unwrap();
+        assert_eq!(
+            invoke(Operation::PcntRead, &[&counter], &mut runtime.native).unwrap(),
+            Value::Number(-50_000.0)
+        );
+        invoke(Operation::PcntClear, &[&counter], &mut runtime.native).unwrap();
+        assert!(runtime
+            .command("encoder 15 4")
+            .unwrap()
+            .contains("physical encoders"));
+        assert_eq!(
+            &observed.borrow()[..],
+            [
+                "generate:4:5:-1",
+                "start:4:-1",
+                "start:4:1",
+                "stop:4",
+                "read:2",
+                "clear:2"
+            ]
+        );
+        runtime.command("reset");
+        assert!(observed.borrow().iter().any(|s| s == "shutdown"));
     }
     #[test]
     fn descriptor_validation_rejects_conflicts_and_unsupported_channels() {
@@ -1102,6 +1711,11 @@ mod tests {
         let mut changed = application();
         changed.hardware.as_mut().unwrap().peripherals[1].frequency = 2000;
         assert_ne!(original, changed.aot_ir().fingerprint);
+        let mut encoder = application();
+        encoder.hardware = Some(encoder_hardware());
+        let before = encoder.aot_ir().fingerprint;
+        encoder.hardware.as_mut().unwrap().peripherals[2].pin_b = Some(19);
+        assert_ne!(before, encoder.aot_ir().fingerprint);
         let mut changed = application();
         changed.hardware.as_mut().unwrap().interrupts[0].edge = 1;
         assert_ne!(original, changed.aot_ir().fingerprint);

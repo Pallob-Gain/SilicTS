@@ -17,6 +17,8 @@ pub(super) struct Panel {
     adc: Option<(gtk::SpinButton, gtk::Button)>,
     counter: Option<(gtk::SpinButton, gtk::Button)>,
     connect: Option<gtk::Button>,
+    encoder: Option<(gtk::SpinButton, gtk::Button)>,
+    encoder_connect: Option<gtk::Button>,
 }
 
 impl Panel {
@@ -29,6 +31,8 @@ impl Panel {
             adc: None,
             counter: None,
             connect: None,
+            encoder: None,
+            encoder_connect: None,
         };
         let declarations = application["peripherals"]
             .as_array()
@@ -43,10 +47,17 @@ impl Panel {
                 "mcpwm" => "Motor PWM output",
                 "pcnt" => "Pulse counter",
                 "rmt" => "RMT pulse output",
+                "encoder" => "PCNT quadrature encoder",
+                "encoder-generator" => "RMT quadrature generator",
                 _ => "Peripheral",
             };
             let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
             group.append(&label(&format!("GPIO {pin} — {title}")));
+            if let Some(pin_b) = declaration["pinB"].as_u64() {
+                group.append(&label(&format!(
+                    "Phase A: GPIO {pin} / Phase B: GPIO {pin_b}"
+                )));
+            }
             let status = label("Waiting for application");
             status.set_wrap(true);
             status.add_css_class("monospace");
@@ -54,16 +65,25 @@ impl Panel {
             let mut controls = Vec::new();
             let mut duty = None;
             match kind.as_str() {
-                "adc" | "pcnt" => {
+                "adc" | "pcnt" | "encoder" => {
                     let adc = kind == "adc";
+                    let encoder = kind == "encoder";
                     let input = gtk::SpinButton::with_range(
-                        if adc { 0.0 } else { 1.0 },
+                        if encoder {
+                            -10000.0
+                        } else if adc {
+                            0.0
+                        } else {
+                            1.0
+                        },
                         if adc { 4095.0 } else { 10000.0 },
                         1.0,
                     );
                     input.set_value(if adc { 0.0 } else { 8.0 });
                     let apply = gtk::Button::with_label(if adc {
                         "Apply ADC input"
+                    } else if encoder {
+                        "Inject signed x4 edges"
                     } else {
                         "Inject rising pulses"
                     });
@@ -72,7 +92,13 @@ impl Panel {
                         if state.healthy() {
                             state.submit(&format!(
                                 "{} {pin} {}",
-                                if adc { "adc" } else { "pcnt" },
+                                if adc {
+                                    "adc"
+                                } else if encoder {
+                                    "encoder"
+                                } else {
+                                    "pcnt"
+                                },
                                 field.value_as_int()
                             ));
                         }
@@ -83,14 +109,19 @@ impl Panel {
                     group.append(&actions);
                     group.append(&note(if adc {
                         "Raw 12-bit sample (0–4095); read by the application."
+                    } else if encoder {
+                        "Four edges per cycle. Positive means A leads B; negative reverses direction."
                     } else {
                         "Adds edges to the simulated counter. The application can clear it."
                     }));
                     if adc && panel.adc.is_none() {
                         panel.adc = Some((input.clone(), apply.clone()));
                     }
-                    if !adc && panel.counter.is_none() {
+                    if !adc && !encoder && panel.counter.is_none() {
                         panel.counter = Some((input.clone(), apply.clone()));
+                    }
+                    if encoder && panel.encoder.is_none() {
+                        panel.encoder = Some((input.clone(), apply.clone()));
                     }
                     controls.extend([input.upcast(), apply.upcast()]);
                 }
@@ -104,13 +135,22 @@ impl Panel {
                     )));
                     duty = Some(progress);
                 }
-                "rmt" => {
+                "rmt" | "encoder-generator" => {
+                    let encoder = kind == "encoder-generator";
                     group.append(&note(&format!(
-                        "{} ticks/second · finite pulse transmissions",
-                        declaration["frequency"].as_u64().unwrap_or(0)
+                        "{} {}",
+                        declaration["frequency"].as_u64().unwrap_or(0),
+                        if encoder {
+                            "cycles/second; application controls start, stop and bursts"
+                        } else {
+                            "ticks/second; finite pulse transmissions"
+                        }
                     )));
                     let targets = gtk::ComboBoxText::new();
-                    for input in declarations.iter().filter(|p| p["kind"] == "pcnt") {
+                    for input in declarations
+                        .iter()
+                        .filter(|p| p["kind"] == if encoder { "encoder" } else { "pcnt" })
+                    {
                         let target = input["pin"].as_u64().unwrap_or(0);
                         targets.append(Some(&target.to_string()), &format!("PCNT GPIO {target}"));
                     }
@@ -119,13 +159,19 @@ impl Panel {
                     let target = targets.clone();
                     button_action(&connect, model, move |state| {
                         if let Some(target) = target.active_id().filter(|_| state.healthy()) {
-                            state.submit(&format!("wire {pin} {target}"));
+                            state.submit(&format!(
+                                "{} {pin} {target}",
+                                if encoder { "encoder-wire" } else { "wire" }
+                            ));
                         }
                     });
                     let disconnect = gtk::Button::with_label("Disconnect");
                     button_action(&disconnect, model, move |state| {
                         if state.healthy() {
-                            state.submit(&format!("unwire {pin}"));
+                            state.submit(&format!(
+                                "{} {pin}",
+                                if encoder { "encoder-unwire" } else { "unwire" }
+                            ));
                         }
                     });
                     group.append(&targets);
@@ -133,9 +179,12 @@ impl Panel {
                     actions.append(&connect);
                     actions.append(&disconnect);
                     group.append(&actions);
-                    group.append(&note("Loopback connects this output to a declared pulse counter in simulation. On hardware, use a jumper wire."));
-                    if panel.connect.is_none() {
+                    group.append(&note(if encoder { "Paired loopback connects A to A and B to B. On hardware use two jumper wires. Counts model elapsed time, not electrical timing." } else { "Loopback connects this output to a declared pulse counter in simulation. On hardware, use a jumper wire." }));
+                    if !encoder && panel.connect.is_none() {
                         panel.connect = Some(connect.clone());
+                    }
+                    if encoder && panel.encoder_connect.is_none() {
+                        panel.encoder_connect = Some(connect.clone());
                     }
                     controls.extend([targets.upcast(), connect.upcast(), disconnect.upcast()]);
                 }
@@ -172,6 +221,45 @@ impl Panel {
                 match row.kind.as_str() {
                     "adc" => format!("Raw sample: {} / 4095", value["raw"]),
                     "pcnt" => format!("Count: {}", value["count"]),
+                    "encoder" => format!(
+                        "Signed x4 count: {}{}",
+                        value["count"],
+                        if value["overflow"] == true {
+                            " (limit reached)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    "encoder-generator" => {
+                        let wires = snapshot["wires"].as_array();
+                        let target = |pin| {
+                            wires
+                                .and_then(|entries| {
+                                    entries
+                                        .iter()
+                                        .find(|wire| wire["output"].as_u64() == Some(pin))
+                                })
+                                .and_then(|wire| wire["input"].as_u64())
+                        };
+                        let connections =
+                            match (target(row.pin), value["pinB"].as_u64().and_then(target)) {
+                                (Some(a), Some(b)) => {
+                                    format!("Loopback: A -> GPIO {a}, B -> GPIO {b}")
+                                }
+                                _ => "No paired simulated loopback".into(),
+                            };
+                        format!(
+                            "{} / {} cycles/s / direction {}\nCompleted bursts: {}\n{connections}",
+                            if value["running"] == true {
+                                "Running"
+                            } else {
+                                "Stopped"
+                            },
+                            value["frequency"],
+                            value["direction"],
+                            value["transmissions"]
+                        )
+                    }
                     "ledc" | "mcpwm" => format!(
                         "Requested duty: {:.2}%",
                         value["duty"].as_f64().unwrap_or(0.0) * 100.0
@@ -234,6 +322,25 @@ impl Panel {
                 .connect
                 .as_ref()
                 .ok_or("Missing RMT loopback control")?
+                .emit_clicked(),
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn encoder_smoke_action(&self, phase: usize) -> Result<(), String> {
+        match phase {
+            1 => {
+                let (input, apply) = self
+                    .encoder
+                    .as_ref()
+                    .ok_or("Missing encoder input control")?;
+                input.set_value(4.0);
+                apply.emit_clicked();
+            }
+            2 => self
+                .encoder_connect
+                .as_ref()
+                .ok_or("Missing paired encoder loopback control")?
                 .emit_clicked(),
             _ => {}
         }

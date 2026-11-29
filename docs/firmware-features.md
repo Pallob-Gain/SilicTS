@@ -6,7 +6,7 @@ features by itself. No additional command-line switches are needed.
 
 | Package uses | Firmware includes |
 | --- | --- |
-| No application display and no networking bindings | Runtime, console, system services and shared peripheral support; no LVGL or SilicTS networking adapter |
+| No application display and no networking bindings | Runtime, console, system services and selected peripherals; no LVGL or SilicTS networking adapter |
 | A display created for the application | LVGL renderer/fonts, selected controls, the selected panel driver and ESP-IDF LCD support |
 | Physical touch attached to the display | Selected touch adapter and its Rust setup/polling/cleanup; display-only builds omit them |
 | Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
@@ -125,11 +125,24 @@ uploader verify that resolved Kconfig enables PSRAM allocation. Otherwise IDF ca
 silently omit the settings when selecting minimal components, causing package
 loading to exhaust internal RAM before networking starts.
 
-GPIO, UART, SPI/I2C, ADC, LEDC, MCPWM, PCNT and RMT currently share the platform
-HAL. Unused resources are not initialized, but each peripheral family is not yet
-independently omitted from compilation. ESP-IDF also supplies shared system
-components and transitive dependencies. Linker section removal can reduce unused
-code, but should not be treated as proof that an entire driver was excluded.
+`features.peripheralDrivers` records the independently selected ADC, LEDC, MCPWM,
+PCNT, RMT and GPIO-interrupt adapters. PCNT encoders select PCNT; paired encoder
+generation selects RMT. Board defaults alone do not initialize these peripherals.
+LEDC is additionally selected for a linked brightness operation on the onboard
+display. Full-brightness startup uses GPIO and does not require LEDC.
+
+The builder guards the C implementations and requests their direct ESP-IDF
+components only when selected. Tiny unsupported-operation bridge stubs preserve
+the Rust platform ABI. Verification checks that unselected IDF peripheral factory
+symbols are absent from the final ELF. Native libraries retain their previous IDF
+header access and can independently link drivers; their presence exempts these
+absence checks. GPIO, UART and SPI/I2C remain shared base platform capabilities.
+
+ESP-IDF also supplies shared system components and transitive dependencies. Some
+SDK dependency archives may still compile even though their unused functions are
+discarded during final linking. Driver selection is verified in the linked
+firmware, not inferred from the build log alone. Old manifests remain accepted
+without retroactively requiring the new omissions.
 
 These rules apply to both LLVM AOT and interpreted firmware (`--mode vm`).
 Rebuilding the same output directory regenerates its configuration when selected

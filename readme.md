@@ -254,6 +254,8 @@ This example creates an output and an input, writes the output, and uses global 
 
 To keep a display-free application open in the hardware inspector, use `node tools/silicts.mjs run out/headless.uvm --gui`. This opens the diagnostic tabs and bottom Console pane without adding an application display. Input controls change virtual pin levels without rerunning startup; registered GPIO edge callbacks run on the runtime owner.
 
+For signed quadrature encoder reading and synchronized A/B signal generation, run `npm run sim:encoder`. The [encoder guide](docs/encoder-guide.md) explains PCNT counting, RMT finite/continuous output, explicit two-wire simulator loopback and firmware driver selection. Build the custom reference-board firmware with `npm run build:encoder`.
+
 For an interactive GPIO example:
 
 ```sh
@@ -263,7 +265,7 @@ node tools/silicts.mjs run out/peripherals.uvm
 
 In the GPIO tab, click GPIO6's input square to toggle its level and wait for runtime confirmation. You can also focus the square and press Space or Enter. Click **Read input and drive LED** in the application display. The compiled handler reads GPIO6, writes GPIO7, updates the sampled text and counter, and records a message in the bottom Console pane. GPIO7's output square is read-only because application code owns outputs.
 
-Pin squares show green `1` for High, slate blue `0` for Low, and a gray dash when unavailable; text labels also show the level. A click requests the opposite of the last confirmed input level, and the display changes only after acknowledgement. Wiring shows the declared SPI display and I2C bus; SPI/I2C transfers and ADC/PWM interaction are not implemented. See the [peripheral walkthrough](docs/application-guide.md#interact-with-peripherals) for lifecycle and console behavior.
+Pin squares show green `1` for High, slate blue `0` for Low, and a gray dash when unavailable; text labels also show the level. A click requests the opposite of the last confirmed input level, and the display changes only after acknowledgement. The peripheral inspector also supports simulated ADC/PCNT/encoder input, PWM status and explicit RMT loopback. See the [GPIO workbench](docs/gpios-guide.md) and [peripheral walkthrough](docs/application-guide.md#interact-with-peripherals) for lifecycle and console behavior.
 
 For reusable application helpers and the GPIO SDK:
 

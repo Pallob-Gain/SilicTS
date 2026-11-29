@@ -16,7 +16,7 @@ import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareFeatures } from './firmware-features.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
-import { validateFirmwareDriverSymbols } from './firmware-symbols.mjs';
+import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
 import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -110,6 +110,8 @@ export async function verifyFirmware(directory,tools) {
 	// contain unused implementations. Apply absence checks only to new plans.
 	const driverSymbols=Object.hasOwn(manifest.features??{},'displayDriver')
 		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries}):undefined;
+	const peripheralSymbols=Object.hasOwn(manifest.features??{},'peripheralDrivers')
+		?validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries}):undefined;
 	const widgetSymbols=guiWidgets!==undefined
 		?validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:manifest.nativeLibraries}):undefined;
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
@@ -125,7 +127,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,target:board.id,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,widgetSymbols,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,target:board.id,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {
