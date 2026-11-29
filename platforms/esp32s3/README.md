@@ -1,7 +1,7 @@
 # SilicTS ESP32-S3 host
 
 This platform links the portable Rust VM, optional LLVM application functions,
-the shared LVGL renderer, and real ESP-IDF GPIO/UART/ST7789/ILI9341 drivers. UVM12 adds
+the LVGL renderer when the application declares a display, and real ESP-IDF drivers. UVM12 adds
 GPIO edge events, ADC1 oneshot readings, LEDC PWM, single-output MCPWM, PCNT,
 and finite RMT pulse transmission. The custom
 N8R8 reference profile uses 8 MiB flash and 8 MiB octal PSRAM.
@@ -17,6 +17,14 @@ Xtensa toolchain, separately from host `cargo test --workspace`.
 See [the firmware guide](../../docs/firmware-guide.md) for setup, wiring,
 artifacts, flash resources, console commands, and native library integration.
 No device is flashed by the build. No project license has been selected.
+
+GUI and networking are independently selected from the verified package. Headless
+firmware omits the LVGL Rust dependency, native LVGL sources/fonts, panel and touch
+adapters, and direct `esp_lcd` dependency. Packages without network native imports
+omit the SilicTS network backend and its direct Wi-Fi/HTTP requirements. Native
+library recipes preserve any dependencies they require. The manifest records
+`features` and `platformComponents`; see [firmware feature selection](../../docs/firmware-features.md)
+for evidence and the current shared networking/peripheral groups.
 
 Display applications create an optional touch controller before the display:
 `const touch = createTouch({}); const display = createDisplay({ width: 320, height: 240, rotation: 90, touch });`
@@ -49,6 +57,9 @@ and a common ground. These pins and UART0 are reserved while this console is sel
 native USB connector. Both modes provide logs and the existing `snapshot`,
 `reset`, `dispose`, `click ID`, `change ID VALUE`, `touch X Y`, and `reboot` commands. They install
 only the selected console driver; console input is nonblocking and bounded.
+Physical serial diagnostic commands are limited to 1023 UTF-8 bytes per line.
+Native widget events bypass that console queue and use the widget payload limits;
+long text entered through the touch keyboard is not truncated to the console limit.
 
 `--console none` installs neither console driver and directs application stdio
 to ESP-IDF's null console; application commands are unavailable. This selection

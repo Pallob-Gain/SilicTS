@@ -14,6 +14,7 @@ import { mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildCo
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
+import { firmwareFeatures, firmwareComponents } from './firmware-features.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -83,7 +84,9 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,network,board,console,buildOptions,usbDfu) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu) {
+	const {gui,network}=features;
+	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu)});
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
@@ -106,16 +109,14 @@ async function generateProject(directory,tools,native,rustLibrary,object,network
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n`);
-	const lvgl=join(root,'.cache/vendor/lvgl');if(!existsSync(join(lvgl,'lvgl.h')))run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
-	const sources=[...['uvm_platform.c','uvm_peripherals.c','uvm_watchdog.c','uvm_console.c','uvm_usb_dfu.c','uvm_panel_ili9341.c','uvm_touch_ft6336.c'].map(file=>join(root,'platforms/esp32s3/main',file)),join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')),...native.sources];
-	if(native.needsArduino)sources.push(join(root,'platforms/esp32s3/main/arduino_init.cpp'));
-	if(network)sources.push(...['uvm_network.c','uvm_network_http.c','uvm_network_request.c'].map(file=>join(root,'platforms/esp32s3/main',file)));
-	const includes=[main,join(root,'platforms/esp32s3/main'),join(root,'platforms/lvgl/native'),lvgl,...native.includeDirectories];
+	const lvgl=join(root,'.cache/vendor/lvgl');
+	const sources=[...component.sources.map(file=>join(root,'platforms/esp32s3/main',file)),...native.sources];
+	if(gui)sources.push(join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')));
+	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories];
 	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(network)includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
-	const arduino=(native.needsArduino?'arduino-esp32 esp_netif ':'')+(usbDfu?'tinyusb usb ':'')+(network?'esp_wifi esp_netif esp_event nvs_flash esp_http_server http_parser lwip json':'');
-	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES driver esp_adc esp_driver_i2c esp_driver_ledc esp_driver_mcpwm esp_driver_pcnt esp_driver_rmt esp_lcd esp_partition esp_timer pthread vfs ${arduino})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE LV_CONF_INCLUDE_SIMPLE LV_KCONFIG_IGNORE ${native.needsArduino?'UVM_WITH_ARDUINO':''} ${native.defines.map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
+	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
 	if(native.sources.length)await appendFile(join(main,'CMakeLists.txt'),`# Upstream TFT busy-wait macros are intentionally followed by another statement.\nset_source_files_properties(${native.sources.map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-Wno-error=misleading-indentation")\n`);
 	if(usbDfu)await appendFile(join(main,'CMakeLists.txt'),`idf_component_get_property(silicts_tinyusb_lib tinyusb COMPONENT_LIB)\ntarget_include_directories(\${silicts_tinyusb_lib} PRIVATE ${quote(join(root,'platforms/esp32s3/main/usb-dfu'))})\n`);
 	if(native.needsArduino)await appendFile(join(main,'CMakeLists.txt'),`# Keep Arduino and native-library log macros on the selected ESP-IDF console.\nidf_component_get_property(silicts_arduino_lib arduino-esp32 COMPONENT_LIB)\ntarget_compile_definitions(\${silicts_arduino_lib} PUBLIC CORE_DEBUG_LEVEL=${CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel)} USE_ESP_IDF_LOG)\n`);
@@ -136,12 +137,6 @@ export async function buildFirmware(options) {
 	await lock.writeFile(String(process.pid));
 	const packaged=join(directory,'application.uvm');await writeFile(packaged,binary);
 	const tools=await ensureEspTools({setup:options.setup});
-	// Rust embeds the renderer's verified fonts; provision LVGL before compiling
-	// its external-native Rust wrapper, not only before the later CMake stage.
-	if(!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
-		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
-		run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
-	}
 	run('cargo',['build','--release','-p','uvm-aot']);
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 	const emitter=join(hostTarget,'release',`uvm-aot${suffix}`),projectRoot=resolve(options.projectRoot??process.cwd());
@@ -150,7 +145,13 @@ export async function buildFirmware(options) {
 	const board=firmwareBoard(description.application?.target),consoleConfig=firmwareConsole(consoleMode,board);
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
-	const network=(description.nativeImports??[]).some(binding=>/^silicts\.(wifi|net|tcp|http)\./.test(binding.name));
+	const features=firmwareFeatures(description),{gui,network}=features;
+	const {cargoFeatures}=firmwareComponents(features);
+	// Headless firmware does not depend on LVGL sources or its embedded fonts.
+	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
+		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
+		run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
+	}
 	const layout=firmwareFlashLayout(network?'network-4m':'reference-3m');
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
@@ -174,10 +175,10 @@ export async function buildFirmware(options) {
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
 	await cargoLock(async()=> {
-		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort',...(options.setup?[]:['--offline'])],{env});
+		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
 		await copyFile(join(cargoTarget,rustTarget,'release/libuvm_esp32s3.a'),rustLibrary);
 	});
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,network,board,consoleConfig,buildOptions,usbDfu);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -197,11 +198,14 @@ export async function buildFirmware(options) {
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	manifest.buildOptions=buildOptions;
+	manifest.features=features;
+	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu)}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
+	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; native libraries: ${native.libraries.length}`);
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}
 }

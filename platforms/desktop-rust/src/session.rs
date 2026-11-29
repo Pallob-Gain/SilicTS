@@ -135,7 +135,7 @@ impl Session {
     }
 
     pub fn command(&mut self, command: &str) -> Result<(), String> {
-        if command.len() > 1023 || command.contains(['\r', '\n']) {
+        if command.len() > 8256 || command.contains(['\r', '\n']) {
             return Err("Invalid or oversized runtime command".into());
         }
         let command = command.trim();

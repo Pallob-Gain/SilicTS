@@ -8,9 +8,14 @@ use std::{
     io::{self, Read},
     rc::Rc,
 };
+#[cfg(feature = "gui")]
 use uvm_lvgl::{PixelFormat, Renderer};
+#[cfg(not(feature = "gui"))]
+type Renderer = ();
+#[cfg(feature = "gui")]
+use uvm_runtime::platform::Connection;
 use uvm_runtime::{
-    platform::{Bus, Connection, GpioEvent, HardwareDescription, PlatformHardware},
+    platform::{Bus, GpioEvent, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 #[cfg(uvm_network)]
@@ -22,7 +27,9 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 extern "C" {
     fn uvm_board_id() -> *const std::ffi::c_char;
+    #[cfg(feature = "gui")]
     fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
+    #[cfg(feature = "gui")]
     fn uvm_touch_open(
         port: u32,
         sda: u32,
@@ -35,6 +42,7 @@ extern "C" {
         height: u32,
         rotation: i32,
     ) -> i32;
+    #[cfg(feature = "gui")]
     fn uvm_touch_close();
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
     fn uvm_gpio_read(pin: u32) -> i32;
@@ -88,6 +96,7 @@ extern "C" {
         rx_length: u32,
     ) -> i32;
     fn uvm_buses_close();
+    #[cfg(feature = "gui")]
     fn uvm_display_open(
         driver: u32,
         port: u32,
@@ -106,8 +115,11 @@ extern "C" {
         color_order: u32,
         invert_color: u32,
     ) -> i32;
+    #[cfg(feature = "gui")]
     fn uvm_display_flush(x1: i32, y1: i32, x2: i32, y2: i32, pixels: *const u8, len: u32) -> i32;
+    #[cfg(feature = "gui")]
     fn uvm_display_close();
+    #[cfg(feature = "gui")]
     fn uvm_display_set_brightness(percent: f64) -> i32;
     fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
@@ -136,6 +148,7 @@ struct Device {
     buses: Vec<Bus>,
     ports: Vec<u8>,
     tx: [VecDeque<u8>; 3],
+    #[cfg(feature = "gui")]
     display: Option<(u32, u32)>,
     generation: u64,
 }
@@ -334,6 +347,11 @@ impl PlatformHardware for Hardware {
             )?;
             device.ports.push(port.port);
         }
+        #[cfg(not(feature = "gui"))]
+        if hardware.display.is_some() || hardware.touch.is_some() {
+            return Err("This firmware was built without GUI support".into());
+        }
+        #[cfg(feature = "gui")]
         if let Some(display) = &hardware.display {
             let driver = match display.driver.as_str() {
                 "st7789" => 0,
@@ -386,6 +404,7 @@ impl PlatformHardware for Hardware {
             )?;
             device.display = Some((display.width as u32, display.height as u32));
         }
+        #[cfg(feature = "gui")]
         if hardware
             .touch
             .as_ref()
@@ -393,6 +412,7 @@ impl PlatformHardware for Hardware {
         {
             return Err("Virtual touch is only available in the desktop simulator".into());
         }
+        #[cfg(feature = "gui")]
         if let Some(touch) = hardware.resolved_touch()? {
             let (width, height) = device.display.ok_or("Physical touch requires a display")?;
             if touch.driver != "ft6336g" {
@@ -602,6 +622,7 @@ impl PlatformHardware for Hardware {
     fn watchdog_stop(&mut self) -> Result<(), String> {
         checked(unsafe { uvm_watchdog_stop() }, "Watchdog stop")
     }
+    #[cfg(feature = "gui")]
     fn display_brightness(&mut self, percent: f64) -> Result<(), String> {
         checked(
             unsafe { uvm_display_set_brightness(percent) },
@@ -616,14 +637,20 @@ impl PlatformHardware for Hardware {
         let mut device = self.0.borrow_mut();
         unsafe {
             uvm_peripherals_close_all();
-            uvm_touch_close();
-            uvm_display_close();
+            #[cfg(feature = "gui")]
+            {
+                uvm_touch_close();
+                uvm_display_close();
+            }
             uvm_buses_close();
         }
         #[cfg(uvm_network)]
         device.network.shutdown();
         device.buses.clear();
-        device.display = None;
+        #[cfg(feature = "gui")]
+        {
+            device.display = None;
+        }
         for pin in device.gpios.drain(..) {
             unsafe {
                 uvm_gpio_close(pin.into());
@@ -706,6 +733,18 @@ fn output(snapshot: &Value) {
         );
     }
 }
+#[cfg(not(feature = "gui"))]
+fn refresh(
+    _runtime: &Runtime,
+    _device: &Rc<RefCell<Device>>,
+    _renderer: &mut Option<(u64, Renderer)>,
+    snapshot: &str,
+) -> Result<(), String> {
+    let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
+    output(&snapshot);
+    Ok(())
+}
+#[cfg(feature = "gui")]
 fn refresh(
     runtime: &Runtime,
     device: &Rc<RefCell<Device>>,
@@ -732,6 +771,18 @@ fn refresh(
     if runtime.is_faulted() {
         renderer.cancel_pointer();
     }
+    present(runtime, renderer, width, height)
+}
+#[cfg(feature = "gui")]
+fn present(
+    runtime: &Runtime,
+    renderer: &mut Renderer,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    // Native scrolling, focus and popup changes need pixels even when they do
+    // not change application state. Keep the retained scene and refresh its
+    // visible image working set without serializing/syncing another snapshot.
     renderer.render(
         width,
         height,
@@ -761,7 +812,9 @@ fn command(
     renderer: &mut Option<(u64, Renderer)>,
     line: &str,
 ) {
+    #[cfg(feature = "gui")]
     let mut mapped = String::new();
+    #[cfg(feature = "gui")]
     let line = if let Some(position) = line.strip_prefix("touch ") {
         let values: Vec<_> = position.split_whitespace().collect();
         if values.len() != 2 {
@@ -790,6 +843,7 @@ fn command(
         // explicitly begins a new run. A running application cannot clear it.
         control.clear_cancelled();
     }
+    #[cfg(feature = "gui")]
     if line == "reset" || line == "dispose" {
         if let Some((_, renderer)) = renderer.as_mut() {
             renderer.cancel_pointer();
@@ -800,9 +854,10 @@ fn command(
         || line == "snapshot"
         || line.starts_with("click ")
         || line.starts_with("change ")
+        || line.starts_with("input ")
         || line.starts_with("serial "))
     {
-        println!("console.error: supported commands: reset, dispose, snapshot, click ID, change ID VALUE, touch X Y, reboot");
+        println!("console.error: supported commands: reset, dispose, snapshot, click ID, change ID VALUE, input ID JSON, touch X Y, reboot");
         return;
     }
     if let Some(snapshot) = runtime.command(line) {
@@ -849,30 +904,71 @@ fn run() -> Result<(), String> {
     }
     let mut bytes = [0u8; 256];
     loop {
-        let (mut x, mut y) = (0u32, 0u32);
-        match unsafe { uvm_touch_poll(&mut x, &mut y) } {
-            phase @ 1..=3 => {
-                let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
-                    1 => renderer.pointer_down(x.into(), y.into()),
-                    2 => renderer.pointer_move(x.into(), y.into()),
-                    _ => renderer.pointer_up(x.into(), y.into()),
-                });
-                if let Some(event) = event {
-                    command(
-                        &mut runtime,
-                        &control,
-                        &device,
-                        &mut renderer,
-                        &event.command(),
-                    );
+        #[cfg(feature = "gui")]
+        {
+            let (mut x, mut y) = (0u32, 0u32);
+            match unsafe { uvm_touch_poll(&mut x, &mut y) } {
+                phase @ 1..=3 => {
+                    let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
+                        1 => renderer.pointer_down(x.into(), y.into()),
+                        2 => renderer.pointer_move(x.into(), y.into()),
+                        _ => renderer.pointer_up(x.into(), y.into()),
+                    });
+                    let mut dispatched = event.is_some();
+                    if let Some(event) = event {
+                        command(
+                            &mut runtime,
+                            &control,
+                            &device,
+                            &mut renderer,
+                            &event.command(),
+                        );
+                    }
+                    // LVGL can produce more than one bounded native control
+                    // event for a pointer update. Deliver each on this owner
+                    // thread, outside the renderer/driver borrow.
+                    for _ in 0..32 {
+                        let Some(event) = renderer
+                            .as_mut()
+                            .and_then(|(_, renderer)| renderer.poll_native_event())
+                        else {
+                            break;
+                        };
+                        dispatched = true;
+                        command(
+                            &mut runtime,
+                            &control,
+                            &device,
+                            &mut renderer,
+                            &event.command(),
+                        );
+                    }
+                    // An application callback already syncs and presents the
+                    // scene through command(). Native-only gestures have no
+                    // callback: flush their scroll/focus/keyboard changes too.
+                    // The touch driver bounds changed samples to 50 Hz and
+                    // suppresses unchanged coordinates, so idle loops do not
+                    // redraw or repeatedly serialize the runtime state.
+                    if !dispatched {
+                        let display = device.borrow().display;
+                        if let (Some((width, height)), Some((_, scene))) =
+                            (display, renderer.as_mut())
+                        {
+                            if let Err(error) = present(&runtime, scene, width, height) {
+                                println!("console.error: Renderer failure: {error}");
+                                runtime.command("dispose");
+                                renderer = None;
+                            }
+                        }
+                    }
                 }
+                -1 => {
+                    println!("console.error: Touch controller read failed; reset required");
+                    runtime.command("dispose");
+                    renderer = None;
+                }
+                _ => {}
             }
-            -1 => {
-                println!("console.error: Touch controller read failed; reset required");
-                runtime.command("dispose");
-                renderer = None;
-            }
-            _ => {}
         }
         if runtime.poll_events() {
             let snapshot = runtime.snapshot_json()?;

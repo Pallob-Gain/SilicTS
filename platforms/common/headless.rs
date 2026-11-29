@@ -12,7 +12,8 @@ use uvm_runtime::{
     error_json, ExecutionControl, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES,
 };
 
-const MAX_COMMAND_BYTES: usize = 1024;
+// Native text input may carry 8 KiB of JSON plus the command and widget ID.
+const MAX_COMMAND_BYTES: usize = 8256;
 const MAX_PENDING_COMMANDS: usize = 16;
 
 // Ordinary protocol commands remain ordered, including prebuffered reset/quit.
@@ -211,7 +212,7 @@ fn command_line(reader: &mut impl BufRead) -> io::Result<Option<Result<String, &
         }
     }
     if too_long {
-        return Ok(Some(Err("command line exceeds 1024 bytes")));
+        return Ok(Some(Err("command line exceeds 8256 bytes")));
     }
     Ok(Some(
         String::from_utf8(bytes).map_err(|_| "command must be UTF-8"),

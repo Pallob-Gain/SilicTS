@@ -214,11 +214,17 @@ export function encodePackage(program) {
 			writer.u8(display.colorOrder === 'bgr' ? 1 : 0); writer.u8(Number(display.invertColor));
 		}
 	}
+	if (version >= 19) {
+		const descriptors = program.nativeWidgets ?? [];
+		if (descriptors.reduce((total, item) => total + Buffer.byteLength(item.config, 'utf8'), 0) > 131072) throw new Error('Native widget configurations exceed 128 KiB');
+		writer.u16(descriptors.length);
+		for (const item of descriptors) { writer.u16(item.widget); writer.string(item.config); }
+	}
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

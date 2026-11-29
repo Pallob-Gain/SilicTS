@@ -26,6 +26,8 @@ pub(super) fn images() -> Package {
     package.widgets.push(Widget {
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
         kind: 3,
         parent: Some(0),
         text: "".into(),
@@ -99,6 +101,8 @@ fn reused_assets_and_all_fits_reference_one_immutable_pixel_buffer() {
         package.widgets.push(Widget {
             visible: None,
             progress: None,
+            enabled: true,
+            control: None,
             kind: 3,
             parent: Some(0),
             text: "".into(),
@@ -252,6 +256,8 @@ fn images_cannot_have_text_bindings_click_handlers_or_children() {
     package.widgets.push(Widget {
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
         kind: 1,
         parent: Some(3),
         text: "".into(),

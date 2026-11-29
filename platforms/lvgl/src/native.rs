@@ -42,6 +42,28 @@ impl Area {
 
 type Flush = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, *const u8, usize);
 #[repr(C)]
+pub(crate) struct Control {
+    pub enabled: u32,
+    pub interactive: u32,
+    pub native_input: u32,
+    pub string_value: *const c_char,
+    pub placeholder: *const c_char,
+    pub options: *const c_char,
+    pub label: *const c_char,
+    pub max_length: i32,
+    pub password: i32,
+    pub keyboard: i32,
+    pub minimum: i32,
+    pub maximum: i32,
+    pub selected: i32,
+    pub variant: i32,
+    pub direction: i32,
+    pub series_count: u32,
+    pub point_count: u32,
+    pub points: *const i32,
+    pub series_colors: *const u32,
+}
+#[repr(C)]
 pub(crate) struct Widget {
     pub id: u32,
     pub parent: i32,
@@ -66,6 +88,7 @@ pub(crate) struct Widget {
     pub image_height: i32,
     pub text: *const c_char,
     pub pixels: *const u8,
+    pub control: *const Control,
 }
 unsafe extern "C" {
     fn uvm_lvgl_create(
@@ -94,6 +117,31 @@ unsafe extern "C" {
     fn uvm_lvgl_upsert(ctx: *mut c_void, widget: *const Widget) -> i32;
     fn uvm_lvgl_set_flush(ctx: *mut c_void, flush: Flush, user: *mut c_void);
     fn uvm_lvgl_render(ctx: *mut c_void);
+    fn uvm_lvgl_pointer(ctx: *mut c_void, x: i32, y: i32, pressed: i32);
+    fn uvm_lvgl_cancel_pointer(ctx: *mut c_void);
+    fn uvm_lvgl_poll_event(
+        ctx: *mut c_void,
+        id: *mut u32,
+        kind: *mut u32,
+        number: *mut i32,
+        text: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn uvm_lvgl_rect(
+        ctx: *mut c_void,
+        id: u32,
+        x: *mut i32,
+        y: *mut i32,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
+    fn uvm_lvgl_keyboard_rect(
+        ctx: *mut c_void,
+        x: *mut i32,
+        y: *mut i32,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
 }
 unsafe extern "C" fn discard(
     _: *mut c_void,
@@ -116,6 +164,95 @@ pub(crate) struct Display {
     _main_thread: PhantomData<Rc<()>>,
 }
 impl Display {
+    pub fn pointer(&self, point: super::Point, pressed: bool) {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            uvm_lvgl_pointer(
+                self.handle.as_ptr(),
+                point.x.round() as i32,
+                point.y.round() as i32,
+                i32::from(pressed),
+            );
+        }
+    }
+    pub fn cancel_pointer(&self) {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            uvm_lvgl_cancel_pointer(self.handle.as_ptr());
+        }
+    }
+    pub fn poll_event(&self) -> Option<super::InputEvent> {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut id, mut kind, mut number) = (0, 0, 0);
+        let mut text = vec![0u8; 4097];
+        if unsafe {
+            uvm_lvgl_poll_event(
+                self.handle.as_ptr(),
+                &mut id,
+                &mut kind,
+                &mut number,
+                text.as_mut_ptr().cast(),
+                text.len(),
+            )
+        } != 1
+        {
+            return None;
+        }
+        let widget = id as usize;
+        Some(match kind {
+            1 => super::InputEvent::Click(widget),
+            2 => super::InputEvent::Change {
+                widget,
+                value: number.clamp(0, 100) as u8,
+            },
+            3 => super::InputEvent::Native {
+                widget,
+                payload: (number != 0).to_string(),
+            },
+            4 => super::InputEvent::Native {
+                widget,
+                payload: number.to_string(),
+            },
+            5 => {
+                text.truncate(text.iter().position(|c| *c == 0).unwrap_or(text.len()));
+                let value = String::from_utf8(text).ok()?;
+                super::InputEvent::Native {
+                    widget,
+                    payload: serde_json::to_string(&value).ok()?,
+                }
+            }
+            _ => return None,
+        })
+    }
+    pub fn rect(&self, id: Option<usize>) -> Option<super::Rect> {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut x, mut y, mut width, mut height) = (0, 0, 0, 0);
+        let found = unsafe {
+            match id {
+                Some(id) => uvm_lvgl_rect(
+                    self.handle.as_ptr(),
+                    id as u32,
+                    &mut x,
+                    &mut y,
+                    &mut width,
+                    &mut height,
+                ),
+                None => uvm_lvgl_keyboard_rect(
+                    self.handle.as_ptr(),
+                    &mut x,
+                    &mut y,
+                    &mut width,
+                    &mut height,
+                ),
+            }
+        };
+        (found != 0).then(|| {
+            super::Rect::from_min_size(
+                super::Point::new(x as f64, y as f64),
+                super::Point::new(width as f64, height as f64),
+            )
+        })
+    }
     pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self, String> {
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         let handle = unsafe {

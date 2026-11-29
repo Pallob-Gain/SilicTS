@@ -3,9 +3,11 @@
 #include "uvm_peripherals.h"
 #include "uvm_usb_dfu.h"
 #include "uvm_board_config.h"
-#include "uvm_panel_ili9341.h"
 #include "uvm_i2c.h"
+#ifdef UVM_WITH_GUI
+#include "uvm_panel_ili9341.h"
 #include "uvm_display_orientation.h"
+#endif
 #include "uvm_console.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -16,9 +18,11 @@
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "esp_heap_caps.h"
+#ifdef UVM_WITH_GUI
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
+#endif
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -26,6 +30,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#ifdef UVM_WITH_GUI
 static esp_lcd_panel_io_handle_t panel_io;
 static esp_lcd_panel_handle_t panel;
 static SemaphoreHandle_t transfer_done;
@@ -35,6 +40,7 @@ static uint32_t panel_width, panel_height;
 static int panel_bus = -1;
 static bool panel_backlight;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
+#endif
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
 static const esp_partition_t *asset_partition;
 static bool generic_spi_owned[2];
@@ -131,9 +137,12 @@ int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso,
     if ((port != 2 && port != 3) || !valid_pin(sck) || !valid_pin(mosi) || (miso >= 0 && !valid_pin(miso)) || hz < 100000 || hz > 40000000 || mode > 3 || !tx || !rx || length == 0 || length > 4096) return ESP_ERR_INVALID_ARG;
     const unsigned index = port - 2;
     spi_host_device_t host = port == 2 ? SPI2_HOST : SPI3_HOST;
+#ifdef UVM_WITH_GUI
     if (panel_bus == host) {
         if (panel_pins[0] != sck || panel_pins[1] != mosi || panel_pins[2] != miso) return ESP_ERR_INVALID_STATE;
-    } else if (generic_spi_owned[index]) {
+    } else
+#endif
+    if (generic_spi_owned[index]) {
         if (generic_spi_pins[index][0] != sck || generic_spi_pins[index][1] != mosi || generic_spi_pins[index][2] != miso) return ESP_ERR_INVALID_STATE;
     } else {
         spi_bus_config_t config = { .mosi_io_num=mosi, .miso_io_num=miso, .sclk_io_num=sck, .quadwp_io_num=-1, .quadhd_io_num=-1, .max_transfer_sz=4096 };
@@ -196,6 +205,7 @@ void uvm_buses_close(void) {
     }
 }
 
+#ifdef UVM_WITH_GUI
 static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *context) {
     (void)io; (void)event;
     BaseType_t wake = pdFALSE;
@@ -299,6 +309,8 @@ int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const 
     if (error == ESP_OK && xSemaphoreTake(transfer_done, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
     return error;
 }
+
+#endif /* UVM_WITH_GUI */
 
 int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length) {
     if (!asset_partition) asset_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "uvm_assets");

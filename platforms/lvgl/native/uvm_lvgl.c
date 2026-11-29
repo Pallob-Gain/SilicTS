@@ -7,12 +7,22 @@
 
 #define UVM_MAX_WIDGETS 4096
 #define UVM_MAX_FONTS 64
+#define UVM_EVENT_COUNT 32
+#define UVM_EVENT_BYTES 32768
 typedef struct {
-    lv_obj_t *obj, *child;
+    lv_obj_t *obj, *child, *blocker;
     lv_image_dsc_t image;
     uint32_t kind;
     int32_t parent;
+    uvm_lvgl *owner;
+    uint32_t id;
+    int keyboard, native_active, enabled;
+    lv_calendar_date_t date;
+    lv_chart_series_t *series[8];
+    uint32_t series_count, point_count;
+    char *options;
 } widget_slot;
+typedef struct { uint32_t id, kind; int32_t number; char *text; } input_event;
 typedef struct { int32_t size, bold; lv_font_t *font, *fallback; } font_slot;
 struct uvm_lvgl {
     lv_display_t *display;
@@ -24,8 +34,24 @@ struct uvm_lvgl {
     size_t regular_size, bold_size;
     uvm_lvgl_flush_fn flush;
     void *user;
+    lv_indev_t *pointer;
+    lv_obj_t *keyboard;
+    lv_obj_t *keyboard_scroll;
+    lv_point_t point;
+    int pressed, updating;
+    input_event events[UVM_EVENT_COUNT];
+    uint32_t event_count, event_bytes;
 };
 static int initialized;
+static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data) {
+    uvm_lvgl *ctx=lv_indev_get_user_data(indev);
+    data->point=ctx->point;
+    data->state=ctx->pressed?LV_INDEV_STATE_PRESSED:LV_INDEV_STATE_RELEASED;
+}
+static void clear_events(uvm_lvgl *ctx) {
+    for(uint32_t i=0;i<ctx->event_count;i++) free(ctx->events[i].text);
+    memset(ctx->events,0,sizeof(ctx->events)); ctx->event_count=0; ctx->event_bytes=0;
+}
 
 static void flush_pixels(lv_display_t *display, const lv_area_t *area, uint8_t *pixels) {
     uvm_lvgl *ctx = lv_display_get_user_data(display);
@@ -76,6 +102,13 @@ uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
     lv_obj_set_style_bg_color(screen,lv_color_hex(0x101820),0);
     lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);
     lv_obj_remove_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
+    ctx->pointer=lv_indev_create();
+    if(!ctx->pointer) { lv_display_delete(ctx->display); free(ctx->draw_buffer); free(ctx); return NULL; }
+    lv_indev_set_type(ctx->pointer,LV_INDEV_TYPE_POINTER);
+    lv_indev_set_display(ctx->pointer,ctx->display);
+    lv_indev_set_user_data(ctx->pointer,ctx);
+    lv_indev_set_read_cb(ctx->pointer,pointer_read);
+    lv_indev_set_mode(ctx->pointer,LV_INDEV_MODE_EVENT);
     return ctx;
 }
 void uvm_lvgl_clear_images(uvm_lvgl *ctx) {
@@ -90,16 +123,25 @@ void uvm_lvgl_set_flush(uvm_lvgl *ctx,uvm_lvgl_flush_fn flush,void *user) {
 }
 void uvm_lvgl_clear(uvm_lvgl *ctx) {
     if(!ctx) return;
+    lv_display_set_default(ctx->display);
+    ctx->updating=1;
+    uvm_lvgl_cancel_pointer(ctx);
+    if(ctx->keyboard) { lv_obj_delete(ctx->keyboard); ctx->keyboard=NULL; }
+    ctx->keyboard_scroll=NULL;
     lv_obj_clean(lv_display_get_screen_active(ctx->display));
+    for(uint32_t i=0;i<ctx->count;i++) free(ctx->widgets[i].options);
     free(ctx->widgets); ctx->widgets=NULL; ctx->count=0;
     for(uint32_t i=0;i<ctx->font_count;i++) {
         lv_tiny_ttf_destroy(ctx->fonts[i].font);
         if(ctx->fonts[i].fallback) lv_tiny_ttf_destroy(ctx->fonts[i].fallback);
     }
     memset(ctx->fonts,0,sizeof(ctx->fonts)); ctx->font_count=0;
+    clear_events(ctx); ctx->updating=0;
 }
 void uvm_lvgl_destroy(uvm_lvgl *ctx) {
     if(!ctx) return;
+    uvm_lvgl_clear(ctx);
+    lv_indev_delete(ctx->pointer);
     lv_display_delete(ctx->display);
     for(uint32_t i=0;i<ctx->font_count;i++) {
         lv_tiny_ttf_destroy(ctx->fonts[i].font);
@@ -133,13 +175,17 @@ static void colors(lv_obj_t *obj,uint32_t color,lv_style_selector_t part,int tex
         lv_obj_set_style_bg_opa(obj,color>>24,part);
     }
 }
+#include "uvm_lvgl_controls.inc"
 int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
-    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>6) return 0;
+    lv_display_set_default(ctx->display);
+    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>16) return 0;
     widget_slot *slot=&ctx->widgets[v->id];
     lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
     if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
+    if(v->kind>=7) return upsert_control(ctx,slot,parent,v);
     if(!slot->obj) {
         slot->kind=v->kind; slot->parent=v->parent;
+        slot->owner=ctx; slot->id=v->id;
         slot->obj=v->kind==2?lv_button_create(parent):
             v->kind==4?lv_bar_create(parent):v->kind==5?lv_arc_create(parent):lv_obj_create(parent);
         if(!slot->obj) return 0;
@@ -160,8 +206,11 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
             lv_arc_set_range(slot->obj,0,10000); lv_arc_set_bg_angles(slot->obj,0,360);
             lv_arc_set_rotation(slot->obj,270); lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         }
+        if(v->kind==2) lv_obj_add_event_cb(slot->obj,control_event,LV_EVENT_CLICKED,slot);
+        if(v->kind==6) lv_obj_add_event_cb(slot->child,control_event,LV_EVENT_VALUE_CHANGED,slot);
     }
     lv_obj_t *obj=slot->obj;
+    set_input(slot,v);
     if(v->hidden) { lv_obj_add_flag(obj,LV_OBJ_FLAG_HIDDEN); return 1; }
     lv_obj_remove_flag(obj,LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_pos(obj,v->x,v->y); lv_obj_set_size(obj,v->width,v->height);
@@ -207,7 +256,9 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_set_style_radius(slot->child,LV_RADIUS_CIRCLE,LV_PART_INDICATOR);
         lv_obj_set_style_radius(slot->child,LV_RADIUS_CIRCLE,LV_PART_KNOB);
         lv_obj_set_style_pad_all(slot->child,(knob-thickness)/2,LV_PART_KNOB);
+        ctx->updating++;
         lv_slider_set_value(slot->child,v->value,LV_ANIM_OFF);
+        ctx->updating--;
     }
     if(v->kind==1 || v->kind==2 || v->kind==5) {
         const lv_font_t *face=font(ctx,v->kind==5?v->height*24/100:v->font_size,v->bold);
@@ -243,6 +294,20 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     return 1;
 }
 void uvm_lvgl_render(uvm_lvgl *ctx) {
+    lv_display_set_default(ctx->display);
+    ctx->updating++;
+    for(uint32_t i=0;i<ctx->count;i++) {
+        widget_slot *slot=&ctx->widgets[i];
+        if(slot->kind==15 && slot->obj && lv_tabview_get_tab_count(slot->obj) &&
+            lv_tabview_get_tab_active(slot->obj)!=slot->point_count)
+            lv_tabview_set_active(slot->obj,slot->point_count,LV_ANIM_OFF);
+    }
+    ctx->updating--;
+    lv_obj_update_layout(lv_display_get_screen_active(ctx->display));
+    if(ctx->keyboard) {
+        lv_obj_t *textarea=lv_keyboard_get_textarea(ctx->keyboard);
+        if(textarea && !lv_obj_is_visible(textarea)) hide_keyboard(ctx);
+    }
     lv_obj_invalidate(lv_display_get_screen_active(ctx->display));
     lv_refr_now(ctx->display);
 }

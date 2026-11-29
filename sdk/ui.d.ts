@@ -42,7 +42,7 @@ declare module '@uvm/ui' {
 	/** Non-root Views may retain their subtree while excluding it from layout/input. */
 	export function View(props: { style?: Style; visible?: boolean; children?: unknown }): JSX.Element;
 	export function Text(props: { style?: Style; children?: unknown }): JSX.Element;
-	export function Button(props: { style?: Style; onClick?: () => void; children?: unknown }): JSX.Element;
+	export function Button(props: { style?: Style; enabled?: boolean; onClick?: () => void; children?: unknown }): JSX.Element;
 	export interface ImageSource { readonly __uvmImageSource: unique symbol }
 	export interface ImageStyle {
 		/** Integer logical pixels, 1..1024. Omit one axis to preserve source aspect ratio. */
@@ -64,7 +64,7 @@ declare module '@uvm/ui' {
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
 	export function Progress(props: { value: number; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
 	/** Horizontal controlled slider, 0..100. Tap/drag emits integer percentages; assign to state in onChange. */
-	export function Slider(props: { value: number; onChange?: (value: number) => void; style?: ProgressStyle }): JSX.Element;
+	export function Slider(props: { value: number; enabled?: boolean; onChange?: (value: number) => void; style?: ProgressStyle }): JSX.Element;
 }
 
 declare module '*.png' {

@@ -11,7 +11,7 @@ use gtk::{glib, prelude::*};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
@@ -123,6 +123,7 @@ pub struct Simulator {
     smoke_action: String,
     focused_button: Option<usize>,
     pending_pointer: Option<InputEvent>,
+    pending_native: VecDeque<InputEvent>,
     initialized: bool,
     discovery: Option<(
         mpsc::Receiver<Result<Vec<serial::VirtualComPair>, String>>,
@@ -237,6 +238,7 @@ impl Simulator {
             smoke_action: String::new(),
             focused_button: None,
             pending_pointer: None,
+            pending_native: VecDeque::new(),
             initialized: false,
             discovery: None,
         };
@@ -280,6 +282,7 @@ impl Simulator {
         let reset = command == "reset";
         if matches!(command, "reset" | "dispose" | "stop") {
             self.pending_pointer = None;
+            self.pending_native.clear();
             self.renderer.cancel_pointer();
         }
         if reset {
@@ -341,6 +344,16 @@ impl Simulator {
     }
 
     fn pointer_event(&mut self, event: Option<InputEvent>) {
+        if self.renderer.uses_native_input() {
+            if let Some(event) = event {
+                self.enqueue_native(event);
+            }
+            while let Some(event) = self.renderer.poll_native_event() {
+                self.enqueue_native(event);
+            }
+            self.flush_pointer();
+            return;
+        }
         let Some(event) = event else {
             return;
         };
@@ -352,21 +365,55 @@ impl Simulator {
             self.pending_pointer = Some(event);
             self.flush_pointer();
         } else if !self.session.is_busy() {
-            if let InputEvent::Click(id) = event {
-                self.focused_button = Some(id);
+            if let InputEvent::Click(id) = &event {
+                self.focused_button = Some(*id);
             }
             self.submit(&event.command());
         }
     }
 
+    fn enqueue_native(&mut self, event: InputEvent) {
+        if !self.healthy() {
+            return;
+        }
+        // Owned values only; coalesce the latest observation of one control.
+        if let (Some(InputEvent::Native { widget: old, .. }), InputEvent::Native { widget, .. }) =
+            (self.pending_native.back(), &event)
+        {
+            if old == widget {
+                self.pending_native.pop_back();
+            }
+        }
+        if let (Some(InputEvent::Change { widget: old, .. }), InputEvent::Change { widget, .. }) =
+            (self.pending_native.back(), &event)
+        {
+            if old == widget {
+                self.pending_native.pop_back();
+            }
+        }
+        if self.pending_native.len() < 32 {
+            self.pending_native.push_back(event);
+        }
+    }
+
     fn flush_pointer(&mut self) {
+        // Drain each UI tick, including observations queued while the worker
+        // is busy. The bounded queue preserves button click ordering.
+        while let Some(event) = self.renderer.poll_native_event() {
+            self.enqueue_native(event);
+        }
         if !self.healthy() {
             self.pending_pointer = None;
+            self.pending_native.clear();
             self.renderer.cancel_pointer();
         } else if !self.session.is_busy() {
+            if let Some(event) = self.pending_native.pop_front() {
+                self.submit(&event.command());
+                return;
+            }
             if let Some(event) = self.pending_pointer.take() {
-                if let InputEvent::Change { widget, .. } = event {
-                    if !self.renderer.visible_sliders().contains(&widget) {
+                if let InputEvent::Change { widget, .. } = &event {
+                    if !self.renderer.visible_sliders().contains(widget) {
                         return;
                     }
                 }
@@ -1061,6 +1108,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         let mut state = cancel_model.borrow_mut();
         state.renderer.cancel_pointer();
         state.pending_pointer = None;
+        state.pending_native.clear();
     });
     area.add_controller(drag.clone());
     let keys = gtk::EventControllerKey::new();

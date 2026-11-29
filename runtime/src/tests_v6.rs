@@ -14,6 +14,8 @@ fn widget(kind: u8, parent: Option<usize>) -> Widget {
         style: "{}".into(),
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
     }
 }
 

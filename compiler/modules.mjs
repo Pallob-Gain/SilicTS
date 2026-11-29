@@ -1,8 +1,10 @@
 // uVM static module analysis. A project license has not yet been selected.
 import path from 'node:path';
 import ts from 'typescript';
+import { WIDGET_DEFINITIONS } from '../sdk/widgets/bindings.mjs';
 
 const sdkExports = new Map([
+	['@uvm/widgets', new Set(Object.keys(WIDGET_DEFINITIONS))],
 	['@uvm/core', new Set(['state', 'log'])],
 	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'state', 'render'])],
 	['@uvm/target', new Set(['target'])],

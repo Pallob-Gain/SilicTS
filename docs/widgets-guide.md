@@ -1,0 +1,87 @@
+# Native TSX widgets
+
+`@silicts/widgets` exposes reusable LVGL controls to TSX applications. Import layout,
+text, images, state, buttons, and sliders from `@silicts/ui`; import the controls below
+from `@silicts/widgets`. Both work in the retained widget tree on desktop and ESP32.
+
+```tsx
+import { View, state } from '@silicts/ui';
+import { TextInput, Switch } from '@silicts/widgets';
+
+export function App() {
+	const name = state('Elena');
+	const enabled = state(true);
+	return <View style={{ gap: 12 }}>
+		<TextInput value={name.value} maxLength={32} keyboard="auto"
+			onChange={value => name.value = value} />
+		<Switch checked={enabled.value} onChange={value => enabled.value = value} />
+	</View>;
+}
+```
+
+Controls are controlled: the application assigns the event's value to state to retain
+the change. Programmatic binding updates do not call `onChange`. A callback may be
+async, using the same bounded runtime event and Promise machinery as other callbacks.
+
+| Control | Reactive value | Static configuration / limits |
+| --- | --- | --- |
+| `TextInput` | `value: string`, `onChange(string)` | `placeholder`, `maxLength` 1..1024 (default 256), `password`, `keyboard="auto"` or `false` |
+| `Switch` | `checked: boolean`, `onChange(boolean)` | Native switch |
+| `Checkbox` | `checked: boolean`, `onChange(boolean)` | `label` |
+| `Dropdown` | `selected: number`, `onChange(number)` | Zero-based index; static `options`, 1..32 nonempty single-line strings |
+| `Calendar` | `value: string`, `onChange(string)` | Valid `YYYY-MM-DD`; `minYear`/`maxYear` inside 1900..2100 |
+| `Chart` | Optional `data: number[][]` | `variant="line"` or `"bar"`; finite increasing `minimum`/`maximum`; 1..8 `series` with `name`, `color: '#rrggbb'`, and 1..256 `points` each |
+| `Gauge` | `value: number` | `minimum`, `maximum`, `label`; native arc with value text |
+| `ScrollView` | Children | `direction="vertical"`, `"horizontal"`, or `"both"` |
+| `TabView` | `selected: number`, `onChange(number)` | 1..16 direct `Tab` children |
+| `Tab` | Children | Nonempty `title`; direct child of `TabView` |
+
+Interactive controls accept `enabled`; Button and Slider also accept it. Native leaf
+styles support width, height, flex, fontSize, fontWeight, and color (text/accent).
+Their shapes use the LVGL theme. Native containers also support row/column layout,
+alignment, padding, gap, and backgroundColor. Put custom borders/rounded cards on
+ordinary Views around controls. Unsupported native style properties are rejected.
+Existing View visibility also hides nested controls. Disabled,
+hidden, inactive-tab, disposed, and stale-mount events cannot run application handlers.
+Container dimensions and scroll content should be designed for the selected display.
+
+Chart series must have equal point counts. The optional reactive `data` property uses
+nested array literals containing pure numeric expressions, for example
+`data={[[10, 20, sample.value]]}`. It must keep the configured series and point counts.
+Mutable array reads, spreads, holes, hardware effects, and indirect calls remain
+unsupported in bindings. Descriptor JSON is bounded to 8192 bytes per control and
+128 KiB total, so the aggregate limits may be reached before the point-count limits.
+
+## Native implementation and ownership
+
+The SDK's [definitions](../sdk/widgets/bindings.mjs) own configuration defaults,
+validation, property identities, and event types. Generic TSX lowering resolves
+those definitions and emits [UVM19](spec/package-v19.md) descriptors. No application
+source executes in the compiler host or simulator renderer.
+
+LVGL owns text editing, keyboard focus, dropdown popups, native pointer hit testing,
+tabs, and scrolling. Persistent native objects receive value/style updates; an input
+change does not rebuild the complete widget tree. Native callbacks enqueue bounded,
+owned values. The runtime owner validates and dispatches the callback, evaluates
+affected bindings, and returns updated values to the renderer. Reset/disposal clears
+pending events, focus, and native resources. AOT callbacks use the shared native
+execution ABI; LVGL drawing stays native in both interpreter and AOT applications.
+
+The ESP32 host also presents native-only touch changes such as scrolling, opening
+dropdowns, and showing or dismissing the keyboard. These do not require an
+application callback or a fresh runtime snapshot. Changed touch samples are
+bounded by the driver; an idle display is not continuously redrawn. Presentation
+still refreshes the visible image working set, so scrolling can load images lazily.
+
+The desktop protocol also accepts `input ID JSON`, with a Boolean, number, or quoted
+string matching the target control. It rejects invalid values and input targeting
+hidden or disabled controls. Existing `click` and slider `change` commands remain.
+
+GUI is an optional firmware capability. Headless packages do not link the SilicTS
+LVGL renderer or its fonts. GUI-enabled firmware currently includes the shared set
+of enabled native widget constructors, not per-widget link selection. See
+[firmware feature selection](firmware-features.md) for this and networking granularity.
+
+The [widgets example](../examples/widgets/README.md) demonstrates the complete module.
+Native rendering does not imply a measured frame-rate or memory guarantee on every
+board; physical display/touch performance must be measured on the selected hardware.

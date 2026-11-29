@@ -42,7 +42,7 @@ Start with [desktop simulator setup](#quick-start) or [firmware toolchain setup]
 
 ## Quick start
 
-Requirements: Node.js 22+, Rust 1.95+ with Cargo and the host's native linker, GTK 4.8+ development/runtime libraries, pkg-config, a C compiler, and a working native graphics environment. The simulator is a Rust GTK4 application; LVGL renders its application display, and Cairo blits that framebuffer. Python is used for dependency setup, not simulator execution. Windows GTK libraries must match the Rust toolchain (MSVC or GNU), and GTK DLLs must be available at launch. The compiler pins TypeScript 5.9.3 and pngjs 7.0.0. Desktop graphics and serial dependencies belong to the simulator crate; the portable runtime still uses only the Rust standard library. See the [native simulator setup guide](platforms/desktop-rust/README.md#build-and-run).
+Requirements: Node.js 22+, Rust 1.95+ with Cargo and the host's native linker, GTK 4.8+ development/runtime libraries, pkg-config, a C compiler, and a working native graphics environment. The simulator is a Rust GTK4 application; LVGL renders its application display, and Cairo blits that framebuffer. Python is used for dependency setup, not simulator execution. Windows GTK libraries must match the Rust toolchain (MSVC or GNU), and GTK DLLs must be available at launch. The compiler pins TypeScript 5.9.3 and pngjs 7.0.0. Desktop graphics and serial dependencies belong to the simulator crate; the portable runtime's optional native-widgets feature uses serde_json for bounded descriptor/input parsing. Headless firmware disables that feature. See the [native simulator setup guide](platforms/desktop-rust/README.md#build-and-run).
 
 From the repository root:
 
@@ -93,11 +93,27 @@ touch in new packages. Simulator mouse/console input still works.
 Optional `rotation` selects 0, 90, 180, or 270 clockwise degrees; touch coordinates
 follow automatically. Width/height describe the final logical viewport. Panel
 mounting and color settings come from board defaults. New bootstrap GUI builds
-use UVM17 for orientation and touch; Slider and `setBrightness` select UVM18. Older packages
+use UVM17 for orientation and touch; Slider and `setBrightness` select UVM18. Native controls
+from `@silicts/widgets` select UVM19. Older packages
 retain their original behavior. The physical FT6336G driver supplies single-contact
 button and slider input at 240×320 or 320×240; gestures and multi-touch remain unsupported. See the
 [display and touch guide](docs/display-touch-guide.md) for explicit wiring,
 compatibility, and the [Hosyond example](examples/hosyond-display/README.md).
+
+## Native widgets demo
+
+Run `npm run sim:widgets` for the [Widgets demo](examples/widgets/README.md), a TSX
+adaptation of LVGL's Profile, Analytics, and Shop pages. Reusable controls in
+`@silicts/widgets` provide native text editing and keyboard input, dropdowns,
+switches, calendars, charts, gauges, scrolling, and tabs. The layout reads the
+selected display's dimensions; small displays use vertically scrolling cards.
+See the [widget SDK guide](docs/widgets-guide.md) for properties and bounds.
+
+Firmware dependencies follow the compiled package: a headless program omits the
+SilicTS LVGL renderer, fonts, and display/touch drivers; a program without networking
+omits its network adapter. The build prints the selected features and records them
+in `firmware.json`. Some drivers remain grouped, and native libraries retain their
+own dependencies; see [firmware feature selection](docs/firmware-features.md).
 
 ## Compile to native code with LLVM
 
@@ -134,7 +150,7 @@ node tools/setup-esp.mjs --install
 
 Setup fetches ESP-IDF 5.5.1, Espressif Rust 1.97.0.0, Espressif LLVM 20.1.1, Xtensa GCC 14.2.0, and supporting build tools. Downloads and source trees stay under `.cache/esp/` and `.cache/llvm/esp/`; setup does not install a global toolchain or change the system `PATH`. Internet access is required for the first setup. Add `--arduino` to the setup command when using Arduino native-library bindings.
 
-For the **first firmware build**, also pass `--setup` so the build can fetch its Rust crate dependencies and prepare the shared LVGL dependency. This example builds the display-free GPIO workbench:
+For the **first firmware build**, also pass `--setup` so the build can fetch its Rust crate dependencies and prepare LVGL when GUI support is selected. This example builds the display-free GPIO workbench:
 
 ```powershell
 node tools/silicts.mjs build examples/gpios/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm
@@ -354,6 +370,7 @@ main.ts + imports + target -> TypeScript frontend -> startup instructions + reso
 | `examples/exceptions/` | Caught errors, visible uncaught panic, and application reset |
 | `examples/assets/` | PNG imports, bundled Image widgets, fit modes, and retained image rendering |
 | `examples/smart-hub/` | Five-screen dashboard with display-derived layouts, retained navigation, progress, and simulated home controls |
+| `examples/widgets/` | LVGL-inspired Profile/Analytics/Shop with reusable native controls, keyboard, charts, scrolling, and tabs |
 | `tests/` | Compiler, package, integration, and simulator checks |
 | `docs/spec/` | Authoritative prototype binary/protocol contract |
 | `docs/decisions/` | Implementation decisions and remaining work |

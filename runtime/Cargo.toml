@@ -5,6 +5,13 @@ edition = "2021"
 description = "Experimental uVM bytecode interpreter and desktop protocol host"
 publish = false
 
+[features]
+default = ["native-widgets"]
+native-widgets = ["dep:serde_json"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+
 [lib]
 name = "uvm_runtime"
 path = "src/lib.rs"

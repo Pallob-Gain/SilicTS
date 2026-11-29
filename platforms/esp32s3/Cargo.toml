@@ -8,9 +8,13 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+default = []
+gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
+
 [dependencies]
-uvm-runtime = { path = "../../runtime" }
-uvm-lvgl = { path = "../lvgl", features = ["external-native"] }
+uvm-runtime = { path = "../../runtime", default-features = false }
+uvm-lvgl = { path = "../lvgl", features = ["external-native"], optional = true }
 serde_json = "1"
 
 [workspace]

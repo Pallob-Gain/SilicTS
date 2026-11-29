@@ -14,6 +14,7 @@ import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
 import { validateFirmwareBuildConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
+import { validateFirmwareFeatures } from './firmware-features.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -53,15 +54,19 @@ export async function verifyFirmware(directory,tools) {
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
+	let description,features;
+	if(manifest.features!==undefined||manifest.externalAssetBytes) {
+		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
+		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+		description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
+		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
+	}
 	let externalBytes=0;const externalAssets=[];
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
 		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');
 		check(assets.length<=layout.assetsBytes,'Resources exceed selected reference flash layout');
 		check(merged.subarray(layout.assetsOffset,layout.assetsOffset+assets.length).equals(assets),'Merged resource partition differs from assets.bin');
-		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
-		const description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
 		let offset=0;
 		const paths=new Set();
 		for(const asset of [...(description.assets??[]),...(description.resources??[])].filter(asset=>asset.storage==='external')) {
@@ -84,16 +89,24 @@ export async function verifyFirmware(directory,tools) {
 	}
 	const aotFunctions=(symbols.match(/\bT uvm_aot_fn_\d+/g)??[]).length;
 	check(manifest.mode==='aot'?aotFunctions>0:aotFunctions===0,'Native application symbols disagree with execution mode');
-	check(symbols.includes(' T uvm_firmware_main')&&symbols.includes(' T uvm_gpio_write')&&symbols.includes(' T lv_obj_create'),'Missing firmware host, physical GPIO, or LVGL implementation');
+	check(symbols.includes(' T uvm_firmware_main')&&symbols.includes(' T uvm_gpio_write'),'Missing firmware host or physical GPIO implementation');
+	const lvglLinked=symbols.includes(' T lv_obj_create');
+	const guiLinked=symbols.includes(' T uvm_lvgl_create')&&lvglLinked;
+	if(features)check(guiLinked===features.gui,'Linked GUI renderer disagrees with package features');
+	else check(lvglLinked,'Missing LVGL implementation in legacy firmware');
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
 	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start','httpd_start'].every(name=>symbols.includes(` T ${name}`));
+	if(features) {
+		check(symbols.includes(' T uvm_network_submit')===features.network,'Linked networking adapter disagrees with package features');
+		check((layout.name==='network-4m')===features.network,'Flash layout disagrees with package networking features');
+	}
 	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
 	if(manifest.nativeLibraries.length)check(nativeFunctions>0,'Missing imported native library wrappers');
 	const tftImplementationLinked=symbols.includes(' T TFT_eSPI::fillRect(')&&symbols.includes(' T TFT_eSPI::init(');
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,target:board.id,console:manifest.console,buildOptions,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,target:board.id,console:manifest.console,buildOptions,features,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

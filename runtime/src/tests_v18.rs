@@ -2,7 +2,7 @@
 use super::tests::{encode, fixture, function, instruction};
 use super::*;
 
-fn slider_package() -> Package {
+pub(super) fn slider_package() -> Package {
     let mut package = fixture();
     package
         .constants
@@ -40,6 +40,8 @@ fn slider_package() -> Package {
         style: "{}".into(),
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
     };
     package.widgets = vec![
         widget(0, None),
@@ -81,7 +83,7 @@ fn slider_package() -> Package {
 }
 
 // Independent UVM18 encoder: the production compiler is not used by these tests.
-fn bytes(package: &Package) -> Vec<u8> {
+pub(super) fn bytes(package: &Package) -> Vec<u8> {
     let mut bytes = encode(package); // UVM9 prefix
     bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
     for function in &package.functions {

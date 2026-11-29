@@ -12,6 +12,7 @@ mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
 mod collections;
 mod values;
+mod widgets;
 pub use values::valid_value_operation;
 pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
     match operation {
@@ -270,6 +271,8 @@ struct Widget {
     style: String,
     visible: Option<bool>,
     progress: Option<Progress>,
+    enabled: bool,
+    control: Option<widgets::Control>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +280,13 @@ enum Property {
     Text,
     Visible,
     Value,
+    Enabled,
+    Checked,
+    Selected,
+    InputText,
+    Date,
+    ChartData,
+    GaugeValue,
 }
 
 impl Property {
@@ -284,7 +294,14 @@ impl Property {
         match self {
             Self::Text => "text",
             Self::Visible => "visible",
-            Self::Value => "value",
+            Self::Enabled => "enabled",
+            Self::Value
+            | Self::Checked
+            | Self::Selected
+            | Self::InputText
+            | Self::Date
+            | Self::ChartData
+            | Self::GaugeValue => "value",
         }
     }
 }
@@ -595,6 +612,7 @@ impl Package {
             b"UVMG" => 16,
             b"UVMH" => 17,
             b"UVMI" => 18,
+            b"UVMJ" => 19,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -723,14 +741,15 @@ impl Package {
             let text = constant_string(&constants, reader.u16()?)?;
             let style = constant_string(&constants, reader.u16()?)?;
             add_string_storage(&mut decoded_strings, text.len() + style.len())?;
-            if kind > 5
+            if kind > 15
+                || (kind >= 6 && version < 19)
                 || (kind == 3 && version < 5)
                 || (kind == 4 && version < 6)
                 || (kind == 5 && version < 18)
             {
                 return Err("invalid widget kind".into());
             }
-            if matches!(kind, 3..=5) && !text.is_empty() {
+            if kind >= 3 && !text.is_empty() {
                 return Err("Image, Progress and Slider widgets cannot contain text".into());
             }
             let parent = if id == 0 {
@@ -739,7 +758,7 @@ impl Package {
                 }
                 None
             } else {
-                if parent >= id || widgets[parent].kind != 0 {
+                if parent >= id || !widgets::container(widgets[parent].kind) {
                     return Err("widget parent must be an earlier View".into());
                 }
                 Some(parent)
@@ -754,6 +773,8 @@ impl Package {
                 style,
                 visible: None,
                 progress: None,
+                enabled: true,
+                control: None,
             });
         }
         let binding_count = reader.count(4096, "bindings")?;
@@ -780,7 +801,7 @@ impl Package {
             let widget = reader.u16()?;
             let function = reader.u16()?;
             if widget >= widget_count
-                || !matches!(widgets[widget].kind, 2 | 5)
+                || !widgets::interactive(widgets[widget].kind)
                 || events[widget].is_some()
             {
                 return Err(if version < 18 {
@@ -834,6 +855,7 @@ impl Package {
         };
         if version >= 6 {
             let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
+            let mut properties = vec![0u16; widget_count];
             for _ in 0..count {
                 let widget = reader.u16()?;
                 let property = reader.u8()?;
@@ -841,21 +863,36 @@ impl Package {
                 let record = widgets
                     .get_mut(widget)
                     .ok_or("invalid property binding widget")?;
-                if bound[widget] {
-                    return Err("duplicate property binding".into());
+                if (version < 19 && bound[widget])
+                    || property > 8
+                    || properties[widget] & (1 << property) != 0
+                {
+                    return Err("duplicate or invalid property binding".into());
                 }
+                properties[widget] |= 1 << property;
                 let property = match property {
-                    0 if record.kind == 0 && widget != 0 => {
+                    0 if (record.kind == 0
+                        || (version >= 19 && widgets::container(record.kind)))
+                        && widget != 0 =>
+                    {
                         record.visible = Some(true);
                         Property::Visible
                     }
                     1 if matches!(record.kind, 4 | 5) => Property::Value,
+                    2 if version >= 19 && widgets::interactive(record.kind) => Property::Enabled,
+                    3 if version >= 19 && matches!(record.kind, 7 | 8) => Property::Checked,
+                    4 if version >= 19 && matches!(record.kind, 9 | 14) => Property::Selected,
+                    5 if version >= 19 && record.kind == 6 => Property::InputText,
+                    6 if version >= 19 && record.kind == 10 => Property::Date,
+                    7 if version >= 19 && record.kind == 11 => Property::ChartData,
+                    8 if version >= 19 && record.kind == 12 => Property::GaugeValue,
                     _ => return Err("invalid property binding kind or target".into()),
                 };
-                verify_binding(
+                verify_binding_for(
                     functions
                         .get(function)
                         .ok_or("invalid property binding function")?,
+                    property,
                 )?;
                 bound[widget] = true;
                 bindings.push(Binding {
@@ -883,7 +920,8 @@ impl Package {
                 });
             }
             if widgets.iter().enumerate().any(|(id, widget)| {
-                matches!(widget.kind, 4 | 5) && (!bound[id] || widget.progress.is_none())
+                matches!(widget.kind, 4 | 5)
+                    && (properties[id] & 2 == 0 || widget.progress.is_none())
             }) {
                 return Err(
                     "every Progress or Slider requires one value binding and descriptor".into(),
@@ -942,7 +980,7 @@ impl Package {
                     || events
                         .iter()
                         .enumerate()
-                        .any(|(widget, event)| *event == Some(id) && widgets[widget].kind != 5)
+                        .any(|(widget, event)| *event == Some(id) && widgets[widget].kind == 2)
                     || bindings.iter().any(|binding| binding.function == id)
                     || hardware.as_ref().is_some_and(|hardware| {
                         hardware
@@ -1083,6 +1121,42 @@ impl Package {
             description.read_display_orientation(&mut reader)?;
             description.validate(widgets.len(), functions.len())?;
         }
+        if version >= 19 {
+            let mut storage = 0usize;
+            for _ in 0..reader.count(4096, "native widget descriptors")? {
+                let id = reader.u16()?;
+                let length = reader.u32()?;
+                if length > widgets::MAX_CONFIG_BYTES
+                    || length > widgets::MAX_CONFIG_STORAGE.saturating_sub(storage)
+                {
+                    return Err("native widget configuration storage limit exceeded".into());
+                }
+                storage += length;
+                let config = String::from_utf8(reader.bytes(length)?)
+                    .map_err(|_| "invalid widget configuration UTF-8")?;
+                let widget = widgets
+                    .get_mut(id)
+                    .ok_or("invalid native widget descriptor target")?;
+                if widget.control.is_some() {
+                    return Err("duplicate native widget descriptor".into());
+                }
+                widget.control = Some(widgets::parse(widget.kind, config)?);
+            }
+            widgets::validate_tree(&mut widgets)?;
+            for (id, widget) in widgets.iter().enumerate() {
+                if let Some(property) = widgets::property(widget.kind) {
+                    if property != Property::ChartData
+                        && !bindings
+                            .iter()
+                            .any(|binding| binding.widget == id && binding.property == property)
+                    {
+                        return Err(
+                            "native value widget requires one matching value binding".into()
+                        );
+                    }
+                }
+            }
+        }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
         }
@@ -1095,7 +1169,7 @@ impl Package {
         for (widget, event) in events.iter().enumerate() {
             let Some(id) = *event else { continue };
             let function = &functions[id];
-            let expected = usize::from(widgets[widget].kind == 5);
+            let expected = usize::from(widgets[widget].kind != 2);
             if function.arity != expected
                 || function.captures != 0
                 || function.receives_this
@@ -1198,6 +1272,85 @@ fn verify_binding(function: &Function) -> Result<()> {
     Ok(())
 }
 
+fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
+    if property != Property::ChartData {
+        return verify_binding(function);
+    }
+    for instruction in &function.code {
+        if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+            || (instruction.opcode == 55
+                && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
+        {
+            return Err("Chart binding contains an impure operation".into());
+        }
+    }
+    // ARRAY/PUSH are accepted only for arrays allocated within this binding.
+    // Intersection at control-flow joins prevents an existing mutable value
+    // from being mistaken for an owned array on a different branch.
+    let mut states: Vec<Option<Registers>> = vec![None; function.code.len()];
+    let mut queue = VecDeque::from([0usize]);
+    states[0] = Some([0; 4]);
+    while let Some(pc) = queue.pop_front() {
+        let instruction = &function.code[pc];
+        let mut fresh = states[pc].unwrap();
+        let is_fresh = |register: usize| {
+            register < function.registers && fresh[register / 64] & (1 << (register % 64)) != 0
+        };
+        let allocated = match (instruction.opcode, instruction.b) {
+            (55, 5) if instruction.c == 0 => true,
+            (55, 6) => {
+                let args = arguments(instruction.c, function.registers)
+                    .ok_or("invalid Chart constructor arguments")?;
+                if args.len() != 2 || !is_fresh(args.start) {
+                    return Err(
+                        "Chart binding can only append to a freshly constructed array".into(),
+                    );
+                }
+                false
+            }
+            (3, source) => is_fresh(source),
+            _ => {
+                if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+                    || (instruction.opcode == 55
+                        && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
+                {
+                    return Err("Chart binding contains an impure operation".into());
+                }
+                false
+            }
+        };
+        if let Some(destination) = writes(instruction) {
+            if destination >= function.registers {
+                return Err("invalid Chart binding register".into());
+            }
+            fresh[destination / 64] &= !(1 << (destination % 64));
+            if allocated {
+                fresh[destination / 64] |= 1 << (destination % 64);
+            }
+        }
+        for successor in successors(function, pc).into_iter().flatten() {
+            if successor >= function.code.len() {
+                continue;
+            }
+            let merged = match states[successor] {
+                Some(previous) => std::array::from_fn(|i| previous[i] & fresh[i]),
+                None => fresh,
+            };
+            if states[successor] != Some(merged) {
+                states[successor] = Some(merged);
+                queue.push_back(successor);
+            }
+        }
+    }
+    // A mutation needs an actual dataflow proof, even in unreachable code.
+    for (pc, state) in states.iter().enumerate() {
+        if state.is_none() && function.code[pc].opcode == 55 && function.code[pc].b == 6 {
+            return Err("Chart binding contains an unproven unreachable array mutation".into());
+        }
+    }
+    Ok(())
+}
+
 fn verify_binding_calls(functions: &[Function], bindings: &[Binding]) -> Result<()> {
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); functions.len()];
     let mut impure = vec![false; functions.len()];
@@ -1221,7 +1374,17 @@ fn verify_binding_calls(functions: &[Function], bindings: &[Binding]) -> Result<
             }
         }
     }
-    if bindings.iter().any(|binding| impure[binding.function]) {
+    if bindings.iter().any(|binding| {
+        if binding.property == Property::ChartData {
+            verify_binding_for(&functions[binding.function], binding.property).is_err()
+                || functions[binding.function]
+                    .code
+                    .iter()
+                    .any(|instruction| instruction.opcode == 33 && impure[instruction.b])
+        } else {
+            impure[binding.function]
+        }
+    }) {
         return Err(
             "binding call graph cannot STORE_STATE, throw, log, or use native instructions".into(),
         );
@@ -2269,6 +2432,51 @@ impl Runtime {
                         ));
                     }
                 }
+                Property::Enabled => {
+                    let Value::Bool(enabled) = value else {
+                        return Err(binding_failure("enabled binding must return a boolean"));
+                    };
+                    if changed.is_none() || self.widgets[binding.widget].enabled != enabled {
+                        self.widgets[binding.widget].enabled = enabled;
+                        self.updates.push((
+                            binding.widget,
+                            Property::Enabled,
+                            Value::Bool(enabled),
+                        ));
+                    }
+                }
+                Property::Checked
+                | Property::Selected
+                | Property::InputText
+                | Property::Date
+                | Property::ChartData
+                | Property::GaugeValue => {
+                    let widget = &self.widgets[binding.widget];
+                    let control = widget
+                        .control
+                        .as_ref()
+                        .expect("verified native widget descriptor");
+                    let data = control
+                        .value(widget.kind, &value)
+                        .map_err(|error| binding_failure(&error))?;
+                    let retained: usize = self
+                        .widgets
+                        .iter()
+                        .filter_map(|widget| widget.control.as_ref())
+                        .map(|control| control.data.bytes())
+                        .sum();
+                    if retained - control.data.bytes() + data.bytes() > widgets::MAX_CONFIG_STORAGE
+                    {
+                        return Err(binding_failure(
+                            "native widget value storage exceeds 128 KiB",
+                        ));
+                    }
+                    if changed.is_none() || control.data != data {
+                        self.widgets[binding.widget].control.as_mut().unwrap().data = data;
+                        self.updates
+                            .push((binding.widget, binding.property, Value::Null));
+                    }
+                }
                 Property::Value => {
                     let Value::Number(value) = value else {
                         return Err(binding_failure(
@@ -2309,6 +2517,7 @@ impl Runtime {
         {
             return Err("widget is not a Button".into());
         }
+        self.check_widget_input(widget)?;
         let function = self
             .package
             .events
@@ -2344,6 +2553,7 @@ impl Runtime {
         {
             return Err("widget is not a Slider".into());
         }
+        self.check_widget_input(widget)?;
         let function = self.package.events[widget].ok_or("Slider has no change handler")?;
         let mut ancestor = self.widgets[widget].parent;
         while let Some(id) = ancestor {
@@ -2353,6 +2563,57 @@ impl Runtime {
             ancestor = self.widgets[id].parent;
         }
         self.event_arguments(function, "change", &[Value::Number(value)]);
+        Ok(())
+    }
+
+    fn check_widget_input(&self, widget: usize) -> Result<()> {
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        let mut current = Some(widget);
+        while let Some(id) = current {
+            let item = self.widgets.get(id).ok_or("invalid widget ID")?;
+            if !item.enabled {
+                return Err("widget is disabled".into());
+            }
+            if item.visible == Some(false) {
+                return Err("widget is hidden by an ancestor View".into());
+            }
+            if item.kind == 15 {
+                let parent = item.parent.expect("verified Tab parent");
+                let selected = match self.widgets[parent].control.as_ref().map(|c| &c.data) {
+                    Some(widgets::Data::Number(value)) => *value as usize,
+                    _ => return Err("invalid TabView selection".into()),
+                };
+                let index = self.widgets[..id]
+                    .iter()
+                    .filter(|w| w.parent == Some(parent))
+                    .count();
+                if index != selected {
+                    return Err("widget belongs to an inactive Tab".into());
+                }
+            }
+            current = item.parent;
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, widget: usize, json: &str) -> Result<()> {
+        self.check_widget_input(widget)?;
+        let item = &self.widgets[widget];
+        if item.kind < 6 || !widgets::interactive(item.kind) {
+            return Err("widget has no native input event".into());
+        }
+        let value = widgets::input(json)?;
+        item.control
+            .as_ref()
+            .ok_or("missing native widget configuration")?
+            .value(item.kind, &value)?;
+        let function = self.package.events[widget].ok_or("widget has no input handler")?;
+        self.event_arguments(function, "input", &[value]);
         Ok(())
     }
 
@@ -2509,7 +2770,7 @@ impl Runtime {
             let _ = write!(
                 output,
                 "{{\"id\":{id},\"kind\":\"{}\",\"parent\":",
-                ["View", "Text", "Button", "Image", "Progress", "Slider"][widget.kind as usize]
+                widgets::NAMES[widget.kind as usize]
             );
             if let Some(parent) = widget.parent {
                 let _ = write!(output, "{parent}");
@@ -2531,7 +2792,17 @@ impl Runtime {
                     ["bar", "ring"][progress.variant as usize]
                 );
             }
-            if widget.kind == 5 {
+            if widget.kind >= 6 {
+                let control = widget.control.as_ref().expect("verified native widget");
+                output.push_str(",\"config\":");
+                output.push_str(&control.config);
+                output.push_str(",\"value\":");
+                control.data.json(&mut output);
+            }
+            if widget.control.is_some() || !widget.enabled {
+                let _ = write!(output, ",\"enabled\":{}", widget.enabled);
+            }
+            if widget.kind == 5 || widget.kind >= 6 {
                 let _ = write!(
                     output,
                     ",\"clickable\":{}",
@@ -2558,7 +2829,24 @@ impl Runtime {
                 "{{\"id\":{id},\"property\":\"{}\",\"value\":",
                 property.name()
             );
-            value.json(&mut output);
+            if matches!(
+                property,
+                Property::ChartData
+                    | Property::Checked
+                    | Property::Selected
+                    | Property::InputText
+                    | Property::Date
+                    | Property::GaugeValue
+            ) {
+                self.widgets[*id]
+                    .control
+                    .as_ref()
+                    .expect("verified native widget")
+                    .data
+                    .json(&mut output);
+            } else {
+                value.json(&mut output);
+            }
             output.push('}');
         }
         let subscriptions: u32 = self
@@ -2718,6 +3006,28 @@ impl Runtime {
             });
         }
         self.clear_command();
+        if let Some(payload) = command
+            .trim()
+            .strip_prefix("input")
+            .filter(|tail| tail.starts_with(char::is_whitespace))
+        {
+            let result = payload
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .ok_or("invalid native input command".to_string())
+                .and_then(|(id, json)| {
+                    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err("invalid widget ID".into());
+                    }
+                    let id = id.parse::<usize>().map_err(|_| "invalid widget ID")?;
+                    self.input(id, json.trim())
+                });
+            return Some(
+                result
+                    .and_then(|_| self.snapshot_json())
+                    .unwrap_or_else(|error| error_json(&error)),
+            );
+        }
         let mut parts = command.split_whitespace();
         let verb = parts.next().unwrap_or("");
         let first = parts.next();
@@ -3054,3 +3364,5 @@ mod tests_v13;
 
 #[cfg(test)]
 mod tests_v18;
+#[cfg(all(test, feature = "native-widgets"))]
+mod tests_v19;

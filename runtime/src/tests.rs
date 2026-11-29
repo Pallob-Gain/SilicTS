@@ -25,6 +25,8 @@ fn root() -> Widget {
     Widget {
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
         kind: 0,
         parent: None,
         text: String::new(),
@@ -79,6 +81,8 @@ pub(super) fn fixture() -> Package {
             Widget {
                 visible: None,
                 progress: None,
+                enabled: true,
+                control: None,
                 kind: 1,
                 parent: Some(0),
                 text: String::new(),
@@ -87,6 +91,8 @@ pub(super) fn fixture() -> Package {
             Widget {
                 visible: None,
                 progress: None,
+                enabled: true,
+                control: None,
                 kind: 2,
                 parent: Some(0),
                 text: String::new(),
@@ -376,10 +382,17 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
                 .filter(|binding| binding.property != Property::Text)
             {
                 u16_bytes(&mut payload, binding.widget);
-                payload.push(if binding.property == Property::Visible {
-                    0
-                } else {
-                    1
+                payload.push(match binding.property {
+                    Property::Visible => 0,
+                    Property::Value => 1,
+                    Property::Enabled => 2,
+                    Property::Checked => 3,
+                    Property::Selected => 4,
+                    Property::InputText => 5,
+                    Property::Date => 6,
+                    Property::ChartData => 7,
+                    Property::GaugeValue => 8,
+                    Property::Text => unreachable!(),
                 });
                 u16_bytes(&mut payload, binding.function);
             }
@@ -878,6 +891,8 @@ fn dependency_tracking_switches_branches_and_releases_old_edges() {
     package.widgets.push(Widget {
         visible: None,
         progress: None,
+        enabled: true,
+        control: None,
         kind: 2,
         parent: Some(0),
         text: String::new(),
@@ -943,6 +958,8 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
         package.widgets.push(Widget {
             visible: None,
             progress: None,
+            enabled: true,
+            control: None,
             kind: 1,
             parent: Some(0),
             text: "a".repeat(MAX_STRING_BYTES),

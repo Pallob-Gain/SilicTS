@@ -64,7 +64,7 @@ static int64_t esp_timer_get_time(void) { return clock_us; }
 
 test('FT6336G shares I2C, bounds reads, transforms coordinates and releases partial resources', options, () => {
 	const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
-	const registry = platform.slice(platform.indexOf('esp_err_t uvm_i2c_device_open('), platform.indexOf('static bool color_done('));
+	const registry = platform.slice(platform.indexOf('esp_err_t uvm_i2c_device_open('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
 	check('touch-driver-', 'uvm_touch_ft6336.c', common + orientation + String.raw`
@@ -512,5 +512,5 @@ int main(void) {
     assert(invert_calls==0);uvm_display_close();clean();
     return 0;
 }
-`, source => source.slice(source.indexOf('void uvm_display_close('), source.indexOf('int32_t uvm_asset_read(')));
+`, source => source.slice(source.indexOf('void uvm_display_close('), source.indexOf('#endif /* UVM_WITH_GUI */')));
 });

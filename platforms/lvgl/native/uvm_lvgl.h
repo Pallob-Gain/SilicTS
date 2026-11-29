@@ -10,6 +10,15 @@ typedef struct uvm_lvgl uvm_lvgl;
 /* Inclusive coordinates; packed pixels, row-major. format: 0=BGRA8888, 1=RGB565 native endian.
  * The callback must consume/copy pixels synchronously. LVGL owns this partial buffer. */
 typedef void (*uvm_lvgl_flush_fn)(void *, int32_t, int32_t, int32_t, int32_t, const uint8_t *, size_t);
+/* Borrowed only for upsert; LVGL copies strings and chart samples. */
+typedef struct {
+    uint32_t enabled, interactive, native_input;
+    const char *string_value, *placeholder, *options, *label;
+    int32_t max_length, password, keyboard, minimum, maximum, selected, variant, direction;
+    uint32_t series_count, point_count;
+    const int32_t *points;
+    const uint32_t *series_colors;
+} uvm_lvgl_control;
 typedef struct {
     uint32_t id; int32_t parent; uint32_t kind;
     int32_t x, y, width, height;
@@ -17,6 +26,7 @@ typedef struct {
     int32_t font_size, bold, align, padding, radius, border_width;
     int32_t value, fit, image_width, image_height;
     const char *text; const uint8_t *pixels;
+    const uvm_lvgl_control *control;
 } uvm_lvgl_widget;
 uvm_lvgl *uvm_lvgl_create(uint32_t width, uint32_t height, uint32_t format,
     uvm_lvgl_flush_fn flush, void *user, const uint8_t *regular, size_t regular_size,
@@ -28,6 +38,12 @@ void uvm_lvgl_clear_images(uvm_lvgl *);
 int uvm_lvgl_begin(uvm_lvgl *, uint32_t count);
 int uvm_lvgl_measure(uvm_lvgl *, const char *, int32_t size, int32_t bold, int32_t *width, int32_t *height);
 int uvm_lvgl_upsert(uvm_lvgl *, const uvm_lvgl_widget *);
+void uvm_lvgl_pointer(uvm_lvgl *, int32_t x, int32_t y, int32_t pressed);
+void uvm_lvgl_cancel_pointer(uvm_lvgl *);
+/* Event kinds: 1 click, 2 slider, 3 boolean, 4 number, 5 UTF-8 string. */
+int uvm_lvgl_poll_event(uvm_lvgl *, uint32_t *id, uint32_t *kind, int32_t *number, char *text, size_t capacity);
+int uvm_lvgl_rect(uvm_lvgl *, uint32_t id, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
+int uvm_lvgl_keyboard_rect(uvm_lvgl *, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
 void uvm_lvgl_render(uvm_lvgl *);
 #ifdef __cplusplus
 }

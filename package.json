@@ -103,6 +103,11 @@
 		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 
+		"build:widgets:package": "npm run silicts:build -- examples/widgets/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm",
+		"build:widgets": "npm run build:widgets:package && npm run silicts:firmware -- out/widgets.uvm -o out/widgets-device --console usb",
+		"sim:widgets": "npm run build:widgets:package && npm run silicts:run -- out/widgets.uvm --gui",
+		"upload:widgets": "npm run upload:binary -- --directory out/widgets-device --port COM46",
+
 		"build:wifi-server:package": "npm run silicts:build -- examples/wifi-server/main.ts --target uvm-esp32s3-reference --public-dir examples/wifi-server/public --assets external -o out/wifi-server.uvm",
 		"build:wifi-server": "npm run build:wifi-server:package && npm run silicts:firmware -- out/wifi-server.uvm -o out/wifi-server-device",
 		"build:wifi-server:desktop": "npm run silicts:build -- examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm",

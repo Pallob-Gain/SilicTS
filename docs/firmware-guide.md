@@ -1,9 +1,16 @@
 # ESP32-S3 firmware
 
 SilicTS can build an ESP-IDF firmware image containing the portable Rust runtime,
-an LLVM-compiled application, actual LVGL rendering, and physical GPIO/UART/display
+an LLVM-compiled application, optional LVGL rendering, and physical GPIO/UART/display
 drivers. The interpreter remains available with `--mode vm`. Both paths consume
 the same verified `.uvm` package and use the same runtime operation semantics.
+
+GUI and networking are selected independently from the compiled package. Headless
+firmware omits LVGL, its fonts and the physical display/touch adapters. Firmware
+without linked network operations omits the SilicTS network adapter and its direct
+Wi-Fi/HTTP dependencies. The build log and `firmware.json` report the selected
+groups. See [firmware feature selection](firmware-features.md) for the exact scope,
+native-library exceptions and remaining shared peripheral/networking dependencies.
 
 The `uvm-esp32s3-reference` profile is based on an
 ESP32-S3-WROOM-1-N8R8 module with 8 MiB flash and 8 MiB octal PSRAM. It is example

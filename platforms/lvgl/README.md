@@ -19,6 +19,14 @@ The `external-native` feature is for ESP-IDF builds whose CMake component suppli
 
 The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, Progress to bars/arcs with percentage labels, and Slider to horizontal sliders. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
 
+UVM19 also maps `@silicts/widgets` controls directly to native LVGL text areas, switches, checkboxes, dropdowns, calendars, charts, arcs, scroll containers and tab views. Tab bars use a 44-pixel touch target. Text inputs can attach the native on-screen keyboard; focusing a field scrolls it above the keyboard. Reactive snapshots retain native object identity, focus and caret position. Charts and gauges normalize finite numeric ranges to native integer coordinates, including fractional ranges; gauge labels retain the original numeric values.
+
+Scenes containing these controls use an LVGL pointer input device for hit testing, scrolling, focus, dropdown popups and keyboard presses. `InputEvent::Native` carries an owned JSON scalar through `input ID JSON`. After each pointer update, hosts also drain `renderer.poll_native_event()`, forwarding each event's `command()` to the runtime owner. Native callbacks never execute application code. The C queue holds at most 32 observations and 32 KiB of owned text; consecutive changes for the same control coalesce, clicks stay ordered, and excess observations are discarded. The desktop host maintains its own bounded queue while the VM worker is busy. Reset, disposal and faults cancel pending input. Legacy scenes retain their existing button/slider input semantics.
+
+Disabled controls block native input and inherit their ancestors' disabled state. A read-only TabView prevents tab navigation while its enabled child controls remain usable. Disable and pointer cancellation stay scoped to the owning display, so one simulator window cannot cancel another display's active press.
+
+Native animations use immediate theme transitions so rendering does not depend on a separate LVGL timer task. The host owns frame scheduling. The public `native_rect(id)` and `keyboard_rect()` helpers report actual rendered coordinates, including scrolling and viewport scaling. Lazy image visibility uses those native coordinates, so scrolling a new image into view loads it on demand.
+
 ```rust,ignore
 let mut renderer = uvm_lvgl::Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
 renderer.set_pixel_format(uvm_lvgl::PixelFormat::Rgb565);
@@ -45,7 +53,7 @@ The host supplies pointer coordinates in the logical viewport. A Button activate
 - Metadata is validated before the current model changes: at most 4096 widgets, 128 assets, and 4096 pixels per display axis.
 - Image data is requested only when clipped-visible, converted once in place from RGBA to BGRA, and shared across image widgets. The LRU default is 4 MiB; the host can choose a lower nonzero budget or at most 64 MiB. An oversized visible working set fails before loading. Descriptors are detached before cache eviction, so LVGL cannot retain freed pixel pointers.
 - LVGL's image pixel/header caches are disabled; there is no second persistent decoded-image cache. Tiny TTF glyph caching is also disabled. At most 64 font size/weight combinations can exist per display; reset releases them. Bundled DejaVu Sans and Montserrat Bold use approximately 866 KB of read-only font data, including a Unicode fallback for bold text. Their static flash cost is separate from runtime heap use.
-- Widget slot storage is allocated for the actual node count. Reset/disposal clears objects, fonts, cached assets, and input. A flush or validation error leaves input disabled. The GTK host retains its independent panic/reset path.
+- Widget slot storage is allocated for the actual node count. Reset/disposal cancels input-device animations before releasing input, then clears objects, fonts and cached assets. Native image descriptors stay detached during cache eviction, and the LVGL display is destroyed before its borrowed texture buffers. A flush or validation error leaves input disabled. The GTK host retains its independent panic/reset path.
 - Rust serializes all LVGL calls and keeps each display on its owning thread. GTK objects remain on the GTK main thread. The flush callback must not recursively call the renderer.
 
 The image budget is not a total heap limit. Widget/style storage, text, transient glyph rasterization, the partial draw buffer, application state, and host display buffers are additional allocations. Display sizes and cache settings must fit the selected device. Fonts and nearest-neighbor sample boundaries can differ from the archived Cairo/Pango renderer. RGB565 quantizes color compared with the desktop framebuffer. Desktop tests do not establish physical display timing or MCU performance.
@@ -55,3 +63,11 @@ The image budget is not a total heap limit. Widget/style storage, text, transien
 Shared Rust tests exercise actual LVGL pixels, text changes, native RGB565 partial flushes, layout/input, lazy images, and cache failures. The compiled simulator integration suite navigates all Smart Hub pages and counter/GPIO callbacks through real compiled packages. `npm run test:gui` opens, interacts with, resets, and closes nine GTK simulator scenarios; each report identifies `renderer: "lvgl-9.2.2"`.
 
 Compiled firmware snapshot tests cover embedded, external and absent image assets. They initialize the same snapshot-based renderer entry point as the device host, verify that metadata initialization does not read pixels, render RGB565 output, and check cached image reuse and reset behavior.
+
+The native control tests exercise real pointer presses, typed input, programmatic-update suppression, disabled/read-only tabs, scrolling, calendar dates and fractional chart ranges. To exercise a compiled Widgets demo and capture its native frames without opening GTK, run:
+
+```sh
+cargo run -p uvm-lvgl --example widget_probe -- out/widgets.uvm out/widgets-probe
+```
+
+The probe uses the package display dimensions, navigates tabs, scrolls to a text input, types using the native keyboard, checks that the keyboard does not cover the field, and writes BMP captures. It reads compiled asset sidecars through the same confined provider as the desktop host.

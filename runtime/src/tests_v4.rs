@@ -311,6 +311,8 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                 Widget {
                     visible: None,
                     progress: None,
+                    enabled: true,
+                    control: None,
                     kind: 0,
                     parent: None,
                     text: "".into(),
@@ -319,6 +321,8 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                 Widget {
                     visible: None,
                     progress: None,
+                    enabled: true,
+                    control: None,
                     kind: 2,
                     parent: Some(0),
                     text: "".into(),
@@ -660,6 +664,8 @@ fn binding_result_limit_reports_actual_early_return_location() {
         package.widgets.push(Widget {
             visible: None,
             progress: None,
+            enabled: true,
+            control: None,
             kind: 1,
             parent: Some(0),
             text: "".into(),

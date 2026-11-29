@@ -13,6 +13,7 @@ import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
 import { ComponentTemplates } from './components.mjs';
+import { nativeWidget } from './widgets.mjs';
 import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
 import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
 import { publicResources } from './resources.mjs';
@@ -118,6 +119,7 @@ class Compiler {
 	handlers = [];
 	imageRefs = [];
 	propertyBindings = [];
+	nativeWidgets = [];
 	progress = [];
 	dataCallbacks = [];
 	callables = [];
@@ -168,13 +170,58 @@ class Compiler {
 	checkBindingCount(node) {
 		if (this.bindings.length + this.propertyBindings.length > 4096) this.fail(node, 'At most 4096 text and property bindings are supported');
 	}
-	propertyBinding(node, widget, property) {
-		this.requireRichWidgets(node);
-		const fn = new FunctionCompiler(this, `${property === 0 ? 'visible' : 'value'}_${widget}`, true);
-		fn.assertType(node, property === 0 ? 'boolean' : 'number');
-		fn.emit(OP.RETURN, fn.expression(node)); fn.finish(false);
+	constantPropertyBinding(node, widget, property, value) {
+		const fn = new FunctionCompiler(this, `value_${widget}`, true);
+		fn.emit(OP.RETURN, fn.loadConstant(value, node)); fn.finish(false);
 		this.propertyBindings.push({ widget, property, fn: fn.id });
 		this.checkBindingCount(node);
+	}
+	propertyBinding(node, widget, property, type = property === 0 ? 'boolean' : 'number') {
+		this.requireRichWidgets(node);
+		const fn = new FunctionCompiler(this, `${property === 0 ? 'visible' : 'value'}_${widget}`, true);
+		let result;
+		if (type === 'chart') {
+			const array = (value, depth) => {
+				value = unwrap(value);
+				if (!ts.isArrayLiteralExpression(value) || value.elements.length < 1 || value.elements.length > (depth === 0 ? 8 : 256))
+					this.fail(value, 'Chart data requires 1..8 literal arrays of 1..256 pure numeric expressions');
+				const register = fn.callValues(OP.VALUE_OP, VALUE.ARRAY, [], value);
+				for (const element of value.elements) {
+					if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) this.fail(element, 'Chart data does not support spreads or holes');
+					if (depth === 1) fn.assertType(element, 'number');
+					const child = depth === 0 ? array(element, 1) : fn.expression(element);
+					fn.callValues(OP.VALUE_OP, VALUE.PUSH, [register, child], element);
+				}
+				return register;
+			};
+			result = array(node, 0);
+		} else { fn.assertType(node, type); result = fn.expression(node); }
+		fn.emit(OP.RETURN, result); fn.finish(false);
+		this.propertyBindings.push({ widget, property, fn: fn.id });
+		this.checkBindingCount(node);
+	}
+	widgetEvent(value, id, name, type) {
+		const arity = type ? 1 : 0;
+		if (!ts.isArrowFunction(value) || value.parameters.length !== arity || value.typeParameters?.length ||
+			value.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword || !this.asyncLanguage))
+			this.fail(value, `${name} requires an arrow function with ${arity} parameter(s); async callbacks require a main.ts/tsx entry`);
+		const fn = new FunctionCompiler(this, `${arity ? 'change' : 'click'}_${id}`, false);
+		fn.async = value.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
+		if (fn.async) this.asyncLanguage.use(fn, value);
+		if (arity) {
+			const parameter = value.parameters[0];
+			if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.questionToken || parameter.initializer || parameter.modifiers?.length)
+				this.fail(parameter, `${name} requires one simple ${type} parameter`);
+			fn.assertType(parameter, type);
+			const register = fn.register(parameter);
+			this.callables.push({ fn: fn.id, arity });
+			if (this.asyncLanguage.captured.has(this.checker.getSymbolAtLocation(parameter.name))) {
+				const cell = fn.register(parameter); fn.emit(OP.CELL, cell, register);
+				fn.bind(parameter.name, { register: cell, cell: true, mutable: true });
+			} else fn.bind(parameter.name, { register, mutable: true });
+		}
+		if (ts.isBlock(value.body)) fn.block(value.body); else fn.expression(value.body);
+		fn.finish(); this.events.push({ widget: id, fn: fn.id });
 	}
 	isErrorConstructor(node) {
 		node = unwrap(node);
@@ -287,6 +334,7 @@ class Compiler {
 		if (!ts.isJsxElement(node) && !ts.isJsxSelfClosingElement(node)) this.fail(node, 'Expected a static View, Text, Button, Image, Progress or Slider element');
 		const opening = ts.isJsxElement(node) ? node.openingElement : node;
 		const api = this.api(opening.tagName);
+		if (nativeWidget(this, node, parent, api, (text, attribute) => decodeEntities(text, attribute, this))) return;
 		if ((!api || api.module !== '@uvm/ui' || !Object.hasOwn(widgetKinds, api.name)) && this.components?.expand(node, parent)) return;
 		if (!ts.isIdentifier(opening.tagName) || !api || api.module !== '@uvm/ui' || !Object.hasOwn(widgetKinds, api.name) || opening.typeArguments?.length)
 			this.fail(opening, 'Only imported View, Text, Button, Image, Progress and Slider widgets are supported');
@@ -305,6 +353,10 @@ class Compiler {
 			const name = attribute.name.text;
 			if (seen.has(name)) this.fail(attribute, `Duplicate ${name} attribute`);
 			seen.add(name);
+			if ((kind === 2 || kind === 5) && name === 'enabled' && !attribute.initializer) {
+				this.requireRichWidgets(attribute); this.minimumVersion = Math.max(this.minimumVersion, 19);
+				this.constantPropertyBinding(attribute, id, 2, true); continue;
+			}
 			if (kind === 3 && name === 'fit' && attribute.initializer && ts.isStringLiteral(attribute.initializer)) {
 				imageFit = attribute.initializer.text; continue;
 			}
@@ -325,33 +377,16 @@ class Compiler {
 			} else if (kind === 3 && name === 'fit') imageFit = this.staticValue(value);
 			else if (kind === 4 && name === 'variant') progressVariant = this.staticValue(value);
 			else if ((kind === 4 || kind === 5) && name === 'value') this.propertyBinding(value, id, 1);
+			else if ((kind === 2 || kind === 5) && name === 'enabled') {
+				this.minimumVersion = Math.max(this.minimumVersion, 19);
+				this.propertyBinding(value, id, 2, 'boolean');
+			}
 			else if (kind === 0 && name === 'visible') {
 				if (parent === 65535) this.fail(attribute, 'The root View cannot have a visible property');
 				this.propertyBinding(value, id, 0);
 			}
 			else if ((name === 'onClick' && kind === 2) || (name === 'onChange' && kind === 5)) {
-				const arity = kind === 5 ? 1 : 0;
-				if (!ts.isArrowFunction(value) || value.parameters.length !== arity || value.typeParameters?.length ||
-					value.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword || !this.asyncLanguage))
-					this.fail(value, `${name} requires an arrow function with ${arity} parameter(s); async callbacks require a main.ts/tsx entry`);
-				const fn = new FunctionCompiler(this, `${kind === 5 ? 'change' : 'click'}_${id}`, false);
-				fn.async = value.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
-				if (fn.async) this.asyncLanguage.use(fn, value);
-				if (arity) {
-					const parameter = value.parameters[0];
-					if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.questionToken || parameter.initializer || parameter.modifiers?.length)
-						this.fail(parameter, 'Slider onChange requires one simple numeric parameter');
-					fn.assertType(parameter, 'number');
-					const register = fn.register(parameter);
-					this.callables.push({ fn: fn.id, arity });
-					if (this.asyncLanguage.captured.has(this.checker.getSymbolAtLocation(parameter.name))) {
-						const cell = fn.register(parameter); fn.emit(OP.CELL, cell, register);
-						fn.bind(parameter.name, { register: cell, cell: true, mutable: true });
-					} else fn.bind(parameter.name, { register, mutable: true });
-				}
-				if (ts.isBlock(value.body)) fn.block(value.body);
-				else fn.expression(value.body);
-				fn.finish(); this.events.push({ widget: id, fn: fn.id });
+				this.widgetEvent(value, id, name, kind === 5 ? 'number' : undefined);
 			} else this.fail(attribute, `Unsupported ${opening.tagName.text} property ${name}`);
 		}
 		const children = ts.isJsxElement(node) ? node.children : [];
@@ -669,6 +704,10 @@ class BootstrapCompiler extends Compiler {
 				let allowed=false;
 				for(let parent=node.parent;parent&&!ts.isSourceFile(parent);parent=parent.parent) {
 					if(ts.isCallExpression(parent)&&this.resourceCall(parent)){allowed=true;break;}
+					// Native option descriptors also consume inert named configuration.
+					// Nested runtime calls and any other use still prevent static folding.
+					if(ts.isCallExpression(parent)&&parent.arguments.length===1&&unwrap(parent.arguments[0])===node&&
+						this.sdk.natives.get(this.bindingSymbol(unwrap(parent.expression)))?.options){allowed=true;break;}
 					if(ts.isJsxAttribute(parent)&&parent.name.text==='style'){allowed=true;break;}
 					if(ts.isVariableDeclaration(parent)&&parent!==declaration){allowed=this.staticConfiguration(parent,next);break;}
 					if(ts.isStatement(parent))break;
@@ -794,6 +833,11 @@ class BootstrapCompiler extends Compiler {
 			if (!object || typeof object !== 'object' || !Object.hasOwn(object, node.name.text))
 				this.fail(node, `Unknown static property or target pin alias ${node.name.text}`);
 			return object[node.name.text];
+		}
+		if (ts.isArrayLiteralExpression(node)) {
+			if (node.elements.length > 256 || node.elements.some(item => ts.isSpreadElement(item) || ts.isOmittedExpression(item)))
+				this.fail(node, 'Static arrays support at most 256 explicit elements without spreads or holes');
+			return node.elements.map(item => this.staticValue(item, probe));
 		}
 		if (ts.isObjectLiteralExpression(node)) {
 			const object = Object.create(null);

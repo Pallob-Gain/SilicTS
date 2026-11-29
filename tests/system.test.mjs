@@ -165,6 +165,8 @@ test('system bindings reject forged handles, option tricks and effects hidden in
 		`watchdog.start({timeoutMs:'slow'});`,
 		`watchdog.start({timeoutMs:1000,extra:true});`,
 		`const options={timeoutMs:1000,extra:true};watchdog.start(options);`,
+		`const options={timeoutMs:1000};options.timeoutMs=2000;watchdog.start(options);`,
+		`const options={timeoutMs:1000};function change(value:{timeoutMs:number}){value.timeoutMs=2000;return value;}watchdog.start(change(options));`,
 		`watchdog.start({...{timeoutMs:1000}});`,
 		`watchdog.start({get timeoutMs(){return 1000;}});`,
 		`watchdog.start({['timeoutMs']:1000});`,

@@ -1,5 +1,8 @@
 // uVM native retained renderer. Project license not yet selected.
 // Application expressions and events execute only in the portable VM.
+#[cfg(test)]
+mod control_tests;
+mod controls;
 mod native;
 pub use native::{Area, PixelFormat};
 use serde_json::Value;
@@ -131,16 +134,18 @@ pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WIDGETS: usize = 4096;
 
 /// Owner-thread input commands; the renderer never executes application code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Click(usize),
     Change { widget: usize, value: u8 },
+    Native { widget: usize, payload: String },
 }
 impl InputEvent {
     pub fn command(self) -> String {
         match self {
             Self::Click(widget) => format!("click {widget}"),
             Self::Change { widget, value } => format!("change {widget} {value}"),
+            Self::Native { widget, payload } => format!("input {widget} {payload}"),
         }
     }
 }
@@ -175,6 +180,9 @@ struct Node {
     visible: bool,
     interactive: bool,
     value: f64,
+    control_value: Value,
+    config: Value,
+    enabled: bool,
     variant: String,
     asset: Option<usize>,
     fit: String,
@@ -348,6 +356,18 @@ pub struct Renderer {
     pub scale: f64,
     display: Option<native::Display>,
     format: PixelFormat,
+    native_input: bool,
+    native_pressed: bool,
+    origin: Point,
+    viewport_clip: Rect,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // Native objects borrow texture pixels. Destroy their descriptors and
+        // pending input animations before Rust drops the backing allocations.
+        drop(self.display.take());
+    }
 }
 
 impl Renderer {
@@ -394,6 +414,10 @@ impl Renderer {
             scale: 1.0,
             display: None,
             format: PixelFormat::Bgra8888,
+            native_input: false,
+            native_pressed: false,
+            origin: Point::ZERO,
+            viewport_clip: Rect::NOTHING,
         })
     }
 
@@ -508,10 +532,7 @@ impl Renderer {
                 node.kind == "Button"
                     && node.interactive
                     && self
-                        .hit_rects
-                        .get(node.id)
-                        .copied()
-                        .flatten()
+                        .hit_rect(node.id)
                         .is_some_and(|rect| rect.contains(point))
             })
             .map(|node| node.id)
@@ -519,11 +540,62 @@ impl Renderer {
 
     pub fn cancel_pointer(&mut self) {
         self.pointer = None;
+        self.native_pressed = false;
+        if let Some(display) = &self.display {
+            display.cancel_pointer();
+        }
+    }
+
+    /// Drain owned LVGL observations on the host/VM owner boundary.
+    pub fn poll_native_event(&self) -> Option<InputEvent> {
+        if !self.native_input || !self.input_enabled {
+            return None;
+        }
+        self.display.as_ref()?.poll_event()
+    }
+
+    pub fn uses_native_input(&self) -> bool {
+        self.native_input
+    }
+
+    /// Actual LVGL coordinates, including native scrolling and tab selection.
+    pub fn native_rect(&self, id: usize) -> Option<Rect> {
+        let rect = self.display.as_ref()?.rect(Some(id))?;
+        Some(Rect::from_min_size(
+            self.origin + rect.min * self.scale,
+            rect.size() * self.scale,
+        ))
+    }
+
+    pub fn keyboard_rect(&self) -> Option<Rect> {
+        let rect = self.display.as_ref()?.rect(None)?;
+        Some(Rect::from_min_size(
+            self.origin + rect.min * self.scale,
+            rect.size() * self.scale,
+        ))
+    }
+
+    fn native_pointer(&self, x: f64, y: f64, pressed: bool) -> Option<InputEvent> {
+        self.display.as_ref()?.pointer(
+            (Point::new(x, y) - self.origin) * (1.0 / self.scale),
+            pressed,
+        );
+        self.poll_native_event()
     }
 
     /// Capture one pointer until release. Buttons activate once on press;
     /// sliders continue receiving positions outside their original bounds.
     pub fn pointer_down(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if self.native_input {
+            if !self.input_enabled
+                || self.native_pressed
+                || !self.viewport_clip.contains(Point::new(x, y))
+            {
+                return None;
+            }
+            self.native_pressed = true;
+            return self.native_pointer(x, y, true);
+        }
         if self.pointer.is_some() || !self.input_enabled || !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -557,6 +629,13 @@ impl Renderer {
         if !x.is_finite() || !y.is_finite() || !self.input_enabled {
             return None;
         }
+        if self.native_input {
+            return if self.native_pressed {
+                self.native_pointer(x, y, true)
+            } else {
+                None
+            };
+        }
         let capture = self.pointer.as_mut()?;
         if !capture.slider {
             return None;
@@ -579,6 +658,13 @@ impl Renderer {
     }
 
     pub fn pointer_up(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if self.native_input {
+            if !self.input_enabled || !self.native_pressed || !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            self.native_pressed = false;
+            return self.native_pointer(x, y, false);
+        }
         let event = self.pointer_move(x, y);
         self.cancel_pointer();
         event
@@ -587,7 +673,8 @@ impl Renderer {
     pub fn visible_sliders(&self) -> Vec<usize> {
         self.nodes
             .iter()
-            .filter(|node| node.kind == "Slider" && node.interactive && self.is_visible(node.id))
+            .filter(|node| node.kind == "Slider" && node.interactive && self.is_visible(node.id)
+                && (!self.native_input || self.hit_rect(node.id).is_some()))
             .map(|node| node.id)
             .collect()
     }
@@ -596,12 +683,22 @@ impl Renderer {
     }
     /// Clipped physical canvas rectangle, suitable for synthetic pointer input.
     pub fn hit_rect(&self, id: usize) -> Option<Rect> {
+        if self.native_input {
+            let mut rect = self.native_rect(id)?.intersect(self.viewport_clip);
+            let mut parent = self.nodes.get(id)?.parent;
+            while let Some(id) = parent {
+                rect = rect.intersect(self.native_rect(id)?);
+                parent = self.nodes[id].parent;
+            }
+            return rect.is_positive().then_some(rect);
+        }
         self.hit_rects.get(id).copied().flatten()
     }
     pub fn visible_buttons(&self) -> Vec<usize> {
         self.nodes
             .iter()
-            .filter(|node| node.kind == "Button" && node.interactive && self.is_visible(node.id))
+            .filter(|node| node.kind == "Button" && node.interactive && self.is_visible(node.id)
+                && (!self.native_input || self.hit_rect(node.id).is_some()))
             .map(|node| node.id)
             .collect()
     }
@@ -638,7 +735,7 @@ impl Renderer {
             };
             if id == 0 && parent.is_some()
                 || id > 0 && parent.is_none()
-                || parent.is_some_and(|p| p >= id || nodes[p].kind != "View")
+                || parent.is_some_and(|p| p >= id || !controls::container(&nodes[p].kind))
             {
                 return Err("Widget parent must be an earlier View with one root".into());
             }
@@ -648,7 +745,7 @@ impl Renderer {
                     matches!(
                         *kind,
                         "View" | "Text" | "Button" | "Image" | "Progress" | "Slider"
-                    )
+                    ) || controls::kind(kind).is_some()
                 })
                 .ok_or("Invalid widget kind")?
                 .to_owned();
@@ -657,7 +754,7 @@ impl Renderer {
             }
             let style = parse_style(record["style"].as_str().ok_or("Missing widget style")?)?;
             let keys = style.as_object().unwrap();
-            if kind != "View"
+            if !controls::container(&kind)
                 && ["gap", "flexDirection", "alignItems", "justifyContent"]
                     .iter()
                     .any(|key| keys.contains_key(*key))
@@ -665,6 +762,7 @@ impl Renderer {
                 return Err("Only View supports container styles".into());
             }
             if !matches!(kind.as_str(), "View" | "Button")
+                && controls::kind(&kind).is_none()
                 && ["borderRadius", "borderWidth", "borderColor"]
                     .iter()
                     .any(|key| keys.contains_key(*key))
@@ -706,12 +804,13 @@ impl Renderer {
                 return Err("Only Image can reference an image asset".into());
             }
             if !matches!(kind.as_str(), "Progress" | "Slider")
+                && controls::kind(&kind).is_none()
                 && (record.get("value").is_some() || record.get("variant").is_some())
             {
                 return Err("Only Progress and Slider can have value and variant".into());
             }
             let visible = if let Some(value) = record.get("visible") {
-                if kind != "View" || id == 0 {
+                if (kind != "View" && controls::kind(&kind).is_none()) || id == 0 {
                     return Err("Only non-root Views have visibility".into());
                 }
                 value.as_bool().ok_or("Visibility must be Boolean")?
@@ -719,11 +818,28 @@ impl Renderer {
                 true
             };
             let ancestor = parent.map(|p| &nodes[p]);
+            let enabled = record
+                .get("enabled")
+                .map(|v| v.as_bool().ok_or("Enabled must be Boolean"))
+                .transpose()?
+                .unwrap_or(true)
+                && ancestor.is_none_or(|n| n.enabled);
             let interactive = record
                 .get("clickable")
                 .map(|value| value.as_bool().ok_or("Clickable must be Boolean"))
                 .transpose()?
-                .unwrap_or(kind == "Button");
+                .unwrap_or(kind == "Button" || controls::kind(&kind).is_some())
+                && enabled;
+            let config = record.get("config").cloned().unwrap_or(Value::Null);
+            let control_value = record.get("value").cloned().unwrap_or(Value::Null);
+            if controls::kind(&kind).is_some() {
+                controls::validate(&kind, &config, &control_value)?;
+            }
+            if (kind == "Tab" && ancestor.is_none_or(|n| n.kind != "TabView"))
+                || ancestor.is_some_and(|n| n.kind == "TabView" && kind != "Tab")
+            {
+                return Err("TabView children must be Tabs".into());
+            }
             let inherited_color = ancestor.map_or(Color::rgb(234, 242, 247), |n| n.color);
             let inherited_background = ancestor.map_or(Color::rgb(16, 24, 32), |n| n.background);
             let foreground = style
@@ -793,6 +909,9 @@ impl Renderer {
                 visible,
                 interactive,
                 value,
+                control_value,
+                config,
+                enabled,
                 variant,
                 asset,
                 fit,
@@ -807,6 +926,16 @@ impl Renderer {
                 nodes[parent].children.push(id);
             }
         }
+        for node in &nodes {
+            if node.kind == "TabView"
+                && node
+                    .control_value
+                    .as_u64()
+                    .is_none_or(|value| value as usize >= node.children.len())
+            {
+                return Err("TabView selection is outside its tabs".into());
+            }
+        }
         if self.nodes.len() != nodes.len()
             || self.nodes.iter().zip(&nodes).any(|(old, new)| {
                 old.kind != new.kind || old.variant != new.variant || old.parent != new.parent
@@ -817,6 +946,7 @@ impl Renderer {
             }
             self.cancel_pointer();
         }
+        self.native_input = nodes.iter().any(|n| controls::kind(&n.kind).is_some());
         self.nodes = nodes;
         if self.pointer.is_some_and(|capture| {
             !self.is_visible(capture.widget) || !self.nodes[capture.widget].interactive
@@ -844,7 +974,7 @@ impl Renderer {
                     0.0
                 });
             let mut size = match node.kind.as_str() {
-                "View" => {
+                "View" | "ScrollView" | "Tab" => {
                     let row = word(&node.style, "flexDirection", "column") == "row";
                     let children: Vec<_> = node
                         .children
@@ -889,6 +1019,13 @@ impl Renderer {
                 "Progress" if node.variant == "ring" => Point::splat(96.0),
                 "Progress" => Point::new(160.0, 12.0),
                 "Slider" => Point::new(160.0, 24.0),
+                "TextInput" | "Dropdown" => Point::new(180.0, 40.0),
+                "Switch" => Point::new(48.0, 26.0),
+                "Checkbox" => Point::new(180.0, 32.0),
+                "Calendar" => Point::new(260.0, 240.0),
+                "Chart" => Point::new(240.0, 160.0),
+                "Gauge" => Point::splat(120.0),
+                "TabView" => Point::new(320.0, 240.0),
                 _ => {
                     self.display
                         .as_ref()
@@ -927,7 +1064,17 @@ impl Renderer {
                 self.rects[id] = None;
                 continue;
             }
-            if node.kind != "View" {
+            if node.kind == "TabView" {
+                for child in &node.children {
+                    self.rects[*child] = Some(Rect::from_min_size(
+                        rect.min + Point::new(0.0, 44.0),
+                        Point::new(rect.width(), (rect.height() - 44.0).max(1.0)),
+                    ));
+                    self.clips[*child] = self.clips[id].intersect(rect);
+                }
+                continue;
+            }
+            if !controls::container(&node.kind) {
                 continue;
             }
             let pad = number(&node.style, "padding", 0.0)
@@ -1035,7 +1182,7 @@ impl Renderer {
         height: u32,
         enabled: bool,
         physical_clip: Rect,
-        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        mut load: impl FnMut(usize) -> Result<Vec<u8>, String>,
         flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         self.input_enabled = false;
@@ -1067,6 +1214,8 @@ impl Renderer {
             .clamp(0.001, 4.0);
         let display_rect = Rect::from_center_size(available * 0.5, logical * self.scale);
         let physical_clip = physical_clip.intersect(Rect::from_min_size(Point::ZERO, available));
+        self.origin = display_rect.min;
+        self.viewport_clip = display_rect.intersect(physical_clip);
         let sizes = self.sizes()?;
         self.layout(logical, &sizes);
         let scale = self.scale;
@@ -1085,93 +1234,125 @@ impl Renderer {
                 rect.intersect(clip).is_positive().then_some(asset)
             })
             .collect();
-        self.cache_visible(&visible, load)?;
-        let display = self.display.as_ref().unwrap();
-        display.begin(self.nodes.len())?;
-        for node in &self.nodes {
-            let rect = self.rects[node.id].unwrap_or(Rect::NOTHING);
-            let hit = transform(self.clips[node.id].intersect(rect))
-                .intersect(display_rect)
-                .intersect(physical_clip);
-            let hidden = !hit.is_positive();
-            if !hidden {
-                self.hit_rects[node.id] = Some(hit);
-                self.input_rects[node.id] = Some(transform(rect));
-            }
-            let parent_rect = node
-                .parent
-                .and_then(|id| self.rects[id])
-                .unwrap_or(Rect::NOTHING);
-            // LVGL positions children from the parent's content origin, which
-            // already includes its border. uVM rectangles use absolute pixels.
-            let parent_border = node
-                .parent
-                .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
-            let kind = match node.kind.as_str() {
-                "Text" => 1,
-                "Button" => 2,
-                "Image" => 3,
-                "Progress" if node.variant == "ring" => 5,
-                "Progress" => 4,
-                "Slider" => 6,
-                _ => 0,
-            };
-            let (foreground, background) = if matches!(node.kind.as_str(), "Progress" | "Slider") {
-                (
-                    node.style
-                        .get("color")
-                        .map(|value| color(value.as_str().unwrap()).unwrap())
-                        .unwrap_or(Color::rgb(100, 214, 177)),
-                    node.style
-                        .get("backgroundColor")
-                        .map(|value| color(value.as_str().unwrap()).unwrap())
-                        .unwrap_or(Color::rgb(48, 65, 82)),
-                )
-            } else {
-                (node.color, node.background)
-            };
-            let text = native::string(&if kind == 5 {
-                format!("{:.0}%", node.value)
-            } else {
-                node.text.clone()
-            });
-            let texture = node.asset.and_then(|id| self.textures.get(&id));
-            let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
-            display.upsert(&native::Widget {
-                id: node.id as u32,
-                parent: node.parent.map_or(-1, |id| id as i32),
-                kind,
-                x: (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
-                y: (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
-                width: rect.width().round().max(1.0) as i32,
-                height: rect.height().round().max(1.0) as i32,
-                hidden: u32::from(hidden),
-                foreground: foreground.argb(),
-                background: background.argb(),
-                border: node.border.argb(),
-                font_size: node.font_size.round() as i32,
-                bold: i32::from(node.bold),
-                align: match word(&node.style, "textAlign", "center") {
-                    "left" => 1,
-                    "right" => 2,
-                    _ => 0,
-                },
-                padding: number(&node.style, "padding", 0.0).round() as i32,
-                radius: number(&node.style, "borderRadius", 0.0).round() as i32,
-                border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
-                value: (node.value * 100.0).round() as i32,
-                fit: match node.fit.as_str() {
-                    "cover" => 1,
-                    "stretch" => 2,
-                    _ => 0,
-                },
-                image_width: source[0] as i32,
-                image_height: source[1] as i32,
-                text: text.as_ptr(),
-                pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
-            })?;
+        if !self.native_input {
+            self.cache_visible(&visible, &mut load)?;
         }
-        display.render(flush)?;
+        self.display.as_ref().unwrap().begin(self.nodes.len())?;
+        // Native containers own scrolling and tab coordinates. Lay them out
+        // first, then load only images actually visible in those coordinates.
+        for pass in 0..if self.native_input { 2 } else { 1 } {
+            for node in &self.nodes {
+                if pass == 1 && node.asset.is_none() {
+                    continue;
+                }
+                let rect = self.rects[node.id].unwrap_or(Rect::NOTHING);
+                let hit = transform(self.clips[node.id].intersect(rect))
+                    .intersect(display_rect)
+                    .intersect(physical_clip);
+                let hidden = if self.native_input {
+                    !self.is_visible(node.id)
+                } else {
+                    !hit.is_positive()
+                };
+                if !hidden {
+                    self.hit_rects[node.id] = Some(hit);
+                    self.input_rects[node.id] = Some(transform(rect));
+                }
+                let parent_rect = node
+                    .parent
+                    .and_then(|id| self.rects[id])
+                    .unwrap_or(Rect::NOTHING);
+                // LVGL positions children from the parent's content origin, which
+                // already includes its border. uVM rectangles use absolute pixels.
+                let parent_border = node
+                    .parent
+                    .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
+                let kind = match node.kind.as_str() {
+                    "Text" => 1,
+                    "Button" => 2,
+                    "Image" => 3,
+                    "Progress" if node.variant == "ring" => 5,
+                    "Progress" => 4,
+                    "Slider" => 6,
+                    other => controls::kind(other).unwrap_or(0),
+                };
+                let (foreground, background) =
+                    if matches!(node.kind.as_str(), "Progress" | "Slider") {
+                        (
+                            node.style
+                                .get("color")
+                                .map(|value| color(value.as_str().unwrap()).unwrap())
+                                .unwrap_or(Color::rgb(100, 214, 177)),
+                            node.style
+                                .get("backgroundColor")
+                                .map(|value| color(value.as_str().unwrap()).unwrap())
+                                .unwrap_or(Color::rgb(48, 65, 82)),
+                        )
+                    } else {
+                        (node.color, node.background)
+                    };
+                let text = native::string(&if kind == 5 {
+                    format!("{:.0}%", node.value)
+                } else {
+                    node.text.clone()
+                });
+                // Native pass 0 only establishes geometry for visibility.
+                // Keep descriptors detached until cache eviction is complete.
+                let texture = if self.native_input && pass == 0 {
+                    None
+                } else {
+                    node.asset.and_then(|id| self.textures.get(&id))
+                };
+                let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
+                let control = controls::Data::new(node, self.native_input, node.enabled && enabled);
+                self.display.as_ref().unwrap().upsert(&native::Widget {
+                    id: node.id as u32,
+                    parent: node.parent.map_or(-1, |id| id as i32),
+                    kind,
+                    x: (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
+                    y: (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
+                    width: rect.width().round().max(1.0) as i32,
+                    height: rect.height().round().max(1.0) as i32,
+                    hidden: u32::from(hidden),
+                    foreground: foreground.argb(),
+                    background: background.argb(),
+                    border: node.border.argb(),
+                    font_size: node.font_size.round() as i32,
+                    bold: i32::from(node.bold),
+                    align: match word(&node.style, "textAlign", "center") {
+                        "left" => 1,
+                        "right" => 2,
+                        _ => 0,
+                    },
+                    padding: number(&node.style, "padding", 0.0).round() as i32,
+                    radius: number(&node.style, "borderRadius", 0.0).round() as i32,
+                    border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
+                    value: (node.value * 100.0).round() as i32,
+                    fit: match node.fit.as_str() {
+                        "cover" => 1,
+                        "stretch" => 2,
+                        _ => 0,
+                    },
+                    image_width: source[0] as i32,
+                    image_height: source[1] as i32,
+                    text: text.as_ptr(),
+                    pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
+                    control: &control.raw,
+                })?;
+            }
+            if self.native_input && pass == 0 {
+                let visible = self
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        let asset = node.asset?;
+                        self.hit_rect(node.id)?.is_positive().then_some(asset)
+                    })
+                    .collect();
+                self.cache_visible(&visible, &mut load)?;
+            }
+        }
+        self.display.as_ref().unwrap().render(flush)?;
         self.input_enabled = enabled;
         if let Some(capture) = &mut self.pointer {
             if let Some(rect) = self.input_rects.get(capture.widget).copied().flatten() {

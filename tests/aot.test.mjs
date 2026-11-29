@@ -64,6 +64,21 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		return compiled;
 	}
 	try {
+		await t.test('native widget typed events and reactive chart arrays agree across LLVM and interpreter', async () => {
+			const binary = compileSource(`import {View,Text,Button,state,render} from '@silicts/ui';
+				import {TextInput,Switch,Chart} from '@silicts/widgets';import {createDisplay} from '@silicts/display';
+				const display=createDisplay();render(Demo,{display});
+				function Demo(){const text=state('Hi');const checked=state(false);const point=state(20);return <View>
+					<TextInput value={text.value} onChange={value=>text.value=value}/>
+					<Switch checked={checked.value} onChange={value=>checked.value=value}/>
+					<Chart series={[{name:'A',color:'#2196f3',points:[10,20]}]} data={[[10,point.value]]}/>
+					<Button onClick={()=>point.value=60}>Update</Button><Text>{text.value}</Text></View>;}`, { fileName: join(directory, 'widgets.tsx'), target: 'desktop' });
+			const app = await compile(binary);
+			const result = equal(app, ['input 1 "Hello"', 'input 2 true', 'click 4', 'input 1 42', 'reset']);
+			assert.equal(result.replies[1].widgets[1].value, 'Hello');
+			assert.equal(result.replies[2].widgets[2].value, true);
+			assert.deepEqual(result.replies[3].widgets[3].value, [[10,60]]);
+		});
 		await t.test('Slider numeric callbacks and display brightness agree across interpreter and LLVM', async () => {
 			const binary = compileSource(`import {View,Text,Slider,state,render} from '@silicts/ui';
 				import {createDisplay,setBrightness} from '@silicts/display';
