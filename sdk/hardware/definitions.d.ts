@@ -2,10 +2,20 @@
 
 declare module '@uvm/target' {
 	/** Resolved statically from the selected build target. Pin aliases are checked by the compiler. */
-	export const target: { readonly id: string; readonly chip: string; readonly pins: Readonly<Record<string, number>> };
+	export const target: { readonly id: string; readonly chip: string; readonly pins: Readonly<Record<string, number>>; readonly drives?: Readonly<Record<string, import('@uvm/hardware/definitions').DriveDefinition>> };
 }
 
 declare module '@uvm/hardware/definitions' {
+	export type DriveDefinition =
+		{ type: 'directory'; filesystem: 'host' } |
+		{ type: 'flash'; filesystem: 'fatfs'; partition: { label: string; offset: number; size: number } } |
+		{ type: 'sdcard' | 'emmc'; filesystem: 'fatfs'; connection: {
+			kind: 'sdmmc'; port: 0 | 1; width: 1 | 4 | 8; frequencyHz: number;
+			pins: { clk: number; cmd: number; d0: number; d1?: number; d2?: number; d3?: number; d4?: number; d5?: number; d6?: number; d7?: number };
+		} } |
+		{ type: 'sdcard'; filesystem: 'fatfs'; connection: {
+			kind: 'spi'; port: 2 | 3; frequencyHz: number; pins: { sck: number; mosi: number; miso: number; cs: number };
+		} };
 	export interface ChipDefinition {
 		id: string;
 		cpuFrequenciesMHz?: readonly number[];
@@ -24,6 +34,8 @@ declare module '@uvm/hardware/definitions' {
 		exposedPins: readonly number[];
 		reservedPins: Readonly<Record<string, string>>;
 		pins: Readonly<Record<string, number>>;
+		/** Passive storage descriptions; linked filesystem calls activate these resources. */
+		drives?: Readonly<Record<string, DriveDefinition>>;
 		firmware?: { flashSizeMiB: 8 | 16; consoleUart: { port: 0; tx: number; rx: number; baudRate: number } };
 		defaultDisplay?: {
 			/** Final logical viewport dimensions at the default rotation. */

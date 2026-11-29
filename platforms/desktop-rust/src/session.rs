@@ -337,6 +337,7 @@ fn load_package(path: &Path) -> Result<Package, String> {
         return Err("Package must be a regular file no larger than 8 MiB".into());
     }
     let mut package = Package::from_reader(BufReader::new(file))?;
+    package.set_filesystem_source(path)?;
     package.set_asset_source(Box::new(asset_files::AssetFiles::new(path)?));
     Ok(package)
 }

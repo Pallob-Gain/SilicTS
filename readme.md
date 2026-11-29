@@ -16,6 +16,8 @@ Library foundations now include `switch`, `for...of`, `for...in`, bounded Map/Se
 
 ## Compilation and execution
 
+The [filesystem SDK](docs/filesystem-guide.md) provides Promise-based file operations over board-defined flash, SD-card and eMMC drives. The [persistent storage example](examples/filesystem/README.md) shows mounting, bounded binary I/O and a saved run counter. Filesystem firmware support is selected independently of display and networking; mounting never formats storage automatically.
+
 Track supported language features and remaining work in the [feature implementation tracker](docs/feature-status.md), with separate implemented, partial, and not-yet-implemented statuses.
 
 Reusable source libraries now support objects/arrays, generic functions, imported initialization, classes with inheritance/private members/accessors, and modern TypeScript decorators. Start with `npm run sim:libraries` or `npm run sim:classes`, then read the [source-library guide](docs/libraries-guide.md), [class guide](docs/classes-guide.md), and [SPI/I2C driver guide](docs/bus-libraries-guide.md). These features compile through the shared interpreter/LLVM path; they do not provide full npm or JavaScript compatibility.

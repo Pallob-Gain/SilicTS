@@ -57,6 +57,14 @@ export function validateFirmwareProtocolConfig(config, features) {
 	}
 }
 
+export function validateFirmwareFilesystemConfig(config, features) {
+	if (features.filesystem && (config.FATFS_LFN_HEAP !== true || config.FATFS_MAX_LFN !== 128
+		|| config.FATFS_API_ENCODING_UTF_8 !== true || config.FATFS_VOLUME_COUNT !== 4
+		|| config.FATFS_FS_LOCK !== 8 || config.WL_SECTOR_SIZE !== 4096)) {
+		throw new Error('Generated filesystem configuration must preserve bounded UTF-8 names, file locks, four volumes and 4096-byte wear-levelled sectors');
+	}
+}
+
 export function validateFirmwareBuildConfig(config, board, console, buildOptions) {
 	const primary = ['ESP_CONSOLE_UART_DEFAULT', 'ESP_CONSOLE_UART_CUSTOM', 'ESP_CONSOLE_USB_CDC', 'ESP_CONSOLE_USB_SERIAL_JTAG', 'ESP_CONSOLE_NONE'];
 	const selected = console.transport === 'uart' ? 'ESP_CONSOLE_UART_CUSTOM' : console.transport === 'usb' ? 'ESP_CONSOLE_USB_SERIAL_JTAG' : 'ESP_CONSOLE_NONE';

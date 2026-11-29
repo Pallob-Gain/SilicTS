@@ -1,0 +1,130 @@
+# Filesystems and board storage
+
+SilicTS provides an asynchronous, Node-inspired filesystem API from `@silicts/fs` or `@silicts/fs/promises`. Public helpers are executable TypeScript modules. Trusted native bindings perform bounded storage operations on a host worker or the ESP32 storage worker; completion resumes the application on its runtime owner. Calling an async function does not create an application thread.
+
+ESP32 starts one filesystem worker lazily, with a 6 KiB stack. It sleeps between jobs and is reused across application resets; each reset still closes the application's files and volumes. There is no new worker for each asynchronous call.
+
+```ts
+import * as fs from '@silicts/fs/promises';
+
+await fs.mount('flash');
+try {
+	await fs.mkdir('/flash/settings', { recursive: true });
+	await fs.writeFile('/flash/settings/name.txt', 'SilicTS');
+	console.log(await fs.readFile('/flash/settings/name.txt', 'utf8'));
+} finally {
+	await fs.unmount('flash');
+}
+```
+
+Volumes must already be formatted. Mounting never formats a device after failure. `format('flash')` is a separate, destructive operation allowed only while the volume is unmounted; on ESP32 it supports flash FAT volumes, not SD cards or eMMC. The simulator can explicitly clear its private drive directories. The [filesystem example](../examples/filesystem/README.md) provides a separate first-time formatter.
+
+## Board drives and optional firmware support
+
+Storage is described alongside the board's other hardware. For example, the Hosyond profile declares:
+
+```ts
+drives: {
+	flash: {
+		type: 'flash', filesystem: 'fatfs',
+		partition: { label: 'storage', offset: 0x800000, size: 0x200000 },
+	},
+	sd: {
+		type: 'sdcard', filesystem: 'fatfs',
+		connection: {
+			kind: 'sdmmc', port: 1, width: 4, frequencyHz: 20000000,
+			pins: { clk: 38, cmd: 40, d0: 39, d1: 41, d2: 48, d3: 47 },
+		},
+	},
+}
+```
+
+`sdcard` also accepts an SPI connection with `port`, `frequencyHz`, and `pins: { sck, mosi, miso, cs }`. `emmc` uses an SDMMC connection. SDMMC supports 1-, 4-, or 8-bit wiring as permitted by the drive type and target. The desktop profile uses `{ type: 'directory', filesystem: 'host' }`. Drive names are 1–16 lowercase ASCII characters, beginning with a letter; subsequent characters can also be digits, `_`, or `-`.
+
+Definitions are passive until a reachable filesystem native call activates storage support. An unused import adds no filesystem native bindings or storage metadata. Ordinary SDK class initialization can still select the object-support package format; this does not enable storage. Active filesystem packages use UVM21 and carry the selected board's drive declarations. The build validates storage pins/controllers and flash partition bounds/conflicts. Firmware selects FATFS, wear levelling and SD dependencies from those verified declarations. A display-only or networking-only application does not gain filesystem firmware dependencies from the presence of drives in its board profile.
+
+The present implementation includes all declared drives once filesystem support is reachable. It does not yet eliminate individual unused drives based on string-valued `mount()` calls. Only mounting opens the hardware device. Adding flash storage to an existing board requires choosing a non-overlapping partition layout; the build does not move existing data automatically.
+
+ESP-IDF's FATFS component has transitive SD and wear-levelling dependencies even for a flash-only build. Adapter compile guards and linker elimination remove unused paths; dependency selection does not mean every unused FATFS subcomponent is excluded from compilation.
+
+Existing flash content must be a compatible ESP-IDF FATFS volume with wear levelling. SPIFFS, LittleFS and raw FAT flash images are not interchangeable with that layout. This version does not add drivers for those other filesystems. The current firmware/assets layouts occupy the first 8 MiB; new flash volumes use the remaining space on a 16 MiB board, while the 8 MiB reference profile can use external SD/eMMC storage.
+
+## API
+
+All operations return Promises. Paths begin with their drive name, such as `/flash/settings/name.txt` or `/sd/records.csv`.
+
+| Operation | Behavior |
+| --- | --- |
+| `mount(name)` / `unmount(name)` | Open/close a declared volume; close files before unmounting. |
+| `format(name)` | Explicitly erase and prepare an unmounted supported volume. |
+| `open(path, flags = 'r')` | Return an owned `FileHandle`. |
+| `readFile(path)` | Return a `Buffer`, up to 64 KiB. |
+| `readFile(path, 'utf8')` | Return decoded UTF-8 text, up to 64 KiB of file bytes. |
+| `writeFile(path, stringOrBuffer)` | Create or truncate, write, sync and close; input up to 64 KiB. |
+| `appendFile(path, stringOrBuffer)` | Create or append, sync and close; input up to 64 KiB. |
+| `stat(path)` | Return `size`, `mtimeMs`, `isFile()` and `isDirectory()`. |
+| `readdir(path)` | Return child names; oversized directories reject instead of truncating. |
+| `mkdir(path, { recursive: true })` | Create parent directories; existing directories are accepted. |
+| `mkdir(path)` | Create one directory; an existing entry rejects. |
+| `unlink(path)` | Remove a file. |
+| `rmdir(path)` | Remove an empty directory. |
+| `rename(from, to)` | Rename within one volume; an existing destination rejects with `EEXIST`. |
+
+Open flags are `r`, `r+`, `w`, `w+`, `a`, `a+`, `wx`, `wx+`, `ax`, and `ax+`. `w` truncates an existing file, `a` appends, `+` allows reading and writing, and `x` requires a new file. This is a bounded subset of Node's API: it does not provide numeric file descriptors, callbacks, synchronous I/O, Node streams, file watchers, symbolic links, permissions management, or arbitrary encoding/options objects. Rename deliberately does not replace an existing destination, so its behavior is consistent across host filesystems and FAT.
+
+## Bounded reads and writes
+
+Use `FileHandle` for files larger than the whole-file helper limit:
+
+```ts
+const file = await fs.open('/sd/records.csv', 'r');
+try {
+	while (true) {
+		const bytes = await file.read(4096);
+		if (bytes.length === 0) break; // EOF
+		console.log('Read bytes:', bytes.length);
+	}
+} finally {
+	await file.close();
+}
+```
+
+`file.read(maximum = 4096, position?)` accepts an integer maximum from 1 to 4096 and returns at most that many bytes. `file.write(stringOrBuffer, position?)` accepts at most 4096 bytes and returns the number written; callers should handle partial writes. `file.sync()` flushes file data, and `file.close()` releases the capability. Repeated SDK `close()` calls are harmless. A file handle permits one outstanding operation; await it before another read, write, sync, or close. Aliases share the SDK handle's busy check; native providers independently validate capabilities and serialize their worker jobs.
+
+Omitting `position` advances the current file offset. Explicit nonnegative integer positions leave that offset unchanged. Positioned writes on append handles reject instead of depending on platform-specific append behavior. Write inputs are copied before submission, so mutating a source `Buffer` afterward cannot change queued bytes. Reads return owned mutable buffers.
+
+Current bounds are:
+
+| Resource | Limit |
+| --- | --- |
+| Native read/write chunk | 4 KiB |
+| Whole-file helper input/output | 64 KiB |
+| File length / explicit position | 16 MiB maximum; writes cannot extend beyond it |
+| Open files | 8 per application filesystem provider |
+| Private simulator volume contents | 64 MiB |
+| Directory listing / listing JSON | 64 names / 16 KiB |
+| UTF-8 path / component | 256 bytes / 128 bytes |
+
+Whole-file reads use a bounded 64 KiB scratch buffer and compact the result for small files; they are conveniences, not streaming APIs. FAT timestamp precision and clock availability depend on the device; `mtimeMs` is metadata, not a monotonic timer. Directory ordering is unspecified, and file-name case behavior follows the underlying filesystem.
+
+## Paths, errors and lifecycle
+
+Only canonical absolute paths are accepted. Root volumes use `/flash`, not `/flash/`. Empty components, `.`, `..`, backslashes, colons, control characters, FAT-reserved characters (`?*<>|"`), trailing spaces/dots, and Windows device names such as `CON` or `COM1.txt` are rejected. Native checks repeat SDK validation. Desktop storage is confined to `<package>.storage/<drive>` or `<executable>.storage/<drive>`; links and unsupported special files are rejected. It cannot reach arbitrary computer files.
+
+Expected I/O failures reject with a source `FsError` that exposes `name`, `code`, `message`, and `toString()`. Use the code rather than matching a platform's text:
+
+```ts
+try {
+	console.log(await fs.readFile('/flash/optional.txt', 'utf8'));
+} catch (error) {
+	if (error instanceof fs.FsError && error.code === 'ENOENT') {
+		console.log('No saved file yet');
+	} else {
+		throw error;
+	}
+}
+```
+
+`FsError` is an ordinary SilicTS source class, not a built-in `Error` subclass. Common codes include `ENOENT`, `EEXIST`, `ENODEV`, `EBUSY`, `EBADF`, `EINVAL`, `EFBIG`, `ENAMETOOLONG`, `ENOSPC`, `ENOTEMPTY`, `EXDEV`, and `EOVERFLOW`. Fatal VM traps still follow the runtime's separate panic policy.
+
+Reset/disposal cancels outstanding work, invalidates old capabilities, and closes files and volumes. Saved data remains unless explicitly overwritten, deleted, or formatted. Cancellation cannot roll back a write that the storage driver already completed. `writeFile()` is not an atomic transaction; applications needing recoverable settings should write separate versioned files, sync them, and define recovery for their chosen filesystem. Desktop tests verify logic and confinement; SD/eMMC electrical compatibility and power-loss behavior need physical testing.

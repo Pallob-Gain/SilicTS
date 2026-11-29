@@ -7,6 +7,7 @@ export default {
 	"chip": "desktop",
 	"module": "simulated",
 	"revision": "1",
+	"drives": { "flash": { "type": "directory", "filesystem": "host" } },
 	"defaultDisplay": { "driver": "virtual", "width": 320, "height": 240, "rotation": 0 },
 	"defaultTouch": { "driver": "virtual" },
 	"exposedPins": [

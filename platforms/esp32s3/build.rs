@@ -6,6 +6,7 @@ fn main() {
         "UVM_FIRMWARE_ASSETS",
         "UVM_FIRMWARE_MODE",
         "UVM_FIRMWARE_NETWORK",
+        "UVM_FIRMWARE_FILESYSTEM",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -20,6 +21,10 @@ fn main() {
     }
     println!("cargo:rustc-check-cfg=cfg(uvm_aot)");
     println!("cargo:rustc-check-cfg=cfg(uvm_network)");
+    println!("cargo:rustc-check-cfg=cfg(uvm_filesystem)");
+    if env::var("UVM_FIRMWARE_FILESYSTEM").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=uvm_filesystem");
+    }
     if env::var("UVM_FIRMWARE_NETWORK").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=uvm_network");
     }

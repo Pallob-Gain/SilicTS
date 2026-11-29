@@ -57,6 +57,12 @@
 		"build:firmware": "npm run silicts:build -- examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/firmware.uvm && npm run silicts:firmware -- out/firmware.uvm -o out/firmware-device",
 		"upload:firmware": "npm run upload:binary -- --directory out/firmware-device --port COM45",
 
+		"build:filesystem:package": "npm run silicts:build -- examples/filesystem/main.ts --target hosyond-esp32s3-2.8cap -o out/filesystem.uvm",
+		"build:filesystem": "npm run build:filesystem:package && npm run silicts:firmware -- out/filesystem.uvm -o out/filesystem-device --console usb",
+		"sim:filesystem": "npm run silicts:build -- examples/filesystem/main.ts --target desktop -o out/filesystem-desktop.uvm && npm run silicts:run -- out/filesystem-desktop.uvm --headless",
+		"upload:filesystem": "npm run upload:binary -- --directory out/filesystem-device --port COM46",
+		"test:filesystem": "cargo build -p uvm-runtime && cargo test -p uvm-runtime filesystem && node --test --test-concurrency=2 tests/filesystem*.test.mjs",
+
 		"build:gpios:package": "npm run silicts:build -- examples/gpios/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm",
 		"build:gpios": "npm run build:gpios:package && npm run silicts:firmware -- out/gpios.uvm -o out/gpios-device",
 		"sim:gpios": "npm run build:gpios:package && npm run silicts:run -- out/gpios.uvm --gui",

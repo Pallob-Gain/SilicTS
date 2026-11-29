@@ -9,6 +9,10 @@
 		"moduleResolution": "Bundler",
 		"moduleDetection": "force",
 		"paths": {
+			"@silicts/fs": ["./sdk/fs/index.ts"],
+			"@silicts/fs/promises": ["./sdk/fs/index.ts"],
+			"@uvm/fs": ["./sdk/fs/index.ts"],
+			"@uvm/fs/promises": ["./sdk/fs/index.ts"],
 			"@silicts/resources": ["./sdk/resources/index.ts"],
 			"@uvm/resources": ["./sdk/resources/index.ts"],
 			"@silicts/net": ["./sdk/net/index.ts"],

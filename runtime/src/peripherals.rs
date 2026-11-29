@@ -653,6 +653,7 @@ mod tests {
 
     fn hardware() -> Hardware {
         Hardware {
+            drives: Vec::new(),
             touch: None,
             touch_explicit: false,
             target: "desktop".into(),

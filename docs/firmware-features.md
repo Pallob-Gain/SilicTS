@@ -11,6 +11,7 @@ features by itself. No additional command-line switches are needed.
 | Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
 | TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
 | WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
+| Linked `@silicts/fs` operations | Filesystem worker and FATFS; flash/SDMMC/SD SPI backends selected from board drive metadata, independently of GUI and networking |
 | Installed native libraries | Only the linked libraries' generated wrappers, sources, and recipe dependencies |
 | `--usb-dfu-on-boot enable` | USB DFU/TinyUSB support, independently of display or networking |
 
@@ -32,6 +33,14 @@ module initialization does. Selection is conservative: a retained call inside a
 constant-false branch can still select the group because that branch is not yet
 eliminated by the compiler.
 
+Filesystem imports follow the same selection rule. Declaring `drives` in a board
+profile alone does not add FATFS, storage partitions or driver pin claims. When
+filesystem calls are linked, all configured drives are retained because mount
+names may be computed at runtime. Mounting remains explicit and never formats a
+drive automatically. The generated partition table can describe a writable flash
+volume, but normal firmware uploads contain no storage image. See the
+[filesystem guide](filesystem-guide.md) for paths, limits and provisioning.
+
 ## Inspect the build
 
 The build prints whether GUI and networking are enabled. The generated
@@ -42,7 +51,9 @@ The build prints whether GUI and networking are enabled. The generated
   "features": {
     "gui": false,
     "network": true,
-    "networkApis": ["http", "wifi"]
+    "networkApis": ["http", "wifi"],
+    "filesystem": false,
+    "filesystemDrivers": []
   },
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]
 }
@@ -70,6 +81,14 @@ UDP adapter code is also guarded by its linked imports, although it adds no IDF
 dependency beyond the base network group. Wi-Fi, TCP and HTTP currently share one
 adapter and dependency set; choosing only TCP does not yet remove its HTTP and
 Wi-Fi implementation. The `networkApis` list does not claim otherwise.
+
+Filesystem support is selected separately. Without linked filesystem operations,
+the firmware omits the SilicTS storage worker and its FATFS requirement. When
+selected, all board-declared drives are retained, with adapter branches enabled
+for their flash, SDMMC or SD SPI backends. ESP-IDF's FATFS component has shared
+wear-levelling and SD dependencies; `filesystemDrivers` describes enabled SilicTS
+backends, not complete removal of every other transitive IDF component. A native
+library can also independently require FATFS.
 
 Both currently supported ESP32-S3 board profiles require octal PSRAM. Its
 `esp_psram` component is retained even for headless builds, and the builder and

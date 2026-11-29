@@ -92,6 +92,13 @@ export default {
 		UART_TX: 43, UART_RX: 44, RGB_LED: 42, BATTERY_ADC: 9, AUDIO_ENABLE: 1,
 		BUTTON: 0, GPIO2: 2, GPIO3: 3, GPIO14: 14, GPIO21: 21,
 	},
+	drives: {
+		flash: { type: 'flash', filesystem: 'fatfs', partition: { label: 'storage', offset: 0x800000, size: 0x200000 } },
+		sd: { type: 'sdcard', filesystem: 'fatfs', connection: {
+			kind: 'sdmmc', port: 1, width: 4, frequencyHz: 20000000,
+			pins: { clk: 38, cmd: 40, d0: 39, d1: 41, d2: 48, d3: 47 },
+		} },
+	},
 	defaultDisplay: {
 		driver: 'ili9341',
 		width: 320, height: 240, rotation: 90,

@@ -29,6 +29,8 @@ export class BindingRegistry {
 			return { type: type.getSymbol(), member: descriptor.member ? type.getProperty(descriptor.member) : undefined };
 		};
 		for (const binding of natives) {
+			if (binding.hardware && (!Array.isArray(binding.hardware) || binding.hardware.some(key => typeof key !== 'string' || !key)))
+				throw new Error('Native hardware requirements must be an array of metadata field names');
 			if (binding.options && (!Array.isArray(binding.options) || binding.options.length !== binding.parameters.length ||
 				binding.options.some(key => typeof key !== 'string') || new Set(binding.options).size !== binding.options.length))
 				throw new Error('Native options projection must name one unique field for each parameter');

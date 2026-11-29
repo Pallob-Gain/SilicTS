@@ -82,11 +82,13 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 		if(hardware.display.connection.frequencyHz>40000000)throw new Error('Reference display SPI frequency must not exceed 40 MHz');
 	}
 	// Reuse the declarative board/chip catalog; no duplicate lists of valid pins.
-	const validated=validateHardwareConfig(hardware),pins=new Set();
+	const filesystem=(description.nativeImports??[]).some(binding=>binding.name.startsWith('silicts.fs.'));
+	const validated=validateHardwareConfig(filesystem?{...hardware,drives:hardware.drives??[],hardwareRequirements:['drives']}:hardware),pins=new Set();
 	for(const gpio of validated.gpios)pins.add(gpio.pin);
 	for(const peripheral of validated.peripherals??[])pins.add(peripheral.pin);
 	for(const uart of validated.uarts??[]){pins.add(uart.pins.tx);pins.add(uart.pins.rx);}
 	for(const bus of validated.buses)for(const pin of Object.values(bus.pins))if(pin!==null)pins.add(pin);
+	for(const drive of validated.drives??[])for(const pin of Object.values(drive.connection?.pins??{}))if(pin!==null)pins.add(pin);
 	if(validated.display)for(const name of ['cs','dc','reset']){const pin=validated.display.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(validated.touch)for(const name of ['reset','interrupt']){const pin=validated.touch.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(console.transport==='uart') {
@@ -108,6 +110,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 		claimed.add(pin);
 	}
 	const controllers=new Set([...validated.buses.map(bus=>`${bus.kind}:${bus.port}`),...(validated.uarts??[]).map(uart=>`uart:${uart.port}`)]);
+	for(const drive of validated.drives??[])if(drive.connection)controllers.add(`${drive.connection.kind}:${drive.connection.port}`);
 	if(console.transport==='uart')controllers.add(`uart:${console.port}`);
 	if(legacyTouch)controllers.add(`i2c:${legacyTouch.port}`);
 	const claimedControllers=new Set(),chip=CHIP_PROFILES[board.chip];

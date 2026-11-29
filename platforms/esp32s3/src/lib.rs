@@ -20,6 +20,8 @@ use uvm_runtime::{
 };
 #[cfg(uvm_network)]
 mod network;
+#[cfg(uvm_filesystem)]
+mod filesystem;
 mod application {
     include!(concat!(env!("OUT_DIR"), "/app.rs"));
 }
@@ -145,6 +147,8 @@ const TX_LIMIT: usize = 65536;
 struct Device {
     #[cfg(uvm_network)]
     network: network::Network,
+    #[cfg(uvm_filesystem)]
+    filesystem: filesystem::Filesystem,
     gpios: Vec<u16>,
     buses: Vec<Bus>,
     ports: Vec<u8>,
@@ -239,21 +243,36 @@ impl Hardware {
     }
 }
 impl PlatformHardware for Hardware {
-    #[cfg(uvm_network)]
+    #[cfg(any(uvm_network, uvm_filesystem))]
     fn native_async_start(
         &mut self,
         request: uvm_runtime::native_async::Request,
         completion: uvm_runtime::native_async::CompletionSender,
     ) -> Result<(), uvm_runtime::native_async::StartError> {
-        self.0.borrow_mut().network.start(request, completion)
+        #[cfg(uvm_filesystem)]
+        if request.operation.starts_with("silicts.fs.") {
+            return self.0.borrow_mut().filesystem.start(request, completion);
+        }
+        #[cfg(uvm_network)]
+        if !request.operation.starts_with("silicts.fs.") {
+            return self.0.borrow_mut().network.start(request, completion);
+        }
+        Err(uvm_runtime::native_async::StartError::Rejected("ENOTSUP: native provider is not linked".into()))
     }
-    #[cfg(uvm_network)]
+    #[cfg(any(uvm_network, uvm_filesystem))]
     fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
+        #[cfg(uvm_filesystem)]
+        self.0.borrow_mut().filesystem.cancel(id);
+        #[cfg(uvm_network)]
         self.0.borrow_mut().network.cancel(id);
     }
-    #[cfg(uvm_network)]
+    #[cfg(any(uvm_network, uvm_filesystem))]
     fn native_async_poll(&mut self) -> Result<(), String> {
-        self.0.borrow_mut().network.poll()
+        #[cfg(uvm_filesystem)]
+        self.0.borrow_mut().filesystem.poll()?;
+        #[cfg(uvm_network)]
+        self.0.borrow_mut().network.poll()?;
+        Ok(())
     }
     fn wall_time_ms(&mut self) -> Result<f64, String> {
         Ok(unsafe { uvm_wall_time_ms() })
@@ -263,6 +282,10 @@ impl PlatformHardware for Hardware {
     }
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
+        #[cfg(uvm_filesystem)]
+        if !self.0.borrow().filesystem.ready() {
+            return Err("Filesystem cleanup is still pending".into());
+        }
         let board = unsafe { std::ffi::CStr::from_ptr(uvm_board_id()) }
             .to_str()
             .map_err(|_| "Invalid firmware board identity")?;
@@ -649,8 +672,10 @@ impl PlatformHardware for Hardware {
                 uvm_touch_close();
                 uvm_display_close();
             }
-            uvm_buses_close();
         }
+        #[cfg(uvm_filesystem)]
+        device.filesystem.shutdown();
+        unsafe { uvm_buses_close(); }
         #[cfg(uvm_network)]
         device.network.shutdown();
         device.buses.clear();

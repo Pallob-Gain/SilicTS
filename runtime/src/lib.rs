@@ -24,6 +24,7 @@ pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
 }
 mod date;
 mod execution;
+pub mod filesystem;
 mod hardware;
 mod io;
 pub mod native;
@@ -31,6 +32,7 @@ pub mod native_async;
 pub mod network;
 mod peripherals;
 pub mod platform;
+mod storage_config;
 mod system;
 use hardware::Hardware;
 pub use system::ExecutionControl;
@@ -318,6 +320,8 @@ struct Binding {
 /// bytecode cannot be constructed through the public execution API.
 #[derive(Debug)]
 pub struct Package {
+    #[cfg(not(target_os = "espidf"))]
+    filesystem_source: Option<std::path::PathBuf>,
     constants: Vec<Value>,
     states: Vec<State>,
     functions: Vec<Function>,
@@ -505,6 +509,17 @@ impl Package {
         self.assets.external_source = Some(source);
     }
 
+    /// Confine simulated volumes beside this package/executable. Configuring the
+    /// source does not create or format storage; providers start only on use.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn set_filesystem_source(&mut self, origin: &std::path::Path) -> Result<()> {
+        let origin = std::fs::canonicalize(origin).map_err(|error| error.to_string())?;
+        let mut source = origin.into_os_string();
+        source.push(".storage");
+        self.filesystem_source = Some(source.into());
+        Ok(())
+    }
+
     /// Loads exactly one verified image; no image cache is held by the VM.
     pub fn read_asset(&self, id: usize) -> Result<Vec<u8>> {
         self.assets.load(id)
@@ -614,6 +629,7 @@ impl Package {
             b"UVMI" => 18,
             b"UVMJ" => 19,
             b"UVMK" => 20,
+            b"UVML" => 21,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1165,6 +1181,13 @@ impl Package {
             description.read_touch_orientation(&mut reader)?;
             description.validate(widgets.len(), functions.len())?;
         }
+        if version >= 21 {
+            let description = hardware.as_mut().ok_or("storage requires hardware metadata")?;
+            description.drives = storage_config::read(&mut reader, &mut decoded_strings)?;
+            description.validate(widgets.len(), functions.len())?;
+        } else if native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.name.starts_with("silicts.fs."))) {
+            return Err("filesystem imports require UVM21 storage metadata".into());
+        }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
         }
@@ -1251,6 +1274,8 @@ impl Package {
             }
         }
         Ok(Self {
+            #[cfg(not(target_os = "espidf"))]
+            filesystem_source: None,
             constants,
             states,
             functions,
@@ -1803,6 +1828,8 @@ struct NativeState {
     native_async: native_async::State,
     #[cfg(not(target_os = "espidf"))]
     network: network::Service,
+    #[cfg(not(target_os = "espidf"))]
+    filesystem: filesystem::Service,
     buffers: buffers::Registry,
     values: values::Registry,
     io: io::State,
@@ -1837,7 +1864,7 @@ impl NativeState {
     fn network_storage_bytes(&self) -> usize {
         #[cfg(not(target_os = "espidf"))]
         {
-            self.network.storage_bytes()
+            self.network.storage_bytes() + self.filesystem.storage_bytes()
         }
         #[cfg(target_os = "espidf")]
         {
@@ -2124,6 +2151,8 @@ impl Runtime {
         }
         #[cfg(not(target_os = "espidf"))]
         self.native.network.poll();
+        #[cfg(not(target_os = "espidf"))]
+        self.native.filesystem.poll();
         let provider_result = self
             .native
             .platform
@@ -2254,6 +2283,8 @@ impl Runtime {
         self.native.native_async.shutdown(platform.as_ref());
         #[cfg(not(target_os = "espidf"))]
         self.native.network.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        self.native.filesystem.shutdown();
         self.states.clear();
         self.widgets.clear();
         self.dependencies.clear();
@@ -2314,6 +2345,10 @@ impl Runtime {
             vec![vec![0; self.states.len().div_ceil(64)]; self.package.bindings.len()];
         self.disposed = false;
         if let Some(hardware) = &self.package.hardware {
+            #[cfg(not(target_os = "espidf"))]
+            self.native
+                .filesystem
+                .configure(self.package.filesystem_source.clone(), &hardware.drives);
             self.native.display_brightness = hardware.display.as_ref().map(|_| 100.0);
             self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
             self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
@@ -3138,6 +3173,8 @@ impl Drop for NativeState {
         self.native_async.shutdown(self.platform.as_ref());
         #[cfg(not(target_os = "espidf"))]
         self.network.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        self.filesystem.shutdown();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.
         drop(std::mem::take(&mut self.external_states));

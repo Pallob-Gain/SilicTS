@@ -10,11 +10,12 @@ import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout } from './firmware-layout.mjs';
-import { mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
+import { mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { firmwareFeatures, firmwareComponents } from './firmware-features.mjs';
+import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -84,7 +85,7 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu)});
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
@@ -93,6 +94,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
+	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
 	if(features.networkApis.includes('tls'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.tls.defaults'),'utf8'));
 	if(features.networkApis.includes('udp'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.udp.defaults'),'utf8'));
 	if(features.networkApis.includes('ws'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8'));
@@ -107,8 +109,9 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	}
 	await writeFile(join(project,'sdkconfig.defaults'),defaults);
 	await writeFile(join(main,'uvm_board_config.h'),firmwareBoardHeader(board));
+	if(features.filesystem)await writeFile(join(main,'uvm_fs_config.h'),firmwareStorageHeader(storage));
 	await copyFile(join(root,'platforms/esp32s3/main/Kconfig.projbuild'),join(main,'Kconfig.projbuild'));
-	await copyFile(join(root,network?'platforms/esp32s3/partitions-network.csv':'platforms/esp32s3/partitions.csv'),join(project,'partitions.csv'));
+	await writeFile(join(project,'partitions.csv'),firmwareStoragePartitionCsv(await readFile(join(root,network?'platforms/esp32s3/partitions-network.csv':'platforms/esp32s3/partitions.csv'),'utf8'),storage));
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n`);
@@ -149,6 +152,7 @@ export async function buildFirmware(options) {
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
 	const features=firmwareFeatures(description),{gui,network}=features;
+	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
 	const {cargoFeatures}=firmwareComponents(features);
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
@@ -173,7 +177,7 @@ export async function buildFirmware(options) {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=join(root,'.cache/esp/target');
-	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0'};
+	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0'};
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
@@ -181,7 +185,7 @@ export async function buildFirmware(options) {
 		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
 		await copyFile(join(cargoTarget,rustTarget,'release/libuvm_esp32s3.a'),rustLibrary);
 	});
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -190,6 +194,7 @@ export async function buildFirmware(options) {
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
 	validateFirmwareMemoryConfig(resolvedConfig);
 	validateFirmwareProtocolConfig(resolvedConfig,features);
+	validateFirmwareFilesystemConfig(resolvedConfig,features);
 	validateFirmwareBuildConfig(resolvedConfig,board,consoleConfig,buildOptions);
 	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
 	const elf=join(directory,'firmware.elf'),appBin=join(directory,'firmware.bin'),mergedBin=join(directory,'firmware-merged.bin');
@@ -205,13 +210,14 @@ export async function buildFirmware(options) {
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	manifest.buildOptions=buildOptions;
 	manifest.features=features;
+	manifest.storage=storage;
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu)}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
-	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; native libraries: ${native.libraries.length}`);
+	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; native libraries: ${native.libraries.length}`);
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}
 }

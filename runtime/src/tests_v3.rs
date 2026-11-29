@@ -30,6 +30,7 @@ pub(super) fn serial_package() -> Package {
     )];
     package.startup = Some(0);
     package.hardware = Some(Hardware {
+        drives: Vec::new(),
         touch: None,
         touch_explicit: false,
         peripherals: Vec::new(),

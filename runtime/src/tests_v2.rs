@@ -6,6 +6,7 @@ use super::*;
 
 fn desktop(display: bool) -> Hardware {
     Hardware {
+        drives: Vec::new(),
         touch: None,
         touch_explicit: false,
         peripherals: Vec::new(),

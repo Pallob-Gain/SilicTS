@@ -123,6 +123,50 @@ async function copyAssets(packageDirectory, outputDirectory, assets) {
 	}
 }
 
+function buildRuntime(quiet) {
+	return run('cargo', ['build', '--release', '-p', 'uvm-runtime', '-p', 'uvm-aot', '--message-format=json'], { stdio: ['ignore', 'pipe', quiet ? 'pipe' : 'inherit'] });
+}
+
+/** Native search paths reported for the active Cargo build graph. */
+export function cargoNativeLinkPaths(messages) {
+	const paths=new Set();
+	for(const line of messages.split(/\r?\n/)) {
+		if(!line.trim())continue;
+		const message=JSON.parse(line);
+		if(message.reason==='build-script-executed')for(const path of message.linked_paths ?? [])paths.add(path);
+	}
+	return [...paths];
+}
+
+/** Resolve a runtime's native linker arguments, refreshing its active Cargo graph when needed. */
+export async function cargoNativeLinkArgs(target, { messages, quiet = true, build = buildRuntime } = {}) {
+	// This host is linked directly by rustc rather than Cargo. Cargo's dependency
+	// search path contains rlibs, but build-script native libraries can live
+	// elsewhere (for example, platform import libraries shipped inside a crate).
+	let metadata;
+	try { metadata=await stat(join(target,'release','libuvm_runtime.rlib')); }
+	catch(error) { if(messages!==undefined||error.code!=='ENOENT')throw error; }
+	const file=join(target,'release','uvm-aot-native-search.json');
+	let cache;
+	if(messages!==undefined) {
+		cache={format:1,runtimeBytes:metadata.size,runtimeMtimeMs:metadata.mtimeMs,paths:cargoNativeLinkPaths(messages)};
+		const temporary=file+'.'+randomUUID()+'.tmp';
+		await writeFile(temporary,JSON.stringify(cache));
+		try { await rename(temporary,file); } finally { await rm(temporary,{force:true}); }
+	} else {
+		try { cache=JSON.parse((await boundedRead(file,1024*1024)).toString('utf8')); }
+		catch { /* Recreate missing/unreadable metadata from the active Cargo graph. */ }
+	}
+	if(!metadata||cache?.format!==1||cache.runtimeBytes!==metadata.size||cache.runtimeMtimeMs!==metadata.mtimeMs||!Array.isArray(cache.paths)||cache.paths.some(path=>typeof path!=='string'||path.includes('\0'))) {
+		// Another build can replace the runtime between AOT calls. build:false
+		// normally reuses cached artifacts, but must refresh their native search
+		// paths after replacement instead of rejecting an otherwise valid build.
+		if(messages!==undefined)throw new Error('Cargo produced invalid AOT native link metadata');
+		return cargoNativeLinkArgs(target,{messages:await build(quiet),quiet,build});
+	}
+	return cache.paths.flatMap(path=>['-L',path]);
+}
+
 /** Build a self-contained host executable. External asset pixels remain lazy sidecars. */
 export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
@@ -142,10 +186,11 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	const triple = /^host:\s*(\S+)/m.exec(rustVersion)?.[1];
 	if (!triple || !/^(x86_64|aarch64)-(pc-windows-msvc|unknown-linux-gnu|apple-darwin)$/.test(triple)) throw new Error(`Unsupported native host target: ${triple}`);
 	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target');
-	if (build) run('cargo', ['build', '--release', '-p', 'uvm-runtime', '-p', 'uvm-aot'], { stdio: ['ignore', quiet ? 'pipe' : 'inherit', quiet ? 'pipe' : 'inherit'] });
+	const cargoMessages=build?buildRuntime(quiet):undefined;
 	const emitter = join(target, 'release', `uvm-aot${executableSuffix}`);
 	const runtime = join(target, 'release', `uvm-runtime${executableSuffix}`);
 	const library = join(target, 'release', 'libuvm_runtime.rlib');
+	const cargoNativePaths = await cargoNativeLinkArgs(target,{messages:cargoMessages,quiet});
 	const binary = await boundedRead(input, 8 * 1024 * 1024);
 	await mkdir(dirname(output), { recursive: true });
 	await regularDestination(output);
@@ -176,6 +221,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		const compiled = performance.now();
 		run(rustc, ['--edition=2021', '--crate-name', 'uvm_aot_application', host,
 			'--extern', `uvm_runtime=${library}`, '-L', `dependency=${join(target, 'release', 'deps')}`,
+			...cargoNativePaths,
 			'-C', 'opt-level=2', '-C', 'codegen-units=1', '-C', 'lto=thin', '-C', 'strip=symbols', '-C', `link-arg=${object}`,
 			...(native?.objects ?? []).flatMap(file => ['-C', `link-arg=${file}`]),
 			...(native?.linkLibraries ?? []).flatMap(name => ['-l', name]),

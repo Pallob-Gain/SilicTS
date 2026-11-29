@@ -320,6 +320,7 @@ pub(super) fn read_imports(
             || binding.name.starts_with("uvm.")
             || super::network::BINDINGS
                 .iter()
+                .chain(super::filesystem::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry
                 .iter()
@@ -344,6 +345,7 @@ pub(super) fn read_imports(
             || binding.name.starts_with("uvm.")
             || super::network::BINDINGS
                 .iter()
+                .chain(super::filesystem::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry[..index]
                 .iter()
@@ -392,6 +394,7 @@ pub(super) fn read_imports(
                 None => match async_registry
                     .iter()
                     .chain(super::network::BINDINGS.iter())
+                    .chain(super::filesystem::BINDINGS.iter())
                     .find(|binding| binding.name == name && usize::from(binding.version) == version)
                 {
                     Some(binding) => Import::Async(binding),

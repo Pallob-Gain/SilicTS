@@ -8,6 +8,21 @@ Chip and board descriptions are literal TypeScript data checked by the SDK types
 
 ## Custom reference target
 
+Optional `drives` entries describe storage by name, independently of display and
+network configuration. The Hosyond profile declares a FATFS `flash` drive in a
+2 MiB partition at offset `0x800000`, and an `sd` drive on SDMMC1 using its declared
+CLK38/CMD40/D0-39/D1-41/D2-48/D3-47 wiring. The desktop profile declares `flash` as
+a private host directory. These definitions claim pins and select firmware
+backends only when filesystem operations are linked.
+
+`DriveDefinition` also accepts SD SPI and eMMC SDMMC descriptions. Flash partitions
+must fit the board and remain beyond the existing first-8-MiB firmware/assets
+layout. Consequently the current 8 MiB reference profile has no internal flash
+filesystem partition. It can use an explicitly wired SD/eMMC drive. See the
+[filesystem guide](../docs/filesystem-guide.md) for complete schemas, explicit
+formatting and current hardware-validation limits. Merely mounting storage must
+never erase it.
+
 `uvm-esp32s3-reference` is an example configuration while physical hardware is undecided. It assumes an ESP32-S3-WROOM-1-N8R8 module. Profile revision `1` is a SilicTS configuration revision, not a PCB revision. The wiring is editable example data, not auto-detected hardware.
 
 | Alias | GPIO | Example role |

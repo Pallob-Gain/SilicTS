@@ -426,6 +426,13 @@ pub(super) fn start(
         {
             native.network.start(request, completion)
         }
+        #[cfg(not(target_os = "espidf"))]
+        None if super::filesystem::BINDINGS
+            .iter()
+            .any(|item| std::ptr::eq(item, binding)) =>
+        {
+            native.filesystem.start(request, completion)
+        }
         None => Err(StartError::Rejected(
             "asynchronous native operation is unavailable on this platform".into(),
         )),
@@ -462,6 +469,7 @@ impl Runtime {
         #[cfg(not(target_os = "espidf"))]
         if cancelled {
             self.native.network.cancel(id);
+            self.native.filesystem.cancel(id);
         }
         cancelled
     }
@@ -815,13 +823,175 @@ mod tests {
             parameters: &[],
             result: Type::Number,
         }];
-        for registry in [&RESOURCE[..], &NETWORK[..]] {
+        static FILESYSTEM: [Binding; 1] = [Binding {
+            name: "silicts.fs.open",
+            version: 2,
+            parameters: &[],
+            result: Type::Number,
+        }];
+        for registry in [&RESOURCE[..], &NETWORK[..], &FILESYSTEM[..]] {
             assert!(
                 Package::from_bytes_with_registries(&encoded(14), &[], registry)
                     .unwrap_err()
                     .contains("descriptor")
             );
         }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn filesystem_worker_is_bounded_and_cancelled_open_completions_release_files() {
+        use crate::filesystem::Service;
+        use std::time::{Duration, Instant};
+        fn submit(
+            service: &mut Service,
+            state: &mut State,
+            operation: &'static str,
+            arguments: Vec<OwnedValue>,
+        ) -> Result<OperationId, StartError> {
+            state.next_operation += 1;
+            let id = OperationId {
+                mount: state.mount,
+                sequence: state.next_operation,
+            };
+            state.queue.lock().unwrap().active.insert(id, false);
+            let sender = CompletionSender {
+                id,
+                queue: state.queue.clone(),
+            };
+            let result = service.start(
+                Request {
+                    id,
+                    operation,
+                    version: 1,
+                    arguments,
+                },
+                sender,
+            );
+            if result.is_err() {
+                state.queue.lock().unwrap().remove(id);
+            }
+            result.map(|_| id)
+        }
+        fn receive(state: &State, id: OperationId) -> Outcome {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                {
+                    let mut queue = state.queue.lock().unwrap();
+                    if let Some(index) = queue.completions.iter().position(|(key, _)| *key == id) {
+                        let (_, outcome) = queue.completions.remove(index).unwrap();
+                        queue.bytes -= outcome.bytes();
+                        queue.active.remove(&id);
+                        return outcome;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Filesystem worker did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn s(value: &str) -> OwnedValue {
+            OwnedValue::String(value.into())
+        }
+        let mut state = State::default();
+        let mut service = Service::default();
+        assert!(
+            matches!(submit(&mut service, &mut state, "silicts.fs.mount", vec![s("flash")]), Err(StartError::Rejected(message)) if message.starts_with("ENODEV:"))
+        );
+        let base = std::env::temp_dir().join(format!(
+            "silicts-fs-worker-{}-{}",
+            std::process::id(),
+            state.mount
+        ));
+        std::fs::create_dir(&base).unwrap();
+        service.configure(
+            Some(base.join("app.storage")),
+            &[crate::hardware::DriveConfig {
+                name: "flash".into(),
+                kind: "directory".into(),
+                filesystem: "host".into(),
+                partition: None,
+                connection: None,
+            }],
+        );
+        for operation in ["silicts.fs.format", "silicts.fs.mount"] {
+            let id = submit(&mut service, &mut state, operation, vec![s("flash")]).unwrap();
+            assert_eq!(receive(&state, id), Outcome::Resolved(OwnedValue::Null));
+        }
+        // Backpressure belongs to the provider worker. The owner can still
+        // enqueue/cancel and reset without waiting for a completion queue slot.
+        state.queue.lock().unwrap().bytes = MAX_QUEUED_BYTES;
+        let mut pending = Vec::new();
+        for index in 0..16 {
+            pending.push(
+                submit(
+                    &mut service,
+                    &mut state,
+                    "silicts.fs.open",
+                    vec![s(&format!("/flash/cancelled{index}")), s("w")],
+                )
+                .unwrap(),
+            );
+        }
+        assert!(
+            matches!(submit(&mut service, &mut state, "silicts.fs.open", vec![s("/flash/overflow"), s("w")]), Err(StartError::Rejected(message)) if message.starts_with("EBUSY:"))
+        );
+        for id in pending {
+            service.cancel(id);
+            state.queue.lock().unwrap().remove(id);
+        }
+        state.queue.lock().unwrap().bytes = 0;
+        // Cancelled operations can have reached the OS, but no file capability
+        // survives cancellation or consumes the next application's eight slots.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let id = loop {
+                match submit(
+                    &mut service,
+                    &mut state,
+                    "silicts.fs.open",
+                    vec![s(&format!("/flash/live{index}")), s("w")],
+                ) {
+                    Ok(id) => break id,
+                    Err(StartError::Rejected(message))
+                        if message.starts_with("EBUSY:") && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    error => panic!("Cannot submit file after cancellation: {error:?}"),
+                }
+            };
+            match receive(&state, id) {
+                Outcome::Resolved(OwnedValue::Handle(handle)) => handles.push(handle),
+                result => panic!("File slot leaked: {result:?}"),
+            }
+        }
+        let id = submit(
+            &mut service,
+            &mut state,
+            "silicts.fs.open",
+            vec![s("/flash/ninth"), s("w")],
+        )
+        .unwrap();
+        assert!(
+            matches!(receive(&state, id), Outcome::Rejected(message) if message.starts_with("EMFILE:"))
+        );
+        for handle in handles {
+            let id = submit(
+                &mut service,
+                &mut state,
+                "silicts.fs.close",
+                vec![OwnedValue::Handle(handle)],
+            )
+            .unwrap();
+            assert_eq!(receive(&state, id), Outcome::Resolved(OwnedValue::Null));
+        }
+        service.shutdown();
+        state.queue.lock().unwrap().close();
+        std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn handle_descriptors_require_v15_and_are_part_of_native_program_identity() {

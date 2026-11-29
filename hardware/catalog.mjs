@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import ts from 'typescript';
 import { validatePeripherals } from './peripherals.mjs';
+import { resolveDrives } from './storage.mjs';
 import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayOrientation } from './gui-defaults.mjs';
 
 // Descriptions are data expressed in TypeScript, never imported/evaluated as code.
@@ -63,8 +64,9 @@ function integer(value, min, max, label) {
 }
 
 /** Validate normalized compiler descriptors and produce the application record. */
-export function validateHardwareConfig({ target = 'desktop', buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch }) {
+export function validateHardwareConfig({ target = 'desktop', buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch, drives, hardwareRequirements = [] }) {
 	const board = resolveTarget(target);
+	if (drives !== undefined && !Array.isArray(drives)) throw new Error('Storage metadata must be an array');
 	const chip = CHIP_PROFILES[board.chip];
 	buses = structuredClone(buses); gpios = structuredClone(gpios); uarts = structuredClone(uarts);
 	display = structuredClone(display); touch = structuredClone(touch);
@@ -204,7 +206,9 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 				...(touch.orientation ? { orientation: touch.orientation } : {}) };
 		} else throw new Error(`Unsupported touch driver ${touch.driver}`);
 	}
+	const storage = hardwareRequirements.includes('drives') || drives?.length ? resolveDrives(board, chip, { pin, ports }, drives) : [];
 	return { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display,
+		...(storage.length ? { drives: storage } : {}),
 		...(touch !== undefined ? { touch } : {}), ...(uarts.length ? { uarts } : {}), ...(peripherals.length ? { peripherals } : {}) };
 }
 

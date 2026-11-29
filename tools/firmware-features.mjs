@@ -10,15 +10,21 @@ export function firmwareFeatures(description) {
 		gui: Boolean(description.application?.display),
 		network: required.size > 0,
 		networkApis: [...required].sort(),
+		filesystem: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.')),
+		filesystemDrivers: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'))
+			? [...new Set((description.application?.drives ?? []).map(drive => drive.type === 'sdcard' || drive.type === 'emmc' ? drive.connection?.kind === 'spi' ? 'sdspi' : 'sdmmc' : drive.type))].sort() : [],
 	};
 }
 
 export function validateFirmwareFeatures(features, description) {
 	const expected = firmwareFeatures(description);
 	if (!features || typeof features !== 'object' || Array.isArray(features)
-		|| Object.keys(features).length !== 3
+		|| ![3, 5].includes(Object.keys(features).length)
+		|| Object.keys(features).some(key => !Object.hasOwn(expected, key))
 		|| features.gui !== expected.gui || features.network !== expected.network
-		|| JSON.stringify(features.networkApis) !== JSON.stringify(expected.networkApis)) {
+		|| JSON.stringify(features.networkApis) !== JSON.stringify(expected.networkApis)
+		|| (features.filesystem ?? false) !== expected.filesystem
+		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
@@ -45,6 +51,14 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false }
 		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip', 'json');
 	}
 	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
+	if (features.filesystem) {
+		sources.push('uvm_filesystem.c');
+		requires.push('fatfs', 'json');
+		for (const driver of features.filesystemDrivers ?? []) {
+			if (!['flash', 'sdmmc', 'sdspi'].includes(driver)) throw new Error(`Unsupported ESP32 filesystem backend: ${driver}`);
+			defines.push(`UVM_FS_${driver.toUpperCase()}`);
+		}
+	}
 	if (features.networkApis?.includes('tls')) {
 		requires.push('esp-tls', 'esp_https_server', 'mbedtls');
 		defines.push('UVM_WITH_TLS');

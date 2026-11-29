@@ -310,6 +310,7 @@ fn run_file() -> Result<bool, String> {
         return Err("package must be a regular file no larger than 8 MiB".into());
     }
     let mut package = Package::from_reader(BufReader::new(file))?;
+    package.set_filesystem_source(std::path::Path::new(&package_path))?;
     package.set_asset_source(Box::new(asset_files::AssetFiles::new(
         std::path::Path::new(&package_path),
     )?));
@@ -445,6 +446,7 @@ pub fn embedded_main(
         let options = options(std::env::args_os().skip(1))?;
         let (mut package, compiled) = factory()?;
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        package.set_filesystem_source(&executable)?;
         package.set_asset_source(Box::new(asset_files::AssetFiles::new(&executable)?));
         if options.inspect {
             println!("{}", package.description_json());

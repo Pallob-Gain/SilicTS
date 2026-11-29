@@ -9,12 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
-import { assertFirmwareOutputPath } from './firmware-validation.mjs';
+import { assertFirmwareOutputPath, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
 import { validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareFeatures } from './firmware-features.mjs';
+import { firmwareStorage } from './firmware-storage.mjs';
+import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -52,20 +54,23 @@ export async function verifyFirmware(directory,tools) {
 		const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
 		check(partitions,'Missing firmware partition table');
 		const partitionFile=await assertFirmwareOutputPath(directory,resolve(directory,partitions.file));
-		validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name);
+		validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name,manifest.storage??[],board.firmware.flashSizeMiB*1024*1024);
 	}
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
 	let description,features;
-	if(manifest.features!==undefined||manifest.externalAssetBytes) {
+	if(manifest.features!==undefined||manifest.externalAssetBytes||manifest.storage!==undefined) {
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
 		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
+		if(features?.filesystem)validateFirmwareHardware(description,{},manifest.console?.transport??'uart');
+		check(JSON.stringify(manifest.storage??[])===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
 	}
 	let externalBytes=0;const externalAssets=[];
 	if(features&&resolvedConfig)validateFirmwareProtocolConfig(resolvedConfig,features);
+	if(features&&resolvedConfig)validateFirmwareFilesystemConfig(resolvedConfig,features);
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
 		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');
@@ -102,6 +107,7 @@ export async function verifyFirmware(directory,tools) {
 	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start','httpd_start'].every(name=>symbols.includes(` T ${name}`));
 	if(features) {
 		check(symbols.includes(' T uvm_network_submit')===features.network,'Linked networking adapter disagrees with package features');
+		check(symbols.includes(' T uvm_filesystem_submit')===features.filesystem,'Linked filesystem adapter disagrees with package features');
 		check((layout.name==='network-4m')===features.network,'Flash layout disagrees with package networking features');
 	}
 	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');

@@ -1,4 +1,5 @@
 // SilicTS bounded reference flash layouts. Project license not selected.
+import { validateFirmwareStorage } from './firmware-storage.mjs';
 const layouts = Object.freeze({
 	'reference-3m': Object.freeze({ name: 'reference-3m', applicationOffset: 0x10000, applicationBytes: 0x300000, assetsOffset: 0x310000, assetsBytes: 0x4f0000 }),
 	'network-4m': Object.freeze({ name: 'network-4m', applicationOffset: 0x10000, applicationBytes: 0x400000, assetsOffset: 0x410000, assetsBytes: 0x3f0000 }),
@@ -8,13 +9,17 @@ export function firmwareFlashLayout(name = 'reference-3m') {
 	return layouts[name];
 }
 
-export function validateFirmwarePartitionLayout(bytes, name) {
+export function validateFirmwarePartitionLayout(bytes, name, storage = [], flashBytes = 8 * 1024 * 1024) {
 	const layout = firmwareFlashLayout(name);
 	const expected = new Map([
 		['nvs', [1, 2, 0x9000, 0x6000]], ['phy_init', [1, 1, 0xf000, 0x1000]],
 		['factory', [0, 0, layout.applicationOffset, layout.applicationBytes]],
 		['uvm_assets', [1, 0x40, layout.assetsOffset, layout.assetsBytes]],
 	]);
+	for (const drive of validateFirmwareStorage(storage, flashBytes)) if (drive.type === 'flash') {
+		const { label, offset, size } = drive.partition;
+		expected.set(label, [1, 0x81, offset, size]);
+	}
 	const seen = new Set();
 	for (let offset = 0; offset + 32 <= bytes.length; offset += 32) {
 		const magic = bytes.readUInt16LE(offset);

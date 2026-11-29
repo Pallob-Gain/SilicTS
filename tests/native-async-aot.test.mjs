@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { findClang } from '../tools/aot.mjs';
+import { findClang, cargoNativeLinkPaths } from '../tools/aot.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -74,7 +74,9 @@ export const NATIVE_BINDINGS=[
 		await writeFile(input, binary);
 		const metadata = join(directory, 'async.tsv');
 		await writeFile(metadata, 'test.async.read\t1\tnumber\tnumber\ntest.async.exchange\t1\tbuffer\tbuffer\ntest.async.fail\t1\t\tvoid\n');
-		run('cargo', ['build', '-p', 'uvm-runtime', '-p', 'uvm-aot'], 180000);
+		const cargoMessages=run('cargo', ['build', '-p', 'uvm-runtime', '--lib', '--message-format=json'], 180000)+'\n'
+			+run('cargo', ['build', '-p', 'uvm-aot', '--bin', 'uvm-aot', '--message-format=json'], 180000);
+		const nativeSearchArgs=cargoNativeLinkPaths(cargoMessages).flatMap(path=>['-L',path]);
 		const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target');
 		const emitter = join(target, 'debug', `uvm-aot${suffix}`);
 		const rustc = process.env.RUSTC ?? 'rustc';
@@ -101,6 +103,7 @@ function fail(){return Promise.reject(new Error('expected device failure'));}
 			run(clang, [`--target=${triple}`, '-Wno-override-module', '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
 			run(rustc, ['--edition=2021', '--crate-name', 'native_async_fixture', host,
 				'--extern', `uvm_runtime=${join(target, 'debug/libuvm_runtime.rlib')}`, '-L', `dependency=${join(target, 'debug/deps')}`,
+				...nativeSearchArgs,
 				'-C', `link-arg=${object}`, '-o', executable], 60000);
 			for (const mode of [[], ['--reset'], ['--cancel'], ['--fault']]) {
 				const observe = extra => run(executable, [...mode, ...extra]).trim().split(/\r?\n/).map(line => JSON.parse(line));

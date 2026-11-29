@@ -28,7 +28,7 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
 	const features = firmwareFeatures({ application: { target: 'hosyond-esp32s3-2.8cap', display: null }, nativeImports: [] });
-	assert.deepEqual(features, { gui: false, network: false, networkApis: [] });
+	assert.deepEqual(features, { gui: false, network: false, networkApis: [], filesystem: false, filesystemDrivers: [] });
 	const component = firmwareComponents(features);
 	assert.equal(component.sources.some(name => /panel|touch|network/.test(name)), false);
 	assert.equal(component.requires.some(name => /esp_lcd|esp_wifi|esp_http_server|lwip/.test(name)), false);
@@ -52,7 +52,7 @@ test('GUI alone selects the renderer and physical display without networking', (
 test('linked network bindings select the network group independently of GUI', () => {
 	for (const name of ['wifi', 'net', 'tcp', 'http', 'udp', 'tls', 'ws']) {
 		const features = firmwareFeatures({ nativeImports: [{ name: `silicts.${name}.operation` }] });
-		assert.deepEqual(features, { gui: false, network: true, networkApis: [name] });
+		assert.deepEqual(features, { gui: false, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [] });
 		const component = firmwareComponents(features);
 		assert.ok(component.sources.includes('uvm_network.c'));
 		assert.ok(component.requires.includes('esp_http_server'));

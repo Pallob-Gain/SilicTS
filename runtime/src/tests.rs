@@ -36,6 +36,8 @@ fn root() -> Widget {
 
 pub(super) fn fixture() -> Package {
     Package {
+        #[cfg(not(target_os = "espidf"))]
+        filesystem_source: None,
         startup: None,
         hardware: None,
         assets: Assets::default(),

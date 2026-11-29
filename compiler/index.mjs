@@ -124,6 +124,7 @@ class Compiler {
 	dataCallbacks = [];
 	callables = [];
 	nativeImports = [];
+	hardwareRequirements = new Set();
 	minimumVersion = 1;
 	imports = new Set();
 	apiSymbols = new Map();
@@ -594,7 +595,7 @@ class BootstrapCompiler extends Compiler {
 		this.validateCallEffects();
 		if(this.minimumVersion>=13) for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
-			this.application = validateHardwareConfig({ target: this.target, ...this.sdk.records });
+			this.application = validateHardwareConfig({ target: this.target, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		return encodePackage(this);
 	}
@@ -960,6 +961,7 @@ class BootstrapCompiler extends Compiler {
 		return projected ? fn.callValues(OP.NATIVE_CALL, index, projected, node) : fn.call(OP.NATIVE_CALL, index, arguments_, node);
 	}
 	nativeImport(binding, node) {
+		for (const requirement of binding.hardware ?? []) this.hardwareRequirements.add(requirement);
 		let index = this.nativeImports.findIndex(item => item.name === binding.id && item.version === binding.version);
 		if (index < 0) {
 			if (this.nativeImports.length >= 64) this.fail(node, 'At most 64 native binding imports are supported');

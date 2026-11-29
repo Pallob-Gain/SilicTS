@@ -2,6 +2,7 @@
 //! Bounded hardware declarations for the desktop simulation host.
 
 use super::{add_string_storage, json_string, Reader, Result};
+pub use crate::storage_config::{DriveConfig, DriveConnection, FlashPartition};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -127,6 +128,7 @@ pub struct Hardware {
     pub uarts: Vec<Uart>,
     pub peripherals: Vec<super::peripherals::Peripheral>,
     pub interrupts: Vec<super::peripherals::GpioInterrupt>,
+    pub drives: Vec<DriveConfig>,
 }
 
 fn optional_pin(value: usize) -> Option<usize> {
@@ -237,6 +239,7 @@ impl Hardware {
             uarts,
             peripherals: Vec::new(),
             interrupts: Vec::new(),
+            drives: Vec::new(),
         };
         if version < 16 && hardware.uses_onboard_display() {
             add_string_storage(strings, "ft6336g".len())?;
@@ -614,6 +617,13 @@ impl Hardware {
                 }
             }
         }
+        crate::storage_config::validate(
+            &self.drives,
+            &self.target,
+            desktop,
+            &mut ports,
+            claim_pin,
+        )?;
         Ok(())
     }
 
@@ -772,6 +782,7 @@ impl Hardware {
             output.push(']');
         }
         super::peripherals::configuration_json(self, output);
+        crate::storage_config::json(&self.drives, output);
         output.push('}');
     }
 }
@@ -790,6 +801,7 @@ mod tests {
 
     fn hosyond() -> Hardware {
         Hardware {
+            drives: Vec::new(),
             touch: Some(Touch {
                 driver: "ft6336g".into(),
                 connection: TouchConnection::LegacyOnboard,

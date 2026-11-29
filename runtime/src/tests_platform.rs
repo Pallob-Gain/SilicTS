@@ -74,6 +74,7 @@ fn application(throws: bool) -> Package {
     package.functions = vec![function(code, 1)];
     package.startup = Some(0);
     package.hardware = Some(HardwareDescription {
+        drives: Vec::new(),
         touch: None,
         touch_explicit: false,
         peripherals: Vec::new(),
