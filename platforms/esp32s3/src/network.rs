@@ -51,7 +51,18 @@ impl Network {
                 OwnedValue::Null => serde_json::Value::Null,
                 OwnedValue::Number(value) => serde_json::json!(value),
                 OwnedValue::Boolean(value) => serde_json::json!(value),
-                OwnedValue::String(value) => serde_json::json!(value),
+                OwnedValue::String(value) => {
+                    // cJSON exposes NUL-terminated values. Reject embedded NUL
+                    // before serialization rather than silently truncating a
+                    // hostname, identity or other native text argument.
+                    if value.contains('\0') {
+                        return Err(StartError::Rejected(
+                            "Native network text cannot contain NUL; use a Buffer for binary data"
+                                .into(),
+                        ));
+                    }
+                    serde_json::json!(value)
+                }
                 OwnedValue::Buffer(value) => {
                     if value.len() > 4096 {
                         return Err(StartError::Rejected(

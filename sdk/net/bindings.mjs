@@ -16,6 +16,7 @@ const definitions = [
 	['wifiStop', 'wifi.stop', [], 'void'],
 	['wifiWait', 'wifi.wait', ['number'], 'string'],
 	['netInfo', 'net.info', [], 'string'],
+	['netLookup', 'net.lookup', ['string', 'number'], 'string'],
 	['tcpListen', 'tcp.listen', ['string', 'number'], 'networkHandle'],
 	['tcpAccept', 'tcp.accept', ['networkHandle', 'number'], 'networkHandle'],
 	['tcpConnect', 'tcp.connect', ['string', 'number', 'number'], 'networkHandle'],

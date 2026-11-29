@@ -117,8 +117,10 @@ try {
 } finally { await socket.close(); }
 ```
 
-The transport host is an IPv4 address. `serverName` selects the certificate
-identity/SNI and defaults to that host. The client requires an explicit PEM CA
+The transport host is a canonical IPv4 address or bounded ASCII hostname.
+Hostname resolution selects one IPv4 result. `serverName` selects the certificate
+identity/SNI and defaults to the original host, never the resolved address. See
+[DNS and hostnames](dns-guide.md). The client requires an explicit PEM CA
 and verifies trust, name, and certificate validity. There is no insecure bypass.
 Native desktop TLS uses rustls; ESP32 uses ESP-TLS/mbedTLS with certificate-date
 checks enabled. TLS 1.2 is supported on both; desktop also supports TLS 1.3.

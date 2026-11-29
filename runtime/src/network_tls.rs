@@ -88,9 +88,9 @@ pub(super) fn client_config(
         Some(Scalar::Text(value)) => value.as_str(),
         _ => host,
     };
-    if name.len() > 253 {
-        return Err("TLS serverName exceeds 253 bytes".into());
-    }
+    // Validate identity independently of the resolved destination. In particular,
+    // never reinterpret alternate numeric IP forms as a DNS certificate name.
+    super::dns::host(name).map_err(|error| format!("Invalid TLS serverName: {error}"))?;
     let name = ServerName::try_from(name.to_owned()).map_err(|_| "Invalid TLS serverName")?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)

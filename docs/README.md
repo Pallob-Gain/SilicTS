@@ -56,6 +56,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
+| [DNS and hostnames](dns-guide.md) | Bounded IPv4 lookup, TCP/TLS hostname connections, deadlines, cancellation, and TLS peer identity |
 | [WebSockets, UDP and TLS](network-protocols-guide.md) | Bounded WebSocket servers, IPv4 datagrams, verified TLS streams, HTTPS/WSS, certificate/time setup and network measurements |
 | [Server-side HTML rendering](ssr-guide.md) | Marked JSX/TSX, request data, escaped streaming HTML, components, lazy lists, and raw resource integration |
 | [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M5 scope, remaining protocol extensions, and the separate application-thread design |

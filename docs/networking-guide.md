@@ -12,7 +12,7 @@ This is an experimental, bounded networking subset. Desktop sockets are real ope
 | Import | Implementation | Responsibility |
 | --- | --- | --- |
 | `@silicts/wifi` | [sdk/wifi](../sdk/wifi/index.ts) | AP/station startup, stop, and queued state events |
-| `@silicts/net` | [sdk/net](../sdk/net/index.ts) | Interface information and shared types |
+| `@silicts/net` | [sdk/net](../sdk/net/index.ts) | Interface information, bounded IPv4 hostname lookup and shared types |
 | `@silicts/tcp` | [sdk/tcp](../sdk/tcp/index.ts) | Listening, connecting, accepting, and byte streams |
 | `@silicts/http` | [sdk/http](../sdk/http/index.ts) | Requests, streamed responses, server lifecycle |
 | `@silicts/https` | [sdk/https](../sdk/https/index.ts) | Certificate-configured HTTPS listeners |
@@ -71,7 +71,7 @@ try {
 }
 ```
 
-`connect({ host, port, timeoutMs })` returns the same `Socket` type. `info()` reports the local address and actual port, including when a listener selected port `0`; accepted/connected sockets also report peer information. Use IPv4 addresses for portable host/device behavior. General DNS resolution is not provided by this API. Use `@silicts/tls` for verified encrypted streams.
+`connect({ host, port, timeoutMs })` returns the same `Socket` type. `info()` reports the local address and actual port, including when a listener selected port `0`; accepted/connected sockets also report peer information. Connections accept canonical IPv4 addresses or bounded ASCII hostnames, resolving the first IPv4 result within the connection deadline. Listening still uses a local IPv4 address. Use `@silicts/net.lookup()` for explicit resolution and `@silicts/tls` for verified encrypted streams; see [DNS and hostnames](dns-guide.md).
 
 TCP has no message boundaries. One `read()` can contain part of a message or several messages; application protocols must frame their data. Each read is bounded to 1–4096 bytes. `write()` divides larger data into chunks and awaits local transport progress. Completion means the local transport accepted the bytes, not that the peer application processed them. Keep the source Buffer unchanged until `write()` finishes, since later chunks are copied when submitted.
 

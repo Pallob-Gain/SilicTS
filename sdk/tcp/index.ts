@@ -4,7 +4,7 @@ import type { NativeHandle, AddressInfo } from '../net/types';
 export interface ListenOptions { host?: string; port: number }
 export interface ConnectOptions { host: string; port: number; timeoutMs?: number }
 function endpoint(host: string, port: number, listening: boolean): void {
-	if (host.length < 1 || host.length > 255) throw new Error('Invalid TCP host');
+	if (typeof host !== 'string' || host.length < 1 || host.length > 253 || host.includes('\0')) throw new Error('Invalid TCP host');
 	if (!Number.isFinite(port) || port % 1 !== 0 || port < (listening ? 0 : 1) || port > 65535) throw new Error('Invalid TCP port');
 }
 export class Socket {

@@ -59,9 +59,21 @@ static void udp_operation(job_t *j,const char *op) {
 #endif
 
 #ifdef UVM_WITH_TLS
+/* cJSON strings do not retain decoded lengths. Reject active JSON NUL escapes
+ * before parsing so a peer name or key cannot be truncated during validation.
+ * Escaped backslashes remain ordinary text ("\\\\u0000" is not a NUL). */
+static bool tls_json_has_nul(const char *raw) {
+    for(const char *cursor=raw;*cursor;cursor++) {
+        if(*cursor!='\\')continue;
+        if(!*++cursor)break;
+        if(*cursor=='u'&&!strncmp(cursor+1,"0000",4))return true;
+    }
+    return false;
+}
 static cJSON *tls_configuration(job_t *j,bool server) {
     const char *raw=text_arg(j,2);
     if(!raw||strlen(raw)>12288){fail(j,"TLS configuration exceeds 12288 bytes");return NULL;}
+    if(tls_json_has_nul(raw)){fail(j,"TLS configuration cannot contain NUL characters");return NULL;}
     cJSON *config=cJSON_Parse(raw);if(!cJSON_IsObject(config)){cJSON_Delete(config);fail(j,"Invalid TLS configuration");return NULL;}
     const cJSON *field;
     cJSON_ArrayForEach(field,config) {
@@ -105,25 +117,37 @@ static void tls_operation(job_t *j,const char *op) {
     }
     if(!strcmp(op,"connect")) {
         if(j->phase==0) {
-            const char *host=text_arg(j,0);double port=number_arg(j,1);struct in_addr parsed;
-            if(!host||inet_pton(AF_INET,host,&parsed)!=1||!integer(port,1,65535)){fail(j,"TLS connect requires an IPv4 address and port 1..65535; use serverName for DNS identity");return;}
+            const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
+            if(!network_hostname(host,literal)||!integer(port,1,65535)){fail(j,"TLS connect requires an IPv4 address or ASCII hostname and port 1..65535");return;}
             if(time(NULL)<1577836800){fail(j,"TLS requires a valid clock; call tls.setTime with trusted Unix time before connecting");return;}
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
+            deadline(j,3,5000);if(j->phase==-1)return;if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
+            j->phase=2;
+        }
+        if(j->phase==2) {
+            if(lookup_ipv4(j,text_arg(j,0))!=1)return;
+            if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
             cJSON *config=tls_configuration(j,false);if(!config)return;
-            deadline(j,3,5000);if(j->phase==-1){cJSON_Delete(config);return;}if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
+            /* ESP-TLS receives a literal socket address; keep the original name
+             * separately for both certificate verification and TLS SNI. The
+             * resource owns this copy after the connect job is disposed. */
+            const cJSON *name=cJSON_GetObjectItemCaseSensitive(config,"serverName");
+            if(!name)name=cJSON_AddStringToObject(config,"serverName",text_arg(j,0));
+            char literal[16];
+            if(!name||!network_hostname(name->valuestring,literal)){cJSON_Delete(config);fail(j,"Invalid TLS serverName");return;}
             resource_t *r=allocate(TLS_SOCKET);if(!r){cJSON_Delete(config);fail(j,"Network resource capacity reached");return;}
             r->tls_config=config;r->secure=true;r->tls=esp_tls_init();
             if(!r->tls){release(r);fail(j,"TLS session allocation failed");return;}
-            const cJSON *ca=cJSON_GetObjectItemCaseSensitive(config,"ca"),*name=cJSON_GetObjectItemCaseSensitive(config,"serverName");
-            if(name&&(!*name->valuestring||strlen(name->valuestring)>253)){release(r);fail(j,"Invalid TLS serverName");return;}
+            const cJSON *ca=cJSON_GetObjectItemCaseSensitive(config,"ca");
             r->tls_client=(esp_tls_cfg_t){.cacert_buf=(const unsigned char *)ca->valuestring,.cacert_bytes=strlen(ca->valuestring)+1,
-                .common_name=name?name->valuestring:NULL,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
+                .common_name=name->valuestring,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
             j->created=r->id;j->phase=1;
         }
         resource_t *r=by_id(j->created);if(!r){fail(j,"TLS connection closed");return;}
-        const char *host=text_arg(j,0);int status=esp_tls_conn_new_async(host,strlen(host),(int)number_arg(j,1),&r->tls_client,r->tls);
+        if(expired(j)){release(r);j->created=0;fail(j,"TLS connect timed out");return;}
+        const char *host=j->resolved_host;int status=esp_tls_conn_new_async(host,strlen(host),(int)number_arg(j,1),&r->tls_client,r->tls);
         esp_tls_get_conn_sockfd(r->tls,&r->fd);
-        if(status==1){handle_result(j,r);return;}
+        if(status==1&&!expired(j)){handle_result(j,r);return;}
         if(status<0||expired(j)){release(r);j->created=0;fail(j,"TLS handshake or certificate verification failed or timed out");}return;
     }
     resource_t *r;

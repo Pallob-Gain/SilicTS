@@ -4,6 +4,7 @@ export declare function wifiStart(config: string): Promise<string>;
 export declare function wifiStop(): Promise<void>;
 export declare function wifiWait(timeoutMs: number): Promise<string>;
 export declare function netInfo(): Promise<string>;
+export declare function netLookup(host: string, timeoutMs: number): Promise<string>;
 export declare function tcpListen(host: string, port: number): Promise<NativeHandle>;
 export declare function tcpAccept(server: NativeHandle, timeoutMs: number): Promise<NativeHandle>;
 export declare function tcpConnect(host: string, port: number, timeoutMs: number): Promise<NativeHandle>;

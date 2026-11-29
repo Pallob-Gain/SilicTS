@@ -94,10 +94,11 @@ typedef struct {
 } resource_t;
 typedef struct {
     int state, result_kind, phase;
-    bool cancelled;
+    bool cancelled,dns_pending;
     uint64_t token, created;
     int64_t deadline;
     char operation[40];
+    char resolved_host[16];
     cJSON *args;
     uint8_t *input, *output;
     size_t input_len, output_len;
@@ -142,23 +143,6 @@ static void *payload_allocate(size_t size) {
      * reserve intended for Wi-Fi/DMA and FreeRTOS stacks. */
     return heap_caps_malloc_prefer(size,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT|MALLOC_CAP_8BIT);
 }
-/* DNS callbacks use persistent slots, never a job pointer. Cancelled lookups
- * keep their slot until lwIP's completion arrives; reset never frees memory
- * still referenced by the TCP/IP task. */
-typedef struct { bool used, done, abandoned, success; uint64_t token; char host[254]; ip_addr_t address; } dns_query_t;
-static dns_query_t dns_queries[4];
-static void dns_complete(const char *name,const ip_addr_t *address,void *context) {
-    (void)name;dns_query_t *query=context;
-    portENTER_CRITICAL(&job_mux);if(address)query->address=*address;query->success=address!=NULL;query->done=true;portEXIT_CRITICAL(&job_mux);
-}
-static void dns_start(void *context) {
-    dns_query_t *query=context;ip_addr_t address;
-    err_t status=dns_gethostbyname_addrtype(query->host,&address,dns_complete,query,LWIP_DNS_ADDRTYPE_IPV4);
-    if(status!=ERR_INPROGRESS)dns_complete(query->host,status==ERR_OK?&address:NULL,query);
-}
-static void abandon_dns(uint64_t token) {
-    portENTER_CRITICAL(&job_mux);for(int i=0;i<4;i++)if(dns_queries[i].used && dns_queries[i].token==token){dns_queries[i].abandoned=true;if(dns_queries[i].done)dns_queries[i].used=false;}portEXIT_CRITICAL(&job_mux);
-}
 static int64_t now_ms(void) { return esp_timer_get_time()/1000; }
 static void lock(void) { xSemaphoreTake(resources_lock, portMAX_DELAY); }
 static void unlock(void) { xSemaphoreGive(resources_lock); }
@@ -195,6 +179,7 @@ static void deadline(job_t *j,int index,int fallback) {
     j->deadline=ms?now_ms()+(int64_t)ms:0;
 }
 static bool expired(job_t *j) { return j->deadline && now_ms()>=j->deadline; }
+#include "uvm_network_dns.h"
 static resource_t *by_id(uint64_t id) { for(int i=0;i<RESOURCES;i++)if(resources[i].kind && resources[i].id==id)return &resources[i];return NULL; }
 static resource_t *handle(job_t *j,int kind) {
     const cJSON *v=arg(j,0);
@@ -478,27 +463,18 @@ static void tcp_listen(job_t *j) {
 }
 static void tcp_connect(job_t *j) {
     if(j->phase==0) {
-        const char *host=text_arg(j,0);double port=number_arg(j,1);
-        if(!host||strlen(host)>253||!integer(port,1,65535)){fail(j,"TCP connect requires a host and port 1..65535");return;}
+        const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
+        if(!network_hostname(host,literal)||!integer(port,1,65535)){fail(j,"TCP connect requires an IPv4 address or ASCII hostname and port 1..65535");return;}
         deadline(j,2,5000);if(j->phase==-1)return;
-        if(j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
+        if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
         if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
-        dns_query_t *query=NULL;
-        portENTER_CRITICAL(&job_mux);
-        for(int i=0;i<4;i++){if(dns_queries[i].used&&dns_queries[i].done&&dns_queries[i].abandoned)dns_queries[i].used=false;if(!dns_queries[i].used&&!query){query=&dns_queries[i];memset(query,0,sizeof(*query));query->used=true;query->token=j->token;strcpy(query->host,host);}}
-        portEXIT_CRITICAL(&job_mux);
-        if(!query){fail(j,"DNS lookup capacity reached");return;}
-        if(tcpip_callback(dns_start,query)!=ERR_OK){portENTER_CRITICAL(&job_mux);query->used=false;portEXIT_CRITICAL(&job_mux);fail(j,"DNS lookup could not be queued");return;}
         j->phase=2;
     }
     if(j->phase==2) {
-        ip_addr_t ip;bool ready=false,success=false;
-        portENTER_CRITICAL(&job_mux);
-        for(int i=0;i<4;i++)if(dns_queries[i].used&&dns_queries[i].token==j->token&&dns_queries[i].done){ready=true;success=dns_queries[i].success;ip=dns_queries[i].address;dns_queries[i].used=false;break;}
-        portEXIT_CRITICAL(&job_mux);
-        if(!ready){if(expired(j)){abandon_dns(j->token);fail(j,"TCP DNS lookup timed out");}return;}
-        if(!success){fail(j,"TCP host lookup failed");return;}
-        struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)number_arg(j,1)),.sin_addr.s_addr=ip4_addr_get_u32(ip_2_ip4(&ip))};
+        if(lookup_ipv4(j,text_arg(j,0))!=1)return;
+        if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
+        struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)number_arg(j,1))};
+        if(inet_pton(AF_INET,j->resolved_host,&address.sin_addr)!=1){fail(j,"Invalid resolved IPv4 address");return;}
         int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
         if(fd<0){fail_errno(j,"TCP socket");return;}
         fcntl(fd,F_SETFL,O_NONBLOCK);int connected=connect(fd,(struct sockaddr *)&address,sizeof(address)),saved=errno;
@@ -507,6 +483,7 @@ static void tcp_connect(job_t *j) {
         if(connected==0){handle_result(j,r);return;}
     }
     resource_t *r=by_id(j->created);if(!r){fail(j,"TCP connection was closed");return;}
+    if(expired(j)){release(r);j->created=0;fail(j,"TCP connect timed out");return;}
     fd_set write_set;FD_ZERO(&write_set);FD_SET(r->fd,&write_set);struct timeval tv={0};int status=select(r->fd+1,NULL,&write_set,NULL,&tv);
     if(status>0){int err=0;socklen_t length=sizeof(err);getsockopt(r->fd,SOL_SOCKET,SO_ERROR,&err,&length);if(err){release(r);j->created=0;errno=err;fail_errno(j,"TCP connect");}else handle_result(j,r);}
     else if(status<0 || expired(j)){release(r);j->created=0;fail(j,"TCP connect timed out or failed");}
@@ -643,6 +620,7 @@ static void step(job_t *j) {
     if(!strcmp(op,"silicts.wifi.start"))start_wifi(j);
     else if(!strcmp(op,"silicts.wifi.stop")){stop_wifi();push_wifi_event("stopped");void_result(j);}
     else if(!strcmp(op,"silicts.net.info"))json_result(j,network_info());
+    else if(!strcmp(op,"silicts.net.lookup"))net_lookup(j);
     else if(!strcmp(op,"silicts.wifi.wait")) {
         if(j->phase==0){deadline(j,0,0);if(j->phase!=-1)j->phase=1;}
         if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event){cJSON *info=network_info();cJSON_ReplaceItemInObjectCaseSensitive(info,"state",cJSON_CreateString(event));cJSON_ReplaceItemInObjectCaseSensitive(info,"connected",cJSON_CreateBool(!strcmp(event,"connected")));json_result(j,info);}else if(expired(j))result(j,RESULT_STRING,NULL,0);}

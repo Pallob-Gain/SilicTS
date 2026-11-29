@@ -29,6 +29,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.wifi.stop", [], Void),
     binding!("silicts.wifi.wait", [Number], Text),
     binding!("silicts.net.info", [], Text),
+    binding!("silicts.net.lookup", [Text, Number], Text),
     binding!("silicts.tcp.listen", [Text, Number], Handle),
     binding!("silicts.tcp.accept", [Handle, Number], Handle),
     binding!("silicts.tcp.connect", [Text, Number, Number], Handle),
@@ -68,6 +69,9 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.ws.close", [Handle], Void),
 ];
 
+#[cfg(not(target_os = "espidf"))]
+#[path = "network_dns.rs"]
+mod dns;
 #[cfg(not(target_os = "espidf"))]
 #[path = "network_host.rs"]
 mod host;

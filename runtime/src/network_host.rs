@@ -1,6 +1,7 @@
 // SilicTS desktop network service. Project license not yet selected.
-// The VM owner polls nonblocking sockets. Only a bounded connect operation may
-// run on a worker; it transfers owned socket results and never touches VM data.
+// The VM owner polls nonblocking sockets. Bounded DNS/connect workers transfer
+// owned results and never touch VM data.
+use super::dns;
 use super::tls::{Listener, Stream};
 use super::{
     http, tls, websocket, HTTP_REQUEST, HTTP_SERVER, MAX_CHUNK, MAX_CONNECTIONS, MAX_HEADERS,
@@ -14,12 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 static GENERATION: AtomicUsize = AtomicUsize::new(1);
-// Global across mounts: repeatedly resetting cannot accumulate connect workers.
-static CONNECT_WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_PENDING: usize = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -196,6 +195,7 @@ enum AfterWrite {
 }
 enum Action {
     Ready(Outcome),
+    Lookup(Receiver<Result<Ipv4Addr, String>>),
     Connect(Receiver<Result<Stream, String>>),
     Handshake {
         handle: NativeHandle,
@@ -512,6 +512,15 @@ impl Service {
             other => other,
         };
         match name {
+            "silicts.net.lookup" => {
+                let host = dns::host(text(&args, 0)?)?;
+                let timeout = number(&args, 1, 1, 60000)?;
+                if let dns::Host::Address(address) = host {
+                    return ready(OwnedValue::String(address.to_string()));
+                }
+                let receive = dns::spawn(move || dns::resolve(host))?;
+                Ok((Action::Lookup(receive), deadline(timeout)))
+            }
             "silicts.tls.setTime" => {
                 let milliseconds = number(&args, 0, 1577836800000, 4102444800000)?;
                 self.tls_clock = Some(tls::Clock {
@@ -714,7 +723,8 @@ impl Service {
                 if self.connections() >= MAX_CONNECTIONS {
                     return Err("Network connection limit reached".into());
                 }
-                let addr = address(text(&args, 0)?, number(&args, 1, 1, 65535)? as u16)?;
+                let host = dns::host(text(&args, 0)?)?;
+                let port = number(&args, 1, 1, 65535)? as u16;
                 let config = if name == "silicts.tls.connect" {
                     Some(tls::client_config(
                         text(&args, 2)?,
@@ -730,43 +740,27 @@ impl Service {
                 } else {
                     timeout.min(5000)
                 });
-                if CONNECT_WORKERS
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                        (v < MAX_CONNECTIONS).then_some(v + 1)
-                    })
-                    .is_err()
-                {
-                    return Err("Network connect worker limit reached".into());
-                }
-                let (send, receive) = mpsc::sync_channel(1);
-                if let Err(error) = std::thread::Builder::new()
-                    .name("silicts-connect".into())
-                    .spawn(move || {
-                        struct Guard;
-                        impl Drop for Guard {
-                            fn drop(&mut self) {
-                                CONNECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }
-                        let _guard = Guard;
-                        let result = TcpStream::connect_timeout(&addr, timeout)
-                            .and_then(|s| {
-                                s.set_nonblocking(true)?;
-                                s.set_nodelay(true)?;
-                                Ok(s)
-                            })
-                            .map_err(io_error)
-                            .and_then(|stream| match config {
-                                Some((config, name)) => Stream::client(stream, config, name),
-                                None => Ok(Stream::Plain(stream)),
-                            });
-                        let _ = send.send(result);
-                    })
-                {
-                    CONNECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
-                    return Err(format!("Cannot start bounded connect operation: {error}"));
-                }
-                Ok((Action::Connect(receive), Some(Instant::now() + timeout)))
+                let until = Instant::now() + timeout;
+                let receive = dns::spawn(move || {
+                    let ip = dns::resolve(host)?;
+                    let remaining = until
+                        .checked_duration_since(Instant::now())
+                        .filter(|time| !time.is_zero())
+                        .ok_or("TCP DNS lookup timed out")?;
+                    let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                    TcpStream::connect_timeout(&addr, remaining)
+                        .and_then(|s| {
+                            s.set_nonblocking(true)?;
+                            s.set_nodelay(true)?;
+                            Ok(s)
+                        })
+                        .map_err(io_error)
+                        .and_then(|stream| match config {
+                            Some((config, name)) => Stream::client(stream, config, name),
+                            None => Ok(Stream::Plain(stream)),
+                        })
+                })?;
+                Ok((Action::Connect(receive), Some(until)))
             }
             "silicts.tcp.accept" | "silicts.http.next" => {
                 let h = handle(&args, 0)?;
@@ -1068,6 +1062,12 @@ impl Service {
                 return Some(outcome);
             }
             Action::WifiWait => Ok(self.wifi_events.pop_front().map(OwnedValue::String)),
+            Action::Lookup(receive) => match receive.try_recv() {
+                Ok(Ok(address)) => Ok(Some(OwnedValue::String(address.to_string()))),
+                Ok(Err(error)) => Err(error),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err("DNS worker ended without a result".into()),
+            },
             Action::Handshake {
                 handle,
                 since,
@@ -1695,9 +1695,63 @@ mod tests {
         assert!(service
             .prepare(
                 "silicts.tcp.connect",
-                vec![string("example.com"), num(80), num(1000)]
+                vec![string("bad host"), num(80), num(1000)]
             )
             .is_err());
+    }
+
+    #[test]
+    fn dns_lookup_literal_validation_and_abandoned_completions_are_bounded() {
+        let mut service = Service::default();
+        for name in ["localhost", "LOCALHOST.", "127.0.0.1"] {
+            assert_eq!(
+                run(
+                    &mut service,
+                    "silicts.net.lookup",
+                    vec![string(name), num(5000)]
+                ),
+                string("127.0.0.1")
+            );
+        }
+        for timeout in [0, 60001] {
+            assert!(service
+                .prepare(
+                    "silicts.net.lookup",
+                    vec![string("localhost"), num(timeout)]
+                )
+                .is_err());
+        }
+        for mode in 0..3 {
+            let binding = super::super::BINDINGS
+                .iter()
+                .find(|b| b.name == "silicts.net.lookup")
+                .unwrap();
+            let mut native = crate::NativeState::default();
+            let name = crate::Value::String("localhost".into());
+            let timeout = crate::Value::Number(5000.0);
+            crate::native_async::start(binding, &[&name, &timeout], &mut native).unwrap();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            assert_eq!(native.network.pending.len(), 1);
+            native.network.pending[0].action = Action::Lookup(receive);
+            match mode {
+                0 => {
+                    native.network.pending[0].deadline = Some(Instant::now());
+                    native.network.poll();
+                }
+                1 => {
+                    let id = native.network.pending[0].id;
+                    native.network.cancel(id);
+                }
+                _ => native.network.shutdown(),
+            }
+            assert!(native.network.pending.is_empty());
+            assert!(
+                send.send(Ok(Ipv4Addr::LOCALHOST)).is_err(),
+                "late DNS result survived abandonment"
+            );
+            native.network.poll();
+            assert!(native.network.resources.is_empty());
+        }
     }
 
     #[test]
