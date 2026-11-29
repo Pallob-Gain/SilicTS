@@ -22,7 +22,7 @@ export function App(props) {
 				<section class="intro">
 					<p class="eyebrow">CONNECTED / {props.address}</p>
 					<h1>Your device.<br /><span>One small server.</span></h1>
-					<p class="description">Live device data, rendered here by your device. Update the LED and refresh its status without reloading the page.</p>
+					<p class="description">Device data updates live. Change the LED and watch its confirmed state without reloading the page.</p>
 				</section>
 				<section class="metrics" aria-label="Device metrics">
 					<Metric id="uptime-value" label="UPTIME" value={String(props.uptime)} unit="seconds" />
@@ -35,8 +35,9 @@ export function App(props) {
 						<form id="led-form" action="/led" method="post"><input type="hidden" name="action" value="toggle" /><button id="led-button" type="submit" aria-pressed={props.led ? 'true' : 'false'}>{props.led ? 'Turn off' : 'Turn on'}</button></form>
 					</div>
 				</section>
-				<p id="connection-status" class="connection-status" role="status" aria-live="polite">Page loaded from device. Refresh or use the form to read the latest state.</p>
-				<footer><span>{props.board} · Server-rendered on request</span><nav><a id="refresh-status" href="/">Refresh status</a><a href="/api/status">JSON status</a></nav></footer>
+				<p id="connection-status" class="connection-status" role="status" aria-live="polite">Connecting for live device updates…</p>
+				<noscript><p class="connection-status">Enable JavaScript for live updates. The LED form and Sync now link reload the page when JavaScript is disabled.</p></noscript>
+				<footer><span>{props.board} · Live device dashboard</span><nav><a id="refresh-status" href="/">Sync now</a><a href="/api/status">JSON status</a></nav></footer>
 			</main>
 		</body>
 	</html>;
