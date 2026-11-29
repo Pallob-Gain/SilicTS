@@ -41,6 +41,22 @@ Expected result lines include `Producer count: 20`, `Consumer sum: 210`,
 `Latest signal: 20`, `Protected value: 20`, `Worker-local async completed` and
 `Real-thread example completed`.
 
+If older firmware reports `pthread: Failed to create task` / `Not enough space`,
+rebuild with the current builder before uploading. Thread-enabled firmware uses
+PSRAM for ordinary allocations and a 128 KiB internal reserve, while task stacks
+remain internal. The builder also rebuilds Rust's standard library with
+PSRAM-safe atomics; changing the heap settings alone is insufficient.
+
+For allocation diagnostics, build with:
+
+```sh
+node tools/silicts.mjs firmware out/thread.uvm -o out/thread-device --console usb --core-debug-level debug
+```
+
+The console reports the calculated stack size, largest free internal block, and
+minimum unused stack at worker exit. A stack needs one contiguous block; total
+free RAM alone does not establish whether another worker can start.
+
 ## Desktop checks
 
 ```sh

@@ -20,7 +20,8 @@ test('ESP thread creation applies calculated stacks and affinity, restores calle
 	try {
 		mkdirSync(join(directory, 'freertos'));
 		writeFileSync(join(directory, 'esp_err.h'), '#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERR_INVALID_ARG 1\n#define ESP_ERR_INVALID_STATE 2\n#define ESP_ERR_NOT_FOUND 3\n#define TEST_FAILURE 4\n');
-		writeFileSync(join(directory, 'esp_heap_caps.h'), '#pragma once\n#define MALLOC_CAP_INTERNAL 1U\n#define MALLOC_CAP_8BIT 2U\n');
+		writeFileSync(join(directory, 'esp_heap_caps.h'), '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n#define MALLOC_CAP_INTERNAL 1U\n#define MALLOC_CAP_8BIT 2U\n#define MALLOC_CAP_SPIRAM 4U\nsize_t heap_caps_get_free_size(uint32_t caps);\nsize_t heap_caps_get_largest_free_block(uint32_t caps);\n');
+		writeFileSync(join(directory, 'esp_log.h'), '#pragma once\nvoid test_log(const char *tag, const char *format, ...);\n#define ESP_LOGD(tag, ...) test_log(tag, __VA_ARGS__)\n#define ESP_LOGE(tag, ...) test_log(tag, __VA_ARGS__)\n');
 		writeFileSync(join(directory, 'esp_pthread.h'), `#pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -41,6 +42,8 @@ int32_t uvm_thread_prepare(uint32_t, int32_t, uint32_t);
 int32_t uvm_thread_restore(void);
 uint32_t uvm_thread_stack_size(uint32_t);
 uint32_t uvm_thread_stack_free(void);
+void uvm_thread_report(uint32_t);
+void uvm_thread_create_failed(uint32_t);
 void uvm_thread_yield(void);
 static bool configured;
 static unsigned fail_get, fail_set, yields;
@@ -57,6 +60,9 @@ esp_err_t esp_pthread_set_cfg(const esp_pthread_cfg_t *config) {
 }
 void test_yield(void) { yields++; }
 uint32_t uxTaskGetStackHighWaterMark(void *task) { assert(!task); return 1234; }
+size_t heap_caps_get_free_size(uint32_t caps) { assert(caps==3 || caps==6); return 200000; }
+size_t heap_caps_get_largest_free_block(uint32_t caps) { assert(caps==3); return 100000; }
+void test_log(const char *tag, const char *format, ...) { assert(!strcmp(tag,"silicts_thread") && *format); }
 int main(void) {
     assert(uvm_thread_stack_size(0)==32768 && uvm_thread_stack_size(1)==40960 && uvm_thread_stack_size(2)==0);
     assert(uvm_thread_prepare(2,0,0)==ESP_ERR_INVALID_ARG);
@@ -82,6 +88,7 @@ int main(void) {
     assert(uvm_thread_restore()==ESP_OK);
     uvm_thread_yield(); assert(yields==1);
     assert(uvm_thread_stack_free()==1234);
+    uvm_thread_report(0); uvm_thread_create_failed(1);
     return 0;
 }
 `);

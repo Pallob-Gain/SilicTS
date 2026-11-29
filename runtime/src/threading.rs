@@ -1003,6 +1003,8 @@ extern "C" {
     fn uvm_thread_stack_size(function: u32) -> u32;
     fn uvm_thread_restore() -> i32;
     fn uvm_thread_yield();
+    fn uvm_thread_report(function: u32);
+    fn uvm_thread_create_failed(function: u32);
 }
 fn launch(
     program: Arc<Program>,
@@ -1052,10 +1054,16 @@ fn launch(
                 }
             }
             #[cfg(target_os = "espidf")]
-            run_worker(program, graph, worker, group);
+            {
+                run_worker(program, graph, worker, group);
+                unsafe { uvm_thread_report(function as u32) };
+            }
         });
     #[cfg(target_os = "espidf")]
     unsafe {
+        if result.is_err() {
+            uvm_thread_create_failed(function as u32);
+        }
         if uvm_thread_restore() != 0 {
             restore_worker.control.cancel();
             if let Ok(thread) = result {

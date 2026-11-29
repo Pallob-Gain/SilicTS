@@ -6,13 +6,21 @@ import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '..
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
 test('resolved firmware configuration must preserve PSRAM even without display components', () => {
-	const valid = { SPIRAM: true, SPIRAM_MODE_OCT: true, SPIRAM_USE_MALLOC: true };
+	const valid = { SPIRAM: true, SPIRAM_MODE_OCT: true, SPIRAM_USE_MALLOC: true, STDATOMIC_S32C1I_SPIRAM_WORKAROUND: true };
 	assert.doesNotThrow(() => validateFirmwareMemoryConfig(valid));
-	for (const key of Object.keys(valid)) {
+	for (const key of ['SPIRAM', 'SPIRAM_MODE_OCT', 'SPIRAM_USE_MALLOC']) {
 		for (const value of [false, undefined]) {
 			assert.throws(() => validateFirmwareMemoryConfig({ ...valid, [key]: value }), /omitted board PSRAM/);
 		}
 	}
+});
+
+test('PSRAM firmware rejects missing or disabled atomic helpers even without application threads', () => {
+	const psram = { SPIRAM: true, SPIRAM_MODE_OCT: true, SPIRAM_USE_MALLOC: true };
+	for (const value of [undefined, false, 0, 1, 'y']) {
+		assert.throws(() => validateFirmwareMemoryConfig({ ...psram, STDATOMIC_S32C1I_SPIRAM_WORKAROUND: value }), /STDATOMIC_S32C1I_SPIRAM_WORKAROUND/);
+	}
+	assert.doesNotThrow(() => validateFirmwareMemoryConfig({ ...psram, STDATOMIC_S32C1I_SPIRAM_WORKAROUND: true }));
 });
 
 test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagrams and upgrade admission', () => {

@@ -5,13 +5,30 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, unlink, truncate } fr
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareFirmwareDirectory, assertFirmwareOutputPath, readFirmwarePackage, validateFirmwareHardware, MAX_FIRMWARE_PACKAGE_BYTES } from '../tools/firmware-validation.mjs';
-import { packFirmwareAssets } from '../tools/firmware.mjs';
+import { firmwareRustEnvironment, packFirmwareAssets } from '../tools/firmware.mjs';
 import { mergeFirmwareSdkconfig } from '../tools/firmware-config.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const application=()=>({target:'uvm-esp32s3-reference',chip:'esp32s3',revision:'1',buses:[],gpios:[],display:null});
 const display=()=>({...application(),buses:[{kind:'spi',port:2,pins:{sck:12,mosi:11,miso:null},frequencyHz:0}],display:{driver:'st7789',width:320,height:240,connection:{kind:'spi',bus:0,cs:10,dc:9,reset:8,frequencyHz:20000000,mode:0}}});
+
+test('firmware Rust and build-std disable PSRAM-unsafe hardware atomics after inherited flags',()=>{
+	const safe='-Ctarget-feature=-s32c1i';
+	assert.deepEqual(firmwareRustEnvironment({}),{RUSTFLAGS:safe});
+	const input={RUSTFLAGS:'-Copt-level=s -Ctarget-feature=+s32c1i',PATH:'preserved'};
+	assert.deepEqual(firmwareRustEnvironment(input,{threading:true}),{
+		...input,RUSTFLAGS:input.RUSTFLAGS+' '+safe+' -Zemit-stack-sizes',
+	});
+	assert.equal(input.RUSTFLAGS,'-Copt-level=s -Ctarget-feature=+s32c1i');
+	const encoded={CARGO_ENCODED_RUSTFLAGS:'--cfg\x1fprobe="with space"\x1f-Ctarget-feature=+s32c1i',RUSTFLAGS:'ignored by Cargo'};
+	assert.deepEqual(firmwareRustEnvironment(encoded),{
+		...encoded,CARGO_ENCODED_RUSTFLAGS:encoded.CARGO_ENCODED_RUSTFLAGS+'\x1f'+safe,
+	});
+	assert.deepEqual(firmwareRustEnvironment({CARGO_ENCODED_RUSTFLAGS:'',RUSTFLAGS:'also ignored'},{threading:true}),{
+		CARGO_ENCODED_RUSTFLAGS:safe+'\x1f-Zemit-stack-sizes',RUSTFLAGS:'also ignored',
+	});
+});
 
 test('network firmware replaces conflicting memory settings while preserving the board and main stack',async()=>{
 	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
@@ -30,6 +47,26 @@ test('network firmware replaces conflicting memory settings while preserving the
 	assert.doesNotMatch(merged,/# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set/);
 	assert.equal(mergeFirmwareSdkconfig('CONFIG_FEATURE=y\nCONFIG_OTHER=7\n','# CONFIG_FEATURE is not set\n'),
 		'CONFIG_OTHER=7\n\n# CONFIG_FEATURE is not set\n');
+});
+
+test('thread firmware prefers PSRAM and reserves a stack-sized internal pool without changing non-thread defaults',async()=>{
+	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
+	const network=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
+	const threading=await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8');
+	const settings=text=>new Map([...text.matchAll(/^(CONFIG_[A-Z0-9_]+)=(.*)$/gm)].map(([,key,value])=>[key,value.trim()]));
+	assert.equal(settings(base).get('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL'),'16384');
+	assert.equal(settings(base).get('CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL'),'65536');
+	for(const previous of [base,mergeFirmwareSdkconfig(base,network)]) {
+		const merged=mergeFirmwareSdkconfig(previous,threading), values=settings(merged);
+		assert.equal(values.get('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL'),'0');
+		assert.equal(values.get('CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL'),'131072');
+		assert.equal(values.get('CONFIG_ESP_MAIN_TASK_STACK_SIZE'),'65536');
+		assert.equal(values.get('CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY'),'y');
+		assert.equal(values.get('CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK'),'y');
+		assert.equal([...merged.matchAll(/^CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=/gm)].length,1);
+		assert.equal([...merged.matchAll(/^CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=/gm)].length,1);
+	}
+	assert.doesNotMatch(threading,/^CONFIG_(?:ESP_WIFI|HTTPD|LWIP|MBEDTLS|FATFS|SPIRAM_TRY_ALLOCATE_WIFI_LWIP)/m);
 });
 
 test('WebSocket overlay admits HTTP upgrades without enabling TLS or affecting plain HTTP defaults',async()=>{

@@ -41,6 +41,9 @@ export function validateFirmwareMemoryConfig(config) {
 	if (config.SPIRAM !== true || config.SPIRAM_MODE_OCT !== true || config.SPIRAM_USE_MALLOC !== true) {
 		throw new Error('Generated ESP-IDF configuration omitted board PSRAM; rebuild with the esp_psram component enabled');
 	}
+	if (config.STDATOMIC_S32C1I_SPIRAM_WORKAROUND !== true) {
+		throw new Error('Generated ESP-IDF configuration must enable STDATOMIC_S32C1I_SPIRAM_WORKAROUND for safe atomics in PSRAM');
+	}
 }
 
 export function validateFirmwareProtocolConfig(config, features) {

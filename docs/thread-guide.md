@@ -201,9 +201,25 @@ values separately; pending Promises do not each allocate another native stack.
 For ESP32, inspect `thread-stacks.json` in the firmware output directory. It uses
 LLVM/Xtensa function-frame metadata, a maximum managed call depth of 32, and
 runtime/platform reserves plus a safety margin. Internal RAM holds these stacks.
+Thread-enabled firmware prefers PSRAM for all ordinary nonzero heap allocations,
+keeping managed metadata and buffers from consuming the internal heap needed for
+contiguous stacks. Allocations can fall back to internal RAM; explicit internal/DMA
+requests remain unchanged. Thread-enabled firmware reserves a 128 KiB internal
+pool, matching networking firmware. ESP-IDF manages this reserve as a separate
+heap: the non-thread default of 64 KiB cannot hold a larger analyzed worker stack,
+even when aggregate free RAM is sufficient. The larger pool supports these
+contiguous allocations without reducing calculated stack sizes or moving task
+stacks to PSRAM. Actual capacity still depends on the program and other drivers.
 The report is kept outside the firmware image; stack-analysis sections are not
 application payloads. A single primitive currently selects the shared threading
 engine; unused imports select none of it.
+
+ESP32-S3 hardware atomic instructions cannot safely access PSRAM, including
+reference counts inside `Arc`. Rust atomic operations must use ESP-IDF's
+address-aware helpers: internal RAM keeps hardware atomics, while PSRAM operations
+use a shared lock across both cores. Firmware configuration requires
+`CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND=y`, including builds without application
+threads. See Espressif's [PSRAM atomic limitation](https://docs.espressif.com/projects/rust/book/application-development/alloc.html#psram).
 
 This is a conservative allocation, not an exact minimum derived from TypeScript
 locals. Arbitrary native recursion, dynamic stack allocation, and unanalysed

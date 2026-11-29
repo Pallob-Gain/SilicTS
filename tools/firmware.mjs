@@ -28,6 +28,17 @@ function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	if(result.status!==0)throw new Error(`${basename(command)} failed (${result.status}): ${result.stderr??''}`);
 	return result.stdout;
 }
+export function firmwareRustEnvironment(environment,{threading=false}={}) {
+	const env={...environment};
+	// ESP32-S3 hardware CAS cannot synchronize PSRAM. Use ESP-IDF's address-aware
+	// __atomic helpers for Rust and build-std, including ordinary Arc allocations.
+	// Append last so inherited target-feature flags cannot re-enable hardware CAS.
+	const flags=['-Ctarget-feature=-s32c1i',...(threading?['-Zemit-stack-sizes']:[])];
+	if(env.CARGO_ENCODED_RUSTFLAGS!==undefined)
+		env.CARGO_ENCODED_RUSTFLAGS=[...(env.CARGO_ENCODED_RUSTFLAGS?[env.CARGO_ENCODED_RUSTFLAGS]:[]),...flags].join('\x1f');
+	else env.RUSTFLAGS=[...(env.RUSTFLAGS?[env.RUSTFLAGS]:[]),...flags].join(' ');
+	return env;
+}
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
 	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--usb-dfu-on-boot':'usbDfuOnBoot'};
@@ -97,7 +108,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
-	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,'CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y\nCONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y\n');
+	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8'));
 	if(features.networkApis.includes('tls'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.tls.defaults'),'utf8'));
 	if(features.networkApis.includes('udp'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.udp.defaults'),'utf8'));
 	if(features.networkApis.includes('ws'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8'));
@@ -188,11 +199,7 @@ export async function buildFirmware(options) {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=join(root,'.cache/esp/target');
-	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none'};
-	if(features.threading) {
-		if(env.CARGO_ENCODED_RUSTFLAGS)env.CARGO_ENCODED_RUSTFLAGS+='\x1f-Zemit-stack-sizes';
-		else env.RUSTFLAGS=((env.RUSTFLAGS??'')+' -Zemit-stack-sizes').trim();
-	}
+	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none'},{threading:features.threading});
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
