@@ -6,6 +6,7 @@ const handles = [{ source: source('./types.ts'), type: 'NativeHandle', kind: 'ne
 export const SDK_MODULES = Object.freeze({
 	'@uvm/net': source('./index.ts'), '@uvm/wifi': source('../wifi/index.ts'),
 	'@uvm/tcp': source('../tcp/index.ts'), '@uvm/http': source('../http/index.ts'),
+	'@uvm/http/client': source('../http/client.ts'), '@uvm/https/client': source('../https/client.ts'),
 	'@uvm/web': source('../web/index.ts'),
 	'@uvm/udp': source('../udp/index.ts'), '@uvm/tls': source('../tls/index.ts'),
 	'@uvm/websocket': source('../websocket/index.ts'),

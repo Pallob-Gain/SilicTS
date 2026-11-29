@@ -1,5 +1,6 @@
 // SilicTS verified TLS streams. Project license not selected.
 import * as native from '../net/native';
+import { timer } from '../system/index';
 import type { NativeHandle, AddressInfo } from '../net/types';
 export interface ServerOptions { certificate: string; privateKey: string }
 export interface ListenOptions extends ServerOptions { host?: string; port: number }
@@ -17,11 +18,16 @@ export class Socket {
 	}
 	async write(data: string | Buffer, timeoutMs = 30000): Promise<void> {
 		if (this.closed) throw new Error('TLS socket is closed');
+		if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TLS write timeout must be 0..60000 ms');
+		const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
 		let offset = 0;
 		while (offset < bytes.length) {
-			const written = await native.tlsWrite(this.handle, bytes.subarray(offset, offset + 4096), timeoutMs);
+			const remaining = deadline === 0 ? 0 : Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+			if (deadline !== 0 && remaining <= 0) throw new Error('TLS write deadline exceeded');
+			const written = await native.tlsWrite(this.handle, bytes.subarray(offset, offset + 4096), remaining);
 			if (written <= 0) throw new Error('TLS write made no progress');
+			if (deadline !== 0 && timer.getMicroseconds() >= deadline) throw new Error('TLS write deadline exceeded');
 			offset += written;
 		}
 	}

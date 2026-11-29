@@ -31,8 +31,9 @@ Dynamic JSX expressions execute for each request. The browser receives rendered 
 | M3: rendering/resources | Marked JSX/TSX, synchronous components, escaped HTML, lazy lists, bounded writers, embedded/external raw files | Interpreter/actual LLVM comparisons, resource integrity and bounded reads |
 | M4: example | ESP32 dashboard, GPIO form control, JSON status, CSS/image routes, build/run/upload commands | Desktop HTTP integration and ESP32 firmware compilation/linking; physical tests remain separate |
 | M5: networking extensions | WebSocket server upgrades, verified TLS streams, HTTPS/WSS, and bounded IPv4 UDP | Real local protocol peers, certificate/error/lifecycle tests, firmware linkage and separate device probes; see [protocol guide](network-protocols-guide.md) |
+| M6: outbound networking | Bounded IPv4 hostname lookup and HTTP/HTTPS clients with streaming response framing | Interpreter/LLVM peers, native DNS lifecycle harnesses, malformed responses, TLS identity and total deadlines; see [DNS](dns-guide.md) and [HTTP clients](http-client-guide.md) |
 
-The [feature tracker](feature-status.md) separates partial subsets and future APIs. HTTP/WebSocket clients, IPv6, authentication/session middleware, general DNS record queries, hydration, and React/Express compatibility remain outside this milestone.
+The [feature tracker](feature-status.md) separates partial subsets and future APIs. WebSocket clients, IPv6, authentication/session middleware, general DNS record queries, hydration, and React/Express compatibility remain outside this milestone.
 
 ## Next networking work
 
@@ -42,6 +43,7 @@ The following bounded APIs implement the next networking milestone. Their curren
 - [x] **TLS:** Verified streams with explicit CA/name/time checks, server certificate/key configuration, and HTTPS/WSS integration. No mutual client-certificate authentication or automatic time synchronization.
 - [x] **UDP:** IPv4 unicast send/receive, peer addresses, bounded buffers, truncation reporting, timeouts/cancellation, and close/reset cleanup. No multicast or IPv6.
 - [x] **Hostname lookup:** Public IPv4 lookup, hostname TCP/TLS connections, bounded resolver workers/slots and timeout/reset cleanup. TLS validates the original peer name. No IPv6, IDN or general DNS record API; see [DNS guide](dns-guide.md).
+- [x] **HTTP/HTTPS clients:** Separate executable SDK entry points with bounded requests, streamed responses, total deadlines and verified HTTPS. No redirects, connection pooling, cookie jar or automatic decompression; see [HTTP client guide](http-client-guide.md).
 
 These additions use the existing async native bridge and support desktop testing and ESP32 firmware. The public real-thread SDK remains a separate design.
 

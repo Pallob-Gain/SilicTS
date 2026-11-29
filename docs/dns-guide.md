@@ -90,3 +90,10 @@ Rust tests exercise resolver validation and bounded worker cleanup. The executab
 ESP C harness in `tests/network-dns-native.test.mjs` checks persistent slot
 ownership, delayed callbacks, deadlines, and TLS identity. These tests do not
 substitute for firmware build and physical Wi-Fi/DNS verification.
+
+On 2026-11-29, a Hosyond ESP32-S3 connected through COM46 passed firmware linking
+and physical station-mode checks: canonical IPv4 and `localhost` lookup,
+an actual `example.com` DNS query, rejection of ambiguous `127.1`, HTTP/HTTPS
+connections to `localhost`, and rejection of a mismatched TLS peer name.
+This confirms that board and network configuration; it is not an exhaustive
+resolver interoperability or performance measurement.
