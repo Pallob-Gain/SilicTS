@@ -30,6 +30,12 @@ The native simulator keeps GTK work on its main thread and application execution
 
 Without a watchdog or explicit budget, an infinite application loop may run until the host cancels it or the device is reset. Keeping the simulator responsive does not make an infinite loop complete.
 
+[`Thread.yield()`](thread-guide.md#yielding-and-sleeping) is a different operation:
+it only yields to the operating-system scheduler and may resume immediately.
+`scheduler.yield()` keeps its existing platform-service and brief-pause behavior.
+Neither operation feeds an explicit application watchdog. A thread's own timers
+and Promise callbacks run when that thread returns to its async event loop.
+
 ## Watchdog ownership
 
 The ESP32-S3 firmware retains ESP-IDF's automatic task-watchdog monitoring at boot. Application code can take control of that monitoring:

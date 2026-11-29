@@ -17,6 +17,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { firmwareFeatures, firmwareComponents } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
+import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -86,7 +87,7 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries});
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
@@ -96,6 +97,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
+	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,'CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y\nCONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y\n');
 	if(features.networkApis.includes('tls'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.tls.defaults'),'utf8'));
 	if(features.networkApis.includes('udp'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.udp.defaults'),'utf8'));
 	if(features.networkApis.includes('ws'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8'));
@@ -112,6 +114,10 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	await writeFile(join(main,'uvm_board_config.h'),firmwareBoardHeader(board));
 	if(gui)await writeFile(join(main,'uvm_lvgl_widgets.h'),firmwareWidgetHeader(guiWidgets));
 	if(features.filesystem)await writeFile(join(main,'uvm_fs_config.h'),firmwareStorageHeader(storage));
+	if(features.threading)await writeFile(join(main,'uvm_thread_config.h'),firmwareThreadStackHeader(threadStacks));
+	// Preserve stack records in the analysis objects/archive, not in the final
+	// firmware ELF. The IDF linker otherwise warns for every metadata section.
+	if(features.threading)await writeFile(join(main,'uvm_thread_stacks.ld'),'/* SilicTS build-only stack metadata. */\nSECTIONS { /DISCARD/ : { *(.stack_sizes) } }\nINSERT AFTER .flash.text;\n');
 	await copyFile(join(root,'platforms/esp32s3/main/Kconfig.projbuild'),join(main,'Kconfig.projbuild'));
 	await writeFile(join(project,'partitions.csv'),firmwareStoragePartitionCsv(await readFile(join(root,network?'platforms/esp32s3/partitions-network.csv':'platforms/esp32s3/partitions.csv'),'utf8'),storage));
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
@@ -126,6 +132,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(network)includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
 	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
 	if(native.sources.length)await appendFile(join(main,'CMakeLists.txt'),`# Upstream TFT busy-wait macros are intentionally followed by another statement.\nset_source_files_properties(${native.sources.map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-Wno-error=misleading-indentation")\n`);
+	if(features.threading)await appendFile(join(main,'CMakeLists.txt'),`target_link_options(\${COMPONENT_LIB} INTERFACE "LINKER:-T,${join(main,'uvm_thread_stacks.ld').replaceAll('\\','/')}")\n`);
 	if(usbDfu)await appendFile(join(main,'CMakeLists.txt'),`idf_component_get_property(silicts_tinyusb_lib tinyusb COMPONENT_LIB)\ntarget_include_directories(\${silicts_tinyusb_lib} PRIVATE ${quote(join(root,'platforms/esp32s3/main/usb-dfu'))})\n`);
 	if(native.needsArduino)await appendFile(join(main,'CMakeLists.txt'),`# Keep Arduino and native-library log macros on the selected ESP-IDF console.\nidf_component_get_property(silicts_arduino_lib arduino-esp32 COMPONENT_LIB)\ntarget_compile_definitions(\${silicts_arduino_lib} PUBLIC CORE_DEBUG_LEVEL=${CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel)} USE_ESP_IDF_LOG)\n`);
 	return project;
@@ -171,16 +178,21 @@ export async function buildFirmware(options) {
 	const assetData=await packFirmwareAssets(input,[...(description.assets??[]),...(description.resources??[])],directory,layout.name);
 	const app=join(directory,'application.rs'),ir=join(directory,'application.ll'),object=join(directory,'application.o');
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
-	if(mode==='aot') {
-		run(emitter,[packaged,'--emit-llvm',ir,'--emit-registration',app,'--target-triple','xtensa-esp-elf',...nativeArgs]);
+	if(mode==='aot'||features.threading) {
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
-		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections','-x','ir','-Os','-c',ir,'-o',object],{env:tools.env});
-	} else {
+		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir','-Os','-c',ir,'-o',object],{env:tools.env});
+	}
+	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=join(root,'.cache/esp/target');
 	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none'};
+	if(features.threading) {
+		if(env.CARGO_ENCODED_RUSTFLAGS)env.CARGO_ENCODED_RUSTFLAGS+='\x1f-Zemit-stack-sizes';
+		else env.RUSTFLAGS=((env.RUSTFLAGS??'')+' -Zemit-stack-sizes').trim();
+	}
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
@@ -190,7 +202,12 @@ export async function buildFirmware(options) {
 		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort','-Z','build-std-features=backtrace,panic-unwind,backtrace-trace-only',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
 		await copyFile(join(cargoTarget,rustTarget,'release/libuvm_esp32s3.a'),rustLibrary);
 	});
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets);
+	let threadStacks;
+	if(features.threading) {
+		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
+		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
+	}
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -217,6 +234,7 @@ export async function buildFirmware(options) {
 	manifest.features=features;
 	manifest.guiWidgets=guiWidgets;
 	manifest.storage=storage;
+	if(threadStacks)manifest.threadStacks=threadStacks;
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
@@ -224,6 +242,7 @@ export async function buildFirmware(options) {
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
 	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);
+	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}
 }

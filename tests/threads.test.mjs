@@ -1,0 +1,187 @@
+// SilicTS real threading, isolation, synchronization and async regression tests.
+// Project license not yet selected.
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, execute, runtime } from './thread-fixtures.mjs';
+let files;
+before(() => { files = fixture(); });
+after(() => files.close());
+const run = (source, options) => execute(runtime, [files.compile(source).file], options);
+
+test('worker busy loop progresses concurrently with the main async scheduler', async () => {
+	const result = await run(`
+		const started=new Shared<boolean>(false);const stop=new Shared<boolean>(false);
+		const worker=Thread.spawn(()=>{started.value=true;while(!stop.value){}return 42;});
+		while(!started.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
+		await new Promise<void>(resolve=>setTimeout(resolve,10));
+		stop.value=true;console.log('result',await worker.join());console.log('done');`);
+	assert.deepEqual(result.logs, ['result 42', 'done']);
+});
+
+test('a worker owns timers and Promise ordering and join never blocks the main owner', async () => {
+	const result = await run(`
+		const mainReady=new Shared<boolean>(false);
+		const worker=Thread.spawn(async()=>{
+			let value=0;const cancelled=setTimeout(()=>{value=100;},1);clearTimeout(cancelled);
+			await Promise.resolve();
+			await new Promise<void>(resolve=>{const id=setInterval(()=>{value++;if(value===3){clearInterval(id);resolve();}},2);});
+			while(!mainReady.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
+			return value;
+		});
+		let ticks=0;const interval=setInterval(()=>{ticks++;mainReady.value=true;},1);
+		const result=await worker.join();clearInterval(interval);
+		console.log('worker',result,'main timer',ticks>0);console.log('done');`);
+	assert.deepEqual(result.logs, ['worker 3 main timer true', 'done']);
+});
+
+test('Shared value, read, write and atomic update preserve cross-thread increments', async () => {
+	const result = await run(`
+		const total=new Shared<number>(0);total.value=1;total.write(total.read()+1);
+		const first=Thread.spawn(()=>{for(let i=0;i<100;i++){total.update(value=>value+1);}return total.read();});
+		const second=Thread.spawn(()=>{for(let i=0;i<100;i++){total.update(value=>value+1);}return total.read();});
+		await first.join();await second.join();console.log('total',total.value);console.log('done');`);
+	assert.deepEqual(result.logs, ['total 202', 'done']);
+});
+
+test('mutex protects a multi-operation transaction across real workers', async () => {
+	const result = await run(`
+		const mutex=new Mutex();const value=new Shared<number>(0);
+		const first=Thread.spawn(()=>{for(let i=0;i<40;i++){mutex.withLock(()=>{value.value=value.value+1;});}});
+		const second=Thread.spawn(()=>{for(let i=0;i<40;i++){mutex.lock();try{value.write(value.read()+1);}finally{mutex.unlock();}}});
+		await first.join();await second.join();console.log('locked',value.value);console.log('done');`);
+	assert.deepEqual(result.logs, ['locked 80', 'done']);
+});
+
+test('Shared update and mutex finally release locks after explicit exceptions', async () => {
+	const result = await run(`
+		const value=new Shared<number>(5);const mutex=new Mutex();
+		try{value.update(current=>{throw new Error('update failed');});}catch(error){console.log('caught update');}
+		try{mutex.withLock(()=>{throw new Error('locked failed');});}catch(error){console.log('caught mutex');}
+		const worker=Thread.spawn(()=>mutex.withLock(()=>value.update(current=>current+2)));
+		console.log('after',await worker.join(),value.value);console.log('done');`);
+	assert.deepEqual(result.logs, ['caught update', 'caught mutex', 'after 7 7', 'done']);
+});
+
+test('bounded queue blocks producers without blocking the main event loop', async () => {
+	const result = await run(`
+		const queue=SignalQueue.create<number>({capacity:1});
+		const ready=new Shared<boolean>(false);
+		const worker=Thread.spawn(()=>{queue.push(10);ready.value=true;queue.push(20);return 30;});
+		while(!ready.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
+		await new Promise<void>(resolve=>setTimeout(resolve,5));
+		console.log('first',queue.pop());console.log('second',queue.pop(1000));
+		console.log('worker',await worker.join());queue.close();console.log('done');`);
+	assert.deepEqual(result.logs, ['first 10', 'second 20', 'worker 30', 'done']);
+});
+
+test('Notify coalesces permits and Signal keeps the latest unread value', async () => {
+	const result = await run(`
+		const notify=new Notify();notify.notify();notify.notify();notify.wait(0);
+		try{notify.wait(0);}catch(error){console.log('notification consumed');}
+		const signal=new Signal<number>();signal.signal(1);signal.signal(2);console.log('latest',signal.wait(0));
+		try{signal.wait(0);}catch(error){console.log('signal consumed');}
+		const worker=Thread.spawn(()=>{Thread.sleep(5);signal.signal(3);notify.notify();});
+		notify.wait(1000);console.log('worker signal',signal.wait(0));await worker.join();console.log('done');`);
+	assert.deepEqual(result.logs, ['notification consumed', 'latest 2', 'signal consumed', 'worker signal 3', 'done']);
+});
+
+test('uncaught worker exception rejects join after async finally', async () => {
+	const result = await run(`
+		const finished=new Shared<boolean>(false);
+		const worker=Thread.spawn(async()=>{try{await Promise.resolve();throw new Error('worker failed');}finally{await Promise.resolve();finished.value=true;}});
+		try{await worker.join();}catch(error){console.log('caught',String(error));}
+		console.log('finally',finished.value);console.log('done');`);
+	assert.deepEqual(result.logs, ['caught Error: worker failed', 'finally true', 'done']);
+});
+
+test('worker console output is forwarded while work is running', async () => {
+	const result = await run(`
+		const worker=Thread.spawn(async()=>{console.log('worker started');await new Promise<void>(resolve=>setTimeout(resolve,5));console.log('worker completed');});
+		await worker.join();console.log('done');`);
+	assert.deepEqual(result.logs, ['worker started', 'worker completed', 'done']);
+});
+
+test('reset creates fresh shared values and joins old worker resources', async () => {
+	const result = await run(`
+		const count=new Shared<number>(0);const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=1;return count.value;});
+		console.log('reset result',await worker.join());console.log('done');`, {reset:true});
+	assert.deepEqual(result.logs, ['reset result 1', 'done', 'reset result 1', 'done']);
+});
+
+test('unused threading imports leave existing package versions and native imports alone', () => {
+	const {binary}=files.compile(`console.log('no threads');`);
+	assert.ok(binary.readUInt16LE(4)<23);
+});
+
+test('copied shared buffers preserve their type without cross-thread aliases', async () => {
+	const result = await run(`
+		import {Buffer} from '@silicts/buffer';
+		const original=Buffer.from([1,2]);const bytes=new Shared<Buffer>(original);original[0]=9;
+		const worker=Thread.spawn(()=>{const copy=bytes.read();const before=copy[0];copy[0]=7;
+			const separate=bytes.value;console.log('copies',before,separate[0],Buffer.isBuffer(copy));
+			bytes.write(copy);return copy;});
+		const returned=await worker.join();returned[0]=8;
+		console.log('bytes',original[0],bytes.value[0],returned[0]);console.log('done');`);
+	assert.deepEqual(result.logs, ['copies 1 1 true', 'bytes 9 7 8', 'done']);
+});
+
+test('requestStop wakes a worker blocked on a notification', async () => {
+	const result = await run(`
+		const started=new Shared<boolean>(false);const notify=new Notify();
+		const worker=Thread.spawn(()=>{started.value=true;try{notify.wait();}catch(error){}return Thread.shouldStop();});
+		while(!started.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
+		worker.requestStop();console.log('stopped',await worker.join());console.log('done');`);
+	assert.deepEqual(result.logs, ['stopped true', 'done']);
+});
+
+test('reset and disposal stop unjoined busy workers before replacing their mount', async () => {
+	const result = await run(`
+		const started=new Shared<boolean>(false);
+		Thread.spawn(()=>{started.value=true;while(true){}});
+		while(!started.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
+		console.log('done');`, {reset:true});
+	assert.deepEqual(result.logs, ['done', 'done']);
+});
+
+test('nested workers use the child owner for asynchronous joins', async () => {
+	const result = await run(`
+		const parent=Thread.spawn(async()=>{
+			const child=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,2));return 6;});
+			return (await child.join())*7;
+		});console.log('nested',await parent.join());console.log('done');`);
+	assert.deepEqual(result.logs, ['nested 42', 'done']);
+});
+
+test('leaving a manual mutex locked poisons it instead of silently exposing partial data', async () => {
+	const result = await run(`
+		const mutex=new Mutex();const worker=Thread.spawn(()=>{mutex.lock();throw new Error('partial');});
+		try{await worker.join();}catch(error){}
+		mutex.lock();console.log('must not run');`, {fault:true});
+	assert.match(result.snapshots.at(-1).failure.message,/poison/);
+	assert.ok(!result.logs.includes('must not run'));
+});
+
+test('shared wrappers cannot smuggle ordinary captures beyond the bounded transfer graph', async () => {
+	const result = await run(`
+		const shared=new Shared<number>(1);const extra:number[]=[];extra.length=65536;
+		(shared as unknown as {extra:number[]}).extra=extra;
+		await Thread.spawn(()=>shared.read()).join();console.log('must not run');`, {fault:true});
+	assert.match(result.snapshots.at(-1).failure.message,/capture|wrapper|thread/i);
+	assert.ok(!result.logs.includes('must not run'));
+});
+
+test('a retained failed worker can be joined later without a premature unjoined error', async () => {
+	const result = await run(`
+		const worker=Thread.spawn(()=>{throw new Error('expected failure');});
+		await new Promise<void>(resolve=>setTimeout(resolve,40));
+		try{await worker.join();}catch(error){console.log('handled',String(error));}
+		console.log('done');`);
+	assert.deepEqual(result.logs,['handled Error: expected failure','done']);
+});
+
+test('completed unreferenced workers are reaped during synchronous spawn loops', async () => {
+	const result = await run(`
+		for(let i=0;i<300;i++){Thread.spawn(()=>'x'.repeat(4096));Thread.sleep(2);}
+		console.log('completed');console.log('done');`);
+	assert.deepEqual(result.logs,['completed','done']);
+});

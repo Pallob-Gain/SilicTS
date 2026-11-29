@@ -35,6 +35,10 @@ mod peripherals;
 pub mod platform;
 mod storage_config;
 mod system;
+#[cfg(feature = "threading")]
+mod threading;
+#[cfg(all(feature = "threading", not(target_os = "espidf")))]
+mod threading_host;
 use hardware::Hardware;
 pub use system::ExecutionControl;
 mod assets;
@@ -91,6 +95,8 @@ enum Value {
     Iterator(Rc<std::cell::RefCell<collections::Iterator>>),
     Io(Rc<io::Handle>),
     NativeHandle(Rc<native_async::ManagedHandle>),
+    #[cfg(feature = "threading")]
+    ThreadHandle(std::sync::Arc<threading::Handle>),
 }
 
 impl PartialEq for Value {
@@ -105,6 +111,8 @@ impl PartialEq for Value {
             (Self::Iterator(a), Self::Iterator(b)) => Rc::ptr_eq(a, b),
             (Self::Io(a), Self::Io(b)) => Rc::ptr_eq(a, b),
             (Self::NativeHandle(a), Self::NativeHandle(b)) => Rc::ptr_eq(a, b),
+            #[cfg(feature = "threading")]
+            (Self::ThreadHandle(a), Self::ThreadHandle(b)) => std::sync::Arc::ptr_eq(a, b),
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
@@ -133,6 +141,8 @@ impl Value {
             // aggregate value-storage budget, despite sharing immutable bytes.
             Self::Buffer(value) => value.len(),
             Self::NativeHandle(_) => native_async::HANDLE_BYTES,
+            #[cfg(feature = "threading")]
+            Self::ThreadHandle(_) => std::mem::size_of::<threading::Handle>(),
             _ => 0,
         }
     }
@@ -162,6 +172,8 @@ impl Value {
             Self::Iterator(_) => "[object Iterator]".into(),
             Self::Io(handle) => handle.display(),
             Self::NativeHandle(_) => "[NativeHandle]".into(),
+            #[cfg(feature = "threading")]
+            Self::ThreadHandle(_) => "[ThreadHandle]".into(),
             Self::Gpio(handle) => handle.display(),
             Self::Peripheral(handle) => handle.display(),
             Self::Watchdog(_) => "<Watchdog>".into(),
@@ -231,7 +243,7 @@ struct Instruction {
     c: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Handler {
     start: usize,
     end: usize,
@@ -239,7 +251,7 @@ struct Handler {
     register: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Function {
     arity: usize,
     captures: usize,
@@ -650,6 +662,7 @@ impl Package {
             b"UVMK" => 20,
             b"UVML" => 21,
             b"UVMM" => 22,
+            b"UVMN" => 23,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1107,6 +1120,14 @@ impl Package {
             })
         {
             return Err("encoder native imports require UVM22".into());
+        }
+        #[cfg(feature = "threading")]
+        if version < 23
+            && native_imports
+                .iter()
+                .any(|import| matches!(import, native::Import::Thread(_)))
+        {
+            return Err("thread native imports require UVM23".into());
         }
         for (id, function) in functions.iter_mut().enumerate() {
             function.arity = callables
@@ -1865,6 +1886,8 @@ struct SerialState {
 #[derive(Default)]
 struct NativeState {
     system: system::SystemState,
+    #[cfg(feature = "threading")]
+    threading: threading::State,
     asynchronous: async_state::Scheduler,
     native_async: native_async::State,
     #[cfg(not(target_os = "espidf"))]
@@ -1902,6 +1925,29 @@ impl NativeState {
             + self.values.storage_bytes()
             + self.io.storage_bytes()
             + self.network_storage_bytes()
+            + self.thread_storage_bytes()
+    }
+
+    fn thread_storage_bytes(&self) -> usize {
+        #[cfg(feature = "threading")]
+        {
+            self.threading.storage_bytes()
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            0
+        }
+    }
+
+    fn threads_pending(&self) -> bool {
+        #[cfg(feature = "threading")]
+        {
+            self.threading.pending()
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            false
+        }
     }
 
     fn network_storage_bytes(&self) -> usize {
@@ -2216,9 +2262,21 @@ impl Runtime {
         if self.poll_gpio() {
             return true;
         }
+        // GPIO callbacks own their command snapshot. Drain worker output only
+        // after that early return so it cannot be cleared by the GPIO dispatch.
+        #[cfg(feature = "threading")]
+        let thread_events = self.poll_threads();
+        #[cfg(not(feature = "threading"))]
+        let thread_events = false;
+        let native_events = native_events || thread_events;
+        if self.disposed || self.faulted {
+            return native_events;
+        }
         if !self.native.asynchronous.ready() {
             if let Some(value) = self.native.asynchronous.rejected() {
-                self.clear_command();
+                if !thread_events {
+                    self.clear_command();
+                }
                 self.fail(Failure::execution(
                     ExecutionFailure {
                         error: ExecutionError::Thrown(value),
@@ -2231,7 +2289,9 @@ impl Runtime {
             }
             return native_events;
         }
-        self.clear_command();
+        if !thread_events {
+            self.clear_command();
+        }
         let mut changed = vec![0; self.states.len().div_ceil(64)];
         let result = execution::poll(
             &self.package,
@@ -2257,6 +2317,7 @@ impl Runtime {
         !self.disposed
             && !self.faulted
             && (self.native.asynchronous.pending()
+                || self.native.threads_pending()
                 || self.native.native_async.pending()
                 || self.native.peripherals.pending()
                 || self.native.peripherals.running_generator())
@@ -2327,6 +2388,8 @@ impl Runtime {
     }
 
     fn release(&mut self) {
+        #[cfg(feature = "threading")]
+        self.native.threading.shutdown();
         let platform = self.native.platform.take();
         self.native.native_async.shutdown(platform.as_ref());
         #[cfg(not(target_os = "espidf"))]
@@ -2440,6 +2503,11 @@ impl Runtime {
                     }
                 }
             }
+        }
+        #[cfg(feature = "threading")]
+        if let Err(error) = self.configure_threads() {
+            self.platform_failure(error, "thread startup");
+            return;
         }
         if let Some(startup) = self.package.startup {
             let mut changed = vec![0; self.states.len().div_ceil(64)];

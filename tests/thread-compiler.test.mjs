@@ -1,0 +1,67 @@
+// SilicTS real-thread compiler contracts. Project license not yet selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compileSource } from '../compiler/index.mjs';
+
+const compile = source => compileSource(source, { fileName: 'out/thread-compiler/main.ts' });
+const imports = binary => [...binary.toString('utf8').matchAll(/silicts\.thread\.[a-zA-Z.]+/g)].map(match => match[0]);
+
+test('unused thread classes do not initialize or link the threading SDK', () => {
+	const binary = compile(`import {Thread,Shared,Mutex,Signal,Notify,SignalQueue} from '@silicts/thread';console.log('unused');`);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVM2');
+	assert.deepEqual(imports(binary), []);
+});
+
+test('thread yield remains separate and does not link spawn or synchronization', () => {
+	const binary = compile(`import {Thread} from '@silicts/thread';import {scheduler} from '@silicts/system';Thread.yield();scheduler.yield();`);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMN');
+	assert.deepEqual(imports(binary), ['silicts.thread.yield']);
+	assert.ok(binary.includes(Buffer.from('uvm.scheduler.yield')));
+});
+
+test('shared property access, atomic update and async worker entry compile together', () => {
+	const binary = compile(`import {Thread,Shared} from '@silicts/thread';const count=new Shared<number>(0);
+		const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=2;return count.update(value=>value+1);},{core:1,priority:Thread.Priority.low});
+		console.log(await worker.join(),count.read());`);
+	assert.equal(binary.readUInt16LE(4), 23);
+	assert.ok(imports(binary).includes('silicts.thread.spawn'));
+	assert.ok(imports(binary).includes('silicts.thread.join'));
+	assert.ok(imports(binary).includes('silicts.thread.shared.lock'));
+	assert.ok(!imports(binary).some(name => name.startsWith('silicts.thread.queue.')));
+});
+
+test('thread entry rejects ordinary mutable captures including indirect helpers', () => {
+	for (const body of [
+		`let value=0;Thread.spawn(()=>value++);`,
+		`const value={count:0};Thread.spawn(()=>value.count++);`,
+		`let value=0;function increment(){value++;}Thread.spawn(increment);`,
+		`let value=0;const increment=()=>value++;Thread.spawn(()=>increment());`,
+	]) assert.throws(() => compile(`import {Thread} from '@silicts/thread';${body}`), /ordinary mutable variables and objects are not shared/);
+});
+
+test('thread helpers can use ordinary locals and immutable scalar snapshots', () => {
+	assert.doesNotThrow(() => compile(`import {Thread} from '@silicts/thread';const limit=3;
+		function compute(){let sum=0;for(let i=0;i<limit;i++)sum+=i;return sum;}
+		console.log(await Thread.spawn(()=>compute()).join());`));
+});
+
+test('static namespace calls validate their helpers without capturing the namespace object', () => {
+	const binary=compile(`import {Thread} from '@silicts/thread';import {scheduler,timer} from '@silicts/system';
+		console.log(await Thread.spawn(()=>{scheduler.yield();return timer.getMicroseconds();}).join());`);
+	assert.ok(binary.includes(Buffer.from('uvm.scheduler.yield')));
+	assert.ok(binary.includes(Buffer.from('uvm.clock.microseconds')));
+	assert.throws(()=>compile(`import {Thread} from '@silicts/thread';let count=0;
+		function increment(){return ++count;}const helpers={increment};
+		Thread.spawn(()=>helpers.increment());`),/ordinary mutable variables and objects are not shared/);
+	assert.throws(()=>compile(`import {Thread} from '@silicts/thread';function read(){return 1;}
+		const helpers={read};const escaped=helpers;
+		Thread.spawn(()=>escaped.read());`),/ordinary mutable variables and objects are not shared/);
+});
+
+test('mutex callback is synchronous and queue capacity is explicit', () => {
+	assert.doesNotThrow(() => compile(`import {Mutex,Shared} from '@silicts/thread';const m=new Mutex();const x=new Shared<number>(0);m.withLock(()=>{x.value++;});`));
+	assert.throws(() => compile(`import {Mutex} from '@silicts/thread';new Mutex().withLock(async()=>{});`), /Promise/);
+	assert.throws(() => compile(`import {SignalQueue} from '@silicts/thread';SignalQueue.create<number>();`), /Expected 1 arguments/);
+	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>0,{stackSize:4096});`), /stackSize/);
+	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>({value:1}));`), /assignable|properties/);
+});

@@ -77,7 +77,7 @@ test('new manifests verify exact peripheral requirements; old manifests remain v
 	const description = describe(['encoder', 'encoder-generator']);
 	const expected = firmwareFeatures(description);
 	assert.deepEqual(validateFirmwareFeatures(expected, description), expected);
-	const { peripheralDrivers, ...seven } = expected;
+	const { threading, peripheralDrivers, ...seven } = expected;
 	const { displayDriver, touchDriver, ...five } = seven;
 	const { filesystem, filesystemDrivers, ...three } = five;
 	for (const old of [three, five, seven]) assert.deepEqual(validateFirmwareFeatures(old, description), expected);

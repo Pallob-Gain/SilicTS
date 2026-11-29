@@ -6,8 +6,9 @@ description = "Experimental uVM bytecode interpreter and desktop protocol host"
 publish = false
 
 [features]
-default = ["native-widgets"]
+default = ["native-widgets", "threading"]
 native-widgets = ["dep:serde_json"]
+threading = []
 
 [dependencies]
 serde_json = { version = "1", optional = true }

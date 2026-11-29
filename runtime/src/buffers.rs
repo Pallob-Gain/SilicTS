@@ -190,7 +190,7 @@ impl Registry {
         let backing = self.allocate(size, other)?;
         self.view(backing, kind, 0, length)
     }
-    fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
+    pub(super) fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
         let result = self.owned(kind, source.len(), other)?;
         view(&result)?
             .backing

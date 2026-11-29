@@ -108,6 +108,12 @@
 		"sim:collections": "npm run build:collections:package && npm run silicts:run -- out/collections.uvm --gui",
 		"upload:collections": "npm run upload:binary -- --directory out/collections-device --port COM45",
 
+		"build:thread:package": "npm run silicts:build -- examples/thread/main.ts --target hosyond-esp32s3-2.8cap -o out/thread.uvm",
+		"build:thread": "npm run build:thread:package && npm run silicts:firmware -- out/thread.uvm -o out/thread-device --console usb",
+		"sim:thread": "npm run silicts:build -- examples/thread/main.ts --target desktop -o out/thread-desktop.uvm && npm run silicts:run -- out/thread-desktop.uvm --headless",
+		"upload:thread": "npm run upload:binary -- --directory out/thread-device --port COM46",
+		"test:thread": "cargo build -p uvm-runtime && node --test --test-concurrency=2 tests/thread*.test.mjs",
+
 		"build:timers:package": "npm run silicts:build -- examples/timers/main.ts --target uvm-esp32s3-reference -o out/timers.uvm",
 		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device",
 		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",

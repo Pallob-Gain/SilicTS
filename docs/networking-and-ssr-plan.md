@@ -45,7 +45,7 @@ The following bounded APIs implement the next networking milestone. Their curren
 - [x] **Hostname lookup:** Public IPv4 lookup, hostname TCP/TLS connections, bounded resolver workers/slots and timeout/reset cleanup. TLS validates the original peer name. No IPv6, IDN or general DNS record API; see [DNS guide](dns-guide.md).
 - [x] **HTTP/HTTPS clients:** Separate executable SDK entry points with bounded requests, streamed responses, total deadlines and verified HTTPS. No redirects, connection pooling, cookie jar or automatic decompression; see [HTTP client guide](http-client-guide.md).
 
-These additions use the existing async native bridge and support desktop testing and ESP32 firmware. The public real-thread SDK remains a separate design.
+These additions use the existing async native bridge and support desktop testing and ESP32 firmware. The separate [real-thread SDK](thread-guide.md) does not change network callback ownership.
 
 ## Boundaries
 
@@ -58,11 +58,11 @@ These additions use the existing async native bridge and support desktop testing
 - Raw files retain their original bytes. `--public-dir` selects the source directory; `--assets embedded|external` selects packaging. Runtime reads and writes are bounded. External generated sidecars remain immutable during a mount.
 - Hardware setup stays in handlers/startup; HTML components receive a bounded plain-data snapshot. Native source errors and recoverable I/O rejections follow catch/finally, while fatal resource/invariant traps retain mandatory host cleanup.
 
-## Real threads are a separate design
+## Real threads remain separate from networking async
 
 `async` suspends a continuation; it does not create an application thread. Native network tasks can perform work while the application owner waits. No public thread API, shared managed heap, Arc/Mutex wrapper for arbitrary TypeScript objects, or implicit callback migration is introduced here.
 
-A later explicit thread milestone needs its own ownership and work model: worker startup/termination, independent runtime state, bounded message passing, transferable bytes, synchronization, error propagation, and hardware-resource ownership. A Rust `Arc<Mutex<T>>` alone would not make the existing reference-counted managed object graph safe to share.
+The explicit thread milestone now implements worker startup/termination, independent runtime state, bounded message passing, copied bytes, synchronization and asynchronous joining. Network and hardware capabilities remain on their owning runtime; they cannot be captured by an application worker. A Rust `Arc<Mutex<T>>` alone would not make the existing reference-counted managed object graph safe to share. See the [thread guide](thread-guide.md) for the supported ownership contract.
 
 ## Evidence
 

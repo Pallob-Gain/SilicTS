@@ -48,6 +48,7 @@ export function firmwareFeatures(description) {
 		filesystemDrivers: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'))
 			? [...new Set((description.application?.drives ?? []).map(drive => drive.type === 'sdcard' || drive.type === 'emmc' ? drive.connection?.kind === 'spi' ? 'sdspi' : 'sdmmc' : drive.type))].sort() : [],
 		peripheralDrivers: [...peripheralDrivers].sort(),
+		threading: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.thread.')),
 	};
 }
 
@@ -56,8 +57,9 @@ export function validateFirmwareFeatures(features, description) {
 	const legacyKeys = ['gui', 'network', 'networkApis'];
 	const filesystemKeys = [...legacyKeys, 'filesystem', 'filesystemDrivers'];
 	const driverKeys = [...filesystemKeys, 'displayDriver', 'touchDriver'];
+	const peripheralKeys = [...driverKeys, 'peripheralDrivers'];
 	const keys = features && typeof features === 'object' ? Object.keys(features) : [];
-	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : Object.keys(expected);
+	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : keys.length === 8 ? peripheralKeys : Object.keys(expected);
 	if (!features || typeof features !== 'object' || Array.isArray(features)
 		|| keys.length !== schema.length || schema.some(key => !Object.hasOwn(features, key))
 		|| features.gui !== expected.gui || features.network !== expected.network
@@ -65,7 +67,8 @@ export function validateFirmwareFeatures(features, description) {
 		|| (features.filesystem ?? false) !== expected.filesystem
 		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)
 		|| (keys.length >= 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))
-		|| (keys.length === 8 && JSON.stringify(features.peripheralDrivers) !== JSON.stringify(expected.peripheralDrivers))) {
+		|| (keys.length >= 8 && JSON.stringify(features.peripheralDrivers) !== JSON.stringify(expected.peripheralDrivers))
+		|| (features.threading ?? false) !== expected.threading) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
@@ -87,6 +90,11 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (!Array.isArray(nativeLibraries)) throw new Error('Invalid firmware native library selection');
 	if (arduino || nativeLibraries.length) requires.push('driver', 'esp_adc');
 	const cargoFeatures = [];
+	if (features.threading) {
+		sources.push('uvm_thread.c');
+		defines.push('UVM_WITH_THREADING');
+		cargoFeatures.push('threading');
+	}
 	if (features.gui) {
 		if (!['st7789', 'ili9341'].includes(features.displayDriver)) throw new Error(`Unsupported ESP32 display driver: ${features.displayDriver}`);
 		if (features.touchDriver !== null && features.touchDriver !== 'ft6336g') throw new Error(`Unsupported ESP32 touch driver: ${features.touchDriver}`);

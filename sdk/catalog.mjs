@@ -8,10 +8,11 @@ import * as net from './net/bindings.mjs';
 import * as ssr from './ssr/bindings.mjs';
 import * as resources from './resources/bindings.mjs';
 import * as fs from './fs/bindings.mjs';
+import * as thread from './thread/bindings.mjs';
 
 // Each SDK module contributes its own declarations and build configuration.
 // The compiler consumes these tables without a handwritten API-name switch.
-const modules = [hardware, display, touch, system, json, net, ssr, resources, fs];
+const modules = [hardware, display, touch, system, json, net, ssr, resources, fs, thread];
 const collect = key => Object.freeze(modules.flatMap(module => module[key] ?? []));
 // Public SilicTS imports and legacy uVM imports share exact source declarations.
 // Binding identity stays tied to those trusted declarations, never to alias text.
@@ -22,3 +23,5 @@ export const NATIVE_BINDINGS = collect('NATIVE_BINDINGS');
 export const RESOURCE_BINDINGS = collect('RESOURCE_BINDINGS');
 export const STATIC_METHOD_BINDINGS = collect('STATIC_METHOD_BINDINGS');
 export const STATIC_CALLBACK_BINDINGS = collect('STATIC_CALLBACK_BINDINGS');
+export const PURE_CLASSES = collect('PURE_CLASSES');
+export const CALLBACK_CONTRACTS = collect('CALLBACK_CONTRACTS');

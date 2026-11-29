@@ -48,6 +48,10 @@ impl Machine<'_> {
     pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
         self.failure_function = self.function_id;
         self.failure_pc = pc;
+        #[cfg(feature = "threading")]
+        if let Some(error) = self.native.threading.fatal() {
+            return self.trap(error);
+        }
         if let Some(error) = self.native.system.control.failure() {
             return self.trap(error);
         }
@@ -207,6 +211,58 @@ impl Machine<'_> {
     // The interpreter chooses the same specializations in its dispatch loop.
     #[inline]
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        #[cfg(feature = "threading")]
+        {
+            if self.native.threading.worker() && matches!(OPCODE, 1 | 2 | 19..=22 | 29..=32 | 34) {
+                return self
+                    .trap("mounted application resources cannot be accessed from a worker thread");
+            }
+            if OPCODE == 42 && self.native.threading.holds_lock() {
+                return self
+                    .trap("cannot await while holding a thread mutex or Shared update lock");
+            }
+            if OPCODE == 35 {
+                let Some(import) = self.imports.get(b).copied() else {
+                    return self.trap("invalid native import");
+                };
+                if let native::Import::Thread(operation) = import {
+                    self.retained_storage = None;
+                    let args = arguments(c, self.registers.len())
+                        .ok_or_else(|| "invalid thread arguments".to_string())
+                        .and_then(|range| {
+                            range
+                                .map(|i| register(&self.registers, i).cloned())
+                                .collect::<Result<Vec<_>>>()
+                        });
+                    return match args
+                        .and_then(|args| threading::invoke(operation, &args, self.native))
+                        .and_then(|value| {
+                            if *self.live_strings
+                                + self.register_strings
+                                + self.suspended_strings
+                                + self.native.retained_storage_bytes()
+                                > MAX_STRING_STORAGE_BYTES
+                            {
+                                return Err("live value storage exceeds 4 MiB".into());
+                            }
+                            self.assign(a, value)
+                        }) {
+                        Ok(()) => OK,
+                        Err(error) => self.trap(error),
+                    };
+                }
+                if self.native.threading.worker()
+                    && !matches!(
+                        import,
+                        native::Import::ClockMicroseconds | native::Import::SchedulerYield
+                    )
+                {
+                    return self.trap(
+                        "native binding is not transferable to an application worker thread",
+                    );
+                }
+            }
+        }
         // This is shared by the interpreter and every AOT opcode helper. Only
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
@@ -401,6 +457,10 @@ impl Machine<'_> {
             17 => Some(Value::String(register(&registers, b)?.display())),
             18 | 28 => {
                 let text = register(&registers, a)?.display();
+                #[cfg(feature = "threading")]
+                if native.thread_log(if OPCODE == 28 { "error" } else { "log" }, text.clone())? {
+                    return Ok(());
+                }
                 if native.logs.len() >= 256 || native.log_bytes + text.len() > 65536 {
                     return Err("command log limit exceeded (256 entries / 65536 bytes)".into());
                 }
@@ -664,6 +724,48 @@ impl Machine<'_> {
             }
         }
     }
+}
+
+#[cfg(feature = "threading")]
+pub(super) fn invoke_thread(
+    package: &Package,
+    callback: Value,
+    native: &mut NativeState,
+    compiled: Option<&CompiledProgram>,
+    budget: u64,
+) -> std::result::Result<Value, ExecutionError> {
+    let mut states = Vec::new();
+    let mut changed = Vec::new();
+    let mut metrics = Metrics::default();
+    let mut live_strings = 0;
+    let mut machine = Machine {
+        assets: &package.assets,
+        functions: &package.functions,
+        imports: &package.native_imports,
+        constants: &package.constants,
+        states: &mut states,
+        changed: &mut changed,
+        budget,
+        metrics: &mut metrics,
+        live_strings: &mut live_strings,
+        native,
+        function_id: 0,
+        registers: vec![None; package.functions[0].registers],
+        register_strings: 0,
+        retained_storage: None,
+        suspended: Vec::new(),
+        suspended_strings: 0,
+        dependencies: Vec::new(),
+        returned: None,
+        error: None,
+        failure_function: 0,
+        failure_pc: 0,
+        resume: 0,
+        base_depth: 0,
+        compiled,
+        completion: None,
+    };
+    machine.invoke_values(callback, Vec::new())
 }
 
 pub(super) fn execute(

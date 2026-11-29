@@ -46,7 +46,9 @@ async function execute(executable, args = []) {
 }
 
 test('LLVM collections and loop control match Node and the interpreter at O0/O2', {
-	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 600000,
+	// Native builds/linking can exceed ten minutes under full-suite contention;
+	// individual oracle and runtime execution deadlines remain unchanged.
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 1200000,
 }, async context => {
 	assert.ok(clang, missing);
 	await mkdir(join(root, 'out'), { recursive: true });

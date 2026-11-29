@@ -1,0 +1,174 @@
+// SilicTS automatic ESP32 application-thread stack allocation. Project license not selected.
+// Native stack frames come from the optimized target object, never TS local counts.
+
+const MAX_CALL_DEPTH = 32;
+const MAX_STACK_BYTES = 128 * 1024;
+const align = (value, boundary = 256) => Math.ceil(value / boundary) * boundary;
+
+function range(bytes, offset, length, label) {
+	if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > bytes.length) throw new Error(`Invalid stack metadata ${label}`);
+	return bytes.subarray(offset, offset + length);
+}
+function stringAt(bytes, offset) {
+	if (!Number.isInteger(offset) || offset < 0 || offset >= bytes.length) throw new Error('Invalid stack metadata string');
+	const end = bytes.indexOf(0, offset);
+	if (end < 0) throw new Error('Unterminated stack metadata string');
+	return bytes.toString('utf8', offset, end);
+}
+function uleb(bytes, offset) {
+	let value = 0, scale = 1;
+	for (let index = 0; index < 5; index++) {
+		if (offset >= bytes.length) throw new Error('Truncated stack-size value');
+		const byte = bytes[offset++];
+		value += (byte & 127) * scale;
+		if (!(byte & 128)) return { value, offset };
+		scale *= 128;
+	}
+	throw new Error('Oversized stack-size value');
+}
+
+/** Read LLVM .stack_sizes from a relocatable ELF32 little-endian Xtensa object. */
+export function elfStackFrames(input) {
+	const bytes = Buffer.from(input);
+	if (bytes.length < 52 || bytes.readUInt32LE(0) !== 0x464c457f || bytes[4] !== 1 || bytes[5] !== 1 || bytes.readUInt16LE(18) !== 94) throw new Error('Stack analysis requires ELF32 little-endian Xtensa objects');
+	const table = bytes.readUInt32LE(32), entrySize = bytes.readUInt16LE(46), count = bytes.readUInt16LE(48), namesIndex = bytes.readUInt16LE(50);
+	if (entrySize !== 40 || !count || count > 65535 || namesIndex >= count) throw new Error('Invalid stack metadata section table');
+	range(bytes, table, count * entrySize, 'section table');
+	const sections = Array.from({ length: count }, (_, index) => {
+		const base = table + index * entrySize;
+		return { index, nameOffset: bytes.readUInt32LE(base), type: bytes.readUInt32LE(base + 4), offset: bytes.readUInt32LE(base + 16), size: bytes.readUInt32LE(base + 20), link: bytes.readUInt32LE(base + 24), info: bytes.readUInt32LE(base + 28), stride: bytes.readUInt32LE(base + 36) };
+	});
+	const sectionData = section => {
+		if (!section) throw new Error('Invalid stack metadata section link');
+		return range(bytes, section.offset, section.size, 'section');
+	};
+	const names = sectionData(sections[namesIndex]);
+	for (const section of sections) section.name = stringAt(names, section.nameOffset);
+	const symbol = (tableIndex, index) => {
+		const tableSection = sections[tableIndex];
+		if (tableSection?.type !== 2 || tableSection.stride !== 16 || tableSection.size % 16 || index >= tableSection.size / 16) throw new Error('Invalid stack metadata symbol');
+		const record = range(sectionData(tableSection), index * 16, 16, 'symbol');
+		const symbolName = stringAt(sectionData(sections[tableSection.link]), record.readUInt32LE(0));
+		const sectionIndex = record.readUInt16LE(14);
+		if (symbolName) return symbolName;
+		if ((record[12] & 15) === 3 && sections[sectionIndex]) return sections[sectionIndex].name.replace(/^\.text\./, '');
+		throw new Error('Stack metadata has no function identity');
+	};
+	const result = new Map();
+	for (const stack of sections.filter(section => section.name === '.stack_sizes')) {
+		const relocations = new Map();
+		for (const relocation of sections.filter(section => section.info === stack.index && [4, 9].includes(section.type))) {
+			const stride = relocation.type === 4 ? 12 : 8;
+			if (relocation.stride !== stride || relocation.size % stride) throw new Error('Invalid stack metadata relocation');
+			const data = sectionData(relocation);
+			for (let offset = 0; offset < data.length; offset += stride) {
+				const at = data.readUInt32LE(offset), info = data.readUInt32LE(offset + 4);
+				if ((info & 255) !== 1 || relocations.has(at)) throw new Error('Unsupported stack metadata relocation');
+				relocations.set(at, symbol(relocation.link, info >>> 8));
+			}
+		}
+		const data = sectionData(stack);
+		for (let offset = 0; offset < data.length;) {
+			const name = relocations.get(offset);
+			if (!name) throw new Error('Stack metadata is missing a function relocation');
+			range(data, offset, 4, 'function address');
+			const decoded = uleb(data, offset + 4);
+			if (decoded.value > MAX_STACK_BYTES) throw new Error(`Native frame is too large for an application thread: ${name}`);
+			result.set(name, Math.max(result.get(name) ?? 0, decoded.value));
+			offset = decoded.offset;
+		}
+	}
+	return result;
+}
+
+/** Rust static archives contain many ELF members and bookkeeping members. */
+export function archiveStackFrames(input) {
+	const bytes = Buffer.from(input);
+	if (bytes.toString('ascii', 0, 8) !== '!<arch>\n') throw new Error('Stack analysis requires a regular static archive');
+	const result = new Map();
+	for (let offset = 8; offset < bytes.length;) {
+		const header = range(bytes, offset, 60, 'archive header');
+		if (header.toString('ascii', 58) !== '`\n') throw new Error('Invalid stack metadata archive header');
+		const sizeText = header.toString('ascii', 48, 58).trim();
+		if (!/^\d+$/.test(sizeText)) throw new Error('Invalid stack metadata archive size');
+		const size = Number(sizeText), data = range(bytes, offset + 60, size, 'archive member');
+		if (data.length >= 4 && data.readUInt32LE(0) === 0x464c457f) {
+			for (const [name, frame] of elfStackFrames(data)) result.set(name, Math.max(result.get(name) ?? 0, frame));
+		}
+		offset += 60 + size + (size % 2);
+	}
+	return result;
+}
+
+function applicationFunctions(llvm, frames) {
+	const result = [];
+	for (const match of llvm.matchAll(/^define\s+i32\s+@uvm_aot_fn_(\d+)\([^\n]*\)\s*\{([\s\S]*?)^\}/gm)) {
+		const id = Number(match[1]), name = `uvm_aot_fn_${id}`, body = match[2];
+		if (id !== result.length || !frames.has(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
+		const calls = [...new Set([...body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)].map(call => Number(call[1])))];
+		// Indirect functions, methods, accessors and async callbacks can enter any
+		// verified function. A conservative candidate set never misses captures.
+		const indirect = /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)\(/.test(body);
+		result.push({ id, frameBytes: frames.get(name), calls, indirect });
+	}
+	if (!result.length || result.length > 65535 || result.some(fn => fn.calls.some(id => id >= result.length))) throw new Error('Invalid generated application call graph for stack analysis');
+	return result;
+}
+
+/**
+ * Automatic allocation policy, not a proof for arbitrary third-party C code.
+ * Worker imports are restricted to the audited thread/clock runtime. The
+ * runtime reserve covers its native helpers, scheduler and pthread entry;
+ * managed call transitions have a separate per-depth reserve. Unknown external
+ * native bindings must not be enabled for workers without a stack contract.
+ */
+export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot' }) {
+	if (!['aot', 'vm'].includes(mode)) throw new Error('Invalid thread stack execution mode');
+	const frames = elfStackFrames(object), functions = applicationFunctions(llvm, frames);
+	const runtimeFrames = archiveStackFrames(runtimeArchive);
+	if (!runtimeFrames.size) throw new Error('Rust target stack metadata is missing; thread firmware requires -Z emit-stack-sizes');
+	const runtimeFrameMaximum = [...runtimeFrames.values()].reduce((maximum, bytes) => Math.max(maximum, bytes), 0);
+	// Reserve is intentionally conservative, independent of optimization-specific
+	// inlining decisions in the Rust/IDF runtime. Target metadata can increase it.
+	// Include each separately emitted Machine trampoline family once, taking
+	// the largest monomorphization. Inlined helpers are already charged to their
+	// caller's emitted frame. ABI/window spill allowance is additional. A fully
+	// inlined/unknown toolchain shape retains the conservative internal fallback.
+	const transitionFrames = Object.fromEntries(['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation', 'invoke_values', 'invoke_receiver', 'call_values', 'run_current', ...(mode === 'vm' ? ['interpret'] : [])].map(name => [name, 0]));
+	let abiFrame = 0;
+	for (const [symbol, bytes] of runtimeFrames) {
+		if (/^uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)$/.test(symbol)) abiFrame = Math.max(abiFrame, bytes);
+		if (!symbol.includes('Machine') || !symbol.includes('execution')) continue;
+		for (const name of Object.keys(transitionFrames)) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
+	}
+	const measuredTransition = abiFrame + Object.values(transitionFrames).reduce((sum, bytes) => sum + bytes, 0);
+	// Xtensa frames are 16-byte aligned. Only the whole allocated stack needs
+	// coarse allocation rounding; doing that at every call depth wastes RAM.
+	const transitionReserveBytes = measuredTransition ? align(Math.max(1024, measuredTransition + 128), 16) : 2048;
+	const runtimeReserveBytes = align(24576 + runtimeFrameMaximum);
+	let costs = functions.map(fn => mode === 'aot' ? fn.frameBytes : 0);
+	for (let depth = 1; depth < MAX_CALL_DEPTH; depth++) {
+		const largest = Math.max(...costs);
+		costs = functions.map(fn => (mode === 'aot' ? fn.frameBytes : 0) + (fn.indirect
+			? largest + transitionReserveBytes
+			: fn.calls.length ? Math.max(...fn.calls.map(id => costs[id])) : 0));
+	}
+	// At thread entry async jobs may resume functions outside the entry's direct
+	// call graph. Reserve the maximum candidate path for every worker context.
+	const maximumPathBytes = Math.max(...costs);
+	const allocationBytes = align((runtimeReserveBytes + maximumPathBytes) * 1.125);
+	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
+	return {
+		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
+		maxCallDepth: MAX_CALL_DEPTH, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum,
+		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, marginPercent: 12.5,
+		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
+		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),
+	};
+}
+
+export function firmwareThreadStackHeader(plan) {
+	if (plan?.format !== 'silicts-thread-stacks-v1' || !Array.isArray(plan.functions) || !plan.functions.length) throw new Error('Invalid generated thread stack plan');
+	for (const [index, fn] of plan.functions.entries()) if (fn.id !== index || !Number.isSafeInteger(fn.stackBytes) || fn.stackBytes < 4096 || fn.stackBytes > MAX_STACK_BYTES || fn.stackBytes % 256) throw new Error('Invalid generated thread stack allocation');
+	return `/* SilicTS generated thread stacks; application code has no stack-size option. */\n#pragma once\n#include <stdint.h>\n#define UVM_THREAD_FUNCTION_COUNT ${plan.functions.length}U\nstatic const uint32_t uvm_thread_stack_bytes[] = { ${plan.functions.map(fn => `${fn.stackBytes}U`).join(', ')} };\n`;
+}

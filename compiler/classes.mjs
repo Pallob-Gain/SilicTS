@@ -44,7 +44,7 @@ export class ClassLanguage {
 						}
 						ts.forEachChild(child, capture);
 					};
-					for (const member of node.members) capture(member);
+					for (const member of node.members) if (!this.compiler.unusedClassMembers?.has(member)) capture(member);
 				}
 				ts.forEachChild(node, visit);
 			};
@@ -53,7 +53,8 @@ export class ClassLanguage {
 	}
 	record(node) {
 		if (this.records.has(node)) return this.records.get(node);
-		const record = { node, id: this.sequence++, name: node.name?.text ?? 'AnonymousClass', token: Symbol('class environment'), members: [...node.members] };
+		const record = { node, id: this.sequence++, name: node.name?.text ?? 'AnonymousClass', token: Symbol('class environment'),
+			members: [...node.members].filter(member => !this.compiler.unusedClassMembers?.has(member)) };
 		record.constructor = record.members.find(ts.isConstructorDeclaration);
 		record.base = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
 		this.records.set(node, record); return record;

@@ -19,6 +19,7 @@ import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmwa
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
 import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
+import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -93,6 +94,16 @@ export async function verifyFirmware(directory,tools) {
 	}
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
+	const threadingLinked=symbols.includes(' T uvm_thread_prepare');
+	if(Object.hasOwn(manifest.features??{},'threading')) {
+		check(threadingLinked===features.threading,'Linked application threading disagrees with package features');
+		if(features.threading) {
+			const stackPlan=firmwareThreadStacks({llvm:await readFile(join(directory,'application.ll'),'utf8'),object:await readFile(join(directory,'application.o')),runtimeArchive:await readFile(join(directory,'libuvm_esp32s3.a')),mode:manifest.mode});
+			check(JSON.stringify(stackPlan)===JSON.stringify(manifest.threadStacks),'Automatic thread stack plan disagrees with target metadata');
+			check((await readFile(join(directory,'project/main/uvm_thread_config.h'),'utf8'))===firmwareThreadStackHeader(stackPlan),'Generated thread stack allocations changed');
+			check(resolvedConfig?.FREERTOS_CHECK_STACKOVERFLOW_CANARY&&resolvedConfig?.FREERTOS_WATCHPOINT_END_OF_STACK,'Thread firmware must retain stack-overflow protection');
+		} else check(manifest.threadStacks===undefined,'Unused application threads must not declare stack allocations');
+	}
 	const usbDfuLinked=symbols.includes(' T tud_dfu_runtime_reboot_to_dfu_cb');
 	if(buildOptions) {
 		check(usbDfuLinked===buildOptions.usbDfuOnBoot,'Linked USB DFU implementation disagrees with firmware build options');
@@ -127,7 +138,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,target:board.id,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,target:board.id,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

@@ -1,0 +1,1747 @@
+// SilicTS explicit application threads and bounded synchronized storage.
+// Project license not selected. Managed Rc graphs never cross OS threads.
+use super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const MAX_THREADS: usize = 8;
+const MAX_HANDLES: usize = 128;
+const MAX_DATA: usize = 4096;
+const MAX_SHARED_BYTES: usize = 65536;
+const MAX_GRAPH: usize = 512;
+const WAIT_SLICE: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operation {
+    Spawn,
+    Join,
+    RequestStop,
+    ShouldStop,
+    Sleep,
+    Yield,
+    SharedCreate,
+    SharedRead,
+    SharedWrite,
+    SharedLock,
+    SharedUnlock,
+    MutexCreate,
+    MutexLock,
+    MutexUnlock,
+    NotifyCreate,
+    NotifyNotify,
+    NotifyWait,
+    SignalCreate,
+    SignalSignal,
+    SignalWait,
+    QueueCreate,
+    QueuePush,
+    QueuePop,
+    QueueClose,
+}
+const OPERATIONS: &[(Operation, &str, usize)] = &[
+    (Operation::Spawn, "silicts.thread.spawn", 3),
+    (Operation::Join, "silicts.thread.join", 1),
+    (Operation::RequestStop, "silicts.thread.requestStop", 1),
+    (Operation::ShouldStop, "silicts.thread.shouldStop", 0),
+    (Operation::Sleep, "silicts.thread.sleep", 1),
+    (Operation::Yield, "silicts.thread.yield", 0),
+    (Operation::SharedCreate, "silicts.thread.shared.create", 1),
+    (Operation::SharedRead, "silicts.thread.shared.read", 1),
+    (Operation::SharedWrite, "silicts.thread.shared.write", 2),
+    (Operation::SharedLock, "silicts.thread.shared.lock", 2),
+    (Operation::SharedUnlock, "silicts.thread.shared.unlock", 1),
+    (Operation::MutexCreate, "silicts.thread.mutex.create", 0),
+    (Operation::MutexLock, "silicts.thread.mutex.lock", 2),
+    (Operation::MutexUnlock, "silicts.thread.mutex.unlock", 1),
+    (Operation::NotifyCreate, "silicts.thread.notify.create", 0),
+    (Operation::NotifyNotify, "silicts.thread.notify.notify", 1),
+    (Operation::NotifyWait, "silicts.thread.notify.wait", 2),
+    (Operation::SignalCreate, "silicts.thread.signal.create", 0),
+    (Operation::SignalSignal, "silicts.thread.signal.signal", 2),
+    (Operation::SignalWait, "silicts.thread.signal.wait", 2),
+    (Operation::QueueCreate, "silicts.thread.queue.create", 1),
+    (Operation::QueuePush, "silicts.thread.queue.push", 3),
+    (Operation::QueuePop, "silicts.thread.queue.pop", 2),
+    (Operation::QueueClose, "silicts.thread.queue.close", 1),
+];
+impl Operation {
+    pub fn lookup(name: &str, version: usize) -> Option<Self> {
+        (version == 1)
+            .then(|| {
+                OPERATIONS
+                    .iter()
+                    .find(|(_, n, _)| *n == name)
+                    .map(|(o, _, _)| *o)
+            })
+            .flatten()
+    }
+    pub fn name(self) -> &'static str {
+        OPERATIONS.iter().find(|(o, _, _)| *o == self).unwrap().1
+    }
+    pub fn arity(self) -> usize {
+        OPERATIONS.iter().find(|(o, _, _)| *o == self).unwrap().2
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Data {
+    Undefined,
+    Null,
+    Number(f64),
+    Bool(bool),
+    String(String),
+    Buffer(Vec<u8>),
+    ByteView(Vec<u8>, usize),
+}
+impl Data {
+    fn from_value(value: &Value) -> Result<Self> {
+        let length = match value {
+            Value::String(v) => v.len(),
+            Value::Buffer(v) => v.len(),
+            Value::ByteView(v) if matches!(v.kind, 1 | 10) => v.length,
+            _ => 0,
+        };
+        if length > MAX_DATA {
+            return Err("thread data exceeds 4096 bytes".into());
+        }
+        let data = match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Number(v) => Self::Number(*v),
+            Value::Bool(v) => Self::Bool(*v),
+            Value::String(v) => Self::String(v.clone()),
+            Value::Buffer(v) => Self::Buffer(v.to_vec()),
+            Value::ByteView(view) if matches!(view.kind, 1 | 10) => {
+                Self::ByteView(buffers::bytes(value)?.as_ref().to_vec(), view.kind)
+            }
+            _ => return Err("thread data must be a scalar or copied byte buffer".into()),
+        };
+        if data.bytes() > MAX_DATA {
+            return Err("thread data exceeds 4096 bytes".into());
+        }
+        Ok(data)
+    }
+    fn value(&self) -> Value {
+        match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Number(v) => Value::Number(*v),
+            Self::Bool(v) => Value::Bool(*v),
+            Self::String(v) => Value::String(v.clone()),
+            Self::Buffer(v) | Self::ByteView(v, _) => Value::Buffer(Rc::from(v.clone())),
+        }
+    }
+    fn restore(&self, native: &mut NativeState) -> Result<Value> {
+        if let Self::ByteView(bytes, kind) = self {
+            let other = native
+                .retained_storage_bytes()
+                .saturating_sub(native.buffers.storage_bytes());
+            native.buffers.copy_bytes(bytes, *kind, other)
+        } else {
+            Ok(self.value())
+        }
+    }
+    fn bytes(&self) -> usize {
+        match self {
+            Self::String(v) => v.len(),
+            Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Shared,
+    Mutex,
+    Notify,
+    Signal,
+    Queue,
+    Worker,
+}
+#[derive(Debug, Default)]
+struct Resource {
+    owner: Option<u64>,
+    poisoned: bool,
+    pending: bool,
+    closed: bool,
+    data: Option<Data>,
+    queue: VecDeque<Data>,
+    capacity: usize,
+}
+impl Resource {
+    fn bytes(&self) -> usize {
+        self.data.as_ref().map_or(0, Data::bytes)
+            + self.queue.iter().map(Data::bytes).sum::<usize>()
+    }
+}
+pub(super) struct Handle {
+    group: Weak<Group>,
+    kind: Kind,
+    resource: Mutex<Resource>,
+    wake: Condvar,
+    worker: Option<Arc<Worker>>,
+}
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadHandle")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if let Some(group) = self.group.upgrade() {
+            let size = self
+                .resource
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .bytes();
+            group.bytes.fetch_sub(size, Ordering::AcqRel);
+        }
+    }
+}
+struct Group {
+    closed: AtomicBool,
+    next: AtomicUsize,
+    bytes: AtomicUsize,
+    handles: Mutex<Vec<Weak<Handle>>>,
+    workers: Mutex<Vec<Weak<Worker>>>,
+    logs: Mutex<VecDeque<(&'static str, String)>>,
+    log_bytes: AtomicUsize,
+    fatal: Mutex<Option<String>>,
+    has_fatal: AtomicBool,
+}
+impl Group {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            next: AtomicUsize::new(1),
+            bytes: AtomicUsize::new(0),
+            handles: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
+            logs: Mutex::new(VecDeque::new()),
+            log_bytes: AtomicUsize::new(0),
+            fatal: Mutex::new(None),
+            has_fatal: AtomicBool::new(false),
+        }
+    }
+    fn resize(&self, old: usize, new: usize) -> Result<()> {
+        self.bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                bytes
+                    .checked_sub(old)
+                    .and_then(|v| v.checked_add(new))
+                    .filter(|v| *v <= MAX_SHARED_BYTES)
+            })
+            .map(|_| ())
+            .map_err(|_| "shared thread payload exceeds 65536 bytes".into())
+    }
+    fn log(&self, level: &'static str, text: String) -> Result<()> {
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() >= 256 || self.log_bytes.load(Ordering::Acquire) + text.len() > 65536 {
+            return Err("thread console queue limit exceeded (256 entries / 65536 bytes)".into());
+        }
+        self.log_bytes.fetch_add(text.len(), Ordering::AcqRel);
+        logs.push_back((level, text));
+        Ok(())
+    }
+    fn wake_all(&self) {
+        let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in handles.iter().filter_map(Weak::upgrade) {
+            handle.wake.notify_all();
+        }
+    }
+}
+#[derive(Clone, Debug)]
+enum Outcome {
+    Returned(Data),
+    Thrown(Data),
+    Error(String),
+    Fatal(String),
+    Stopped,
+}
+struct Worker {
+    id: u64,
+    stop: AtomicBool,
+    control: ExecutionControl,
+    outcome: Mutex<Option<Outcome>>,
+    native: Mutex<Option<JoinHandle<()>>>,
+    observed: AtomicBool,
+    group: Weak<Group>,
+    outcome_bytes: AtomicUsize,
+}
+impl Worker {
+    fn finish(&self, mut outcome: Outcome, group: &Group) {
+        let bytes = match &outcome {
+            Outcome::Returned(data) | Outcome::Thrown(data) => data.bytes(),
+            Outcome::Error(message) | Outcome::Fatal(message) => message.len(),
+            Outcome::Stopped => 0,
+        };
+        if let Err(error) = group.resize(0, bytes) {
+            *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+            group.has_fatal.store(true, Ordering::Release);
+            outcome = Outcome::Fatal(error);
+        } else {
+            self.outcome_bytes.store(bytes, Ordering::Release);
+        }
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        group.wake_all();
+    }
+    fn done(&self) -> bool {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+    fn reap(&self) {
+        let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        if native.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Some(thread) = native.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    fn finished(&self) -> bool {
+        self.done()
+            && self
+                .native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(group) = self.group.upgrade() {
+            let _ = group.resize(self.outcome_bytes.load(Ordering::Acquire), 0);
+        }
+    }
+}
+
+struct Program {
+    functions: Vec<Function>,
+    imports: Vec<native::Import>,
+    constants: Vec<Data>,
+    compiled: Option<aot::CompiledProgram>,
+    budget: u64,
+}
+#[derive(Default)]
+pub(super) struct State {
+    group: Option<Arc<Group>>,
+    program: Option<Arc<Program>>,
+    owner: u64,
+    current: Option<Arc<Worker>>,
+    control: ExecutionControl,
+    children: Vec<Arc<Worker>>,
+    joins: Vec<(Arc<Worker>, Rc<RefCell<async_state::Promise>>)>,
+}
+impl State {
+    pub fn storage_bytes(&self) -> usize {
+        self.group
+            .as_ref()
+            .map_or(0, |g| g.bytes.load(Ordering::Acquire))
+    }
+    pub fn pending(&self) -> bool {
+        self.children.iter().any(|w| !w.finished())
+            || !self.joins.is_empty()
+            || self.owner == 0
+                && self
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| !g.logs.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+    pub fn worker(&self) -> bool {
+        self.current.is_some()
+    }
+    pub fn fatal(&self) -> Option<String> {
+        self.group
+            .as_ref()
+            .filter(|g| g.has_fatal.load(Ordering::Acquire))
+            .and_then(|g| g.fatal.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    fn group(&self) -> Result<Arc<Group>> {
+        let group = self
+            .group
+            .as_ref()
+            .ok_or("thread support is not configured")?;
+        if group.closed.load(Ordering::Acquire) {
+            return Err("thread capability belongs to a disposed application".into());
+        }
+        if group.has_fatal.load(Ordering::Acquire) {
+            return Err(group
+                .fatal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "application thread failed".into()));
+        }
+        if let Some(error) = self.control.failure() {
+            return Err(error.into());
+        }
+        Ok(group.clone())
+    }
+    fn stopped(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|w| w.stop.load(Ordering::Acquire))
+    }
+    fn handle(&self, value: &Value, kind: Kind) -> Result<Arc<Handle>> {
+        let Value::ThreadHandle(handle) = value else {
+            return Err("thread operation requires an opaque thread capability".into());
+        };
+        let group = self.group()?;
+        if handle.kind != kind || !Weak::ptr_eq(&handle.group, &Arc::downgrade(&group)) {
+            return Err("thread capability has wrong kind or mount".into());
+        }
+        Ok(handle.clone())
+    }
+    fn create(&self, kind: Kind, resource: Resource, worker: Option<Arc<Worker>>) -> Result<Value> {
+        let group = self.group()?;
+        let mut handles = group.handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|h| h.strong_count() != 0);
+        if handles.len() >= MAX_HANDLES {
+            return Err("thread capability limit exceeded (128)".into());
+        }
+        group.resize(0, resource.bytes())?;
+        let handle = Arc::new(Handle {
+            group: Arc::downgrade(&group),
+            kind,
+            resource: Mutex::new(resource),
+            wake: Condvar::new(),
+            worker,
+        });
+        handles.push(Arc::downgrade(&handle));
+        Ok(Value::ThreadHandle(handle))
+    }
+    fn wait<'a>(
+        &self,
+        handle: &'a Handle,
+        guard: std::sync::MutexGuard<'a, Resource>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<std::sync::MutexGuard<'a, Resource>>> {
+        self.group()?;
+        if self.stopped() || deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(None);
+        }
+        let duration = deadline.map_or(WAIT_SLICE, |d| {
+            d.saturating_duration_since(Instant::now()).min(WAIT_SLICE)
+        });
+        Ok(Some(
+            handle
+                .wake
+                .wait_timeout(guard, duration)
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
+        ))
+    }
+    fn lock(&self, handle: &Handle, timeout: f64) -> Result<bool> {
+        let deadline = deadline(timeout)?;
+        let mut state = handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner == Some(self.owner) {
+            return Err("thread mutex is not recursive".into());
+        }
+        loop {
+            if state.poisoned {
+                return Err("thread mutex was poisoned by a failed owner".into());
+            }
+            if state.owner.is_none() {
+                state.owner = Some(self.owner);
+                return Ok(true);
+            }
+            match self.wait(handle, state, deadline)? {
+                Some(next) => state = next,
+                None => return Ok(false),
+            }
+        }
+    }
+    fn unlock(&self, handle: &Handle) -> Result<()> {
+        let mut state = handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner != Some(self.owner) {
+            return Err("thread mutex can only be unlocked by its owner".into());
+        }
+        state.owner = None;
+        handle.wake.notify_all();
+        Ok(())
+    }
+    fn accessible<'a>(&self, handle: &'a Handle) -> Result<std::sync::MutexGuard<'a, Resource>> {
+        let mut state = handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.poisoned {
+                return Err("shared value was poisoned by a failed owner".into());
+            }
+            if state.owner.is_none() || state.owner == Some(self.owner) {
+                return Ok(state);
+            }
+            state = self
+                .wait(handle, state, None)?
+                .ok_or("thread was requested to stop")?;
+        }
+    }
+    pub fn holds_lock(&self) -> bool {
+        self.group.as_ref().is_some_and(|group| {
+            group
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|h| {
+                    h.resource.lock().unwrap_or_else(|e| e.into_inner()).owner == Some(self.owner)
+                })
+        })
+    }
+    fn retire_children(&mut self) {
+        for worker in &self.children {
+            worker.reap();
+            // A completed handle may be joined later. Only diagnose an error
+            // once the parent's bookkeeping is its last strong reference.
+            if worker.finished()
+                && Arc::strong_count(worker) == 1
+                && !worker.observed.swap(true, Ordering::AcqRel)
+            {
+                let outcome = worker.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                let message = match &*outcome {
+                    Some(Outcome::Error(message)) => Some(message.clone()),
+                    Some(Outcome::Thrown(value)) => Some(value.value().display()),
+                    _ => None,
+                };
+                if let (Some(message), Some(group)) = (message, &self.group) {
+                    if let Err(error) =
+                        group.log("error", format!("Unjoined worker failed: {message}"))
+                    {
+                        *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                        group.has_fatal.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        self.children
+            .retain(|w| !w.finished() || !w.observed.load(Ordering::Acquire));
+    }
+    pub fn shutdown(&mut self) {
+        for child in &self.children {
+            child.stop.store(true, Ordering::Release);
+            child.control.cancel();
+        }
+        if let Some(group) = &self.group {
+            if self.owner == 0 {
+                group.closed.store(true, Ordering::Release);
+            }
+            group.wake_all();
+        }
+        for child in self.children.drain(..) {
+            if let Some(thread) = child
+                .native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = thread.join();
+            }
+        }
+        if let Some(group) = &self.group {
+            for handle in group
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                let mut state = handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+                if state.owner == Some(self.owner) {
+                    state.owner = None;
+                    state.poisoned = true;
+                    handle.wake.notify_all();
+                }
+            }
+        }
+        self.joins.clear();
+        self.group = None;
+        self.program = None;
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+fn deadline(timeout: f64) -> Result<Option<Instant>> {
+    if !timeout.is_finite() || timeout.fract() != 0.0 || !(-1.0..=2147483647.0).contains(&timeout) {
+        return Err("thread timeout must be -1 or a nonnegative integer millisecond count".into());
+    }
+    Ok((timeout >= 0.0).then(|| Instant::now() + Duration::from_millis(timeout as u64)))
+}
+
+#[derive(Clone)]
+struct PropertyCopy {
+    key: String,
+    value: usize,
+    getter: usize,
+    setter: usize,
+    accessor: bool,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+enum Node {
+    Data(Data),
+    Handle(Arc<Handle>),
+    Cell(usize),
+    Callable(usize, Vec<usize>),
+    Object(
+        Vec<PropertyCopy>,
+        Option<usize>,
+        Option<usize>,
+        Vec<(usize, usize)>,
+    ),
+    Array(Vec<Option<usize>>),
+}
+struct Graph {
+    nodes: Vec<Node>,
+    root: usize,
+    bytes: usize,
+}
+impl Graph {
+    fn capture(value: &Value) -> Result<Self> {
+        let mut graph = Self {
+            nodes: Vec::new(),
+            root: 0,
+            bytes: 0,
+        };
+        graph.root = graph.add(value, false, &mut HashMap::new())?;
+        Ok(graph)
+    }
+    fn add(
+        &mut self,
+        value: &Value,
+        infrastructure: bool,
+        seen: &mut HashMap<(u8, usize), usize>,
+    ) -> Result<usize> {
+        if self.nodes.len() >= MAX_GRAPH {
+            return Err("thread capture graph exceeds 512 values".into());
+        }
+        // Wrappers transfer only their explicit capability; extra application
+        // state must never be smuggled through the SDK prototype graph.
+        if let Value::Object(object) = value {
+            let object = object.borrow();
+            if object
+                .properties
+                .iter()
+                .any(|p| p.key == "handle" && matches!(p.value, Value::ThreadHandle(_)))
+                && (object.properties.len() != 1 || !object.private.is_empty())
+            {
+                return Err(
+                    "thread capability wrappers cannot carry additional application properties"
+                        .into(),
+                );
+            }
+        }
+        let key = match value {
+            Value::Object(v) => Some((1, Rc::as_ptr(v) as usize)),
+            Value::Array(v) => Some((2, Rc::as_ptr(v) as usize)),
+            Value::Cell(v) => Some((3, Rc::as_ptr(v) as usize)),
+            Value::Callable(v) => Some((4, Rc::as_ptr(v) as usize)),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if let Some(id) = seen.get(&key) {
+                return Ok(*id);
+            }
+        }
+        // Constructor environments refer back to already visited prototype and
+        // brand nodes. New application objects still require a capability.
+        if !infrastructure {
+            match value {
+                Value::Object(object) => {
+                    let object = object.borrow();
+                    if object.constructor.is_none()
+                        && !object.properties.iter().any(|p| {
+                            p.key == "handle"
+                                && !p.accessor
+                                && matches!(p.value, Value::ThreadHandle(_))
+                        })
+                    {
+                        return Err("ordinary objects cannot be captured by a thread; use Shared or a message queue".into());
+                    }
+                }
+                Value::Array(_) => {
+                    return Err(
+                        "ordinary arrays cannot be captured by a thread; use a message queue"
+                            .into(),
+                    )
+                }
+                _ => {}
+            }
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node::Data(Data::Undefined));
+        if let Some(key) = key {
+            seen.insert(key, id);
+        }
+        let node = match value {
+            Value::ThreadHandle(handle) => Node::Handle(handle.clone()),
+            Value::Cell(cell) => Node::Cell(self.add(&cell.borrow(), infrastructure, seen)?),
+            Value::Callable(callable) => match &**callable {
+                async_state::Callable::Function { function, captures } => Node::Callable(
+                    *function,
+                    captures
+                        .iter()
+                        .map(|v| self.add(v, infrastructure, seen))
+                        .collect::<Result<_>>()?,
+                ),
+                _ => return Err("Promise resolvers cannot cross threads".into()),
+            },
+            Value::Object(object) => {
+                let object = object.borrow();
+                self.charge(
+                    object.properties.len() * std::mem::size_of::<PropertyCopy>()
+                        + object.private.len() * std::mem::size_of::<(usize, usize)>(),
+                )?;
+                let mut properties = Vec::new();
+                for p in &object.properties {
+                    self.bytes += p.key.len();
+                    properties.push(PropertyCopy {
+                        key: p.key.clone(),
+                        value: self.add(&p.value, true, seen)?,
+                        getter: self.add(&p.getter, true, seen)?,
+                        setter: self.add(&p.setter, true, seen)?,
+                        accessor: p.accessor,
+                        writable: p.writable,
+                        enumerable: p.enumerable,
+                        configurable: p.configurable,
+                    });
+                }
+                let prototype = object
+                    .prototype
+                    .as_ref()
+                    .map(|v| self.add(&Value::Object(v.clone()), true, seen))
+                    .transpose()?;
+                let constructor = object
+                    .constructor
+                    .as_ref()
+                    .map(|v| self.add(v, true, seen))
+                    .transpose()?;
+                let private = object
+                    .private
+                    .iter()
+                    .map(|(brand, v)| {
+                        Ok((
+                            self.add(&Value::Object(brand.clone()), true, seen)?,
+                            self.add(v, true, seen)?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Node::Object(properties, prototype, constructor, private)
+            }
+            Value::Array(array) if infrastructure => {
+                let array = array.borrow();
+                // Sparse holes still occupy the transport and restored array.
+                self.charge(array.items.len() * std::mem::size_of::<Option<Value>>())?;
+                Node::Array(
+                    array
+                        .items
+                        .iter()
+                        .map(|v| v.as_ref().map(|v| self.add(v, true, seen)).transpose())
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Value::ArrayBuffer(_) | Value::ByteView(_) => {
+                return Err(
+                    "mutable buffers cannot be captured by a thread; send a copied message".into(),
+                )
+            }
+            _ => {
+                let data = Data::from_value(value)?;
+                self.bytes += data.bytes();
+                Node::Data(data)
+            }
+        };
+        if self.bytes + self.nodes.len() * std::mem::size_of::<Node>() > MAX_SHARED_BYTES {
+            return Err("thread captures exceed 65536 bytes".into());
+        }
+        self.nodes[id] = node;
+        Ok(id)
+    }
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or("thread capture storage overflow")?;
+        if self.bytes + self.nodes.len() * std::mem::size_of::<Node>() > MAX_SHARED_BYTES {
+            return Err("thread captures exceed 65536 bytes".into());
+        }
+        Ok(())
+    }
+    fn restore(&self, native: &mut NativeState) -> Result<Value> {
+        let mut values = vec![None; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            values[i] = match node {
+                Node::Data(v) => Some(v.restore(native)?),
+                Node::Handle(v) => Some(Value::ThreadHandle(v.clone())),
+                Node::Cell(_) => Some(native.asynchronous.cell(Value::Undefined)?),
+                Node::Object(..) => Some(native.values.new_object(None, 0)?),
+                Node::Array(_) => Some(native.values.new_array(Vec::new(), 0)?),
+                Node::Callable(..) => None,
+            };
+        }
+        fn callable(
+            id: usize,
+            nodes: &[Node],
+            values: &mut [Option<Value>],
+            native: &mut NativeState,
+            active: &mut Vec<usize>,
+        ) -> Result<Value> {
+            if let Some(v) = &values[id] {
+                return Ok(v.clone());
+            }
+            if active.contains(&id) {
+                return Err("invalid circular callable capture".into());
+            }
+            active.push(id);
+            let Node::Callable(function, captures) = &nodes[id] else {
+                unreachable!()
+            };
+            let captures = captures
+                .iter()
+                .map(|id| callable(*id, nodes, values, native, active))
+                .collect::<Result<_>>()?;
+            let value = native
+                .asynchronous
+                .callable(async_state::Callable::Function {
+                    function: *function,
+                    captures,
+                })?;
+            values[id] = Some(value.clone());
+            active.pop();
+            Ok(value)
+        }
+        for i in 0..self.nodes.len() {
+            callable(i, &self.nodes, &mut values, native, &mut Vec::new())?;
+        }
+        let values: Vec<Value> = values.into_iter().map(Option::unwrap).collect();
+        for (i, node) in self.nodes.iter().enumerate() {
+            match (node, &values[i]) {
+                (Node::Cell(id), Value::Cell(cell)) => *cell.borrow_mut() = values[*id].clone(),
+                (Node::Array(items), Value::Array(array)) => {
+                    array.borrow_mut().items = items
+                        .iter()
+                        .map(|v| v.map(|id| values[id].clone()))
+                        .collect()
+                }
+                (
+                    Node::Object(properties, prototype, constructor, private),
+                    Value::Object(object),
+                ) => {
+                    let mut object = object.borrow_mut();
+                    object.properties = properties
+                        .iter()
+                        .map(|p| values::Property {
+                            key: p.key.clone(),
+                            value: values[p.value].clone(),
+                            getter: values[p.getter].clone(),
+                            setter: values[p.setter].clone(),
+                            accessor: p.accessor,
+                            writable: p.writable,
+                            enumerable: p.enumerable,
+                            configurable: p.configurable,
+                        })
+                        .collect();
+                    object.prototype = prototype.map(|id| match &values[id] {
+                        Value::Object(v) => v.clone(),
+                        _ => unreachable!(),
+                    });
+                    object.constructor = constructor.map(|id| values[id].clone());
+                    object.private = private
+                        .iter()
+                        .map(|(brand, value)| {
+                            (
+                                match &values[*brand] {
+                                    Value::Object(v) => v.clone(),
+                                    _ => unreachable!(),
+                                },
+                                values[*value].clone(),
+                            )
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        if native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+            return Err("thread capture storage quota exceeded".into());
+        }
+        Ok(values[self.root].clone())
+    }
+}
+
+impl Runtime {
+    pub(super) fn configure_threads(&mut self) -> Result<()> {
+        if !self
+            .package
+            .native_imports
+            .iter()
+            .any(|i| matches!(i, native::Import::Thread(_)))
+        {
+            return Ok(());
+        }
+        let constants = self
+            .package
+            .constants
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => Ok(Data::String(s.clone())),
+                _ => Data::from_value(v),
+            })
+            .collect::<Result<_>>()?;
+        self.native.threading = State {
+            group: Some(Arc::new(Group::new())),
+            program: Some(Arc::new(Program {
+                functions: self.package.functions.clone(),
+                imports: self.package.native_imports.clone(),
+                constants,
+                compiled: self.compiled.clone(),
+                budget: self.budget,
+            })),
+            control: self.control.clone(),
+            current: None,
+            owner: 0,
+            children: Vec::new(),
+            joins: Vec::new(),
+        };
+        Ok(())
+    }
+    pub(super) fn poll_threads(&mut self) -> bool {
+        let Some(group) = self.native.threading.group.clone() else {
+            return false;
+        };
+        if let Some(error) = self.native.threading.fatal() {
+            self.platform_failure(error, "thread");
+            return true;
+        }
+        let mut changed = false;
+        let mut remaining = Vec::new();
+        for (worker, promise) in std::mem::take(&mut self.native.threading.joins) {
+            let outcome = worker
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            worker.reap();
+            if outcome.is_some()
+                && worker
+                    .native
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            {
+                remaining.push((worker, promise));
+                continue;
+            }
+            if let Some(outcome) = outcome {
+                let thrown = matches!(&outcome, Outcome::Thrown(_));
+                let (value, rejected) = match outcome {
+                    Outcome::Returned(data) | Outcome::Thrown(data) => {
+                        match data.restore(&mut self.native) {
+                            Ok(value) => (value, thrown),
+                            Err(error) => {
+                                self.platform_failure(error, "thread");
+                                return true;
+                            }
+                        }
+                    }
+                    Outcome::Error(message) | Outcome::Fatal(message) => {
+                        (error_value(message), true)
+                    }
+                    Outcome::Stopped => (error_value("Thread was stopped".into()), true),
+                };
+                async_state::settle(&promise, value, rejected);
+                worker.reap();
+                changed = true;
+            } else {
+                remaining.push((worker, promise));
+            }
+        }
+        self.native.threading.joins = remaining;
+        self.native.threading.retire_children();
+        if self.native.threading.owner == 0 {
+            let mut logs = group.logs.lock().unwrap_or_else(|e| e.into_inner());
+            if !logs.is_empty() {
+                self.clear_command();
+                while let Some((level, text)) = logs.pop_front() {
+                    group.log_bytes.fetch_sub(text.len(), Ordering::AcqRel);
+                    self.live_strings += text.len();
+                    self.native.log_bytes += text.len();
+                    self.native.logs.push(text);
+                    self.native.log_levels.push(level);
+                }
+                changed = true;
+            } else if changed {
+                self.clear_command();
+            }
+        } else if changed {
+            self.clear_command();
+        }
+        changed
+    }
+}
+fn error_value(message: String) -> Value {
+    Value::Error(Rc::new(ErrorValue {
+        name: "Error",
+        message,
+        errors: None,
+    }))
+}
+
+#[cfg(target_os = "espidf")]
+extern "C" {
+    fn uvm_thread_prepare(function: u32, core: i32, priority: u32) -> i32;
+    fn uvm_thread_stack_size(function: u32) -> u32;
+    fn uvm_thread_restore() -> i32;
+    fn uvm_thread_yield();
+}
+fn launch(
+    program: Arc<Program>,
+    graph: Graph,
+    worker: Arc<Worker>,
+    group: Arc<Group>,
+    function: usize,
+    core: i32,
+    priority: u32,
+) -> Result<JoinHandle<()>> {
+    #[cfg(target_os = "espidf")]
+    let stack = unsafe {
+        if uvm_thread_prepare(function as u32, core, priority) != 0 {
+            return Err("failed to configure native thread".into());
+        }
+        uvm_thread_stack_size(function as u32) as usize
+    };
+    #[cfg(not(target_os = "espidf"))]
+    let stack = {
+        let _ = (function, core, priority);
+        2 * 1024 * 1024
+    };
+    #[cfg(target_os = "espidf")]
+    let restore_worker = worker.clone();
+    let result = std::thread::Builder::new()
+        .name(format!("silicts-{}", worker.id))
+        .stack_size(stack)
+        .spawn(move || {
+            #[cfg(not(target_os = "espidf"))]
+            {
+                if let Err(error) = crate::threading_host::configure(core, priority) {
+                    worker.finish(Outcome::Error(error), &group);
+                    return;
+                }
+                let failed_worker = worker.clone();
+                let failed_group = group.clone();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_worker(program, graph, worker, group)
+                }))
+                .is_err()
+                {
+                    let error = "native application worker panicked".to_string();
+                    *failed_group.fatal.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(error.clone());
+                    failed_group.has_fatal.store(true, Ordering::Release);
+                    failed_worker.finish(Outcome::Fatal(error), &failed_group);
+                }
+            }
+            #[cfg(target_os = "espidf")]
+            run_worker(program, graph, worker, group);
+        });
+    #[cfg(target_os = "espidf")]
+    unsafe {
+        if uvm_thread_restore() != 0 {
+            restore_worker.control.cancel();
+            if let Ok(thread) = result {
+                let _ = thread.join();
+            }
+            return Err("failed to restore native thread configuration".into());
+        }
+    }
+    result.map_err(|e| format!("could not create thread: {e}"))
+}
+fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: Arc<Group>) {
+    let control = worker.control.clone();
+    let mut runtime = Runtime {
+        package: Package {
+            #[cfg(not(target_os = "espidf"))]
+            filesystem_source: None,
+            constants: program.constants.iter().map(Data::value).collect(),
+            functions: program.functions.clone(),
+            states: Vec::new(),
+            widgets: Vec::new(),
+            bindings: Vec::new(),
+            events: Vec::new(),
+            startup: None,
+            hardware: None,
+            assets: Assets::default(),
+            on_data: None,
+            callables: None,
+            native_imports: program.imports.clone(),
+        },
+        compiled: program.compiled.clone(),
+        platform: None,
+        budget: program.budget,
+        control: control.clone(),
+        states: Vec::new(),
+        widgets: Vec::new(),
+        dependencies: Vec::new(),
+        updates: Vec::new(),
+        metrics: Metrics::default(),
+        disposed: false,
+        faulted: false,
+        failure: None,
+        live_strings: 0,
+        native: NativeState::default(),
+    };
+    runtime.native.system = system::SystemState::with_control(control.clone());
+    runtime.native.threading = State {
+        group: Some(group.clone()),
+        program: Some(program),
+        owner: worker.id,
+        current: Some(worker.clone()),
+        control: control.clone(),
+        children: Vec::new(),
+        joins: Vec::new(),
+    };
+    let outcome = (|| -> std::result::Result<Data, ExecutionError> {
+        let callable = graph.restore(&mut runtime.native)?;
+        let value = execution::invoke_thread(
+            &runtime.package,
+            callable,
+            &mut runtime.native,
+            runtime.compiled.as_ref(),
+            runtime.budget,
+        )?;
+        let Value::Promise(promise) = value else {
+            return Data::from_value(&value).map_err(Into::into);
+        };
+        promise.borrow_mut().handled = true;
+        loop {
+            match async_state::settlement(&promise) {
+                async_state::Settlement::Fulfilled(value) => {
+                    return Data::from_value(&value).map_err(Into::into)
+                }
+                async_state::Settlement::Rejected(value) => {
+                    return Err(ExecutionError::Thrown(value))
+                }
+                _ => {}
+            }
+            if let Some(error) = control.failure() {
+                return Err(error.into());
+            }
+            runtime.poll_events();
+            if let Some(failure) = &runtime.failure {
+                return Err(if failure.kind == "exception" {
+                    ExecutionError::Thrown(error_value(failure.message.clone()))
+                } else {
+                    ExecutionError::Trap(failure.message.clone())
+                });
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })();
+    let outcome = match outcome {
+        Ok(data) => Outcome::Returned(data),
+        Err(_) if control.is_cancelled() => Outcome::Stopped,
+        Err(ExecutionError::Thrown(Value::Error(error))) => Outcome::Error(error.message.clone()),
+        Err(ExecutionError::Thrown(value)) => Data::from_value(&value)
+            .map(Outcome::Thrown)
+            .unwrap_or_else(|_| Outcome::Error(value.display())),
+        Err(ExecutionError::Trap(error)) => {
+            *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+            group.has_fatal.store(true, Ordering::Release);
+            Outcome::Fatal(error)
+        }
+    };
+    runtime.release();
+    worker.finish(outcome, &group);
+}
+
+pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) -> Result<Value> {
+    if args.len() != op.arity() {
+        return Err("thread argument count mismatch".into());
+    }
+    let state = &mut native.threading;
+    state.group()?;
+    match op {
+        Operation::Spawn => {
+            state.retire_children();
+            let Value::Callable(callable) = &args[0] else {
+                return Err("Thread.spawn requires a compiled function".into());
+            };
+            let async_state::Callable::Function { function, .. } = &**callable else {
+                return Err("Promise resolver cannot be a thread entry".into());
+            };
+            let core = args[1].number()?;
+            let priority = args[2].number()?;
+            if ![-1., 0., 1.].contains(&core) || ![0., 1., 2.].contains(&priority) {
+                return Err("invalid thread core or priority".into());
+            }
+            let graph = Graph::capture(&args[0])?;
+            let group = state.group()?;
+            let mut workers = group.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.retain(|w| w.strong_count() != 0);
+            if workers.len() >= MAX_HANDLES {
+                return Err("retained thread results exceed 128".into());
+            }
+            if workers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|w| !w.done())
+                .count()
+                >= MAX_THREADS
+            {
+                return Err("active thread limit exceeded (8)".into());
+            }
+            let id = group
+                .next
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+                .map_err(|_| "thread identity space exhausted")? as u64;
+            let worker = Arc::new(Worker {
+                id,
+                stop: AtomicBool::new(false),
+                control: ExecutionControl::default(),
+                outcome: Mutex::new(None),
+                native: Mutex::new(None),
+                observed: AtomicBool::new(false),
+                group: Arc::downgrade(&group),
+                outcome_bytes: AtomicUsize::new(0),
+            });
+            let handle = state.create(Kind::Worker, Resource::default(), Some(worker.clone()))?;
+            let thread = launch(
+                state
+                    .program
+                    .as_ref()
+                    .ok_or("thread program is unavailable")?
+                    .clone(),
+                graph,
+                worker.clone(),
+                group.clone(),
+                *function,
+                core as i32,
+                priority as u32,
+            )?;
+            *worker.native.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+            workers.push(Arc::downgrade(&worker));
+            state.children.push(worker);
+            Ok(handle)
+        }
+        Operation::Join => {
+            let handle = state.handle(&args[0], Kind::Worker)?;
+            let worker = handle.worker.as_ref().unwrap();
+            if worker.id == state.owner {
+                return Err("a thread cannot join itself".into());
+            }
+            worker.observed.store(true, Ordering::Release);
+            if state.joins.len() >= 256 {
+                return Err("pending thread joins exceed 256".into());
+            }
+            let promise = native.asynchronous.promise()?;
+            state.joins.push((worker.clone(), promise.clone()));
+            Ok(Value::Promise(promise))
+        }
+        Operation::RequestStop => {
+            let handle = state.handle(&args[0], Kind::Worker)?;
+            handle
+                .worker
+                .as_ref()
+                .unwrap()
+                .stop
+                .store(true, Ordering::Release);
+            state.group()?.wake_all();
+            Ok(Value::Undefined)
+        }
+        Operation::ShouldStop => Ok(Value::Bool(state.stopped())),
+        Operation::Sleep => {
+            let time = args[0].number()?;
+            let until = deadline(time)?.ok_or("Thread.sleep requires nonnegative milliseconds")?;
+            while Instant::now() < until && !state.stopped() {
+                state.group()?;
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(WAIT_SLICE),
+                );
+            }
+            Ok(Value::Undefined)
+        }
+        Operation::Yield => {
+            #[cfg(target_os = "espidf")]
+            unsafe {
+                uvm_thread_yield();
+            }
+            #[cfg(not(target_os = "espidf"))]
+            std::thread::yield_now();
+            Ok(Value::Undefined)
+        }
+        Operation::SharedCreate => state.create(
+            Kind::Shared,
+            Resource {
+                data: Some(Data::from_value(&args[0])?),
+                ..Resource::default()
+            },
+            None,
+        ),
+        Operation::MutexCreate => state.create(Kind::Mutex, Resource::default(), None),
+        Operation::NotifyCreate => state.create(Kind::Notify, Resource::default(), None),
+        Operation::SignalCreate => state.create(Kind::Signal, Resource::default(), None),
+        Operation::QueueCreate => {
+            let capacity = args[0].number()?;
+            if capacity.fract() != 0.0 || !(1.0..=256.0).contains(&capacity) {
+                return Err("queue capacity must be an integer from 1 to 256".into());
+            }
+            state.create(
+                Kind::Queue,
+                Resource {
+                    capacity: capacity as usize,
+                    ..Resource::default()
+                },
+                None,
+            )
+        }
+        Operation::SharedLock | Operation::MutexLock => {
+            let h = state.handle(
+                &args[0],
+                if op == Operation::SharedLock {
+                    Kind::Shared
+                } else {
+                    Kind::Mutex
+                },
+            )?;
+            state.lock(&h, args[1].number()?).map(Value::Bool)
+        }
+        Operation::SharedUnlock | Operation::MutexUnlock => {
+            let h = state.handle(
+                &args[0],
+                if op == Operation::SharedUnlock {
+                    Kind::Shared
+                } else {
+                    Kind::Mutex
+                },
+            )?;
+            state.unlock(&h)?;
+            Ok(Value::Undefined)
+        }
+        Operation::SharedRead | Operation::SharedWrite => {
+            let h = state.handle(&args[0], Kind::Shared)?;
+            let mut resource = state.accessible(&h)?;
+            if op == Operation::SharedRead {
+                let data = resource.data.as_ref().unwrap().clone();
+                drop(resource);
+                return data.restore(native);
+            }
+            let data = Data::from_value(&args[1])?;
+            state.group()?.resize(resource.bytes(), data.bytes())?;
+            resource.data = Some(data);
+            Ok(Value::Undefined)
+        }
+        Operation::NotifyNotify | Operation::SignalSignal => {
+            let h = state.handle(
+                &args[0],
+                if op == Operation::NotifyNotify {
+                    Kind::Notify
+                } else {
+                    Kind::Signal
+                },
+            )?;
+            let mut resource = h.resource.lock().unwrap_or_else(|e| e.into_inner());
+            if op == Operation::SignalSignal {
+                let data = Data::from_value(&args[1])?;
+                state.group()?.resize(resource.bytes(), data.bytes())?;
+                resource.data = Some(data);
+            }
+            resource.pending = true;
+            h.wake.notify_one();
+            Ok(Value::Undefined)
+        }
+        Operation::NotifyWait | Operation::SignalWait | Operation::QueuePop => {
+            // Capture the accounting owner before removing payloads. A concurrent
+            // cancellation must never skip the matching quota refund.
+            let group = state.group()?;
+            let kind = match op {
+                Operation::NotifyWait => Kind::Notify,
+                Operation::SignalWait => Kind::Signal,
+                _ => Kind::Queue,
+            };
+            let h = state.handle(&args[0], kind)?;
+            let until = deadline(args[1].number()?)?;
+            let mut resource = h.resource.lock().unwrap_or_else(|e| e.into_inner());
+            let data = loop {
+                if kind == Kind::Queue {
+                    if let Some(data) = resource.queue.pop_front() {
+                        group.resize(data.bytes(), 0)?;
+                        h.wake.notify_one();
+                        break Some(data);
+                    }
+                    if resource.closed {
+                        break None;
+                    }
+                } else if resource.pending {
+                    resource.pending = false;
+                    let data = resource.data.take().unwrap_or(Data::Undefined);
+                    group.resize(data.bytes(), 0)?;
+                    break Some(data);
+                }
+                match state.wait(&h, resource, until)? {
+                    Some(next) => resource = next,
+                    None => break None,
+                }
+            };
+            if kind == Kind::Notify {
+                Ok(Value::Bool(data.is_some()))
+            } else {
+                let present = data.is_some();
+                let value = data
+                    .map(|d| d.restore(native))
+                    .transpose()?
+                    .unwrap_or(Value::Undefined);
+                native
+                    .values
+                    .new_array(vec![Some(Value::Bool(present)), Some(value)], 0)
+            }
+        }
+        Operation::QueuePush => {
+            let h = state.handle(&args[0], Kind::Queue)?;
+            let data = Data::from_value(&args[1])?;
+            let until = deadline(args[2].number()?)?;
+            let mut resource = h.resource.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if resource.closed {
+                    return Ok(Value::Bool(false));
+                }
+                if resource.queue.len() < resource.capacity {
+                    state.group()?.resize(0, data.bytes())?;
+                    resource.queue.push_back(data);
+                    h.wake.notify_one();
+                    return Ok(Value::Bool(true));
+                }
+                match state.wait(&h, resource, until)? {
+                    Some(next) => resource = next,
+                    None => return Ok(Value::Bool(false)),
+                }
+            }
+        }
+        Operation::QueueClose => {
+            let h = state.handle(&args[0], Kind::Queue)?;
+            h.resource.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            h.wake.notify_all();
+            Ok(Value::Undefined)
+        }
+    }
+}
+
+impl NativeState {
+    pub(super) fn thread_log(&mut self, level: &'static str, text: String) -> Result<bool> {
+        if !self.threading.worker() {
+            return Ok(false);
+        }
+        self.threading.group()?.log(level, text)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(group: Arc<Group>, id: u64) -> NativeState {
+        let mut native = NativeState::default();
+        native.threading.group = Some(group);
+        native.threading.owner = id;
+        native
+    }
+    fn handle(value: &Value) -> Arc<Handle> {
+        match value {
+            Value::ThreadHandle(handle) => handle.clone(),
+            _ => panic!("expected handle"),
+        }
+    }
+    fn worker(group: &Arc<Group>, id: u64) -> Arc<Worker> {
+        Arc::new(Worker {
+            id,
+            stop: AtomicBool::new(false),
+            control: ExecutionControl::default(),
+            outcome: Mutex::new(None),
+            native: Mutex::new(None),
+            observed: AtomicBool::new(false),
+            group: Arc::downgrade(group),
+            outcome_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn completed_unreferenced_workers_are_reclaimed_without_polling_async_jobs() {
+        let group = Arc::new(Group::new());
+        let mut native = owner(group.clone(), 1);
+        for id in 1..=300 {
+            let worker = worker(&group, id);
+            worker.finish(
+                Outcome::Returned(Data::String("x".repeat(MAX_DATA))),
+                &group,
+            );
+            native.threading.children.push(worker);
+            assert_eq!(group.bytes.load(Ordering::Acquire), MAX_DATA);
+            native.threading.retire_children();
+            assert!(native.threading.children.is_empty());
+            assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn retained_results_share_the_payload_quota_and_refund_it_when_released() {
+        let group = Arc::new(Group::new());
+        let mut workers = Vec::new();
+        for id in 1..=17 {
+            let worker = worker(&group, id);
+            worker.finish(
+                Outcome::Returned(Data::String("x".repeat(MAX_DATA))),
+                &group,
+            );
+            workers.push(worker);
+        }
+        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES);
+        assert!(matches!(
+            *workers[16].outcome.lock().unwrap(),
+            Some(Outcome::Fatal(_))
+        ));
+        drop(workers);
+        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn retained_failure_is_reported_only_after_its_last_handle_disappears() {
+        let group = Arc::new(Group::new());
+        let mut native = owner(group.clone(), 1);
+        let worker = worker(&group, 2);
+        worker.finish(Outcome::Error("expected".into()), &group);
+        native.threading.children.push(worker.clone());
+        native.threading.retire_children();
+        assert!(group.logs.lock().unwrap().is_empty());
+        assert!(!native.threading.pending());
+        drop(worker);
+        native.threading.retire_children();
+        assert_eq!(group.logs.lock().unwrap().len(), 1);
+        assert!(native.threading.children.is_empty());
+    }
+
+    #[test]
+    fn fatal_worker_error_interrupts_an_indefinite_native_wait() {
+        let group = Arc::new(Group::new());
+        let mut main = owner(group.clone(), 1);
+        let notification = invoke(Operation::NotifyCreate, &[], &mut main).unwrap();
+        let notification = handle(&notification);
+        let child_group = group.clone();
+        let control = ExecutionControl::default();
+        let child_control = control.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let mut native = owner(child_group, 2);
+            native.threading.control = child_control;
+            ready_tx.send(()).unwrap();
+            let error = invoke(
+                Operation::NotifyWait,
+                &[Value::ThreadHandle(notification), Value::Number(-1.)],
+                &mut native,
+            )
+            .unwrap_err();
+            result_tx.send(error).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        *group.fatal.lock().unwrap() = Some("worker failure".into());
+        group.has_fatal.store(true, Ordering::Release);
+        group.wake_all();
+        let result = result_rx.recv_timeout(Duration::from_secs(1));
+        control.cancel();
+        group.wake_all();
+        child.join().unwrap();
+        assert_eq!(result.unwrap(), "worker failure");
+    }
+
+    #[test]
+    fn shared_payload_budget_is_released_on_replacement_and_last_handle_drop() {
+        let group = Arc::new(Group::new());
+        let mut native = owner(group.clone(), 1);
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            handles.push(
+                invoke(
+                    Operation::SharedCreate,
+                    &[Value::String("a".repeat(4096))],
+                    &mut native,
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES);
+        assert!(invoke(
+            Operation::SharedCreate,
+            &[Value::String("x".into())],
+            &mut native
+        )
+        .is_err());
+        invoke(
+            Operation::SharedWrite,
+            &[handles[0].clone(), Value::Number(1.)],
+            &mut native,
+        )
+        .unwrap();
+        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES - 4096);
+        drop(handles);
+        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn queue_close_preserves_messages_and_releases_their_storage_when_drained() {
+        let group = Arc::new(Group::new());
+        let mut native = owner(group.clone(), 1);
+        let queue = invoke(Operation::QueueCreate, &[Value::Number(1.)], &mut native).unwrap();
+        assert_eq!(
+            invoke(
+                Operation::QueuePush,
+                &[
+                    queue.clone(),
+                    Value::String("first".into()),
+                    Value::Number(0.)
+                ],
+                &mut native
+            )
+            .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            invoke(
+                Operation::QueuePush,
+                &[
+                    queue.clone(),
+                    Value::String("second".into()),
+                    Value::Number(0.)
+                ],
+                &mut native
+            )
+            .unwrap(),
+            Value::Bool(false)
+        );
+        invoke(Operation::QueueClose, &[queue.clone()], &mut native).unwrap();
+        assert_eq!(group.bytes.load(Ordering::Acquire), 5);
+        let first = invoke(
+            Operation::QueuePop,
+            &[queue.clone(), Value::Number(0.)],
+            &mut native,
+        )
+        .unwrap();
+        let Value::Array(first) = first else {
+            panic!("expected result tuple")
+        };
+        assert_eq!(
+            first.borrow().items,
+            vec![Some(Value::Bool(true)), Some(Value::String("first".into()))]
+        );
+        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+        let last = invoke(
+            Operation::QueuePop,
+            &[queue, Value::Number(-1.)],
+            &mut native,
+        )
+        .unwrap();
+        let Value::Array(last) = last else {
+            panic!("expected result tuple")
+        };
+        assert_eq!(last.borrow().items[0], Some(Value::Bool(false)));
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_native_wait_without_moving_managed_values() {
+        let group = Arc::new(Group::new());
+        let mut main = owner(group.clone(), 1);
+        let value = invoke(Operation::NotifyCreate, &[], &mut main).unwrap();
+        let notify = handle(&value);
+        let control = ExecutionControl::default();
+        let cancel = control.clone();
+        let worker = std::thread::spawn(move || {
+            // Every Rc value and Registry is constructed on this worker.
+            let mut native = owner(group, 2);
+            native.threading.control = control;
+            invoke(
+                Operation::NotifyWait,
+                &[Value::ThreadHandle(notify), Value::Number(-1.)],
+                &mut native,
+            )
+            .unwrap_err()
+        });
+        cancel.cancel();
+        assert!(worker.join().unwrap().contains("cancelled"));
+    }
+
+    #[test]
+    fn abandoned_mutex_is_poisoned_and_cannot_be_unlocked_by_another_owner() {
+        let group = Arc::new(Group::new());
+        let mut first = owner(group.clone(), 1);
+        let mut second = owner(group, 2);
+        let lock = invoke(Operation::MutexCreate, &[], &mut first).unwrap();
+        invoke(
+            Operation::MutexLock,
+            &[lock.clone(), Value::Number(0.)],
+            &mut first,
+        )
+        .unwrap();
+        assert!(invoke(Operation::MutexUnlock, &[lock.clone()], &mut second)
+            .unwrap_err()
+            .contains("owner"));
+        first.threading.shutdown();
+        assert!(invoke(
+            Operation::MutexLock,
+            &[lock, Value::Number(0.)],
+            &mut second
+        )
+        .unwrap_err()
+        .contains("poisoned"));
+    }
+
+    #[test]
+    fn captures_reject_ordinary_objects_and_copy_trusted_prototype_cycles() {
+        let mut native = NativeState::default();
+        let record = native.values.new_object(None, 0).unwrap();
+        assert!(Graph::capture(&record).is_err());
+        let cell = native.asynchronous.cell(record.clone()).unwrap();
+        let callback = native
+            .asynchronous
+            .callable(async_state::Callable::Function {
+                function: 0,
+                captures: vec![cell],
+            })
+            .unwrap();
+        let Value::Object(record) = &record else {
+            unreachable!()
+        };
+        record.borrow_mut().constructor = Some(callback.clone());
+        let graph = Graph::capture(&callback).unwrap();
+        let mut child = NativeState::default();
+        let copy = graph.restore(&mut child).unwrap();
+        assert_ne!(copy, callback);
+        let Value::Callable(copy) = copy else {
+            unreachable!()
+        };
+        let async_state::Callable::Function { captures, .. } = &*copy else {
+            unreachable!()
+        };
+        let Value::Cell(cell) = &captures[0] else {
+            unreachable!()
+        };
+        let Value::Object(object) = &*cell.borrow() else {
+            unreachable!()
+        };
+        assert!(!Rc::ptr_eq(record, object));
+        assert_eq!(
+            object.borrow().constructor,
+            Some(Value::Callable(copy.clone()))
+        );
+    }
+}

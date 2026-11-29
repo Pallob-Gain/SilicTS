@@ -13,6 +13,7 @@ features by itself. No additional command-line switches are needed.
 | TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
 | WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
 | Linked `@silicts/fs` operations | Filesystem worker and FATFS; flash/SDMMC/SD SPI backends selected from board drive metadata, independently of GUI and networking |
+| Linked `@silicts/thread` native operations | Explicit worker runtime, synchronization and ESP32 pthread/FreeRTOS bridge; no GUI, networking or filesystem implied |
 | Installed native libraries | Only the linked libraries' generated wrappers, sources, and recipe dependencies |
 | `--usb-dfu-on-boot enable` | USB DFU/TinyUSB support, independently of display or networking |
 
@@ -62,6 +63,13 @@ drive automatically. The generated partition table can describe a writable flash
 volume, but normal firmware uploads contain no storage image. See the
 [filesystem guide](filesystem-guide.md) for paths, limits and provisioning.
 
+Unused thread imports do not select threading. Linked thread operations enable
+the shared thread engine, even if the application only uses one primitive.
+Worker stacks use internal RAM and are calculated from target stack-frame data
+and bounded runtime reserves. `thread-stacks.json` records the calculation and
+`firmware.json.threadStacks` records the selected plan. See the
+[thread guide](thread-guide.md#automatic-stack-allocation) for its assumptions.
+
 ## Inspect the build
 
 The build prints whether GUI and networking are enabled. The generated
@@ -76,7 +84,8 @@ The build prints whether GUI and networking are enabled. The generated
     "network": true,
     "networkApis": ["http", "wifi"],
     "filesystem": false,
-    "filesystemDrivers": []
+    "filesystemDrivers": [],
+    "threading": false
   },
   "guiWidgets": null,
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]

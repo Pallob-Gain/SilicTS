@@ -241,6 +241,8 @@ pub(super) enum Import {
     ResourceRead,
     External(&'static Binding),
     Async(&'static super::native_async::Binding),
+    #[cfg(feature = "threading")]
+    Thread(super::threading::Operation),
 }
 
 impl PartialEq for Import {
@@ -270,6 +272,8 @@ impl Import {
             Self::ResourceRead => "uvm.resource.read",
             Self::External(binding) => binding.name,
             Self::Async(binding) => binding.name,
+            #[cfg(feature = "threading")]
+            Self::Thread(op) => op.name(),
         }
     }
     pub fn arity(self) -> usize {
@@ -288,6 +292,8 @@ impl Import {
             Self::ResourceRead => 3,
             Self::External(binding) => binding.parameters.len(),
             Self::Async(binding) => binding.parameters.len(),
+            #[cfg(feature = "threading")]
+            Self::Thread(op) => op.arity(),
         }
     }
     pub fn version(self) -> u16 {
@@ -327,6 +333,7 @@ pub(super) fn read_imports(
             || binding.parameters.contains(&Type::Void)
             || binding.version == 0
             || binding.name.starts_with("uvm.")
+            || binding.name.starts_with("silicts.thread.")
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
@@ -352,6 +359,7 @@ pub(super) fn read_imports(
             || binding.result == Type::Handle
             || binding.version == 0
             || binding.name.starts_with("uvm.")
+            || binding.name.starts_with("silicts.thread.")
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
@@ -392,6 +400,10 @@ pub(super) fn read_imports(
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
             ("uvm.resource.info", 1) => Import::ResourceInfo,
             ("uvm.resource.read", 1) => Import::ResourceRead,
+            #[cfg(feature = "threading")]
+            _ if super::threading::Operation::lookup(&name, version).is_some() => {
+                Import::Thread(super::threading::Operation::lookup(&name, version).unwrap())
+            }
             _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
                 Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
             }
@@ -464,6 +476,10 @@ pub(super) fn invoke(
         return super::native_async::start(binding, arguments, native);
     }
     match import {
+        #[cfg(feature = "threading")]
+        Import::Thread(_) => {
+            return Err("thread native operation requires an execution context".into())
+        }
         Import::DisplayBrightness => {
             if native.display_brightness.is_none() {
                 return Err("display brightness requires a configured display".into());

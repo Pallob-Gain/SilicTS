@@ -18,10 +18,11 @@ import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.
 import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
 import { publicResources } from './resources.mjs';
 import { BindingRegistry } from './bindings.mjs';
+import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { compilerLibraries } from './libraries.mjs';
 import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
-import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS } from '../sdk/catalog.mjs';
+import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, PURE_CLASSES, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 
 const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
@@ -503,6 +504,7 @@ class BootstrapCompiler extends Compiler {
 		this.components = new ComponentTemplates(this, (value, node) => decodeEntities(value, node, this));
 		this.sdk = new BindingRegistry(program, checker, { natives: catalog.natives, resources: RESOURCE_BINDINGS,
 			methods: STATIC_METHOD_BINDINGS, callbacks: STATIC_CALLBACK_BINDINGS });
+		this.callbackContracts = new CallbackContracts(this, CALLBACK_CONTRACTS);
 	}
 	compile() {
 		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
@@ -511,6 +513,8 @@ class BootstrapCompiler extends Compiler {
 		});
 		this.graph.visit(this.sourceFile, true);
 		this.graph.finalize();
+		this.unusedClassMembers = this.graph.unusedPureClassMembers(PURE_CLASSES);
+		const unusedClasses = this.graph.unusedPureClasses(PURE_CLASSES, this.unusedClassMembers);
 		this.apiSymbols = this.graph.apiSymbols;
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
@@ -522,13 +526,13 @@ class BootstrapCompiler extends Compiler {
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;
 		startup.async = true;
-		for (const source of this.graph.files) this.asyncLanguage.prepareScope(startup, source.statements);
+		for (const source of this.graph.files) this.asyncLanguage.prepareScope(startup, source.statements.filter(statement => !unusedClasses.has(statement)));
 		this.asyncLanguage.prepareNamedValues(startup);
 		this.startup = startup.id;
 		for (const source of this.graph.files) for (const statement of source.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isFunctionDeclaration(statement) || ts.isExportDeclaration(statement) ||
 				ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
-			if (ts.isClassDeclaration(statement)) { this.classes.declaration(startup, statement); continue; }
+			if (ts.isClassDeclaration(statement)) { if (!unusedClasses.has(statement)) this.classes.declaration(startup, statement); continue; }
 			if (ts.isExportAssignment(statement)) { this.libraryLanguage.exportAssignment?.(startup,statement); continue; }
 			if (ts.isVariableStatement(statement)) this.declaration(statement, startup);
 			else if (ts.isExpressionStatement(statement) && this.isApiCall(statement.expression, '@uvm/ui', 'render'))
@@ -953,6 +957,10 @@ class BootstrapCompiler extends Compiler {
 				if (!this.isNativeHandleType(this.checker.getTypeAtLocation(argument), type)) this.fail(argument, `Native operations require an opaque SDK ${type} handle`);
 			} else if (type === 'buffer') {
 				if (!this.bufferLanguage.isBinary(this.checker.getTypeAtLocation(argument)) && !this.isSerialBufferType(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native buffer parameters require a binary buffer or view');
+			} else if (type === 'callable') {
+				if (!this.asyncLanguage.isCallable(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native callback parameters require a function');
+			} else if (type === 'value') {
+				this.assertRuntimeValue(argument);
 			} else fn.assertType(argument, type);
 		}
 		const receiver = arguments_[0] && unwrap(arguments_[0]);
@@ -1048,6 +1056,7 @@ class BootstrapCompiler extends Compiler {
 		const result = fn.register(node); fn.emit(OP[binding.opcode], result, resource.index); return result;
 	}
 	nativeCall(fn, node) {
+		this.callbackContracts.validate(node);
 		const expression = unwrap(node.expression);
 		const query = this.configurationMethod(node);
 		if (query) return fn.loadConstant(this.configurationValue(query, node), node);

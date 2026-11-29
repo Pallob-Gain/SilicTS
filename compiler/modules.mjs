@@ -173,4 +173,54 @@ export class SourceGraph {
 		return this.namespaces.has(declaration);
 	}
 	resolve(symbol) { return symbol?.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol; }
+	unusedPureClassMembers(descriptors) {
+		const available = new Set(descriptors.filter(item => item.pruneStaticMembers).map(item => `${path.resolve(item.source)}:${item.export}`));
+		const candidates = new Map([...this.classes].filter(node => available.has(`${path.resolve(node.getSourceFile().fileName)}:${node.name.text}`))
+			.map(node => [this.checker.getSymbolAtLocation(node.name), { node, escaped: false, members: new Set() }]));
+		const visit = node => {
+			if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+			if (ts.isIdentifier(node)) {
+				const candidate = candidates.get(this.resolve(this.checker.getSymbolAtLocation(node)));
+				if (candidate && node !== candidate.node.name) {
+					const parent = node.parent;
+					if (ts.isPropertyAccessExpression(parent) && parent.expression === node && !parent.questionDotToken)
+						candidate.members.add(parent.name.text);
+					else candidate.escaped = true;
+				}
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const source of this.files) visit(source);
+		const unused = new Set();
+		for (const candidate of candidates.values()) if (!candidate.escaped) {
+			for (const member of candidate.node.members) if (ts.isMethodDeclaration(member) && member.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword)
+				&& ts.isIdentifier(member.name) && !candidate.members.has(member.name.text)) unused.add(member);
+		}
+		return unused;
+	}
+	unusedPureClasses(descriptors, unusedMembers = new Set()) {
+		// Only SDK-owned descriptors may opt into this removal. Ordinary source
+		// classes retain module initialization, including decorators/static effects.
+		const available = new Set(descriptors.map(item => `${path.resolve(item.source)}:${item.export}`));
+		const candidates = new Set([...this.classes].filter(node => available.has(`${path.resolve(node.getSourceFile().fileName)}:${node.name.text}`)));
+		const reached = new Set(), visited = new Set();
+		const visit = node => {
+			if (!node || unusedMembers.has(node) || ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
+				ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+				const declaration = this.resolve(this.checker.getSymbolAtLocation(node))?.valueDeclaration;
+				if (declaration && !visited.has(declaration) && (this.functions.has(declaration) || candidates.has(declaration))) {
+					visited.add(declaration);
+					if (candidates.has(declaration)) reached.add(declaration);
+					visit(declaration);
+				}
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const source of this.files) for (const statement of source.statements) {
+			if (ts.isFunctionDeclaration(statement) || candidates.has(statement)) continue;
+			visit(statement);
+		}
+		return new Set([...candidates].filter(node => !reached.has(node)));
+	}
 }

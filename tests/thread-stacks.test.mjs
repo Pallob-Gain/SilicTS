@@ -1,0 +1,113 @@
+// SilicTS target stack metadata and automatic allocation checks. No project license selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { elfStackFrames, archiveStackFrames, firmwareThreadStacks, firmwareThreadStackHeader } from '../tools/firmware-thread-stacks.mjs';
+import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures } from '../tools/firmware-features.mjs';
+
+function elf(functions) {
+	// A leading NUL and each subsequent string's NUL belong to the table.
+	const offsets = new Map(); let stringBytes = Buffer.from([0]);
+	for (const name of ['.strtab', '.symtab', '.stack_sizes', '.rela.stack_sizes', ...functions.map(([name]) => name)]) {
+		offsets.set(name, stringBytes.length); stringBytes = Buffer.concat([stringBytes, Buffer.from(name + '\0')]);
+	}
+	const symbols = Buffer.alloc((functions.length + 1) * 16), sizes = [], relocationRecords = [];
+	for (const [index, [name, frame]] of functions.entries()) {
+		symbols.writeUInt32LE(offsets.get(name), (index + 1) * 16); symbols[(index + 1) * 16 + 12] = 0x12;
+		const record = Buffer.alloc(12); record.writeUInt32LE(sizes.length, 0); record.writeUInt32LE(((index + 1) << 8) | 1, 4); relocationRecords.push(record);
+		sizes.push(0, 0, 0, 0); let value = frame;
+		do { const byte = value & 127; value = Math.floor(value / 128); sizes.push(byte | (value ? 128 : 0)); } while (value);
+	}
+	const parts = [Buffer.alloc(0), stringBytes, symbols, Buffer.from(sizes), Buffer.concat(relocationRecords)];
+	const header = Buffer.alloc(52); header.writeUInt32LE(0x464c457f); header[4] = 1; header[5] = 1; header[6] = 1;
+	header.writeUInt16LE(1, 16); header.writeUInt16LE(94, 18); header.writeUInt32LE(1, 20);
+	const sectionTable = Buffer.alloc(5 * 40); let cursor = 52;
+	for (let index = 1; index < parts.length; index++) {
+		const base = index * 40;
+		sectionTable.writeUInt32LE(offsets.get(['', '.strtab', '.symtab', '.stack_sizes', '.rela.stack_sizes'][index]), base);
+		sectionTable.writeUInt32LE([0, 3, 2, 1, 4][index], base + 4);
+		sectionTable.writeUInt32LE(cursor, base + 16); sectionTable.writeUInt32LE(parts[index].length, base + 20);
+		sectionTable.writeUInt32LE(index === 2 ? 1 : index === 4 ? 2 : 0, base + 24);
+		sectionTable.writeUInt32LE(index === 4 ? 3 : 0, base + 28);
+		sectionTable.writeUInt32LE(index === 2 ? 16 : index === 4 ? 12 : 0, base + 36);
+		cursor += parts[index].length;
+	}
+	header.writeUInt32LE(cursor, 32); header.writeUInt16LE(52, 40); header.writeUInt16LE(40, 46); header.writeUInt16LE(5, 48); header.writeUInt16LE(1, 50);
+	return Buffer.concat([header, ...parts, sectionTable]);
+}
+function archive(object) {
+	const header = Buffer.from('fixture.o/      ' + '0           ' + '0     ' + '0     ' + '644     ' + String(object.length).padEnd(10) + '`\n');
+	assert.equal(header.length, 60);
+	return Buffer.concat([Buffer.from('!<arch>\n'), header, object, ...(object.length % 2 ? [Buffer.from('\n')] : [])]);
+}
+function plan(functions, llvm) {
+	return firmwareThreadStacks({ llvm, object: elf(functions), runtimeArchive: archive(elf([['runtime_fixture', 384]])) });
+}
+
+test('optimized ELF frame records resolve function relocations and static archives', () => {
+	const input = elf([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 400]]);
+	assert.deepEqual([...elfStackFrames(input)], [['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 400]]);
+	assert.deepEqual([...archiveStackFrames(archive(input))], [...elfStackFrames(input)]);
+	assert.throws(() => elfStackFrames(input.subarray(0, input.length - 1)), /section table/);
+	const bad = Buffer.from(input); bad[5] = 2;
+	assert.throws(() => elfStackFrames(bad), /little-endian/);
+	assert.throws(() => archiveStackFrames(archive(input).subarray(0, 20)), /archive header/);
+});
+
+test('automatic stack allocation covers bounded recursion and deferred indirect calls', () => {
+	const leaf = plan([['uvm_aot_fn_0', 32]], 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n ret i32 0\n}\n');
+	const recursive = plan([['uvm_aot_fn_0', 32]], 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_fn_0(ptr %ctx)\n ret i32 %x\n}\n');
+	assert.equal(recursive.maxCallDepth, 32);
+	assert.equal(recursive.maximumPathBytes, 32 * 32, 'direct AOT calls retain native AOT frames without an indirect runtime trampoline');
+	assert.ok(recursive.allocationBytes > leaf.allocationBytes);
+	const indirect = plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 128]], 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_invoke(ptr %ctx)\n ret i32 %x\n}\ndefine i32 @uvm_aot_fn_1(ptr %ctx) {\n ret i32 0\n}\n');
+	assert.ok(indirect.functions[0].indirect);
+	assert.equal(indirect.functions[0].stackBytes, indirect.functions[1].stackBytes, 'future timer/Promise callbacks must fit on the same owner stack');
+	assert.match(firmwareThreadStackHeader(indirect), /UVM_THREAD_FUNCTION_COUNT 2U/);
+	assert.equal(indirect.allocationBytes % 256, 0);
+});
+
+test('missing target metadata and excessive calculated allocations fail instead of guessing', () => {
+	const llvm = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_fn_0(ptr %ctx)\n ret i32 %x\n}\n';
+	assert.throws(() => plan([['other', 32]], llvm), /Missing.*target stack frame/);
+	assert.throws(() => plan([['uvm_aot_fn_0', 4096]], llvm), /per-thread limit/);
+	assert.throws(() => firmwareThreadStacks({ llvm, object: elf([['uvm_aot_fn_0', 32]]), runtimeArchive: archive(elf([])) }), /Rust target stack metadata is missing/);
+	assert.throws(() => firmwareThreadStackHeader({ format: 'silicts-thread-stacks-v1', functions: [{ id: 0, stackBytes: 1 }] }), /allocation/);
+});
+
+test('managed transitions use target runtime frames while audited native calls stay leaves', () => {
+	const object = elf([['uvm_aot_fn_0', 32]]);
+	const runtimeArchive = archive(elf([
+		['uvm_aot_invoke', 32],
+		['_ZN11uvm_runtime9execution7Machine7perform17one', 304],
+		['_ZN11uvm_runtime9execution7Machine7perform17two', 256],
+		['_ZN11uvm_runtime9execution7Machine11call_values17one', 544],
+		['_ZN11uvm_runtime9execution7Machine15invoke_receiver17one', 160],
+	]));
+	const make = call => firmwareThreadStacks({ object, runtimeArchive,
+		llvm: `define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_${call}(ptr %ctx)\n ret i32 %x\n}\n` });
+	const native = make('native_call');
+	assert.equal(native.maximumPathBytes, 32, 'worker native bindings do not synchronously reenter managed callbacks');
+	for (const call of ['invoke', 'value_op', 'async_call', 'promise_new', 'promise_op']) {
+		const managed = make(call);
+		assert.equal(managed.transitionFrames.perform, 304, 'take maximum monomorphization, not sum of alternatives');
+		assert.equal(managed.transitionReserveBytes, 1168);
+		assert.equal(managed.maximumPathBytes, 32 * 32 + 31 * 1168);
+	}
+});
+
+test('thread implementation is selected only by linked thread imports and verified in manifests', () => {
+	const omitted = firmwareFeatures({ nativeImports: [{ name: 'uvm.scheduler.yield' }] });
+	assert.equal(omitted.threading, false);
+	assert.equal(firmwareComponents(omitted).sources.includes('uvm_thread.c'), false);
+	assert.equal(firmwareComponents(omitted).cargoFeatures.includes('threading'), false);
+	const description = { nativeImports: [{ name: 'silicts.thread.spawn' }] };
+	const enabled = firmwareFeatures(description), components = firmwareComponents(enabled);
+	assert.equal(enabled.threading, true);
+	assert.ok(components.sources.includes('uvm_thread.c'));
+	assert.ok(components.cargoFeatures.includes('threading'));
+	assert.equal(enabled.gui || enabled.network || enabled.filesystem, false);
+	assert.throws(() => validateFirmwareFeatures({ ...enabled, threading: false }, description), /disagree/);
+	const { threading, ...legacy } = omitted;
+	assert.deepEqual(validateFirmwareFeatures(legacy, {}), firmwareFeatures({}));
+	assert.throws(() => validateFirmwareFeatures(legacy, description), /disagree/);
+});

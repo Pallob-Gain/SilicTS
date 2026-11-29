@@ -1,96 +1,71 @@
-//example thread usage with uVM: creating, managing, and synchronizing threads, handling thread priorities, mutexes locks, Atomic operations, and more
-import {
-    Mutex,
-    Notify,
-    Shared,
-    Signal,
-    SignalQueue,
-    Thread,
-} from "@silicts/thread";
+// SilicTS real threads, worker-local async and synchronized data. Project license not yet selected.
+import { Mutex, Notify, Shared, Signal, SignalQueue, Thread } from '@silicts/thread';
+import { scheduler } from '@silicts/system';
 
+async function channels(): Promise<void> {
+	const counter = new Shared<number>(0);
+	const mutex = new Mutex();
+	const protectedValue = new Shared<number>(0);
+	const started = new Notify();
+	const latest = new Signal<number>();
+	const queue = SignalQueue.create<number>({ capacity: 8 });
 
-console.log("Thread example started");
+	// Each worker owns ordinary locals. Only these explicit handles share storage.
+	const producer = Thread.spawn(() => {
+		started.notify();
+		for (let index = 1; index <= 20; index++) {
+			const value = counter.update(previous => previous + 1);
+			queue.push(value, 5000);
+			latest.signal(value); // A slow reader receives the latest unread value.
+			Thread.sleep(2); // Blocks this worker, not the main async scheduler.
+		}
+		queue.close();
+		return counter.value;
+	}, { core: 0 });
 
-const mutex = new Mutex();
-const sharedValue = new Shared<number>(0);
-const dataReady = new Signal<boolean>();
-const signalQueue = SignalQueue.create<number>();
-const notify = new Notify();
-let normalValue = 0;
+	const consumer = Thread.spawn(() => {
+		started.wait(5000);
+		let sum = 0;
+		for (let index = 0; index < 20; index++) {
+			const value = queue.pop(5000);
+			sum += value;
+			mutex.withLock(() => { protectedValue.value = value; });
+			Thread.yield(); // OS scheduling hint; does not service the main GUI.
+		}
+		return sum;
+	}, { core: 1, priority: Thread.Priority.low });
 
-function incrementSharedValue(): void {
-    while (true) {
-        sharedValue.value++;
-        signalQueue.push(sharedValue.value);
-        Thread.sleep(100); // sleep for 100 ms before incrementing again
-    }
+	// join() is a Promise. Main-thread timers and application events keep running.
+	console.log('Producer count:', await producer.join());
+	console.log('Consumer sum:', await consumer.join());
+	console.log('Latest signal:', latest.wait(0));
+	console.log('Protected value:', protectedValue.read());
 }
 
-function readSharedValue(): number {
-    while (true) {
-        console.log("Shared value:", sharedValue.value);
-        notify.notify();
-        Thread.sleep(500); // sleep for 500 ms before reading again
-    }
+async function workerAsync(): Promise<void> {
+	// Run after channels() so at most two application workers coexist on ESP32.
+	const worker = Thread.spawn(async () => {
+		// This timer and Promise continuation belong to this worker's event loop.
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		return 'Worker-local async completed';
+	});
+	console.log(await worker.join());
 }
 
-Thread.spawn(incrementSharedValue, { core: 0 });
-Thread.spawn(readSharedValue, { core: 1, priority: Thread.Priority.low });
+async function cancellation(): Promise<void> {
+	const worker = Thread.spawn(() => {
+		while (!Thread.shouldStop()) Thread.sleep(5);
+	});
+	await new Promise<void>(resolve => setTimeout(resolve, 10));
+	worker.requestStop();
+	try { await worker.join(); }
+	catch (error) { console.log('Worker cancellation:', error); }
+}
 
-Thread.spawn(() => {
-    while (true) {
-        try {
-            notify.wait(); //optional timeout as argument, e.g., notify.wait(1000) for 1 second timeout and if it times out without receiving a notification, it will throw error
-            console.log("Notification received");
-        } catch (error) {
-            console.error("Notification wait timed out or failed:", error);
-        }
-    }
-});
-
-Thread.spawn(() => {
-    while (true) {
-        try {
-            const value = signalQueue.pop(); //optional timeout as argument, e.g., signalQueue.pop(1000) for 1 second timeout and if it times out without receiving a signal, it will throw error
-            console.log("Signal received with value:", value);
-            mutex.lock();
-            //do some works
-            normalValue++;
-
-            mutex.unlock();
-            console.log("Normal value after increment:", normalValue);
-            dataReady.signal(true);
-
-        } catch (error) {
-            console.error("Signal wait timed out or failed:", error);
-        }
-    }
-});
-
-
-Thread.spawn(() => {
-    while (true) {
-        try {
-            dataReady.wait(); //optional timeout as argument, e.g., dataReady.wait(1000) for 1 second timeout and if it times out without receiving a signal, it will throw error
-            console.log("Data ready signal received");
-            mutex.lock();
-            console.log("Normal value when data ready:", normalValue);
-            mutex.unlock();
-        } catch (error) {
-            console.error("Data ready wait timed out or failed:", error);
-        }
-    }
-});
-
-let compute_result=Thread.spawn(() => {
-    let count=0;
-    for (let i = 0; i < 100000; i++) {
-        count++;
-        if (count % 10000 === 0) {
-            Thread.yield(); // yield the thread to allow other threads to run (not sure if it is better to have scheduler.yield()), or we should replace the scheduler.yield() with Thread.yeild.
-        }
-    }
-    return count;
-});
-
-console.log("Compute result:", compute_result.join());
+console.log('Real-thread example started');
+await channels();
+await workerAsync();
+await cancellation();
+// Existing scheduler cooperation is separate from Thread.yield().
+scheduler.yield();
+console.log('Real-thread example completed');
