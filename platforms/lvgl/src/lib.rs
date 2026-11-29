@@ -1230,8 +1230,58 @@ impl Renderer {
         load: impl FnMut(usize) -> Result<Vec<u8>, String>,
         flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.render_viewport_with_transform(
+            viewport,
+            width,
+            height,
+            enabled,
+            physical_clip,
+            None,
+            load,
+            flush,
+        )
+    }
+
+    /// Render at a host-selected origin and scale instead of fitting the viewport.
+    /// The transform maps logical display pixels into the same coordinate system
+    /// as viewport, clip and pointer input; native LVGL dimensions stay unchanged.
+    pub fn render_viewport_transformed(
+        &mut self,
+        viewport: [f64; 2],
+        width: u32,
+        height: u32,
+        enabled: bool,
+        physical_clip: Rect,
+        origin: Point,
+        scale: f64,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.render_viewport_with_transform(
+            viewport,
+            width,
+            height,
+            enabled,
+            physical_clip,
+            Some((origin, scale)),
+            load,
+            flush,
+        )
+    }
+
+    fn render_viewport_with_transform(
+        &mut self,
+        viewport: [f64; 2],
+        width: u32,
+        height: u32,
+        enabled: bool,
+        physical_clip: Rect,
+        transform: Option<(Point, f64)>,
+        load: impl FnMut(usize) -> Result<Vec<u8>, String>,
+        flush: impl FnMut(Area, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let result = (|| {
-            self.update_viewport(viewport, width, height, enabled, physical_clip)?;
+            self.update_viewport(viewport, width, height, enabled, physical_clip, transform)?;
             if viewport.contains(&0.0) {
                 return Ok(());
             }
@@ -1258,6 +1308,7 @@ impl Renderer {
             height,
             enabled,
             Rect::from_min_size(Point::ZERO, Point::new(f64::from(width), f64::from(height))),
+            None,
         )
     }
 
@@ -1328,6 +1379,7 @@ impl Renderer {
         height: u32,
         enabled: bool,
         physical_clip: Rect,
+        transform: Option<(Point, f64)>,
     ) -> Result<(), String> {
         self.input_enabled = false;
         self.hit_rects.fill(None);
@@ -1338,6 +1390,16 @@ impl Renderer {
                 .any(|value| !value.is_finite() || *value < 0.0)
         {
             return Err("Invalid renderer viewport or logical display dimensions".into());
+        }
+        if transform.is_some_and(|(origin, scale)| {
+            !scale.is_finite()
+                || scale <= 0.0
+                || !origin.x.is_finite()
+                || !origin.y.is_finite()
+                || !(origin.x + f64::from(width) * scale).is_finite()
+                || !(origin.y + f64::from(height) * scale).is_finite()
+        }) {
+            return Err("Invalid renderer viewport transform".into());
         }
         if viewport[0] == 0.0 || viewport[1] == 0.0 {
             return Ok(());
@@ -1354,10 +1416,15 @@ impl Renderer {
         self.applied_geometry.resize(self.nodes.len(), None);
         let logical = Point::new(f64::from(width), f64::from(height));
         let available = Point::new(viewport[0], viewport[1]);
-        self.scale = (available.x / logical.x)
-            .min(available.y / logical.y)
-            .clamp(0.001, 4.0);
-        let display_rect = Rect::from_center_size(available * 0.5, logical * self.scale);
+        let display_rect = if let Some((origin, scale)) = transform {
+            self.scale = scale;
+            Rect::from_min_size(origin, logical * scale)
+        } else {
+            self.scale = (available.x / logical.x)
+                .min(available.y / logical.y)
+                .clamp(0.001, 4.0);
+            Rect::from_center_size(available * 0.5, logical * self.scale)
+        };
         let physical_clip = physical_clip.intersect(Rect::from_min_size(Point::ZERO, available));
         self.origin = display_rect.min;
         self.viewport_clip = display_rect.intersect(physical_clip);
@@ -1974,6 +2041,164 @@ mod tests {
         renderer.clear();
         assert_eq!(renderer.texture_count(), 0);
     }
+
+    #[test]
+    fn explicit_viewport_transform_preserves_native_pixels_and_slider_coordinates() {
+        let mut renderer = empty();
+        renderer.sync(&slider_snapshot()).unwrap();
+        let mut pixels = 0;
+        renderer
+            .render_viewport_transformed(
+                [200.0, 120.0],
+                160,
+                100,
+                true,
+                Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
+                Point::new(11.25, 7.5),
+                0.5,
+                |_| panic!("no images"),
+                |area, bytes| {
+                    assert!(area.x2 < 160 && area.y2 < 100);
+                    assert_eq!(bytes.len(), area.width() * area.height() * 4);
+                    pixels += area.width() * area.height();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(pixels, 160 * 100);
+        assert_eq!(renderer.scale, 0.5);
+        let logical = renderer.node_rect(2).unwrap();
+        let hit = Rect::from_min_size(Point::new(16.25, 12.5), Point::new(60.0, 12.0));
+        assert_eq!(renderer.hit_rect(2), Some(hit));
+        assert_eq!(renderer.native_rect(2), Some(hit));
+        assert_eq!(
+            renderer.pointer_down(hit.center().x - 0.25, hit.center().y),
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 50
+            })
+        );
+        renderer.cancel_pointer();
+        // Host presentation does not leak into the firmware's native-size path.
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        assert_eq!(renderer.scale, 1.0);
+        assert_eq!(renderer.origin, Point::ZERO);
+        assert_eq!(renderer.node_rect(2), Some(logical));
+    }
+
+    #[test]
+    fn explicit_viewport_transform_clips_hit_testing_without_resizing_widgets() {
+        let mut renderer = empty();
+        renderer
+            .sync(&json!({"widgets":[
+                node(0,None,"View",json!({})),
+                node(1,Some(0),"Button",json!({"width":50,"height":20}))
+            ]}))
+            .unwrap();
+        renderer
+            .render_viewport_transformed(
+                [80.0, 80.0],
+                100,
+                100,
+                true,
+                Rect::from_min_size(Point::new(5.0, 20.0), Point::new(40.0, 30.0)),
+                Point::new(-10.0, 15.0),
+                2.0,
+                |_| panic!("no images"),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            renderer.node_rect(1).unwrap().size(),
+            Point::new(50.0, 20.0)
+        );
+        assert_eq!(
+            renderer.hit_rect(1),
+            Some(Rect::from_min_max(
+                Point::new(5.0, 20.0),
+                Point::new(45.0, 50.0)
+            ))
+        );
+        assert_eq!(renderer.hit_test(4.0, 30.0), None);
+        assert_eq!(renderer.hit_test(45.0, 30.0), None);
+        assert_eq!(renderer.pointer_down(5.0, 20.0), Some(InputEvent::Click(1)));
+    }
+
+    #[test]
+    fn explicit_viewport_transform_maps_native_control_input() {
+        let mut renderer = empty();
+        let mut switch = node(1, Some(0), "Switch", json!({"width":44,"height":24}));
+        switch["config"] = json!({});
+        switch["value"] = json!(false);
+        switch["clickable"] = json!(true);
+        renderer
+            .sync(&json!({"widgets":[node(0,None,"View",json!({"padding":8})),switch]}))
+            .unwrap();
+        renderer
+            .render_viewport_transformed(
+                [200.0, 120.0],
+                160,
+                100,
+                true,
+                Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
+                Point::new(21.0, 9.0),
+                0.5,
+                |_| panic!("no images"),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(renderer.uses_native_input());
+        assert_eq!(renderer.pointer_down(20.0, 10.0), None);
+        let hit = Rect::from_min_size(Point::new(25.0, 13.0), Point::new(22.0, 12.0));
+        assert_eq!(renderer.hit_rect(1), Some(hit));
+        let point = hit.center();
+        let down = renderer.pointer_down(point.x, point.y);
+        let up = renderer.pointer_up(point.x, point.y);
+        assert_eq!(
+            down.or(up),
+            Some(InputEvent::Native {
+                widget: 1,
+                payload: "true".into()
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_explicit_viewport_transforms_disable_input_before_native_rendering() {
+        let mut renderer = empty();
+        renderer.sync(&slider_snapshot()).unwrap();
+        for (origin, scale) in [
+            (Point::ZERO, 0.0),
+            (Point::ZERO, -1.0),
+            (Point::ZERO, f64::NAN),
+            (Point::ZERO, f64::INFINITY),
+            (Point::new(f64::NAN, 0.0), 1.0),
+            (Point::new(0.0, f64::INFINITY), 1.0),
+            (Point::ZERO, f64::MAX),
+        ] {
+            frame(&mut renderer, 160, 100, |_| panic!("no images"));
+            let point = renderer.hit_rect(3).unwrap().center();
+            assert_eq!(renderer.hit_test(point.x, point.y), Some(3));
+            assert!(
+                renderer
+                    .render_viewport_transformed(
+                        [200.0, 120.0],
+                        160,
+                        100,
+                        true,
+                        Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
+                        origin,
+                        scale,
+                        |_| panic!("invalid transforms must not load assets"),
+                        |_, _| panic!("invalid transforms must not render"),
+                    )
+                    .is_err()
+            );
+            assert_eq!(renderer.hit_test(point.x, point.y), None);
+            assert_eq!(renderer.pointer_down(point.x, point.y), None);
+        }
+    }
+
     #[test]
     fn malformed_snapshot_preserves_current_tree_and_reset_releases_native_tree() {
         let mut renderer = empty();

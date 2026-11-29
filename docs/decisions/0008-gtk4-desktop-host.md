@@ -2,6 +2,12 @@
 
 Status: implemented desktop host, replacing the egui UI in [decision 0006](0006-rust-desktop-host.md).
 
+This decision records the original GTK4 host. Its Cairo/Pango application renderer
+has since been replaced by [shared LVGL rendering](../../gui/README.md). The current
+preview defaults to framed native 1× pixels, with explicit 2×, 4×, and Fit modes;
+automatic fitting described below now applies only to Fit. See the
+[current display behavior](../../platforms/desktop-rust/README.md#window-and-display).
+
 The Rust `uvm-simulator` executable uses GTK4 through gtk-rs. GTK widgets provide
 the toolbar, inspectors, GPIO controls, serial configuration, and console. A
 DrawingArea paints the application display using Cairo and Pango. Its retained

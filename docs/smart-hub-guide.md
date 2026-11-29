@@ -22,7 +22,7 @@ A window labeled **DESKTOP SIMULATOR** with Tk scrollbars and no GTK4 label is t
 
 The package script currently selects `hosyond-esp32s3-2.8cap`, whose display defaults to **320×240 logical pixels**. The layout reads `display.getWidth()` and `display.getHeight()`, using compact arrangements for small viewports and larger cards when space permits. Validation covers 320×240, 240×320, 480×320, and 800×480.
 
-Choose a different board with `--target`, or override `width` and `height` in [display.ts](../examples/smart-hub/display.ts), then rebuild. Physical displays also require dimensions and rotation supported by their driver. Layout choices happen during compilation; changing the simulator preview size or resizing its window does not rerun them. The native renderer scales the compiled display to the available window area. `npm run build:smart-hub` additionally builds firmware for the selected board; simulation uses the package-only command above.
+Choose a different board with `--target`, or override `width` and `height` in [display.ts](../examples/smart-hub/display.ts), then rebuild. Physical displays also require dimensions and rotation supported by their driver. Layout choices happen during compilation; changing the simulator preview size or resizing its window does not rerun them. The simulator defaults to native 1× pixels with a display frame; select 2×, 4×, or Fit to change presentation scale. Oversized native/enlarged previews scroll. `npm run build:smart-hub` additionally builds firmware for the selected board; simulation uses the package-only command above.
 
 ## Explore the screens
 

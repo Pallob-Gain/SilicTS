@@ -67,7 +67,9 @@ Display presets include 240×240, 320×240, 480×320, 480×480, 800×480, and 10
 
 The device rectangle keeps the selected logical resolution inside the larger preview workspace. Application font sizes use display pixels, independently of desktop DPI scaling. The counter fits 240×240 and 320×240 displays; switching resolutions does not automatically shrink arbitrary application layouts. After changing application styles, rebuild the `.uvm` package before reopening it.
 
-Use **Save preview** to store explicit preview overrides next to the package as `NAME.simulator.json`; **Package preview** restores the compiled dimensions for the session. CLI dimensions take precedence over compatible saved overrides, which take precedence over package dimensions. Legacy settings do not silently replace new package defaults. GUI smoke tests ignore saved settings and do not write them.
+The simulator defaults to **1× · native pixels**, with a visible display frame and one simulated pixel per device pixel at the scale reported by GTK/GDK. Choose **2×**, **4×**, or **Fit** to change presentation scale; oversized native/enlarged previews scroll. Window resizing preserves pixel scale unless Fit is selected. Zoom affects neither the application resolution nor its compiled hardware configuration; see [display presentation](platforms/desktop-rust/README.md#window-and-display) for HiDPI details.
+
+Use **Save preview** to store explicit preview overrides next to the package as `NAME.simulator.json`; zoom is session-only. **Package preview** restores the compiled dimensions for the session. CLI dimensions take precedence over compatible saved overrides, which take precedence over package dimensions. Legacy settings do not silently replace new package defaults. GUI smoke tests ignore saved settings and do not write them.
 
 The `run` command builds the Rust simulator with Cargo automatically. Select a prebuilt GUI with `UVM_SIMULATOR` or `--simulator PATH`. `UVM_RUNTIME`/`--runtime PATH` select the command-line runtime for inspection and headless execution; interactive GUI execution uses the linked VM library.
 
@@ -224,7 +226,7 @@ This builds `examples/smart-hub/main.ts` into a `.uvm` package and opens the Hea
 | Smart Meter | Switch Today/This week to view different chart fixtures and readings |
 | Climate | Change the temperature between 18° and 28° and switch eco/comfort modes |
 
-Returning to Overview preserves the controls' state; **Reset application** restores the initial application. Hidden pages remain mounted, and the VM rejects clicks on hidden controls. Compact and larger layouts are selected during compilation from `display.getWidth()` and `display.getHeight()`. Rebuild after changing the display configuration; resizing the simulator window scales the compiled viewport.
+Returning to Overview preserves the controls' state; **Reset application** restores the initial application. Hidden pages remain mounted, and the VM rejects clicks on hidden controls. Compact and larger layouts are selected during compilation from `display.getWidth()` and `display.getHeight()`. Rebuild after changing the display configuration; resizing the simulator window does not change application layout, and Fit mode changes only presentation scale.
 
 All values and controls are simulated. Clock/date/weather and charts are fixed fixtures, music does not play audio, and charging advances only when requested. The example controls no physical devices and adds no timer. Its original artwork and interface are inspired by LVGL's Smart Hub workflow, and its widgets now render through LVGL. See the [walkthrough and source organization](docs/smart-hub-guide.md).
 

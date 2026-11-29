@@ -5,3 +5,4 @@ pub mod renderer;
 pub mod serial;
 pub mod session;
 pub mod settings;
+pub mod viewport;

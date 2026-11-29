@@ -1,5 +1,6 @@
 // uVM GTK presentation of the shared LVGL renderer. Project license not yet selected.
 // GTK owns the window and blits pixels; application widgets are drawn exclusively by LVGL.
+use crate::viewport::{Zoom, valid_device_scale};
 use gtk::cairo;
 use serde_json::Value;
 pub use uvm_lvgl::{DEFAULT_CACHE_BYTES, InputEvent, MAX_CACHE_BYTES, Point, Rect};
@@ -7,12 +8,62 @@ pub use uvm_lvgl::{DEFAULT_CACHE_BYTES, InputEvent, MAX_CACHE_BYTES, Point, Rect
 pub struct Renderer {
     scene: uvm_lvgl::Renderer,
     surface: Option<cairo::ImageSurface>,
+    pub zoom: Zoom,
+    device_scale: f64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cairo_preserves_device_pixels_and_one_pixel_features_on_hidpi() {
+        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+        renderer.sync(&json!({"widgets":[
+            {"id":0,"parent":null,"kind":"View","text":"","style":"{\"backgroundColor\":\"#ffffff\"}"},
+            {"id":1,"parent":0,"kind":"View","text":"","style":"{\"width\":1,\"height\":30,\"backgroundColor\":\"#ff0000\"}"}
+        ]})).unwrap();
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            renderer.set_device_scale(dpi);
+            for (zoom, factor) in [(Zoom::Native, 1), (Zoom::Double, 2), (Zoom::Quadruple, 4)] {
+                renderer.zoom = zoom;
+                let mut target =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 300).unwrap();
+                let context = cairo::Context::new(&target).unwrap();
+                context.scale(dpi, dpi);
+                renderer
+                    .paint(
+                        &context,
+                        [400.0 / dpi, 300.0 / dpi],
+                        40,
+                        30,
+                        true,
+                        100.0,
+                        |_| panic!("no assets"),
+                    )
+                    .unwrap();
+                drop(context);
+                let pixels = target.data().unwrap();
+                let count = |color| {
+                    pixels
+                        .chunks_exact(4)
+                        .filter(|pixel| u32::from_ne_bytes((*pixel).try_into().unwrap()) == color)
+                        .count()
+                };
+                assert_eq!(
+                    count(0xffff0000),
+                    30 * factor * factor,
+                    "one-pixel stripe at {dpi} DPI / {zoom:?}"
+                );
+                assert_eq!(
+                    count(0xffffffff),
+                    39 * 30 * factor * factor,
+                    "remaining panel pixels at {dpi} DPI / {zoom:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn brightness_dims_only_application_viewport_and_keeps_input() {
@@ -77,7 +128,18 @@ impl Renderer {
         Ok(Self {
             scene: uvm_lvgl::Renderer::with_cache_budget(assets, bytes)?,
             surface: None,
+            zoom: Zoom::Native,
+            device_scale: 1.0,
         })
+    }
+    pub fn set_device_scale(&mut self, scale: f64) {
+        self.device_scale = valid_device_scale(scale);
+    }
+    pub fn canvas_size(&self, width: u32, height: u32) -> [i32; 2] {
+        self.zoom.canvas_size(width, height, self.device_scale)
+    }
+    pub fn pixel_scale(&self) -> f64 {
+        self.scene.scale * self.device_scale
     }
     pub fn clear(&mut self) {
         self.scene.clear();
@@ -107,16 +169,19 @@ impl Renderer {
             );
         }
         let surface = self.surface.as_mut().unwrap();
+        let layout = self.zoom.layout(viewport, width, height, self.device_scale);
         let stride = surface.stride() as usize;
         let (x1, y1, x2, y2) = context.clip_extents().map_err(|e| e.to_string())?;
         {
             let mut pixels = surface.data().map_err(|e| e.to_string())?;
-            self.scene.render_viewport(
+            self.scene.render_viewport_transformed(
                 viewport,
                 width,
                 height,
                 enabled,
                 Rect::from_min_max(Point::new(x1, y1), Point::new(x2, y2)),
+                layout.panel.min,
+                layout.scale,
                 load,
                 |area, source| {
                     let row_bytes = area.width() * 4;
@@ -136,13 +201,33 @@ impl Renderer {
             )?;
         }
         surface.mark_dirty();
-        let scale = self.scene.scale;
-        let x = (viewport[0] - f64::from(width) * scale) * 0.5;
-        let y = (viewport[1] - f64::from(height) * scale) * 0.5;
+        let scale = layout.scale;
+        let x = layout.panel.min.x;
+        let y = layout.panel.min.y;
         context.save().map_err(|e| e.to_string())?;
         let result = (|| {
+            // Bezel and outline live outside the LVGL framebuffer, so every
+            // application pixel remains visible and touch bounds stay exact.
+            context.set_source_rgb(0.19, 0.25, 0.31);
+            context.rectangle(
+                x - 7.0,
+                y - 7.0,
+                layout.panel.width() + 14.0,
+                layout.panel.height() + 14.0,
+            );
+            context.fill()?;
+            context.set_source_rgb(0.025, 0.035, 0.05);
+            context.rectangle(
+                x - 6.0,
+                y - 6.0,
+                layout.panel.width() + 12.0,
+                layout.panel.height() + 12.0,
+            );
+            context.fill()?;
             context.translate(x, y);
             context.scale(scale, scale);
+            context.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
+            context.clip();
             context.set_source_surface(&*surface, 0.0, 0.0)?;
             context.source().set_filter(cairo::Filter::Nearest);
             context.paint()?;

@@ -96,14 +96,28 @@ for firmware watchdog handoff behavior.
 
 ## Window and display
 
-The application display is painted in logical pixels and scaled to fit the
-available preview area. Resizing the simulator window changes preview zoom, not
-the compiled display dimensions. Hardware selection, display presets, custom
-dimensions, rotation, and saved preview overrides are host controls. A compiled
-target remains fixed; preview settings cannot retarget its GPIOs or firmware.
+The application framebuffer keeps the selected display resolution, with a visible
+frame outside its pixel area. **1× · native pixels** is the default: one simulated
+display pixel maps to one device pixel using the display scale reported by GTK/GDK.
+This accounts for reported HiDPI scaling; additional operating-system or compositor
+scaling can still affect the final image on the monitor. It does not reproduce the
+physical panel's size in inches, color response, or refresh timing.
+
+Choose **2×** or **4×** to enlarge the preview, or **Fit** to scale it into the
+available pane. Native and enlarged previews use horizontal and vertical scrollbars
+when the display does not fit. The frame is outside the framebuffer, and pointer
+coordinates follow the same transform as the displayed pixels. Window resizing
+keeps native/enlarged pixel scale fixed; only **Fit** changes scale automatically.
+None of these zoom controls changes application layout or compiled dimensions.
+
+Hardware selection, display presets, custom dimensions, rotation, and saved preview
+overrides are separate host controls. They change the preview resolution rather
+than its zoom. A compiled target remains fixed; preview settings cannot retarget
+its GPIOs or firmware.
 
 Saved previews use the same bounded `.simulator.json` sidecars as the earlier
-host. **Save preview** persists the current settings; **Package preview** restores
+host. **Save preview** persists the resolution/hardware preview settings, while zoom
+is session-only. **Package preview** restores
 the compiled dimensions for the session. Identity-bound application overrides must match target, chip, and revision;
 legacy implicit settings cannot override a compiled application's dimensions.
 Display-free programs cannot gain a display from a preview setting.

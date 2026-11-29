@@ -6,6 +6,7 @@ use crate::{
     serial::{self, MAX_TX_BYTES, SerialBridge, SerialConfig},
     session::Session,
     settings::{self, Preview},
+    viewport::Zoom,
 };
 use gtk::{glib, prelude::*};
 use serde_json::{Value, json};
@@ -762,6 +763,7 @@ struct Widgets {
     height: gtk::Entry,
     hardware: gtk::ComboBoxText,
     preset: gtk::ComboBoxText,
+    zoom: gtk::ComboBoxText,
     runtime: gtk::Label,
     pins: Vec<PinWidget>,
     peripherals: peripherals::Panel,
@@ -797,6 +799,24 @@ fn scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .vexpand(true)
         .child(child)
         .build()
+}
+
+// The floating-point property is available on GTK >= 4.12. Query it dynamically
+// to retain GTK 4.8 compatibility; older backends expose integer scale factors.
+fn device_scale(widget: &impl IsA<gtk::Widget>) -> f64 {
+    widget
+        .native()
+        .and_then(|native| native.surface())
+        .map_or_else(
+            || f64::from(widget.scale_factor()),
+            |surface| {
+                if surface.find_property("scale").is_some() {
+                    surface.property::<f64>("scale")
+                } else {
+                    f64::from(surface.scale_factor())
+                }
+            },
+        )
 }
 fn button_action(button: &gtk::Button, model: &Model, action: impl Fn(&mut Simulator) + 'static) {
     let model = model.clone();
@@ -1019,6 +1039,29 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         }
     });
     saved_row.append(&package);
+    saved_row.append(&label("Zoom"));
+    let zoom = gtk::ComboBoxText::new();
+    for (id, title) in [
+        ("1", "1× · native pixels"),
+        ("2", "2×"),
+        ("4", "4×"),
+        ("fit", "Fit"),
+    ] {
+        zoom.append(Some(id), title);
+    }
+    zoom.set_active_id(Some("1"));
+    zoom.set_tooltip_text(Some("1× maps each display pixel to one monitor pixel using GTK's reported scale. Zoom changes presentation only. Larger displays can be scrolled."));
+    let zoom_model = model.clone();
+    zoom.connect_changed(move |combo| {
+        if let Some(id) = combo.active_id() {
+            let mut state = zoom_model.borrow_mut();
+            state.renderer.cancel_pointer();
+            state.pending_pointer = None;
+            state.pending_native.clear();
+            state.renderer.zoom = Zoom::from_id(&id);
+        }
+    });
+    saved_row.append(&zoom);
     let preview_info = note("");
     preview_info.set_hexpand(true);
     saved_row.append(&preview_info);
@@ -1038,7 +1081,6 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         .vexpand(true)
         .focusable(true)
         .build();
-    area.set_size_request(280, 200);
     area.set_tooltip_text(Some(
         "Press an application button or drag a slider. Use Tab, Enter, or Space for buttons.",
     ));
@@ -1047,6 +1089,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     let draw_counter = draws.clone();
     area.set_draw_func(move |area, context, width, height| {
         let mut state = paint_model.borrow_mut();
+        state.renderer.set_device_scale(device_scale(area));
         state.paint(context, [width as f64, height as f64]);
         draw_counter.set(draw_counter.get().saturating_add(1));
         if area.has_focus() {
@@ -1339,9 +1382,17 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     middle.set_shrink_start_child(false);
     middle.set_shrink_end_child(false);
     if has_display {
-        let frame = gtk::Frame::new(None);
-        frame.set_child(Some(&area));
-        middle.set_start_child(Some(&frame));
+        let viewport = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .overlay_scrolling(false)
+            .kinetic_scrolling(false)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&area)
+            .build();
+        viewport.set_size_request(280, 200);
+        middle.set_start_child(Some(&viewport));
         middle.set_end_child(Some(&notebook));
     } else {
         middle.set_start_child(Some(&notebook));
@@ -1394,6 +1445,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         height,
         hardware,
         preset,
+        zoom,
         runtime,
         pins,
         peripherals,
@@ -1531,7 +1583,22 @@ impl Widgets {
             let mut state = model.borrow_mut();
             state.width = original.width.to_string();
             state.height = original.height.to_string();
-            state.preview = Some(original);
+            state.preview = Some(original.clone());
+        }
+        for (id, expected) in [("2", Zoom::Double), ("fit", Zoom::Fit), ("1", Zoom::Native)] {
+            self.zoom.set_active_id(Some(id));
+            self.refresh(model);
+            let state = model.borrow();
+            if state.renderer.zoom != expected || state.preview.as_ref() != Some(&original) {
+                return Err(
+                    "GTK zoom changed display resolution or did not select its presentation mode"
+                        .into(),
+                );
+            }
+            let size = state.renderer.canvas_size(original.width, original.height);
+            if size != [self.area.width_request(), self.area.height_request()] {
+                return Err("GTK zoom did not update the scrollable canvas size".into());
+            }
         }
         self.refresh(model);
         Ok(())
@@ -1623,6 +1690,19 @@ impl Widgets {
     }
 
     fn refresh(&self, model: &Model) {
+        let canvas_size = {
+            let mut state = model.borrow_mut();
+            state.renderer.set_device_scale(device_scale(&self.area));
+            state
+                .preview
+                .as_ref()
+                .map(|p| state.renderer.canvas_size(p.width, p.height))
+        };
+        if let Some([width, height]) = canvas_size {
+            if self.area.width_request() != width || self.area.height_request() != height {
+                self.area.set_size_request(width, height);
+            }
+        }
         // Gather values before touching GTK. Setting Entry/ComboBox properties
         // can synchronously emit signals which borrow the controller again.
         let (
@@ -1656,10 +1736,11 @@ impl Widgets {
             };
             let info = state.preview.as_ref().map_or_else(String::new, |p| {
                 format!(
-                    "Logical pixels / {} / RGB565 {:.1} KiB/frame / {:.0}% scale",
-                    p.source,
-                    p.width as f64 * p.height as f64 * 2.0 / 1024.0,
-                    state.renderer.scale * 100.0
+                    "{} × {} px · {:.0}% · {}",
+                    p.width,
+                    p.height,
+                    state.renderer.pixel_scale() * 100.0,
+                    p.source
                 )
             });
             let mut runtime = format!(
@@ -1672,6 +1753,14 @@ impl Widgets {
                 state.renderer.texture_count(),
                 state.renderer.asset_count()
             );
+            if let Some(preview) = &state.preview {
+                runtime.push_str(&format!(
+                    "\nDisplay: {} × {} pixels\nRGB565 estimate: {:.1} KiB/frame\n",
+                    preview.width,
+                    preview.height,
+                    f64::from(preview.width) * f64::from(preview.height) * 2.0 / 1024.0
+                ));
+            }
             for key in ["metrics", "states", "failure"] {
                 if !state.session.snapshot[key].is_null() {
                     runtime.push_str(&format!(
@@ -1953,7 +2042,14 @@ pub fn run(options: Options) -> Result<(), String> {
                 if smoke && execution_smoke.is_none() {
                     // Hidden GTK windows do not emit draw signals. Exercise the
                     // same renderer with a bounded offscreen viewport instead.
-                    if state.preview.is_some() {
+                    if let Some(preview) = &state.preview {
+                        let size = state.renderer.canvas_size(preview.width, preview.height);
+                        // Hidden windows cannot scroll. Fit oversized panels in
+                        // this diagnostic canvas so every test control is reachable.
+                        // Normal GUI launches still start at native 1× pixels.
+                        if size[0] > 800 || size[1] > 480 {
+                            state.renderer.zoom = Zoom::Fit;
+                        }
                         match gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 800, 480)
                             .and_then(|surface| gtk::cairo::Context::new(&surface))
                         {

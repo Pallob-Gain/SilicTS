@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use uvm_simulator::{renderer::Renderer, session::Session};
+use uvm_simulator::{renderer::Renderer, session::Session, viewport::Zoom};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -213,11 +213,22 @@ fn draw(
             .unwrap();
     }
     surface.flush();
+    let stride = surface.stride() as usize;
     let pixels = surface.data().unwrap();
-    let colors: std::collections::BTreeSet<_> = pixels
-        .chunks_exact(4)
-        .map(|pixel| u32::from_ne_bytes(pixel.try_into().unwrap()))
-        .collect();
+    // Inspect only application pixels: the simulator's frame and workspace
+    // must not make a blank LVGL framebuffer look like a successful render.
+    let panel = Zoom::Native
+        .layout([1000.0, 700.0], size.0, size.1, 1.0)
+        .panel;
+    let mut colors = std::collections::BTreeSet::new();
+    for y in panel.min.y.max(0.0) as usize..panel.max.y.min(700.0) as usize {
+        for x in panel.min.x.max(0.0) as usize..panel.max.x.min(1000.0) as usize {
+            let start = y * stride + x * 4;
+            colors.insert(u32::from_ne_bytes(
+                pixels[start..start + 4].try_into().unwrap(),
+            ));
+        }
+    }
     assert!(
         colors.len() > 2,
         "The compiled UI must paint content beyond a flat display background"

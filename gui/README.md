@@ -9,7 +9,7 @@ The default renderer is [the shared LVGL implementation](../platforms/lvgl/READM
 - `Image` references immutable packaged RGBA8 pixels with contain/cover/stretch fit.
 - `Progress` displays a finite 0..100 value as a bar or ring.
 - IDs remain stable across reactive updates and page navigation. Dynamic trees and application-driven style changes are unsupported.
-- Dimensions and font sizes use logical display pixels. The host scales the complete display canvas to fit its available area and maps pointer input back to that display.
+- Dimensions and font sizes use logical display pixels. The host defaults to native 1× pixels, accounting for the device scale reported by GTK/GDK, with a frame outside the framebuffer. Optional 2×, 4×, and Fit views use the same transform for pixels and pointer input; oversized native/enlarged previews scroll.
 
 ## Lifecycle and updates
 
@@ -27,7 +27,7 @@ The Console keeps bounded log history and uses severity metadata to color error 
 
 ## Layout and styling
 
-The supported layout subset is ordered row/column packing with numeric flex, padding, gap, alignment, explicit sizes, and natural content sizes. Explicit child sizes remain explicit; changing logical display dimensions does not automatically redesign a fixed-size application. The larger simulator window changes zoom rather than application dimensions.
+The supported layout subset is ordered row/column packing with numeric flex, padding, gap, alignment, explicit sizes, and natural content sizes. Explicit child sizes remain explicit; changing logical display dimensions does not automatically redesign a fixed-size application. Resizing the simulator window preserves native/enlarged pixel scale; only the explicit Fit mode changes zoom with the available space. Application dimensions remain unchanged.
 
 Views and Buttons support static rounded corners, borders, colors, and padding. Text and Buttons support alignment and inherited font settings. Rounded backgrounds do not imply arbitrary curved child clipping. Text is rasterized by LVGL Tiny TTF with bundled DejaVu Sans and Montserrat Bold fonts. The desktop and firmware use the same font data; metrics can differ from the archived Cairo/Pango and Tk renderers.
 
