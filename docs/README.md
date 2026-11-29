@@ -28,6 +28,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Filesystem and board drives](filesystem-guide.md) | Promise-based file operations, flash/SD/eMMC descriptions, confined simulator volumes, bounds and explicit formatting |
 | [UVM21 storage metadata](spec/package-v21.md) | Serialized drive descriptions, native handles, validation and backward compatibility |
 | [Firmware feature selection](firmware-features.md) | How GUI and networking dependencies are included or omitted from compiled firmware |
+| [Firmware size investigation](firmware-size-audit.md) | Measured retained drivers/fonts/runtime code, current omissions, and the plan for finer capability selection |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
 | [Writing source libraries](libraries-guide.md) | Runtime objects/arrays, generic functions, source module initialization, standard library subset, and memory policy |
 | [Collections, control flow, and request parsing](collections-guide.md) | Switch, for-of/for-in, bounded Map/Set, built-in iterators, and recoverable JSON input |
