@@ -15,6 +15,8 @@ pub enum Type {
     Boolean,
     String,
     Buffer,
+    /// Owned async capabilities only; excluded from external C ABI v1.
+    Handle,
 }
 
 #[repr(C)]
@@ -231,7 +233,10 @@ pub(super) enum Import {
     WatchdogStart,
     WatchdogFeed,
     WatchdogStop,
+    ResourceInfo,
+    ResourceRead,
     External(&'static Binding),
+    Async(&'static super::native_async::Binding),
 }
 
 impl PartialEq for Import {
@@ -253,7 +258,10 @@ impl Import {
             Self::WatchdogStart => "uvm.watchdog.start",
             Self::WatchdogFeed => "uvm.watchdog.feed",
             Self::WatchdogStop => "uvm.watchdog.stop",
+            Self::ResourceInfo => "uvm.resource.info",
+            Self::ResourceRead => "uvm.resource.read",
             Self::External(binding) => binding.name,
+            Self::Async(binding) => binding.name,
         }
     }
     pub fn arity(self) -> usize {
@@ -264,12 +272,16 @@ impl Import {
             Self::GpioWrite => 2,
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
+            Self::ResourceInfo => 1,
+            Self::ResourceRead => 3,
             Self::External(binding) => binding.parameters.len(),
+            Self::Async(binding) => binding.parameters.len(),
         }
     }
     pub fn version(self) -> u16 {
         match self {
             Self::External(binding) => binding.version,
+            Self::Async(binding) => binding.version,
             _ => 1,
         }
     }
@@ -279,6 +291,10 @@ impl Import {
                 "{}:{}:{}:{:?}:{:?}",
                 binding.name, binding.version, binding.library, binding.parameters, binding.result
             ),
+            Self::Async(binding) => format!(
+                "async:{}:{}:{:?}:{:?}",
+                binding.name, binding.version, binding.parameters, binding.result
+            ),
             _ => format!("{}:{}:{}", self.name(), self.version(), self.arity()),
         }
     }
@@ -287,9 +303,30 @@ impl Import {
 pub(super) fn read_imports(
     reader: &mut Reader<'_>,
     registry: &'static [Binding],
+    async_registry: &'static [super::native_async::Binding],
 ) -> Result<Vec<Import>> {
-    if registry.len() > 256 {
+    if registry.len() + async_registry.len() > 256 {
         return Err("native registry exceeds 256 bindings".into());
+    }
+    for (index, binding) in async_registry.iter().enumerate() {
+        if binding.name.is_empty()
+            || binding.name.len() > 128
+            || binding.parameters.len() > 32
+            || binding.parameters.contains(&Type::Void)
+            || binding.version == 0
+            || binding.name.starts_with("uvm.")
+            || super::network::BINDINGS
+                .iter()
+                .any(|item| item.name == binding.name)
+            || registry
+                .iter()
+                .any(|item| item.name == binding.name && item.version == binding.version)
+            || async_registry[..index]
+                .iter()
+                .any(|item| item.name == binding.name && item.version == binding.version)
+        {
+            return Err("invalid or duplicate async native registry descriptor".into());
+        }
     }
     for (index, binding) in registry.iter().enumerate() {
         if binding.name.is_empty()
@@ -298,8 +335,13 @@ pub(super) fn read_imports(
             || binding.library.len() > 128
             || binding.parameters.len() > 32
             || binding.parameters.contains(&Type::Void)
+            || binding.parameters.contains(&Type::Handle)
+            || binding.result == Type::Handle
             || binding.version == 0
             || binding.name.starts_with("uvm.")
+            || super::network::BINDINGS
+                .iter()
+                .any(|item| item.name == binding.name)
             || registry[..index]
                 .iter()
                 .any(|item| item.name == binding.name && item.version == binding.version)
@@ -330,6 +372,8 @@ pub(super) fn read_imports(
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
             ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
+            ("uvm.resource.info", 1) => Import::ResourceInfo,
+            ("uvm.resource.read", 1) => Import::ResourceRead,
             _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
                 Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
             }
@@ -341,7 +385,14 @@ pub(super) fn read_imports(
                 .find(|binding| binding.name == name && usize::from(binding.version) == version)
             {
                 Some(binding) => Import::External(binding),
-                None => return Err("unsupported native import name or version".into()),
+                None => match async_registry
+                    .iter()
+                    .chain(super::network::BINDINGS.iter())
+                    .find(|binding| binding.name == name && usize::from(binding.version) == version)
+                {
+                    Some(binding) => Import::Async(binding),
+                    None => return Err("unsupported native import name or version".into()),
+                },
             },
         };
         if imports.contains(&import) {
@@ -384,6 +435,7 @@ pub(super) fn invoke(
     import: Import,
     arguments: &[&Value],
     native: &mut NativeState,
+    assets: &super::assets::Assets,
 ) -> Result<Value> {
     if arguments.len() != import.arity() {
         return Err("native call argument count mismatch".into());
@@ -391,7 +443,32 @@ pub(super) fn invoke(
     if let Import::External(binding) = import {
         return external(binding, arguments, &mut native.external_states);
     }
+    if let Import::Async(binding) = import {
+        return super::native_async::start(binding, arguments, native);
+    }
     match import {
+        Import::ResourceInfo => {
+            let Value::String(route) = arguments[0] else {
+                return Err("resource route must be a string".into());
+            };
+            return Ok(Value::String(assets.resource_info(route)));
+        }
+        Import::ResourceRead => {
+            let mut values = [0usize; 3];
+            for (index, argument) in arguments.iter().enumerate() {
+                let value = argument.number()?;
+                if !value.is_finite()
+                    || value.fract() != 0.0
+                    || !(0.0..=67108864.0).contains(&value)
+                {
+                    return Err("invalid resource read argument".into());
+                }
+                values[index] = value as usize;
+            }
+            return Ok(Value::Buffer(Rc::from(
+                assets.read_resource(values[0], values[1], values[2])?,
+            )));
+        }
         Import::Peripheral(op) => return super::peripherals::invoke(op, arguments, native),
         Import::Io(op) => return super::io::invoke(op, arguments, native),
         Import::SchedulerYield => return native.scheduler_yield(),

@@ -38,7 +38,7 @@ export class ClassLanguage {
 					this.record(node);
 					const capture = child => {
 						if (ts.isIdentifier(child)) {
-							const symbol = this.compiler.checker.getSymbolAtLocation(child), declaration = symbol?.valueDeclaration;
+							const symbol = this.compiler.resolveSymbol(child), declaration = symbol?.valueDeclaration;
 							if (declaration && !inside(declaration, node) && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)))
 								this.compiler.asyncLanguage.captured.add(symbol);
 						}
@@ -99,6 +99,7 @@ export class ClassLanguage {
 	}
 	captures(fn, node, record) {
 		const result = new Map();
+		const visitedFunctions=new Set();
 		if (record) {
 			const local = fn.localSymbol(record.token);
 			if (!local) fn.fail(node, 'Class environment is unavailable in this scope');
@@ -109,12 +110,18 @@ export class ClassLanguage {
 				const info = this.privateInfo(child), local = info && fn.localSymbol(info.record.token);
 				if (local) result.set(info.record.token, local);
 			}
-			if (ts.isIdentifier(child)) {
-				const symbol = this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(child));
-				const declaration = symbol?.valueDeclaration;
+			if (ts.isIdentifier(child)||ts.isPropertyAccessExpression(child)) {
+				const valueSymbol=this.compiler.asyncLanguage.valueSymbol(child),symbol = valueSymbol??this.compiler.resolveSymbol(child);
+				const declaration = valueSymbol?this.compiler.graph.functionDeclaration(child):symbol?.valueDeclaration;
 				if (declaration && !inside(declaration, node)) {
 					const local = fn.localSymbol(symbol) ?? this.compiler.asyncLanguage.startup?.localSymbol(symbol);
-					if (local) result.set(symbol, local);
+					if (local&&(!ts.isFunctionDeclaration(declaration)||valueSymbol)) result.set(symbol, local);
+				}
+				// Direct imported helpers can themselves capture module variables or
+				// classes. A method needs those cells when it creates the helper's
+				// closure, just as an ordinary nested function does.
+				if(declaration&&ts.isFunctionDeclaration(declaration)&&this.compiler.graph.functions.has(declaration)&&!visitedFunctions.has(declaration)) {
+					visitedFunctions.add(declaration);for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);visit(declaration.body);
 				}
 			}
 			ts.forEachChild(child, visit);

@@ -2,7 +2,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use uvm_aot::{emit_host_with_registry, emit_llvm, emit_registration, ir::Program};
+use uvm_aot::{
+    emit_host_with_registries, emit_llvm, emit_registration_with_registries, ir::Program,
+};
 use uvm_runtime::{Package, MAX_PACKAGE_BYTES};
 mod registry;
 
@@ -15,6 +17,8 @@ struct Options {
     registration: Option<PathBuf>,
     native_registry: Option<PathBuf>,
     native_module: Option<PathBuf>,
+    async_native_registry: Option<PathBuf>,
+    async_native_module: Option<PathBuf>,
     describe: bool,
 }
 
@@ -47,7 +51,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -73,6 +77,8 @@ fn parse() -> Result<Option<Options>, String> {
     let mut registration = None;
     let mut native_registry = None;
     let mut native_module = None;
+    let mut async_native_registry = None;
+    let mut async_native_module = None;
     let mut describe = false;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
@@ -88,6 +94,8 @@ fn parse() -> Result<Option<Options>, String> {
             "--emit-registration",
             "--native-registry",
             "--native-module",
+            "--async-native-registry",
+            "--async-native-module",
         ]
         .contains(&option)
         {
@@ -111,6 +119,12 @@ fn parse() -> Result<Option<Options>, String> {
             }
             "--native-module" if native_module.is_none() => {
                 native_module = Some(PathBuf::from(value))
+            }
+            "--async-native-registry" if async_native_registry.is_none() => {
+                async_native_registry = Some(PathBuf::from(value))
+            }
+            "--async-native-module" if async_native_module.is_none() => {
+                async_native_module = Some(PathBuf::from(value))
             }
             "--target-triple" if triple.is_none() => {
                 triple = Some(
@@ -138,11 +152,27 @@ fn parse() -> Result<Option<Options>, String> {
         .map(fs::canonicalize)
         .transpose()
         .map_err(|error| error.to_string())?;
+    let async_native_registry = async_native_registry
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let async_native_module = async_native_module
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     if native_registry.is_some()
         && (host.is_some() || registration.is_some())
         && native_module.is_none()
     {
         return Err("native registry host/registration output requires --native-module".into());
+    }
+    if async_native_registry.is_some()
+        && (host.is_some() || registration.is_some())
+        && async_native_module.is_none()
+    {
+        return Err(
+            "async native registry host/registration output requires --async-native-module".into(),
+        );
     }
     if host_module.is_some() && host.is_none() {
         return Err("--host-module requires --emit-host".into());
@@ -161,6 +191,8 @@ fn parse() -> Result<Option<Options>, String> {
         Some(host_module.as_path()),
         native_registry.as_deref(),
         native_module.as_deref(),
+        async_native_registry.as_deref(),
+        async_native_module.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -188,6 +220,8 @@ fn parse() -> Result<Option<Options>, String> {
         registration,
         native_registry,
         native_module,
+        async_native_registry,
+        async_native_module,
         describe,
         triple: match triple {
             Some(triple) => triple,
@@ -262,7 +296,9 @@ fn run() -> Result<(), String> {
         return Err("package must be a regular file no larger than 8 MiB".into());
     }
     let bindings = registry::load(options.native_registry.as_deref())?;
-    let package = Package::from_reader_with_registry(BufReader::new(file), bindings)?;
+    let async_bindings = registry::load_async(options.async_native_registry.as_deref())?;
+    let package =
+        Package::from_reader_with_registries(BufReader::new(file), bindings, async_bindings)?;
     if options.describe {
         println!("{}", package.description_json());
     }
@@ -275,11 +311,12 @@ fn run() -> Result<(), String> {
         .host
         .as_ref()
         .map(|_| {
-            emit_host_with_registry(
+            emit_host_with_registries(
                 &program,
                 &options.input,
                 &options.host_module,
                 options.native_module.as_deref(),
+                options.async_native_module.as_deref(),
             )
         })
         .transpose()?;
@@ -292,7 +329,12 @@ fn run() -> Result<(), String> {
     if let Some(path) = &options.registration {
         write_output(
             path,
-            &emit_registration(&program, &options.input, options.native_module.as_deref())?,
+            &emit_registration_with_registries(
+                &program,
+                &options.input,
+                options.native_module.as_deref(),
+                options.async_native_module.as_deref(),
+            )?,
         )?;
     }
     if !options.describe {

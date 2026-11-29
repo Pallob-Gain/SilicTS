@@ -43,8 +43,9 @@ Evidence: [module guide](modules-guide.md), [async guide](async-guide.md), [loop
 | Default, optional, rest, or destructured parameters | Partial | Supported binding patterns and array rest; object rest remains unsupported. See [source-library tests](../tests/library.test.mjs). |
 | `if` / `else`, conditional expressions (`condition ? a : b`) | Implemented | JavaScript truthiness, including objects and empty/non-empty strings. |
 | Classic `for` and `while` | Implemented | Unlabelled `break`/`continue`, lexical loop variables, and applicable `finally` cleanup. There is no default instruction cap; explicit budgets remain available. |
-| `switch` and `do...while` | Not implemented | No lowering for these statements. |
-| `for...of`, `for...in`, iterators | Not implemented | Includes async iteration. Use indexed loops with supported binary collections. |
+| `switch` | Implemented | Strict matching, case-expression order, fallthrough, default, break, outer-loop continue, and finally unwinding; interpreter and LLVM AOT. |
+| `do...while` | Not implemented | Use `while` or `for` for now. |
+| `for...of`, `for...in`, built-in iterators | Partial | Arrays, strings by Unicode code point, numeric typed arrays, Buffer, Map/Set and their iterators; prototype-aware enumerable string keys for `for...in`. Fresh per-iteration lexical bindings and `await` inside the body. No `for await...of`, custom Symbol iterators, generators, or iterator helpers. See [collections](collections-guide.md). |
 | Labels and labelled `break`/`continue` | Not implemented | Unlabelled loop exits work. |
 | Generators and `yield` | Not implemented | `scheduler.yield()` is a separate SDK operation, not generator syntax. |
 
@@ -64,10 +65,12 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 | Optional chaining | Partial | Supported object property/index/call chains skip unevaluated keys/arguments. Opaque hardware native calls retain stricter direct-call rules. |
 | Runtime `typeof` and `instanceof` | Partial | Supported values and user classes; Error/AggregateError checks. No custom Symbol.hasInstance or arbitrary host constructors. |
 | Static configuration objects and function tables | Implemented | Build-time resource configuration and supported function lookup. |
-| Runtime objects and ordinary arrays/tuples | Partial | Mutable records, keys/prototypes, methods/accessors, indexed arrays, sparse slots, common edits/searches, and map/filter/reduce/forEach/some/every/find/findIndex. No complete reflection, sorting, iterators, or arbitrary named array properties. See [library guide](libraries-guide.md). |
-| `Map`, `Set`, `Symbol`, `BigInt`, `RegExp` | Not implemented | These runtime values and their general APIs are unavailable. |
+| Runtime objects and ordinary arrays/tuples | Partial | Mutable records, keys/prototypes, methods/accessors, indexed arrays, sparse slots, common edits/searches, map/filter/reduce/forEach/some/every/find/findIndex, and built-in iteration. No complete reflection, sorting, or arbitrary named array properties. See [library guide](libraries-guide.md). |
+| `Map`, `Set` | Partial | Constructors from supported built-in iterables, core lookup/mutation methods, size, forEach, keys/values/entries/next, insertion order, identity keys, and live iteration. Bounded linear lookup; no weak collections, subclassing, custom iterables, or set-algebra extensions. See [collections](collections-guide.md). |
+| `Symbol`, `BigInt`, `RegExp` | Not implemented | These runtime values and their general APIs are unavailable. |
 | `Math`, `JSON`, and string APIs | Partial | Core arithmetic/conversion, UTF-16 string indexing and common methods, plain-data JSON parse/stringify. No JSON callbacks/custom serialization, regex string overloads, or complete standard library. See [exact API list](libraries-guide.md#standard-library-subset). |
-| Spread syntax | Partial | Ordinary object/array literals and source-function calls; no JSX spread props or general iterator-based spreading. |
+| Recoverable JSON input parsing | Implemented | `tryParse` from `@silicts/json` returns a result for malformed or oversized input; bounded source module, null-prototype objects, no revivers. Built-in `JSON.parse` retains its fatal-trap policy. See [request parsing](collections-guide.md#recoverable-json-input). |
+| Spread syntax | Partial | Ordinary object literals; array literals/source calls accept supported built-in iterables, including strings by code point and Map/Set iterators. No JSX spread props or custom Symbol iterator protocols. |
 
 ## Modules and ecosystem
 
@@ -94,6 +97,7 @@ Evidence: [async guide](async-guide.md), [async tests](../tests/async.test.mjs),
 | Promise executors, `Promise.resolve`, `Promise.reject` | Implemented | Supported settlement and awaiting; bounded tasks and Promise jobs. |
 | Promise `.then`, `.catch`, `.finally` | Implemented | Queued reactions, Promise result adoption, explicit throw propagation, and finalizer settlement; shared interpreter/AOT scheduler. |
 | Promise combinators | Partial | `all`, `race`, `allSettled`, `any` on ordinary arrays; `any` exposes AggregateError name/message/errors. Arbitrary iterables and thenable objects are unsupported. |
+| Async native completion bridge | Implemented | Separate trusted registry, copied arguments, bounded owned completion queue, owner-thread Promise settlement, host cancellation, and stale-event rejection. UVM15 adds opaque dynamic capabilities used by networking. No implicit application thread creation. See [native async guide](native-async-guide.md). |
 | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | Implemented | Function callback plus optional delay; capture arguments in a closure. Overdue intervals coalesce. |
 | Timer string handlers and extra callback arguments | Not implemented | For example, `setTimeout(fn, delay, arg)`. |
 | Date timestamps, ISO strings, UTC operations | Partial | `Date.now`, `parse`, `UTC`, supported constructors, timestamp/ISO methods, and UTC getters. See the guide for exact accepted forms. |
@@ -109,7 +113,8 @@ Evidence: [buffer guide and exact API list](buffer-guide.md), [buffer tests](../
 | Fixed `ArrayBuffer`, nine numeric typed arrays, `DataView` | Partial | Constructors, indexing, shared views, copying, and documented methods. Not the entire ECMAScript API. |
 | Mutable `Buffer` | Partial | Allocation, text encodings, numeric fields, copying, comparison, and documented edits. Not the complete Node Buffer API. |
 | Numeric array literals for supported binary constructors/helpers | Implemented | Static binary-constructor inputs; ordinary runtime arrays are also supported separately. Dynamic array-to-binary conversion remains restricted. |
-| Typed-array iterators, callback methods, sorting | Not implemented | Includes `map`, `filter`, `reduce`, `sort`, and mapping callbacks to `from`. |
+| Typed-array iteration | Implemented | Numeric views and Buffer support `for...of`, keys/values/entries and iterator next. DataView and raw ArrayBuffer are not iterable. |
+| Typed-array callback methods and sorting | Not implemented | Includes `map`, `filter`, `reduce`, `sort`, and mapping callbacks to `from`. |
 | Shared/resizable/detached storage and BigInt views | Not implemented | No `SharedArrayBuffer`, Atomics-based shared memory, or BigInt typed arrays. |
 | Unsafe allocation, pooling, arbitrary ArrayLike inputs | Not implemented | No buffer subclasses or general collection coercions. |
 
@@ -128,6 +133,8 @@ Evidence: [error guide](error-handling.md), [component composition](modules-guid
 | Dynamic JSX trees and list/conditional widget generation | Not implemented | `visible` can show/hide retained pages; it does not create or remove widgets. |
 | Component children/slots and arbitrary props | Not implemented | No spread/destructured props, arbitrary object/function props, recursive composition, or async render functions. |
 | General React compatibility | Not implemented | TSX is SilicTS's compile-time UI language, not a React runtime. |
+| Server-side HTML rendering from JSX | Partial | Marked JSX/TSX compiles to request-time streaming functions for interpreter/LLVM/ESP32. Escaped HTML, synchronous components, fragments, bounded props and lazy lists; no hydration, async components, raw HTML, or general React compatibility. See [SSR guide](ssr-guide.md). |
+| Browser state and API updates | Partial | The Wi-Fi dashboard serves a deferred browser script that updates GPIO and metrics through JSON APIs, with pending/error state and bounded polling. Initial HTML remains SSR and ordinary forms remain a fallback. No generic browser component runtime or hydration API. |
 | Objects/buffers/handles in scalar `state(...)` | Not implemented | Keep supported non-scalar values in locals/closures where allowed; use scalar state to drive UI bindings. |
 
 ## Platform status, separate from language compatibility
@@ -141,9 +148,17 @@ Implementation status does not establish physical board performance or electrica
 | ESP32-S3 reference firmware and upload tooling | Implemented | Experimental reference profile, firmware artifacts, and explicit upload; [firmware guide](firmware-guide.md). Hardware validation is a separate step. |
 | GPIO, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT | Partial | Documented bounded APIs; GPIO callbacks are synchronous. See [GPIO workbench](gpios-guide.md). |
 | UART and desktop serial transports | Partial | `onData` buffers, transmit APIs, POSIX PTYs, explicit Windows COM pairs; Windows COM creation needs a compatible provider. See [serial guide](serial-guide.md). |
+| Application Wi-Fi control | Partial | ESP-IDF AP/station startup/stop, bounded connection attempts, interface snapshots and queued state events. Desktop explicitly simulates Wi-Fi. Scanning/provisioning/reconnect policies remain later. Firmware links; physical radio validation is separate. See [networking](networking-guide.md). |
+| Application TCP sockets | Partial | Real desktop/ESP32 IPv4 listen/connect/accept, bounded byte reads/writes, timeouts and close/reset cleanup through opaque handles. No TLS, IPv6, UDP, or portable general DNS API. Interpreter/actual LLVM loopback tests pass. See [networking](networking-guide.md). |
+| Application HTTP servers and routing | Partial | Bounded HTTP/1.1 server, requests, streamed responses, literal/named routes, middleware, JSON/forms, HEAD, 404/405 and recovery. [Wi-Fi dashboard](../examples/wifi-server/README.md) demonstrates SSR and GPIO POST control. No HTTP client, multipart, TLS, or full Express compatibility. |
+| Application WebSocket connections | Not implemented | Queued networking work: upgrade handling, bounded messages/frames, connection events, ping/pong, and close. See the [roadmap](networking-and-ssr-plan.md#next-networking-work). |
+| TLS / HTTPS / secure WebSockets | Not implemented | Queued networking work: encrypted connections, certificate configuration/validation, and HTTP/WebSocket integration. See the [roadmap](networking-and-ssr-plan.md#next-networking-work). |
+| Application UDP sockets | Not implemented | Queued networking work: datagram send/receive, peer addresses, bounded buffers, and lifecycle cleanup. See the [roadmap](networking-and-ssr-plan.md#next-networking-work). |
+| Application threads and shared managed memory | Not implemented | Separate worker/ownership model deferred. Async native tasks do not create application threads. `examples/thread` remains a draft excluded from active type-checking. |
 | SPI/I2C application transfers | Implemented | Bounded SPI transfer and I2C write/read/writeRead with reusable opaque handles, native ESP-IDF adapters, and queued simulation replies. Physical wiring/timing remains separately validated; see [bus guide](bus-libraries-guide.md). |
 | Dynamic hardware resource creation | Not implemented | Configure resources in the entry; pass existing supported GPIO/bus/UART handles to source libraries. |
 | Embedded/external assets with lazy loading | Partial | Supported PNG input, compiled pixels, and bounded caching; SVG/JPEG, fonts, audio, and general application file APIs are unavailable. See [asset guide](assets-guide.md). |
+| Raw web assets and flash-backed HTTP streaming | Implemented | UVM15 preserves original public-file bytes in embedded/external storage; validates metadata/integrity, streams bounded 4 KiB ranges, and packs/copies declared sidecars for firmware/AOT. Whole resource sets are not preloaded. See [UVM15](spec/package-v15.md). |
 | Cooperative yielding and watchdog control | Implemented | `scheduler.yield()` and documented watchdog ownership; [system guide](system-guide.md). |
 
 ## Runtime bounds and behavior differences

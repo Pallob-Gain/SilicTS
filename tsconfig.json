@@ -1,24 +1,44 @@
 {
 	"compilerOptions": {
 		"strict": true,
+		"allowJs": true,
+		"checkJs": true,
 		"noEmit": true,
 		"target": "ES2022",
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
 		"moduleDetection": "force",
 		"paths": {
+			"@silicts/resources": ["./sdk/resources/index.ts"],
+			"@uvm/resources": ["./sdk/resources/index.ts"],
+			"@silicts/net": ["./sdk/net/index.ts"],
+			"@silicts/wifi": ["./sdk/wifi/index.ts"],
+			"@silicts/tcp": ["./sdk/tcp/index.ts"],
+			"@silicts/http": ["./sdk/http/index.ts"],
+			"@silicts/web": ["./sdk/web/index.ts"],
+			"@silicts/ssr": ["./sdk/ssr/index.ts"],
+			"@silicts/ssr/jsx-runtime": ["./sdk/ssr/jsx-runtime.d.ts"],
+			"@uvm/net": ["./sdk/net/index.ts"],
+			"@uvm/wifi": ["./sdk/wifi/index.ts"],
+			"@uvm/tcp": ["./sdk/tcp/index.ts"],
+			"@uvm/http": ["./sdk/http/index.ts"],
+			"@uvm/web": ["./sdk/web/index.ts"],
+			"@uvm/ssr": ["./sdk/ssr/index.ts"],
+			"@uvm/ssr/jsx-runtime": ["./sdk/ssr/jsx-runtime.d.ts"],
 			"@silicts/hardware": ["./sdk/hardware/index.ts"],
 			"@silicts/display": ["./sdk/display/index.ts"],
 			"@silicts/system": ["./sdk/system/index.ts"],
+			"@silicts/json": ["./sdk/json/index.ts"],
 			"@uvm/hardware": ["./sdk/hardware/index.ts"],
 			"@uvm/display": ["./sdk/display/index.ts"],
-			"@uvm/system": ["./sdk/system/index.ts"]
+			"@uvm/system": ["./sdk/system/index.ts"],
+			"@uvm/json": ["./sdk/json/index.ts"]
 		},
 		"jsx": "preserve",
 		"types": [],
 		"lib": ["ES2022"],
 		"skipLibCheck": false
 	},
-	"include": ["sdk/**/*.ts", "hardware/**/*.ts", "examples/**/*.ts", "examples/**/*.tsx"],
-	"exclude": ["reference", "node_modules", "out", "target", "examples/native-library", "examples/tft-espi"]
+	"include": ["sdk/**/*.ts", "hardware/**/*.ts", "examples/**/*.ts", "examples/**/*.tsx", "examples/**/*.jsx"],
+	"exclude": ["reference", "node_modules", "out", "target", "examples/native-library", "examples/tft-espi", "examples/thread"]
 }

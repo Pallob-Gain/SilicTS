@@ -1,0 +1,32 @@
+// SilicTS bounded reference flash layouts. Project license not selected.
+const layouts = Object.freeze({
+	'reference-3m': Object.freeze({ name: 'reference-3m', applicationOffset: 0x10000, applicationBytes: 0x300000, assetsOffset: 0x310000, assetsBytes: 0x4f0000 }),
+	'network-4m': Object.freeze({ name: 'network-4m', applicationOffset: 0x10000, applicationBytes: 0x400000, assetsOffset: 0x410000, assetsBytes: 0x3f0000 }),
+});
+export function firmwareFlashLayout(name = 'reference-3m') {
+	if (typeof name !== 'string' || !Object.hasOwn(layouts, name)) throw new Error(`Unknown reference firmware flash layout: ${name}`);
+	return layouts[name];
+}
+
+export function validateFirmwarePartitionLayout(bytes, name) {
+	const layout = firmwareFlashLayout(name);
+	const expected = new Map([
+		['nvs', [1, 2, 0x9000, 0x6000]], ['phy_init', [1, 1, 0xf000, 0x1000]],
+		['factory', [0, 0, layout.applicationOffset, layout.applicationBytes]],
+		['uvm_assets', [1, 0x40, layout.assetsOffset, layout.assetsBytes]],
+	]);
+	const seen = new Set();
+	for (let offset = 0; offset + 32 <= bytes.length; offset += 32) {
+		const magic = bytes.readUInt16LE(offset);
+		if (magic === 0xffff || magic === 0xebeb) break;
+		if (magic !== 0x50aa) throw new Error('Invalid firmware partition table entry');
+		const label = bytes.subarray(offset + 12, offset + 28).toString('ascii').split('\0')[0];
+		const specification = expected.get(label);
+		const actual = [bytes[offset + 2], bytes[offset + 3], bytes.readUInt32LE(offset + 4), bytes.readUInt32LE(offset + 8)];
+		if (!specification || seen.has(label) || specification.some((value, index) => value !== actual[index]) || bytes.readUInt32LE(offset + 28) !== 0) {
+			throw new Error(`Firmware partition table disagrees with ${layout.name} layout: ${label}`);
+		}
+		seen.add(label);
+	}
+	if (seen.size !== expected.size) throw new Error(`Firmware partition table is incomplete for ${layout.name}`);
+}

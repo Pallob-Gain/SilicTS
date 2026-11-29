@@ -7,15 +7,10 @@ import { spawnSync } from 'node:child_process';
 import { ensureEspTools } from './setup-esp.mjs';
 import { verifyFirmware } from './verify-firmware.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
+import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FLASH_BYTES = 8 * 1024 * 1024;
-const layouts = new Map([
-	[0, { name: 'bootloader', limit: 0x8000 }],
-	[0x8000, { name: 'partition table', limit: 0x1000 }],
-	[0x10000, { name: 'application', limit: 0x300000 }],
-	[0x310000, { name: 'assets', limit: 0x4f0000 }],
-]);
 
 export function parseUpload(args, cwd = process.cwd()) {
 	const options = { directory: resolve(cwd, 'out/firmware-device'), baud: 460800, dryRun: false };
@@ -64,6 +59,13 @@ export async function prepareFlashSegments(directory) {
 	directory = resolve(directory);
 	const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
 	if (manifest.format !== 'uvm-firmware-v1' || manifest.target !== 'uvm-esp32s3-reference' || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires a reference ESP32-S3 firmware manifest');
+	const reference = firmwareFlashLayout(manifest.flashLayout);
+	const layouts = new Map([
+		[0, { name: 'bootloader', limit: 0x8000 }],
+		[0x8000, { name: 'partition table', limit: 0x1000 }],
+		[reference.applicationOffset, { name: 'application', limit: reference.applicationBytes }],
+		[reference.assetsOffset, { name: 'assets', limit: reference.assetsBytes }],
+	]);
 	if (manifest.flashFiles.length < 3 || manifest.flashFiles.length > 4) throw new Error('Invalid reference flash segment count');
 	const merged = await regularFile(directory, join(directory, 'firmware-merged.bin'), FLASH_BYTES);
 	const segments = [], seen = new Set();
@@ -74,12 +76,13 @@ export async function prepareFlashSegments(directory) {
 		seen.add(offset);
 		const file = resolve(directory, entry.file);
 		const bytes = await regularFile(directory, file, layout.limit);
+		if (offset === 0x8000 && manifest.flashLayout !== undefined) validateFirmwarePartitionLayout(bytes, reference.name);
 		if (offset + bytes.length > FLASH_BYTES || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${layout.name} differs from the verified merged image; regenerate this firmware build before uploading`);
 		segments.push({ offset, file, bytes: bytes.length, name: layout.name });
 	}
 	for (const offset of [0, 0x8000, 0x10000]) if (!seen.has(offset)) throw new Error('Bootloader, partition table and application are required');
-	if (Boolean(manifest.externalAssetBytes) !== seen.has(0x310000)) throw new Error('External asset manifest and flash segments disagree');
-	const assets = segments.find(segment => segment.offset === 0x310000);
+	if (Boolean(manifest.externalAssetBytes) !== seen.has(reference.assetsOffset)) throw new Error('External asset manifest and flash segments disagree');
+	const assets = segments.find(segment => segment.offset === reference.assetsOffset);
 	if (assets && assets.bytes !== manifest.externalAssetBytes) throw new Error('External asset flash length disagrees with manifest');
 	return segments.sort((a, b) => a.offset - b.offset);
 }

@@ -26,7 +26,7 @@ export class BindingRegistry {
 			const declaration = source?.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === descriptor.type);
 			if (!declaration) return {};
 			const type = checker.getTypeAtLocation(declaration);
-			return { type: type.getSymbol(), member: type.getProperty(descriptor.member) };
+			return { type: type.getSymbol(), member: descriptor.member ? type.getProperty(descriptor.member) : undefined };
 		};
 		for (const binding of natives) {
 			if (binding.options && (!Array.isArray(binding.options) || binding.options.length !== binding.parameters.length ||
@@ -35,6 +35,13 @@ export class BindingRegistry {
 			this.nativeSources.add(path.resolve(binding.source));
 			const symbol = exported(binding);
 			if (symbol) this.natives.set(symbol, binding);
+			for (const descriptor of binding.handles ?? []) {
+				const found = member(descriptor);
+				if (!found.type) continue;
+				const existing = this.nativeTypes.get(found.type);
+				if (!descriptor.kind || (existing && existing !== descriptor.kind)) throw new Error('Conflicting native handle type declaration');
+				this.nativeTypes.set(found.type, descriptor.kind);
+			}
 			for (const descriptor of binding.methods ?? []) {
 				const found = member(descriptor);
 				if (found.type) {

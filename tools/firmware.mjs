@@ -9,6 +9,8 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
+import { firmwareFlashLayout } from './firmware-layout.mjs';
+import { mergeFirmwareSdkconfig } from './firmware-config.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const target='uvm-esp32s3-reference';
@@ -36,16 +38,18 @@ export function parseFirmware(args) {
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
 	return options;
 }
-async function packAssets(input,assets,directory) {
+export async function packFirmwareAssets(input,assets,directory,flashLayout='reference-3m') {
+	const layout=firmwareFlashLayout(flashLayout);
 	const chunks=[],entries=[];let size=0;
 	const source=await realpath(dirname(input));
 	for(const asset of assets.filter(asset=>asset.storage==='external')) {
-		if(!/^assets\/[A-Za-z0-9._-]+$/.test(asset.path))throw new Error('Invalid external asset path');
+		if(!/^assets\/[a-f0-9]{64}\.(?:rgba8|bin)$/.test(asset.path))throw new Error('Invalid external asset path');
 		const file=join(source,asset.path),info=await lstat(file),actual=await realpath(file);
 		if(!info.isFile()||info.isSymbolicLink()||!actual.startsWith(source+sep)||info.size!==asset.byteLength||info.size>4*1024*1024)throw new Error(`Invalid firmware asset ${asset.path}`);
-		const bytes=await readFile(file);if(crc32(bytes)!==asset.crc32)throw new Error(`Asset checksum mismatch: ${asset.path}`);
+		const bytes=await readFile(file);if(crc32(bytes)!==(asset.crc32??asset.checksum))throw new Error(`Asset checksum mismatch: ${asset.path}`);
+		if(entries.some(([path])=>path===asset.path))continue;
 		const pad=(4-size%4)%4;if(pad){chunks.push(Buffer.alloc(pad,0xff));size+=pad;}
-		if(size+bytes.length>0x4f0000)throw new Error('External assets exceed the reference flash asset partition');
+		if(size+bytes.length>layout.assetsBytes)throw new Error(`External assets exceed the ${layout.name} flash asset partition`);
 		entries.push([asset.path,size,bytes.length]);chunks.push(bytes);size+=bytes.length;
 	}
 	await writeFile(join(directory,'assets.bin'),Buffer.concat(chunks));
@@ -69,12 +73,13 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object) {
+async function generateProject(directory,tools,native,rustLibrary,object,network=false) {
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
+	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(native.needsArduino) {
 		const kconfig=await readFile(join(tools.arduino,'Kconfig.projbuild'),'utf8');
 		const available=[...kconfig.matchAll(/^config ARDUINO_SELECTIVE_(\w+)$/gm)].map(match=>match[1]).filter(name=>name!=='COMPILATION');
@@ -83,14 +88,17 @@ async function generateProject(directory,tools,native,rustLibrary,object) {
 		defaults+='\nCONFIG_ARDUINO_SELECTIVE_COMPILATION=y\n'+available.map(name=>`CONFIG_ARDUINO_SELECTIVE_${name}=${selected.has(name)?'y':'n'}`).join('\n')+'\n';
 	}
 	await writeFile(join(project,'sdkconfig.defaults'),defaults);
-	await copyFile(join(root,'platforms/esp32s3/partitions.csv'),join(project,'partitions.csv'));
+	await copyFile(join(root,network?'platforms/esp32s3/partitions-network.csv':'platforms/esp32s3/partitions.csv'),join(project,'partitions.csv'));
 	const extra=native.needsArduino?`set(EXTRA_COMPONENT_DIRS ${quote(tools.arduino)})\n`:'';
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n`);
 	const lvgl=join(root,'.cache/vendor/lvgl');if(!existsSync(join(lvgl,'lvgl.h')))run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
 	const sources=[join(root,'platforms/esp32s3/main/uvm_platform.c'),join(root,'platforms/esp32s3/main/uvm_peripherals.c'),join(root,'platforms/esp32s3/main/uvm_watchdog.c'),join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')),...native.sources];
 	if(native.needsArduino)sources.push(join(root,'platforms/esp32s3/main/arduino_init.cpp'));
+	if(network)sources.push(...['uvm_network.c','uvm_network_http.c','uvm_network_request.c'].map(file=>join(root,'platforms/esp32s3/main',file)));
 	const includes=[join(root,'platforms/esp32s3/main'),join(root,'platforms/lvgl/native'),lvgl,...native.includeDirectories];
-	const arduino=native.needsArduino?'arduino-esp32 esp_netif':'';
+	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
+	if(network)includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
+	const arduino=(native.needsArduino?'arduino-esp32 esp_netif ':'')+(network?'esp_wifi esp_netif esp_event nvs_flash esp_http_server http_parser lwip json':'');
 	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES driver esp_adc esp_driver_i2c esp_driver_ledc esp_driver_mcpwm esp_driver_pcnt esp_driver_rmt esp_lcd esp_partition esp_timer pthread vfs ${arduino})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE LV_CONF_INCLUDE_SIMPLE LV_KCONFIG_IGNORE ${native.needsArduino?'UVM_WITH_ARDUINO':''} ${native.defines.map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
 	if(native.sources.length)await appendFile(join(main,'CMakeLists.txt'),`# Upstream TFT busy-wait macros are intentionally followed by another statement.\nset_source_files_properties(${native.sources.map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-Wno-error=misleading-indentation")\n`);
 	return project;
@@ -119,20 +127,24 @@ export async function buildFirmware(options) {
 	const emitter=join(hostTarget,'release',`uvm-aot${suffix}`),projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
 	const description=JSON.parse(run(emitter,[packaged,'--describe','--native-registry',registry.registryTsv],{capture:true}));
+	const network=(description.nativeImports??[]).some(binding=>/^silicts\.(wifi|net|tcp|http)\./.test(binding.name));
+	const layout=firmwareFlashLayout(network?'network-4m':'reference-3m');
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
 	validateFirmwareHardware(description,native);
-	const assetData=await packAssets(input,description.assets??[],directory);
+	const assetData=await packFirmwareAssets(input,[...(description.assets??[]),...(description.resources??[])],directory,layout.name);
 	const app=join(directory,'application.rs'),ir=join(directory,'application.ll'),object=join(directory,'application.o');
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
 	if(mode==='aot') {
 		run(emitter,[packaged,'--emit-llvm',ir,'--emit-registration',app,'--target-triple','xtensa-esp-elf',...nativeArgs]);
-		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-x','ir','-Os','-c',ir,'-o',object],{env:tools.env});
+		// Xtensa L32R literals have a bounded reach. Per-function sections keep
+		// each AOT function and its literal pool together in larger SDK programs.
+		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections','-x','ir','-Os','-c',ir,'-o',object],{env:tools.env});
 	} else {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=join(root,'.cache/esp/target');
-	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode};
+	const env={...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0'};
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
@@ -140,7 +152,7 @@ export async function buildFirmware(options) {
 		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort',...(options.setup?[]:['--offline'])],{env});
 		await copyFile(join(cargoTarget,rustTarget,'release/libuvm_esp32s3.a'),rustLibrary);
 	});
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,network);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -151,12 +163,13 @@ export async function buildFirmware(options) {
 	await copyFile(join(build,'uvm_firmware.elf'),elf);await copyFile(join(build,'uvm_firmware.bin'),appBin);
 	const flash=JSON.parse(await readFile(join(build,'flasher_args.json'),'utf8'));
 	const imageArgs=Object.entries(flash.flash_files).flatMap(([address,file])=>[address,resolve(build,file)]);
-	if(assetData.bytes)imageArgs.push('0x310000',join(directory,'assets.bin'));
+	const assetsOffset=`0x${layout.assetsOffset.toString(16)}`;
+	if(assetData.bytes)imageArgs.push(assetsOffset,join(directory,'assets.bin'));
 	// Preserve ESP-IDF's boot header: QIO builds intentionally start the ROM
 	// loader in DIO and enable quad transfers later. Every merged segment must
 	// remain byte-identical to the corresponding individual flash artifact.
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
-	const manifest={format:'uvm-firmware-v1',target,mode,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:'ESP32-S3-WROOM-1-N8R8 reference wiring',packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:'0x310000',file:'assets.bin'}]:[])],physicalValidation:false};
+	const manifest={format:'uvm-firmware-v1',target,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:'ESP32-S3-WROOM-1-N8R8 reference wiring',packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	return {directory,elf,appBin,mergedBin,manifest};

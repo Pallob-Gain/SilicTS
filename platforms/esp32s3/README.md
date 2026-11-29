@@ -15,6 +15,49 @@ See [the firmware guide](../../docs/firmware-guide.md) for setup, wiring,
 artifacts, flash resources, USB console commands, and native library integration.
 No device is flashed by the build. No project license has been selected.
 
+Applications importing the Wi-Fi, TCP, or HTTP SDK now link the ESP-IDF network
+backend. Wi-Fi supports one AP or station interface; configuration stays in RAM
+and initializing the library never erases existing NVS. TCP uses lwIP IPv4
+sockets and asynchronous DNS. HTTP uses `esp_http_server` with owned asynchronous
+request copies, released when a response finishes, closes, or the application
+resets. HTTP listens on all local IPv4 interfaces (`0.0.0.0`).
+Networking firmware selects the `network-4m` flash layout (4 MiB application,
+3.9375 MiB resources); other firmware retains the original 3 MiB application layout.
+The manifest and uploader validate the selected layout and actual partition table.
+
+One native I/O worker starts with a 6 KiB internal stack; the pool grows to at
+most four only when blocked HTTP I/O requires concurrency. Reset/disposal
+reclaims the additional worker stacks. Workers process bounded operations;
+they do not execute TypeScript or create application threads. The runtime owner polls copied
+completions and resumes promises. Accept, read, request wait, and Wi-Fi event
+wait yield between nonblocking polls. DNS callbacks retain independent bounded
+slots, so cancelling or resetting an application cannot free a pending callback's
+memory. Disposal releases connections, requests, handlers, and Wi-Fi ownership.
+
+Networking applies `sdkconfig.network.defaults` over the base reference profile:
+allocations larger than 256 bytes prefer PSRAM, 128 KiB of internal memory is
+reserved for task/DMA allocations, and eligible Wi-Fi/lwIP allocations prefer
+PSRAM. The application stack remains 64 KiB. Wi-Fi initialization logs internal
+free/largest memory blocks, PSRAM and worker-stack usage; see [RAM troubleshooting](../../docs/firmware-guide.md#wi-fi-startup-and-ram).
+
+The current limits are 32 pending operations, eight TCP connections, four TCP
+listeners, one HTTP server with eight requests, 4 KiB chunks/headers, and 16 KiB
+request bodies. Responses stream through ESP-IDF's chunked writer; HEAD, 204,
+and 304 responses have no body. Request chunked encoding is rejected with 501;
+ambiguous framing and duplicate header names are rejected. Request headers are
+ASCII in this milestone. TLS and WebSocket upgrades remain future work.
+
+ESP-IDF 5.5.1 has no public header enumeration API. The backend isolates and
+version-checks a private adapter that copies its bounded header block before
+retaining the request. Changing IDF versions requires reviewing this adapter.
+The host C regression test executes the same header/framing validation against
+malformed input. Cross-compilation verifies native API/linker compatibility;
+radio connectivity and request behavior still require physical-device testing.
+
+Raw web resources and converted images share the verified flash asset manifest.
+Reads seek directly to the requested flash offset and copy a bounded chunk;
+loading a page does not preload the complete resource directory into RAM.
+
 Execution has no default total-instruction cap. `scheduler.yield()` drains a
 bounded UART transmit batch, polls up to 256 USB console bytes, then blocks the
 application task for at least one FreeRTOS tick. This gives lower-priority tasks

@@ -1,0 +1,84 @@
+// SilicTS raw resources: original bytes, lazy ranges, and LLVM parity. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+import { publicResources } from '../compiler/resources.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+let clang, missing;
+try { clang = findClang(); } catch (error) { missing = error.message; }
+const bytes = Buffer.from(Array.from({ length: 70000 }, (_, index) => index % 251));
+const source = `import { info, read } from '@silicts/resources';
+function check():void {
+	const file = info('/payload.bin'); if (!file) throw new Error('missing');
+	console.log('resource', file.route, file.byteLength);
+	let sum = 0, offset = 0;
+	while(offset < file.byteLength) {
+		const part = read(file.id, offset, 4096);
+		for(let index=0;index<part.length;index++) sum += part[index];
+		offset += part.length;
+	}
+	console.log('sum', sum);
+	console.log('eof', read(file.id,file.byteLength,1).length);
+	console.log('missing', info('/missing') === null);
+	const css = info('/style.css'); if(css) console.log(read(css.id,0,4096).toString());
+}
+check();`;
+
+function execute(executable, args = []) {
+	const run = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'reset\ndispose\nquit\n', encoding: 'utf8', timeout: 60000 });
+	assert.equal(run.error, undefined, run.error?.message);
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+	return run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+}
+
+test('raw public resources retain original bytes in embedded and relocated external LLVM packages', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 600000,
+}, async () => {
+	assert.ok(clang, missing);
+	await mkdir(join(root, 'out'), { recursive: true });
+	const directory = await mkdtemp(join(root, 'out', 'resources-'));
+	const publicDir = join(directory, 'public'); await mkdir(publicDir);
+	await writeFile(join(publicDir, 'payload.bin'), bytes);
+	await writeFile(join(publicDir, 'style.css'), 'body { color: red; }');
+	let built = false;
+	for (const mode of ['embedded', 'external']) {
+		const folder = join(directory, mode); await mkdir(folder);
+		const artifact = compileSourceArtifact(source, { fileName: join(folder, 'main.ts'), target: 'desktop', assets: mode, publicDir });
+		assert.equal(artifact.binary.subarray(0, 4).toString(), 'UVMF');
+		const input = join(folder, 'app.uvm'); await writeFile(input, artifact.binary);
+		if (mode === 'external') {
+			assert.equal(artifact.assets.length, 2);
+			await mkdir(join(folder, 'assets'));
+			for (const asset of artifact.assets) await writeFile(join(folder, asset.path), asset.data);
+			assert.ok(artifact.binary.length < bytes.length);
+		}
+		const app = await buildAot({ input, clang, opt: '2', output: join(directory, `${mode}-native`, process.platform === 'win32' ? 'app.exe' : 'app.native') }, { build: !built, quiet: true }); built = true;
+		const interpreted = execute(app.runtime, [input]);
+		const native = execute(app.output);
+		assert.deepEqual(native, interpreted);
+		assert.ok(native.every(item => !item.faulted));
+		const expected = ['resource /payload.bin 70000', 'sum ' + bytes.reduce((sum, value) => sum + value, 0), 'eof 0', 'missing true', 'body { color: red; }'];
+		assert.deepEqual(native[0].logs, expected); assert.deepEqual(native[1].logs, expected);
+		if (mode === 'external') {
+			for (const asset of artifact.assets) assert.deepEqual(await readFile(join(dirname(app.output), asset.path)), asset.data);
+			const corrupted = Buffer.from(artifact.assets[0].data); corrupted[0] ^= 1;
+			await writeFile(join(dirname(app.output), artifact.assets[0].path), corrupted);
+			const result = spawnSync(app.output, [], { input: 'quit\n', encoding: 'utf8', windowsHide: true, timeout: 10000 });
+			assert.equal(result.status, 1); assert.match(result.stdout, /checksum mismatch/);
+		}
+	}
+});
+
+test('public resource compiler rejects unsafe filenames and preserves raw binary content', async () => {
+	const directory = await mkdtemp(join(root, 'out', 'resource-paths-'));
+	await writeFile(join(directory, 'image.png'), bytes);
+	assert.deepEqual(publicResources(directory, 'embedded')[0].data, bytes);
+	await writeFile(join(directory, 'unsafe name.txt'), 'no');
+	assert.throws(() => publicResources(directory, 'embedded'), /filename/);
+});

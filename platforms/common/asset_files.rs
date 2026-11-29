@@ -1,7 +1,7 @@
 // uVM platform asset-file provider. Project license not yet selected.
 // Included by desktop hosts; the portable VM has no filesystem dependency.
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use uvm_runtime::ExternalAssetSource;
 
@@ -79,11 +79,11 @@ fn opened_path(file: &File) -> Result<PathBuf, String> {
         .map_err(|error| format!("Cannot verify opened asset path: {error}"))
 }
 
-impl ExternalAssetSource for AssetFiles {
-    fn open(&self, path: &str) -> Result<Box<dyn Read>, String> {
-        if path.len() != 77
+impl AssetFiles {
+    fn open_file(&self, path: &str) -> Result<File, String> {
+        if !((path.len() == 77 && path.ends_with(".rgba8"))
+            || (path.len() == 75 && path.ends_with(".bin")))
             || !path.starts_with("assets/")
-            || !path.ends_with(".rgba8")
             || !path.as_bytes()[7..71]
                 .iter()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
@@ -145,8 +145,20 @@ impl ExternalAssetSource for AssetFiles {
             if linked(&fs::symlink_metadata(&directory).map_err(|error| error.to_string())?) {
                 return Err("External asset directory is a symlink or reparse point".into());
             }
-            Ok(Box::new(file))
+            Ok(file)
         }
+    }
+}
+
+impl ExternalAssetSource for AssetFiles {
+    fn open(&self, path: &str) -> Result<Box<dyn Read>, String> {
+        Ok(Box::new(self.open_file(path)?))
+    }
+    fn open_at(&self, path: &str, offset: u64) -> Result<Box<dyn Read>, String> {
+        let mut file = self.open_file(path)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("Cannot seek resource file: {error}"))?;
+        Ok(Box::new(file))
     }
 }
 
@@ -181,6 +193,25 @@ mod tests {
 
     fn name() -> String {
         format!("assets/{}.rgba8", "a".repeat(64))
+    }
+
+    #[test]
+    fn raw_resource_paths_are_confined_and_seekable() {
+        let scratch = Scratch::new();
+        fs::create_dir(scratch.0.join("assets")).unwrap();
+        let raw = format!("assets/{}.bin", "b".repeat(64));
+        fs::write(scratch.0.join(&raw), b"original bytes").unwrap();
+        let provider = AssetFiles::new(&scratch.0.join("app.uvm")).unwrap();
+        let mut content = Vec::new();
+        provider
+            .open_at(&raw, 9)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"bytes");
+        assert!(provider.open("../outside.bin").is_err());
+        let uppercase_path = format!("assets/{}.bin", "B".repeat(64));
+        assert!(provider.open(&uppercase_path).is_err());
     }
 
     #[test]

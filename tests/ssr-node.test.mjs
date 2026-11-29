@@ -1,0 +1,136 @@
+// SilicTS Node oracle for the source SDK and HTML lowering. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
+import { lowerHtmlSource } from '../compiler/ssr.mjs';
+import { app, heading, expected, props } from './ssr-fixtures.mjs';
+
+async function oracle(component = app) {
+	const directory = await mkdtemp(join(tmpdir(), 'silicts-ssr-'));
+	const sources = {
+		'ssr.mjs': 'let snapshotParses = 0; export function snapshotParseCalls() { return snapshotParses; }\n' + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace('@silicts/buffer', 'node:buffer').replace('JSON.parse(encoded)', '(snapshotParses++, JSON.parse(encoded))'),
+		'app.mjs': lowerHtmlSource(component, 'app.jsx', name => name.endsWith('heading.jsx') ? heading : undefined).replaceAll('@silicts/ssr', './ssr.mjs').replace("'./heading'", "'./heading.mjs'"),
+		'heading.mjs': lowerHtmlSource(heading, 'heading.jsx', () => undefined).replaceAll('@silicts/ssr', './ssr.mjs'),
+	};
+	for (const [name, source] of Object.entries(sources)) await writeFile(join(directory, name), ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
+	return { ...(await import(pathToFileURL(join(directory, 'ssr.mjs')).href)), ...(await import(pathToFileURL(join(directory, 'app.mjs')).href)) };
+}
+
+test('SSR Node oracle preserves escaping, fragments, components, lists, and exact pre whitespace', async () => {
+	const { render, App } = await oracle(), chunks = [];
+	await render(App, props, { write: async text => { chunks.push(text); } });
+	assert.equal(chunks.join(''), expected);
+	assert.ok(chunks.every(text => Buffer.byteLength(text) <= 1024));
+});
+
+test('SSR snapshot preflight preserves value/depth/UTF-8 limits before native parsing', async () => {
+	const { renderFragment, snapshotParseCalls } = await oracle();
+	let received;
+	const component = props => { received = props; return async () => {}; };
+	const sink = { write: async () => {} };
+	const accept = async data => { await renderFragment(component, data, sink); return received; };
+	const reject = async (data, pattern) => {
+		const calls = snapshotParseCalls();
+		await assert.rejects(renderFragment(component, data, sink), pattern);
+		assert.equal(snapshotParseCalls(), calls, 'request limits must reject before native JSON.parse allocation');
+	};
+	for (const scalar of [null, true, false, 0, -2.5, 1e30, '😀漢字']) assert.deepEqual(await accept(scalar), scalar);
+	assert.deepEqual(await accept(Array(255).fill(0)), Array(255).fill(0)); // Root also counts.
+	await reject(Array(256).fill(0), /value limit/);
+	assert.deepEqual(await accept(Object.fromEntries(Array.from({ length: 255 }, (_, i) => ['key' + i, i]))), Object.fromEntries(Array.from({ length: 255 }, (_, i) => ['key' + i, i])));
+	await reject(Object.fromEntries(Array.from({ length: 256 }, (_, i) => ['key' + i, i])), /value limit/);
+	// More containers than the VM supports: the native parser must never see it.
+	await reject(Array.from({ length: 1100 }, () => ({})), /value limit/);
+	let nested = 0;
+	for (let i = 0; i < 8; i++) nested = [nested];
+	assert.deepEqual(await accept(nested), nested);
+	await reject([nested], /nesting limit/);
+	let empty = {};
+	for (let i = 0; i < 8; i++) empty = { value: empty };
+	assert.deepEqual(await accept(empty), empty);
+	await reject({ value: empty }, /nesting limit/);
+	const text = '😀'.repeat(4095) + 'ab'; // Quoted JSON is exactly 16,384 UTF-8 bytes.
+	assert.equal(Buffer.byteLength(JSON.stringify(text)), 16384);
+	assert.equal(await accept(text), text);
+	await reject(text + 'c', /length limit/);
+	const tricky = JSON.parse('{"__proto__":{"polluted":true},"constructor":"data"}');
+	tricky.text = 'escaped " quote, \\" quote, \\\\" quote, [,],{,},:, comma, 😀漢字\n';
+	assert.deepEqual(await accept(tricky), tricky);
+	assert.equal(Object.hasOwn(received, '__proto__'), true);
+	assert.equal({}.polluted, undefined);
+});
+
+test('SSR snapshots request props and obeys writer backpressure without a page tree', async () => {
+	const { render, App } = await oracle(), data = structuredClone(props), chunks = [];
+	let release, entered = false;
+	const pending = render(App, data, { write: async text => {
+		chunks.push(text);
+		if (!entered) { entered = true; await new Promise(resolve => { release = resolve; }); }
+	} });
+	await Promise.resolve();
+	assert.deepEqual(chunks, ['<!doctype html>']);
+	data.title = 'changed while blocked'; data.items[0] = 'changed';
+	release(); await pending;
+	assert.equal(chunks.join(''), expected);
+});
+
+test('SSR URL validation rejects executable schemes and disguised controls', async () => {
+	const { render, App } = await oracle();
+	for (const url of ['javascript:alert(1)', 'JaVaScRiPt:x', 'data:text/html,x', 'vbscript:x', '\njavascript:x', 'java\tscript:x', '\\evil.test/x']) {
+		await assert.rejects(render(App, { ...props, url }, { write: async () => {} }), /SSR URL/);
+	}
+	for (const url of ['/local', '../local?q=x:y', 'https://host/x', 'http://host/x', '#a:b']) await render(App, { ...props, url }, { write: async () => {} });
+});
+
+test('external deferred scripts remain static markup and dynamic Unicode streams intact', async () => {
+	const { renderFragment, App } = await oracle(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <><script src="/dashboard.js" defer></script><p title={props.text}>{props.text}</p></>; }`);
+	for (const text of ['short text 😀', 'a'.repeat(191) + '😀<&>\"\'', '😀<&>\"\''.repeat(300), 'x'.repeat(255) + '😀z'.repeat(200)]) {
+		const chunks = [], escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+		await renderFragment(App, { text }, { write: async value => { chunks.push(value); } });
+		assert.equal(chunks.join(''), '<script src="/dashboard.js" defer></script><p title="' + escape(text).replaceAll('"', '&quot;').replaceAll("'", '&#39;') + '">' + escape(text) + '</p>');
+		assert.ok(chunks.every(value => value.length <= 256 && Buffer.byteLength(value) <= 1024));
+		assert.ok(chunks.every(value => !/[\ud800-\udbff]$/.test(value) && !/^[\udc00-\udfff]/.test(value)));
+	}
+});
+
+test('SSR lazy lists reject excessive work and keep output chunks bounded', async () => {
+	const { each, renderFragment } = await oracle();
+	assert.throws(() => each(Array.from({ length: 129 }, () => ''), text => text), /128/);
+	let bytes = 0, max = 0;
+	await renderFragment(() => each(Array.from({ length: 128 }, () => '😀<&'.repeat(400)), item => item), {}, {
+		write: async text => { bytes += Buffer.byteLength(text); max = Math.max(max, Buffer.byteLength(text)); },
+	});
+	assert.ok(bytes > 65536);
+	assert.ok(max <= 1024);
+});
+
+test('coalesced literal markup preserves attribute escaping and HTML scalar semantics', async () => {
+	const value = '"\'&<>';
+	const source = `/** @jsxImportSource @silicts/ssr */
+export function App() { return <section className="a&amp;&quot;&apos;&lt;&gt;" data-count={-2} aria-hidden={false}><input disabled checked={false} required={true} value={${JSON.stringify(value)}}/><label htmlFor="field">{'<ok>'}{17}{true}{null}</label><a href="https://example.test/x?q=1&amp;n=2">go</a></section>; }`;
+	const { App, renderFragment } = await oracle(source), chunks = [];
+	await renderFragment(App, {}, {write: async chunk => { chunks.push(chunk); }});
+	assert.equal(chunks.join(''), '<section class="a&amp;&quot;&#39;&lt;&gt;" data-count="-2" aria-hidden="false"><input disabled required value="&quot;&#39;&amp;&lt;&gt;"><label for="field">&lt;ok&gt;17</label><a href="https://example.test/x?q=1&amp;n=2">go</a></section>');
+	assert.ok(chunks.length <= 2, 'literal attributes should not produce separate writer calls');
+});
+
+test('a static page larger than 64 KiB streams bounded constants with Unicode and backpressure', async () => {
+	const markup = '😀&amp;'.repeat(10000);
+	const { App, renderFragment } = await oracle(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return <main>${markup}</main>; }`);
+	const chunks = []; let release;
+	const pending = renderFragment(App, {}, {write: async chunk => {
+		chunks.push(chunk);
+		if (chunks.length === 1) await new Promise(resolve => { release = resolve; });
+	}});
+	await Promise.resolve();
+	assert.equal(chunks.length, 1);
+	release(); await pending;
+	assert.equal(chunks.join(''), '<main>' + markup + '</main>');
+	assert.ok(Buffer.byteLength(chunks.join('')) > 65536);
+	assert.ok(chunks.every(chunk => chunk.length <= 256 && Buffer.byteLength(chunk) <= 1024));
+	assert.ok(chunks.every(chunk => !/[\ud800-\udbff]$/.test(chunk) && !/^[\udc00-\udfff]/.test(chunk)));
+});

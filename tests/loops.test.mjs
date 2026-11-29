@@ -154,7 +154,6 @@ test('unsupported loop forms remain explicit compiler errors', () => {
 		'for(var index=0;index<1;index++){}',
 		'outer: for(;;){break outer;}',
 		'outer: while(true){continue outer;}',
-		'for(const key in {name:1}){}',
-		'for(const value of "text"){}',
+		'for await(const value of [1,2]){}',
 	]) assert.throws(() => compile(source), /main\.ts:\d+:\d+:/, source);
 });

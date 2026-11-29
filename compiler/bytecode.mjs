@@ -181,11 +181,21 @@ export function encodePackage(program) {
 			writer.u8(fn.restIndex ?? 255);
 		}
 	}
+	if (version >= 15) {
+		writer.u16((program.resources ?? []).length);
+		for (const resource of program.resources ?? []) {
+			writer.string(resource.route); writer.string(resource.mime);
+			writer.u32(resource.data.length); writer.u32(resource.crc32);
+			writer.u8(resource.path ? 1 : 0);
+			if (resource.path) writer.string(resource.path);
+			else writer.parts.push(resource.data);
+		}
+	}
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

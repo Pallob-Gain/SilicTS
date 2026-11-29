@@ -1,0 +1,1228 @@
+// SilicTS owned native completions and runtime-thread Promise settlement.
+// Project license not yet selected. External C library ABI v1 stays synchronous.
+//! Trusted platform operations return managed Promises without retaining a native
+//! stack or exposing application values across threads. Providers own request
+//! bytes until completion/cancellation and must implement bounded nonblocking
+//! start/cancel operations. No worker thread is created by this bridge.
+
+use super::{async_state, native::Type, platform::SharedHardware, NativeState, Runtime, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const MAX_PENDING: usize = 64;
+pub const MAX_PAYLOAD_BYTES: usize = 65536;
+pub const MAX_PENDING_BYTES: usize = 512 * 1024;
+pub const MAX_QUEUED_COMPLETIONS: usize = 64;
+pub const MAX_QUEUED_BYTES: usize = 512 * 1024;
+static NEXT_MOUNT: AtomicUsize = AtomicUsize::new(1);
+
+/// Build-approved asynchronous native import. The loader validates this separate
+/// registry; an application type assertion cannot create one. `result` describes
+/// the Promise's fulfilled value, not the synchronous native C ABI result.
+#[derive(Debug)]
+pub struct Binding {
+    pub name: &'static str,
+    pub version: u16,
+    pub parameters: &'static [Type],
+    pub result: Type,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId {
+    mount: usize,
+    sequence: u64,
+}
+impl OperationId {
+    pub fn mount(self) -> usize {
+        self.mount
+    }
+    pub fn sequence(self) -> u64 {
+        self.sequence
+    }
+}
+
+/// Provider identity, never a pointer. The provider validates kind and lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeHandle {
+    pub kind: u8,
+    pub id: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct ManagedHandle {
+    mount: usize,
+    token: NativeHandle,
+}
+// Conservatively charge each live alias, just as immutable native buffers are
+// charged. Include the Rc strong/weak counters as well as the capability token.
+pub(super) const HANDLE_BYTES: usize =
+    std::mem::size_of::<ManagedHandle>() + 2 * std::mem::size_of::<usize>();
+
+/// Owned, thread-transferable data only. There are deliberately no managed
+/// callbacks, Rc values, raw pointers, or mutable borrowed views in this enum.
+#[derive(Debug, PartialEq)]
+pub enum OwnedValue {
+    Null,
+    Number(f64),
+    Boolean(bool),
+    String(String),
+    Buffer(Vec<u8>),
+    Handle(NativeHandle),
+}
+impl OwnedValue {
+    fn kind(&self) -> Type {
+        match self {
+            Self::Null => Type::Void,
+            Self::Number(_) => Type::Number,
+            Self::Boolean(_) => Type::Boolean,
+            Self::String(_) => Type::String,
+            Self::Buffer(_) => Type::Buffer,
+            Self::Handle(_) => Type::Handle,
+        }
+    }
+    fn bytes(&self) -> usize {
+        match self {
+            Self::String(v) => v.len(),
+            Self::Buffer(v) => v.len(),
+            Self::Handle(_) => HANDLE_BYTES,
+            _ => 0,
+        }
+    }
+    fn into_managed(self, mount: usize) -> Value {
+        match self {
+            Self::Null => Value::Undefined,
+            Self::Number(v) => Value::Number(v),
+            Self::Boolean(v) => Value::Bool(v),
+            Self::String(v) => Value::String(v),
+            Self::Buffer(v) => Value::Buffer(Rc::from(v)),
+            Self::Handle(token) => Value::NativeHandle(Rc::new(ManagedHandle { mount, token })),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Request {
+    pub id: OperationId,
+    pub operation: &'static str,
+    pub version: u16,
+    pub arguments: Vec<OwnedValue>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StartError {
+    /// Ordinary unavailability, timeout, or device failure; reject the Promise.
+    Rejected(String),
+    /// Provider invariant failure; retain the runtime's fatal trap policy.
+    Trap(String),
+}
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Resolved(OwnedValue),
+    Rejected(String),
+    Trap(String),
+}
+impl Outcome {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Resolved(v) => v.bytes(),
+            Self::Rejected(v) | Self::Trap(v) => v.len(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendErrorKind {
+    Closed,
+    Stale,
+    Duplicate,
+    Full,
+    TooLarge,
+}
+/// Retains the attempted outcome so a provider can retry Full without copying or
+/// losing its completion. Closed/Stale/Duplicate are terminal for that sender.
+#[derive(Debug)]
+pub struct SendError {
+    pub kind: SendErrorKind,
+    pub outcome: Outcome,
+}
+
+#[derive(Default)]
+struct Queue {
+    closed: bool,
+    active: BTreeMap<OperationId, bool>,
+    completions: VecDeque<(OperationId, Outcome)>,
+    bytes: usize,
+}
+impl Queue {
+    fn remove(&mut self, id: OperationId) {
+        self.active.remove(&id);
+        if let Some(index) = self.completions.iter().position(|(key, _)| *key == id) {
+            let (_, outcome) = self.completions.remove(index).unwrap();
+            self.bytes -= outcome.bytes();
+        }
+    }
+    fn close(&mut self) {
+        self.closed = true;
+        self.active.clear();
+        self.completions.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Cloneable Send+Sync endpoint tied to exactly one accepted operation. Sending
+/// queues owned data; it never calls user code or settles a Promise on this thread.
+#[derive(Clone)]
+pub struct CompletionSender {
+    id: OperationId,
+    queue: Arc<Mutex<Queue>>,
+}
+impl std::fmt::Debug for CompletionSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionSender")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+impl CompletionSender {
+    pub fn id(&self) -> OperationId {
+        self.id
+    }
+    pub fn complete(&self, outcome: Outcome) -> Result<(), SendError> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let error = if queue.closed {
+            Some(SendErrorKind::Closed)
+        } else if !queue.active.contains_key(&self.id) {
+            Some(SendErrorKind::Stale)
+        } else if queue.active[&self.id] {
+            Some(SendErrorKind::Duplicate)
+        } else if outcome.bytes() > MAX_PAYLOAD_BYTES {
+            Some(SendErrorKind::TooLarge)
+        } else if queue.completions.len() >= MAX_QUEUED_COMPLETIONS
+            || outcome.bytes() > MAX_QUEUED_BYTES.saturating_sub(queue.bytes)
+        {
+            Some(SendErrorKind::Full)
+        } else {
+            None
+        };
+        if let Some(kind) = error {
+            return Err(SendError { kind, outcome });
+        }
+        queue.bytes += outcome.bytes();
+        queue.active.insert(self.id, true);
+        queue.completions.push_back((self.id, outcome));
+        Ok(())
+    }
+}
+
+struct Pending {
+    promise: Rc<RefCell<async_state::Promise>>,
+    result: Type,
+    request_bytes: usize,
+}
+pub(super) struct State {
+    mount: usize,
+    next_operation: u64,
+    queue: Arc<Mutex<Queue>>,
+    pending: BTreeMap<OperationId, Pending>,
+    request_bytes: usize,
+}
+impl Default for State {
+    fn default() -> Self {
+        // Exhaustion fails closed instead of wrapping and reusing an identity.
+        let mount = NEXT_MOUNT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        Self {
+            mount,
+            next_operation: 0,
+            queue: Arc::new(Mutex::new(Queue::default())),
+            pending: BTreeMap::new(),
+            request_bytes: 0,
+        }
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+    }
+}
+fn rejection(message: String) -> Value {
+    Value::Error(Rc::new(super::ErrorValue {
+        name: "Error",
+        message,
+        errors: None,
+    }))
+}
+impl State {
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.request_bytes + self.queue.lock().unwrap_or_else(|e| e.into_inner()).bytes
+    }
+    fn remove(&mut self, id: OperationId) -> Option<Pending> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        let pending = self.pending.remove(&id)?;
+        self.request_bytes -= pending.request_bytes;
+        Some(pending)
+    }
+    fn cancel(&mut self, id: OperationId, platform: Option<&SharedHardware>) -> bool {
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            // A provider already transferred ownership of this result. Let its
+            // queued completion win, especially when it contains a new handle:
+            // dropping it here would orphan a provider resource until shutdown.
+            if queue.active.get(&id) == Some(&true) {
+                return false;
+            }
+            // Invalidating the sender while holding the completion lock makes
+            // cancellation versus completion atomic, including worker races.
+            queue.remove(id);
+        }
+        let Some(pending) = self.pending.remove(&id) else {
+            return false;
+        };
+        self.request_bytes -= pending.request_bytes;
+        if let Some(platform) = platform {
+            platform.borrow_mut().native_async_cancel(id);
+        }
+        async_state::settle(
+            &pending.promise,
+            rejection("native operation cancelled".into()),
+            true,
+        );
+        true
+    }
+    /// Close identities before notifying the provider, so racing completions are
+    /// rejected. Cancels accepted, unfinished work once; completed work is gone.
+    pub(super) fn shutdown(&mut self, platform: Option<&SharedHardware>) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+        let pending = std::mem::take(&mut self.pending);
+        self.request_bytes = 0;
+        if let Some(platform) = platform {
+            for id in pending.keys() {
+                platform.borrow_mut().native_async_cancel(*id);
+            }
+        }
+    }
+    fn take_completion(&mut self) -> Option<(OperationId, Outcome)> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, outcome) = queue.completions.pop_front()?;
+        queue.bytes -= outcome.bytes();
+        queue.active.remove(&id);
+        Some((id, outcome))
+    }
+}
+
+fn arguments(
+    values: &[&Value],
+    types: &[Type],
+    mount: usize,
+) -> super::Result<(Vec<OwnedValue>, usize)> {
+    if values.len() != types.len() || values.len() > 32 {
+        return Err("async native argument count mismatch".into());
+    }
+    // Check borrowed sizes/types before allocating owned copies. Views copy only
+    // their visible range, releasing the managed backing borrow before start.
+    let mut total = 0usize;
+    for (value, expected) in values.iter().zip(types) {
+        let (kind, length) = match value {
+            Value::Number(_) => (Type::Number, 0),
+            Value::Bool(_) => (Type::Boolean, 0),
+            Value::String(v) => (Type::String, v.len()),
+            Value::Buffer(v) => (Type::Buffer, v.len()),
+            Value::NativeHandle(v) if v.mount == mount => (Type::Handle, HANDLE_BYTES),
+            v @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
+                (Type::Buffer, super::buffers::bytes(v)?.as_ref().len())
+            }
+            _ => return Err("unsupported async native argument".into()),
+        };
+        if kind != *expected {
+            return Err("async native argument type mismatch".into());
+        }
+        total = total
+            .checked_add(length)
+            .ok_or("async native argument size overflow")?;
+        if total > MAX_PAYLOAD_BYTES {
+            return Err("async native request exceeds 64 KiB".into());
+        }
+    }
+    let mut owned = Vec::with_capacity(values.len());
+    for value in values {
+        owned.push(match value {
+            Value::Number(v) => OwnedValue::Number(*v),
+            Value::Bool(v) => OwnedValue::Boolean(*v),
+            Value::String(v) => OwnedValue::String(v.clone()),
+            Value::NativeHandle(v) => OwnedValue::Handle(v.token),
+            v => OwnedValue::Buffer(super::buffers::bytes(v)?.as_ref().to_vec()),
+        });
+    }
+    Ok((owned, total))
+}
+
+pub(super) fn start(
+    binding: &'static Binding,
+    values: &[&Value],
+    native: &mut NativeState,
+) -> super::Result<Value> {
+    let (arguments, bytes) = arguments(values, binding.parameters, native.native_async.mount)?;
+    let state = &mut native.native_async;
+    if state.mount == 0 || state.queue.lock().unwrap_or_else(|e| e.into_inner()).closed {
+        return Err("async native mount is closed or its identities are exhausted".into());
+    }
+    if state.pending.len() >= MAX_PENDING
+        || bytes > MAX_PENDING_BYTES.saturating_sub(state.request_bytes)
+    {
+        return Err("async native pending operation limit exceeded".into());
+    }
+    state.next_operation = state
+        .next_operation
+        .checked_add(1)
+        .ok_or("async native operation identity exhausted")?;
+    let id = OperationId {
+        mount: state.mount,
+        sequence: state.next_operation,
+    };
+    let promise = native.asynchronous.promise()?;
+    state.pending.insert(
+        id,
+        Pending {
+            promise: promise.clone(),
+            result: binding.result,
+            request_bytes: bytes,
+        },
+    );
+    state.request_bytes += bytes;
+    state
+        .queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .insert(id, false);
+    let request = Request {
+        id,
+        operation: binding.name,
+        version: binding.version,
+        arguments,
+    };
+    let completion = CompletionSender {
+        id,
+        queue: state.queue.clone(),
+    };
+    let result = match native.platform.as_ref() {
+        Some(platform) => platform
+            .borrow_mut()
+            .native_async_start(request, completion),
+        #[cfg(not(target_os = "espidf"))]
+        None if super::network::BINDINGS
+            .iter()
+            .any(|item| std::ptr::eq(item, binding)) =>
+        {
+            native.network.start(request, completion)
+        }
+        None => Err(StartError::Rejected(
+            "asynchronous native operation is unavailable on this platform".into(),
+        )),
+    };
+    if let Err(error) = result {
+        state.remove(id);
+        let message = match &error {
+            StartError::Rejected(s) | StartError::Trap(s) => s,
+        };
+        if message.len() > MAX_PAYLOAD_BYTES {
+            return Err("async native start diagnostic exceeds 64 KiB".into());
+        }
+        match error {
+            StartError::Rejected(message) => {
+                async_state::settle(&promise, rejection(message), true)
+            }
+            StartError::Trap(message) => return Err(message),
+        }
+    }
+    Ok(Value::Promise(promise))
+}
+
+impl Runtime {
+    /// Cancel an accepted operation on the runtime owner thread. Returns false
+    /// for an already completed/cancelled operation or an earlier mount identity.
+    pub fn cancel_native_operation(&mut self, id: OperationId) -> bool {
+        if self.disposed || self.faulted {
+            return false;
+        }
+        let cancelled = self
+            .native
+            .native_async
+            .cancel(id, self.native.platform.as_ref());
+        #[cfg(not(target_os = "espidf"))]
+        if cancelled {
+            self.native.network.cancel(id);
+        }
+        cancelled
+    }
+    pub(super) fn poll_native_async(&mut self) -> bool {
+        if self.disposed || self.faulted {
+            return false;
+        }
+        // Bound each host turn; subsequent Promise continuations run through the
+        // normal scheduler, never inside a provider completion call.
+        let mut changed = false;
+        for _ in 0..16 {
+            let Some((id, outcome)) = self.native.native_async.take_completion() else {
+                break;
+            };
+            let Some(pending) = self.native.native_async.remove(id) else {
+                continue;
+            };
+            if !changed {
+                self.clear_command();
+            }
+            changed = true;
+            if outcome.bytes() + self.live_strings + self.native.retained_storage_bytes()
+                > super::MAX_STRING_STORAGE_BYTES
+            {
+                self.platform_failure(
+                    "async native completion exceeds managed storage limit".into(),
+                    "native async",
+                );
+                return true;
+            }
+            match outcome {
+                Outcome::Resolved(value) if value.kind() == pending.result => {
+                    async_state::settle(&pending.promise, value.into_managed(id.mount), false)
+                }
+                Outcome::Resolved(_) => {
+                    self.platform_failure(
+                        "async native result violates its declared type".into(),
+                        "native async",
+                    );
+                    return true;
+                }
+                Outcome::Rejected(message) => {
+                    async_state::settle(&pending.promise, rejection(message), true)
+                }
+                Outcome::Trap(message) => {
+                    self.platform_failure(message, "native async");
+                    return true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{HardwareDescription, PlatformHardware};
+    use crate::tests::{encode, function, instruction};
+    use crate::{aot, native, Package};
+
+    static BINDINGS: [Binding; 1] = [Binding {
+        name: "test.async.double",
+        version: 1,
+        parameters: &[Type::Number],
+        result: Type::Number,
+    }];
+    static BUFFER: Binding = Binding {
+        name: "test.async.bytes",
+        version: 1,
+        parameters: &[Type::Buffer],
+        result: Type::Buffer,
+    };
+    #[derive(Default)]
+    struct Observed {
+        requests: Vec<(Request, CompletionSender)>,
+        cancelled: Vec<OperationId>,
+        starts: usize,
+        shutdowns: usize,
+        failure: Option<StartError>,
+        checkpoints: usize,
+        checkpoint_completion: Option<CompletionSender>,
+        checkpoint_cancel: Option<crate::ExecutionControl>,
+        checkpoint_error: Option<String>,
+        feeds: usize,
+    }
+    struct Host(Rc<RefCell<Observed>>);
+    impl PlatformHardware for Host {
+        fn configure(&mut self, _: &HardwareDescription) -> crate::Result<()> {
+            Ok(())
+        }
+        fn gpio_read(&mut self, _: u16) -> crate::Result<bool> {
+            Ok(false)
+        }
+        fn gpio_write(&mut self, _: u16, _: bool) -> crate::Result<()> {
+            Ok(())
+        }
+        fn serial_write(&mut self, _: u8, _: &[u8]) -> crate::Result<()> {
+            Ok(())
+        }
+        fn native_async_start(
+            &mut self,
+            request: Request,
+            sender: CompletionSender,
+        ) -> Result<(), StartError> {
+            let mut observed = self.0.borrow_mut();
+            observed.starts += 1;
+            if let Some(failure) = observed.failure.take() {
+                return Err(failure);
+            }
+            assert_eq!(request.id, sender.id());
+            observed.requests.push((request, sender));
+            Ok(())
+        }
+        fn native_async_cancel(&mut self, id: OperationId) {
+            let mut observed = self.0.borrow_mut();
+            assert!(!observed.cancelled.contains(&id));
+            observed.cancelled.push(id);
+            observed.requests.retain(|(r, _)| r.id != id);
+        }
+        fn async_checkpoint(&mut self) -> crate::Result<()> {
+            let mut observed = self.0.borrow_mut();
+            observed.checkpoints += 1;
+            if let Some(sender) = observed.checkpoint_completion.take() {
+                sender
+                    .complete(Outcome::Resolved(OwnedValue::Number(42.0)))
+                    .unwrap();
+            }
+            if let Some(control) = observed.checkpoint_cancel.take() {
+                control.cancel();
+            }
+            if let Some(error) = observed.checkpoint_error.take() {
+                return Err(error);
+            }
+            Ok(())
+        }
+        fn watchdog_feed(&mut self) -> crate::Result<()> {
+            self.0.borrow_mut().feeds += 1;
+            Ok(())
+        }
+        fn shutdown(&mut self) {
+            self.0.borrow_mut().shutdowns += 1;
+        }
+    }
+    fn encoded(version: u16) -> Vec<u8> {
+        let mut package = crate::tests_v3::serial_package();
+        package.functions = vec![function(
+            vec![
+                instruction(0, 0, 5, 0),
+                instruction(35, 1, 0, 1 << 16),
+                instruction(42, 2, 1, 0),
+                instruction(18, 2, 0, 0),
+                instruction(16, 2, 0, 0),
+                instruction(24, 2, 3, 0),
+                instruction(18, 2, 0, 0),
+                instruction(16, 2, 0, 0),
+            ],
+            4,
+        )];
+        package.functions[0].is_async = true;
+        package.functions[0].modern_values = true;
+        package.functions[0].handlers.push(crate::Handler {
+            start: 2,
+            end: 3,
+            catch_pc: 5,
+            register: 3,
+        });
+        package.callables = Some(vec![None]);
+        package.native_imports = vec![native::Import::Async(&BINDINGS[0])];
+        let mut bytes = encode(&package);
+        bytes[..4].copy_from_slice(if version == 14 { b"UVME" } else { b"UVMD" });
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        bytes[6..8].copy_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0, 0, 1]); // UVM10: one async, zero-capture function.
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // UVM12: empty peripheral/interrupt tables.
+        bytes.extend_from_slice(&[1, 0, 0, 255]); // UVM13: no receiver/rest.
+        let length = (bytes.len() - 16) as u32;
+        bytes[8..12].copy_from_slice(&length.to_le_bytes());
+        let checksum = crate::crc32(&bytes[16..]);
+        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+    fn mount(observed: Rc<RefCell<Observed>>, compiled: bool) -> Runtime {
+        let package = Package::from_bytes_with_registries(&encoded(14), &[], &BINDINGS).unwrap();
+        let compiled = compiled.then(|| unsafe {
+            // This independent native fixture implements the verified function
+            // exactly, including tick positions and rejection continuation.
+            aot::CompiledProgram::new(package.aot_ir().fingerprint, vec![native_entry])
+        });
+        Runtime::new_platform(package, 1000, compiled, Box::new(Host(observed))).unwrap()
+    }
+    unsafe extern "C" fn native_entry(ctx: *mut aot::Context) -> i32 {
+        use aot::*;
+        macro_rules! checked {
+            ($call:expr) => {
+                let status = $call;
+                if status != OK {
+                    return status;
+                }
+            };
+        }
+        match uvm_aot_resume_pc(ctx) {
+            0 => {
+                checked!(uvm_aot_tick(ctx, 0, 0));
+                checked!(uvm_aot_const(ctx, 0, 5, 0));
+                checked!(uvm_aot_tick(ctx, 0, 1));
+                checked!(uvm_aot_native_call(ctx, 1, 0, 1 << 16));
+                checked!(uvm_aot_tick(ctx, 0, 2));
+                uvm_aot_await(ctx, 2, 1, 0)
+            }
+            3 => {
+                checked!(uvm_aot_tick(ctx, 0, 3));
+                checked!(uvm_aot_log(ctx, 2, 0, 0));
+                checked!(uvm_aot_tick(ctx, 0, 4));
+                uvm_aot_return(ctx, 2)
+            }
+            5 => {
+                checked!(uvm_aot_tick(ctx, 0, 5));
+                checked!(uvm_aot_error_message(ctx, 2, 3, 0));
+                checked!(uvm_aot_tick(ctx, 0, 6));
+                checked!(uvm_aot_log(ctx, 2, 0, 0));
+                checked!(uvm_aot_tick(ctx, 0, 7));
+                uvm_aot_return(ctx, 2)
+            }
+            _ => TRAP,
+        }
+    }
+    fn ready_log(runtime: &mut Runtime, value: f64) {
+        let scheduler = &mut runtime.native.asynchronous;
+        let waiting = scheduler.promise().unwrap();
+        async_state::settle(&waiting, Value::Number(value), false);
+        let completion = scheduler.promise().unwrap();
+        let registered_order = scheduler.next_order();
+        scheduler.tasks.push_back(async_state::Task {
+            function: 0,
+            registers: vec![None; 4],
+            pc: 3,
+            await_pc: 2,
+            destination: 2,
+            ready_order: 0,
+            registered_order,
+            waiting,
+            completion,
+        });
+    }
+    #[test]
+    fn async_checkpoints_preserve_job_order_and_defer_new_native_completions() {
+        for compiled in [false, true] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), compiled);
+            assert_eq!(observed.borrow().checkpoints, 0);
+            let sender = observed.borrow().requests[0].1.clone();
+            observed.borrow_mut().checkpoint_completion = Some(sender);
+            ready_log(&mut runtime, 1.0);
+            ready_log(&mut runtime, 3.0);
+            assert!(runtime.poll_events());
+            assert!(!runtime.is_faulted());
+            assert_eq!(runtime.native.logs, ["1", "3"]);
+            assert!(observed.borrow().checkpoints > 0);
+            assert_eq!(observed.borrow().feeds, 0);
+            // Completion queued in the hook must wait for the next owner poll.
+            assert!(runtime.poll_events());
+            assert_eq!(runtime.native.logs, ["42"]);
+            assert!(!runtime.is_faulted());
+        }
+    }
+    #[test]
+    fn async_checkpoint_cancellation_and_errors_stop_before_the_next_job() {
+        for compiled in [false, true] {
+            for cancel in [false, true] {
+                let observed = Rc::new(RefCell::new(Observed::default()));
+                let mut runtime = mount(observed.clone(), compiled);
+                if cancel {
+                    observed.borrow_mut().checkpoint_cancel = Some(runtime.control.clone());
+                } else {
+                    observed.borrow_mut().checkpoint_error =
+                        Some("checkpoint platform failure".into());
+                }
+                ready_log(&mut runtime, 1.0);
+                ready_log(&mut runtime, 3.0);
+                runtime.poll_events();
+                assert!(runtime.is_faulted());
+                assert!(!runtime.native.logs.iter().any(|value| value == "3"));
+                assert!(runtime
+                    .failure
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .contains(if cancel {
+                        "cancelled"
+                    } else {
+                        "checkpoint platform failure"
+                    }));
+                assert_eq!(observed.borrow().feeds, 0);
+                assert!(!observed.borrow().cancelled.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn trusted_registry_is_required_and_older_packages_reject_async_imports() {
+        assert!(Package::from_bytes(&encoded(14))
+            .unwrap_err()
+            .contains("unsupported native import"));
+        assert!(
+            Package::from_bytes_with_registries(&encoded(13), &[], &BINDINGS)
+                .unwrap_err()
+                .contains("14")
+        );
+        static DUPLICATE: [Binding; 2] = [
+            Binding {
+                name: "test.async.double",
+                version: 1,
+                parameters: &[],
+                result: Type::Number,
+            },
+            Binding {
+                name: "test.async.double",
+                version: 1,
+                parameters: &[],
+                result: Type::Number,
+            },
+        ];
+        assert!(
+            Package::from_bytes_with_registries(&encoded(14), &[], &DUPLICATE)
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        static RESERVED: [Binding; 1] = [Binding {
+            name: "uvm.forged",
+            version: 1,
+            parameters: &[],
+            result: Type::Number,
+        }];
+        assert!(
+            Package::from_bytes_with_registries(&encoded(14), &[], &RESERVED)
+                .unwrap_err()
+                .contains("descriptor")
+        );
+    }
+    #[test]
+    fn builtin_network_and_resource_names_cannot_be_shadowed_by_custom_registries() {
+        static RESOURCE: [Binding; 1] = [Binding {
+            name: "uvm.resource.read",
+            version: 1,
+            parameters: &[],
+            result: Type::Number,
+        }];
+        static NETWORK: [Binding; 1] = [Binding {
+            name: "silicts.tcp.listen",
+            version: 2,
+            parameters: &[],
+            result: Type::Number,
+        }];
+        for registry in [&RESOURCE[..], &NETWORK[..]] {
+            assert!(
+                Package::from_bytes_with_registries(&encoded(14), &[], registry)
+                    .unwrap_err()
+                    .contains("descriptor")
+            );
+        }
+    }
+    #[test]
+    fn handle_descriptors_require_v15_and_are_part_of_native_program_identity() {
+        static HANDLE: [Binding; 1] = [Binding {
+            name: "test.async.double",
+            version: 1,
+            parameters: &[Type::Number],
+            result: Type::Handle,
+        }];
+        assert!(
+            Package::from_bytes_with_registries(&encoded(14), &[], &HANDLE)
+                .unwrap_err()
+                .contains("15")
+        );
+        let original = Package::from_bytes_with_registries(&encoded(14), &[], &BINDINGS).unwrap();
+        let mut bytes = encoded(14);
+        bytes[..4].copy_from_slice(b"UVMF");
+        bytes[4..6].copy_from_slice(&15u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&15u16.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        let length = (bytes.len() - 16) as u32;
+        bytes[8..12].copy_from_slice(&length.to_le_bytes());
+        let checksum = crate::crc32(&bytes[16..]);
+        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+        let handles = Package::from_bytes_with_registries(&bytes, &[], &HANDLE).unwrap();
+        assert_ne!(handles.aot_ir().fingerprint, original.aot_ir().fingerprint);
+    }
+    #[test]
+    fn queued_completion_wins_over_cancel_without_discarding_owned_handles() {
+        static HANDLE: Binding = Binding {
+            name: "test.async.handle",
+            version: 1,
+            parameters: &[],
+            result: Type::Handle,
+        };
+        for compiled in [false, true] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), compiled);
+            let Value::Promise(promise) = start(&HANDLE, &[], &mut runtime.native).unwrap() else {
+                unreachable!()
+            };
+            let (_, sender) = observed.borrow_mut().requests.pop().unwrap();
+            let token = NativeHandle {
+                kind: crate::network::TCP_SOCKET,
+                id: 42,
+                generation: 9,
+            };
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Handle(token)))
+                .unwrap();
+            assert!(!runtime.cancel_native_operation(sender.id()));
+            assert!(!runtime.cancel_native_operation(sender.id()));
+            assert!(observed.borrow().cancelled.is_empty());
+            runtime.poll_events();
+            let handle = match &promise.borrow().state {
+                async_state::Settlement::Fulfilled(value @ Value::NativeHandle(_)) => value.clone(),
+                other => panic!("expected the original handle completion, got {other:?}"),
+            };
+            let mount = runtime.native.native_async.mount;
+            assert_eq!(
+                arguments(&[&handle], &[Type::Handle], mount).unwrap().0,
+                vec![OwnedValue::Handle(token)]
+            );
+            assert_eq!(handle.string_bytes(), HANDLE_BYTES);
+            assert_eq!(handle.clone().string_bytes(), HANDLE_BYTES);
+            assert_eq!(
+                arguments(&[&handle], &[Type::Handle], mount).unwrap().1,
+                HANDLE_BYTES
+            );
+            assert_eq!(
+                Outcome::Resolved(OwnedValue::Handle(token)).bytes(),
+                HANDLE_BYTES
+            );
+            assert!(arguments(&[&handle], &[Type::Handle], mount + 1).is_err());
+            assert!(arguments(&[&Value::Number(42.0)], &[Type::Handle], mount).is_err());
+            let fake = runtime
+                .native
+                .values
+                .operation(0, &[&Value::Null], 0)
+                .unwrap();
+            assert!(arguments(&[&fake], &[Type::Handle], mount).is_err());
+            assert!(!runtime.cancel_native_operation(sender.id()));
+            assert!(observed.borrow().cancelled.is_empty());
+        }
+    }
+    #[test]
+    fn handle_completion_is_budgeted_before_minting_its_managed_wrapper() {
+        static HANDLE: Binding = Binding {
+            name: "test.async.handle",
+            version: 1,
+            parameters: &[],
+            result: Type::Handle,
+        };
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut runtime = mount(observed.clone(), false);
+        let Value::Promise(promise) = start(&HANDLE, &[], &mut runtime.native).unwrap() else {
+            unreachable!()
+        };
+        let (_, sender) = observed.borrow_mut().requests.pop().unwrap();
+        runtime.live_strings = crate::MAX_STRING_STORAGE_BYTES
+            - runtime.native.retained_storage_bytes()
+            - HANDLE_BYTES
+            + 1;
+        sender
+            .complete(Outcome::Resolved(OwnedValue::Handle(NativeHandle {
+                kind: crate::network::TCP_SOCKET,
+                id: 1,
+                generation: 1,
+            })))
+            .unwrap();
+        runtime.poll_events();
+        assert!(runtime.is_faulted());
+        assert!(runtime
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("managed storage limit"));
+        assert!(matches!(
+            promise.borrow().state,
+            async_state::Settlement::Pending
+        ));
+    }
+    #[test]
+    fn cancellation_and_worker_completion_have_one_atomic_winner() {
+        for _ in 0..32 {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), false);
+            let sender = observed.borrow().requests[0].1.clone();
+            let id = sender.id();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let other = barrier.clone();
+            let worker = std::thread::spawn(move || {
+                other.wait();
+                sender.complete(Outcome::Resolved(OwnedValue::Number(42.0)))
+            });
+            barrier.wait();
+            let cancelled = runtime.cancel_native_operation(id);
+            let result = worker.join().unwrap();
+            assert_eq!(cancelled, result.is_err());
+            if let Err(error) = result {
+                assert_eq!(error.kind, SendErrorKind::Stale);
+            }
+            runtime.poll_events();
+            assert_eq!(
+                runtime.native.logs,
+                vec![if cancelled {
+                    "native operation cancelled"
+                } else {
+                    "42"
+                }]
+            );
+            assert_eq!(observed.borrow().cancelled.len(), usize::from(cancelled));
+        }
+    }
+    #[test]
+    fn worker_completion_resumes_interpreter_and_native_only_on_owner_poll() {
+        for compiled in [false, true] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), compiled);
+            assert!(!runtime.is_faulted());
+            assert!(runtime.has_pending_events());
+            assert!(runtime.native.logs.is_empty());
+            let (request, sender) = observed.borrow_mut().requests.pop().unwrap();
+            // Requests/endpoints, unlike managed Values, can cross a task boundary.
+            let sender = std::thread::spawn(move || {
+                assert_eq!(request.operation, "test.async.double");
+                assert_eq!(request.arguments, vec![OwnedValue::Number(1.0)]);
+                sender
+                    .complete(Outcome::Resolved(OwnedValue::Number(42.0)))
+                    .unwrap();
+                sender
+            })
+            .join()
+            .unwrap();
+            assert!(runtime.native.logs.is_empty());
+            assert_eq!(
+                sender
+                    .complete(Outcome::Resolved(OwnedValue::Number(9.0)))
+                    .unwrap_err()
+                    .kind,
+                SendErrorKind::Duplicate
+            );
+            assert!(runtime.poll_events());
+            assert_eq!(runtime.native.logs, vec!["42"]);
+            assert!(!runtime.has_pending_events());
+            assert_eq!(
+                sender
+                    .complete(Outcome::Rejected("late".into()))
+                    .unwrap_err()
+                    .kind,
+                SendErrorKind::Stale
+            );
+            drop(runtime);
+            assert!(observed.borrow().cancelled.is_empty());
+            assert_eq!(observed.borrow().shutdowns, 1);
+        }
+    }
+    #[test]
+    fn expected_rejections_and_cancellation_follow_await_catch_in_both_engines() {
+        for compiled in [false, true] {
+            for cancel in [false, true] {
+                let observed = Rc::new(RefCell::new(Observed::default()));
+                let mut runtime = mount(observed.clone(), compiled);
+                let sender = observed.borrow().requests[0].1.clone();
+                if cancel {
+                    assert!(runtime.cancel_native_operation(sender.id()));
+                    assert!(!runtime.cancel_native_operation(sender.id()));
+                    assert_eq!(
+                        sender
+                            .complete(Outcome::Rejected("late".into()))
+                            .unwrap_err()
+                            .kind,
+                        SendErrorKind::Stale
+                    );
+                } else {
+                    observed.borrow_mut().requests.clear();
+                    sender
+                        .complete(Outcome::Rejected("connection timed out".into()))
+                        .unwrap();
+                }
+                runtime.poll_events();
+                assert!(!runtime.is_faulted());
+                assert_eq!(
+                    runtime.native.logs,
+                    vec![if cancel {
+                        "native operation cancelled"
+                    } else {
+                        "connection timed out"
+                    }]
+                );
+                assert!(!runtime.has_pending_events());
+                assert_eq!(observed.borrow().cancelled.len(), usize::from(cancel));
+            }
+        }
+    }
+    #[test]
+    fn reset_disposal_and_direct_drop_cancel_once_and_reject_old_mount_events() {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut runtime = mount(observed.clone(), false);
+        let old = observed.borrow().requests[0].1.clone();
+        runtime.command("reset").unwrap();
+        let fresh = observed.borrow().requests[0].1.clone();
+        assert_ne!(old.id().mount(), fresh.id().mount());
+        assert!(!runtime.cancel_native_operation(old.id()));
+        assert_eq!(
+            old.complete(Outcome::Resolved(OwnedValue::Number(1.0)))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Closed
+        );
+        runtime.command("dispose").unwrap();
+        runtime.command("dispose").unwrap();
+        assert_eq!(observed.borrow().cancelled, vec![old.id(), fresh.id()]);
+        assert_eq!(
+            fresh
+                .complete(Outcome::Rejected("late".into()))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Closed
+        );
+        drop(runtime);
+        assert_eq!(observed.borrow().shutdowns, 2);
+        let runtime = mount(observed.clone(), false);
+        let sender = observed.borrow().requests[0].1.clone();
+        drop(runtime);
+        assert_eq!(observed.borrow().cancelled.last(), Some(&sender.id()));
+        assert_eq!(
+            sender
+                .complete(Outcome::Rejected("late".into()))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Closed
+        );
+    }
+    #[test]
+    fn fatal_provider_results_panic_and_cancel_other_work_without_running_catch() {
+        for outcome in [
+            Outcome::Trap("provider invariant".into()),
+            Outcome::Resolved(OwnedValue::Boolean(true)),
+        ] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), false);
+            let extra = start(&BINDINGS[0], &[&Value::Number(2.0)], &mut runtime.native).unwrap();
+            let _ = extra;
+            let (_, sender) = observed.borrow_mut().requests.remove(0);
+            let pending = observed.borrow().requests[0].1.clone();
+            sender.complete(outcome).unwrap();
+            runtime.poll_events();
+            assert!(runtime.is_faulted());
+            assert!(!runtime.has_pending_events());
+            assert!(runtime.native.logs.is_empty());
+            assert_eq!(observed.borrow().cancelled, vec![pending.id()]);
+            assert_eq!(
+                pending
+                    .complete(Outcome::Rejected("late".into()))
+                    .unwrap_err()
+                    .kind,
+                SendErrorKind::Closed
+            );
+        }
+    }
+    #[test]
+    fn rejected_start_is_recoverable_and_partial_start_failure_is_not_cancelled_twice() {
+        let observed = Rc::new(RefCell::new(Observed {
+            failure: Some(StartError::Rejected("offline".into())),
+            ..Default::default()
+        }));
+        let mut runtime = mount(observed.clone(), false);
+        assert!(runtime.has_pending_events());
+        runtime.poll_events();
+        assert_eq!(runtime.native.logs, vec!["offline"]);
+        assert!(!runtime.is_faulted());
+        drop(runtime);
+        assert!(observed.borrow().cancelled.is_empty());
+    }
+    #[test]
+    fn mutable_view_arguments_are_copied_before_native_start() {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut native = NativeState::default();
+        native.platform = Some(Rc::new(RefCell::new(Box::new(Host(observed.clone())))));
+        let whole = native
+            .buffers
+            .operation(
+                16,
+                &[&Value::String("abcdef".into()), &Value::Null, &Value::Null],
+                0,
+            )
+            .unwrap();
+        let view = native
+            .buffers
+            .operation(10, &[&whole, &Value::Number(1.0), &Value::Number(4.0)], 0)
+            .unwrap();
+        start(&BUFFER, &[&view], &mut native).unwrap();
+        native
+            .buffers
+            .operation(8, &[&whole, &Value::Number(1.0), &Value::Number(88.0)], 0)
+            .unwrap();
+        assert_eq!(
+            observed.borrow().requests[0].0.arguments,
+            vec![OwnedValue::Buffer(b"bcd".to_vec())]
+        );
+        assert_eq!(
+            super::super::buffers::bytes(&whole).unwrap().as_ref(),
+            b"aXcdef"
+        );
+        assert_eq!(native.native_async.storage_bytes(), 3);
+        drop(native);
+        assert_eq!(observed.borrow().cancelled.len(), 1);
+    }
+    #[test]
+    fn queue_backpressure_retains_outcome_for_retry_and_all_limits_are_bounded() {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut native = NativeState::default();
+        native.platform = Some(Rc::new(RefCell::new(Box::new(Host(observed.clone())))));
+        for _ in 0..MAX_PENDING {
+            start(&BINDINGS[0], &[&Value::Number(0.0)], &mut native).unwrap();
+        }
+        assert!(start(&BINDINGS[0], &[&Value::Number(0.0)], &mut native)
+            .unwrap_err()
+            .contains("limit"));
+        let senders: Vec<_> = observed
+            .borrow()
+            .requests
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        let oversized = Outcome::Resolved(OwnedValue::Buffer(vec![0; MAX_PAYLOAD_BYTES + 1]));
+        assert_eq!(
+            senders[0].complete(oversized).unwrap_err().kind,
+            SendErrorKind::TooLarge
+        );
+        for sender in senders.iter().take(8) {
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Buffer(vec![
+                    0;
+                    MAX_PAYLOAD_BYTES
+                ])))
+                .unwrap();
+        }
+        let blocked = senders[8]
+            .complete(Outcome::Resolved(OwnedValue::Buffer(vec![
+                1;
+                MAX_PAYLOAD_BYTES
+            ])))
+            .unwrap_err();
+        assert_eq!(blocked.kind, SendErrorKind::Full);
+        assert_eq!(native.native_async.storage_bytes(), MAX_QUEUED_BYTES);
+        let (id, _) = native.native_async.take_completion().unwrap();
+        native.native_async.remove(id);
+        senders[8].complete(blocked.outcome).unwrap();
+        assert_eq!(native.native_async.storage_bytes(), MAX_QUEUED_BYTES);
+        native.native_async.shutdown(native.platform.as_ref());
+        assert_eq!(native.native_async.storage_bytes(), 0);
+        assert!(!native.native_async.pending());
+        assert_eq!(
+            senders[9]
+                .complete(Outcome::Rejected("late".into()))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Closed
+        );
+    }
+}

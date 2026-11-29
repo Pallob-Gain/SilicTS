@@ -10,7 +10,11 @@ import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
 import { LibraryLanguage, VALUE, unwrapValue } from './library.mjs';
 import { ClassLanguage } from './classes.mjs';
+import { CollectionLanguage } from './collections.mjs';
+import { ControlFlowLanguage } from './control-flow.mjs';
 import { ComponentTemplates } from './components.mjs';
+import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
+import { publicResources } from './resources.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { compilerLibraries } from './libraries.mjs';
@@ -37,7 +41,7 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded' } = {}) {
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir } = {}) {
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
 	const libraries = compilerLibraries(fileName);
@@ -59,13 +63,20 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		let directory = path.dirname(name);
 		while (!virtualDirectories.has(directory)) { virtualDirectories.add(directory); const parent = path.dirname(directory); if (parent === directory) break; directory = parent; }
 	}
-	host.readFile = name => virtualFiles.get(path.resolve(name)) ?? originalReadFile(name);
+	const readSource = name => virtualFiles.get(path.resolve(name)) ?? originalReadFile(name);
+	const lowered = new Map();
+	host.readFile = name => {
+		const text = readSource(name);
+		if (text === undefined || !/\.[jt]sx$/i.test(name) || !isHtmlSource(text)) return text;
+		if (!lowered.has(name)) lowered.set(name, lowerHtmlSource(text, name, readSource));
+		return lowered.get(name);
+	};
 	host.fileExists = name => virtualFiles.has(path.resolve(name)) || originalFileExists(name);
 	host.directoryExists = name => virtualDirectories.has(path.resolve(name)) || !!originalDirectoryExists?.(name);
 	host.getSourceFile = (name, languageVersion, onError, shouldCreateNewSourceFile) =>
-		virtualFiles.has(path.resolve(name))
-			? ts.createSourceFile(name, virtualFiles.get(path.resolve(name)), languageVersion, true,
-				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
+		virtualFiles.has(path.resolve(name)) || /\.[jt]sx$/i.test(name)
+			? ts.createSourceFile(name, host.readFile(name) ?? '', languageVersion, true,
+				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.jsx$/i.test(name) ? ts.ScriptKind.JSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
@@ -79,13 +90,18 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		}).join('\n'));
 	}
 	const sourceFile = program.getSourceFile(fileName);
-	const legacy = fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
+	const legacy = !isHtmlSource(source) && fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
 	if (legacy && target !== undefined) throw new Error('Build targets require a main.ts bootstrap; legacy App.tsx packages use UVM1');
 	const CompilerType = legacy ? Compiler : BootstrapCompiler;
 	const compiler = new CompilerType(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
+	compiler.resources = publicResources(publicDir, assets);
+	if (compiler.resources.length) {
+		if (legacy) throw new Error('Public resources require a main.ts bootstrap');
+		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
+	}
 	const binary = compiler.compile();
-	return { binary, assets: assets === 'external' ? (compiler.assets ?? []) : [] };
+	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources] : [] };
 }
 
 class Compiler {
@@ -443,16 +459,19 @@ class BootstrapCompiler extends Compiler {
 		});
 		this.graph.visit(this.sourceFile, true);
 		this.graph.finalize();
+		this.apiSymbols = this.graph.apiSymbols;
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
 		this.libraryLanguage = new LibraryLanguage(this);
+		this.collectionLanguage = new CollectionLanguage(this);
+		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		this.classes = new ClassLanguage(this);
 		this.classes.prepare?.();
-		this.apiSymbols = this.graph.apiSymbols;
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;
 		startup.async = true;
 		for (const source of this.graph.files) this.asyncLanguage.prepareScope(startup, source.statements);
+		this.asyncLanguage.prepareNamedValues(startup);
 		this.startup = startup.id;
 		for (const source of this.graph.files) for (const statement of source.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isFunctionDeclaration(statement) || ts.isExportDeclaration(statement) ||
@@ -578,7 +597,11 @@ class BootstrapCompiler extends Compiler {
 		const api = ts.isCallExpression(node) ? this.api(node.expression) : undefined;
 		return api?.module === module && api.name === name;
 	}
-	resolveSymbol(node) { return this.graph.resolve(this.checker.getSymbolAtLocation(node)); }
+	resolveSymbol(node) {
+		const symbol = ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+			? this.checker.getShorthandAssignmentValueSymbol(node.parent) : this.checker.getSymbolAtLocation(node);
+		return this.graph.resolve(symbol);
+	}
 	isStaticHandle(node) {
 		node = unwrap(node);
 		return ts.isIdentifier(node) && this.handles.has(this.resolveSymbol(node));
@@ -798,6 +821,7 @@ class BootstrapCompiler extends Compiler {
 	}
 	boundNativeCall(fn, binding, arguments_, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
+		if (binding.asynchronous === true) this.minimumVersion = Math.max(this.minimumVersion, 14);
 		const projected = binding.options ? this.nativeOptions(fn, binding, arguments_, node) : undefined;
 		if (!binding.options && arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
 		for (let index = 0; !binding.options && index < arguments_.length; index++) {
@@ -883,6 +907,8 @@ class BootstrapCompiler extends Compiler {
 		const expression = unwrap(node.expression);
 		const classCall = this.classes?.call(fn,node);
 		if (classCall !== undefined) return classCall;
+		const collectionCall = this.collectionLanguage?.call(fn,node);
+		if (collectionCall !== undefined) return collectionCall;
 		const libraryCall = this.libraryLanguage?.call(fn,node);
 		if (libraryCall !== undefined) return libraryCall;
 		if (node.questionDotToken || expression.questionDotToken)
@@ -1020,6 +1046,10 @@ class FunctionCompiler {
 		}
 	}
 	readTarget(node) {
+		const functionValue=this.compiler.asyncLanguage?.readNamedValue(this,node);
+		if(functionValue!==undefined)return functionValue;
+		const collection = this.compiler.collectionLanguage?.property(this,node);
+		if(collection!==undefined)return collection;
 		const binaryMemory = this.compiler.bufferLanguage?.property(this, node);
 		if (binaryMemory !== undefined) return binaryMemory;
 		const stateId = this.stateId(node);
@@ -1066,6 +1096,8 @@ class FunctionCompiler {
 		node = unwrap(node);
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
 		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
+		const collectionValue=this.compiler.collectionLanguage?.construct(this,node);
+		if(collectionValue!==undefined)return collectionValue;
 		const classValue=this.compiler.classes?.expression(this,node);
 		if(classValue!==undefined) return classValue;
 		const libraryValue=this.compiler.libraryLanguage?.expression(this,node);
@@ -1146,6 +1178,8 @@ class FunctionCompiler {
 		this.fail(node, `Unsupported expression: ${ts.SyntaxKind[node.kind]}`);
 	}
 	binary(node) {
+		const collectionValue=this.compiler.collectionLanguage?.binary(this,node);
+		if(collectionValue!==undefined)return collectionValue;
 		const binaryMemory = this.compiler.bufferLanguage?.binary(this, node);
 		if (binaryMemory !== undefined) return binaryMemory;
 		const classBinary=this.compiler.classes?.binary?.(this,node);
@@ -1339,6 +1373,7 @@ class FunctionCompiler {
 		}
 	}
 	statement(node) {
+		if(this.compiler.controlFlowLanguage?.statement(this,node))return;
 		if(ts.isClassDeclaration(node)&&this.compiler.classes){this.compiler.classes.declaration(this,node);return;}
 		if (ts.isBlock(node)) { this.block(node); return; }
 		if (ts.isThrowStatement(node)) {
@@ -1372,8 +1407,8 @@ class FunctionCompiler {
 		if (ts.isForStatement(node) || ts.isWhileStatement(node)) { this.loop(node); return; }
 		if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
 			if (node.label) this.fail(node, 'Labeled break and continue are unsupported');
-			const loop = this.loops.at(-1);
-			if (!loop) this.fail(node, 'break and continue require an enclosing loop');
+			const loop = ts.isBreakStatement(node)?this.loops.at(-1):this.loops.findLast(scope=>scope.kind!=='switch');
+			if (!loop) this.fail(node, ts.isBreakStatement(node)?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
 			this.loopJump(loop, ts.isBreakStatement(node) ? 'breaks' : 'continues'); return;
 		}
 		this.fail(node, `Unsupported statement: ${ts.SyntaxKind[node.kind]}`);

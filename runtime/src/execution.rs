@@ -10,6 +10,7 @@ struct SuspendedFrame {
 }
 
 pub(super) struct Machine<'a> {
+    assets: &'a Assets,
     functions: &'a [Function],
     imports: &'a [native::Import],
     constants: &'a [Value],
@@ -222,19 +223,27 @@ impl Machine<'_> {
         window: usize,
     ) -> Result<()> {
         let range = arguments(window, self.registers.len()).ok_or("invalid buffer arguments")?;
-        let args = range
-            .map(|id| register(&self.registers, id))
-            .collect::<Result<Vec<_>>>()?;
-        let other_bytes = *self.live_strings
-            + self.register_strings
-            + self.suspended_strings
-            + self.native.asynchronous.storage_bytes()
-            + self.native.values.storage_bytes()
-            + self.native.io.storage_bytes();
+        let count = range.len();
+        let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
+        for (slot, id) in slots.iter_mut().zip(range) {
+            *slot = register(&self.registers, id)?;
+        }
+        let args = &slots[..count];
+        let other_bytes = if buffers::Registry::needs_storage_budget(operation) {
+            *self.live_strings
+                + self.register_strings
+                + self.suspended_strings
+                + self.native.asynchronous.storage_bytes()
+                + self.native.values.storage_bytes()
+                + self.native.io.storage_bytes()
+                + self.native.native_async.storage_bytes()
+        } else {
+            0
+        };
         let value = self
             .native
             .buffers
-            .operation(operation, &args, other_bytes)?;
+            .operation(operation, args, other_bytes)?;
         let value =
             if self.functions[self.function_id].modern_values && matches!(value, Value::Null) {
                 Value::Undefined
@@ -252,16 +261,24 @@ impl Machine<'_> {
     ) -> Result<()> {
         let range =
             arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
-        let args = range
-            .map(|id| register(&self.registers, id))
-            .collect::<Result<Vec<_>>>()?;
-        let other = *self.live_strings
-            + self.register_strings
-            + self.suspended_strings
-            + self.native.asynchronous.storage_bytes()
-            + self.native.buffers.storage_bytes()
-            + self.native.io.storage_bytes();
-        let value = self.native.values.operation(operation, &args, other)?;
+        let count = range.len();
+        let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
+        for (slot, id) in slots.iter_mut().zip(range) {
+            *slot = register(&self.registers, id)?;
+        }
+        let args = &slots[..count];
+        let other = if values::needs_storage_budget(operation) {
+            *self.live_strings
+                + self.register_strings
+                + self.suspended_strings
+                + self.native.asynchronous.storage_bytes()
+                + self.native.buffers.storage_bytes()
+                + self.native.io.storage_bytes()
+                + self.native.native_async.storage_bytes()
+        } else {
+            0
+        };
+        let value = self.native.values.operation(operation, args, other)?;
         self.assign(destination, value)
     }
 
@@ -511,6 +528,7 @@ impl Machine<'_> {
                     *imports.get(b).ok_or("invalid native import")?,
                     &arguments,
                     native,
+                    self.assets,
                 )?)
             }
             _ => return Err("invalid opcode".into()),
@@ -638,10 +656,12 @@ pub(super) fn execute(
     metrics: &mut Metrics,
     live_strings: &mut usize,
     native: &mut NativeState,
+    assets: &Assets,
     compiled: Option<&CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
     let dependencies = vec![0; states.len().div_ceil(64)];
     let mut machine = Machine {
+        assets,
         functions,
         imports,
         constants,

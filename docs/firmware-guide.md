@@ -59,10 +59,15 @@ build. It contains:
 | `project/` / `build/` | Generated ESP-IDF project and build diagnostics |
 
 The merged image starts at flash offset `0x0`. Use the selected board's normal
-ESP-IDF/esptool process when hardware is ready. The reference partition table has
-a 3 MiB factory application partition and a 4.9375 MiB resource partition; IDF
-rejects an oversized application and the SilicTS packer rejects oversized resources.
-There is no OTA partition in this reference layout.
+ESP-IDF/esptool process when hardware is ready. Applications using networking
+select the `network-4m` layout: a 4 MiB factory application partition and a
+3.9375 MiB resource partition starting at `0x410000`. Other applications retain
+`reference-3m`: 3 MiB for the application and 4.9375 MiB for resources starting at
+`0x310000`. Both fit the reference 8 MiB flash and leave NVS at its existing address.
+The manifest records `flashLayout`; the uploader checks the matching partition
+table, application limit, and resource offsets. Older manifests remain compatible
+with the original layout. IDF rejects oversized applications and the packer rejects
+oversized resources. Neither layout provides an OTA partition.
 
 The Windows cross-build validation on 2026-11-28 produced these application image
 sizes (bootloader/partition data and ELF debug symbols are separate):
@@ -256,3 +261,27 @@ does not automatically synchronize that clock. `timer.getMicroseconds()` from
 Neither API feeds the watchdog. Build `examples/timers/main.ts` to exercise
 async functions, timeout/interval cancellation, clocks, and async finalizers;
 see the [async guide](async-guide.md) for commands and implemented API limits.
+
+## Wi-Fi startup and RAM
+
+Network-enabled firmware applies [additional reference defaults](../platforms/esp32s3/sdkconfig.network.defaults): ordinary allocations larger than 256 bytes prefer PSRAM, 128 KiB of internal memory is reserved for allocations that require it, and eligible Wi-Fi/lwIP allocations prefer PSRAM. The base reference profile still requires 8 MiB octal PSRAM; this change does not add support for a board without PSRAM. Non-network builds retain the base defaults.
+
+Task stacks and Wi-Fi/DMA allocations still need internal SRAM. The reserve is a shared pool that these allocations consume, not a promise of 128 KiB remaining free. See [ESP-IDF external RAM allocation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-guides/external-ram.html). The application stack remains 64 KiB; the network backend starts one worker and adds workers only when blocked I/O needs concurrency.
+
+`wifi:create wifi task: failed to create task` followed by `WiFi initialization: ESP_ERR_NO_MEM` means Wi-Fi could not allocate its startup resources. Older networking builds preferred internal SRAM for decoded program metadata and allocated all four network worker stacks before Wi-Fi startup. Even AOT packages retain verification/runtime metadata; application instructions still execute as native code.
+
+Rebuild the firmware after updating SilicTS, then upload the generated directory using the existing upload command. Generated ESP-IDF configuration is recreated during the build, so no manual cache deletion is required. Network startup diagnostics report internal free memory, the largest available block, PSRAM, and worker-stack usage. If startup still fails, capture those lines and the complete boot log, including PSRAM detection, to distinguish total memory pressure from fragmentation or a different board configuration. Building alone does not verify radio operation on the device.
+
+## Idle-task watchdog after server startup
+
+If the console has already printed a station IP and dashboard URL, Wi-Fi and HTTP startup succeeded. A later watchdog report naming `IDLE0` and `CPU 0: main` indicates that the main task kept CPU 0 busy long enough to starve its idle task. The IP address is not the cause. Preserve the complete backtrace and decode it against the matching `firmware.elf` before changing watchdog settings.
+
+An observed dashboard backtrace identified repeated async-memory accounting during SSR. Accounting now sums each registered live async value directly, preserving alias/cycle handling and allocation limits without allocating a graph walk on each check. SSR props also avoid re-parsing internally serialized JSON through the source-level request parser. Async job boundaries periodically allow FreeRTOS idle work; see [async scheduling](async-guide.md). This does not feed an application watchdog, disable ESP-IDF's automatic watchdog, or preempt a synchronous user loop.
+
+## Slow HTTP responses and connection reuse
+
+The ESP HTTP adapter wakes the HTTP server after releasing an asynchronous request. ESP-IDF 5.5.1 excludes that request's socket from its wait while application work owns it; completing the request alone does not wake the wait. Without the wakeup, a browser's next request on the same connection can stall until unrelated activity arrives. The wakeup carries no request pointer, retries a full control queue from worker polling, and is cleared when the server stops.
+
+Accepted HTTP sockets also request `TCP_NODELAY` so small header and chunk writes do not wait for Nagle buffering. This is best effort: failure to set the option leaves socket ownership and connection handling unchanged. The Wi-Fi dashboard explicitly selects station `powerSave: 'none'` to favor response time; other station applications retain the SDK's `'minimum'` default. See the [networking guide](networking-guide.md) for the power tradeoff.
+
+The dashboard renders its initial page on the device, then uses bounded browser API requests to update state. This avoids repeating SSR and reloading assets for each LED action. Compare the initial page, `/api/status`, and repeated requests on one connection when investigating latency; keep simulator timings separate from measurements on the board. Runtime property/string reads avoid unnecessary allocation-budget scans and temporary copies while preserving the existing limits.

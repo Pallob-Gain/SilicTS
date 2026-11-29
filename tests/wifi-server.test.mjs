@@ -1,0 +1,95 @@
+// SilicTS complete SSR dashboard over real HTTP. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+import { startHost, fetchHttp } from './network-fixtures.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const example = join(root, 'examples', 'wifi-server');
+const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'), 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+
+async function fixture(mode) {
+	await mkdir(join(root, 'out'), { recursive: true });
+	const directory = await mkdtemp(join(root, 'out', 'wifi-example-'));
+	// Ephemeral loopback port avoids changing the example's normal 8080 address.
+	const source = (await readFile(join(example, 'main.ts'), 'utf8')).replace('network.simulated ? 8080 : 80', 'network.simulated ? 0 : 80');
+	const artifact = compileSourceArtifact(source, { fileName: join(example, 'main.ts'), target: 'desktop', assets: mode, publicDir: join(example, 'public') });
+	const input = join(directory, 'dashboard.uvm');
+	await writeFile(input, artifact.binary);
+	for (const asset of artifact.assets) {
+		await mkdir(dirname(join(directory, asset.path)), { recursive: true });
+		await writeFile(join(directory, asset.path), asset.data);
+	}
+	return { directory, input };
+}
+
+async function dashboard(host) {
+	const address = await host.waitLog(line => line.startsWith('SilicTS SSR dashboard: http://'));
+	const port = Number(new URL(address.slice('SilicTS SSR dashboard: '.length)).port);
+	const home = await fetchHttp(port, '/');
+	assert.equal(home.status, 200);
+	assert.ok(home.body.startsWith('<!doctype html><html lang="en">'));
+	assert.match(home.body, /action="\/led" method="post"/);
+	assert.match(home.body, /SIMULATED DEVICE/);
+	assert.match(home.body, /<script src="\/dashboard\.js" defer><\/script>/);
+	assert.doesNotMatch(home.body, /onclick=|onsubmit=/i);
+	assert.match(home.body, /id="led-form" action="\/led" method="post"/);
+	let status = JSON.parse((await fetchHttp(port, '/api/status')).body);
+	assert.equal(status.led, false);
+	assert.equal(status.simulated, true);
+	const toggled = await fetchHttp(port, '/led', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'action=toggle' });
+	assert.equal(toggled.status, 303);
+	assert.equal(toggled.headers.location, '/');
+	assert.match((await fetchHttp(port, '/')).body, /LED is on/);
+	status = JSON.parse((await fetchHttp(port, '/api/status')).body);
+	assert.equal(status.led, true);
+	assert.ok(status.requests >= 5);
+	assert.ok(status.uptimeUs >= 0);
+	for (const [path, mime] of [['styles.css', 'text/css'], ['mark.svg', 'image/svg+xml'], ['dashboard.js', 'text/javascript']]) {
+		const asset = await fetchHttp(port, '/' + path);
+		assert.equal(asset.status, 200);
+		assert.ok(asset.headers['content-type'].startsWith(mime));
+		assert.equal(asset.body, await readFile(join(example, 'public', path), 'utf8'));
+		assert.equal((await fetchHttp(port, '/' + path, { method: 'HEAD' })).body, '');
+	}
+	assert.equal((await fetchHttp(port, '/missing')).status, 404);
+	assert.equal((await fetchHttp(port, '/led')).status, 405);
+	assert.equal((await fetchHttp(port, '/styles.css', { method: 'POST' })).status, 405);
+	assert.equal((await fetchHttp(port, '/led', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'action=wrong' })).status, 400);
+	const ledCommand = body => fetchHttp(port, '/api/led', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+	for (let repeat = 0; repeat < 2; repeat++) {
+		const saved = await ledCommand('{"led":false}');
+		assert.equal(saved.status, 200);
+		assert.deepEqual(JSON.parse(saved.body), { led: false });
+	}
+	for (const body of ['{"led":"true"}', '{"led":true,"extra":1}', '{"other":true}', 'null', '[]', '{']) {
+		assert.equal((await ledCommand(body)).status, 400, body);
+	}
+	assert.equal((await ledCommand(' '.repeat(129))).status, 413);
+	assert.equal((await fetchHttp(port, '/api/led', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{"led":true}' })).status, 415);
+	assert.equal(JSON.parse((await fetchHttp(port, '/api/status')).body).led, false, 'invalid commands must not change GPIO');
+}
+
+test('Wi-Fi dashboard renders per request, controls GPIO, and streams embedded/external raw resources', { timeout: 120000 }, async () => {
+	for (const mode of ['embedded', 'external']) {
+		const { input } = await fixture(mode);
+		const host = startHost(runtime, [input], root);
+		try { await dashboard(host); } finally { await host.stop(); }
+	}
+});
+
+let clang, missing;
+try { clang = findClang(); } catch (error) { missing = error.message; }
+test('LLVM AOT runs the complete Wi-Fi dashboard and copies raw resources beside the executable', {
+	timeout: 600000, skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+}, async () => {
+	assert.ok(clang, missing);
+	const { input, directory } = await fixture('external');
+	const result = await buildAot({ input, clang, opt: '2', output: join(directory, 'native', process.platform === 'win32' ? 'dashboard.exe' : 'dashboard') }, { quiet: true });
+	const host = startHost(result.output, [], root);
+	try { await dashboard(host); } finally { await host.stop(); }
+});

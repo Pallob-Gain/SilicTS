@@ -366,14 +366,23 @@ fn native_gpio_imports_use_per_mount_opaque_identities_and_output_permissions() 
     assert_eq!(runtime.native.gpio_values, [true, true]);
     let old = Value::Gpio(runtime.native.gpio_handles[0].clone());
     runtime.command("reset").unwrap();
-    assert!(
-        native::invoke(Import::GpioRead, &[&old], &mut runtime.native)
-            .unwrap_err()
-            .contains("stale")
-    );
+    assert!(native::invoke(
+        Import::GpioRead,
+        &[&old],
+        &mut runtime.native,
+        &runtime.package.assets
+    )
+    .unwrap_err()
+    .contains("stale"));
     runtime.command("dispose").unwrap();
     assert!(runtime.native.gpio_handles.is_empty());
-    assert!(native::invoke(Import::GpioRead, &[&old], &mut runtime.native).is_err());
+    assert!(native::invoke(
+        Import::GpioRead,
+        &[&old],
+        &mut runtime.native,
+        &runtime.package.assets
+    )
+    .is_err());
     for (first, value, expected) in [
         (instruction(0, 0, 5, 0), 8, "opaque GPIO handle"),
         (instruction(34, 0, 1, 0), 8, "output handle"),

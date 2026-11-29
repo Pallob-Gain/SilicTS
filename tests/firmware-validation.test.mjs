@@ -5,10 +5,53 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, symlink, unlink, truncate } fr
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareFirmwareDirectory, assertFirmwareOutputPath, readFirmwarePackage, validateFirmwareHardware, MAX_FIRMWARE_PACKAGE_BYTES } from '../tools/firmware-validation.mjs';
+import { packFirmwareAssets } from '../tools/firmware.mjs';
+import { mergeFirmwareSdkconfig } from '../tools/firmware-config.mjs';
+import { crc32 } from '../compiler/bytecode.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const application=()=>({target:'uvm-esp32s3-reference',chip:'esp32s3',revision:'1',buses:[],gpios:[],display:null});
 const display=()=>({...application(),buses:[{kind:'spi',port:2,pins:{sck:12,mosi:11,miso:null},frequencyHz:0}],display:{driver:'st7789',width:320,height:240,connection:{kind:'spi',bus:0,cs:10,dc:9,reset:8,frequencyHz:20000000,mode:0}}});
+
+test('network firmware replaces conflicting memory settings while preserving the board and main stack',async()=>{
+	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
+	const network=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
+	assert.equal(mergeFirmwareSdkconfig(base,''),base);
+	const merged=mergeFirmwareSdkconfig(base+'\r\n# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set\r\n',network);
+	const assignments=[...merged.matchAll(/^(CONFIG_[A-Z0-9_]+)=(.*)$/gm)];
+	const settings=new Map(assignments.map(([,key,value])=>[key,value]));
+	assert.equal(settings.size,assignments.length,'Kconfig must not receive duplicate assignments');
+	assert.equal(settings.get('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL'),'256');
+	assert.equal(settings.get('CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL'),'131072');
+	assert.equal(settings.get('CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP'),'y');
+	assert.equal(settings.get('CONFIG_ESP_MAIN_TASK_STACK_SIZE'),'65536');
+	assert.equal(settings.get('CONFIG_SPIRAM_MODE_OCT'),'y');
+	assert.equal(settings.get('CONFIG_ESPTOOLPY_FLASHSIZE_8MB'),'y');
+	assert.doesNotMatch(merged,/# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set/);
+	assert.equal(mergeFirmwareSdkconfig('CONFIG_FEATURE=y\nCONFIG_OTHER=7\n','# CONFIG_FEATURE is not set\n'),
+		'CONFIG_OTHER=7\n\n# CONFIG_FEATURE is not set\n');
+});
+
+test('firmware packs image and raw web resources into one verified aligned flash manifest',async()=>{
+	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','firmware-resources-'));
+	try {
+		const assets=join(directory,'assets'),output=join(directory,'device');await mkdir(assets);await mkdir(output);
+		const image=Buffer.from([1,2,3]),web=Buffer.from('body { color: red; }');
+		const imagePath=`assets/${'a'.repeat(64)}.rgba8`,webPath=`assets/${'b'.repeat(64)}.bin`;
+		await writeFile(join(directory,imagePath),image);await writeFile(join(directory,webPath),web);
+		const descriptors=[{storage:'external',path:imagePath,byteLength:image.length,crc32:crc32(image)},
+			{storage:'external',path:webPath,byteLength:web.length,checksum:crc32(web)}];
+		const packed=await packFirmwareAssets(join(directory,'app.uvm'),[...descriptors,descriptors[1]],output);
+		assert.deepEqual(packed.entries,[[imagePath,0,image.length],[webPath,4,web.length]]);
+		assert.deepEqual(await readFile(join(output,'assets.bin')),Buffer.concat([image,Buffer.from([255]),web]));
+		assert.match(await readFile(join(output,'assets.rs'),'utf8'),/\.bin",4,20/);
+		await writeFile(join(directory,webPath),Buffer.alloc(web.length));
+		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),descriptors,output),/checksum/);
+		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),[{...descriptors[1],path:'assets/../outside.bin'}],output),/Invalid external asset path/);
+		const oversized=Buffer.alloc(0x3f0001);await writeFile(join(directory,webPath),oversized);
+		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),[{...descriptors[1],byteLength:oversized.length,checksum:crc32(oversized)}],output,'network-4m'),/network-4m flash asset partition/);
+	}finally{assert.equal(dirname(directory),join(root,'out'));await rm(directory,{recursive:true,force:true});}
+});
 
 test('firmware validates complete native pin ownership and display configuration',()=>{
 	assert.doesNotThrow(()=>validateFirmwareHardware({application:application()},{claimedPins:[8,9,10,11,12],exclusiveDisplay:true}));

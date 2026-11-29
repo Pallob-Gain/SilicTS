@@ -1,0 +1,81 @@
+// SilicTS streaming HTML compiler tests. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compileSource } from '../compiler/index.mjs';
+import { lowerHtmlSource } from '../compiler/ssr.mjs';
+import { app, heading, main } from './ssr-fixtures.mjs';
+
+test('opt-in HTML JSX compiles through ordinary modules and async functions', () => {
+	const binary = compileSource(main, { fileName: 'out/ssr-test/main.ts', files: { 'app.jsx': app, 'heading.jsx': heading }, target: 'desktop' });
+	assert.ok(binary.length > 0);
+});
+
+test('HTML lowering rejects effects and unsafe markup before execution', () => {
+	for (const [body, pattern] of [
+		['return <button onClick="alert(1)">x</button>', /Attribute onClick/],
+		['return <iframe srcdoc="x"/>', /Attribute srcdoc/],
+		['return <div dangerouslySetInnerHTML="x"/>', /Attribute dangerouslySetInnerHTML/],
+		['return <script>{props.title}</script>', /script/],
+		['return <div style="color:red"/>', /Attribute style/],
+		['return <img srcset="javascript:x"/>', /Attribute srcset/],
+		['return <img>invalid</img>', /Void element/],
+		['props.value++; return <p/>', /free of mutation|expression statements/],
+		['console.log("effect"); return <p/>', /data-only|pure scalar/],
+		['return <ul>{props.items.map(item => <li>{item}</li>)}</ul>', /use each/],
+		['return App(props)', /Recursive/],
+		['return <App/>', /Recursive/],
+		['return <div {...props}/>', /Spread attributes/],
+	]) {
+		const source = `/** @jsxImportSource @silicts/ssr */\nexport function App(props) { ${body} }`;
+		assert.throws(() => lowerHtmlSource(source, 'app.jsx', () => undefined), pattern, body);
+	}
+	assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nimport { gpio } from '@silicts/hardware'; export function App(){return <p/>;}`, 'app.jsx', () => undefined), /request handler/);
+});
+
+test('external scripts require a literal same-origin path, defer and an empty body', () => {
+	for (const element of ['<script src="/dashboard.js" defer></script>', '<script src={"/assets/dashboard.js"} defer={true} />']) {
+		const lowered = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return ${element}; }`, 'app.jsx', () => undefined);
+		assert.match(lowered, /<script src=/);
+		assert.doesNotMatch(lowered, /await __silicts_html_attribute/);
+	}
+	for (const element of [
+		'<script src="/dashboard.js"></script>', '<script src="/dashboard.js" defer={false}></script>',
+		'<script src={props.script} defer></script>', '<script src="https://example.test/app.js" defer></script>',
+		'<script src="//example.test/app.js" defer></script>', '<script src="/../app.js" defer></script>',
+		'<script src="/a/%2e%2e/app.js" defer></script>', '<script src="/app.js?mode=x" defer></script>',
+		'<script src="/app.js#x" defer></script>', '<script src="/app.js" defer onLoad="run()"></script>',
+		'<script src="/app.js" defer async></script>', '<script src="/app.js" src="/other.js" defer></script>',
+		'<script src="/app.js" defer>alert(1)</script>', '<script src="/app.js" defer>{props.code}</script>',
+		'<script {...props}></script>', '<script src="/app.js" defer={props.ready}></script>',
+	]) assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return ${element}; }`, 'app.jsx', () => undefined), /script/);
+});
+
+test('large static HTML is split into bounded compiler functions', () => {
+	const source = `/** @jsxImportSource @silicts/ssr */\nexport function App() { return <div>${'<p>Hello</p>'.repeat(200)}</div>; }`;
+	assert.ok(compileSource(`import { render } from '@silicts/ssr'; import { App } from './app'; await render(App, {}, {write: async (text:string):Promise<void> => { console.log(text.length); }});`, {
+		fileName: 'out/ssr-large/main.ts', files: { 'app.jsx': source }, target: 'desktop',
+	}).length > 0);
+});
+
+test('literal HTML attributes and adjacent markup are emitted as coalesced constants', () => {
+	const source = `/** @jsxImportSource @silicts/ssr */
+export function App() { return <main className="dashboard"><a href="/settings?a=1&amp;b=2">Home</a><input disabled checked={false} value={'<&"'}/><p data-count={-2}>{'hello'}{17}{null}{false}</p></main>; }`;
+	const lowered = lowerHtmlSource(source, 'app.jsx', () => undefined);
+	assert.doesNotMatch(lowered, /await __silicts_html_(attribute|child|write)\(/);
+	assert.equal((lowered.match(/await __silicts_html_writer\.write\(/g) ?? []).length, 1);
+	assert.match(lowered, /&lt;&amp;&quot;/);
+	assert.match(lowered, /disabled/);
+	assert.doesNotMatch(lowered, / checked/);
+});
+
+test('unsafe literal URLs and invalid literal Boolean attributes fail before compilation', () => {
+	for (const value of ['javascript:alert(1)', 'JaVaScRiPt:x', 'data:text/html,x', '\njavascript:x', 'java\tscript:x', '\\evil.test/x']) {
+		const source = `/** @jsxImportSource @silicts/ssr */\nexport function App() { return <a href={${JSON.stringify(value)}}>x</a>; }`;
+		assert.throws(() => lowerHtmlSource(source, 'app.jsx', () => undefined), /URL/);
+	}
+	assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return <input disabled="false"/>; }`, 'app.jsx', () => undefined), /Boolean attribute/);
+	const dynamic = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <a title={props.title} href={props.url}>x</a>; }`, 'app.jsx', () => undefined);
+	assert.match(dynamic, /await __silicts_html_attribute\(__silicts_html_writer, "title", props.title/);
+	assert.match(dynamic, /await __silicts_html_attribute\(__silicts_html_writer, "href", props.url/);
+	assert.ok(dynamic.indexOf('"title", props.title') < dynamic.indexOf('"href", props.url'));
+});

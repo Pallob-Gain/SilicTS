@@ -2,7 +2,7 @@
 
 For a current checklist of implemented, partial, and missing features, see the [feature implementation tracker](feature-status.md). It separates TypeScript/JavaScript support from platform capabilities and records restrictions, evidence, and how to update each status.
 
-SilicTS currently compiles a restricted TypeScript/TSX application into a verified bytecode package and executes it in a Rust desktop runtime. Display support is optional, and PNGs used by Image widgets can be embedded or kept as compiled external resources, with on-demand image reads and a bounded image cache. Target profiles, SPI/I2C wiring, and UART declarations are validated; GPIO levels are simulated and UART `onData` callbacks receive immutable byte buffers through Windows COM pairs or Linux/POSIX PTYs. TCP is an explicit optional transport. Explicit throw/catch/finally and Error values support application recovery, with visible panic diagnostics and reset for uncaught exceptions or fatal VM traps. Fatal traps bypass application catch/finally. The reference ESP-IDF host integrates physical GPIO/UART and an LVGL ST7789 display; execution on a chosen board and hardware performance measurements remain to be validated.
+SilicTS compiles a restricted TypeScript/TSX application into a verified `.uvm` package for a Rust desktop interpreter or LLVM native execution. Display support is optional; LVGL images use embedded/external pixels and a bounded image cache. Target profiles and physical GPIO/UART/peripherals are separate from desktop simulation. Application networking now supplies Wi-Fi, TCP, HTTP routing, request-time HTML JSX rendering, and raw resource streaming; see the [networking guide](networking-guide.md). Desktop uses real sockets and explicitly simulated Wi-Fi. UART COM/PTY transports remain independent. Explicit throws, supported rejections, catch/finally, and bounded panic/reset behavior retain their existing policies. ESP32-S3 firmware links against ESP-IDF; physical board validation and embedded performance measurements remain separate.
 
 ## Build and use applications
 
@@ -23,6 +23,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
 | [Writing source libraries](libraries-guide.md) | Runtime objects/arrays, generic functions, source module initialization, standard library subset, and memory policy |
+| [Collections, control flow, and request parsing](collections-guide.md) | Switch, for-of/for-in, bounded Map/Set, built-in iterators, and recoverable JSON input |
 | [Classes and modern decorators](classes-guide.md) | Instances, inheritance, private members, accessors, decorators, initializer ordering, and compatibility boundaries |
 | [SPI/I2C source libraries](bus-libraries-guide.md) | Reusable opaque bus handles, bounded transfers, TMP102 driver, and simulated replies |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
@@ -48,6 +49,12 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
+| [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
+| [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
+| [Server-side HTML rendering](ssr-guide.md) | Marked JSX/TSX, request data, escaped streaming HTML, components, lazy lists, and raw resource integration |
+| [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M4 scope, later WebSockets, and the separate application-thread design |
+| [UVM15 capabilities and resources](spec/package-v15.md) | Opaque dynamic network handles and indexed embedded/external raw web files |
+| [UVM14 collections and async imports](spec/package-v14.md) | Bounded collection/iterator operations and trusted asynchronous native registries |
 | [UVM13 values and calls](spec/package-v13.md) | Distinct undefined, objects/arrays, prototypes/classes, receiver/rest calls, Promise reactions, verification, and bounded ownership |
 | [UVM12 package and protocol](spec/package-v12.md) | Peripheral resources, opaque native handles, GPIO edge callbacks and simulation commands |
 | [UVM11 package and protocol](spec/package-v11.md) | Managed binary storage/views and verified buffer operations |

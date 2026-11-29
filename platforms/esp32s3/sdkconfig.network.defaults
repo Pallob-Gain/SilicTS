@@ -1,0 +1,10 @@
+# SilicTS networking additions to the N8R8 reference configuration.
+# Keep ordinary program metadata/buffers in PSRAM and reserve internal memory
+# for task stacks, Wi-Fi queues and DMA. The 64 KiB application stack is unchanged.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=131072
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Keep ESP-IDF's PSRAM-compatible Wi-Fi buffer defaults (including static TX).
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=4096
+CONFIG_HTTPD_MAX_URI_LEN=1024
+CONFIG_LWIP_MAX_SOCKETS=32

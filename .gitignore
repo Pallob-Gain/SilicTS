@@ -8,3 +8,4 @@
 *.simulator.json
 # Ignore Windows desktop configuration files (del /s /ah desktop.ini)
 **/desktop.ini
+/examples/wifi-server/config.local.ts

@@ -200,6 +200,13 @@ impl Registry {
         Ok(result)
     }
 
+    pub(super) fn needs_storage_budget(op: usize) -> bool {
+        // These operations only inspect or modify existing backing bytes (or
+        // return a scalar/string checked by Machine::assign). Keep allocation
+        // and scratch-buffer operations on the full combined-budget path.
+        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23)
+    }
+
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
         if !valid_buffer_operation(op, args.len()) {
             return Err("invalid buffer operation arguments".into());
@@ -798,7 +805,7 @@ fn byte_array(value: &Value) -> Result<&View> {
         Err("expected a Buffer or Uint8Array".into())
     }
 }
-fn element_length(value: &Value) -> Result<usize> {
+pub(super) fn element_length(value: &Value) -> Result<usize> {
     match value {
         Value::ByteView(v) => {
             indexed(v)?;
@@ -808,7 +815,7 @@ fn element_length(value: &Value) -> Result<usize> {
         _ => Err("expected a typed array or byte buffer".into()),
     }
 }
-fn element(value: &Value, index: usize) -> Result<f64> {
+pub(super) fn element(value: &Value, index: usize) -> Result<f64> {
     match value {
         Value::ByteView(v) => get(v, index),
         Value::Buffer(v) => Ok(v[index] as f64),

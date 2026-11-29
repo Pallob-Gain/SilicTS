@@ -28,8 +28,20 @@ fn name(value: &str) -> bool {
 }
 
 pub fn load(path: Option<&Path>) -> Result<&'static [Binding], String> {
+    parse(&read(path)?)
+}
+
+/// Asynchronous metadata uses four TSV fields: name, version, parameters, result.
+/// Its names resolve only through the separate trusted async registry at runtime.
+pub fn load_async(
+    path: Option<&Path>,
+) -> Result<&'static [uvm_runtime::native_async::Binding], String> {
+    parse_async(&read(path)?)
+}
+
+fn read(path: Option<&Path>) -> Result<String, String> {
     let Some(path) = path else {
-        return Ok(&[]);
+        return Ok(String::new());
     };
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
@@ -43,7 +55,48 @@ pub fn load(path: Option<&Path>) -> Result<&'static [Binding], String> {
     if text.len() > 1024 * 1024 {
         return Err("native registry exceeds 1 MiB".into());
     }
-    parse(&text)
+    Ok(text)
+}
+
+fn parse_async(text: &str) -> Result<&'static [uvm_runtime::native_async::Binding], String> {
+    let mut bindings = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 4 || !name(fields[0]) || fields[0].starts_with("uvm.") {
+            return Err("invalid async native registry record".into());
+        }
+        if !names.insert(fields[0]) {
+            return Err("duplicate async native registry name".into());
+        }
+        let version = fields[1]
+            .parse::<u16>()
+            .ok()
+            .filter(|version| *version > 0)
+            .ok_or("invalid async native binding version")?;
+        let parameters = if fields[2].is_empty() {
+            Vec::new()
+        } else {
+            fields[2]
+                .split(',')
+                .map(kind)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if parameters.len() > 32 || parameters.contains(&Type::Void) {
+            return Err("invalid async native binding parameters".into());
+        }
+        let result = kind(fields[3])?;
+        bindings.push(uvm_runtime::native_async::Binding {
+            name: Box::leak(fields[0].to_string().into_boxed_str()),
+            version,
+            parameters: Box::leak(parameters.into_boxed_slice()),
+            result,
+        });
+        if bindings.len() > 256 {
+            return Err("async native registry exceeds 256 bindings".into());
+        }
+    }
+    Ok(Box::leak(bindings.into_boxed_slice()))
 }
 
 fn parse(text: &str) -> Result<&'static [Binding], String> {
@@ -124,5 +177,23 @@ mod tests {
             .map(|i| format!("example.f{i}\t1\texample\t\tvoid\n"))
             .collect::<String>();
         assert!(parse(&too_many).is_err());
+    }
+    #[test]
+    fn async_metadata_is_separate_and_rejects_invalid_capabilities() {
+        let bindings =
+            parse_async("platform.read\t1\tnumber,buffer\tbuffer\nplatform.flush\t2\t\tvoid\n")
+                .unwrap();
+        assert_eq!(bindings[0].parameters, &[Type::Number, Type::Buffer]);
+        assert_eq!(bindings[1].result, Type::Void);
+        for invalid in [
+            "uvm.forged\t1\t\tvoid",
+            "x\t0\t\tvoid",
+            "x\t1\tvoid\tnumber",
+            "x\t1\t\tpromise",
+            "x\t1\t\tvoid\nx\t2\t\tvoid",
+            "x\t1\tlibrary\t\tvoid",
+        ] {
+            assert!(parse_async(invalid).is_err(), "{invalid}");
+        }
     }
 }

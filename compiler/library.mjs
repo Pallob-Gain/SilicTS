@@ -40,7 +40,13 @@ export class LibraryLanguage {
 	string(type) { type=this.compiler.checker.getNonNullableType(type);return (type.isUnion() ? type.types : [type]).every(item => !!(item.flags & ts.TypeFlags.StringLike)); }
 	object(type) {
 		if (type.isUnion()) return type.types.some(item => this.object(item));
+		if (type.flags & ts.TypeFlags.TypeParameter) {
+			const base = this.compiler.checker.getBaseConstraintOfType(type);
+			return !!base && base !== type && this.object(base);
+		}
 		if(this.compiler.classes?.decoratorType?.(type))return true;
+		if(this.compiler.collectionLanguage?.isResult(type))return true;
+		if(this.compiler.collectionLanguage?.kind(type))return false;
 		if(type.flags & ts.TypeFlags.Any) return true;
 		if (!(type.flags & ts.TypeFlags.Object)) return false;
 		if (this.compiler.isNativeHandleType(type) || this.compiler.isSerialBufferType(type) || this.compiler.isErrorType(type) ||
@@ -50,7 +56,7 @@ export class LibraryLanguage {
 		return this.array(type) || !symbol?.declarations?.every(item => item.getSourceFile().isDeclarationFile);
 	}
 	aggregateError(type) {return type.getSymbol()?.name==='AggregateError'&&type.getSymbol()?.declarations?.every(node=>node.getSourceFile().isDeclarationFile);}
-	type(type) { return this.object(type) || this.aggregateError(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
+	type(type) { return this.object(type) || this.aggregateError(type) || !!this.compiler.collectionLanguage?.kind(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
 	checkAssertion(node) {
 		for(let current=node;current&&(ts.isParenthesizedExpression(current)||ts.isAsExpression(current)||ts.isTypeAssertionExpression(current)||ts.isNonNullExpression(current)||ts.isSatisfiesExpression(current));current=current.expression){
 			if(!ts.isAsExpression(current)&&!ts.isTypeAssertionExpression(current))continue;
@@ -131,12 +137,17 @@ export class LibraryLanguage {
 			if(ts.isPropertyAccessExpression(step)||ts.isElementAccessExpression(step)) {
 				receiver=value;
 				const type=this.compiler.checker.getTypeAtLocation(step.expression),next=steps[index+1];
-				if(ts.isPropertyAccessExpression(step)&&next&&ts.isCallExpression(next)&&(this.string(type)||this.array(type))) {pending={node:step,receiver};continue;}
+				if(ts.isPropertyAccessExpression(step)&&next&&ts.isCallExpression(next)&&(this.string(type)||this.array(type)||this.compiler.collectionLanguage?.kind(type))) {pending={node:step,receiver};continue;}
+				if(this.compiler.collectionLanguage?.kind(type)){
+					const saved=fn.expressionValues;fn.expressionValues=new Map(saved??[]);fn.expressionValues.set(unwrapValue(step.expression),receiver);
+					try{value=this.compiler.collectionLanguage.property(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional collection property');}finally{fn.expressionValues=saved;}
+					continue;
+				}
 				value=this.get(fn,receiver,ts.isPropertyAccessExpression(step)?this.key(fn,step.name):fn.expression(step.argumentExpression),step);
 			} else {
 				if(pending){
 					const saved=fn.expressionValues;fn.expressionValues=new Map(saved??[]);fn.expressionValues.set(unwrapValue(pending.node.expression),pending.receiver);
-					try{value=this.call(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional built-in method');}finally{fn.expressionValues=saved;}
+					try{value=this.compiler.collectionLanguage?.call(fn,step)??this.call(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional built-in method');}finally{fn.expressionValues=saved;}
 					pending=undefined;
 				}else value=this.invoke(fn,value,step.arguments,step,receiver);
 				receiver=undefined;
@@ -215,6 +226,7 @@ export class LibraryLanguage {
 		}
 	}
 	shorthand(fn, field) {
+		const functionValue=this.compiler.asyncLanguage?.readNamedValue(fn,field.name);if(functionValue!==undefined)return functionValue;
 		const symbol = this.compiler.checker.getShorthandAssignmentValueSymbol(field), local = fn.localSymbol(symbol);
 		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; }
 		const target = this.compiler.graph.resolve(symbol)?.valueDeclaration;
@@ -222,6 +234,15 @@ export class LibraryLanguage {
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
 	copyArray(fn, destination, source, node) {
+		if(ts.isSpreadElement(node)) {
+			const type=this.compiler.checker.getTypeAtLocation(node.expression),collections=this.compiler.collectionLanguage;
+			if(!this.array(type)) {
+				if(!collections?.iterable(type))fn.fail(node,'Spread requires an array or supported built-in iterable');
+				const iterator=collections.iterator(fn,source,0,node);
+				collections.iterate(fn,iterator,node,value=>this.op(fn,VALUE.PUSH,[destination,value],node));
+				return destination;
+			}
+		}
 		const index = fn.loadConstant(0, node), length = this.get(fn, source, fn.loadConstant('length', node), node), one = fn.loadConstant(1, node);
 		const start = fn.instructions.length, condition = fn.register(node); fn.emit(OP.LT, condition, index, length);
 		const end = fn.emit(OP.JUMP_FALSE, condition);

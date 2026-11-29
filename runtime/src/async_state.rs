@@ -121,100 +121,52 @@ impl Scheduler {
         {
             return 0;
         }
-        use std::collections::HashSet;
-        enum Node {
-            Cell(Rc<RefCell<Value>>),
-            Callable(Rc<Callable>),
-            Promise(Rc<RefCell<Promise>>),
-        }
-        fn add(value: &Value, stack: &mut Vec<Node>, bytes: &mut usize) {
-            match value {
-                Value::Cell(c) => stack.push(Node::Cell(c.clone())),
-                Value::Callable(c) => stack.push(Node::Callable(c.clone())),
-                Value::Promise(p) => stack.push(Node::Promise(p.clone())),
-                other => *bytes += other.string_bytes(),
-            }
-        }
-        let mut stack = Vec::new();
-        let mut seen = HashSet::new();
+        // Every live Cell/Callable/Promise is registered exactly once by the
+        // constructors below. Weak entries cover cells/closures even in cycles;
+        // prune_promises removes only promises with no surviving owner (or
+        // preserves unhandled rejections/adoptions). Resolver-, task-, reaction-
+        // and adoption-held promises therefore remain registered too.
+        //
+        // Charge each node's direct payload once, plus direct task/reaction
+        // values. Links to other registered nodes have zero string_bytes():
+        // their payload belongs to their own entry. This is the same accounting
+        // as traversing all registry roots with a visited set, without allocating
+        // and hashing a temporary graph on every instruction's quota check.
         let mut bytes = 0;
         for c in self.cells.iter().filter_map(Weak::upgrade) {
-            stack.push(Node::Cell(c))
+            bytes += c.borrow().string_bytes();
         }
         for c in self.closures.iter().filter_map(Weak::upgrade) {
-            stack.push(Node::Callable(c))
-        }
-        for p in &self.promises {
-            stack.push(Node::Promise(p.clone()))
-        }
-        for task in &self.tasks {
-            for v in task.registers.iter().flatten() {
-                add(v, &mut stack, &mut bytes)
+            if let Callable::Function { captures, .. } = &*c {
+                bytes += captures.iter().map(Value::string_bytes).sum::<usize>();
             }
         }
+        for p in &self.promises {
+            if let Settlement::Fulfilled(value) | Settlement::Rejected(value) = &p.borrow().state {
+                bytes += value.string_bytes();
+            }
+        }
+        for task in &self.tasks {
+            bytes += task
+                .registers
+                .iter()
+                .flatten()
+                .map(Value::string_bytes)
+                .sum::<usize>();
+        }
         for reaction in &self.reactions {
-            stack.push(Node::Promise(reaction.waiting.clone()));
             match &reaction.action {
                 ReactionAction::Then {
                     fulfilled,
                     rejected,
-                    completion,
+                    ..
                 } => {
-                    add(fulfilled, &mut stack, &mut bytes);
-                    add(rejected, &mut stack, &mut bytes);
-                    stack.push(Node::Promise(completion.clone()));
+                    bytes += fulfilled.string_bytes() + rejected.string_bytes();
                 }
-                ReactionAction::Finally {
-                    callback,
-                    completion,
-                } => {
-                    add(callback, &mut stack, &mut bytes);
-                    stack.push(Node::Promise(completion.clone()));
-                }
-                ReactionAction::Preserve {
-                    value, completion, ..
-                } => {
-                    add(value, &mut stack, &mut bytes);
-                    stack.push(Node::Promise(completion.clone()));
-                }
+                ReactionAction::Finally { callback, .. } => bytes += callback.string_bytes(),
+                ReactionAction::Preserve { value, .. } => bytes += value.string_bytes(),
                 ReactionAction::Collect { group, .. } => {
-                    let group = group.borrow();
-                    add(&group.values, &mut stack, &mut bytes);
-                    stack.push(Node::Promise(group.completion.clone()));
-                }
-            }
-        }
-        while let Some(node) = stack.pop() {
-            match node {
-                Node::Cell(c) => {
-                    if seen.insert((0, Rc::as_ptr(&c) as usize)) {
-                        add(&c.borrow(), &mut stack, &mut bytes)
-                    }
-                }
-                Node::Callable(c) => {
-                    if seen.insert((1, Rc::as_ptr(&c) as usize)) {
-                        match &*c {
-                            Callable::Function { captures, .. } => {
-                                for v in captures {
-                                    add(v, &mut stack, &mut bytes)
-                                }
-                            }
-                            Callable::Resolver { promise, .. } => {
-                                stack.push(Node::Promise(promise.clone()))
-                            }
-                        }
-                    }
-                }
-                Node::Promise(p) => {
-                    if seen.insert((2, Rc::as_ptr(&p) as usize)) {
-                        match &p.borrow().state {
-                            Settlement::Fulfilled(v) | Settlement::Rejected(v) => {
-                                add(v, &mut stack, &mut bytes)
-                            }
-                            Settlement::Adopt(p) => stack.push(Node::Promise(p.clone())),
-                            Settlement::Pending => {}
-                        }
-                    }
+                    bytes += group.borrow().values.string_bytes();
                 }
             }
         }
@@ -468,6 +420,261 @@ pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Independent graph-walk oracle for the original quota semantics. Keep it
+    // deliberately different from the production registry scan: aliases and
+    // cycles are deduplicated by identity, while copied scalar payloads count
+    // at every owning location.
+    fn graph_storage_bytes(s: &Scheduler) -> usize {
+        use std::collections::HashSet;
+        let mut roots = Vec::new();
+        roots.extend(s.cells.iter().filter_map(Weak::upgrade).map(Value::Cell));
+        roots.extend(
+            s.closures
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(Value::Callable),
+        );
+        roots.extend(s.promises.iter().cloned().map(Value::Promise));
+        for task in &s.tasks {
+            roots.extend(task.registers.iter().flatten().cloned());
+        }
+        for reaction in &s.reactions {
+            roots.push(Value::Promise(reaction.waiting.clone()));
+            match &reaction.action {
+                ReactionAction::Then {
+                    fulfilled,
+                    rejected,
+                    completion,
+                } => {
+                    roots.extend([
+                        fulfilled.clone(),
+                        rejected.clone(),
+                        Value::Promise(completion.clone()),
+                    ]);
+                }
+                ReactionAction::Finally {
+                    callback,
+                    completion,
+                } => {
+                    roots.extend([callback.clone(), Value::Promise(completion.clone())]);
+                }
+                ReactionAction::Preserve {
+                    value, completion, ..
+                } => {
+                    roots.extend([value.clone(), Value::Promise(completion.clone())]);
+                }
+                ReactionAction::Collect { group, .. } => {
+                    let group = group.borrow();
+                    roots.extend([
+                        group.values.clone(),
+                        Value::Promise(group.completion.clone()),
+                    ]);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut bytes = 0;
+        while let Some(value) = roots.pop() {
+            match value {
+                Value::Cell(cell) => {
+                    if seen.insert((0, Rc::as_ptr(&cell) as usize)) {
+                        roots.push(cell.borrow().clone());
+                    }
+                }
+                Value::Callable(callable) => {
+                    if seen.insert((1, Rc::as_ptr(&callable) as usize)) {
+                        match &*callable {
+                            Callable::Function { captures, .. } => {
+                                roots.extend(captures.iter().cloned())
+                            }
+                            Callable::Resolver { promise, .. } => {
+                                roots.push(Value::Promise(promise.clone()))
+                            }
+                        }
+                    }
+                }
+                Value::Promise(promise) => {
+                    if seen.insert((2, Rc::as_ptr(&promise) as usize)) {
+                        match &promise.borrow().state {
+                            Settlement::Fulfilled(value) | Settlement::Rejected(value) => {
+                                roots.push(value.clone())
+                            }
+                            Settlement::Adopt(next) => roots.push(Value::Promise(next.clone())),
+                            Settlement::Pending => {}
+                        }
+                    }
+                }
+                other => bytes += other.string_bytes(),
+            }
+        }
+        bytes
+    }
+
+    fn assert_storage(s: &Scheduler, expected: usize) {
+        assert_eq!(s.storage_bytes(), expected);
+        assert_eq!(s.storage_bytes(), graph_storage_bytes(s));
+    }
+
+    #[test]
+    fn registry_accounting_matches_graph_with_shared_cycles_and_all_reaction_kinds() {
+        let mut s = Scheduler::default();
+        let cell = s.cell(Value::String("cell".into())).unwrap();
+        let cycle = s.cell(Value::Null).unwrap();
+        let buffer = Value::Buffer(Rc::from(&b"bytes"[..]));
+        let callback = s
+            .callable(Callable::Function {
+                function: 0,
+                captures: vec![
+                    cell.clone(),
+                    cell.clone(),
+                    cycle.clone(),
+                    Value::String("capture".into()),
+                    buffer.clone(),
+                    buffer.clone(),
+                ],
+            })
+            .unwrap();
+        let Value::Cell(cycle_ref) = &cycle else {
+            unreachable!()
+        };
+        *cycle_ref.borrow_mut() = callback.clone();
+        let waiting = s.promise().unwrap();
+        let completion = s.promise().unwrap();
+        let adopted = s.promise().unwrap();
+        settle(&adopted, Value::String("settled".into()), false);
+        settle(&completion, Value::Promise(adopted.clone()), false);
+        s.tasks.push_back(Task {
+            function: 0,
+            registers: vec![
+                Some(callback.clone()),
+                Some(cell.clone()),
+                Some(Value::Promise(adopted.clone())),
+                Some(Value::String("task".into())),
+            ],
+            pc: 0,
+            await_pc: 0,
+            destination: 0,
+            ready_order: 0,
+            registered_order: 0,
+            waiting: waiting.clone(),
+            completion: completion.clone(),
+        });
+        s.reaction(
+            waiting.clone(),
+            ReactionAction::Then {
+                fulfilled: callback.clone(),
+                rejected: Value::String("then".into()),
+                completion: completion.clone(),
+            },
+        )
+        .unwrap();
+        s.reaction(
+            waiting.clone(),
+            ReactionAction::Finally {
+                callback: callback.clone(),
+                completion: completion.clone(),
+            },
+        )
+        .unwrap();
+        s.reaction(
+            waiting.clone(),
+            ReactionAction::Preserve {
+                value: Value::String("preserve".into()),
+                rejected: true,
+                completion: completion.clone(),
+            },
+        )
+        .unwrap();
+        let group = Rc::new(RefCell::new(Aggregate {
+            kind: 0,
+            remaining: 2,
+            values: buffer,
+            completion: completion.clone(),
+        }));
+        for index in 0..2 {
+            s.reaction(
+                waiting.clone(),
+                ReactionAction::Collect {
+                    group: group.clone(),
+                    index,
+                },
+            )
+            .unwrap();
+        }
+        // Timers retain registered callbacks; they do not create a second
+        // payload charge for aliases to an existing callback.
+        s.timer(callback.clone(), 1000.0, false).unwrap();
+        assert_storage(&s, 4 + 7 + 10 + 7 + 4 + 4 + 8 + 10);
+        let Value::Cell(cell_ref) = &cell else {
+            unreachable!()
+        };
+        *cell_ref.borrow_mut() = Value::String("changed payload".into());
+        assert_storage(&s, 15 + 7 + 10 + 7 + 4 + 4 + 8 + 10);
+        s.run_adoption(1);
+        s.run_adoption(1);
+        // Once adoption copies the settled string, both promises own payload.
+        assert_storage(&s, 15 + 7 + 10 + 14 + 4 + 4 + 8 + 10);
+        s.tasks.clear();
+        s.reactions.clear();
+        s.timers.clear();
+        drop(callback);
+        drop(cell);
+        drop(cycle);
+        drop(group);
+        drop(waiting);
+        drop(completion);
+        drop(adopted);
+        s.prune_promises();
+        // The closure/cell cycle remains live and charged until reset.
+        assert_storage(&s, 15 + 7 + 10);
+    }
+
+    #[test]
+    fn registry_accounting_tracks_resolver_ownership_pruning_and_dead_weak_entries() {
+        let mut s = Scheduler::default();
+        let promise = s.promise().unwrap();
+        settle(&promise, Value::String("resolver retained".into()), false);
+        let resolver = s
+            .callable(Callable::Resolver {
+                promise: promise.clone(),
+                reject: false,
+            })
+            .unwrap();
+        drop(promise);
+        s.prune_promises();
+        assert_storage(&s, 17);
+        drop(resolver);
+        s.prune_promises();
+        assert_storage(&s, 0);
+        let value = s.cell(Value::String("temporary".into())).unwrap();
+        assert_storage(&s, 9);
+        drop(value);
+        assert_storage(&s, 0);
+        let rejected = s.promise().unwrap();
+        settle(&rejected, Value::String("unhandled".into()), true);
+        drop(rejected);
+        s.prune_promises();
+        assert_storage(&s, 9);
+        assert_eq!(s.rejected(), Some(Value::String("unhandled".into())));
+        s.prune_promises();
+        assert_storage(&s, 0);
+    }
+
+    #[test]
+    fn registry_accounting_preserves_combined_quota_for_repeated_buffer_payloads() {
+        let mut s = Scheduler::default();
+        let bytes = Value::Buffer(Rc::from(vec![0; 65536]));
+        let mut keep = Vec::new();
+        for count in 1..=65 {
+            keep.push(s.cell(bytes.clone()).unwrap());
+            assert_storage(&s, count * 65536);
+            assert_eq!(s.check_storage().is_ok(), count <= 64);
+        }
+        keep.clear();
+        assert_storage(&s, 0);
+    }
+
     #[test]
     fn reactions_observe_rejections_immediately_and_use_registration_order() {
         let mut s = Scheduler::default();

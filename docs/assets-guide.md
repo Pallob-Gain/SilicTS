@@ -1,4 +1,16 @@
-# Images, asset storage, and memory
+# Images, web resources, storage, and memory
+
+Web resources use a separate byte-preserving path from display images. Build with `--public-dir DIR` to package CSS, original PNG/SVG files, static HTML, or other regular files under routes relative to that directory. `--assets embedded|external` applies to both paths. Display PNG imports still become RGBA8 pixels; files in the public directory retain their original bytes.
+
+```sh
+node tools/silicts.mjs build examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm
+```
+
+Use `await response.file('/styles.css')` from an HTTP handler, or inspect/read bounded ranges with `@silicts/resources.info(route)` and `read(id, offset, maxBytes)`. Reads return at most 4096 bytes. File/flash mounts index embedded offsets and verify checksums without retaining whole resources; external files are verified on first use and then read by range. Keep generated sidecars immutable while mounted and restart after a rebuild. Metadata lookup does not load file bytes.
+
+External web files use `assets/<sha256>.bin`; their routes and MIME types live in the UVM15 manifest. AOT builds copy declared sidecars beside the executable. Firmware builds pack them into the same assets partition as declared image files; the manifest-based uploader includes that partition. Source directories are never accessed at runtime. The [UVM15 specification](spec/package-v15.md) defines resource limits, integrity, and path confinement; the [Wi-Fi example](../examples/wifi-server/README.md) demonstrates serving them.
+
+The remainder of this guide covers retained-display images.
 
 Import a PNG in a bootstrap TypeScript/TSX application and use it as an `Image` source. The compiler decodes referenced PNGs to RGBA8 pixels. Choose whether those pixels are embedded in the `.uvm` package or published in an adjacent `assets/` directory. In either mode, the native simulator reads image pixels on demand and bounds its image cache; it never reopens source PNGs.
 

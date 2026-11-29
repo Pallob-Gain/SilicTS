@@ -14,6 +14,20 @@ pub const MAX_ASSETS: usize = 128;
 /// implementations must confine reads to their intended asset storage.
 pub trait ExternalAssetSource {
     fn open(&self, path: &str) -> Result<Box<dyn Read>>;
+    /// Seek-capable providers override this to avoid scanning preceding bytes.
+    fn open_at(&self, path: &str, offset: u64) -> Result<Box<dyn Read>> {
+        let mut source = self.open(path)?;
+        let mut remaining = offset;
+        let mut scratch = [0u8; 4096];
+        while remaining > 0 {
+            let count = remaining.min(scratch.len() as u64) as usize;
+            source
+                .read_exact(&mut scratch[..count])
+                .map_err(|e| format!("cannot seek resource: {e}"))?;
+            remaining -= count as u64;
+        }
+        Ok(source)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +67,7 @@ pub(super) struct ImageRef {
 
 #[derive(Default)]
 pub(super) struct Assets {
+    pub resources: Vec<super::resources::Resource>,
     pub items: Vec<Asset>,
     pub images: Vec<Option<ImageRef>>,
     pub locations: Vec<Option<Location>>,
@@ -67,6 +82,7 @@ impl fmt::Debug for Assets {
             .field("items", &self.items)
             .field("images", &self.images)
             .field("locations", &self.locations)
+            .field("resources", &self.resources)
             .finish_non_exhaustive()
     }
 }

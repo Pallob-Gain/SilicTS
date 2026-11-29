@@ -14,7 +14,7 @@ function help() {
 	console.log(`SilicTS embedded application tools
 
   node tools/silicts.mjs targets
-  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [-o OUTPUT.uvm]
+  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
   node tools/silicts.mjs firmware PACKAGE.uvm --target uvm-esp32s3-reference [-o DIRECTORY] [--mode aot|vm] [--setup]
   node tools/silicts.mjs add arduino TFT_eSPI
@@ -34,6 +34,7 @@ firmware links ESP-IDF firmware for the reference board; it does not flash a con
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates local C/C++ bindings; targets default to host. Repeat --target for portable libraries.
 --assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.
+--public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.
 Legacy direct App.tsx compilation remains available without --target.
 run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
 --gui opens the simulator hardware panel even for an application without a display.
@@ -69,7 +70,7 @@ function parse(argv) {
 	const options = { command, clicks: [], serial: [] };
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i];
-		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets"].includes(arg)) {
+		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir"].includes(arg)) {
 			const value = rest[++i];
 			if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
 			if (arg === "--click") {
@@ -81,6 +82,8 @@ function parse(argv) {
 			} else if (arg === "--assets") {
 				if (!["embedded", "external"].includes(value)) throw new Error("Assets must be embedded or external");
 				options.assets = value;
+			} else if (arg === "--public-dir") {
+				options.publicDir = resolve(value);
 			} else if (arg === "--asset-cache-mib") {
 				if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > 64) throw new Error("Asset cache must be an integer from 1 to 64 MiB");
 				options.assetCacheMiB = Number(value);
@@ -118,6 +121,7 @@ function parse(argv) {
 	if (command === "build" && (options.headless || options.gui || options.smoke || options.clicks.length || options.runtime || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("Simulator options cannot be used with build");
 	if (command !== "build" && options.output) throw new Error("--output is only supported by build");
 	if (command !== "build" && options.assets) throw new Error("--assets is only supported by build");
+	if (command !== "build" && options.publicDir) throw new Error("--public-dir is only supported by build");
 	if (command !== "build" && options.target) throw new Error("--target is only supported by build; the package already declares its target");
 	if (command === "inspect" && (options.headless || options.gui || options.smoke || options.clicks.length || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("inspect accepts only a package and optional --runtime");
 	if (options.headless && options.assetCacheMiB) throw new Error("--asset-cache-mib requires the graphical simulator");
@@ -238,7 +242,7 @@ async function publishArtifact(output, artifact) {
 		const metadata = await lstat(assetDirectory);
 		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(`Asset output must be a directory, not a link: ${assetDirectory}`);
 		for (const asset of artifact.assets) {
-			if (!/^assets\/[0-9a-f]{64}\.rgba8$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
+			if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin)$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
 				throw new Error("Compiler returned an invalid external asset");
 			const file = join(directory, asset.path);
 			if (await existingAsset(file, asset.data)) continue;
@@ -282,12 +286,12 @@ async function main() {
 		const { resolveTarget } = await import("../hardware/catalog.mjs");
 		if (options.target) resolveTarget(options.target);
 		const { compileFileArtifact } = await import("../compiler/index.mjs");
-		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets });
+		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
 		await publishArtifact(output, artifact);
 		console.log(`Compiled ${options.input}\n${output} (${artifact.binary.length} bytes)`);
-		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} RGBA bytes in ${join(dirname(output), "assets")}`);
+		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} bytes in ${join(dirname(output), "assets")}`);
 		return;
 	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.

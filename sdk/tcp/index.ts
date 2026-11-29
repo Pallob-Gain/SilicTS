@@ -1,0 +1,53 @@
+// SilicTS bounded TCP byte streams. Project license not selected.
+import * as native from '../net/native';
+import type { NativeHandle, AddressInfo } from '../net/types';
+export interface ListenOptions { host?: string; port: number }
+export interface ConnectOptions { host: string; port: number; timeoutMs?: number }
+function endpoint(host: string, port: number, listening: boolean): void {
+	if (host.length < 1 || host.length > 255) throw new Error('Invalid TCP host');
+	if (!Number.isFinite(port) || port % 1 !== 0 || port < (listening ? 0 : 1) || port > 65535) throw new Error('Invalid TCP port');
+}
+export class Socket {
+	private closed = false;
+	constructor(private handle: NativeHandle) {}
+	async read(maxBytes = 4096, timeoutMs = 30000): Promise<Buffer> {
+		if (this.closed) throw new Error('Socket is closed');
+		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 1 || maxBytes > 4096) throw new Error('TCP read size must be 1..4096 bytes');
+		return Buffer.from(await native.tcpRead(this.handle, maxBytes, timeoutMs));
+	}
+	async write(data: string | Buffer, timeoutMs = 30000): Promise<void> {
+		if (this.closed) throw new Error('Socket is closed');
+		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
+		let offset = 0;
+		while (offset < bytes.length) {
+			const written = await native.tcpWrite(this.handle, bytes.subarray(offset, offset + 4096), timeoutMs);
+			if (written <= 0) throw new Error('Socket write made no progress');
+			offset += written;
+		}
+	}
+	async info(): Promise<AddressInfo> { return JSON.parse(await native.tcpInfo(this.handle)); }
+	async close(): Promise<void> {
+		if (!this.closed) { this.closed = true; await native.tcpClose(this.handle); }
+	}
+}
+export class Server {
+	private closed = false;
+	constructor(private handle: NativeHandle) {}
+	async accept(timeoutMs = 0): Promise<Socket> {
+		if (this.closed) throw new Error('TCP server is closed');
+		return new Socket(await native.tcpAccept(this.handle, timeoutMs));
+	}
+	async info(): Promise<AddressInfo> { return JSON.parse(await native.tcpInfo(this.handle)); }
+	async close(): Promise<void> {
+		if (!this.closed) { this.closed = true; await native.tcpClose(this.handle); }
+	}
+}
+export async function listen(options: ListenOptions): Promise<Server> {
+	const host = options.host ?? '0.0.0.0';
+	endpoint(host, options.port, true);
+	return new Server(await native.tcpListen(host, options.port));
+}
+export async function connect(options: ConnectOptions): Promise<Socket> {
+	endpoint(options.host, options.port, false);
+	return new Socket(await native.tcpConnect(options.host, options.port, options.timeoutMs ?? 5000));
+}

@@ -20,7 +20,7 @@ pub(super) struct Property {
     pub configurable: bool,
 }
 impl Property {
-    fn data(key: String, value: Value) -> Self {
+    pub(super) fn data(key: String, value: Value) -> Self {
         Self {
             key,
             value,
@@ -55,6 +55,8 @@ pub(super) struct Array {
 pub(super) struct Registry {
     objects: Vec<Weak<RefCell<Object>>>,
     arrays: Vec<Weak<RefCell<Array>>>,
+    pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
+    pub(super) iterators: Vec<Weak<RefCell<super::collections::Iterator>>>,
 }
 
 pub fn valid_value_operation(op: usize, count: usize) -> bool {
@@ -100,8 +102,22 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         5 | 79 | 101 | 102 => count <= 32,
         6 | 9 | 16 | 17 => (1..=32).contains(&count),
         11 => (3..=32).contains(&count),
+        160..=179 => super::collections::valid_operation(op, count),
         _ => false,
     }
+}
+
+/// Operations that can add retained container storage need the combined heap
+/// budget before execution. Reads/scalar results do not: their returned string
+/// payload is checked when assigned to a register. Default to requiring a budget
+/// so new operations cannot silently bypass their allocation checks.
+pub(super) fn needs_storage_budget(op: usize) -> bool {
+    !matches!(
+        op,
+        1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
+            | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
+            | 161 | 163..=166 | 169..=172 | 175..=179
+    )
 }
 
 pub(super) fn truthy(value: &Value) -> bool {
@@ -218,7 +234,11 @@ fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
         n.min(len as f64) as usize
     })
 }
-fn property(value: &Rc<RefCell<Object>>, key: &str) -> Result<Option<Property>> {
+fn property<T>(
+    value: &Rc<RefCell<Object>>,
+    key: &str,
+    read: impl FnOnce(&Property) -> T,
+) -> Result<Option<T>> {
     let mut current = Some(value.clone());
     for _ in 0..MAX_PROTOTYPES {
         let Some(node) = current else {
@@ -228,7 +248,9 @@ fn property(value: &Rc<RefCell<Object>>, key: &str) -> Result<Option<Property>> 
             .try_borrow()
             .map_err(|_| "object is already borrowed")?;
         if let Some(p) = node.properties.iter().find(|p| p.key == key) {
-            return Ok(Some(p.clone()));
+            // Read only the requested field. Cloning a whole descriptor here
+            // also copied its key and value during mere getter/existence checks.
+            return Ok(Some(read(p)));
         }
         current = node.prototype.clone();
     }
@@ -271,8 +293,20 @@ impl Registry {
                             .sum::<usize>()
                 })
                 .sum::<usize>()
+            + self
+                .tables
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|table| table.borrow().storage_bytes())
+                .sum::<usize>()
+            + self
+                .iterators
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|iterator| iterator.borrow().storage_bytes())
+                .sum::<usize>()
     }
-    fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
+    pub(super) fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
         if additional > MAX_STRING_STORAGE_BYTES
             || self
                 .storage_bytes()
@@ -285,15 +319,19 @@ impl Registry {
             Ok(())
         }
     }
-    fn room(&mut self, additional: usize, other: usize) -> Result<()> {
+    pub(super) fn room(&mut self, additional: usize, other: usize) -> Result<()> {
         self.objects.retain(|v| v.strong_count() > 0);
         self.arrays.retain(|v| v.strong_count() > 0);
-        if self.objects.len() + self.arrays.len() >= MAX_CONTAINERS {
-            return Err("ordinary object/array limit exceeded (1024)".into());
+        self.tables.retain(|v| v.strong_count() > 0);
+        self.iterators.retain(|v| v.strong_count() > 0);
+        if self.objects.len() + self.arrays.len() + self.tables.len() + self.iterators.len()
+            >= MAX_CONTAINERS
+        {
+            return Err("ordinary object/array/collection/iterator limit exceeded (1024)".into());
         }
         self.check_growth(additional, other)
     }
-    fn new_object(
+    pub(super) fn new_object(
         &mut self,
         prototype: Option<Rc<RefCell<Object>>>,
         other: usize,
@@ -308,7 +346,7 @@ impl Registry {
         self.objects.push(Rc::downgrade(&o));
         Ok(Value::Object(o))
     }
-    fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
+    pub(super) fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
         if items.len() > MAX_ITEMS {
             return Err("ordinary array exceeds 65536 elements".into());
         }
@@ -340,7 +378,7 @@ impl Registry {
         )?;
         self.new_array(items.to_vec(), other)
     }
-    fn put(
+    pub(super) fn put(
         &mut self,
         object: &Rc<RefCell<Object>>,
         property: Property,
@@ -370,11 +408,12 @@ impl Registry {
     fn set(&mut self, target: &Value, key: String, value: Value, other: usize) -> Result<Value> {
         match target {
             Value::Object(o) => {
-                if let Some(p) = property(o, &key)? {
-                    if p.accessor {
+                if let Some((accessor, writable)) = property(o, &key, |p| (p.accessor, p.writable))?
+                {
+                    if accessor {
                         return Err("accessor assignment requires its setter invocation".into());
                     }
-                    if !p.writable {
+                    if !writable {
                         return Err("cannot assign a read-only property".into());
                     }
                 }
@@ -432,6 +471,8 @@ impl Registry {
         // count against the live quota until then; no tracing GC is claimed.
         let objects: Vec<_> = self.objects.iter().filter_map(Weak::upgrade).collect();
         let arrays: Vec<_> = self.arrays.iter().filter_map(Weak::upgrade).collect();
+        let tables: Vec<_> = self.tables.iter().filter_map(Weak::upgrade).collect();
+        let iterators: Vec<_> = self.iterators.iter().filter_map(Weak::upgrade).collect();
         for object in objects {
             let mut o = object.borrow_mut();
             o.properties.clear();
@@ -442,8 +483,16 @@ impl Registry {
         for array in arrays {
             array.borrow_mut().items.clear();
         }
+        for table in tables {
+            table.borrow_mut().clear_storage();
+        }
+        for iterator in iterators {
+            iterator.borrow_mut().finish();
+        }
         self.objects.clear();
         self.arrays.clear();
+        self.tables.clear();
+        self.iterators.clear();
     }
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
         if !valid_value_operation(op, args.len()) {
@@ -599,17 +648,18 @@ impl Registry {
             }
             18 | 19 => {
                 if let Value::Object(o) = args[0] {
-                    property(o, &key(args[1])?)?.map_or(Value::Undefined, |p| {
+                    property(o, &key(args[1])?, |p| {
                         if p.accessor {
                             if op == 18 {
-                                p.getter
+                                p.getter.clone()
                             } else {
-                                p.setter
+                                p.setter.clone()
                             }
                         } else {
                             Value::Undefined
                         }
-                    })
+                    })?
+                    .unwrap_or(Value::Undefined)
                 } else {
                     Value::Undefined
                 }
@@ -860,6 +910,7 @@ impl Registry {
                 }
             }
             129 => JsonParser::new(string(args[0])?).parse(self, other)?,
+            160..=179 => self.collection_operation(op, args, other)?,
             _ => return Err("unsupported ordinary value operation".into()),
         };
         if result.string_bytes() > MAX_STRING_BYTES {
@@ -882,12 +933,16 @@ fn get(value: &Value, k: &str) -> Result<Value> {
             "errors" => error.errors.clone().unwrap_or(Value::Undefined),
             _ => Value::Undefined,
         }),
-        Value::Object(o) => match property(o, k)? {
-            Some(p) if p.accessor && matches!(p.getter, Value::Undefined) => Ok(Value::Undefined),
-            Some(p) if p.accessor => Err("accessor read requires its getter invocation".into()),
-            Some(p) => Ok(p.value),
-            None => Ok(Value::Undefined),
-        },
+        Value::Object(o) => property(o, k, |p| {
+            if p.accessor && matches!(p.getter, Value::Undefined) {
+                Ok(Value::Undefined)
+            } else if p.accessor {
+                Err("accessor read requires its getter invocation".into())
+            } else {
+                Ok(p.value.clone())
+            }
+        })?
+        .unwrap_or(Ok(Value::Undefined)),
         Value::Array(a) => {
             let a = a.borrow();
             if k == "length" {
@@ -919,7 +974,7 @@ fn get(value: &Value, k: &str) -> Result<Value> {
 }
 fn has(value: &Value, k: &str) -> Result<bool> {
     match value {
-        Value::Object(o) => Ok(property(o, k)?.is_some()),
+        Value::Object(o) => Ok(property(o, k, |_| ())?.is_some()),
         Value::Array(a) => Ok(k == "length"
             || array_index(k)
                 .and_then(|i| a.borrow().items.get(i).map(Option::is_some))
@@ -1022,26 +1077,68 @@ impl Registry {
             )?));
         }
         let s = string(args[0])?;
-        let units: Vec<u16> = s.encode_utf16().collect();
+        // Length and indexed reads do not need an allocated UTF-16 copy of the
+        // whole string. Keep code-unit indexing (including surrogate values for
+        // charCodeAt) and the existing lone-surrogate restriction for charAt.
+        if op == 64 {
+            return Ok(Value::Number(s.encode_utf16().count() as f64));
+        }
+        if op == 65 || op == 66 {
+            let index = integer(args[1])?;
+            let unit = if index < 0.0 || index >= s.len() as f64 {
+                None
+            } else {
+                s.encode_utf16().nth(index as usize)
+            };
+            return if op == 66 {
+                Ok(Value::Number(unit.map_or(f64::NAN, f64::from)))
+            } else {
+                Ok(Value::String(match unit {
+                    Some(unit) => utf16(&[unit])?,
+                    None => String::new(),
+                }))
+            };
+        }
+        // HTTP names, paths and markup are usually ASCII. In that case byte
+        // offsets are exactly UTF-16 offsets, avoiding temporary vectors while
+        // preserving the Unicode path below for all other input.
+        if (67..=72).contains(&op) && s.is_ascii() {
+            let len = s.len();
+            if op == 67 || op == 68 {
+                let (mut start, mut end) = if op == 67 {
+                    (relative(args[1], len, 0)?, relative(args[2], len, len)?)
+                } else {
+                    (position(args[1], len, 0)?, position(args[2], len, len)?)
+                };
+                if op == 68 && start > end {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                return Ok(Value::String(s[start..end.max(start)].into()));
+            }
+            let needle = string(args[1])?;
+            if needle.is_ascii() {
+                let start = position(args[2], len, if op == 72 { len } else { 0 })?;
+                return Ok(if op == 72 {
+                    Value::Bool(s[..start].ends_with(needle))
+                } else {
+                    let found = s[start..].find(needle).map(|index| index + start);
+                    if op == 69 {
+                        Value::Number(found.map_or(-1.0, |index| index as f64))
+                    } else if op == 70 {
+                        Value::Bool(found.is_some())
+                    } else {
+                        Value::Bool(found == Some(start))
+                    }
+                });
+            }
+        }
+        let units: Vec<u16> = if matches!(op, 67..=72 | 76) {
+            s.encode_utf16().collect()
+        } else {
+            Vec::new()
+        };
         let len = units.len();
         Ok(match op {
-            64 => Value::Number(len as f64),
-            65 | 66 => {
-                let n = integer(args[1])?;
-                let unit = if n < 0.0 || n >= len as f64 {
-                    None
-                } else {
-                    units.get(n as usize)
-                };
-                if op == 66 {
-                    Value::Number(unit.map_or(f64::NAN, |v| *v as f64))
-                } else {
-                    Value::String(match unit {
-                        Some(v) => utf16(&[*v])?,
-                        None => String::new(),
-                    })
-                }
-            }
             67 | 68 => {
                 let (mut a, mut b) = if op == 67 {
                     (relative(args[1], len, 0)?, relative(args[2], len, len)?)
@@ -1703,6 +1800,62 @@ mod tests {
         run(&mut r, 2, &[a.clone(), s("length"), n(1.0)]);
         assert_eq!(run(&mut r, 14, &[a, s(",")]), s("8"));
     }
+    #[test]
+    fn string_reads_preserve_ascii_boundaries_and_utf16_indices() {
+        let mut r = Registry::default();
+        for (op, start, end, expected) in [
+            (67, -2.0, 99.0, "ef"),
+            (67, 4.0, 1.0, ""),
+            (68, 4.0, 1.0, "bcd"),
+            (67, f64::NAN, 2.0, "ab"),
+            (68, f64::NEG_INFINITY, f64::INFINITY, "abcdef"),
+        ] {
+            assert_eq!(
+                run(&mut r, op, &[s("abcdef"), n(start), n(end)]),
+                s(expected)
+            );
+        }
+        for (position, expected) in [
+            (f64::NEG_INFINITY, 0.0),
+            (f64::NAN, 0.0),
+            (1.9, 1.0),
+            (f64::INFINITY, 3.0),
+        ] {
+            assert_eq!(
+                run(&mut r, 69, &[s("abc"), s(""), n(position)]),
+                n(expected)
+            );
+            assert_eq!(
+                run(&mut r, 71, &[s("abc"), s(""), n(position)]),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                run(&mut r, 72, &[s("abc"), s(""), n(position)]),
+                Value::Bool(true)
+            );
+        }
+        assert_eq!(
+            run(&mut r, 69, &[s("abc"), s("\u{1f600}"), n(0.0)]),
+            n(-1.0)
+        );
+        for (index, expected) in [
+            (0.0, 97.0),
+            (1.0, 0xd83d as f64),
+            (2.0, 0xde00 as f64),
+            (3.0, 98.0),
+        ] {
+            assert_eq!(run(&mut r, 66, &[s("a\u{1f600}b"), n(index)]), n(expected));
+        }
+        for index in [-1.0, 4.0, f64::INFINITY] {
+            let Value::Number(value) = run(&mut r, 66, &[s("a\u{1f600}b"), n(index)]) else {
+                panic!("expected number")
+            };
+            assert!(value.is_nan());
+        }
+        assert_eq!(run(&mut r, 65, &[s("abc"), n(f64::NAN)]), s("a"));
+        assert_eq!(run(&mut r, 65, &[s("abc"), n(1.9)]), s("b"));
+    }
+
     #[test]
     fn utf16_string_lengths_and_bounded_unicode_slices() {
         let mut r = Registry::default();

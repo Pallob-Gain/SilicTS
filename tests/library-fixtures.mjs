@@ -96,6 +96,35 @@ export const libraryCases = [
 		logs:['4 rka 4','7 7'],
 	},
 	{
+		name:'class methods capture module cells through directly called imported helpers',
+		files:{
+			'helper.ts':`class Item { value=4; } let calls=0;
+				export function make(){return new Item();}
+				export function read(item:Item){calls++;return item.value+calls;}`,
+			'consumer.ts':`import {make,read} from './helper';
+				export class Consumer { item=make(); run(){return read(this.item);} }`,
+		},
+		source:`import {Consumer} from './consumer';const value=new Consumer();console.log(value.run(),value.run());`,
+		logs:['5 6'],
+	},
+	{
+		name:'fluent class methods preserve polymorphic this and constrained generic receivers',
+		source:`class Counter { value=0; add(amount:number):this{this.value+=amount;return this;} read(){return this.value;} }
+			function increment<T extends Counter>(value:T):T{return value.add(1);}
+			const counter=new Counter();console.log(counter.add(2).add(3).read(),increment(counter).read());`,
+		logs:['5 6'],
+	},
+	{
+		name:'closure shorthand properties capture lexical parameters and imported module cells',
+		files:{'capture.ts':`export let shared=7;export function bump(){shared++;}`},
+		source:`import {shared,bump} from './capture';
+			function factory(value:number){return ()=>({value,shared});}
+			const read=factory(12);bump();console.log(JSON.stringify(read()));
+			function instance(value:number){return new class {read(){return {value,shared};}};}
+			console.log(JSON.stringify(instance(15).read()));`,
+		logs:['{"value":12,"shared":8}','{"value":15,"shared":8}'],
+	},
+	{
 		name:'callback properties, indirect rest calls, and dynamic spread arrays',
 		source:`const callbacks={run:(value:number)=>value*2};console.log(callbacks.run(4));
 			const sum=(first:number,...rest:number[])=>{let value=first;for(let i=0;i<rest.length;i++)value+=rest[i];return value;};

@@ -13,6 +13,8 @@ use uvm_runtime::{
     platform::{Bus, Connection, GpioEvent, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
+#[cfg(uvm_network)]
+mod network;
 mod application {
     include!(concat!(env!("OUT_DIR"), "/app.rs"));
 }
@@ -107,6 +109,8 @@ fn checked(code: i32, operation: &str) -> Result<(), String> {
 const TX_LIMIT: usize = 65536;
 #[derive(Default)]
 struct Device {
+    #[cfg(uvm_network)]
+    network: network::Network,
     gpios: Vec<u16>,
     buses: Vec<Bus>,
     ports: Vec<u8>,
@@ -183,8 +187,39 @@ fn drain_tx(device: &mut Device) -> Result<(), String> {
     }
     Ok(())
 }
-struct Hardware(Rc<RefCell<Device>>, ExecutionControl, Rc<RefCell<Console>>);
+const ASYNC_CHECKPOINT_INTERVAL_US: f64 = 10_000.0;
+struct Hardware(
+    Rc<RefCell<Device>>,
+    ExecutionControl,
+    Rc<RefCell<Console>>,
+    f64, // Last completed OS cooperation, using the hardware monotonic clock.
+);
+impl Hardware {
+    fn new(
+        device: Rc<RefCell<Device>>,
+        control: ExecutionControl,
+        console: Rc<RefCell<Console>>,
+    ) -> Self {
+        Self(device, control, console, unsafe { uvm_monotonic_us() })
+    }
+}
 impl PlatformHardware for Hardware {
+    #[cfg(uvm_network)]
+    fn native_async_start(
+        &mut self,
+        request: uvm_runtime::native_async::Request,
+        completion: uvm_runtime::native_async::CompletionSender,
+    ) -> Result<(), uvm_runtime::native_async::StartError> {
+        self.0.borrow_mut().network.start(request, completion)
+    }
+    #[cfg(uvm_network)]
+    fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
+        self.0.borrow_mut().network.cancel(id);
+    }
+    #[cfg(uvm_network)]
+    fn native_async_poll(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().network.poll()
+    }
     fn wall_time_ms(&mut self) -> Result<f64, String> {
         Ok(unsafe { uvm_wall_time_ms() })
     }
@@ -468,6 +503,16 @@ impl PlatformHardware for Hardware {
         drain_tx(&mut self.0.borrow_mut())?;
         self.2.borrow_mut().poll(&self.1)?;
         unsafe { uvm_scheduler_yield() };
+        self.3 = unsafe { uvm_monotonic_us() };
+        Ok(())
+    }
+    fn async_checkpoint(&mut self) -> Result<(), String> {
+        // Called only between completed async jobs. This permits the RTOS idle
+        // task to run without preempting synchronous JS or dispatching another
+        // JS callback/native completion. Explicit watchdog feeding is separate.
+        if unsafe { uvm_monotonic_us() } - self.3 >= ASYNC_CHECKPOINT_INTERVAL_US {
+            self.scheduler_yield()?;
+        }
         Ok(())
     }
     fn watchdog_start(&mut self, timeout_ms: u32) -> Result<(), String> {
@@ -489,6 +534,8 @@ impl PlatformHardware for Hardware {
             uvm_display_close();
             uvm_buses_close();
         }
+        #[cfg(uvm_network)]
+        device.network.shutdown();
         device.buses.clear();
         device.display = None;
         for pin in device.gpios.drain(..) {
@@ -529,13 +576,22 @@ impl Read for FlashReader {
 }
 impl ExternalAssetSource for FlashAssets {
     fn open(&self, path: &str) -> Result<Box<dyn Read>, String> {
+        self.open_at(path, 0)
+    }
+    fn open_at(&self, path: &str, position: u64) -> Result<Box<dyn Read>, String> {
         let (_, offset, length) = ASSETS
             .iter()
             .find(|(name, _, _)| *name == path)
             .ok_or("Asset is absent from firmware flash manifest")?;
+        let position = usize::try_from(position).map_err(|_| "Flash resource offset overflow")?;
+        if position > *length {
+            return Err("Flash resource offset exceeds its manifest length".into());
+        }
         Ok(Box::new(FlashReader {
-            offset: *offset,
-            remaining: *length,
+            offset: offset
+                .checked_add(position as u32)
+                .ok_or("Flash resource offset overflow")?,
+            remaining: *length - position,
         }))
     }
 }
@@ -682,7 +738,11 @@ fn run() -> Result<(), String> {
         package,
         DEFAULT_BUDGET,
         compiled,
-        Box::new(Hardware(device.clone(), control.clone(), console.clone())),
+        Box::new(Hardware::new(
+            device.clone(),
+            control.clone(),
+            console.clone(),
+        )),
         control.clone(),
     )?;
     let mut renderer = None;

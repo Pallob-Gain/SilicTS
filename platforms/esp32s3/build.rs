@@ -5,6 +5,7 @@ fn main() {
         "UVM_FIRMWARE_APP",
         "UVM_FIRMWARE_ASSETS",
         "UVM_FIRMWARE_MODE",
+        "UVM_FIRMWARE_NETWORK",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -18,6 +19,10 @@ fn main() {
         fs::copy(input, out.join(name)).expect("copy generated firmware source");
     }
     println!("cargo:rustc-check-cfg=cfg(uvm_aot)");
+    println!("cargo:rustc-check-cfg=cfg(uvm_network)");
+    if env::var("UVM_FIRMWARE_NETWORK").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=uvm_network");
+    }
     if env::var("UVM_FIRMWARE_MODE").as_deref() == Ok("aot") {
         println!("cargo:rustc-cfg=uvm_aot");
     }

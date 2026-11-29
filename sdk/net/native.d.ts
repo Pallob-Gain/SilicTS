@@ -1,0 +1,21 @@
+// SilicTS trusted async networking declarations. Project license not selected.
+import type { NativeHandle } from './types';
+export declare function wifiStart(config: string): Promise<string>;
+export declare function wifiStop(): Promise<void>;
+export declare function wifiWait(timeoutMs: number): Promise<string>;
+export declare function netInfo(): Promise<string>;
+export declare function tcpListen(host: string, port: number): Promise<NativeHandle>;
+export declare function tcpAccept(server: NativeHandle, timeoutMs: number): Promise<NativeHandle>;
+export declare function tcpConnect(host: string, port: number, timeoutMs: number): Promise<NativeHandle>;
+export declare function tcpRead(socket: NativeHandle, maxBytes: number, timeoutMs: number): Promise<Buffer>;
+export declare function tcpWrite(socket: NativeHandle, bytes: Buffer, timeoutMs: number): Promise<number>;
+export declare function tcpClose(handle: NativeHandle): Promise<void>;
+export declare function tcpInfo(handle: NativeHandle): Promise<string>;
+export declare function httpListen(host: string, port: number): Promise<NativeHandle>;
+export declare function httpNext(server: NativeHandle, timeoutMs: number): Promise<NativeHandle>;
+export declare function httpInfo(request: NativeHandle): Promise<string>;
+export declare function httpBody(request: NativeHandle, maxBytes: number, timeoutMs: number): Promise<Buffer>;
+export declare function httpRespondStart(request: NativeHandle, status: number, headersJSON: string): Promise<void>;
+export declare function httpWrite(request: NativeHandle, bytes: Buffer, timeoutMs: number): Promise<number>;
+export declare function httpFinish(request: NativeHandle): Promise<void>;
+export declare function httpClose(handle: NativeHandle): Promise<void>;

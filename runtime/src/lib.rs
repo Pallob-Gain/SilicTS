@@ -10,6 +10,7 @@ pub mod aot;
 mod async_state;
 mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
+mod collections;
 mod values;
 pub use values::valid_value_operation;
 pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
@@ -25,12 +26,15 @@ mod execution;
 mod hardware;
 mod io;
 pub mod native;
+pub mod native_async;
+pub mod network;
 mod peripherals;
 pub mod platform;
 mod system;
 use hardware::Hardware;
 pub use system::ExecutionControl;
 mod assets;
+mod resources;
 use assets::Assets;
 pub use assets::{
     AssetDescriptor, AssetStorage, ExternalAssetSource, MAX_ASSETS, MAX_ASSET_BYTES,
@@ -78,7 +82,11 @@ enum Value {
     Date(Rc<f64>),
     Object(Rc<std::cell::RefCell<values::Object>>),
     Array(Rc<std::cell::RefCell<values::Array>>),
+    Map(Rc<std::cell::RefCell<collections::Table>>),
+    Set(Rc<std::cell::RefCell<collections::Table>>),
+    Iterator(Rc<std::cell::RefCell<collections::Iterator>>),
     Io(Rc<io::Handle>),
+    NativeHandle(Rc<native_async::ManagedHandle>),
 }
 
 impl PartialEq for Value {
@@ -88,7 +96,11 @@ impl PartialEq for Value {
             (Self::Undefined, Self::Undefined) => true,
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Map(a), Self::Map(b)) => Rc::ptr_eq(a, b),
+            (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
+            (Self::Iterator(a), Self::Iterator(b)) => Rc::ptr_eq(a, b),
             (Self::Io(a), Self::Io(b)) => Rc::ptr_eq(a, b),
+            (Self::NativeHandle(a), Self::NativeHandle(b)) => Rc::ptr_eq(a, b),
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
@@ -116,6 +128,7 @@ impl Value {
             // Conservatively charge each live alias against the existing
             // aggregate value-storage budget, despite sharing immutable bytes.
             Self::Buffer(value) => value.len(),
+            Self::NativeHandle(_) => native_async::HANDLE_BYTES,
             _ => 0,
         }
     }
@@ -140,7 +153,11 @@ impl Value {
             Self::Undefined => "undefined".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
+            Self::Map(_) => "[object Map]".into(),
+            Self::Set(_) => "[object Set]".into(),
+            Self::Iterator(_) => "[object Iterator]".into(),
             Self::Io(handle) => handle.display(),
+            Self::NativeHandle(_) => "[NativeHandle]".into(),
             Self::Gpio(handle) => handle.display(),
             Self::Peripheral(handle) => handle.display(),
             Self::Watchdog(_) => "<Watchdog>".into(),
@@ -430,6 +447,10 @@ impl Package {
         }
         output.push_str(",\"assets\":");
         self.assets.json(&mut output);
+        if !self.assets.resources.is_empty() {
+            output.push_str(",\"resources\":");
+            self.assets.resources_json(&mut output);
+        }
         if let Some(callables) = &self.callables {
             output.push_str(",\"callables\":[");
             let mut comma = false;
@@ -463,6 +484,7 @@ impl Package {
     }
 
     pub fn set_asset_source(&mut self, source: Box<dyn ExternalAssetSource>) {
+        self.assets.invalidate_resources();
         self.assets.external_source = Some(source);
     }
 
@@ -490,7 +512,21 @@ impl Package {
         bytes: &[u8],
         registry: &'static [native::Binding],
     ) -> Result<Self> {
-        Self::from_source(&mut std::io::Cursor::new(bytes), false, registry)
+        Self::from_bytes_with_registries(bytes, registry, &[])
+    }
+
+    /// Synchronous and asynchronous native capabilities are independently trusted.
+    pub fn from_bytes_with_registries(
+        bytes: &[u8],
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+    ) -> Result<Self> {
+        Self::from_source(
+            &mut std::io::Cursor::new(bytes),
+            false,
+            registry,
+            async_registry,
+        )
     }
 
     /// Streams verification and retains an indexed source for lazy image reads.
@@ -503,8 +539,16 @@ impl Package {
         source: R,
         registry: &'static [native::Binding],
     ) -> Result<Self> {
+        Self::from_reader_with_registries(source, registry, &[])
+    }
+
+    pub fn from_reader_with_registries<R: Read + Seek + 'static>(
+        source: R,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+    ) -> Result<Self> {
         let mut source: Box<dyn PackageRead> = Box::new(source);
-        let mut package = Self::from_source(source.as_mut(), true, registry)?;
+        let mut package = Self::from_source(source.as_mut(), true, registry, async_registry)?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
@@ -513,6 +557,7 @@ impl Package {
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
         let file_length = source
             .seek(SeekFrom::End(0))
@@ -545,6 +590,8 @@ impl Package {
             b"UVMB" => 11,
             b"UVMC" => 12,
             b"UVMD" => 13,
+            b"UVME" => 14,
+            b"UVMF" => 15,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -765,7 +812,7 @@ impl Package {
         // Only pixel records may extend beyond the original executable budget.
         reader.limit = length;
         reader.boundary_error = "truncated package";
-        let assets = if version >= 5 {
+        let mut assets = if version >= 5 {
             Assets::read(&mut reader, &widgets, version)?
         } else {
             Assets::default()
@@ -894,7 +941,7 @@ impl Package {
             }
             (
                 Some(callables),
-                native::read_imports(&mut reader, registry)?,
+                native::read_imports(&mut reader, registry, async_registry)?,
             )
         } else {
             (None, Vec::new())
@@ -982,6 +1029,26 @@ impl Package {
             .any(|import| matches!(import, native::Import::Io(_)))
         {
             return Err("bus and UART runtime handle imports require UVM13".into());
+        }
+        if version < 14
+            && native_imports
+                .iter()
+                .any(|import| matches!(import, native::Import::Async(_)))
+        {
+            return Err("asynchronous native imports require UVM14".into());
+        }
+        if version >= 15 {
+            assets.resources = resources::Resource::read_table(&mut reader)?;
+        } else if native_imports.iter().any(|import| {
+            matches!(
+                import,
+                native::Import::ResourceInfo | native::Import::ResourceRead
+            )
+        }) {
+            return Err("raw resource imports require UVM15".into());
+        }
+        if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
+            return Err("network capabilities require UVM15".into());
         }
         if reader.position != length {
             return Err("trailing payload bytes".into());
@@ -1073,7 +1140,7 @@ fn verify_binding(function: &Function) -> Result<()> {
     if function.code.iter().any(|instruction| {
         matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
             || (instruction.opcode == 55
-                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115))
+                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
     }) {
         return Err("binding functions cannot STORE_STATE or use native instructions".into());
     }
@@ -1366,6 +1433,7 @@ fn verify_function_full(
             }
             55 => {
                 version >= 13
+                    && (b < 160 || version >= 14)
                     && a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| valid_value_operation(b, args.len()))
@@ -1510,6 +1578,9 @@ struct SerialState {
 struct NativeState {
     system: system::SystemState,
     asynchronous: async_state::Scheduler,
+    native_async: native_async::State,
+    #[cfg(not(target_os = "espidf"))]
+    network: network::Service,
     buffers: buffers::Registry,
     values: values::Registry,
     io: io::State,
@@ -1531,9 +1602,22 @@ struct NativeState {
 impl NativeState {
     fn retained_storage_bytes(&self) -> usize {
         self.asynchronous.storage_bytes()
+            + self.native_async.storage_bytes()
             + self.buffers.storage_bytes()
             + self.values.storage_bytes()
             + self.io.storage_bytes()
+            + self.network_storage_bytes()
+    }
+
+    fn network_storage_bytes(&self) -> usize {
+        #[cfg(not(target_os = "espidf"))]
+        {
+            self.network.storage_bytes()
+        }
+        #[cfg(target_os = "espidf")]
+        {
+            0
+        }
     }
 }
 
@@ -1629,6 +1713,7 @@ fn execute(
         metrics,
         live_strings,
         native,
+        &Assets::default(),
         None,
     )
 }
@@ -1655,6 +1740,7 @@ fn execute_entry(
         metrics,
         live_strings,
         native,
+        &package.assets,
         compiled,
     )
 }
@@ -1811,6 +1897,21 @@ impl Runtime {
         if self.disposed || self.faulted {
             return false;
         }
+        #[cfg(not(target_os = "espidf"))]
+        self.native.network.poll();
+        let provider_result = self
+            .native
+            .platform
+            .as_ref()
+            .map(|platform| platform.borrow_mut().native_async_poll());
+        if let Some(Err(error)) = provider_result {
+            self.platform_failure(error, "native async");
+            return true;
+        }
+        let native_events = self.poll_native_async();
+        if self.disposed || self.faulted {
+            return native_events;
+        }
         if self.poll_gpio() {
             return true;
         }
@@ -1827,7 +1928,7 @@ impl Runtime {
                 ));
                 return true;
             }
-            return false;
+            return native_events;
         }
         self.clear_command();
         let mut changed = vec![0; self.states.len().div_ceil(64)];
@@ -1854,7 +1955,9 @@ impl Runtime {
     pub fn has_pending_events(&self) -> bool {
         !self.disposed
             && !self.faulted
-            && (self.native.asynchronous.pending() || self.native.peripherals.pending())
+            && (self.native.asynchronous.pending()
+                || self.native.native_async.pending()
+                || self.native.peripherals.pending())
     }
 
     pub fn is_faulted(&self) -> bool {
@@ -1923,6 +2026,9 @@ impl Runtime {
 
     fn release(&mut self) {
         let platform = self.native.platform.take();
+        self.native.native_async.shutdown(platform.as_ref());
+        #[cfg(not(target_os = "espidf"))]
+        self.native.network.shutdown();
         self.states.clear();
         self.widgets.clear();
         self.dependencies.clear();
@@ -2591,6 +2697,9 @@ fn json_string(output: &mut String, value: &str) {
 
 impl Drop for NativeState {
     fn drop(&mut self) {
+        self.native_async.shutdown(self.platform.as_ref());
+        #[cfg(not(target_os = "espidf"))]
+        self.network.shutdown();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.
         drop(std::mem::take(&mut self.external_states));

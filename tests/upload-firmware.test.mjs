@@ -4,6 +4,48 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { parseUpload, prepareFlashSegments, buildFlashArgs, validateConnectedBoard } from '../tools/upload-firmware.mjs';
+import { firmwareFlashLayout, validateFirmwarePartitionLayout } from '../tools/firmware-layout.mjs';
+
+function partitionTable(layoutName) {
+	const layout=firmwareFlashLayout(layoutName),bytes=Buffer.alloc(128);
+	const entries=[['nvs',1,2,0x9000,0x6000],['phy_init',1,1,0xf000,0x1000],
+		['factory',0,0,layout.applicationOffset,layout.applicationBytes],['uvm_assets',1,0x40,layout.assetsOffset,layout.assetsBytes]];
+	for(let index=0;index<entries.length;index++){
+		const [name,type,subtype,offset,size]=entries[index],at=index*32;
+		bytes.writeUInt16LE(0x50aa,at);bytes[at+2]=type;bytes[at+3]=subtype;
+		bytes.writeUInt32LE(offset,at+4);bytes.writeUInt32LE(size,at+8);bytes.write(name,at+12,'ascii');
+	}
+	return bytes;
+}
+
+test('reference layouts reject unknown identities and mismatched or overlapping partition tables',()=>{
+	for(const name of ['reference-3m','network-4m'])assert.doesNotThrow(()=>validateFirmwarePartitionLayout(partitionTable(name),name));
+	for(const name of ['unknown','__proto__',null,{}])assert.throws(()=>firmwareFlashLayout(name),/Unknown/);
+	assert.throws(()=>validateFirmwarePartitionLayout(partitionTable('reference-3m'),'network-4m'),/disagrees/);
+	const overlapping=partitionTable('network-4m');overlapping.writeUInt32LE(0x310000,100);
+	assert.throws(()=>validateFirmwarePartitionLayout(overlapping,'network-4m'),/disagrees/);
+	assert.throws(()=>validateFirmwarePartitionLayout(Buffer.alloc(4),'network-4m'),/incomplete/);
+});
+
+test('network upload layout permits larger applications only with matching partitions and asset offsets',async()=>{
+	const parent=resolve('out');await mkdir(parent,{recursive:true});const directory=await mkdtemp(join(parent,'upload-network-test-'));
+	try {
+		const records=[[0,'boot.bin',Buffer.from([1,2,3,4])],[0x8000,'partitions.bin',partitionTable('network-4m')],
+			[0x10000,'app.bin',Buffer.alloc(0x300004,7)],[0x410000,'assets.bin',Buffer.from([9,8,7,6])]];
+		const merged=Buffer.alloc(0x410004,255);
+		for(const [offset,name,bytes] of records){bytes.copy(merged,offset);await writeFile(join(directory,name),bytes);}
+		const manifest={format:'uvm-firmware-v1',target:'uvm-esp32s3-reference',flashLayout:'network-4m',externalAssetBytes:4,
+			flashFiles:records.map(([offset,file])=>({offset:`0x${offset.toString(16)}`,file}))};
+		await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));await writeFile(join(directory,'firmware-merged.bin'),merged);
+		assert.deepEqual((await prepareFlashSegments(directory)).map(segment=>segment.offset),[0,0x8000,0x10000,0x410000]);
+		manifest.flashFiles[3].offset='0x310000';await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));
+		await assert.rejects(prepareFlashSegments(directory),/reference flash offset/);
+		manifest.flashFiles[3].offset='0x410000';manifest.flashLayout='reference-3m';await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));
+		await assert.rejects(prepareFlashSegments(directory),/disagrees/);
+		manifest.flashLayout='network-4m';await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));
+		await writeFile(join(directory,'app.bin'),Buffer.alloc(0x400001));await assert.rejects(prepareFlashSegments(directory),/file size/);
+	}finally{assert.equal(dirname(directory),parent);await rm(directory,{recursive:true,force:true});}
+});
 
 test('upload requires an explicit serial device and bounded supported baud rate', () => {
 	assert.throws(() => parseUpload([]), /requires --port/);

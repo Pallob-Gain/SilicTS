@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
+import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -20,9 +22,17 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	const layout=firmwareFlashLayout(manifest.flashLayout);
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
 	check(elf.subarray(0,4).equals(Buffer.from([127,69,76,70]))&&elf[4]===1&&elf[5]===1&&elf.readUInt16LE(18)===94,'Expected a little-endian 32-bit Xtensa ELF');
 	check(image[0]===0xe9,'Expected an ESP firmware image');
+	check(image.length<=layout.applicationBytes,'Application exceeds selected reference flash layout');
+	if(manifest.flashLayout!==undefined) {
+		const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
+		check(partitions,'Missing firmware partition table');
+		const partitionFile=await assertFirmwareOutputPath(directory,resolve(directory,partitions.file));
+		validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name);
+	}
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
@@ -30,16 +40,20 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
 		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');
-		check(merged.subarray(0x310000,0x310000+assets.length).equals(assets),'Merged resource partition differs from assets.bin');
+		check(assets.length<=layout.assetsBytes,'Resources exceed selected reference flash layout');
+		check(merged.subarray(layout.assetsOffset,layout.assetsOffset+assets.length).equals(assets),'Merged resource partition differs from assets.bin');
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		const description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
 		let offset=0;
-		for(const asset of description.assets.filter(asset=>asset.storage==='external')) {
+		const paths=new Set();
+		for(const asset of [...(description.assets??[]),...(description.resources??[])].filter(asset=>asset.storage==='external')) {
+			if(paths.has(asset.path))continue;paths.add(asset.path);
 			offset+=(4-offset%4)%4;
 			const bytes=assets.subarray(offset,offset+asset.byteLength);
-			check(bytes.length===asset.byteLength&&crc32(bytes)===asset.crc32,`Flash asset checksum mismatch: ${asset.path}`);
-			externalAssets.push({path:asset.path,flashOffset:0x310000+offset,byteLength:bytes.length,crc32:asset.crc32});offset+=bytes.length;
+			const checksum=asset.crc32??asset.checksum;
+			check(bytes.length===asset.byteLength&&crc32(bytes)===checksum,`Flash asset checksum mismatch: ${asset.path}`);
+			externalAssets.push({path:asset.path,flashOffset:layout.assetsOffset+offset,byteLength:bytes.length,crc32:checksum});offset+=bytes.length;
 		}
 		check(offset===assets.length,'Resource partition has unexpected trailing bytes');
 	}
@@ -49,12 +63,14 @@ export async function verifyFirmware(directory,tools) {
 	check(manifest.mode==='aot'?aotFunctions>0:aotFunctions===0,'Native application symbols disagree with execution mode');
 	check(symbols.includes(' T uvm_firmware_main')&&symbols.includes(' T uvm_gpio_write')&&symbols.includes(' T lv_obj_create'),'Missing firmware host, physical GPIO, or LVGL implementation');
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
+	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start','httpd_start'].every(name=>symbols.includes(` T ${name}`));
+	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
 	if(manifest.nativeLibraries.length)check(nativeFunctions>0,'Missing imported native library wrappers');
 	const tftImplementationLinked=symbols.includes(' T TFT_eSPI::fillRect(')&&symbols.includes(' T TFT_eSPI::init(');
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,mode:manifest.mode,architecture:'xtensa',packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

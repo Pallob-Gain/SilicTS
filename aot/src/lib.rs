@@ -264,7 +264,23 @@ pub fn emit_host_with_registry(
     host_module: &Path,
     registry_module: Option<&Path>,
 ) -> Result<String, String> {
-    let mut out = emit_registration(program, package_path, registry_module)?;
+    emit_host_with_registries(program, package_path, host_module, registry_module, None)
+}
+
+/// Emit a host with independent synchronous and asynchronous trusted registries.
+pub fn emit_host_with_registries(
+    program: &Program,
+    package_path: &Path,
+    host_module: &Path,
+    registry_module: Option<&Path>,
+    async_registry_module: Option<&Path>,
+) -> Result<String, String> {
+    let mut out = emit_registration_with_registries(
+        program,
+        package_path,
+        registry_module,
+        async_registry_module,
+    )?;
     let host_module = host_module
         .to_str()
         .ok_or("host module path is not UTF-8")?;
@@ -278,6 +294,15 @@ pub fn emit_registration(
     package_path: &Path,
     registry_module: Option<&Path>,
 ) -> Result<String, String> {
+    emit_registration_with_registries(program, package_path, registry_module, None)
+}
+
+pub fn emit_registration_with_registries(
+    program: &Program,
+    package_path: &Path,
+    registry_module: Option<&Path>,
+    async_registry_module: Option<&Path>,
+) -> Result<String, String> {
     program.validate()?;
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction}};\n");
@@ -287,15 +312,22 @@ pub fn emit_registration(
             .ok_or("native module path is not UTF-8")?;
         writeln!(out, "#[path = {path:?}]\nmod native_bindings;").unwrap();
     }
+    if let Some(module) = async_registry_module {
+        let path = module
+            .to_str()
+            .ok_or("async native module path is not UTF-8")?;
+        writeln!(out, "#[path = {path:?}]\nmod native_async_bindings;").unwrap();
+    }
     out.push_str("extern \"C\" {\n");
     for id in 0..program.functions.len() {
         writeln!(out, "    fn uvm_aot_fn_{id}(context: *mut Context) -> i32;").unwrap();
     }
     out.push_str("}\npub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
-    let loader = if registry_module.is_some() {
-        "Package::from_reader_with_registry(std::io::Cursor::new(bytes), native_bindings::BINDINGS)?"
-    } else {
-        "Package::from_reader(std::io::Cursor::new(bytes))?"
+    let loader = match (registry_module.is_some(), async_registry_module.is_some()) {
+        (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
+        (false, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), &[], native_async_bindings::BINDINGS)?",
+        (true, false) => "Package::from_reader_with_registry(std::io::Cursor::new(bytes), native_bindings::BINDINGS)?",
+        (false, false) => "Package::from_reader(std::io::Cursor::new(bytes))?",
     };
     writeln!(out, "    if uvm_runtime::aot::ABI_VERSION != {} {{ return Err(\"AOT runtime ABI mismatch\".into()); }}\n    let bytes: &'static [u8] = include_bytes!({package_path:?});\n    let package = {loader};\n    let functions: Vec<NativeFunction> = vec![", program.abi_version).unwrap();
     for id in 0..program.functions.len() {

@@ -54,6 +54,33 @@ pub trait PlatformHardware {
     fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
         Ok(Vec::new())
     }
+    /// Start a trusted asynchronous operation without blocking or reentering the
+    /// runtime. The request owns its bytes; only the completion sender may cross
+    /// to a worker/task. A failed start must release any partially acquired work.
+    fn native_async_start(
+        &mut self,
+        _request: super::native_async::Request,
+        _completion: super::native_async::CompletionSender,
+    ) -> Result<(), super::native_async::StartError> {
+        Err(super::native_async::StartError::Rejected(
+            "asynchronous native operation is unavailable on this platform".into(),
+        ))
+    }
+    /// Cancel an accepted operation exactly once. Release its owned request and
+    /// platform resources; late completions are rejected by the closed identity.
+    fn native_async_cancel(&mut self, _id: super::native_async::OperationId) {}
+
+    /// Drain owned native completions on the runtime owner, never in an ISR.
+    fn native_async_poll(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Let native OS tasks progress between completed async jobs. This must not
+    /// reenter application code, settle native completions, or feed a watchdog.
+    /// Hosts may throttle the work by elapsed time; ordinary synchronous code
+    /// and its explicit yielding policy are unaffected.
+    fn async_checkpoint(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Cooperatively service platform work without reentering application code.
     fn scheduler_yield(&mut self) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(1));

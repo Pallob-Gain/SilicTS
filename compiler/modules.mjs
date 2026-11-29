@@ -121,7 +121,7 @@ export class SourceGraph {
 		const symbol = this.checker.getSymbolAtLocation(statement.moduleSpecifier);
 		const source = symbol?.declarations?.find(ts.isSourceFile);
 		if (source && this.nativeSources.has(path.resolve(source.fileName))) return;
-		if (!source || source.isDeclarationFile || !['.ts', '.tsx', '.js', '.mjs'].includes(path.extname(source.fileName).toLowerCase()))
+		if (!source || source.isDeclarationFile || !['.ts', '.tsx', '.js', '.jsx', '.mjs'].includes(path.extname(source.fileName).toLowerCase()))
 			this.fail(statement, 'Runtime imports must resolve to supported TypeScript or JavaScript implementation source');
 		for (const item of clause?.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings.elements : []) {
 			if (item.isTypeOnly) continue;

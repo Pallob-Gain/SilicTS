@@ -26,7 +26,7 @@
 		"upload:binary": "node tools/upload-firmware.mjs",
 
 		"typecheck": "tsc --project tsconfig.json",
-		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test tests/*.test.mjs",
+		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test --test-concurrency=2 tests/*.test.mjs",
 		"test:gui": "npm run build:counter && npm run silicts:run -- out/counter.uvm --smoke-test && npm run silicts:run -- out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && npm run silicts:run -- out/headless.uvm --gui --smoke-test && npm run build:peripherals && npm run silicts:run -- out/peripherals.uvm --smoke-test && npm run build:serial && npm run silicts:run -- out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && npm run silicts:run -- out/exceptions.uvm --smoke-test && npm run build:assets && npm run silicts:run -- out/assets.uvm --smoke-test && npm run build:smart-hub && npm run silicts:run -- out/smart-hub.uvm --smoke-test && npm run build:modules && npm run silicts:run -- out/modules.uvm --smoke-test",
 
 		"build:aot": "npm run silicts:build -- examples/aot/main.ts -o out/aot.uvm && npm run silicts:aot -- out/aot.uvm --emit-ir out/aot.ll",
@@ -67,6 +67,7 @@
 		"build:nlib:package": "npm run bind:nlib && npm run silicts:build -- examples/native-library/main.ts --target uvm-esp32s3-reference -o out/native-library.uvm",
 		"build:nlib": "npm run build:nlib:package && npm run silicts:firmware -- out/native-library.uvm -o out/native-library-device",
 		"upload:nlib": "npm run upload:binary -- --directory out/native-library-device --port COM45",
+		"sim:nlib": "npm run build:nlib:package && npm run silicts:run -- out/native-library.uvm --gui",
 
 		"build:libraries:package": "npm run silicts:build -- examples/libraries/main.ts --target uvm-esp32s3-reference -o out/libraries.uvm",
 		"sim:libraries": "npm run build:libraries:package && npm run silicts:run -- out/libraries.uvm --headless",
@@ -85,9 +86,22 @@
 		"build:smart-hub": "npm run silicts:build -- examples/smart-hub/main.ts --target desktop --assets external -o out/smart-hub.uvm",
 		"sim:smart-hub": "npm run build:smart-hub && npm run silicts:run -- out/smart-hub.uvm",
 
-		"build:timers": "npm run silicts:build -- examples/timers/main.ts --target uvm-esp32s3-reference -o out/timers.uvm && npm run silicts:firmware -- out/timers.uvm -o out/timers-device",
-		"sim:timers": "npm run build:timers && npm run silicts:run -- out/timers.uvm",
-		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45"
+		"build:collections:package": "npm run silicts:build -- examples/collections/main.ts --target uvm-esp32s3-reference -o out/collections.uvm",
+		"build:collections": "npm run build:collections:package && npm run silicts:firmware -- out/collections.uvm -o out/collections-device",
+		"sim:collections": "npm run build:collections:package && npm run silicts:run -- out/collections.uvm --gui",
+		"upload:collections": "npm run upload:binary -- --directory out/collections-device --port COM45",
+
+		"build:timers:package": "npm run silicts:build -- examples/timers/main.ts --target uvm-esp32s3-reference -o out/timers.uvm",
+		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device",
+		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",
+		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45",
+
+		"build:wifi-server:package": "npm run silicts:build -- examples/wifi-server/main.ts --target uvm-esp32s3-reference --public-dir examples/wifi-server/public --assets external -o out/wifi-server.uvm",
+		"build:wifi-server": "npm run build:wifi-server:package && npm run silicts:firmware -- out/wifi-server.uvm -o out/wifi-server-device",
+		"build:wifi-server:desktop": "npm run silicts:build -- examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm",
+		"sim:wifi-server": "npm run build:wifi-server:desktop && npm run silicts:run -- out/wifi-server-desktop.uvm --headless",
+		"upload:wifi-server": "npm run upload:binary -- --directory out/wifi-server-device --port COM45",
+		"test:network": "cargo build -p uvm-runtime && cargo test -p uvm-runtime network && node --test --test-concurrency=2 tests/network*.test.mjs tests/ssr*.test.mjs tests/resources*.test.mjs tests/sdk_resources.test.mjs tests/wifi-server*.test.mjs"
 	},
 	"dependencies": {
 		"pngjs": "7.0.0",

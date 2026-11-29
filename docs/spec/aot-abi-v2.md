@@ -127,6 +127,8 @@ Each export uses a compile-time operation specialization of the same Rust servic
 
 [UVM13](package-v13.md) adds ordinary values, receiver/rest-aware invocation, and Promise reactions through these additive exports. Its receiver/rest metadata participates in compiled-program identity. `PROMISE_OP` registers jobs and returns normally; handlers execute later through the attached native function table, with explicit throws rejecting their completion Promise. An invocation's context is never retained by a queued job.
 
+[UVM14](package-v14.md) adds Map/Set/iterator suboperations through the existing `value_op` export. Asynchronous native imports use the existing native-call instruction and return a managed Promise; the trusted import kind participates in compiled-program identity. Owned provider completions settle on the runtime owner thread, then resume through the native function table. No AOT ABI version bump or bytecode dispatch is introduced. The [native async guide](../native-async-guide.md) describes registry generation and provider ownership.
+
 ## Resumable functions
 
 `uint32_t uvm_aot_resume_pc(UvmAotContext *)` returns the entry position for the current invocation. Each generated function begins with a switch to its native instruction blocks. A fresh frame enters at zero; a resumed async frame enters after AWAIT, or at the existing catch target when awaiting a rejected Promise. The resume switch does not charge an instruction. The suspended AWAIT has already charged its tick and must not be charged again on resumption.

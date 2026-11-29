@@ -47,6 +47,7 @@ impl Machine<'_> {
         let strings = registers.iter().flatten().map(Value::string_bytes).sum();
         self.native.asynchronous.depth += 1;
         let mut child = Machine {
+            assets: self.assets,
             functions: self.functions,
             imports: self.imports,
             constants: self.constants,
@@ -163,6 +164,7 @@ impl Machine<'_> {
                             + self.suspended_strings
                             + self.native.asynchronous.storage_bytes()
                             + self.native.buffers.storage_bytes()
+                            + self.native.native_async.storage_bytes()
                             + self.native.io.storage_bytes();
                         all.push(self.native.values.operation(5, &tail, other)?);
                     }
@@ -456,7 +458,22 @@ pub(super) fn poll(
     };
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
     let mut ran_timer = false;
-    for _ in 0..1024 {
+    for job in 0..1024 {
+        if job != 0 {
+            // Stay inside this microtask checkpoint: returning to the host here
+            // could deliver new I/O before the queued Promise jobs drain. An OS
+            // cooperation hook may block briefly without running application
+            // callbacks or changing their order. Never preempt a sync segment.
+            if let Some(platform) = &native.platform {
+                platform
+                    .borrow_mut()
+                    .async_checkpoint()
+                    .map_err(|error| fail(error.into(), 0, 0))?;
+            }
+            if let Some(error) = native.system.control.failure() {
+                return Err(fail(error.into(), 0, 0));
+            }
+        }
         let ready_task = native
             .asynchronous
             .tasks
@@ -480,6 +497,7 @@ pub(super) fn poll(
             if ready_task.is_none_or(|(_, task_key)| key < task_key) {
                 let reaction = native.asynchronous.reactions.remove(index).unwrap();
                 let mut machine = Machine {
+                    assets: &package.assets,
                     functions: &package.functions,
                     imports: &package.native_imports,
                     constants: &package.constants,
@@ -581,6 +599,7 @@ pub(super) fn poll(
         };
         let strings = registers.iter().flatten().map(Value::string_bytes).sum();
         let mut machine = Machine {
+            assets: &package.assets,
             functions: &package.functions,
             imports: &package.native_imports,
             constants: &package.constants,

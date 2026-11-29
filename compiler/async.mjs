@@ -12,22 +12,60 @@ export class AsyncLanguage {
 	constructor(compiler) {
 		this.compiler = compiler;
 		this.captured = new Set();
+		this.namedValues = new Map();
 		for(const source of compiler.graph.files) this.scanCaptures(source);
+	}
+	isFunctionValue(node) {
+		if(ts.isPropertyAccessExpression(node.parent)&&node.parent.name===node)return false;
+		let expression=node;
+		while(expression.parent&&(ts.isParenthesizedExpression(expression.parent)||ts.isAsExpression(expression.parent)||ts.isTypeAssertionExpression(expression.parent)||ts.isNonNullExpression(expression.parent)))expression=expression.parent;
+		const parent=expression.parent;
+		if(ts.isCallExpression(parent)&&parent.expression===expression&&!parent.questionDotToken)return false;
+		if(ts.isCallExpression(parent)&&parent.arguments[0]===expression&&this.compiler.isApiCall(parent,'@uvm/ui','render'))return false;
+		if((ts.isJsxOpeningElement(parent)||ts.isJsxClosingElement(parent)||ts.isJsxSelfClosingElement(parent))&&parent.tagName===expression)return false;
+		if(ts.isPropertyAssignment(parent)||ts.isShorthandPropertyAssignment(parent)) {
+			const object=parent.parent,declaration=object?.parent;
+			if(ts.isVariableDeclaration(declaration)&&this.compiler.graph.namespaces.has(declaration))return false;
+		}
+		return true;
+	}
+	valueSymbol(node) {
+		const declaration=this.compiler.graph.functionDeclaration(node);
+		return declaration&&this.isFunctionValue(node)?this.namedValues.get(declaration):undefined;
+	}
+	prepareNamedValues(fn) {
+		// Module declarations have one identity per mount. Only reachable value
+		// references need a cell; direct calls keep the older function-table path.
+		for(const [declaration,symbol] of this.namedValues) {
+			this.use(fn,declaration);
+			const initial=fn.loadConstant(null,declaration),register=fn.register(declaration);
+			fn.emit(OP.CELL,register,initial);fn.scopes[0].set(symbol,{register,cell:true,mutable:false});
+		}
+	}
+	readNamedValue(fn,node) {
+		const declaration=this.compiler.graph.functionDeclaration(node),symbol=declaration&&this.namedValues.get(declaration);
+		if(!symbol)return;
+		const local=fn.localSymbol(symbol);if(!local?.cell)fn.fail(node,'Function declaration value is outside its lexical environment');
+		this.use(fn,node);
+		const value=fn.register(node),missing=fn.register(node);fn.emit(OP.CELL_GET,value,local.register);
+		fn.emit(OP.EQ,missing,value,fn.loadConstant(null,node));const present=fn.emit(OP.JUMP_FALSE,missing);
+		const initialized=this.closure(fn,declaration,node);fn.emit(OP.CELL_SET,local.register,initialized);fn.emit(OP.MOVE,value,initialized);fn.patch(present);return value;
 	}
 	scanCaptures(root) {
 		const reachable = new Set();
 		const visit = node => {
-			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node))return;
+			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
 			// Declaring an unused helper does not materialize its environment.
 			if (ts.isFunctionDeclaration(node)) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 				const fn = this.compiler.graph.functionDeclaration(node);
+				if(fn&&this.compiler.graph.functions.has(fn)&&this.isFunctionValue(node))this.namedValues.set(fn,this.compiler.bindingSymbol(node));
 				if (fn && this.compiler.graph.functions.has(fn) && !reachable.has(fn)) {
 					reachable.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
 				}
 			}
 			if (ts.isIdentifier(node)) {
-				const symbol = this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(node)), declaration = symbol?.valueDeclaration;
+				const symbol = this.compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
 				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration)) && owner(declaration) !== owner(node))
 					this.captured.add(symbol);
 			}
@@ -103,11 +141,12 @@ export class AsyncLanguage {
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		if(lexicalClass){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
-			if (ts.isIdentifier(item)) {
-				const symbol = compiler.graph.resolve(compiler.checker.getSymbolAtLocation(item)), target = symbol?.valueDeclaration;
-				if (target && !ancestor(target, declaration)) {
+			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
+				const valueSymbol=this.valueSymbol(item),symbol = valueSymbol??compiler.resolveSymbol(item);
+				const target=valueSymbol?compiler.graph.functionDeclaration(item):symbol?.valueDeclaration;
+				if (target && (!ancestor(target, declaration)||valueSymbol)) {
 					const local = fn.localSymbol(symbol) ?? this.startup?.localSymbol(symbol);
-					if (local) captures.set(symbol, local);
+					if (local&&(!ts.isFunctionDeclaration(target)||valueSymbol)) captures.set(symbol, local);
 				}
 				if (target && ts.isFunctionDeclaration(target) && compiler.graph.functions.has(target) && !visitedFunctions.has(target)) {
 					visitedFunctions.add(target); visit(target.body);

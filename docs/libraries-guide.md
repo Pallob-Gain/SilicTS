@@ -32,7 +32,7 @@ export function summarize(readings: Reading[], options: { scale?: number } = {})
 - Ordinary records and arrays have reference identity. Assignment aliases the same container; explicitly copy for independent storage. Missing properties return `undefined`, distinct from `null` in UVM13.
 - Functions support optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Runtime operations must still belong to the supported subset. Type assertions, `satisfies`, and non-null assertions erase; they do not validate values or grant native capabilities.
 - Conditions use JavaScript truthiness. Logical operators return their selected operand; `??` tests only null/undefined. Optional chains skip unevaluated keys/arguments. Bitwise operations use JavaScript's 32-bit conversions.
-- Array operations include indexing/length, push/pop, shift/unshift, slice/splice, concat/join, search, reverse, and supported callback methods. General iterators, arbitrary named array properties, and sorting remain separate work.
+- Array operations include indexing/length, push/pop, shift/unshift, slice/splice, concat/join, search, reverse, supported callback methods, and built-in keys/values/entries iteration. Custom iterator protocols, arbitrary named array properties, and sorting remain separate work. See [collections and control flow](collections-guide.md) for Map, Set, switch and enumeration.
 - Core string operations include UTF-16 lengths/indexing, character codes, substring/slicing, search, trimming, case conversion, splitting, literal replacement, and repeat. Basic `Math`, number conversion, and plain-data JSON operations are available. This is not the full ECMAScript standard library.
 
 ## Modules and existing packages
@@ -55,7 +55,7 @@ Native hardware and C/C++ APIs still require trusted binding definitions. Matchi
 | JSON | One-argument `parse`/`stringify` for plain data; no custom serialization callbacks |
 | Functions | Ordinary calls, receiver-aware methods, `call`, `apply`, supported array spread calls; `bind` is not implemented |
 
-These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, object rest binding, array sorting/iterators, regex overloads, Symbol keys, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. Promise chaining/combinators have their own [async contract](async-guide.md).
+These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, object rest binding, array sorting, custom iterators, regex overloads, Symbol keys, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. For recoverable input validation, use [the ordinary `@silicts/json` module](collections-guide.md#recoverable-json-input). Promise chaining/combinators have their own [async contract](async-guide.md).
 
 ## Ownership and limits
 
