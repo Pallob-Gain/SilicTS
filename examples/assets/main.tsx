@@ -1,10 +1,12 @@
 // SilicTS embedded PNG image/icon example. Project license not yet selected.
 import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
 import { View, Text, Image, Button, state, render } from '@silicts/ui';
 import chip from './assets/chip.png';
 import landscape from './assets/landscape.png';
 
-const display = createDisplay({ driver: 'virtual', width: 320, height: 240 });
+const touch = createTouch({});
+const display = createDisplay({ width: 320, height: 240, touch });
 
 function AssetDemo() {
 	const count = state(0);

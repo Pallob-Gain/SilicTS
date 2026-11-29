@@ -17,7 +17,7 @@ The `external-native` feature is for ESP-IDF builds whose CMake component suppli
 
 ## Native widgets and host interface
 
-The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, and Progress to bars/arcs with percentage labels. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
+The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, Progress to bars/arcs with percentage labels, and Slider to horizontal sliders. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
 
 ```rust,ignore
 let mut renderer = uvm_lvgl::Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
@@ -26,8 +26,10 @@ renderer.sync(&snapshot)?;
 renderer.render(width, height, true,
     |id| package.load_asset(id),
     |area, pixels| display.flush(area, pixels))?;
-// Forward a confirmed pointer release to the VM using this stable widget ID.
-let clicked = renderer.hit_test(x, y);
+// Forward each input phase; send returned event.command() to the runtime.
+let event = renderer.pointer_down(x, y);
+let event = renderer.pointer_move(x, y);
+let event = renderer.pointer_up(x, y);
 ```
 
 `from_snapshot_with_cache_budget` accepts the complete runtime snapshot and validates its asset metadata without loading pixels. Hosts with a separate `{"type":"asset-index","assets":[...]}` response can use `with_cache_budget` instead. A snapshot's raw `assets` array is not that response envelope; passing it to `with_cache_budget` is rejected before any image read.
@@ -36,7 +38,7 @@ let clicked = renderer.hit_test(x, y);
 
 Rendering uses [LVGL partial mode](https://docs.lvgl.io/9.2/porting/display.html) with one draw buffer of `width × min(height, 32) × bytes-per-pixel`. At 320×240 RGB565 that is **20,480 bytes**, with no full framebuffer in this crate. The GTK presentation adapter maintains a separate full BGRA framebuffer and uses Cairo only to scale/blit those pixels. It does not use Cairo or Pango to draw application controls.
 
-The host supplies click coordinates, and the scene maps them to verified visible Button IDs using the same logical layout and clips. The VM independently rejects hidden-descendant clicks. GTK controls, console output, serial devices, and reset remain responsibilities of the simulator shell.
+The host supplies pointer coordinates in the logical viewport. A Button activates once per press; a Slider captures the pointer until release and emits deduplicated integer percentages from 0 to 100. Slider values remain controlled by application state. The VM independently validates widget identity, visibility, and event values. Hosts cancel pointer capture on reset, disposal, and faults. The GTK host dims only the application viewport according to snapshot `displayBrightness`; controls, console output, serial devices, and reset remain responsibilities of the simulator shell.
 
 ## Memory and lifecycle
 

@@ -3,7 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub use super::hardware::{Bus, Connection, Display, Gpio, Hardware as HardwareDescription, Uart};
+pub use super::hardware::{
+    Bus, Connection, Display, DisplayOrientation, Gpio, Hardware as HardwareDescription,
+    ResolvedTouch, Touch, TouchConnection, Uart,
+};
 pub use super::peripherals::{GpioEvent, GpioInterrupt, Peripheral};
 
 /// An application's exclusively owned hardware backend. All methods run on its
@@ -14,6 +17,11 @@ pub trait PlatformHardware {
     fn gpio_read(&mut self, pin: u16) -> Result<bool, String>;
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String>;
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String>;
+    /// Set a configured display's backlight percentage. A platform may reject
+    /// displays that do not have a controllable backlight.
+    fn display_brightness(&mut self, _percent: f64) -> Result<(), String> {
+        Err("display brightness is unsupported on this platform".into())
+    }
     /// Full-duplex synchronous transfer. None is a recoverable timeout/device
     /// failure; Err is a platform invariant failure. Chip select is application GPIO.
     fn spi_transfer(

@@ -64,6 +64,20 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		return compiled;
 	}
 	try {
+		await t.test('Slider numeric callbacks and display brightness agree across interpreter and LLVM', async () => {
+			const binary = compileSource(`import {View,Text,Slider,state,render} from '@silicts/ui';
+				import {createDisplay,setBrightness} from '@silicts/display';
+				const display=createDisplay();render(App,{display});
+				function App(){const brightness=state(100);return <View>
+					<Slider value={brightness.value} onChange={value=>{setBrightness(value);brightness.value=value;}}/>
+					<Text>{brightness.value}</Text></View>;}`, { fileName: join(directory, 'slider.tsx'), target: 'desktop' });
+			const app = await compile(binary);
+			const result = equal(app, ['change 1 35', 'change 1 0', 'change 1 100', 'change 1 101', 'reset']);
+			assert.equal(result.replies[1].displayBrightness, 35);
+			assert.equal(result.replies[1].widgets[1].value, 35);
+			assert.equal(result.replies[2].displayBrightness, 0);
+			assert.equal(result.replies.at(-1).displayBrightness, 100);
+		});
 		await t.test('all examples preserve startup, reactive callbacks, GPIO, serial and reset', async () => {
 			for (const [name, entry, commands] of [
 				['headless', 'main.ts', ['gpio 1 0', 'reset', 'dispose', 'reset']],

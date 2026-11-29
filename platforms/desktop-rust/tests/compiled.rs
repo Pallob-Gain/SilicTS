@@ -88,6 +88,46 @@ fn paint(renderer: &mut Renderer, session: &Session, size: (u32, u32)) {
     draw(renderer, size, true, |id| session.load_asset(id));
 }
 
+#[test]
+fn hosyond_slider_drags_update_brightness_without_clipping_controls() {
+    let fixture = Fixture::compile("examples/hosyond-display/main.ts", "hosyond-esp32s3-2.8cap");
+    let mut session = fixture.session();
+    let mut renderer = Renderer::new(&session.assets).unwrap();
+    paint(&mut renderer, &session, (320, 240));
+    for widget in session.snapshot["widgets"].as_array().unwrap() {
+        let id = widget["id"].as_u64().unwrap() as usize;
+        let rect = renderer.node_rect(id).unwrap();
+        assert!(
+            rect.min.x >= 0.0 && rect.min.y >= 0.0 && rect.max.x <= 320.0 && rect.max.y <= 240.0,
+            "Widget {id} {} falls outside the display: {rect:?}",
+            widget["kind"]
+        );
+    }
+    assert_eq!(session.snapshot["displayBrightness"], 100);
+    let slider = renderer.visible_sliders()[0];
+    let rect = renderer.hit_rect(slider).unwrap();
+    let event = renderer.pointer_down(rect.min.x, rect.center().y).unwrap();
+    session.command(&event.command()).unwrap();
+    assert_eq!(session.snapshot["widgets"][slider]["value"], 0);
+    assert_eq!(session.snapshot["displayBrightness"], 0);
+    paint(&mut renderer, &session, (320, 240));
+    let event = renderer
+        .pointer_move(rect.max.x + 100.0, rect.center().y)
+        .unwrap();
+    session.command(&event.command()).unwrap();
+    assert_eq!(session.snapshot["widgets"][slider]["value"], 100);
+    assert_eq!(session.snapshot["displayBrightness"], 100);
+    paint(&mut renderer, &session, (320, 240));
+    let midpoint = rect.center().x - renderer.scale * 0.5;
+    let event = renderer.pointer_up(midpoint, rect.center().y).unwrap();
+    session.command(&event.command()).unwrap();
+    assert_eq!(session.snapshot["widgets"][slider]["value"], 50);
+    assert_eq!(session.snapshot["displayBrightness"], 50);
+    assert!(renderer.pointer_move(rect.min.x, rect.center().y).is_none());
+    session.command("reset").unwrap();
+    assert_eq!(session.snapshot["displayBrightness"], 100);
+}
+
 fn draw(
     renderer: &mut Renderer,
     size: (u32, u32),
@@ -100,7 +140,15 @@ fn draw(
     {
         let context = Context::new(&surface).unwrap();
         renderer
-            .paint(&context, [1000.0, 700.0], size.0, size.1, enabled, loader)
+            .paint(
+                &context,
+                [1000.0, 700.0],
+                size.0,
+                size.1,
+                enabled,
+                100.0,
+                loader,
+            )
             .unwrap();
     }
     surface.flush();

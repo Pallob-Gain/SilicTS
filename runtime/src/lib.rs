@@ -592,6 +592,9 @@ impl Package {
             b"UVMD" => 13,
             b"UVME" => 14,
             b"UVMF" => 15,
+            b"UVMG" => 16,
+            b"UVMH" => 17,
+            b"UVMI" => 18,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -720,11 +723,15 @@ impl Package {
             let text = constant_string(&constants, reader.u16()?)?;
             let style = constant_string(&constants, reader.u16()?)?;
             add_string_storage(&mut decoded_strings, text.len() + style.len())?;
-            if kind > 4 || (kind == 3 && version < 5) || (kind == 4 && version < 6) {
+            if kind > 5
+                || (kind == 3 && version < 5)
+                || (kind == 4 && version < 6)
+                || (kind == 5 && version < 18)
+            {
                 return Err("invalid widget kind".into());
             }
-            if matches!(kind, 3 | 4) && !text.is_empty() {
-                return Err("Image and Progress widgets cannot contain text".into());
+            if matches!(kind, 3..=5) && !text.is_empty() {
+                return Err("Image, Progress and Slider widgets cannot contain text".into());
             }
             let parent = if id == 0 {
                 if kind != 0 || parent != 65535 {
@@ -772,8 +779,16 @@ impl Package {
         for _ in 0..event_count {
             let widget = reader.u16()?;
             let function = reader.u16()?;
-            if widget >= widget_count || widgets[widget].kind != 2 || events[widget].is_some() {
-                return Err("invalid or duplicate click event".into());
+            if widget >= widget_count
+                || !matches!(widgets[widget].kind, 2 | 5)
+                || events[widget].is_some()
+            {
+                return Err(if version < 18 {
+                    "invalid or duplicate click event"
+                } else {
+                    "invalid or duplicate widget event"
+                }
+                .into());
             }
             if function >= functions.len() {
                 return Err("invalid event function".into());
@@ -834,7 +849,7 @@ impl Package {
                         record.visible = Some(true);
                         Property::Visible
                     }
-                    1 if record.kind == 4 => Property::Value,
+                    1 if matches!(record.kind, 4 | 5) => Property::Value,
                     _ => return Err("invalid property binding kind or target".into()),
                 };
                 verify_binding(
@@ -855,7 +870,11 @@ impl Package {
                 let record = widgets
                     .get_mut(widget)
                     .ok_or("invalid Progress descriptor widget")?;
-                if record.kind != 4 || record.progress.is_some() || variant > 1 {
+                if !matches!(record.kind, 4 | 5)
+                    || record.progress.is_some()
+                    || variant > 1
+                    || (record.kind == 5 && variant != 0)
+                {
                     return Err("invalid or duplicate Progress descriptor".into());
                 }
                 record.progress = Some(Progress {
@@ -863,12 +882,12 @@ impl Package {
                     value: 0.0,
                 });
             }
-            if widgets
-                .iter()
-                .enumerate()
-                .any(|(id, widget)| widget.kind == 4 && (!bound[id] || widget.progress.is_none()))
-            {
-                return Err("every Progress requires one value binding and descriptor".into());
+            if widgets.iter().enumerate().any(|(id, widget)| {
+                matches!(widget.kind, 4 | 5) && (!bound[id] || widget.progress.is_none())
+            }) {
+                return Err(
+                    "every Progress or Slider requires one value binding and descriptor".into(),
+                );
             }
         }
         let on_data = if version >= 7 {
@@ -920,7 +939,10 @@ impl Package {
                     return Err("invalid callable arity".into());
                 }
                 if startup == Some(id)
-                    || events.contains(&Some(id))
+                    || events
+                        .iter()
+                        .enumerate()
+                        .any(|(widget, event)| *event == Some(id) && widgets[widget].kind != 5)
                     || bindings.iter().any(|binding| binding.function == id)
                     || hardware.as_ref().is_some_and(|hardware| {
                         hardware
@@ -1047,6 +1069,20 @@ impl Package {
         }) {
             return Err("raw resource imports require UVM15".into());
         }
+        if version >= 16 {
+            let description = hardware
+                .as_mut()
+                .ok_or("touch metadata requires hardware metadata")?;
+            description.read_touch(&mut reader, &mut decoded_strings)?;
+            description.validate(widgets.len(), functions.len())?;
+        }
+        if version >= 17 {
+            let description = hardware
+                .as_mut()
+                .ok_or("display orientation requires hardware metadata")?;
+            description.read_display_orientation(&mut reader)?;
+            description.validate(widgets.len(), functions.len())?;
+        }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
         }
@@ -1055,6 +1091,21 @@ impl Package {
         }
         if !reader.checksum != checksum {
             return Err("package checksum mismatch during parsing".into());
+        }
+        for (widget, event) in events.iter().enumerate() {
+            let Some(id) = *event else { continue };
+            let function = &functions[id];
+            let expected = usize::from(widgets[widget].kind == 5);
+            if function.arity != expected
+                || function.captures != 0
+                || function.receives_this
+                || function.rest_index.is_some()
+            {
+                return Err("widget event callback has invalid parameter metadata".into());
+            }
+        }
+        if version < 18 && native_imports.contains(&native::Import::DisplayBrightness) {
+            return Err("display brightness imports require UVM18".into());
         }
         for (id, function) in functions.iter_mut().enumerate() {
             if function
@@ -1585,6 +1636,9 @@ struct NativeState {
     values: values::Registry,
     io: io::State,
     platform: Option<platform::SharedHardware>,
+    // None also represents an unmounted/disposed display. A fresh mount starts
+    // at full brightness; hardware shutdown releases physical backlight state.
+    display_brightness: Option<f64>,
     gpio_pins: Vec<u16>,
     external_states: native::ExternalState,
     gpio_values: Vec<bool>,
@@ -2089,6 +2143,7 @@ impl Runtime {
             vec![vec![0; self.states.len().div_ceil(64)]; self.package.bindings.len()];
         self.disposed = false;
         if let Some(hardware) = &self.package.hardware {
+            self.native.display_brightness = hardware.display.as_ref().map(|_| 100.0);
             self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
             self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
             self.native.gpio_handles = native::gpio_handles(hardware);
@@ -2247,6 +2302,13 @@ impl Runtime {
         if self.disposed {
             return Err("application is disposed; reset required".into());
         }
+        if self
+            .widgets
+            .get(widget)
+            .is_none_or(|widget| widget.kind != 2)
+        {
+            return Err("widget is not a Button".into());
+        }
         let function = self
             .package
             .events
@@ -2265,19 +2327,56 @@ impl Runtime {
         Ok(())
     }
 
+    fn change(&mut self, widget: usize, value: f64) -> Result<()> {
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            return Err("Slider value must be a finite number from 0 to 100".into());
+        }
+        if self
+            .widgets
+            .get(widget)
+            .is_none_or(|widget| widget.kind != 5)
+        {
+            return Err("widget is not a Slider".into());
+        }
+        let function = self.package.events[widget].ok_or("Slider has no change handler")?;
+        let mut ancestor = self.widgets[widget].parent;
+        while let Some(id) = ancestor {
+            if self.widgets[id].visible == Some(false) {
+                return Err("widget is hidden by an ancestor View".into());
+            }
+            ancestor = self.widgets[id].parent;
+        }
+        self.event_arguments(function, "change", &[Value::Number(value)]);
+        Ok(())
+    }
+
     // All external application callbacks share this execution/flush boundary.
     // No native output is exposed to the host until both have completed.
     fn event(&mut self, function: usize, phase: &'static str) {
+        self.event_arguments(function, phase, &[]);
+    }
+
+    fn event_arguments(&mut self, function: usize, phase: &'static str, arguments: &[Value]) {
         let mut changed = vec![0; self.states.len().div_ceil(64)];
-        let result = execute_entry(
-            &self.package,
+        let result = execution::execute_arguments(
+            &self.package.functions,
             function,
+            arguments,
+            &self.package.native_imports,
+            &self.package.constants,
             &mut self.states,
             &mut changed,
             self.budget,
             &mut self.metrics,
             &mut self.live_strings,
             &mut self.native,
+            &self.package.assets,
             self.compiled.as_ref(),
         );
         // A delivered chunk exists only for this synchronous callback. Bindings
@@ -2410,7 +2509,7 @@ impl Runtime {
             let _ = write!(
                 output,
                 "{{\"id\":{id},\"kind\":\"{}\",\"parent\":",
-                ["View", "Text", "Button", "Image", "Progress"][widget.kind as usize]
+                ["View", "Text", "Button", "Image", "Progress", "Slider"][widget.kind as usize]
             );
             if let Some(parent) = widget.parent {
                 let _ = write!(output, "{parent}");
@@ -2430,6 +2529,13 @@ impl Runtime {
                     ",\"value\":{},\"variant\":\"{}\"",
                     progress.value,
                     ["bar", "ring"][progress.variant as usize]
+                );
+            }
+            if widget.kind == 5 {
+                let _ = write!(
+                    output,
+                    ",\"clickable\":{}",
+                    self.package.events[id].is_some()
                 );
             }
             if let Some(image) = self.package.assets.images.get(id).and_then(Option::as_ref) {
@@ -2466,6 +2572,12 @@ impl Runtime {
         output.push_str(",\"application\":");
         if let Some(hardware) = &self.package.hardware {
             hardware.json(&mut output, self.package.on_data.as_deref());
+        } else {
+            output.push_str("null");
+        }
+        output.push_str(",\"displayBrightness\":");
+        if let Some(percent) = self.native.display_brightness {
+            let _ = write!(output, "{percent}");
         } else {
             output.push_str("null");
         }
@@ -2642,6 +2754,14 @@ impl Runtime {
                     match pin.parse::<usize>() {
                         Ok(pin) => self.set_input(pin, value == "1"),
                         Err(_) => Err("invalid GPIO pin".into()),
+                    }
+                }
+                ("change", Some(id), Some(value))
+                    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    match (id.parse::<usize>(), value.parse::<f64>()) {
+                        (Ok(id), Ok(value)) => self.change(id, value),
+                        _ => Err("invalid Slider ID or value".into()),
                     }
                 }
                 ("adc" | "pcnt" | "wire", Some(pin), Some(value))
@@ -2931,3 +3051,6 @@ mod tests_platform;
 
 #[cfg(test)]
 mod tests_v13;
+
+#[cfg(test)]
+mod tests_v18;

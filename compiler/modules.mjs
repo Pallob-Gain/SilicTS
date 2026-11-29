@@ -4,7 +4,7 @@ import ts from 'typescript';
 
 const sdkExports = new Map([
 	['@uvm/core', new Set(['state', 'log'])],
-	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'state', 'render'])],
+	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'state', 'render'])],
 	['@uvm/target', new Set(['target'])],
 	['@uvm/buffer', new Set(['Buffer'])],
 ]);

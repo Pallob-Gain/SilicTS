@@ -2,6 +2,7 @@
  * Interrupts enqueue observations only. Application callbacks run on the VM
  * owner task. These drivers expose the subset documented by the uVM SDK. */
 #include "uvm_peripherals.h"
+#include "uvm_board_config.h"
 #include <stdbool.h>
 #include <math.h>
 #include <stdlib.h>
@@ -65,8 +66,7 @@ static bool owns_gpio_service;
 static volatile bool gpio_overflow;
 
 static bool valid_pin(uint32_t pin) {
-    return (pin <= 21 || (pin >= 38 && pin <= 48)) &&
-           pin != 0 && pin != 3 && pin != 19 && pin != 20 && pin != 45 && pin != 46;
+    return pin < 64 && (UVM_BOARD_GPIO_MASK & (1ULL << pin)) != 0;
 }
 static bool valid_slot(uint32_t id, uint32_t pin) {
     return id < MAX_RESOURCES && resources[id].kind == EMPTY && valid_pin(pin);
@@ -163,6 +163,71 @@ int32_t uvm_adc_read(uint32_t id, uint32_t *raw) {
     return error;
 }
 
+/* The display shares the same tracked channel/timer pairs as application PWM.
+ * Allocate lazily: legacy applications retain all four pairs at full brightness. */
+static int backlight_channel = -1;
+static int backlight_pin = -1;
+static bool backlight_timer;
+
+static esp_err_t ledc_duty(uint32_t channel, uint32_t bits, double duty) {
+    /* Exact endpoints avoid the full-scale timer overflow documented by IDF. */
+    if (duty == 0 || duty == 1)
+        return ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)channel, duty == 1);
+    uint32_t ticks = (uint32_t)llround(duty * (1u << bits));
+    if (!ticks) ticks = 1;
+    if (ticks >= (1u << bits)) ticks = (1u << bits) - 1;
+    /* Only the VM owner writes; no global fade service is needed. */
+    esp_err_t error = ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)channel, ticks);
+    if (error == ESP_OK) error = ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)channel);
+    return error;
+}
+
+void uvm_backlight_close(void) {
+    if (backlight_channel < 0) return;
+    if (backlight_timer) {
+        ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)backlight_channel, 0);
+        ledc_timer_pause(LEDC_LOW_SPEED_MODE, (ledc_timer_t)backlight_channel);
+        ledc_timer_config_t timer = { .speed_mode = LEDC_LOW_SPEED_MODE,
+            .timer_num = (ledc_timer_t)backlight_channel, .deconfigure = true };
+        ledc_timer_config(&timer);
+    }
+    ledc_channels[backlight_channel] = false;
+    backlight_channel = backlight_pin = -1;
+    backlight_timer = false;
+}
+
+int32_t uvm_backlight_set(uint32_t pin, double percent) {
+    if (!isfinite(percent) || percent < 0 || percent > 100) return ESP_ERR_INVALID_ARG;
+    if (backlight_channel >= 0) {
+        if (backlight_pin != (int)pin) return ESP_ERR_INVALID_STATE;
+        return ledc_duty(backlight_channel, 12, percent / 100);
+    }
+    if (percent == 0 || percent == 100) return gpio_set_level((gpio_num_t)pin, percent == 100);
+    for (uint32_t channel = 0; channel < 4; channel++) {
+        if (ledc_channels[channel]) continue;
+        backlight_channel = channel; backlight_pin = pin; ledc_channels[channel] = true;
+        break;
+    }
+    if (backlight_channel < 0) return ESP_ERR_NOT_FOUND;
+    ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = (ledc_timer_t)backlight_channel,
+        .duty_resolution = (ledc_timer_bit_t)12, .freq_hz = 5000, .clk_cfg = LEDC_USE_APB_CLK,
+    };
+    esp_err_t error = ledc_timer_config(&timer);
+    if (error == ESP_OK) {
+        backlight_timer = true;
+        ledc_channel_config_t output = {
+            .gpio_num = (int)pin, .speed_mode = LEDC_LOW_SPEED_MODE,
+            .channel = (ledc_channel_t)backlight_channel, .timer_sel = (ledc_timer_t)backlight_channel,
+            .duty = 0, .hpoint = 0, .intr_type = LEDC_INTR_DISABLE,
+        };
+        error = ledc_channel_config(&output);
+    }
+    if (error == ESP_OK) error = ledc_duty(backlight_channel, 12, percent / 100);
+    if (error != ESP_OK) uvm_backlight_close();
+    return error;
+}
+
 int32_t uvm_ledc_open(uint32_t id, uint32_t pin, uint32_t channel, uint32_t frequency, uint32_t bits, double duty) {
     if (!valid_slot(id, pin) || channel >= 4 || ledc_channels[channel] || !frequency ||
         bits < 1 || bits > 14 || !valid_duty(duty)) return ESP_ERR_INVALID_ARG;
@@ -221,18 +286,7 @@ int32_t uvm_pwm_set_duty(uint32_t id, double duty) {
     if (id >= MAX_RESOURCES || !valid_duty(duty)) return ESP_ERR_INVALID_ARG;
     resource *state = &resources[id];
     if (state->kind == LEDC && state->enabled) {
-        /* The documented upper full-scale value can overflow at maximum timer
-         * resolution. ledc_stop drives exact 0/1 endpoints without that case. */
-        if (duty == 0 || duty == 1)
-            return ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)state->data.ledc.channel, duty == 1);
-        uint32_t ticks = (uint32_t)llround(duty * (1u << state->data.ledc.bits));
-        if (!ticks) ticks = 1;
-        if (ticks >= (1u << state->data.ledc.bits)) ticks = (1u << state->data.ledc.bits) - 1;
-        /* The VM owner is the sole writer. Use the non-fade API so no global
-         * LEDC fade service or unrelated native subscription is required. */
-        esp_err_t error = ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)state->data.ledc.channel, ticks);
-        if (error == ESP_OK) error = ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)state->data.ledc.channel);
-        return error;
+        return ledc_duty(state->data.ledc.channel, state->data.ledc.bits, duty);
     }
     if (state->kind == MCPWM && state->enabled) {
         if (duty == 0 || duty == 1) return mcpwm_generator_set_force_level(state->data.motor.generator, duty == 1, true);
@@ -363,6 +417,7 @@ void uvm_peripherals_close_all(void) {
                 ledc_timer_config_t timer = { .speed_mode = LEDC_LOW_SPEED_MODE,
                     .timer_num = (ledc_timer_t)state->data.ledc.channel, .deconfigure = true };
                 ledc_timer_config(&timer);
+                ledc_channels[state->data.ledc.channel] = false;
             }
             break;
         case MCPWM:
@@ -394,6 +449,5 @@ void uvm_peripherals_close_all(void) {
         memset(state, 0, sizeof(*state));
     }
     if (adc_unit) { adc_oneshot_del_unit(adc_unit); adc_unit = NULL; }
-    memset(ledc_channels, 0, sizeof(ledc_channels));
     memset(motor_groups, 0, sizeof(motor_groups));
 }

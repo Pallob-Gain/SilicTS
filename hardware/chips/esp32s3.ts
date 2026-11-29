@@ -3,6 +3,7 @@ import type { ChipDefinition } from '@uvm/hardware/definitions';
 
 export default {
 	"id": "esp32s3",
+	"cpuFrequenciesMHz": [80, 160, 240],
 	"pins": [
 		{
 			"number": 0,

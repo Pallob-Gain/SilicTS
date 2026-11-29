@@ -41,15 +41,15 @@ function deploy(file) {
 	return packageFile;
 }
 
-test('artifact APIs retain embedded bytes and emit deterministic UVM8 sidecars without writing', () => {
+test('artifact APIs retain embedded bytes and emit deterministic UVM17 GUI sidecars without writing', () => {
 	const { dir, file } = fixture(), before = readdirSync(dir).sort();
 	const embedded = compileFile(file);
 	assert.deepEqual(compileFile(file, { assets: 'embedded' }), embedded);
 	assert.deepEqual(compileFileArtifact(file), { binary: embedded, assets: [] });
-	assert.equal(embedded.toString('ascii', 0, 4), 'UVM5');
+	assert.equal(embedded.toString('ascii', 0, 4), 'UVMH');
 	const artifact = compileFileArtifact(file, { assets: 'external' });
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVM8');
-	assert.equal(artifact.binary.readUInt16LE(4), 8); assert.equal(artifact.binary.readUInt16LE(6), 8);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(artifact.binary.readUInt16LE(4), 17); assert.equal(artifact.binary.readUInt16LE(6), 17);
 	assert.equal(artifact.assets.length, 1);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
 	const path = `assets/${createHash('sha256').update(dimensions).update(pixels).digest('hex')}.rgba8`;
@@ -62,7 +62,8 @@ test('artifact APIs retain embedded bytes and emit deterministic UVM8 sidecars w
 	assert.equal(artifact.binary.readUInt32LE(location - 8), pixels.length);
 	assert.equal(artifact.binary.readUInt32LE(location - 4), path.length);
 	assert.equal(artifact.binary.readUInt32LE(location + path.length), crc32(pixels));
-	assert.deepEqual(artifact.binary.subarray(-6), Buffer.alloc(6)); // Property, Progress and onData suffixes.
+	// Empty raw-resource table, absent touch, and explicit upright RGB orientation.
+	assert.deepEqual(artifact.binary.subarray(-10), Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
 	assert.deepEqual(compileSourceArtifact(readFileSync(file, 'utf8'), { fileName: file, assets: 'external' }), artifact);
 	assert.deepEqual(readdirSync(dir).sort(), before);
 	assert.throws(() => compileFile(file, { assets: 'external' }), /compileSourceArtifact or compileFileArtifact/);
@@ -112,7 +113,7 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVM5');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMH');
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });
 
@@ -199,7 +200,7 @@ test('external catalogs larger than 4 MiB require individual reads and remain sm
 	assert.deepEqual(Buffer.from(result.replies[3].asset.data, 'base64'), large);
 });
 
-test('UVM8 composes with retained bindings, serial buffers and finally without replaying output', () => {
+test('UVM17 external images compose with retained bindings, serial buffers and finally without replaying output', () => {
 	const { file } = fixture();
 	writeFileSync(file, `import {View,Image,Progress,Text,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';
 		import {state} from '@uvm/core';import {uart} from '@uvm/hardware';import logo from './logo.png';

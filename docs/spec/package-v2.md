@@ -67,6 +67,7 @@ The currently recognized drivers and validation bounds are:
 | --- | --- | --- |
 | `virtual` | Virtual, desktop target only | Each axis 1..4096 |
 | `st7789` | SPI, or virtual on desktop | Each axis 1..320; at least one axis no greater than 240 |
+| `ili9341` | SPI, or virtual on desktop | Exactly 240×320 or 320×240 |
 | `ssd1306` | I²C, or virtual on desktop | Width 128; height 32 or 64 |
 
 Recognizing a driver declaration does not install or invoke a physical driver. These records describe the application target; actual firmware must advertise and enforce its implemented drivers before device execution is supported.
@@ -79,6 +80,9 @@ This milestone recognizes these exact tuples:
 | --- | --- | --- | --- |
 | `desktop` | `desktop` | `1` | 0..63 |
 | `uvm-esp32s3-reference` | `esp32s3` | `1` | 0..21 and 38..48, excluding reserved 0, 3, 19, 20, 45 and 46 |
+| `hosyond-esp32s3-2.8cap` | `esp32s3` | `1` | 1, 2, 3, 9..18, 21, 38..48; native USB19/20 and BOOT0 remain reserved |
+
+Hosyond onboard ILI9341 wiring (SPI2 SCK12/MOSI11/MISO13/CS10/DC46, no reset GPIO) also claims backlight45 and FT6336G SDA16/SCL15/reset18/interrupt17 plus I2C0. These are fixed board-policy resources, independently checked by the compiler and package verifier. They activate only when the complete onboard display wiring matches; no additional binary fields are introduced. Older verifier builds that do not know the new board/driver reject them explicitly. Firmware also checks that the package target matches its compiled board identity.
 
 The ESP32 profile is a custom reference configuration assuming an ESP32-S3-WROOM-1 N8R8 module; it does not identify the user's actual board. It also excludes pins 35..37 reserved for that PSRAM configuration. The reference display wiring uses SPI port 2, SCK 12, MOSI 11, CS 10, DC 9, and reset 8. Reference aliases are STATUS_LED = 7, BUTTON = 6, I2C_SDA = 4, and I2C_SCL = 5. The compiler resolves aliases/default wiring to explicit numbers before encoding. These profiles are conservative project policies, not a universal ESP32 GPIO table. Other boards, revisions, or module variants require their own reviewed profiles.
 

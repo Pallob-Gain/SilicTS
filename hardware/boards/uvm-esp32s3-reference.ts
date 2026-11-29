@@ -7,6 +7,7 @@ export default {
 	"chip": "esp32s3",
 	"module": "ESP32-S3-WROOM-1-N8R8",
 	"revision": "1",
+	"firmware": { "flashSizeMiB": 8, "consoleUart": { "port": 0, "tx": 43, "rx": 44, "baudRate": 115200 } },
 	"exposedPins": [
 		0,
 		1,
@@ -107,6 +108,7 @@ export default {
 	},
 	"defaultDisplay": {
 		"driver": "st7789",
+		"width": 320, "height": 240, "rotation": 90,
 		"bus": { "kind": "spi", "port": 2, "pins": { "sck": 12, "mosi": 11, "miso": null }, "frequencyHz": 0 },
 		"connection": { "kind": "spi", "cs": 10, "dc": 9, "reset": 8, "frequencyHz": 20000000, "mode": 0 }
 	}

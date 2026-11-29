@@ -8,6 +8,7 @@ import { Charging } from './screens/charging';
 import { Home } from './screens/home';
 import { Meter } from './screens/meter';
 import { Climate } from './screens/climate';
+import { display } from './display';
 
 export function App() {
 	const page = state(0);
@@ -22,9 +23,9 @@ export function App() {
 	const eco = state(true);
 	const period = state(0);
 	return (
-		<View style={{ width: 800, height: 480, padding: 20, gap: 12, backgroundColor: '#17110f', color: '#fff5eb' }}>
+		<View style={{ width: display.getWidth(), height: display.getHeight(), padding: 20, gap: 12, backgroundColor: '#17110f', color: '#fff5eb' }}>
 			<Header page={page} />
-			<View style={{ width: 760, height: 364 }}>
+			<View style={{ width: display.getWidth() - 40, height: display.getHeight() - 80 }}>
 				<Overview page={page} charging={charging} battery={battery} lights={lights} locked={locked} temperature={temperature} eco={eco} />
 				<Charging page={page} charging={charging} battery={battery} sessionMinutes={sessionMinutes} deliveredWh={deliveredWh} />
 				<Home page={page} lights={lights} locked={locked} music={music} temperature={temperature} eco={eco} />

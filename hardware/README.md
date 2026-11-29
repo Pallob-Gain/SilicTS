@@ -1,6 +1,6 @@
 # SilicTS hardware descriptions
 
-Status: static target validation and desktop simulation. Native ESP32-S3 drivers are not implemented.
+Status: static target validation, desktop simulation, and experimental ESP32-S3 firmware drivers. Supported physical LCDs are ST7789 and ILI9341; SSD1306 remains declaration/simulation only.
 
 For the complete entry-to-package workflow, see the [application guide](../docs/application-guide.md). This document describes the hardware configuration accepted by that workflow.
 
@@ -30,6 +30,10 @@ The profile exposes the module's GPIO set and reserves GPIO35-37 for octal PSRAM
 
 ## Application configuration
 
+The `hosyond-esp32s3-2.8cap` profile describes the user-specified Hosyond ES3C28P N16R8 board (16 MiB flash and 8 MiB octal PSRAM). Its onboard ILI9341V LCD uses SPI2 SCK12/MOSI11/MISO13/CS10/DC46; GPIO45 drives its active-high backlight. LCD reset shares CHIP_PU and uses software reset. The FT6336G uses I2C0 SDA16/SCL15, reset18, interrupt17, address0x38. The [display/touch example](../examples/hosyond-display/README.md) documents setup, limits, and physical checks.
+
+Selecting its onboard display reserves the backlight. Select touch separately with `createTouch({})`, attach that handle in `createDisplay({ width, height, rotation, touch })`, and call `render(App, { display })`; touch claims its I2C bus and control pins. The display maps touch into its logical viewport for all four rotations. Omit the display's touch option or attach `createTouch({ driver: 'none' })` for a display-only application. Older packages retain their original orientation and implicit onboard touch behavior. Touch is a single-contact click interface, polled by the runtime owner; PWM brightness, drag, gestures, and multi-touch remain unimplemented. The original user wiring comment remains in the board file. No SD/audio driver support is implied by pin aliases.
+
 Select a profile at build time:
 
 ```sh
@@ -45,7 +49,7 @@ handle is true and `!handle` is false; this is not a physical-device presence te
 Unsupported pins or configuration fail the build and cannot be caught with runtime
 `try/catch`. Resource setup must remain outside runtime control-flow blocks.
 
-The SPI API accepts `port: 'SPI2' | 'SPI3'` and `pins: { sck, mosi, miso? }`. The I2C API accepts `port: 'I2C0' | 'I2C1'`, `pins: { sda, scl }`, and optional `frequencyHz` (default 400000). Bus controllers are opened once; devices refer to that shared handle. Raw SPI/I2C transfers are not yet implemented.
+The SPI API accepts `port: 'SPI2' | 'SPI3'` and `pins: { sck, mosi, miso? }`. The I2C API accepts `port: 'I2C0' | 'I2C1'`, `pins: { sda, scl }`, and optional `frequencyHz` (default 400000). Bus controllers are opened once; devices refer to that shared handle. Bounded raw SPI/I2C transfers are implemented; see the [bus driver example](../examples/bus-driver/main.ts).
 
 An I2C display can be configured with a compatible driver:
 
@@ -80,9 +84,17 @@ export function App() {
 
 Place both files in an example directory and build its `main.ts` with `--target uvm-esp32s3-reference`. The larger counter layout is not intended to fit this OLED's dimensions.
 
-One display and one rendered component are supported. ST7789 uses SPI (`cs?`, required `dc`, `reset?`, `frequencyHz?`, `mode?`); SSD1306 uses I2C (`address`, `reset?`). SPI defaults to 20 MHz, mode 0. Bus/driver combinations are checked, as are pin collisions, reservations, dimensions, addresses, and controller availability. ESP-IDF also separates panel drivers from their interfaces; see its [LCD documentation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/lcd/index.html).
+One display, one optional touch controller, and one rendered component are supported. Omitted drivers resolve from the selected board: desktop supplies virtual display/touch, the reference board supplies ST7789 without physical touch, and Hosyond supplies ILI9341/FT6336G. `createTouch({})` is inactive on a physical board without a default controller. Explicit physical touch drivers require board defaults or an explicit I2C connection. See the [display/touch guide](../docs/display-touch-guide.md).
 
-Omitting an ST7789 connection on the custom reference target uses its declared SPI2 display wiring. Other hardware configurations require explicit connections. Desktop previews can omit physical wiring; `driver: 'virtual'` is desktop-only. The supported ST7789 geometry fits 240x320 or its rotation; SSD1306 supports 128x32 and 128x64. Panel offsets, orientation control, touch input, backlight control, and panel-specific initialization are later work.
+ST7789 and ILI9341 use SPI (`cs?`, required `dc`, `reset?`, `frequencyHz?`, `mode?`); SSD1306 uses I2C (`address`, `reset?`). SPI defaults to 20 MHz, mode 0. Bus/driver combinations are checked, as are pin collisions, reservations, dimensions, addresses, and controller availability. ESP-IDF also separates panel drivers from their interfaces; see its [LCD documentation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/lcd/index.html).
+
+Omitting an ST7789 connection on the custom reference target or an ILI9341 connection on the Hosyond target uses the board's declared SPI2 wiring. Other hardware configurations require explicit connections. Desktop previews can omit physical wiring; `driver: 'virtual'` is desktop-only. Display `rotation` is optional and accepts 0/90/180/270 clockwise degrees. Width/height are the final logical viewport: ST7789 fits 240x320 native bounds (swapped at 90/270), and ILI9341 requires exactly 240x320 at 0/180 or 320x240 at 90/270. SSD1306 supports 128x32 and 128x64 declarations with 0/180 rotation but has no physical firmware driver. Arbitrary panel offsets remain later work.
+
+Board `defaultDisplay` supplies optional `width`, `height`, and `rotation` directly. Hosyond declares `width: 320`, `height: 240`, and `rotation: 90`; desktop declares a 320×240 virtual viewport at 0 degrees. `createTouch()` accepts omitted options, and `createDisplay({ touch })` uses the selected display's defaults. `createDisplay()` uses the defaults without attaching touch. Application values override each field independently; selecting Hosyond portrait requires `width: 240`, `height: 320`, and `rotation: 0` together. No dimensions are silently swapped.
+
+Board geometry and orientation defaults apply only when the selected driver and connection match its onboard display. Custom wiring or another driver requires explicit dimensions and uses its own orientation. If no board/application rotation applies, TFT drivers choose portrait/square 0 or landscape 90, while virtual/SSD1306 use 0.
+
+Board `defaultDisplay.orientation` supplies panel calibration (`mirrorX`, `mirrorY`, `colorOrder`, `invertColor`). Mounting mirrors apply in native portrait coordinates before application rotation. Hosyond currently uses native `mirrorX: true`, RGB order, and inversion enabled; the physical test example checks these settings against the actual panel revision. These calibration fields are not application display options. UVM17 records the resolved values, while older packages retain their original orientation behavior.
 
 `@silicts/core` supplies display-independent `state`; global `console.log(...values)` records scalar values without an import. A display-free application can initialize GPIO and run scalar logic without importing any UI API. Runtime snapshots show simulated GPIO values and bounded logs; see [logging](../docs/application-guide.md#logging) for the supported console subset. `gpio PIN 0|1` on the runtime protocol injects an input level. Reset releases and recreates application resources; dispose clears them.
 
@@ -90,13 +102,13 @@ The desktop GPIO panel shows a colored square and text for each pin: green `1`/H
 
 Use `node tools/silicts.mjs run out/headless.uvm --gui` to open the inspector for a built display-free package. The Runtime/GPIO/Peripherals/Wiring/Serial tabs sit above an always-visible, resizable Console pane for `console.log(...)` output. This adds no application display and does not rerun startup when GPIO inputs change. GPIO callbacks run when explicitly registered with onChange; timers can perform application polling. The [GPIO workbench](../docs/gpios-guide.md) demonstrates these alongside ADC, PWM, PCNT, MCPWM and RMT.
 
-The [peripheral example](../examples/peripherals/main.tsx) demonstrates the full interaction: toggle GPIO6's input square, then click the application's button to read it, write GPIO7, update its output square and reactive text, and log the result. Its Wiring tab lists the SPI display and I2C bus as read-only declarations. Raw SPI/I2C transfers are not implemented. ADC input, PWM state, PCNT pulse injection and RMT loopback are available in the Peripherals tab for packages declaring those resources. See the [walkthrough](../docs/application-guide.md#interact-with-peripherals) for commands and reset behavior.
+The [peripheral example](../examples/peripherals/main.tsx) demonstrates the full interaction: toggle GPIO6's input square, then click the application's button to read it, write GPIO7, update its output square and reactive text, and log the result. Its Wiring tab lists the SPI display and I2C bus as read-only declarations. ADC input, PWM state, PCNT pulse injection and RMT loopback are available in the Peripherals tab for packages declaring those resources. See the [walkthrough](../docs/application-guide.md#interact-with-peripherals) for commands and reset behavior.
 
 GPIO also has executable SDK helpers: `import { read, write, toggle, type GpioOutput } from '@silicts/hardware'`. The same functions are available as `gpio.read`, `gpio.write`, and `gpio.toggle`. Their [TypeScript implementation](../sdk/hardware/src/gpio.ts) compiles into the package and uses trusted native read/write bindings. Ordinary helpers may accept or return opaque GPIO handles, but creation remains static at entry top level and handles cannot be forged or stored in scalar state. Run `npm run sim:modules` for the [local-helper example](../examples/modules/main.tsx). See the [modules guide](../docs/modules-guide.md) for UVM9 calls and limits. Existing direct static handle reads/writes retain their earlier package encoding. SPI/I2C/UART/display setup now uses per-module SDK definitions for options and defaults, while the hardware catalog checks target capabilities and wiring conflicts. UART method and callback descriptors retain their existing bytecode and event semantics.
 
 ## UART configuration and desktop endpoints
 
-Both current profiles expose UART0, UART1, and UART2. Declare each controller once,
+The current chip profiles expose UART0, UART1, and UART2. Declare each controller once,
 with required TX/RX pins and optional framing:
 
 ```ts
@@ -127,8 +139,8 @@ runs in Rust once per accepted chunk and receives immutable bytes directly.
 UTF-8/hex `toString` conversion support parsing. Buffer indexing is bounds-checked;
 buffers cannot be mutated or stored in scalar state. `onData` selects UVM7.
 Legacy `read()` and `onReadable` retain their FIFO behavior and older package
-versions; a UART cannot register both callback modes. Firmware UART drivers remain
-unimplemented. See the [UVM7 contract](../docs/spec/package-v7.md).
+versions; a UART cannot register both callback modes. ESP32-S3 firmware provides
+physical UART drivers. See the [UVM7 contract](../docs/spec/package-v7.md).
 
 The Serial tab connects declared UARTs to native Linux/POSIX PTYs or selected
 Windows COM pairs. Linux creates a PTY automatically; Windows waits for pair setup. Endpoint names are host settings, independent of controller

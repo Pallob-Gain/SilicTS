@@ -10,6 +10,10 @@ import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
+import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
+import { validateFirmwareBuildConfig } from './firmware-config.mjs';
+import { validateFirmwareOptions } from './firmware-options.mjs';
+import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -22,6 +26,19 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	const board=firmwareBoard(manifest.target);
+	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
+	let buildOptions;
+	if(manifest.buildOptions!==undefined) {
+		check(manifest.console!==undefined,'Firmware build options require a console descriptor');
+		buildOptions=validateFirmwareOptions(manifest.buildOptions,board,manifest.console);
+	}
+	if(manifest.console!==undefined) {
+		const expected=firmwareConsole(manifest.console?.transport,board);
+		check(Object.keys(manifest.console).length===Object.keys(expected).length&&Object.entries(expected).every(([key,value])=>manifest.console[key]===value),'Invalid firmware console descriptor');
+		const configFile=await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json'));
+		validateFirmwareBuildConfig(JSON.parse(await readFile(configFile,'utf8')),board,expected,buildOptions);
+	}
 	const layout=firmwareFlashLayout(manifest.flashLayout);
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
 	check(elf.subarray(0,4).equals(Buffer.from([127,69,76,70]))&&elf[4]===1&&elf[5]===1&&elf.readUInt16LE(18)===94,'Expected a little-endian 32-bit Xtensa ELF');
@@ -59,6 +76,12 @@ export async function verifyFirmware(directory,tools) {
 	}
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
+	const usbDfuLinked=symbols.includes(' T tud_dfu_runtime_reboot_to_dfu_cb');
+	if(buildOptions) {
+		check(usbDfuLinked===buildOptions.usbDfuOnBoot,'Linked USB DFU implementation disagrees with firmware build options');
+		if(buildOptions.usbDfuOnBoot)check(manifest.usbDfu?.version===USB_DFU_COMPONENT.version&&manifest.usbDfu?.sha256===USB_DFU_COMPONENT.sha256,'USB DFU dependency identity disagrees with the pinned component');
+		else check(manifest.usbDfu===undefined,'Disabled USB DFU must not declare a dependency');
+	}
 	const aotFunctions=(symbols.match(/\bT uvm_aot_fn_\d+/g)??[]).length;
 	check(manifest.mode==='aot'?aotFunctions>0:aotFunctions===0,'Native application symbols disagree with execution mode');
 	check(symbols.includes(' T uvm_firmware_main')&&symbols.includes(' T uvm_gpio_write')&&symbols.includes(' T lv_obj_create'),'Missing firmware host, physical GPIO, or LVGL implementation');
@@ -70,7 +93,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,target:board.id,console:manifest.console,buildOptions,usbDfuLinked,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked:true,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

@@ -131,7 +131,7 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 	const binary = compileSource(`import {render} from '@uvm/ui'; import {createDisplay} from '@uvm/display';
 		import {Screen} from './screen'; const display=createDisplay({driver:'virtual',width:320,height:240});render(Screen,{display});`,
 	{ fileName: join(temporary, 'main.ts'), files: { 'screen.tsx': component } });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM5');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
 	for (const name of ['logo.png', 'other.png', 'same.png']) rmSync(join(temporary, name));
 	const [mounted, reply, clicked, reset, again] = execute(binary, ['assets', 'click 5', 'reset', 'assets'], { cwd: output });
 	assert.equal(mounted.faulted, false);
@@ -171,13 +171,13 @@ test('Image uses strict static imports, source, fit, dimensions and child restri
 	assert.throws(() => compile('<Image source={missing}/>', { imports: `import missing from './missing.png';` }), /Cannot compile PNG asset/);
 });
 
-test('UVM5 retains UART callbacks and exception handlers compiled after an Image', () => {
+test('GUI packages retain UART callbacks and exception handlers compiled after an Image', () => {
 	asset('logo.png', rgba(2, 1, redGreen));
 	const binary = compile(`<Image source={logo}/><Button onClick={()=>{try {throw new Error('click');} catch(error){console.error(error);}}}>Run</Button>`, {
 		imports: `import {uart} from '@uvm/hardware';`,
 		prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});serial.onReadable(()=>{let value=serial.read();while(value!==null){serial.write(value);value=serial.read();}});`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM5');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
 	const replies = execute(binary, ['click 2', 'serial 1 00ff80', 'assets']);
 	assert.equal(replies[1].faulted, false);
 	assert.deepEqual(replies[1].logs, ['Error: click']); assert.deepEqual(replies[1].logLevels, ['error']);

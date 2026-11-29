@@ -1,5 +1,12 @@
 /* uVM ESP-IDF physical hardware implementation. Project license not selected. */
 #include "uvm_platform.h"
+#include "uvm_peripherals.h"
+#include "uvm_usb_dfu.h"
+#include "uvm_board_config.h"
+#include "uvm_panel_ili9341.h"
+#include "uvm_i2c.h"
+#include "uvm_display_orientation.h"
+#include "uvm_console.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,8 +15,6 @@
 #include "driver/uart.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
-#include "driver/usb_serial_jtag.h"
-#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -28,6 +33,7 @@ static uint8_t *transfer_pixels;
 static size_t transfer_capacity;
 static uint32_t panel_width, panel_height;
 static int panel_bus = -1;
+static bool panel_backlight;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
 static const esp_partition_t *asset_partition;
@@ -47,11 +53,9 @@ double uvm_monotonic_us(void) {
 }
 
 static bool valid_pin(uint32_t pin) {
-    if (pin >= 49 || (pin >= 22 && pin <= 34)) return false;
-    /* Reference reserves boot straps, USB JTAG and octal PSRAM. */
-    return pin != 0 && pin != 3 && pin != 19 && pin != 20 &&
-           pin != 35 && pin != 36 && pin != 37 && pin != 45 && pin != 46;
+    return pin < 64 && (UVM_BOARD_GPIO_MASK & (1ULL << pin)) != 0;
 }
+const char *uvm_board_id(void) { return UVM_BOARD_ID; }
 
 int32_t uvm_gpio_open(uint32_t pin, uint32_t output, uint32_t initial, uint32_t pull) {
     if (!valid_pin(pin) || output > 1 || initial > 1 || pull > 2) return ESP_ERR_INVALID_ARG;
@@ -78,6 +82,7 @@ void uvm_gpio_close(uint32_t pin) {
 }
 
 int32_t uvm_uart_open(uint32_t port, uint32_t tx, uint32_t rx, uint32_t baud, uint32_t bits, uint32_t parity, uint32_t stop) {
+    if (uvm_console_uart_reserved(port)) return ESP_ERR_INVALID_STATE;
     if (port > 2 || !valid_pin(tx) || !valid_pin(rx) || tx == rx || bits < 5 || bits > 8 || parity > 2 || (stop != 1 && stop != 2)) return ESP_ERR_INVALID_ARG;
     if (uart_is_driver_installed((uart_port_t)port)) return ESP_ERR_INVALID_STATE;
     uart_pins[port][0] = tx; uart_pins[port][1] = rx;
@@ -105,7 +110,7 @@ int32_t uvm_uart_write_some(uint32_t port, const uint8_t *bytes, uint32_t length
     return uart_tx_chars((uart_port_t)port, (const char *)bytes, length);
 }
 void uvm_uart_close(uint32_t port) {
-    if (port > 2) return;
+    if (port > 2 || uvm_console_uart_reserved(port)) return;
     if (uart_is_driver_installed((uart_port_t)port)) uart_driver_delete((uart_port_t)port);
     for (int i = 0; i < 2; i++) {
         if (uart_pins[port][i] >= 0) gpio_reset_pin((gpio_num_t)uart_pins[port][i]);
@@ -148,8 +153,10 @@ int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso,
     return removed == ESP_OK ? bus_transaction_result(error) : removed;
 }
 
-int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length) {
-    if (port > 1 || !valid_pin(sda) || !valid_pin(scl) || sda == scl || hz < 1 || hz > 1000000 || address < 0x08 || address > 0x77 || tx_length > 4096 || rx_length > 4096 || (tx_length && !tx) || (rx_length && !rx) || (!tx_length && !rx_length)) return ESP_ERR_INVALID_ARG;
+esp_err_t uvm_i2c_device_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, i2c_master_dev_handle_t *device) {
+    if (!device) return ESP_ERR_INVALID_ARG;
+    *device = NULL;
+    if (port > 1 || !valid_pin(sda) || !valid_pin(scl) || sda == scl || hz < 1 || hz > 1000000 || address < 0x08 || address > 0x77) return ESP_ERR_INVALID_ARG;
     if (generic_i2c[port]) {
         if (generic_i2c_pins[port][0] != (int)sda || generic_i2c_pins[port][1] != (int)scl) return ESP_ERR_INVALID_STATE;
     } else {
@@ -159,8 +166,13 @@ int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
         generic_i2c_pins[port][0] = sda; generic_i2c_pins[port][1] = scl;
     }
     i2c_device_config_t config = { .dev_addr_length=I2C_ADDR_BIT_LEN_7, .device_address=address, .scl_speed_hz=hz };
+    return i2c_master_bus_add_device(generic_i2c[port], &config, device);
+}
+
+int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length) {
+    if (tx_length > 4096 || rx_length > 4096 || (tx_length && !tx) || (rx_length && !rx) || (!tx_length && !rx_length)) return ESP_ERR_INVALID_ARG;
     i2c_master_dev_handle_t device = NULL;
-    esp_err_t error = i2c_master_bus_add_device(generic_i2c[port], &config, &device);
+    esp_err_t error = uvm_i2c_device_open(port, sda, scl, hz, address, &device);
     if (error != ESP_OK) return error;
     if (tx_length && rx_length) error = i2c_master_transmit_receive(device, tx, tx_length, rx, rx_length, 1000);
     else if (tx_length) error = i2c_master_transmit(device, tx, tx_length, 1000);
@@ -192,6 +204,12 @@ static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data
 }
 
 void uvm_display_close(void) {
+    uvm_backlight_close();
+    if (panel_backlight) {
+        gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 0);
+        gpio_reset_pin(UVM_BOARD_BACKLIGHT_PIN);
+        panel_backlight = false;
+    }
     if (panel) { esp_lcd_panel_disp_on_off(panel, false); esp_lcd_panel_del(panel); panel = NULL; }
     /* IDF panel_io_spi_del drains every queued SPI transaction before returning,
        including after a flush timeout. Keep DMA storage and callback state alive. */
@@ -207,9 +225,30 @@ void uvm_display_close(void) {
     panel_width = panel_height = 0;
 }
 
-int32_t uvm_display_open(uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode) {
+int32_t uvm_display_set_brightness(double percent) {
+    if (!panel || !panel_backlight) return ESP_ERR_NOT_SUPPORTED;
+    return uvm_backlight_set(UVM_BOARD_BACKLIGHT_PIN, percent);
+}
+
+int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode, int32_t rotation, uint32_t mirrors, uint32_t color_order, uint32_t invert_color) {
+    if (driver > 1 || (driver == 1 && !((width == 240 && height == 320) || (width == 320 && height == 240)))) return ESP_ERR_INVALID_ARG;
     if ((port != 2 && port != 3) || width < 1 || width > 320 || height < 1 || height > 320 || mode > 3 || hz == 0 || hz > 40000000 || !valid_pin(sck) || !valid_pin(mosi) || !valid_pin(dc) || (miso >= 0 && !valid_pin(miso)) || (cs >= 0 && !valid_pin(cs)) || (reset >= 0 && !valid_pin(reset))) return ESP_ERR_INVALID_ARG;
+    if ((rotation != -1 && !uvm_rotation_valid(rotation)) || mirrors > 3 || color_order > 1 || invert_color > 1) return ESP_ERR_INVALID_ARG;
+    if (rotation >= 0) {
+        bool swap = rotation == 90 || rotation == 270;
+        uint32_t max_width = swap ? 320 : 240, max_height = swap ? 240 : 320;
+        if (width > max_width || height > max_height || (driver == 1 && (width != max_width || height != max_height))) return ESP_ERR_INVALID_ARG;
+    }
     uvm_display_close();
+    bool onboard = driver == 1 && UVM_BOARD_BACKLIGHT_PIN >= 0 && port == 2 &&
+        sck == 12 && mosi == 11 && miso == 13 && cs == 10 && dc == 46 && reset == -1;
+    if (onboard) {
+        gpio_config_t backlight = { .pin_bit_mask = 1ULL << (UVM_BOARD_BACKLIGHT_PIN & 63), .mode = GPIO_MODE_OUTPUT };
+        esp_err_t error = gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 0);
+        if (error == ESP_OK) error = gpio_config(&backlight);
+        if (error != ESP_OK) { gpio_reset_pin(UVM_BOARD_BACKLIGHT_PIN); return error; }
+        panel_backlight = true;
+    }
     int pins[6] = {sck, mosi, miso, cs, dc, reset};
     memcpy(panel_pins, pins, sizeof(pins));
     spi_host_device_t host = port == 2 ? SPI2_HOST : SPI3_HOST;
@@ -229,19 +268,31 @@ int32_t uvm_display_open(uint32_t port, uint32_t width, uint32_t height, int32_t
         .lcd_cmd_bits = 8, .lcd_param_bits = 8,
     };
     error = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)host, &io, &panel_io);
-    esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
-    if (error == ESP_OK) error = esp_lcd_new_panel_st7789(panel_io, &device, &panel);
+    /* The old ILI adapter unconditionally used BGR; keep that only for old
+     * packages. New descriptions carry panel-specific color calibration. */
+    bool bgr = rotation < 0 ? driver == 1 : color_order == 1;
+    esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = bgr ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
+    if (error == ESP_OK) error = driver == 1 ? uvm_new_panel_ili9341(panel_io, &device, &panel) : esp_lcd_new_panel_st7789(panel_io, &device, &panel);
     if (error == ESP_OK) error = esp_lcd_panel_reset(panel);
     if (error == ESP_OK) error = esp_lcd_panel_init(panel);
-    if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, width > height);
+    if (error == ESP_OK && rotation >= 0) {
+        uint8_t axes = uvm_orientation_madctl(rotation, mirrors, driver == 1);
+        error = esp_lcd_panel_mirror(panel, (axes & 0x40) != 0, (axes & 0x80) != 0);
+        if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, (axes & 0x20) != 0);
+        if (error == ESP_OK) error = esp_lcd_panel_invert_color(panel, invert_color != 0);
+    } else if (error == ESP_OK) {
+        if (driver == 1) error = esp_lcd_panel_mirror(panel, width <= height, false);
+        if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, width > height);
+    }
     if (error == ESP_OK) error = esp_lcd_panel_disp_on_off(panel, true);
+    if (error == ESP_OK && onboard) error = gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 1);
     if (error != ESP_OK) uvm_display_close();
     return error;
 }
 
 int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint8_t *pixels, uint32_t length) {
     if (!panel || !pixels || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 || x2 >= panel_width || y2 >= panel_height || length > transfer_capacity || length != (uint32_t)(x2 - x1 + 1) * (uint32_t)(y2 - y1 + 1) * 2) return ESP_ERR_INVALID_ARG;
-    /* ST7789 consumes big-endian RGB565; LVGL renders native-endian pixels. */
+    /* SPI panels consume big-endian RGB565; LVGL renders native-endian pixels. */
     for (uint32_t i = 0; i < length; i += 2) { transfer_pixels[i] = pixels[i + 1]; transfer_pixels[i + 1] = pixels[i]; }
     xSemaphoreTake(transfer_done, 0);
     esp_err_t error = esp_lcd_panel_draw_bitmap(panel, x1, y1, x2 + 1, y2 + 1, transfer_pixels);
@@ -254,9 +305,6 @@ int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length) {
     if (!asset_partition || offset > asset_partition->size || length > asset_partition->size - offset) return ESP_ERR_INVALID_SIZE;
     return esp_partition_read(asset_partition, offset, bytes, length);
 }
-int32_t uvm_console_read(uint8_t *bytes, uint32_t length) {
-    return length <= 256 ? usb_serial_jtag_read_bytes(bytes, length, 0) : -1;
-}
 void uvm_delay(uint32_t milliseconds) { vTaskDelay(pdMS_TO_TICKS(milliseconds)); }
 /* A bare taskYIELD() can immediately reschedule this task ahead of idle work.
  * Blocking for one complete tick allows lower-priority tasks to make progress.
@@ -268,16 +316,13 @@ void uvm_reboot(void) { esp_restart(); }
 extern void uvm_initialize_arduino(void);
 #endif
 void app_main(void) {
-    usb_serial_jtag_driver_config_t console = { .tx_buffer_size = 4096, .rx_buffer_size = 4096 };
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&console));
-    /* Keep console writes on the installed interrupt-driven driver too;
-       mixing raw FIFO writes with its ISR can lose console bytes. */
-    usb_serial_jtag_vfs_use_driver();
-    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_CRLF);
+    ESP_ERROR_CHECK(uvm_console_initialize());
+    ESP_ERROR_CHECK(uvm_usb_dfu_initialize());
 #ifdef UVM_WITH_ARDUINO
     uvm_initialize_arduino();
 #endif
-    puts("SilicTS ESP32-S3 firmware: USB console ready (snapshot, reset, dispose, click ID, touch X Y, reboot)");
+    const char *console = uvm_console_name();
+    if (console) printf("SilicTS ESP32-S3 firmware: %s console ready (snapshot, reset, dispose, click ID, touch X Y, reboot)\n", console);
     uvm_firmware_main();
     puts("SilicTS firmware initialization failed; reset the board to retry");
     for (;;) uvm_delay(1000);

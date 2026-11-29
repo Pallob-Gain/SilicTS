@@ -327,6 +327,7 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
             ];
             package.events = vec![None, Some(1)];
             package.hardware.as_mut().unwrap().display = Some(Display {
+                orientation: None,
                 driver: "virtual".into(),
                 width: 240,
                 height: 240,
@@ -580,6 +581,7 @@ fn binding_purity_rejects_effects_but_accepts_error_tests_and_properties() {
         let mut hardware = serial_package().hardware.unwrap();
         hardware.uarts.clear();
         hardware.display = Some(Display {
+            orientation: None,
             driver: "virtual".into(),
             width: 240,
             height: 240,
@@ -673,6 +675,7 @@ fn binding_result_limit_reports_actual_early_return_location() {
     let mut hardware = serial_package().hardware.unwrap();
     hardware.uarts.clear();
     hardware.display = Some(Display {
+        orientation: None,
         driver: "virtual".into(),
         width: 240,
         height: 240,

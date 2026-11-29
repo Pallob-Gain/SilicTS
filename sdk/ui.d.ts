@@ -6,7 +6,11 @@ declare namespace JSX {
 }
 
 declare module '@uvm/ui' {
-	export function render(component: () => JSX.Element, options: { display: import('@uvm/display').Display }): void;
+	export function render(component: () => JSX.Element, options: {
+		display: import('@uvm/display').Display;
+		/** @deprecated Attach touch with createDisplay({ ..., touch }) instead. Do not specify both. */
+		touch?: import('@uvm/touch').Touch;
+	}): void;
 	export interface State<T> { value: T }
 	export function state(value: number): State<number>;
 	export function state(value: string): State<string>;
@@ -49,7 +53,7 @@ declare module '@uvm/ui' {
 	/** Compile a static PNG import into the package; pixels use nearest-neighbor scaling. */
 	export function Image(props: { source: ImageSource; fit?: 'contain' | 'cover' | 'stretch'; style?: ImageStyle }): JSX.Element;
 	export interface ProgressStyle {
-		/** Integer logical pixels, 1..1024. Defaults: bar 160x12, ring 96x96. */
+		/** Integer logical pixels, 1..1024. Defaults: bar 160x12, ring 96x96, slider 160x24. */
 		width?: number;
 		height?: number;
 		/** Filled portion. */
@@ -59,6 +63,8 @@ declare module '@uvm/ui' {
 	}
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
 	export function Progress(props: { value: number; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
+	/** Horizontal controlled slider, 0..100. Tap/drag emits integer percentages; assign to state in onChange. */
+	export function Slider(props: { value: number; onChange?: (value: number) => void; style?: ProgressStyle }): JSX.Element;
 }
 
 declare module '*.png' {

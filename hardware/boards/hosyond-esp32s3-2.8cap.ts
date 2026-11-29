@@ -66,3 +66,40 @@ Audio amplifier	Enable (active LOW)	1
 BOOT button	Input	0
 Expansion	Free GPIOs	2, 3, 14, 21
  */
+
+// SilicTS board data transcribed from the user-supplied specification above.
+// Project license not yet selected. Physical validation is still required.
+import type { BoardDefinition } from '@silicts/hardware/definitions';
+
+export default {
+	id: 'hosyond-esp32s3-2.8cap',
+	name: 'Hosyond ES3C28P 2.8-inch capacitive display',
+	chip: 'esp32s3',
+	module: 'ESP32-S3-N16R8',
+	revision: '1',
+	firmware: { flashSizeMiB: 16, consoleUart: { port: 0, tx: 43, rx: 44, baudRate: 115200 } },
+	exposedPins: [0, 1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48],
+	reservedPins: {
+		'0': 'BOOT strapping button',
+		'19': 'Native USB D-',
+		'20': 'Native USB D+',
+	},
+	pins: {
+		DISPLAY_CS: 10, DISPLAY_SCK: 12, DISPLAY_MOSI: 11, DISPLAY_MISO: 13,
+		DISPLAY_DC: 46, DISPLAY_BACKLIGHT: 45,
+		TOUCH_SDA: 16, TOUCH_SCL: 15, TOUCH_RESET: 18, TOUCH_INTERRUPT: 17,
+		SD_CLK: 38, SD_CMD: 40, SD_D0: 39, SD_D1: 41, SD_D2: 48, SD_D3: 47,
+		UART_TX: 43, UART_RX: 44, RGB_LED: 42, BATTERY_ADC: 9, AUDIO_ENABLE: 1,
+		BUTTON: 0, GPIO2: 2, GPIO3: 3, GPIO14: 14, GPIO21: 21,
+	},
+	defaultDisplay: {
+		driver: 'ili9341',
+		width: 320, height: 240, rotation: 90,
+		backlightPin: 45,
+		// Native portrait calibration. Validate RGB bars and all touch corners on hardware.
+		orientation: { mirrorX: true, mirrorY: false, colorOrder: 'rgb', invertColor: true },
+		bus: { kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: 13 }, frequencyHz: 0 },
+		connection: { kind: 'spi', cs: 10, dc: 46, reset: null, frequencyHz: 20000000, mode: 0 },
+	},
+	defaultTouch: { driver: 'ft6336g', port: 0, sda: 16, scl: 15, reset: 18, interrupt: 17, address: 0x38 },
+} satisfies BoardDefinition;

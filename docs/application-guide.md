@@ -10,7 +10,7 @@ The entry is a `.ts` or `.tsx` file containing top-level setup and application l
 
 ```text
 examples/counter/
-  main.ts       Application startup, bus wiring, display creation, render call
+  main.ts       Application startup, display/touch setup, render call
   app.tsx       Counter widgets, state, bindings, and click handlers
 ```
 
@@ -46,13 +46,14 @@ An application table such as `export const math = { add };` can be an ordinary o
 
 ## Display application
 
-The checked-in [counter entry](../examples/counter/main.ts) builds for `uvm-esp32s3-reference`. Its setup is:
+The checked-in [counter entry](../examples/counter/main.ts) builds for `uvm-esp32s3-reference` and demonstrates explicit custom SPI display and I2C touch wiring. Its setup is:
 
 ```ts
 // main.ts — SilicTS application startup
-import { spi } from '@silicts/hardware';
+import { spi, i2c } from '@silicts/hardware';
 import { target } from '@silicts/target';
 import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
 import { render } from '@silicts/ui';
 import { App } from './app';
 
@@ -60,15 +61,23 @@ const displayBus = spi.open({
 	port: 'SPI2',
 	pins: { sck: target.pins.DISPLAY_SCK, mosi: target.pins.DISPLAY_MOSI },
 });
-const display = createDisplay({
-	driver: 'st7789',
-	width: 320,
-	height: 240,
+const touchBus = i2c.open({
+	port: 'I2C0',
+	pins: { sda: target.pins.I2C_SDA, scl: target.pins.I2C_SCL },
+	frequencyHz: 400000,
+});
+const touch = createTouch({
+	driver: 'ft6336g',
 	connection: {
-		bus: displayBus,
-		cs: target.pins.DISPLAY_CS,
-		dc: target.pins.DISPLAY_DC,
-		reset: target.pins.DISPLAY_RESET,
+		bus: touchBus, address: 0x38,
+		reset: target.pins.GPIO15, interrupt: target.pins.GPIO16,
+	},
+});
+const display = createDisplay({
+	driver: 'st7789', width: 320, height: 240, rotation: 90, touch,
+	connection: {
+		bus: displayBus, cs: target.pins.DISPLAY_CS,
+		dc: target.pins.DISPLAY_DC, reset: target.pins.DISPLAY_RESET,
 	},
 });
 console.log('Counter application started');
@@ -93,7 +102,7 @@ export function App() {
 }
 ```
 
-The checked-in counter has additional buttons and styles. Build and run that example with:
+The checked-in counter has additional buttons and styles. Its [wiring guide](../examples/counter/README.md) lists GPIOs, optional touch control wires, and hardware limitations. Build and run that example with:
 
 ```sh
 node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
@@ -103,22 +112,24 @@ node tools/silicts.mjs run out/counter.uvm
 
 `npm run build:counter` and `npm run sim` are shortcuts for the build and run steps. The startup message appears in the always-visible **Console** pane at the bottom of the simulator. Drag the divider above it to resize the pane; it remains visible when you switch inspector tabs. `console.error(...)` messages appear in red; logging an error does not stop the application.
 
-One display and one root component are currently supported. A created display must be passed to `render`. Hardware setup is static configuration; resources are initialized before startup bytecode runs. Named child components expand at compile time; see [static component composition](modules-guide.md#static-component-composition). Dynamic widget creation and runtime resource creation remain unsupported. The [feature tracker](feature-status.md) records the current language and UI subset.
+One display, one optional touch resource, and one root component are currently supported. Attach the touch handle with `createDisplay({ width, height, touch })`, then pass the display to `render`. Optional `rotation: 0 | 90 | 180 | 270` rotates physical output and touch mapping together; width/height remain the final logical viewport dimensions. Hardware setup is static configuration; resources are initialized before startup bytecode runs. Named child components expand at compile time; see [static component composition](modules-guide.md#static-component-composition). Dynamic widget creation and runtime resource creation remain unsupported. The [feature tracker](feature-status.md) records the current language and UI subset.
 
 Resource handles are known valid after build-time configuration checks. Direct conditions on a handle are true and `!handle` is false; they do not detect a missing physical device. Invalid resource declarations fail compilation and cannot be recovered with runtime `try/catch`.
 
-The reference profile supplies default ST7789 wiring, so its `connection` can be omitted when those defaults are intended. Explicit wiring is useful when changing ports or pins. A driver must support its declared bus; see the complete [SPI/I2C configuration reference](../hardware/README.md#application-configuration).
+The counter deliberately specifies both drivers, both bus connections, dimensions, and rotation so they can be customized. Its FT6336G declaration supplies external touch hardware; the reference board still has no default touch controller. Applications may instead use the selected profile's matching display defaults: ST7789 wiring for the reference board, ILI9341 for Hosyond, or virtual for desktop. The [Hosyond example](../examples/hosyond-display/main.ts) uses `const touch = createTouch(); const display = createDisplay({ touch });` to select onboard wiring and a 320×240 viewport at 90 degrees. Desktop defaults to 320×240 at 0 degrees. Each explicit application value overrides its board default; dimensions are not silently exchanged when rotation changes. Use all three overrides `width: 240, height: 320, rotation: 0` for Hosyond portrait. Different drivers or custom connections need explicit dimensions and do not inherit onboard display geometry/calibration.
+
+`createTouch()` and `createTouch({})` select the board's touch controller, an inactive resource when a physical board has none, or virtual input on desktop. `createDisplay()` selects a board display without touch when its defaults are complete. Omitting `touch` from `createDisplay` disables physical touch; simulator mouse/console interaction remains available. See [display and touch setup](display-touch-guide.md) for disabling touch, external FT6336G wiring, and compatibility details.
 
 ## Desktop display without physical wiring
 
-Use the `desktop` build target and a virtual display when testing UI independently of a board. The checked-in [desktop entry](../examples/desktop/main.ts) imports the same counter component and declares `driver: 'virtual'` with a 320x240 display.
+Use the `desktop` build target when testing UI independently of a board. The checked-in [desktop entry](../examples/desktop/main.ts) imports the same counter component and lets `createDisplay({ width: 320, height: 240 })` and `createTouch({})` select virtual devices. Explicit `driver: 'virtual'` is also supported.
 
 ```sh
 npm run build:desktop
 node tools/silicts.mjs run out/desktop.uvm
 ```
 
-For UVM2 entry builds, omitting `--target` selects `desktop`. Reference-board aliases such as `DISPLAY_SCK` and `STATUS_LED` require the reference target; the desktop profile instead supplies `GPIO0` through `GPIO63`.
+For bootstrap entry builds, omitting `--target` selects `desktop`. Reference-board aliases such as `DISPLAY_SCK` and `STATUS_LED` require the reference target; the desktop profile instead supplies `GPIO0` through `GPIO63`.
 
 ## Display-free application
 
@@ -293,9 +304,10 @@ The older `log(value)` import from `@silicts/core` remains as deprecated single-
 | Ordinary objects, arrays, classes | Properties, supported collection helpers, instances/inheritance, getters/setters, modern decorators | UVM13 bounded values; no tracing GC, full reflection, or automatic compatibility with arbitrary JS libraries; see [libraries](libraries-guide.md) and [classes](classes-guide.md) |
 | Binary memory (global; optional `@silicts/buffer` import) | ArrayBuffer, numeric typed arrays, DataView, Buffer | Bounded shared storage, copying and encoding subset; see [buffer guide](buffer-guide.md) |
 | `Date` (global) | Calendar-clock timestamps and supported Date operations | Platform calendar time; embedded clock must be set or synchronized separately |
-| `@silicts/ui` | `View`, `Text`, `Button`, `Image`, `Progress`, `render(Component, { display })`; legacy `state` export | One retained tree; named child components with state/static scalar props; reactive text/View visibility/Progress value and static styles; no dynamic tree structure |
+| `@silicts/ui` | `View`, `Text`, `Button`, `Image`, `Progress`, `Slider`, `render(Component, { display })`; legacy `state` export | One retained tree; named child components with state/static scalar props; reactive text/View visibility/Progress value and static styles; no dynamic tree structure |
 | Relative `*.png` imports | Typed compile-time Image sources | Embedded UVM5+ pixels or UVM8 generated external resources; no general application file API |
-| `@silicts/display` | `createDisplay({ driver, width, height, connection? })` | `virtual`, SPI `st7789`, I2C `ssd1306` declarations; reference firmware renders to ST7789, while the SSD1306 device driver remains future work |
+| `@silicts/display` | `setBrightness(percent)`; `createDisplay(options?)`; optional `width`, `height`, `rotation`, `touch`, `driver`, `connection` | Matching board display defaults or explicit virtual/SPI/I2C configuration; custom wiring needs dimensions. Physical ST7789/ILI9341 firmware; SSD1306 device driver remains future work |
+| `@silicts/touch` | `createTouch(options?)`; optional `driver`, `connection` | Board-default or explicit `none`, desktop `virtual`, physical FT6336G single-contact button/slider input; static setup, no gestures or multi-touch; see [display/touch guide](display-touch-guide.md) |
 | `@silicts/hardware` | Static `gpio.input`/`gpio.output`; source `read`, `write`, `toggle` (also on `gpio`); `spi.open`, `i2c.open`, `uart.open`, handle operations and UART callbacks | GPIO helpers compile into the package and use trusted native read/write bindings; setup and UART signatures belong to SDK modules. SPI/I2C/UART handles pass through ordinary helpers; bounded SPI transfers and I2C read/write/writeRead use [bus APIs](bus-libraries-guide.md). GPIO edge callbacks and ADC/LEDC/PWM/MCPWM/PCNT/RMT use the [documented peripheral subset](gpios-guide.md). |
 | `@silicts/target` | Selected target `id`, `chip`, and `pins` aliases | Static compile-time values; no connected-device discovery |
 
@@ -350,7 +362,7 @@ Preview sizes use CLI override, then a compatible explicitly saved override, the
 
 ## Migrating direct TSX builds
 
-Keep the component in `app.tsx`, add a `.ts` entry that imports it, create a display, and call `render(App, { display })`. Build the entry and select the desired target. A simple application emits UVM2 with startup and hardware metadata; UART, exception, or image features select the appropriate newer version.
+Keep the component in `app.tsx`, add a `.ts` entry that imports it, attach optional touch to the display, and call `render(App, { display })`. Build the entry and select the desired target. New bootstrap GUI applications emit at least UVM17 with explicit display orientation and touch configuration. Slider and `setBrightness` require UVM18; see the [display/touch guide](display-touch-guide.md). Headless applications continue to select the format required by their features.
 
 Direct `examples/counter/app.tsx` compilation still emits legacy UVM1, without a build target or application display settings. Its simulator uses legacy preview defaults and rejects images, exception/error-logging, UVM6 UI features, and UVM9 helpers. UVM1/UVM2 remain supported alongside UART-enabled [UVM3](spec/package-v3.md), exception-enabled [UVM4](spec/package-v4.md), image-enabled [UVM5](spec/package-v5.md), retained UI [UVM6](spec/package-v6.md), serial data-event [UVM7](spec/package-v7.md), external-image [UVM8](spec/package-v8.md), helper/native-binding [UVM9](spec/package-v9.md), asynchronous [UVM10](spec/package-v10.md), binary-memory [UVM11](spec/package-v11.md), peripheral [UVM12](spec/package-v12.md), and source-library [UVM13](spec/package-v13.md). See each specification for its exact contract. The compiler selects the version required by used features; an unused helper import alone does not upgrade a package. Programs using only older features retain their encodings, including direct static GPIO operations.
 

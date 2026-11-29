@@ -61,12 +61,20 @@ export class BindingRegistry {
 		for (const [bindings, table] of [[methods, this.methods], [callbacks, this.callbacks]]) {
 			for (const binding of bindings) {
 				if (table === this.methods) {
-					// This ABI has two static resource instruction layouts: a value
-					// result with no arguments, or one argument with a void result.
-					// Reject other layouts rather than silently dropping arguments.
-					const arity = binding.result === 'void' ? 1 : 0;
-					if (!Array.isArray(binding.parameters) || binding.parameters.length !== arity || !Object.hasOwn(OP, binding.opcode))
-						throw new Error(`Invalid SDK static binding ${binding.member}: resource instructions require zero arguments for a value result or one argument for void, and a known opcode`);
+					if (binding.configuration) {
+						const { collection, field } = binding.configuration;
+						if (!Array.isArray(binding.parameters) || binding.parameters.length || binding.opcode !== undefined ||
+							!['number', 'string', 'boolean'].includes(binding.result) || typeof field !== 'string' || !field ||
+							!resources.some(resource => resource.collection === collection && resource.handleKind === binding.handleKind))
+							throw new Error(`Invalid SDK configuration query ${binding.member}: expected a zero-argument scalar projection of its resource collection`);
+					} else {
+						// This ABI has two static resource instruction layouts: a value
+						// result with no arguments, or one argument with a void result.
+						// Reject other layouts rather than silently dropping arguments.
+						const arity = binding.result === 'void' ? 1 : 0;
+						if (!Array.isArray(binding.parameters) || binding.parameters.length !== arity || !Object.hasOwn(OP, binding.opcode))
+							throw new Error(`Invalid SDK static binding ${binding.member}: resource instructions require zero arguments for a value result or one argument for void, and a known opcode`);
+					}
 				}
 				const found = member(binding);
 				if (found.member) table.set(found.member, binding);

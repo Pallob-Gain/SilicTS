@@ -653,6 +653,8 @@ mod tests {
 
     fn hardware() -> Hardware {
         Hardware {
+            touch: None,
+            touch_explicit: false,
             target: "desktop".into(),
             chip: "desktop".into(),
             revision: "1".into(),

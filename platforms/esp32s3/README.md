@@ -1,19 +1,60 @@
 # SilicTS ESP32-S3 host
 
 This platform links the portable Rust VM, optional LLVM application functions,
-the shared LVGL renderer, and real ESP-IDF GPIO/UART/ST7789 drivers. UVM12 adds
+the shared LVGL renderer, and real ESP-IDF GPIO/UART/ST7789/ILI9341 drivers. UVM12 adds
 GPIO edge events, ADC1 oneshot readings, LEDC PWM, single-output MCPWM, PCNT,
 and finite RMT pulse transmission. The custom
 N8R8 reference profile uses 8 MiB flash and 8 MiB octal PSRAM.
+The [Hosyond ES3C28P profile](../../examples/hosyond-display/README.md) uses
+16 MiB flash, 8 MiB octal PSRAM, an ILI9341V panel and FT6336G touch input.
 
 Build with `node tools/silicts.mjs firmware PACKAGE.uvm -o OUTPUT_DIRECTORY` after
-compiling the package for `uvm-esp32s3-reference`. `--mode vm` selects bytecode
+compiling the package for `uvm-esp32s3-reference` or `hosyond-esp32s3-2.8cap`.
+The firmware board is inferred from the package. `--mode vm` selects bytecode
 execution. The standalone Cargo workspace intentionally uses the Espressif
 Xtensa toolchain, separately from host `cargo test --workspace`.
 
 See [the firmware guide](../../docs/firmware-guide.md) for setup, wiring,
-artifacts, flash resources, USB console commands, and native library integration.
+artifacts, flash resources, console commands, and native library integration.
 No device is flashed by the build. No project license has been selected.
+
+Display applications create an optional touch controller before the display:
+`const touch = createTouch({}); const display = createDisplay({ width: 320, height: 240, rotation: 90, touch });`
+Then call `render(App, { display })`. UVM17 carries the resolved orientation and
+panel calibration. Width/height are the final logical viewport; both physical
+panel addressing and touch positions follow 0/90/180/270-degree rotation.
+The Hosyond profile supplies native portrait mounting correction, RGB order and
+color inversion separately from application rotation. Older packages retain their
+original orientation behavior, so rebuild to use the new settings. Verify RGB
+swatches and button alignment on hardware using the
+[Hosyond example](../../examples/hosyond-display/README.md). See
+[display and touch setup](../../docs/display-touch-guide.md) for custom wiring and
+compatibility. SSD1306 declarations remain simulator-only; there is no physical
+SSD1306 firmware driver.
+
+UVM18 adds controlled Slider input and `setBrightness(percent)` from
+`@silicts/display`. FT6336G tracks single-contact down, movement, and release;
+the renderer captures slider drags while buttons activate once per press.
+The Hosyond backlight uses GPIO45 with a lazily reserved free LEDC channel/timer
+pair (5 kHz, 12-bit duty). Application PWM channels are preserved; unavailable
+resources or unsupported backlights produce explicit errors. Zero turns the
+backlight off while touch remains active; reset restores full brightness.
+See the [brightness example](../../docs/display-touch-guide.md#brightness-slider).
+
+Choose the application console when building firmware with `--console uart|usb|none`.
+The default, `uart`, uses UART0 at 115200 baud, 8 data bits, no parity, one stop
+bit, TX GPIO43 and RX GPIO44. Connect a 3.3 V USB-to-UART adapter with TX/RX crossed
+and a common ground. These pins and UART0 are reserved while this console is selected.
+`--console usb` uses the ESP32-S3 hardware USB Serial/JTAG CDC interface on the
+native USB connector. Both modes provide logs and the existing `snapshot`,
+`reset`, `dispose`, `click ID`, `change ID VALUE`, `touch X Y`, and `reboot` commands. They install
+only the selected console driver; console input is nonblocking and bounded.
+
+`--console none` installs neither console driver and directs application stdio
+to ESP-IDF's null console; application commands are unavailable. This selection
+does not erase settings or disable ROM download recovery, and ROM boot messages
+or hardware USB enumeration may still occur. It is not a TinyUSB CDC setting.
+The uploader flashes the already-built choice; changing it requires rebuilding.
 
 Applications importing the Wi-Fi, TCP, or HTTP SDK now link the ESP-IDF network
 backend. Wi-Fi supports one AP or station interface; configuration stays in RAM
@@ -59,15 +100,15 @@ Reads seek directly to the requested flash offset and copy a bounded chunk;
 loading a page does not preload the complete resource directory into RAM.
 
 Execution has no default total-instruction cap. `scheduler.yield()` drains a
-bounded UART transmit batch, polls up to 256 USB console bytes, then blocks the
+bounded UART transmit batch, polls up to 256 selected-console bytes, then blocks the
 application task for at least one FreeRTOS tick. This gives lower-priority tasks
-time to run; it does not feed the application watchdog. Up to 16 complete USB
+time to run; it does not feed the application watchdog. Up to 16 complete console
 commands may wait while an application runs. Reset, dispose, and reboot take
 priority over queued commands and cancel execution at the next checked VM/AOT
 instruction after a yield. Their handlers run after execution unwinds, never
 reentrantly inside application code. Display updates and application callbacks
 remain committed at command boundaries. Applications that never yield cannot
-process USB recovery commands until they return or the platform watchdog acts.
+process console recovery commands until they return or the platform watchdog acts.
 
 ESP-IDF's automatic task-watchdog initialization and idle-task subscriptions
 remain enabled with the reference 10-second timeout. Importing the SDK watchdog

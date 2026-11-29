@@ -137,6 +137,7 @@ fn screens() -> Package {
     let mut hardware = serial_package().hardware.unwrap();
     hardware.uarts.clear();
     hardware.display = Some(Display {
+        orientation: None,
         driver: "virtual".into(),
         width: 320,
         height: 240,

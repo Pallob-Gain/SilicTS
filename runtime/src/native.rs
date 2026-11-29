@@ -228,6 +228,7 @@ pub(super) enum Import {
     Peripheral(super::peripherals::Operation),
     Io(super::io::Operation),
     GpioWrite,
+    DisplayBrightness,
     SchedulerYield,
     ClockMicroseconds,
     WatchdogStart,
@@ -253,6 +254,7 @@ impl Import {
             Self::Peripheral(op) => op.name(),
             Self::Io(op) => op.name(),
             Self::GpioWrite => "uvm.gpio.write",
+            Self::DisplayBrightness => "uvm.display.brightness.set",
             Self::SchedulerYield => "uvm.scheduler.yield",
             Self::ClockMicroseconds => "uvm.clock.microseconds",
             Self::WatchdogStart => "uvm.watchdog.start",
@@ -270,6 +272,7 @@ impl Import {
             Self::Peripheral(op) => op.arity(),
             Self::Io(op) => op.arity(),
             Self::GpioWrite => 2,
+            Self::DisplayBrightness => 1,
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
             Self::ResourceInfo => 1,
@@ -367,6 +370,7 @@ pub(super) fn read_imports(
         let import = match (name.as_str(), version) {
             ("uvm.gpio.read", 1) => Import::GpioRead,
             ("uvm.gpio.write", 1) => Import::GpioWrite,
+            ("uvm.display.brightness.set", 1) => Import::DisplayBrightness,
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
@@ -447,6 +451,22 @@ pub(super) fn invoke(
         return super::native_async::start(binding, arguments, native);
     }
     match import {
+        Import::DisplayBrightness => {
+            if native.display_brightness.is_none() {
+                return Err("display brightness requires a configured display".into());
+            }
+            let Value::Number(percent) = arguments[0] else {
+                return Err("display brightness must be a finite number from 0 to 100".into());
+            };
+            if !percent.is_finite() || !(0.0..=100.0).contains(percent) {
+                return Err("display brightness must be a finite number from 0 to 100".into());
+            }
+            if let Some(platform) = &native.platform {
+                platform.borrow_mut().display_brightness(*percent)?;
+            }
+            native.display_brightness = Some(*percent);
+            return Ok(Value::Null);
+        }
         Import::ResourceInfo => {
             let Value::String(route) = arguments[0] else {
                 return Err("resource route must be a string".into());

@@ -130,6 +130,29 @@ pub const DEFAULT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WIDGETS: usize = 4096;
 
+/// Owner-thread input commands; the renderer never executes application code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Click(usize),
+    Change { widget: usize, value: u8 },
+}
+impl InputEvent {
+    pub fn command(self) -> String {
+        match self {
+            Self::Click(widget) => format!("click {widget}"),
+            Self::Change { widget, value } => format!("change {widget} {value}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PointerCapture {
+    widget: usize,
+    slider: bool,
+    rect: Rect,
+    last_value: Option<u8>,
+}
+
 #[derive(Clone, Debug)]
 struct Asset {
     size: [usize; 2],
@@ -150,6 +173,7 @@ struct Node {
     text: String,
     style: Value,
     visible: bool,
+    interactive: bool,
     value: f64,
     variant: String,
     asset: Option<usize>,
@@ -317,6 +341,8 @@ pub struct Renderer {
     use_clock: u64,
     rects: Vec<Option<Rect>>,
     hit_rects: Vec<Option<Rect>>,
+    input_rects: Vec<Option<Rect>>,
+    pointer: Option<PointerCapture>,
     clips: Vec<Rect>,
     input_enabled: bool,
     pub scale: f64,
@@ -361,6 +387,8 @@ impl Renderer {
             use_clock: 0,
             rects: Vec::new(),
             hit_rects: Vec::new(),
+            input_rects: Vec::new(),
+            pointer: None,
             clips: Vec::new(),
             input_enabled: false,
             scale: 1.0,
@@ -376,6 +404,8 @@ impl Renderer {
         self.nodes.clear();
         self.rects.clear();
         self.hit_rects.clear();
+        self.input_rects.clear();
+        self.cancel_pointer();
         self.clips.clear();
         self.input_enabled = false;
         self.clear_textures();
@@ -476,6 +506,7 @@ impl Renderer {
             .rev()
             .find(|node| {
                 node.kind == "Button"
+                    && node.interactive
                     && self
                         .hit_rects
                         .get(node.id)
@@ -484,6 +515,81 @@ impl Renderer {
                         .is_some_and(|rect| rect.contains(point))
             })
             .map(|node| node.id)
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.pointer = None;
+    }
+
+    /// Capture one pointer until release. Buttons activate once on press;
+    /// sliders continue receiving positions outside their original bounds.
+    pub fn pointer_down(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if self.pointer.is_some() || !self.input_enabled || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let node = self.nodes.iter().rev().find(|node| {
+            matches!(node.kind.as_str(), "Button" | "Slider")
+                && node.interactive
+                && self
+                    .hit_rect(node.id)
+                    .is_some_and(|rect| rect.contains(Point::new(x, y)))
+        })?;
+        let widget = node.id;
+        let slider = node.kind == "Slider";
+        self.pointer = Some(PointerCapture {
+            widget,
+            slider,
+            rect: self.input_rects[widget]?,
+            last_value: if slider {
+                Some(node.value.round() as u8)
+            } else {
+                None
+            },
+        });
+        if slider {
+            self.pointer_move(x, y)
+        } else {
+            Some(InputEvent::Click(widget))
+        }
+    }
+
+    pub fn pointer_move(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if !x.is_finite() || !y.is_finite() || !self.input_enabled {
+            return None;
+        }
+        let capture = self.pointer.as_mut()?;
+        if !capture.slider {
+            return None;
+        }
+        // Match the native slider's inset knob centers, not the clipped hit area.
+        let logical_width = capture.rect.width() / self.scale;
+        let logical_height = capture.rect.height() / self.scale;
+        let inset = (logical_height.min(logical_width).min(20.0) / 2.0).floor() * self.scale;
+        let span = (capture.rect.width() - 2.0 * inset - self.scale).max(self.scale);
+        let value =
+            (((x - capture.rect.min.x - inset) / span).clamp(0.0, 1.0) * 100.0).round() as u8;
+        if capture.last_value == Some(value) {
+            return None;
+        }
+        capture.last_value = Some(value);
+        Some(InputEvent::Change {
+            widget: capture.widget,
+            value,
+        })
+    }
+
+    pub fn pointer_up(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        let event = self.pointer_move(x, y);
+        self.cancel_pointer();
+        event
+    }
+
+    pub fn visible_sliders(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .filter(|node| node.kind == "Slider" && node.interactive && self.is_visible(node.id))
+            .map(|node| node.id)
+            .collect()
     }
     pub fn node_rect(&self, id: usize) -> Option<Rect> {
         self.rects.get(id).copied().flatten()
@@ -495,7 +601,7 @@ impl Renderer {
     pub fn visible_buttons(&self) -> Vec<usize> {
         self.nodes
             .iter()
-            .filter(|node| node.kind == "Button" && self.is_visible(node.id))
+            .filter(|node| node.kind == "Button" && node.interactive && self.is_visible(node.id))
             .map(|node| node.id)
             .collect()
     }
@@ -538,7 +644,12 @@ impl Renderer {
             }
             let kind = record["kind"]
                 .as_str()
-                .filter(|kind| matches!(*kind, "View" | "Text" | "Button" | "Image" | "Progress"))
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "View" | "Text" | "Button" | "Image" | "Progress" | "Slider"
+                    )
+                })
                 .ok_or("Invalid widget kind")?
                 .to_owned();
             if id == 0 && kind != "View" {
@@ -567,10 +678,10 @@ impl Renderer {
                     }
                 }
             }
-            if kind == "Image" || kind == "Progress" {
+            if matches!(kind.as_str(), "Image" | "Progress" | "Slider") {
                 for key in keys.keys() {
                     if !matches!(key.as_str(), "width" | "height" | "backgroundColor")
-                        && !(kind == "Progress" && key == "color")
+                        && !(matches!(kind.as_str(), "Progress" | "Slider") && key == "color")
                     {
                         return Err(format!("Unsupported {kind} style {key}"));
                     }
@@ -588,16 +699,16 @@ impl Renderer {
                 .filter(|s| s.len() <= 65536)
                 .ok_or("Invalid widget text")?
                 .to_owned();
-            if matches!(kind.as_str(), "Image" | "Progress") && !text.is_empty() {
-                return Err("Image and Progress cannot contain text".into());
+            if matches!(kind.as_str(), "Image" | "Progress" | "Slider") && !text.is_empty() {
+                return Err("Image, Progress and Slider cannot contain text".into());
             }
             if kind != "Image" && (record.get("asset").is_some() || record.get("fit").is_some()) {
                 return Err("Only Image can reference an image asset".into());
             }
-            if kind != "Progress"
+            if !matches!(kind.as_str(), "Progress" | "Slider")
                 && (record.get("value").is_some() || record.get("variant").is_some())
             {
-                return Err("Only Progress can have value and variant".into());
+                return Err("Only Progress and Slider can have value and variant".into());
             }
             let visible = if let Some(value) = record.get("visible") {
                 if kind != "View" || id == 0 {
@@ -608,6 +719,11 @@ impl Renderer {
                 true
             };
             let ancestor = parent.map(|p| &nodes[p]);
+            let interactive = record
+                .get("clickable")
+                .map(|value| value.as_bool().ok_or("Clickable must be Boolean"))
+                .transpose()?
+                .unwrap_or(kind == "Button");
             let inherited_color = ancestor.map_or(Color::rgb(234, 242, 247), |n| n.color);
             let inherited_background = ancestor.map_or(Color::rgb(16, 24, 32), |n| n.background);
             let foreground = style
@@ -653,17 +769,20 @@ impl Renderer {
             if asset.is_some() && !matches!(fit.as_str(), "contain" | "cover" | "stretch") {
                 return Err("Invalid Image fit".into());
             }
-            let value = if kind == "Progress" {
+            let value = if matches!(kind.as_str(), "Progress" | "Slider") {
                 record["value"]
                     .as_f64()
                     .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
-                    .ok_or("Invalid Progress value")? as f64
+                    .ok_or("Invalid Progress or Slider value")? as f64
             } else {
                 0.0
             };
             let variant = word(record, "variant", "bar").to_owned();
             if kind == "Progress" && !matches!(variant.as_str(), "bar" | "ring") {
                 return Err("Invalid Progress variant".into());
+            }
+            if kind == "Slider" && variant != "bar" {
+                return Err("Slider only supports the bar variant".into());
             }
             nodes.push(Node {
                 id,
@@ -672,6 +791,7 @@ impl Renderer {
                 text,
                 style,
                 visible,
+                interactive,
                 value,
                 variant,
                 asset,
@@ -695,10 +815,17 @@ impl Renderer {
             if let Some(display) = &self.display {
                 display.clear();
             }
+            self.cancel_pointer();
         }
         self.nodes = nodes;
+        if self.pointer.is_some_and(|capture| {
+            !self.is_visible(capture.widget) || !self.nodes[capture.widget].interactive
+        }) {
+            self.cancel_pointer();
+        }
         self.rects = vec![None; self.nodes.len()];
         self.hit_rects = vec![None; self.nodes.len()];
+        self.input_rects = vec![None; self.nodes.len()];
         self.clips = vec![Rect::NOTHING; self.nodes.len()];
         if self.nodes.is_empty() {
             self.clear_textures();
@@ -761,6 +888,7 @@ impl Renderer {
                 }
                 "Progress" if node.variant == "ring" => Point::splat(96.0),
                 "Progress" => Point::new(160.0, 12.0),
+                "Slider" => Point::new(160.0, 24.0),
                 _ => {
                     self.display
                         .as_ref()
@@ -779,6 +907,7 @@ impl Renderer {
     fn layout(&mut self, logical: Point, sizes: &[Point]) {
         self.rects.fill(None);
         self.hit_rects.fill(None);
+        self.input_rects.fill(None);
         if self.nodes.is_empty() {
             return;
         }
@@ -967,6 +1096,7 @@ impl Renderer {
             let hidden = !hit.is_positive();
             if !hidden {
                 self.hit_rects[node.id] = Some(hit);
+                self.input_rects[node.id] = Some(transform(rect));
             }
             let parent_rect = node
                 .parent
@@ -983,9 +1113,10 @@ impl Renderer {
                 "Image" => 3,
                 "Progress" if node.variant == "ring" => 5,
                 "Progress" => 4,
+                "Slider" => 6,
                 _ => 0,
             };
-            let (foreground, background) = if node.kind == "Progress" {
+            let (foreground, background) = if matches!(node.kind.as_str(), "Progress" | "Slider") {
                 (
                     node.style
                         .get("color")
@@ -1042,6 +1173,13 @@ impl Renderer {
         }
         display.render(flush)?;
         self.input_enabled = enabled;
+        if let Some(capture) = &mut self.pointer {
+            if let Some(rect) = self.input_rects.get(capture.widget).copied().flatten() {
+                capture.rect = rect;
+            } else {
+                self.cancel_pointer();
+            }
+        }
         Ok(())
     }
 }
@@ -1347,6 +1485,150 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn slider_snapshot() -> Value {
+        let mut slider = node(
+            2,
+            Some(1),
+            "Slider",
+            json!({"width":120,"height":24,"color":"#00ff00","backgroundColor":"#ff0000"}),
+        );
+        slider["value"] = json!(25);
+        slider["variant"] = json!("bar");
+        slider["clickable"] = json!(true);
+        let mut button = node(3, Some(0), "Button", json!({"width":100,"height":24}));
+        button["text"] = json!("Button");
+        json!({"widgets":[node(0,None,"View",json!({"padding":10,"gap":8})),node(1,Some(0),"View",json!({"height":24})),slider,button]})
+    }
+
+    #[test]
+    fn slider_native_thumb_and_capture_follow_reactive_frames_and_clamp() {
+        let mut renderer = empty();
+        let mut snapshot = slider_snapshot();
+        renderer.sync(&snapshot).unwrap();
+        let initial = frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        let rect = renderer.hit_rect(2).unwrap();
+        let center = rect.center();
+        let midpoint = rect.min.x + rect.width() * 0.5 - 0.5;
+        assert_eq!(renderer.hit_test(center.x, center.y), None);
+        assert_eq!(
+            renderer.pointer_down(midpoint, center.y),
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 50
+            })
+        );
+        assert_eq!(renderer.pointer_down(rect.max.x, center.y), None);
+        assert_eq!(renderer.pointer_move(f64::NAN, center.y), None);
+        assert_eq!(
+            renderer.pointer_move(1000.0, -1000.0),
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 100
+            })
+        );
+        snapshot["widgets"][2]["value"] = json!(100);
+        renderer.sync(&snapshot).unwrap();
+        let full = frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        assert_ne!(
+            initial, full,
+            "Native LVGL thumb must move with the reactive value"
+        );
+        assert_eq!(
+            renderer.pointer_move(1000.0, center.y),
+            None,
+            "Identical drag values are deduplicated after sync"
+        );
+        assert_eq!(
+            renderer.pointer_move(-1000.0, center.y),
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 0
+            })
+        );
+        snapshot["widgets"][2]["value"] = json!(0);
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        assert_eq!(
+            renderer.pointer_up(midpoint, center.y),
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 50
+            })
+        );
+        assert_eq!(
+            renderer.pointer_move(1000.0, center.y),
+            None,
+            "Release ends capture"
+        );
+        assert_eq!(
+            InputEvent::Change {
+                widget: 2,
+                value: 50
+            }
+            .command(),
+            "change 2 50"
+        );
+    }
+
+    #[test]
+    fn pointer_capture_cancels_for_hidden_disabled_and_cleared_trees_and_buttons_fire_once() {
+        let mut renderer = empty();
+        let mut snapshot = slider_snapshot();
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        let button = renderer.hit_rect(3).unwrap().center();
+        assert_eq!(
+            renderer.pointer_down(button.x, button.y),
+            Some(InputEvent::Click(3))
+        );
+        assert_eq!(renderer.pointer_down(button.x, button.y), None);
+        assert_eq!(renderer.pointer_move(button.x, button.y), None);
+        assert_eq!(renderer.pointer_up(button.x, button.y), None);
+        let slider = renderer.hit_rect(2).unwrap().center();
+        assert!(renderer.pointer_down(slider.x, slider.y).is_some());
+        snapshot["widgets"][1]["visible"] = json!(false);
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        assert_eq!(renderer.pointer_move(1000.0, slider.y), None);
+        assert!(renderer.visible_sliders().is_empty());
+        snapshot["widgets"][1]["visible"] = json!(true);
+        snapshot["widgets"][2]["clickable"] = json!(false);
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        assert_eq!(renderer.pointer_down(slider.x, slider.y), None);
+        snapshot["widgets"][2]["clickable"] = json!(true);
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 100, |_| panic!("no images"));
+        renderer.pointer_down(slider.x, slider.y);
+        renderer.clear();
+        assert_eq!(renderer.pointer_up(1000.0, slider.y), None);
+    }
+
+    #[test]
+    fn slider_input_uses_full_track_when_clipped_and_rejects_invalid_snapshots() {
+        let mut renderer = empty();
+        let mut snapshot = slider_snapshot();
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 80, 100, |_| panic!("no images"));
+        let hit = renderer.hit_rect(2).unwrap();
+        let value = renderer.pointer_down(hit.max.x - 1.0, hit.center().y);
+        assert!(matches!(
+            value,
+            Some(InputEvent::Change {
+                widget: 2,
+                value: 40..=60
+            })
+        ));
+        renderer.pointer_up(hit.max.x, hit.center().y);
+        for bad in [json!(-1), json!(101), json!("50"), Value::Null] {
+            snapshot["widgets"][2]["value"] = bad;
+            assert!(renderer.sync(&snapshot).is_err());
+        }
+        snapshot["widgets"][2]["value"] = json!(50);
+        snapshot["widgets"][2]["variant"] = json!("ring");
+        assert!(renderer.sync(&snapshot).is_err());
     }
     #[test]
     fn zoom_keeps_logical_metrics_and_errors_disable_input() {

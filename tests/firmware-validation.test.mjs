@@ -65,8 +65,33 @@ test('firmware validates complete native pin ownership and display configuration
 	for(const pin of [0,19,20,35,49,-1,1.5])assert.throws(()=>validateFirmwareHardware({application:application()},{claimedPins:[pin]}),/unavailable or reserved/);
 	const oversized=display();oversized.display.width=321;assert.throws(()=>validateFirmwareHardware({application:oversized}),/ST7789/);
 	const fast=display();fast.display.connection.frequencyHz=80000000;assert.throws(()=>validateFirmwareHardware({application:fast}),/40 MHz/);
-	assert.throws(()=>validateFirmwareHardware({application:{...application(),target:'desktop'}}),/Rebuild/);
+	assert.throws(()=>validateFirmwareHardware({application:{...application(),target:'desktop'}}),/Unsupported firmware target/);
 	assert.throws(()=>validateFirmwareHardware({application:{...application(),revision:'2'}}),/revision/);
+});
+
+test('firmware distinguishes explicit touch, display-only and legacy onboard pin ownership',()=>{
+	const hosyond=()=>({...application(),target:'hosyond-esp32s3-2.8cap',touch:null,
+		buses:[{kind:'spi',port:2,pins:{sck:12,mosi:11,miso:13},frequencyHz:0}],
+		display:{driver:'ili9341',width:240,height:320,connection:{kind:'spi',bus:0,cs:10,dc:46,reset:null,frequencyHz:20000000,mode:0}}});
+	const pins=[15,16,17,18],controllers=[{kind:'i2c',port:0}];
+	assert.doesNotThrow(()=>validateFirmwareHardware({application:hosyond()},{claimedPins:pins,claimedControllers:controllers}));
+	assert.throws(()=>validateFirmwareHardware({application:hosyond()},{claimedPins:[45]}),/conflicts/,'backlight remains display-owned');
+	const legacy=hosyond();delete legacy.touch;
+	for(const pin of pins)assert.throws(()=>validateFirmwareHardware({application:legacy},{claimedPins:[pin]}),/conflicts/);
+	assert.throws(()=>validateFirmwareHardware({application:legacy},{claimedControllers:controllers}),/controller.*conflicts/);
+	const explicit=hosyond();
+	explicit.buses.push({kind:'i2c',port:0,pins:{sda:16,scl:15},frequencyHz:400000});
+	explicit.touch={driver:'ft6336g',connection:{kind:'i2c',bus:1,address:0x38,reset:18,interrupt:17}};
+	assert.equal(validateFirmwareHardware({application:explicit}).touch.driver,'ft6336g');
+	for(const pin of pins)assert.throws(()=>validateFirmwareHardware({application:explicit},{claimedPins:[pin]}),/conflicts/);
+	assert.throws(()=>validateFirmwareHardware({application:explicit},{claimedControllers:controllers}),/controller.*conflicts/);
+	explicit.touch.connection.reset=43;
+	assert.throws(()=>validateFirmwareHardware({application:explicit}),/UART0 console/);
+	assert.doesNotThrow(()=>validateFirmwareHardware({application:explicit},{},'none'));
+	explicit.touch.connection.reset=null;explicit.touch.connection.interrupt=null;
+	assert.doesNotThrow(()=>validateFirmwareHardware({application:explicit},{claimedPins:[17,18]}));
+	const virtual=hosyond();virtual.touch={driver:'virtual',connection:null};
+	assert.throws(()=>validateFirmwareHardware({application:virtual}),/Virtual touch/);
 });
 
 test('firmware owns output directories and reads bounded immutable package snapshots',async t=>{

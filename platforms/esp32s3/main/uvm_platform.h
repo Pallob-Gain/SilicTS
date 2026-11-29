@@ -18,9 +18,12 @@ void uvm_uart_close(uint32_t port);
 int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso, uint32_t hz, uint32_t mode, const uint8_t *tx, uint8_t *rx, uint32_t length);
 int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length);
 void uvm_buses_close(void);
-int32_t uvm_display_open(uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode);
+const char *uvm_board_id(void);
+/* rotation=-1 preserves pre-UVM17 orientation and color behavior. */
+int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode, int32_t rotation, uint32_t mirrors, uint32_t color_order, uint32_t invert_color);
 int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint8_t *pixels, uint32_t length);
 void uvm_display_close(void);
+int32_t uvm_display_set_brightness(double percent);
 int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length);
 int32_t uvm_console_read(uint8_t *bytes, uint32_t length);
 void uvm_scheduler_yield(void);

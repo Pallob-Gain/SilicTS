@@ -7,6 +7,8 @@ export default {
 	"chip": "desktop",
 	"module": "simulated",
 	"revision": "1",
+	"defaultDisplay": { "driver": "virtual", "width": 320, "height": 240, "rotation": 0 },
+	"defaultTouch": { "driver": "virtual" },
 	"exposedPins": [
 		0,
 		1,

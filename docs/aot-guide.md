@@ -48,6 +48,20 @@ The executable embeds its verified package, including metadata, constants, and b
 
 The adjacent `NAME.exe.aot.json` (or `NAME.aot.json` for a native output without `.exe`) records the LLVM/Rust versions, target, optimization, package SHA256, object/executable sizes, external asset paths, and lowering/codegen/link timings. The manifest is build information; runtime validation uses the embedded package and generated function identity.
 
+## Firmware board and console selection
+
+Use `firmware` to link the LLVM output with ESP-IDF for a physical board. The firmware board is inferred from the `.uvm` package's compiled target; passing `--target` explicitly checks that it matches, and does not retarget an existing package. The reference profile selects 8 MiB flash; `hosyond-esp32s3-2.8cap` selects 16 MiB flash. Both profiles declare 8 MiB octal PSRAM.
+
+```sh
+node tools/silicts.mjs firmware out/app.uvm -o out/app-device --console uart
+```
+
+`--console` accepts `uart`, `usb`, or `none` and defaults to `uart`. UART console uses UART0 at 115200 baud, 8N1, with TX GPIO43 and RX GPIO44. The firmware validator reserves both pins and UART0 against application resources and native-library claims. Native USB Serial/JTAG console is selected with `--console usb`; this flag is required to retain the project's earlier USB-console behavior. `--console none` disables application console output and interactive commands. Both USB and none modes leave UART0 available for application use; no secondary USB console is enabled.
+
+This selection applies equally to LLVM AOT and `--mode vm` builds. The generated Kconfig and firmware manifest record it. Change the option, rebuild, and upload the resulting build directory to switch transports. Uploading still uses the separately selected `--port`; choosing an upload COM port does not configure where the running application logs or accepts commands. ESP boot-ROM output is separate from the application console.
+
+See the [firmware setup guide](firmware-guide.md) for the cached toolchain and the [ESP32-S3 platform guide](../platforms/esp32s3/README.md) for physical connections and console commands.
+
 ## What is shared with the interpreter
 
 UVM1-10 packages retain their existing encodings. UVM11 adds managed binary-memory operations; see the [buffer guide](buffer-guide.md) for the supported source API and limits. The generated functions use native control flow and direct helper calls. They share managed values, reference-counted identities, scalar state, reactive dependency tracking, GPIO operations, UART buffer operations, logging, and limits with the interpreter.

@@ -1,6 +1,7 @@
 // uVM trusted SDK module and native binding catalog. Project license not selected.
 import * as hardware from './hardware/bindings.mjs';
 import * as display from './display/bindings.mjs';
+import * as touch from './touch/bindings.mjs';
 import * as system from './system/bindings.mjs';
 import * as json from './json/bindings.mjs';
 import * as net from './net/bindings.mjs';
@@ -9,7 +10,7 @@ import * as resources from './resources/bindings.mjs';
 
 // Each SDK module contributes its own declarations and build configuration.
 // The compiler consumes these tables without a handwritten API-name switch.
-const modules = [hardware, display, system, json, net, ssr, resources];
+const modules = [hardware, display, touch, system, json, net, ssr, resources];
 const collect = key => Object.freeze(modules.flatMap(module => module[key] ?? []));
 // Public SilicTS imports and legacy uVM imports share exact source declarations.
 // Binding identity stays tied to those trusted declarations, never to alias text.

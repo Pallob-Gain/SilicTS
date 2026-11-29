@@ -1,11 +1,13 @@
 // SilicTS executable SDK and local module example. Project license not yet selected.
 import { gpio } from '@silicts/hardware';
 import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
 import { View, Text, Button, render, state } from '@silicts/ui';
 import { label, toggleAndRead } from './logic';
 
 const led = gpio.output({ pin: 7, initial: false });
-const display = createDisplay({ driver: 'virtual', width: 320, height: 240 });
+const touch = createTouch({});
+const display = createDisplay({ width: 320, height: 240, touch });
 const changes = state(0);
 const high = state(false);
 

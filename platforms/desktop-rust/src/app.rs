@@ -2,7 +2,7 @@
 // The VM executes bytecode; this native host renders snapshots and moves bytes.
 use crate::{
     options::{self, Options},
-    renderer::Renderer,
+    renderer::{InputEvent, Point, Renderer},
     serial::{self, MAX_TX_BYTES, SerialBridge, SerialConfig},
     session::Session,
     settings::{self, Preview},
@@ -122,6 +122,7 @@ pub struct Simulator {
     smoke_phase: usize,
     smoke_action: String,
     focused_button: Option<usize>,
+    pending_pointer: Option<InputEvent>,
     initialized: bool,
     discovery: Option<(
         mpsc::Receiver<Result<Vec<serial::VirtualComPair>, String>>,
@@ -235,6 +236,7 @@ impl Simulator {
             smoke_phase: 0,
             smoke_action: String::new(),
             focused_button: None,
+            pending_pointer: None,
             initialized: false,
             discovery: None,
         };
@@ -276,6 +278,10 @@ impl Simulator {
 
     fn command(&mut self, command: &str) -> Result<(), String> {
         let reset = command == "reset";
+        if matches!(command, "reset" | "dispose" | "stop") {
+            self.pending_pointer = None;
+            self.renderer.cancel_pointer();
+        }
         if reset {
             self.stop_serial();
             self.renderer.clear();
@@ -331,6 +337,41 @@ impl Simulator {
         if let Err(error) = self.command(command) {
             self.session.append_log("error", &error);
             self.message = error;
+        }
+    }
+
+    fn pointer_event(&mut self, event: Option<InputEvent>) {
+        let Some(event) = event else {
+            return;
+        };
+        if !self.healthy() {
+            return;
+        }
+        if let InputEvent::Change { .. } = event {
+            // One pending value bounds rapid pointer motion while the VM runs.
+            self.pending_pointer = Some(event);
+            self.flush_pointer();
+        } else if !self.session.is_busy() {
+            if let InputEvent::Click(id) = event {
+                self.focused_button = Some(id);
+            }
+            self.submit(&event.command());
+        }
+    }
+
+    fn flush_pointer(&mut self) {
+        if !self.healthy() {
+            self.pending_pointer = None;
+            self.renderer.cancel_pointer();
+        } else if !self.session.is_busy() {
+            if let Some(event) = self.pending_pointer.take() {
+                if let InputEvent::Change { widget, .. } = event {
+                    if !self.renderer.visible_sliders().contains(&widget) {
+                        return;
+                    }
+                }
+                self.submit(&event.command());
+            }
         }
     }
 
@@ -414,13 +455,16 @@ impl Simulator {
         if self.host_error.is_some() {
             return;
         }
-        let healthy = self.healthy() && !self.session.is_busy();
+        let healthy = self.healthy();
         if let Err(error) = self.renderer.paint(
             context,
             size,
             preview.width,
             preview.height,
             healthy,
+            self.session.snapshot["displayBrightness"]
+                .as_f64()
+                .unwrap_or(100.0),
             |id| self.session.load_asset(id),
         ) {
             self.host_error = Some(error.clone());
@@ -482,7 +526,9 @@ impl Simulator {
                     return Ok(None);
                 }
             }
-            if !self.renderer.visible_buttons().is_empty() {
+            if !self.renderer.visible_sliders().is_empty() {
+                self.smoke_action = "slider".into();
+            } else if !self.renderer.visible_buttons().is_empty() {
                 self.smoke_action = "button".into();
             } else if let Some((&port, _)) = self.serial.first_key_value() {
                 self.command(&format!("serial {port} 75564d00ff"))?;
@@ -543,6 +589,34 @@ impl Simulator {
             }
             self.smoke_phase += 1;
             return Ok(None);
+        }
+        if self.smoke_action == "slider" {
+            let id = *self
+                .renderer
+                .visible_sliders()
+                .first()
+                .ok_or("Smoke slider disappeared")?;
+            if self.smoke_phase <= 4 {
+                let expected = [0, 100, 50, 0][self.smoke_phase - 1];
+                if self.session.snapshot["widgets"][id]["value"].as_f64() != Some(expected as f64) {
+                    return Err(format!(
+                        "GTK slider phase {} did not apply value {expected}",
+                        self.smoke_phase
+                    ));
+                }
+                self.smoke_phase += 1;
+                return Ok(None);
+            }
+            for key in ["states", "widgets", "gpio", "displayBrightness"] {
+                if self.session.snapshot[key] != self.smoke_initial[key] {
+                    return Err(format!("GTK slider reset did not restore {key}"));
+                }
+            }
+            return Ok(Some(
+                json!({"ok":true,"host":"rust-gtk4","renderer":"lvgl-9.2.2",
+                "action":"slider","resetVerified":true,"gtkSignalsVerified":true,"dragAcrossFramesVerified":true,
+                "logicalDisplay":self.preview.as_ref().map(|p|[p.width,p.height])}),
+            ));
         }
         if self.smoke_phase == 1 {
             if self.smoke_action == "serial" {
@@ -630,7 +704,7 @@ struct SerialWidget {
 struct Widgets {
     area: gtk::DrawingArea,
     draws: Rc<Cell<usize>>,
-    click: gtk::GestureClick,
+    drag: gtk::GestureDrag,
     reset: gtk::Button,
     stop: gtk::Button,
     rotate: gtk::Button,
@@ -692,7 +766,7 @@ fn wiring_summary(application: &Value) -> String {
         application["chip"].as_str().unwrap_or("unknown"),
         application["revision"].as_str().unwrap_or("unknown")
     );
-    for section in ["buses", "display", "peripherals", "interrupts"] {
+    for section in ["buses", "display", "touch", "peripherals", "interrupts"] {
         text.push_str(&format!(
             "\n{}\n{}\n",
             section,
@@ -919,7 +993,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         .build();
     area.set_size_request(280, 200);
     area.set_tooltip_text(Some(
-        "Click an application button, or focus the display and use Tab, Enter, or Space.",
+        "Press an application button or drag a slider. Use Tab, Enter, or Space for buttons.",
     ));
     let paint_model = model.clone();
     let draws = Rc::new(Cell::new(0usize));
@@ -948,23 +1022,47 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             }
         }
     });
-    let click = gtk::GestureClick::new();
-    click.set_button(1);
-    let click_model = model.clone();
-    let click_area = area.downgrade();
-    click.connect_released(move |_, _, x, y| {
-        if let Some(area) = click_area.upgrade() {
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    let origin = Rc::new(Cell::new(Point::ZERO));
+    let begin_model = model.clone();
+    let begin_area = area.downgrade();
+    let begin_origin = origin.clone();
+    drag.connect_drag_begin(move |_, x, y| {
+        begin_origin.set(Point::new(x, y));
+        if let Some(area) = begin_area.upgrade() {
             area.grab_focus();
         }
-        let mut state = click_model.borrow_mut();
+        let mut state = begin_model.borrow_mut();
         if state.healthy() {
-            if let Some(id) = state.renderer.hit_test(x, y) {
-                state.focused_button = Some(id);
-                state.submit(&format!("click {id}"));
-            }
+            let event = state.renderer.pointer_down(x, y);
+            state.pointer_event(event);
         }
     });
-    area.add_controller(click.clone());
+    let move_model = model.clone();
+    let move_origin = origin.clone();
+    drag.connect_drag_update(move |_, dx, dy| {
+        let start = move_origin.get();
+        let mut state = move_model.borrow_mut();
+        if state.healthy() {
+            let event = state.renderer.pointer_move(start.x + dx, start.y + dy);
+            state.pointer_event(event);
+        }
+    });
+    let end_model = model.clone();
+    drag.connect_drag_end(move |_, dx, dy| {
+        let start = origin.get();
+        let mut state = end_model.borrow_mut();
+        let event = state.renderer.pointer_up(start.x + dx, start.y + dy);
+        state.pointer_event(event);
+    });
+    let cancel_model = model.clone();
+    drag.connect_cancel(move |_, _| {
+        let mut state = cancel_model.borrow_mut();
+        state.renderer.cancel_pointer();
+        state.pending_pointer = None;
+    });
+    area.add_controller(drag.clone());
     let keys = gtk::EventControllerKey::new();
     let key_model = model.clone();
     let key_area = area.downgrade();
@@ -1237,7 +1335,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     Rc::new(Widgets {
         area,
         draws,
-        click,
+        drag,
         reset,
         stop,
         rotate,
@@ -1402,6 +1500,40 @@ impl Widgets {
                 .map(|rect| rect.center());
             (state.smoke_phase, state.smoke_action.clone(), point)
         };
+        if action == "slider" {
+            if phase == before {
+                return Ok(());
+            }
+            let rect = {
+                let state = model.borrow();
+                state
+                    .renderer
+                    .visible_sliders()
+                    .first()
+                    .and_then(|id| state.renderer.hit_rect(*id))
+                    .ok_or("Smoke slider has no painted hit rectangle")?
+            };
+            let start = Point::new(rect.min.x, rect.center().y);
+            match phase {
+                1 => self
+                    .drag
+                    .emit_by_name::<()>("drag-begin", &[&start.x, &start.y]),
+                2 => self
+                    .drag
+                    .emit_by_name::<()>("drag-update", &[&(rect.width() * 2.0), &0.0f64]),
+                3 => {
+                    let midpoint = rect.width() * 0.5 - model.borrow().renderer.scale * 0.5;
+                    self.drag
+                        .emit_by_name::<()>("drag-update", &[&midpoint, &0.0f64]);
+                }
+                4 => self
+                    .drag
+                    .emit_by_name::<()>("drag-end", &[&(-rect.width()), &0.0f64]),
+                5 => self.reset.emit_clicked(),
+                _ => {}
+            }
+            return Ok(());
+        }
         if action == "peripherals" {
             if phase != before {
                 if phase <= 3 {
@@ -1424,8 +1556,10 @@ impl Widgets {
         if before == 0 && phase == 1 {
             if action == "button" {
                 let point = point.ok_or("Smoke application button has no painted hit rectangle")?;
-                self.click
-                    .emit_by_name::<()>("released", &[&1i32, &point.x, &point.y]);
+                self.drag
+                    .emit_by_name::<()>("drag-begin", &[&point.x, &point.y]);
+                self.drag
+                    .emit_by_name::<()>("drag-end", &[&0.0f64, &0.0f64]);
             } else if action == "gpio" {
                 self.pins
                     .iter()
@@ -1765,6 +1899,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 let mut state = tick_model.borrow_mut();
                 state.frames += 1;
                 state.poll_session();
+                state.flush_pointer();
                 state.poll_discovery();
                 state.tick_serial();
                 if smoke && execution_smoke.is_none() {

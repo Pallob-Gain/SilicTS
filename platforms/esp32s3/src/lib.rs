@@ -21,6 +21,21 @@ mod application {
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 extern "C" {
+    fn uvm_board_id() -> *const std::ffi::c_char;
+    fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
+    fn uvm_touch_open(
+        port: u32,
+        sda: u32,
+        scl: u32,
+        hz: u32,
+        address: u32,
+        reset: i32,
+        interrupt: i32,
+        width: u32,
+        height: u32,
+        rotation: i32,
+    ) -> i32;
+    fn uvm_touch_close();
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
     fn uvm_gpio_read(pin: u32) -> i32;
     fn uvm_gpio_write(pin: u32, value: u32) -> i32;
@@ -74,6 +89,7 @@ extern "C" {
     ) -> i32;
     fn uvm_buses_close();
     fn uvm_display_open(
+        driver: u32,
         port: u32,
         width: u32,
         height: u32,
@@ -85,9 +101,14 @@ extern "C" {
         reset: i32,
         hz: u32,
         mode: u32,
+        rotation: i32,
+        mirrors: u32,
+        color_order: u32,
+        invert_color: u32,
     ) -> i32;
     fn uvm_display_flush(x1: i32, y1: i32, x2: i32, y2: i32, pixels: *const u8, len: u32) -> i32;
     fn uvm_display_close();
+    fn uvm_display_set_brightness(percent: f64) -> i32;
     fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
@@ -129,12 +150,12 @@ impl Console {
         let mut bytes = [0u8; 256];
         let count = unsafe { uvm_console_read(bytes.as_mut_ptr(), bytes.len() as u32) };
         if count < 0 {
-            return Err("USB console read failed".into());
+            return Err("Console read failed".into());
         }
         for byte in &bytes[..count as usize] {
             if *byte == b'\n' || *byte == b'\r' {
                 if self.overflow {
-                    println!("console.error: USB command exceeds 1023 bytes");
+                    println!("console.error: Console command exceeds 1023 bytes");
                 } else if !self.line.is_empty() {
                     if let Ok(line) = std::str::from_utf8(&self.line) {
                         let line = line.trim();
@@ -146,10 +167,10 @@ impl Console {
                         } else if self.pending.len() < 16 {
                             self.pending.push_back(line.to_owned());
                         } else {
-                            println!("console.error: USB command queue is full");
+                            println!("console.error: Console command queue is full");
                         }
                     } else {
-                        println!("console.error: USB command must be UTF-8");
+                        println!("console.error: Console command must be UTF-8");
                     }
                 }
                 self.line.clear();
@@ -228,8 +249,11 @@ impl PlatformHardware for Hardware {
     }
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
-        if hardware.target != "uvm-esp32s3-reference" || hardware.chip != "esp32s3" {
-            return Err("Firmware requires the uvm-esp32s3-reference target".into());
+        let board = unsafe { std::ffi::CStr::from_ptr(uvm_board_id()) }
+            .to_str()
+            .map_err(|_| "Invalid firmware board identity")?;
+        if hardware.target != board || hardware.chip != "esp32s3" {
+            return Err(format!("Firmware requires the {board} target"));
         }
         let mut device = self.0.borrow_mut();
         device.buses = hardware.buses.clone();
@@ -311,9 +335,11 @@ impl PlatformHardware for Hardware {
             device.ports.push(port.port);
         }
         if let Some(display) = &hardware.display {
-            if display.driver != "st7789" {
-                return Err("Physical reference display supports ST7789 over SPI".into());
-            }
+            let driver = match display.driver.as_str() {
+                "st7789" => 0,
+                "ili9341" => 1,
+                _ => return Err("Physical display supports ST7789 or ILI9341 over SPI".into()),
+            };
             let Connection::Spi {
                 bus,
                 cs,
@@ -326,9 +352,19 @@ impl PlatformHardware for Hardware {
                 return Err("Physical display requires SPI wiring".into());
             };
             let bus = hardware.buses.get(*bus).ok_or("Display bus is missing")?;
+            let (rotation, mirrors, color_order, invert_color) =
+                display.orientation.map_or((-1, 0, 0, 0), |orientation| {
+                    (
+                        i32::from(orientation.rotation),
+                        u32::from(orientation.mirror_x) | (u32::from(orientation.mirror_y) << 1),
+                        u32::from(orientation.color_order),
+                        u32::from(orientation.invert_color),
+                    )
+                });
             checked(
                 unsafe {
                     uvm_display_open(
+                        driver,
                         bus.port.into(),
                         display.width as u32,
                         display.height as u32,
@@ -340,11 +376,53 @@ impl PlatformHardware for Hardware {
                         reset.map_or(-1, |p| p as i32),
                         *frequency as u32,
                         (*mode).into(),
+                        rotation,
+                        mirrors,
+                        color_order,
+                        invert_color,
                     )
                 },
-                "ST7789 configure",
+                "Display configure",
             )?;
             device.display = Some((display.width as u32, display.height as u32));
+        }
+        if hardware
+            .touch
+            .as_ref()
+            .is_some_and(|touch| touch.driver == "virtual")
+        {
+            return Err("Virtual touch is only available in the desktop simulator".into());
+        }
+        if let Some(touch) = hardware.resolved_touch()? {
+            let (width, height) = device.display.ok_or("Physical touch requires a display")?;
+            if touch.driver != "ft6336g" {
+                return Err("Physical touch supports FT6336G over I2C".into());
+            }
+            // Panel mirror flags correct LCD address order, not FT6336G sensor
+            // coordinates. The controller reports its own native portrait frame;
+            // only the application's rotation is shared with the display.
+            let rotation = hardware
+                .display
+                .as_ref()
+                .and_then(|display| display.orientation)
+                .map_or(-1, |orientation| i32::from(orientation.rotation));
+            checked(
+                unsafe {
+                    uvm_touch_open(
+                        touch.bus.port.into(),
+                        touch.bus.pin_a as u32,
+                        touch.bus.pin_b as u32,
+                        touch.bus.frequency as u32,
+                        touch.address.into(),
+                        touch.reset.map_or(-1, |pin| pin as i32),
+                        touch.interrupt.map_or(-1, |pin| pin as i32),
+                        width,
+                        height,
+                        rotation,
+                    )
+                },
+                "Touch configure",
+            )?;
         }
         Ok(())
     }
@@ -524,6 +602,13 @@ impl PlatformHardware for Hardware {
     fn watchdog_stop(&mut self) -> Result<(), String> {
         checked(unsafe { uvm_watchdog_stop() }, "Watchdog stop")
     }
+    fn display_brightness(&mut self, percent: f64) -> Result<(), String> {
+        checked(
+            unsafe { uvm_display_set_brightness(percent) },
+            "Display brightness (requires an onboard backlight and a free LEDC channel/timer for intermediate values)",
+        )
+    }
+
     fn shutdown(&mut self) {
         if let Err(error) = self.watchdog_stop() {
             println!("console.error: {error}");
@@ -531,6 +616,7 @@ impl PlatformHardware for Hardware {
         let mut device = self.0.borrow_mut();
         unsafe {
             uvm_peripherals_close_all();
+            uvm_touch_close();
             uvm_display_close();
             uvm_buses_close();
         }
@@ -643,6 +729,9 @@ fn refresh(
     }
     let (_, renderer) = renderer.as_mut().unwrap();
     renderer.sync(&snapshot)?;
+    if runtime.is_faulted() {
+        renderer.cancel_pointer();
+    }
     renderer.render(
         width,
         height,
@@ -701,13 +790,19 @@ fn command(
         // explicitly begins a new run. A running application cannot clear it.
         control.clear_cancelled();
     }
+    if line == "reset" || line == "dispose" {
+        if let Some((_, renderer)) = renderer.as_mut() {
+            renderer.cancel_pointer();
+        }
+    }
     if !(line == "reset"
         || line == "dispose"
         || line == "snapshot"
         || line.starts_with("click ")
+        || line.starts_with("change ")
         || line.starts_with("serial "))
     {
-        println!("console.error: supported commands: reset, dispose, snapshot, click ID, touch X Y, reboot");
+        println!("console.error: supported commands: reset, dispose, snapshot, click ID, change ID VALUE, touch X Y, reboot");
         return;
     }
     if let Some(snapshot) = runtime.command(line) {
@@ -754,6 +849,31 @@ fn run() -> Result<(), String> {
     }
     let mut bytes = [0u8; 256];
     loop {
+        let (mut x, mut y) = (0u32, 0u32);
+        match unsafe { uvm_touch_poll(&mut x, &mut y) } {
+            phase @ 1..=3 => {
+                let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
+                    1 => renderer.pointer_down(x.into(), y.into()),
+                    2 => renderer.pointer_move(x.into(), y.into()),
+                    _ => renderer.pointer_up(x.into(), y.into()),
+                });
+                if let Some(event) = event {
+                    command(
+                        &mut runtime,
+                        &control,
+                        &device,
+                        &mut renderer,
+                        &event.command(),
+                    );
+                }
+            }
+            -1 => {
+                println!("console.error: Touch controller read failed; reset required");
+                runtime.command("dispose");
+                renderer = None;
+            }
+            _ => {}
+        }
         if runtime.poll_events() {
             let snapshot = runtime.snapshot_json()?;
             if let Err(error) = refresh(&runtime, &device, &mut renderer, &snapshot) {

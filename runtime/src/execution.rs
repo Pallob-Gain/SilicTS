@@ -659,6 +659,45 @@ pub(super) fn execute(
     assets: &Assets,
     compiled: Option<&CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    execute_arguments(
+        functions,
+        entry,
+        &[],
+        imports,
+        constants,
+        states,
+        changed,
+        budget,
+        metrics,
+        live_strings,
+        native,
+        assets,
+        compiled,
+    )
+}
+
+pub(super) fn execute_arguments(
+    functions: &[Function],
+    entry: usize,
+    arguments: &[Value],
+    imports: &[native::Import],
+    constants: &[Value],
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+    assets: &Assets,
+    compiled: Option<&CompiledProgram>,
+) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    if arguments.len() != functions[entry].arity {
+        return Err(ExecutionFailure {
+            error: "application callback argument count mismatch".into(),
+            function: functions[entry].name.clone(),
+            pc: 0,
+        });
+    }
     let dependencies = vec![0; states.len().div_ceil(64)];
     let mut machine = Machine {
         assets,
@@ -686,6 +725,15 @@ pub(super) fn execute(
         compiled,
         completion: None,
     };
+    for (register, value) in arguments.iter().enumerate() {
+        if let Err(error) = machine.assign(register, value.clone()) {
+            return Err(ExecutionFailure {
+                error: error.into(),
+                function: functions[entry].name.clone(),
+                pc: 0,
+            });
+        }
+    }
     if functions[entry].is_async {
         match machine.native.asynchronous.promise() {
             Ok(promise) => machine.completion = Some(promise),

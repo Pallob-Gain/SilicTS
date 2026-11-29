@@ -9,6 +9,7 @@ const imports = 'import { View, Text, Button, state } from "@uvm/ui";';
 const app = body => `${imports}\nexport function App() { ${body} }`;
 
 function decode(buffer) {
+	const version = buffer.readUInt16LE(4);
 	let offset = 16;
 	const u8 = () => buffer.readUInt8(offset++);
 	const u16 = () => { const value = buffer.readUInt16LE(offset); offset += 2; return value; };
@@ -21,6 +22,7 @@ function decode(buffer) {
 		if (kind === 0) constants.push(null);
 		else if (kind === 1) { constants.push(buffer.readDoubleLE(offset)); offset += 8; }
 		else if (kind === 2) constants.push(Boolean(u8()));
+		else if (kind === 4) constants.push(undefined);
 		else constants.push(string());
 	}
 	const states = Array.from({ length: u16() }, () => ({ name: constants[u16()], initial: constants[u16()] }));
@@ -33,7 +35,7 @@ function decode(buffer) {
 	const bindings = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
 	const events = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
 	let application = null, startup;
-	if (buffer.readUInt16LE(4) === 2) {
+	if (version >= 2) {
 		startup = u16();
 		const target = string(), chip = string(), revision = string();
 		const buses = Array.from({ length: u16() }, () => ({ kind: u8(), port: u8(), pinA: u16(), pinB: u16(), pinC: u16(), frequencyHz: u32() }));
@@ -45,6 +47,25 @@ function decode(buffer) {
 			else if (display.connection === 2) Object.assign(display, { bus: u16(), address: u8(), reset: u16() });
 		}
 		application = { target, chip, revision, buses, gpios, display };
+	}
+	// These compiler fixtures use empty extension tables. Still consume every
+	// documented section so a new GUI package cannot hide unexpected trailing data.
+	if (version >= 3) assert.equal(u16(), 0, 'UART count');
+	if (version >= 4) assert.equal(u16(), 0, 'Handler count');
+	if (version >= 5) { assert.equal(u16(), 0, 'Asset count'); assert.equal(u16(), 0, 'Image count'); }
+	if (version >= 6) { assert.equal(u16(), 0, 'Property binding count'); assert.equal(u16(), 0, 'Progress count'); }
+	if (version >= 7) assert.equal(u16(), 0, 'Serial data callback count');
+	if (version >= 9) { assert.equal(u16(), 0, 'Callable count'); assert.equal(u16(), 0, 'Native import count'); }
+	if (version >= 10) { assert.equal(u16(), functions.length); offset += functions.length * 2; }
+	if (version >= 12) { assert.equal(u16(), 0, 'Peripheral count'); assert.equal(u16(), 0, 'GPIO callback count'); }
+	if (version >= 13) { assert.equal(u16(), functions.length); offset += functions.length * 2; }
+	if (version >= 15) assert.equal(u16(), 0, 'Web resource count');
+	if (version >= 16) { assert.equal(u8(), 0, 'Display-only fixture has no touch controller'); application.touch = null; }
+	if (version >= 17) {
+		assert.equal(u8(), application.display ? 1 : 0, 'Orientation presence matches display');
+		if (application.display) Object.assign(application.display, {
+			rotation: u16(), mirrorX: Boolean(u8()), mirrorY: Boolean(u8()), colorOrder: u8() ? 'bgr' : 'rgb', invertColor: Boolean(u8()),
+		});
 	}
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
 	return { constants, states, functions, widgets, bindings, events, application, startup };
@@ -166,7 +187,8 @@ test('named component imports and explicit target pins become a complete SPI dis
 	const output = decode(compileSource(source, { fileName: 'virtual-project/main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource } }));
 	assert.equal(output.application.chip, 'esp32s3');
 	assert.deepEqual(output.application.buses, [{ kind: 0, port: 2, pinA: 12, pinB: 11, pinC: 65535, frequencyHz: 0 }]);
-	assert.deepEqual(output.application.display, { driver: 'st7789', width: 320, height: 240, connection: 1, bus: 0, cs: 10, dc: 9, reset: 8, frequencyHz: 20000000, mode: 0 });
+	assert.deepEqual(output.application.display, { driver: 'st7789', width: 320, height: 240, connection: 1, bus: 0, cs: 10, dc: 9, reset: 8, frequencyHz: 20000000, mode: 0,
+		rotation: 90, mirrorX: false, mirrorY: false, colorOrder: 'rgb', invertColor: false });
 	assert.equal(output.widgets.length, 3);
 	assert.deepEqual(output.states, [{ name: 'count', initial: 0 }]);
 });
@@ -190,7 +212,8 @@ test('I2C display configuration and imported static dimensions are resolved with
 		const display=createDisplay({driver:'ssd1306',width,height,connection:{bus,address:0x3c}}); render(App,{display});`;
 	const output = decode(compileSource(source, { fileName: 'main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource, 'dimensions.ts': 'export const width=128; export const height=64;' } }));
 	assert.deepEqual(output.application.buses, [{ kind: 1, port: 0, pinA: 4, pinB: 5, pinC: 65535, frequencyHz: 400000 }]);
-	assert.deepEqual(output.application.display, { driver: 'ssd1306', width: 128, height: 64, connection: 2, bus: 0, address: 0x3c, reset: 65535 });
+	assert.deepEqual(output.application.display, { driver: 'ssd1306', width: 128, height: 64, connection: 2, bus: 0, address: 0x3c, reset: 65535,
+		rotation: 0, mirrorX: false, mirrorY: false, colorOrder: 'rgb', invertColor: false });
 });
 
 test('unused imported module effects are emitted and entry cycles are rejected at their source', () => {

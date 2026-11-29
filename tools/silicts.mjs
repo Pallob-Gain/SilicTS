@@ -16,7 +16,9 @@ function help() {
   node tools/silicts.mjs targets
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
-  node tools/silicts.mjs firmware PACKAGE.uvm --target uvm-esp32s3-reference [-o DIRECTORY] [--mode aot|vm] [--setup]
+  node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
+                         [--core-debug-level none|error|warn|info|debug|verbose]
+                         [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
   node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
@@ -30,7 +32,11 @@ build compiles a main.ts entry and imported TSX into bytecode; target defaults t
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
-firmware links ESP-IDF firmware for the reference board; it does not flash a connected device.
+firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.
+Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB Serial/JTAG.
+--console none disables application console I/O. Builds never flash a connected device.
+Firmware defaults: core debug level debug, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
+USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates local C/C++ bindings; targets default to host. Repeat --target for portable libraries.
 --assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.

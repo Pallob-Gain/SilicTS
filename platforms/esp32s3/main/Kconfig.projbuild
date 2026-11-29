@@ -1,0 +1,11 @@
+# SilicTS firmware options. Project license not selected.
+menu "SilicTS firmware"
+    config SILICTS_USB_DFU_ON_BOOT
+        bool "Enable the USB DFU runtime interface at startup"
+        default n
+        depends on IDF_TARGET_ESP32S3
+        help
+            Starts USB-OTG with a DFU runtime interface. A host DETACH request
+            reboots into the ESP32-S3 ROM DFU downloader. UART or no console is
+            required because USB Serial/JTAG shares the internal USB PHY.
+endmenu

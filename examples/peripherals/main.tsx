@@ -4,10 +4,12 @@ import { gpio, spi, i2c } from '@silicts/hardware';
 import { target } from '@silicts/target';
 import { state } from '@silicts/core';
 import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
 import { View, Text, Button, render } from '@silicts/ui';
 
 const input = gpio.input({ pin: target.pins.BUTTON, pull: 'up' });
 const led = gpio.output({ pin: target.pins.STATUS_LED, initial: false });
+// Keep bus wiring explicit in this peripheral configuration walkthrough.
 const displayBus = spi.open({
 	port: 'SPI2',
 	pins: { sck: target.pins.DISPLAY_SCK, mosi: target.pins.DISPLAY_MOSI },
@@ -17,8 +19,9 @@ const sensorBus = i2c.open({
 	port: 'I2C0',
 	pins: { sda: target.pins.I2C_SDA, scl: target.pins.I2C_SCL },
 });
+const touch = createTouch({});
 const display = createDisplay({
-	driver: 'st7789', width: 320, height: 240,
+	width: 320, height: 240, touch,
 	connection: {
 		bus: displayBus, cs: target.pins.DISPLAY_CS,
 		dc: target.pins.DISPLAY_DC, reset: target.pins.DISPLAY_RESET,

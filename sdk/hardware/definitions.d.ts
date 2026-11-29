@@ -8,6 +8,7 @@ declare module '@uvm/target' {
 declare module '@uvm/hardware/definitions' {
 	export interface ChipDefinition {
 		id: string;
+		cpuFrequenciesMHz?: readonly number[];
 		pins: readonly { number: number; capabilities: readonly string[] }[];
 		spiPorts: readonly number[];
 		i2cPorts: readonly number[];
@@ -23,10 +24,20 @@ declare module '@uvm/hardware/definitions' {
 		exposedPins: readonly number[];
 		reservedPins: Readonly<Record<string, string>>;
 		pins: Readonly<Record<string, number>>;
+		firmware?: { flashSizeMiB: 8 | 16; consoleUart: { port: 0; tx: number; rx: number; baudRate: number } };
 		defaultDisplay?: {
+			/** Final logical viewport dimensions at the default rotation. */
+			width?: number;
+			height?: number;
+			rotation?: 0 | 90 | 180 | 270;
+		} & ({ driver: 'virtual' } | {
 			driver: string;
+			backlightPin?: number;
+			/** Native portrait mounting and panel calibration, applied before user rotation. */
+			orientation?: { rotation?: 0 | 90 | 180 | 270; mirrorX?: boolean; mirrorY?: boolean; colorOrder?: 'rgb' | 'bgr'; invertColor?: boolean };
 			bus: { kind: 'spi'; port: number; pins: { sck: number; mosi: number; miso: number | null }; frequencyHz: number };
-			connection: { kind: 'spi'; cs: number; dc: number; reset: number; frequencyHz: number; mode: number };
-		};
+			connection: { kind: 'spi'; cs: number; dc: number; reset: number | null; frequencyHz: number; mode: number };
+		});
+		defaultTouch?: { driver: 'virtual' } | { driver: 'ft6336g'; port: number; sda: number; scl: number; reset: number; interrupt: number; address: number };
 	}
 }

@@ -1,4 +1,5 @@
 // SilicTS ESP-IDF configuration composition. Project license not yet selected.
+import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 const setting = line => /^(?:#\s*)?(CONFIG_[A-Z0-9_]+)(?:=|\s+is not set\s*$)/.exec(line.trim())?.[1];
 
 // Replace settings rather than append duplicate assignments: Kconfig must see
@@ -8,4 +9,63 @@ export function mergeFirmwareSdkconfig(base, overrides) {
 	const keys = new Set(overrides.split(/\r?\n/).map(setting).filter(Boolean));
 	return base.split(/\r?\n/).filter(line => !keys.has(setting(line))).join('\n').trimEnd()
 		+ '\n\n' + overrides.trimEnd() + '\n';
+}
+
+export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFirmwareOptions({}, board)) {
+	const settings = {
+		CONFIG_ESPTOOLPY_FLASHSIZE_8MB: board.firmware.flashSizeMiB === 8 ? 'y' : 'n',
+		CONFIG_ESPTOOLPY_FLASHSIZE_16MB: board.firmware.flashSizeMiB === 16 ? 'y' : 'n',
+		CONFIG_ESP_CONSOLE_UART_DEFAULT: 'n',
+		CONFIG_ESP_CONSOLE_UART_CUSTOM: console.transport === 'uart' ? 'y' : 'n',
+		CONFIG_ESP_CONSOLE_USB_CDC: 'n',
+		CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG: console.transport === 'usb' ? 'y' : 'n',
+		CONFIG_ESP_CONSOLE_NONE: console.transport === 'none' ? 'y' : 'n',
+		CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG: 'n',
+		CONFIG_ESP_CONSOLE_SECONDARY_NONE: 'y',
+	};
+	if (console.transport === 'uart') Object.assign(settings, {
+		CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0: 'y', CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_1: 'n',
+		CONFIG_ESP_CONSOLE_UART_TX_GPIO: console.tx, CONFIG_ESP_CONSOLE_UART_RX_GPIO: console.rx,
+		CONFIG_ESP_CONSOLE_UART_BAUDRATE: console.baudRate,
+	});
+	for (const level of CORE_DEBUG_LEVELS) settings[`CONFIG_LOG_DEFAULT_LEVEL_${level.toUpperCase()}`] = level === buildOptions.coreDebugLevel ? 'y' : 'n';
+	settings.CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT = 'y';
+	for (const level of CORE_DEBUG_LEVELS.slice(1)) settings[`CONFIG_LOG_MAXIMUM_LEVEL_${level.toUpperCase()}`] = 'n';
+	for (const frequency of [80, 160, 240]) settings[`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`] = frequency === buildOptions.cpuFrequencyMHz ? 'y' : 'n';
+	settings.CONFIG_SILICTS_USB_DFU_ON_BOOT = buildOptions.usbDfuOnBoot ? 'y' : 'n';
+	return Object.entries(settings).map(([key, value]) => `${key}=${value}`).join('\n') + '\n';
+}
+
+/** Check resolved Kconfig, including hidden choice values, rather than defaults. */
+export function validateFirmwareBuildConfig(config, board, console, buildOptions) {
+	const primary = ['ESP_CONSOLE_UART_DEFAULT', 'ESP_CONSOLE_UART_CUSTOM', 'ESP_CONSOLE_USB_CDC', 'ESP_CONSOLE_USB_SERIAL_JTAG', 'ESP_CONSOLE_NONE'];
+	const selected = console.transport === 'uart' ? 'ESP_CONSOLE_UART_CUSTOM' : console.transport === 'usb' ? 'ESP_CONSOLE_USB_SERIAL_JTAG' : 'ESP_CONSOLE_NONE';
+	if (primary.some(key => Boolean(config[key]) !== (key === selected))
+		|| config.ESP_CONSOLE_SECONDARY_NONE !== true || config.ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG === true) {
+		throw new Error('Generated ESP-IDF console configuration disagrees with the firmware manifest');
+	}
+	if (console.transport === 'uart' && (config.ESP_CONSOLE_UART_NUM !== console.port
+		|| config.ESP_CONSOLE_UART_TX_GPIO !== console.tx || config.ESP_CONSOLE_UART_RX_GPIO !== console.rx
+		|| config.ESP_CONSOLE_UART_BAUDRATE !== console.baudRate)) {
+		throw new Error('Generated ESP-IDF UART configuration disagrees with the board console');
+	}
+	if (config.ESPTOOLPY_FLASHSIZE !== `${board.firmware.flashSizeMiB}MB`) {
+		throw new Error('Generated ESP-IDF flash size disagrees with the board profile');
+	}
+	if (buildOptions) {
+		const level = CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel);
+		if (config.LOG_DEFAULT_LEVEL !== level || config.LOG_MAXIMUM_LEVEL !== level
+			|| config.LOG_MAXIMUM_EQUALS_DEFAULT !== true
+			|| CORE_DEBUG_LEVELS.some(name => Boolean(config[`LOG_DEFAULT_LEVEL_${name.toUpperCase()}`]) !== (name === buildOptions.coreDebugLevel))) {
+			throw new Error('Generated ESP-IDF core debug level disagrees with the firmware manifest');
+		}
+		if (config.ESP_DEFAULT_CPU_FREQ_MHZ !== buildOptions.cpuFrequencyMHz
+			|| [80, 160, 240].some(frequency => Boolean(config[`ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`]) !== (frequency === buildOptions.cpuFrequencyMHz))) {
+			throw new Error('Generated ESP-IDF CPU frequency disagrees with the firmware manifest');
+		}
+		if (config.SILICTS_USB_DFU_ON_BOOT !== buildOptions.usbDfuOnBoot) throw new Error('Generated ESP-IDF USB DFU setting disagrees with the firmware manifest');
+		if (config.ARDUHAL_LOG_DEFAULT_LEVEL !== undefined && (config.ARDUHAL_LOG_DEFAULT_LEVEL !== level || config.ARDUHAL_ESP_LOG === true)) {
+			throw new Error('Generated Arduino core debug level disagrees with the firmware manifest');
+		}
+	}
 }

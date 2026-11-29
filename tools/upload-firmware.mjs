@@ -8,6 +8,7 @@ import { ensureEspTools } from './setup-esp.mjs';
 import { verifyFirmware } from './verify-firmware.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
+import { firmwareBoard } from './firmware-boards.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FLASH_BYTES = 8 * 1024 * 1024;
@@ -58,7 +59,9 @@ async function regularFile(directory, file, maximum) {
 export async function prepareFlashSegments(directory) {
 	directory = resolve(directory);
 	const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
-	if (manifest.format !== 'uvm-firmware-v1' || manifest.target !== 'uvm-esp32s3-reference' || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires a reference ESP32-S3 firmware manifest');
+	if (manifest.format !== 'uvm-firmware-v1' || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires an ESP32-S3 firmware manifest');
+	const board = firmwareBoard(manifest.target);
+	if (manifest.flashSizeMiB !== undefined && manifest.flashSizeMiB !== board.firmware.flashSizeMiB) throw new Error('Firmware flash size disagrees with its board profile');
 	const reference = firmwareFlashLayout(manifest.flashLayout);
 	const layouts = new Map([
 		[0, { name: 'bootloader', limit: 0x8000 }],
@@ -93,10 +96,11 @@ export function buildFlashArgs(options, segments) {
 		...segments.flatMap(segment => [`0x${segment.offset.toString(16)}`, segment.file])];
 }
 
-export function validateConnectedBoard(output) {
+export function validateConnectedBoard(output, target = 'uvm-esp32s3-reference') {
 	if (!/Chip (?:is|type:)\s*ESP32-S3\b/i.test(output)) throw new Error('The selected serial port did not report an ESP32-S3');
 	const match = /Detected flash size:\s*(\d+)\s*MB/i.exec(output);
-	if (!match || Number(match[1]) < 8) throw new Error('Reference firmware requires at least 8 MiB of detected flash');
+	const required = firmwareBoard(target).firmware.flashSizeMiB;
+	if (!match || Number(match[1]) < required) throw new Error(`${target} firmware requires at least ${required} MiB of detected flash`);
 	return { chip: 'esp32s3', flashMiB: Number(match[1]) };
 }
 
@@ -124,6 +128,7 @@ export async function uploadFirmware(options) {
 		const verification = await verifyFirmware(directory, tools);
 		const args = buildFlashArgs(options, segments);
 		console.log(`Verified ${verification.mode} firmware: ${directory}`);
+		console.log(`Board: ${verification.target}; console: ${verification.console?.transport ?? 'legacy USB'} (configured during firmware build)`);
 		for (const segment of segments) console.log(`  ${segment.name}: 0x${segment.offset.toString(16)}, ${segment.bytes} bytes`);
 		if (options.dryRun) {
 			console.log('Dry run: no serial device opened and no flash written.');
@@ -133,7 +138,7 @@ export async function uploadFirmware(options) {
 		console.log(`Checking ESP32-S3 on ${options.port}...`);
 		const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
 		process.stdout.write(probe);
-		const board = validateConnectedBoard(probe);
+		const board = validateConnectedBoard(probe, verification.target);
 		console.log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);
 		run(tools.python, args, tools.env);
 		console.log(`Firmware uploaded and verified on ${options.port}; board reset requested.`);

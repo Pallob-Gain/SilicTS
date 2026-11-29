@@ -1,9 +1,11 @@
 // SilicTS exception handling example. Project license not yet selected.
 import { state } from '@silicts/core';
 import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
 import { View, Text, Button, render } from '@silicts/ui';
 
-const display = createDisplay({ driver: 'virtual', width: 320, height: 240 });
+const touch = createTouch({});
+const display = createDisplay({ width: 320, height: 240, touch });
 
 function ExceptionDemo() {
 	const status = state('Ready');

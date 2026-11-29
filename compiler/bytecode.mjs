@@ -191,11 +191,34 @@ export function encodePackage(program) {
 			else writer.parts.push(resource.data);
 		}
 	}
+	if (version >= 16) {
+		const touch = program.application.touch;
+		writer.u8(touch ? 1 : 0);
+		if (touch) {
+			writer.string(touch.driver);
+			const connection = touch.connection;
+			writer.u8(connection ? 1 : 0);
+			if (connection) {
+				if (connection.kind !== 'i2c') throw new Error('Touch requires an I2C connection');
+				writer.u16(connection.bus); writer.u8(connection.address);
+				writer.u16(connection.reset ?? 65535); writer.u16(connection.interrupt ?? 65535);
+			}
+		}
+	}
+	if (version >= 17) {
+		const display = program.application.display;
+		writer.u8(display ? 1 : 0);
+		if (display) {
+			writer.u16(display.rotation);
+			writer.u8(Number(display.mirrorX)); writer.u8(Number(display.mirrorY));
+			writer.u8(display.colorOrder === 'bgr' ? 1 : 0); writer.u8(Number(display.invertColor));
+		}
+	}
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

@@ -6,6 +6,8 @@ use super::*;
 
 fn desktop(display: bool) -> Hardware {
     Hardware {
+        touch: None,
+        touch_explicit: false,
         peripherals: Vec::new(),
         interrupts: Vec::new(),
         target: "desktop".into(),
@@ -28,6 +30,7 @@ fn desktop(display: bool) -> Hardware {
         ],
         uarts: Vec::new(),
         display: display.then(|| Display {
+            orientation: None,
             driver: "virtual".into(),
             width: 320,
             height: 240,
@@ -92,6 +95,7 @@ fn reference_display() -> Package {
         frequency: 0,
     });
     hardware.display = Some(Display {
+        orientation: None,
         driver: "st7789".into(),
         width: 320,
         height: 240,
@@ -301,6 +305,7 @@ fn reference_spi_and_i2c_metadata_roundtrip() {
         frequency: 400000,
     };
     hardware.display = Some(Display {
+        orientation: None,
         driver: "ssd1306".into(),
         width: 128,
         height: 64,

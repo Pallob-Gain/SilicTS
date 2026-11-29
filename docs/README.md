@@ -21,6 +21,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
+| [Display and touch setup](display-touch-guide.md) | Display rotation, attached touch, board defaults, explicit FT6336G wiring, and package/source compatibility |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
 | [Writing source libraries](libraries-guide.md) | Runtime objects/arrays, generic functions, source module initialization, standard library subset, and memory policy |
 | [Collections, control flow, and request parsing](collections-guide.md) | Switch, for-of/for-in, bounded Map/Set, built-in iterators, and recoverable JSON input |
@@ -41,6 +42,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
+| [Hosyond ES3C28P display/touch](../examples/hosyond-display/README.md) | N16R8 profile, ILI9341 RGB565 display, FT6336G single-touch clicks, wiring, console selection and physical validation |
 | [Desktop simulator](../platforms/desktop-rust/README.md) | Runtime/GPIO/Wiring/Serial inspector tabs, bottom Console pane, desktop transports, preview overrides, native layout, and smoke tests |
 | [Renderer contract](../gui/README.md) | Renderer responsibilities and separation from bytecode execution |
 
@@ -53,6 +55,9 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
 | [Server-side HTML rendering](ssr-guide.md) | Marked JSX/TSX, request data, escaped streaming HTML, components, lazy lists, and raw resource integration |
 | [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M4 scope, later WebSockets, and the separate application-thread design |
+| [UVM17 display orientation](spec/package-v17.md) | Rotation, panel calibration, logical geometry, display-owned touch attachment, and older-package compatibility |
+| [UVM18 sliders and brightness](spec/package-v18.md) | Numeric slider callbacks, pointer dragging, display backlight control, and simulator brightness |
+| [UVM16 display and touch](spec/package-v16.md) | Explicit touch metadata, independent resource ownership, and compatibility with implicit touch in older packages |
 | [UVM15 capabilities and resources](spec/package-v15.md) | Opaque dynamic network handles and indexed embedded/external raw web files |
 | [UVM14 collections and async imports](spec/package-v14.md) | Bounded collection/iterator operations and trusted asynchronous native registries |
 | [UVM13 values and calls](spec/package-v13.md) | Distinct undefined, objects/arrays, prototypes/classes, receiver/rest calls, Promise reactions, verification, and bounded ownership |

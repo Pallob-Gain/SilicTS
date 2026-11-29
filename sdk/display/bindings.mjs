@@ -3,7 +3,12 @@ import { fileURLToPath } from 'node:url';
 import { configuration } from '../hardware/configuration.mjs';
 
 export function configureDisplay(value, context) {
-	configuration(value, ['driver', 'width', 'height', 'connection'], ['driver', 'width', 'height']);
+	configuration(value, ['driver', 'width', 'height', 'rotation', 'touch', 'connection']);
+	let touch;
+	if (Object.hasOwn(value, 'touch')) {
+		touch = context.resource(value.touch, 'touch');
+		if (!touch) throw new Error('Display touch must reference a created touch controller handle');
+	}
 	let connection = null;
 	if (value.connection !== undefined) {
 		const info = configuration(value.connection, ['bus', 'cs', 'dc', 'reset', 'frequencyHz', 'mode', 'address'], ['bus']);
@@ -20,14 +25,29 @@ export function configureDisplay(value, context) {
 			connection = { kind: 'i2c', bus: bus.index, address: info.address, reset: info.reset ?? null };
 		} else throw new Error('Unsupported display bus kind');
 	}
-	return { driver: value.driver, width: value.width, height: value.height, connection };
+	return { driver: value.driver, width: value.width, height: value.height, rotation: value.rotation,
+		...(touch ? { touch: touch.index } : {}), connection };
 }
 
 export const SDK_MODULES = Object.freeze({ '@uvm/display': fileURLToPath(new URL('./index.ts', import.meta.url)) });
+export const NATIVE_BINDINGS = Object.freeze([
+	{ source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'setBrightness',
+		id: 'uvm.display.brightness.set', version: 1, minimumVersion: 18,
+		parameters: ['number'], result: 'void', effect: 'display' },
+]);
+// These queries lower to scalar constants from the validated build configuration.
+// The compiler matches the trusted declarations, never application method names.
+export const STATIC_METHOD_BINDINGS = Object.freeze([
+	['getWidth', 'width'], ['getHeight', 'height'], ['getRotation', 'rotation'],
+].map(([member, field]) => ({
+	source: fileURLToPath(new URL('./types.ts', import.meta.url)), type: 'Display', member,
+	handleKind: 'display', parameters: [], result: 'number',
+	configuration: { collection: 'display', field },
+})));
 export const RESOURCE_BINDINGS = Object.freeze([
 	{
 		source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'createDisplay',
-		collection: 'display', singleton: true, handleKind: 'display', handle: {},
+		collection: 'display', singleton: true, handleKind: 'display', handle: {}, minimumVersion: 17, optionalOptions: true,
 		duplicateMessage: 'Only one application display is supported', configure: configureDisplay,
 	},
 ]);

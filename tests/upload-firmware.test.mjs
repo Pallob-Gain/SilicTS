@@ -70,6 +70,9 @@ test('upload requires an explicit serial device and bounded supported baud rate'
 test('upload preflight refuses wrong chips and undersized or unknown flash', () => {
 	assert.deepEqual(validateConnectedBoard('Chip is ESP32-S3 (QFN56)\nDetected flash size: 16MB\n'), { chip: 'esp32s3', flashMiB: 16 });
 	for (const output of ['Chip is ESP32-C3\nDetected flash size: 16MB', 'Chip is ESP32-S3\nDetected flash size: 4MB', 'Chip is ESP32-S3\nDetected flash size: Unknown']) assert.throws(() => validateConnectedBoard(output));
+	assert.throws(() => validateConnectedBoard('Chip is ESP32-S3\nDetected flash size: 8MB', 'hosyond-esp32s3-2.8cap'), /at least 16 MiB/);
+	assert.equal(validateConnectedBoard('Chip is ESP32-S3\nDetected flash size: 16MB', 'hosyond-esp32s3-2.8cap').flashMiB, 16);
+	assert.throws(() => validateConnectedBoard('Chip is ESP32-S3\nDetected flash size: 16MB', 'unknown'), /Unsupported firmware target/);
 });
 
 test('upload verifies individual flash segments and preserves unlisted NVS regions', async () => {
@@ -93,6 +96,12 @@ test('upload verifies individual flash segments and preserves unlisted NVS regio
 		assert.ok(args.includes('write_flash'));
 		assert.ok(!args.includes('erase_flash') && !args.includes('--erase-all') && !args.includes('0x9000'));
 		assert.ok(!args.includes(join(directory, 'firmware-merged.bin')));
+		manifest.target = 'hosyond-esp32s3-2.8cap'; manifest.flashSizeMiB = 16;
+		await writeFile(manifestFile, JSON.stringify(manifest));
+		assert.deepEqual((await prepareFlashSegments(directory)).map(segment => segment.offset), [0, 0x8000, 0x10000, 0x310000]);
+		manifest.flashSizeMiB = 8; await writeFile(manifestFile, JSON.stringify(manifest));
+		await assert.rejects(prepareFlashSegments(directory), /flash size disagrees/);
+		manifest.flashSizeMiB = 16; await writeFile(manifestFile, JSON.stringify(manifest));
 		await writeFile(join(directory, 'assets.bin'), Buffer.from([0, 0, 0, 0]));
 		await assert.rejects(prepareFlashSegments(directory), /differs from the verified merged image/);
 		manifest.flashFiles[3] = { offset: '0x9000', file: 'assets.bin' };

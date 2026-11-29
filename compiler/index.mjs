@@ -22,7 +22,7 @@ import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS } from '../sdk/catalog.mjs';
 
 const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
-const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4 };
+const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
 const styleKeys = new Set(['flex', 'flexDirection', 'alignItems', 'justifyContent',
 	'backgroundColor', 'color', 'fontSize', 'padding', 'gap', 'width', 'height',
 	'borderRadius', 'borderWidth', 'borderColor', 'fontWeight', 'textAlign']);
@@ -283,15 +283,16 @@ class Compiler {
 	}
 	widget(node, parent) {
 		node = unwrap(node);
-		if (!ts.isJsxElement(node) && !ts.isJsxSelfClosingElement(node)) this.fail(node, 'Expected a static View, Text, Button, Image or Progress element');
+		if (!ts.isJsxElement(node) && !ts.isJsxSelfClosingElement(node)) this.fail(node, 'Expected a static View, Text, Button, Image, Progress or Slider element');
 		const opening = ts.isJsxElement(node) ? node.openingElement : node;
 		const api = this.api(opening.tagName);
 		if ((!api || api.module !== '@uvm/ui' || !Object.hasOwn(widgetKinds, api.name)) && this.components?.expand(node, parent)) return;
 		if (!ts.isIdentifier(opening.tagName) || !api || api.module !== '@uvm/ui' || !Object.hasOwn(widgetKinds, api.name) || opening.typeArguments?.length)
-			this.fail(opening, 'Only imported View, Text, Button, Image and Progress widgets are supported');
+			this.fail(opening, 'Only imported View, Text, Button, Image, Progress and Slider widgets are supported');
 		const kind = widgetKinds[api.name];
 		if (kind === 3) this.requireImages(node);
 		if (kind === 4) this.requireRichWidgets(node);
+		if (kind === 5) { this.requireRichWidgets(node); this.minimumVersion = Math.max(this.minimumVersion, 18); }
 		if (this.widgets.length >= 4096) this.fail(node, 'At most 4096 widgets are supported');
 		const id = this.widgets.length;
 		const widget = { kind, parent, text: this.constant(''), style: this.constant('{}') };
@@ -314,7 +315,7 @@ class Compiler {
 			const value = unwrap(attribute.initializer.expression);
 			if (name === 'style') {
 				const style = this.style(value, kind);
-				if (kind === 3 || kind === 4) leafStyle = JSON.parse(style);
+				if (kind >= 3) leafStyle = JSON.parse(style);
 				else widget.style = this.constant(style, value);
 			} else if (kind === 3 && name === 'source') {
 				const source = this.staticValue(value);
@@ -322,18 +323,31 @@ class Compiler {
 				imageSource = source[assetBrand];
 			} else if (kind === 3 && name === 'fit') imageFit = this.staticValue(value);
 			else if (kind === 4 && name === 'variant') progressVariant = this.staticValue(value);
-			else if (kind === 4 && name === 'value') this.propertyBinding(value, id, 1);
+			else if ((kind === 4 || kind === 5) && name === 'value') this.propertyBinding(value, id, 1);
 			else if (kind === 0 && name === 'visible') {
 				if (parent === 65535) this.fail(attribute, 'The root View cannot have a visible property');
 				this.propertyBinding(value, id, 0);
 			}
-			else if (name === 'onClick' && kind === 2) {
-				if (!ts.isArrowFunction(value) || value.parameters.length || value.typeParameters?.length ||
+			else if ((name === 'onClick' && kind === 2) || (name === 'onChange' && kind === 5)) {
+				const arity = kind === 5 ? 1 : 0;
+				if (!ts.isArrowFunction(value) || value.parameters.length !== arity || value.typeParameters?.length ||
 					value.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword || !this.asyncLanguage))
-					this.fail(value, 'onClick requires an arrow function without parameters; async callbacks require a main.ts/tsx entry');
-				const fn = new FunctionCompiler(this, `click_${id}`, false);
+					this.fail(value, `${name} requires an arrow function with ${arity} parameter(s); async callbacks require a main.ts/tsx entry`);
+				const fn = new FunctionCompiler(this, `${kind === 5 ? 'change' : 'click'}_${id}`, false);
 				fn.async = value.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 				if (fn.async) this.asyncLanguage.use(fn, value);
+				if (arity) {
+					const parameter = value.parameters[0];
+					if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.questionToken || parameter.initializer || parameter.modifiers?.length)
+						this.fail(parameter, 'Slider onChange requires one simple numeric parameter');
+					fn.assertType(parameter, 'number');
+					const register = fn.register(parameter);
+					this.callables.push({ fn: fn.id, arity });
+					if (this.asyncLanguage.captured.has(this.checker.getSymbolAtLocation(parameter.name))) {
+						const cell = fn.register(parameter); fn.emit(OP.CELL, cell, register);
+						fn.bind(parameter.name, { register: cell, cell: true, mutable: true });
+					} else fn.bind(parameter.name, { register, mutable: true });
+				}
 				if (ts.isBlock(value.body)) fn.block(value.body);
 				else fn.expression(value.body);
 				fn.finish(); this.events.push({ widget: id, fn: fn.id });
@@ -356,13 +370,13 @@ class Compiler {
 			if (width > 1024 || height > 1024) this.fail(node, 'Inferred Image dimensions exceed 1024 pixels; specify both width and height');
 			widget.style = this.constant(JSON.stringify({ ...leafStyle, width, height }), node);
 			this.imageRefs.push({ widget: id, asset, fit: ['contain', 'cover', 'stretch'].indexOf(imageFit) });
-		} else if (kind === 4) {
-			if (!seen.has('value')) this.fail(node, 'Progress requires a numeric value');
+		} else if (kind === 4 || kind === 5) {
+			if (!seen.has('value')) this.fail(node, `${api.name} requires a numeric value`);
 			if (!['bar', 'ring'].includes(progressVariant)) this.fail(node, 'Progress variant must be bar or ring');
 			if (children.some(child => !(ts.isJsxText(child) && !jsxText(child.text)) && !(ts.isJsxExpression(child) && !child.expression)))
-				this.fail(node, 'Progress cannot contain children');
+				this.fail(node, `${api.name} cannot contain children`);
 			widget.style = this.constant(JSON.stringify({ width: progressVariant === 'bar' ? 160 : 96,
-				height: progressVariant === 'bar' ? 12 : 96, ...leafStyle }), node);
+				height: kind === 5 ? 24 : progressVariant === 'bar' ? 12 : 96, ...leafStyle }), node);
 			this.progress.push({ widget: id, variant: progressVariant === 'bar' ? 0 : 1 });
 		} else if (kind === 0) {
 			for (const child of children) {
@@ -399,7 +413,7 @@ class Compiler {
 				this.fail(property, 'Style supports literal properties only');
 			const key = property.name.text;
 			if (kind === 3 && !['width', 'height', 'backgroundColor'].includes(key)) this.fail(property, 'Image styles support only width, height and backgroundColor');
-			if (kind === 4 && !['width', 'height', 'color', 'backgroundColor'].includes(key)) this.fail(property, 'Progress styles support only width, height, color and backgroundColor');
+			if ((kind === 4 || kind === 5) && !['width', 'height', 'color', 'backgroundColor'].includes(key)) this.fail(property, `${kind === 5 ? 'Slider' : 'Progress'} styles support only width, height, color and backgroundColor`);
 			if (!styleKeys.has(key)) this.fail(property, `Unsupported style property ${key}`);
 			if (richStyleKeys.has(key)) {
 				this.requireRichWidgets(property);
@@ -411,9 +425,9 @@ class Compiler {
 			if (kind !== 0 && ['gap', 'flexDirection', 'alignItems', 'justifyContent'].includes(key))
 				this.fail(property, `${key} is only supported on View containers`);
 			if (Object.hasOwn(style, key)) this.fail(property, `Duplicate style property ${key}`);
-			const value = this.literal(property.initializer);
-			if ((kind === 3 || kind === 4) && ['width', 'height'].includes(key) && (!Number.isInteger(value) || value < 1 || value > 1024))
-				this.fail(property, `${kind === 3 ? 'Image' : 'Progress'} dimensions must be integer logical pixels from 1 to 1024`);
+			const value = this.staticValue ? this.staticValue(property.initializer) : this.literal(property.initializer);
+			if (kind >= 3 && ['width', 'height'].includes(key) && (!Number.isInteger(value) || value < 1 || value > 1024))
+				this.fail(property, `${['Image', 'Progress', 'Slider'][kind - 3]} dimensions must be integer logical pixels from 1 to 1024`);
 			if (['borderRadius', 'borderWidth'].includes(key) && (!Number.isInteger(value) || value < 0 || value > (key === 'borderRadius' ? 128 : 16)))
 				this.fail(property, `${key} must be an integer from 0 to ${key === 'borderRadius' ? 128 : 16}`);
 			if (key === 'fontWeight' && !['normal', 'bold'].includes(value)) this.fail(property, 'fontWeight supports normal or bold');
@@ -440,6 +454,7 @@ class BootstrapCompiler extends Compiler {
 	callbackGroups = new WeakMap();
 	startupLocals = new Set();
 	renderedComponent = null;
+	renderedTouch = false;
 	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = { sourceModules: SDK_MODULES, natives: NATIVE_BINDINGS }) {
 		super(sourceFile, checker, program);
 		this.imageAssets = new ImageAssets(assets);
@@ -512,6 +527,8 @@ class BootstrapCompiler extends Compiler {
 		}
 		if (Boolean(this.sdk.records.display) !== (this.widgets.length > 0))
 			this.fail(this.sourceFile, 'A created display must be used by render(Component, { display })');
+		if (this.sdk.records.touch && !this.renderedTouch)
+			this.fail(this.sourceFile, 'A created touch controller must be used by createDisplay({ ..., touch })');
 		for (let next = 0; next < this.callableQueue.length; next++) {
 			const { declaration, fn, captures = new Map(), compile } = this.callableQueue[next];
 			if (compile) { compile(fn); continue; }
@@ -703,6 +720,10 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticShape(node, seen = new Set()) {
 		node = unwrap(node);
+		if (this.configurationMethod(node)) return node.arguments.length === 0 && this.staticShape(unwrap(node.expression).expression, seen);
+		const resource = this.resourceCall(node);
+		if (resource) return node.arguments.length === 0 ? resource.optionalOptions === true :
+			node.arguments.length === 1 && this.staticShape(node.arguments[0], seen);
 		if (ts.isIdentifier(node)) {
 			const api = this.api(node), symbol = this.resolveSymbol(node);
 			if (this.graph.assetImports.has(this.checker.getSymbolAtLocation(node))) return true;
@@ -720,6 +741,12 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticValue(node) {
 		node = unwrap(node);
+		const prop = this.components?.prop(node);
+		if (prop?.kind === 'scalar') return prop.value;
+		const query = this.configurationMethod(node);
+		if (query) return this.configurationValue(query, node);
+		const resource = this.resourceCall(node);
+		if (resource) return this.createResource(resource, node);
 		if (ts.isIdentifier(node)) {
 			const image = this.graph.assetImports.get(this.checker.getSymbolAtLocation(node));
 			if (image) return { [assetBrand]: image };
@@ -773,19 +800,39 @@ class BootstrapCompiler extends Compiler {
 		return value;
 	}
 	openResource(binding, declaration, call) {
-		if (call.arguments.length !== 1 || call.typeArguments?.length) this.fail(call, 'Resource setup requires exactly one static options object');
-		const value = this.staticValue(call.arguments[0]);
+		this.handles.set(this.resolveSymbol(declaration.name), this.createResource(binding, call));
+	}
+	createResource(binding, call) {
+		// Static nested declarations use the same trusted registry and are opened
+		// once per source expression, including a later reference to their const.
+		this.staticResources ??= new WeakMap();
+		if (this.staticResources.has(call)) return this.staticResources.get(call);
+		const optional = binding.optionalOptions === true;
+		if ((call.arguments.length !== 1 && !(optional && call.arguments.length === 0)) || call.typeArguments?.length)
+			this.fail(call, optional ? 'Resource setup accepts at most one static options object' : 'Resource setup requires exactly one static options object');
+		const value = call.arguments.length ? this.staticValue(call.arguments[0]) : {};
 		let handle;
 		try { handle = this.sdk.open(binding, value); }
 		catch (error) { this.fail(call, error.message); }
 		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 1);
-		this.handles.set(this.resolveSymbol(declaration.name), handle);
+		this.staticResources.set(call, handle);
+		return handle;
 	}
 	render(call) {
 		if (this.renderedComponent) this.fail(call, 'Only one render call is supported');
 		if (call.arguments.length !== 2 || call.typeArguments?.length) this.fail(call, 'Use render(Component, { display })');
-		const options = this.object(this.staticValue(call.arguments[1]), call, ['display'], ['display']);
+		const options = this.object(this.staticValue(call.arguments[1]), call, ['display', 'touch'], ['display']);
 		if (!this.sdk.resource(options.display, 'display')) this.fail(call, 'render requires a previously created display handle');
+		const attachedTouch = this.sdk.record(options.display).touch !== undefined;
+		if (Object.hasOwn(options, 'touch')) {
+			if (attachedTouch) this.fail(call, 'Touch is already attached to display; omit render touch');
+			if (!this.sdk.resource(options.touch, 'touch')) this.fail(call, 'render touch requires a previously created touch controller handle');
+			this.renderedTouch = true;
+		}
+		if (attachedTouch) this.renderedTouch = true;
+		// Explicit input metadata distinguishes new display-only apps from legacy
+		// packages which enabled onboard touch implicitly with their panel.
+		this.minimumVersion = Math.max(this.minimumVersion, 17);
 		const component = unwrap(call.arguments[0]);
 		if (!ts.isIdentifier(component)) this.fail(component, 'render requires a named component reference');
 		const declaration = this.resolveSymbol(component)?.declarations?.find(ts.isFunctionDeclaration);
@@ -888,6 +935,28 @@ class BootstrapCompiler extends Compiler {
 			return fields.get(name);
 		});
 	}
+	configurationMethod(node) {
+		if (!ts.isCallExpression(node)) return;
+		const expression = unwrap(node.expression);
+		if (!ts.isPropertyAccessExpression(expression)) return;
+		const binding = this.sdk.methods.get(this.checker.getSymbolAtLocation(expression.name));
+		return binding?.configuration ? binding : undefined;
+	}
+	configurationValue(binding, node) {
+		const expression = unwrap(node.expression);
+		if (node.questionDotToken || expression.questionDotToken || node.typeArguments?.length || node.arguments.length)
+			this.fail(node, `${binding.member} requires no arguments, optional calls, or type arguments`);
+		const { resource } = this.staticReceiver(expression, binding);
+		let application;
+		try { application = validateHardwareConfig({ target: this.target, ...this.sdk.records }); }
+		catch (error) { this.fail(node, error.message); }
+		const collection = application[binding.configuration.collection];
+		const record = Array.isArray(collection) ? collection[resource.index] : collection;
+		const value = record?.[binding.configuration.field];
+		if (typeof value !== binding.result || (typeof value === 'number' && !Number.isFinite(value)))
+			this.fail(node, `Invalid resolved configuration value for ${binding.member}`);
+		return value;
+	}
 	staticMethodCall(fn, binding, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
 		const { resource } = this.staticReceiver(unwrap(node.expression), binding);
@@ -905,6 +974,8 @@ class BootstrapCompiler extends Compiler {
 	}
 	nativeCall(fn, node) {
 		const expression = unwrap(node.expression);
+		const query = this.configurationMethod(node);
+		if (query) return fn.loadConstant(this.configurationValue(query, node), node);
 		const classCall = this.classes?.call(fn,node);
 		if (classCall !== undefined) return classCall;
 		const collectionCall = this.collectionLanguage?.call(fn,node);

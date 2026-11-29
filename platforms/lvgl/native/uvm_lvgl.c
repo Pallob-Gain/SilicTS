@@ -134,7 +134,7 @@ static void colors(lv_obj_t *obj,uint32_t color,lv_style_selector_t part,int tex
     }
 }
 int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
-    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>5) return 0;
+    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>6) return 0;
     widget_slot *slot=&ctx->widgets[v->id];
     lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
     if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
@@ -147,8 +147,15 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
         if(v->kind==1 || v->kind==2 || v->kind==5) slot->child=lv_label_create(slot->obj);
         if(v->kind==3) slot->child=lv_image_create(slot->obj);
+        if(v->kind==6) slot->child=lv_slider_create(slot->obj);
         if(slot->child) { lv_obj_remove_style_all(slot->child); lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_SCROLLABLE); }
         if(v->kind==4) { lv_bar_set_range(slot->obj,0,10000); lv_obj_set_style_anim_duration(slot->obj,0,0); }
+        if(v->kind==6) {
+            lv_slider_set_range(slot->child,0,10000);
+            lv_obj_set_style_anim_duration(slot->child,0,0);
+            /* Input is delivered through verified VM commands, never LVGL callbacks. */
+            lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
+        }
         if(v->kind==5) {
             lv_arc_set_range(slot->obj,0,10000); lv_arc_set_bg_angles(slot->obj,0,360);
             lv_arc_set_rotation(slot->obj,270); lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
@@ -181,6 +188,26 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_set_style_arc_opa(obj,v->foreground>>24,LV_PART_INDICATOR);
         lv_obj_set_style_arc_rounded(obj,1,LV_PART_INDICATOR);
         lv_arc_set_value(obj,v->value);
+    }
+    if(v->kind==6) {
+        /* Keep the knob inside the logical hit rectangle, including endpoints. */
+        int32_t knob=v->height<v->width?v->height:v->width;
+        if(knob>20) knob=20;
+        int32_t inset=knob/2, track=v->width-2*inset;
+        if(track<1) track=1;
+        int32_t thickness=knob/3;
+        if(thickness<1) thickness=1;
+        if(thickness>track) thickness=track;
+        lv_obj_set_pos(slot->child,inset,(v->height-thickness)/2);
+        lv_obj_set_size(slot->child,track,thickness);
+        colors(slot->child,v->background,LV_PART_MAIN,0);
+        colors(slot->child,v->foreground,LV_PART_INDICATOR,0);
+        colors(slot->child,v->foreground,LV_PART_KNOB,0);
+        lv_obj_set_style_radius(slot->child,LV_RADIUS_CIRCLE,LV_PART_MAIN);
+        lv_obj_set_style_radius(slot->child,LV_RADIUS_CIRCLE,LV_PART_INDICATOR);
+        lv_obj_set_style_radius(slot->child,LV_RADIUS_CIRCLE,LV_PART_KNOB);
+        lv_obj_set_style_pad_all(slot->child,(knob-thickness)/2,LV_PART_KNOB);
+        lv_slider_set_value(slot->child,v->value,LV_ANIM_OFF);
     }
     if(v->kind==1 || v->kind==2 || v->kind==5) {
         const lv_font_t *face=font(ctx,v->kind==5?v->height*24/100:v->font_size,v->bold);

@@ -1,16 +1,22 @@
-# ESP32-S3 reference firmware
+# ESP32-S3 firmware
 
 SilicTS can build an ESP-IDF firmware image containing the portable Rust runtime,
 an LLVM-compiled application, actual LVGL rendering, and physical GPIO/UART/display
 drivers. The interpreter remains available with `--mode vm`. Both paths consume
 the same verified `.uvm` package and use the same runtime operation semantics.
 
-The implemented profile is `uvm-esp32s3-reference`, based on an
+The `uvm-esp32s3-reference` profile is based on an
 ESP32-S3-WROOM-1-N8R8 module with 8 MiB flash and 8 MiB octal PSRAM. It is example
 wiring, not a claim that a particular commercial board uses these pins. Firmware
 builds have been cross-compiled and linked on Windows; physical operation and
 performance require the chosen board and display. The build command never flashes
 a device or selects a serial port.
+
+The `hosyond-esp32s3-2.8cap` profile supports the supplied ES3C28P wiring with
+16 MiB flash, 8 MiB octal PSRAM, an ILI9341V panel, and FT6336G touch input.
+See the [Hosyond display example](../examples/hosyond-display/README.md) for its
+wiring and current driver limits. Firmware takes its board from the compiled
+package; an explicit firmware `--target` must match that package.
 
 ## Build
 
@@ -21,6 +27,90 @@ Python 3.10+, and the Windows C++ build tools must be available). Then:
 node tools/silicts.mjs build examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/reference.uvm
 node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --setup
 ```
+
+### Console destination
+
+Console routing is selected when **building firmware**, not when compiling the
+portable `.uvm` package or uploading it:
+
+```powershell
+node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --console usb
+```
+
+| Firmware option | Application console |
+| --- | --- |
+| `--console uart` (default) | UART0, TX GPIO43 / RX GPIO44, 115200 baud, 8N1 |
+| `--console usb` | Native USB Serial/JTAG CDC/ACM port |
+| `--console none` | No application console output or command input |
+
+Both current boards declare these UART settings. UART mode requires a compatible
+3.3 V USB-to-UART adapter or an onboard UART bridge, with a common ground.
+`console.log`, `console.error`, firmware logs, and console commands use the
+selected interface. UART0 and its pins are reserved while the UART console is
+selected; conflicting application or native-library resources fail the firmware
+build. USB here means the ESP32-S3 hardware Serial/JTAG interface, not TinyUSB.
+
+Older firmware always used USB: select `--console usb` to retain that behavior.
+Changing this setting requires rebuilding and uploading the complete firmware
+directory. `firmware.json` records the board, flash capacity, and selected console;
+verification compares them with the resolved ESP-IDF build configuration.
+The upload COM port and upload `--baud` are independent of console routing and
+UART console speed. Early ROM output and ROM flashing behavior are separate from
+the application console, including when `--console none` is selected.
+
+### Core debug level, CPU clock, and USB DFU
+
+These settings belong to the firmware build and apply to both LLVM AOT and
+`--mode vm`:
+
+```powershell
+node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --console uart --core-debug-level debug --cpu-frequency highest --usb-dfu-on-boot disable
+```
+
+| Option | Accepted values | Default |
+| --- | --- | --- |
+| `--core-debug-level` | `none`, `error`, `warn`, `info`, `debug`, `verbose` | `debug` |
+| `--cpu-frequency` | `highest`, `80`, `160`, `240` | `highest` |
+| `--usb-dfu-on-boot` | `enable`, `disable` | `disable` |
+
+The debug level selects native core/framework logging verbosity and its compiled
+maximum. Bootloader logging remains at its existing INFO level. Application
+`console.log` and `console.error` still use the selected
+console transport; choose `--console none` to disable application console output.
+CPU frequency is measured in MHz. `highest` resolves against the chip profile's
+supported frequencies, currently 240 MHz for both ESP32-S3 boards. Unsupported
+frequencies are rejected. This changes the configured startup CPU clock from
+ESP-IDF's earlier implicit 160 MHz default; it does not change the flash or PSRAM
+clock settings.
+
+`firmware.json` records the resolved settings under `buildOptions`, including the
+numeric CPU frequency and Boolean DFU selection. Verification compares these
+settings with the resolved build configuration. Changing any option requires a
+firmware rebuild and upload; changing an upload command's port or baud does not
+apply new build settings.
+
+With `--usb-dfu-on-boot enable`, the running firmware exposes a TinyUSB **DFU
+runtime interface** on the native USB connection. The application continues
+running until a host sends DFU DETACH, which requests a restart into the ESP32-S3
+ROM DFU downloader. This interface carries DFU control requests and does not
+provide a serial console. It does not write application flash itself, provide
+OTA slots, or force every boot directly into the ROM downloader.
+
+DFU and the native USB Serial/JTAG console share the internal USB PHY, so enabled
+DFU requires `--console uart` or `--console none`; combining it with `--console
+usb` is rejected. The initial implementation also rejects enabled DFU for builds
+using Arduino native libraries because their USB stack/callback ownership has
+not been integrated. DFU-disabled Arduino builds retain their existing behavior.
+
+The first enabled build needs `--setup` to cache the pinned TinyUSB
+`0.17.0~2` dependency; subsequent builds use the verified cache offline. The
+existing COM-port upload command remains the esptool uploader. A DFU host uses the
+USB DFU interface instead of a COM port, with an appropriate USB driver on
+Windows. Enabling this option does not modify eFuses or the partition layout.
+Build and host-test checks do not establish physical USB enumeration or the
+hardware transition into ROM DFU; those remain to be tested on a board.
+
+### Toolchain cache and generated files
 
 The first setup caches official toolchains and source trees below `.cache/esp/`
 and `.cache/llvm/esp/`. It does not install global toolchains or change the system
@@ -63,7 +153,8 @@ ESP-IDF/esptool process when hardware is ready. Applications using networking
 select the `network-4m` layout: a 4 MiB factory application partition and a
 3.9375 MiB resource partition starting at `0x410000`. Other applications retain
 `reference-3m`: 3 MiB for the application and 4.9375 MiB for resources starting at
-`0x310000`. Both fit the reference 8 MiB flash and leave NVS at its existing address.
+`0x310000`. Both fit within the first 8 MiB and leave NVS at its existing address.
+The Hosyond profile configures 16 MiB flash; these layouts leave its upper 8 MiB unused.
 The manifest records `flashLayout`; the uploader checks the matching partition
 table, application limit, and resource offsets. Older manifests remain compatible
 with the original layout. IDF rejects oversized applications and the packer rejects
@@ -124,7 +215,8 @@ for `out/firmware-device` on COM45. Use `upload:binary` to select another direct
 or port without duplicating the shortcut's options.
 
 Upload validates the linked firmware and each flash segment, checks that the
-selected device is an ESP32-S3 with at least 8 MiB flash, and writes the bootloader,
+selected device is an ESP32-S3 with the profile's required flash capacity
+(8 MiB reference, 16 MiB Hosyond), and writes the bootloader,
 partition table, application and optional external assets at their declared
 offsets. It preserves unlisted regions such as NVS rather than writing the padded
 merged image or erasing the entire flash. Esptool verifies each write and resets
@@ -139,16 +231,17 @@ not rebuild the project; ordinary builds still never flash a device.
 | LED output | GPIO7 |
 | Button input | GPIO6, with application-selected pull |
 | UART1 | TX17 / RX18, default example 115200 baud, 8N1 |
-| USB console | ESP32-S3 USB Serial/JTAG on GPIO19/20 |
+| Console | UART0 TX43/RX44 by default; `--console usb` uses native USB GPIO19/20 |
 
 The reference reserves boot strapping pins and octal PSRAM pins as declared in
 `hardware/boards/uvm-esp32s3-reference.ts`. USB console traffic is independent of
-application UART0/1/2. UART callbacks receive real RX bytes, and writes enter a
+application UART0/1/2 when USB is selected. UART console mode reserves UART0 instead.
+UART callbacks receive real RX bytes, and writes enter a
 bounded 64 KiB shared TX queue before draining into the physical transmitter.
 The runtime commits writes only after the callback and its reactive bindings
 complete successfully. GPIO reads and writes use ESP-IDF immediately.
 
-The ST7789 adapter uses ESP-IDF SPI DMA and synchronous LVGL flush consumption.
+The ST7789 and ILI9341 adapters use ESP-IDF SPI DMA and synchronous LVGL flush consumption.
 LVGL draws RGB565 strips of at most 32 rows; there is no full-screen framebuffer
 allocation. Displays using another controller or I2C must provide another
 physical adapter; the current firmware build rejects them. General application
@@ -157,10 +250,21 @@ bounded synchronous transactions. Bus creation remains static; source helpers
 can receive opaque bus handles. NACK/timeouts return a recoverable result;
 invalid capabilities and resource failures remain fatal. See the
 [bus libraries guide](bus-libraries-guide.md) for limits and the TMP102 example.
-Physical touch-controller drivers remain unsupported. Firmware compilation
-checks linking and configuration; it does not establish physical bus behavior.
+Display and touch drivers are declared independently: `createTouch({})` selects
+the board's touch controller, then `createDisplay({ width, height, rotation, touch })`
+attaches it to the display. Pass the display to `render(App, { display })`.
+Optional rotation is 0/90/180/270 clockwise degrees; dimensions are the final
+logical viewport, and touch coordinates follow its orientation. Hosyond selects its onboard
+FT6336G; the reference board produces an inactive touch handle because it has no
+default touch controller. Omitting the display's `touch` or selecting `driver: 'none'` leaves
+physical touch disabled in newly compiled packages. An explicit FT6336G declaration
+can use an application I2C bus. The physical adapter supports first-contact clicks
+at 240×320 or 320×240; other controllers, gestures, and multi-touch are not implemented.
+See [display and touch setup](display-touch-guide.md) for wiring and older-package
+compatibility. Firmware compilation checks linking and configuration; it does not
+establish physical bus behavior.
 
-Connect a terminal to the board's USB Serial/JTAG console. Application logs use
+Connect a terminal to the console selected during the firmware build. Application logs use
 `console.log` and `console.error` labels. Supported commands are:
 
 ```text
@@ -173,8 +277,8 @@ reboot
 ```
 
 `click` uses the widget ID shown by `snapshot`; `touch` performs hit testing at a
-logical display coordinate. This gives a test input path before a physical touch
-controller is chosen. `reset` remounts the application. An uncaught application
+logical display coordinate, providing a console input path independently of physical
+touch. `reset` remounts the application. An uncaught application
 throw or fatal VM trap prints its error and releases native objects, pins, UARTs,
 and the display; the console stays available for reset. Explicit application
 exceptions retain normal implemented `catch`/`finally` semantics. A fatal Rust or
@@ -182,7 +286,7 @@ ESP-IDF system failure follows the platform's panic/reset behavior.
 
 The combined example echoes application UART1 bytes, toggles its LED on each RX
 event, displays an image and counter, and includes a panic demonstration button.
-Use the USB console to click or hit-test the button and then reset the app.
+Use the selected console to click or hit-test the button and then reset the app.
 
 ## Resources and native libraries
 
@@ -224,11 +328,11 @@ reset, disposal, and normal runtime panic cleanup restore automatic idle-task
 monitoring. Hardware watchdog expiry invokes ESP-IDF panic independently of the
 VM, so application `finally` cleanup is not guaranteed on timeout.
 
-`scheduler.yield()` drains bounded pending UART output, polls bounded USB console
+`scheduler.yield()` drains bounded pending UART output, polls bounded selected-console
 input, and blocks for one FreeRTOS tick without feeding the application watchdog.
 Reset/dispose/reboot received during a yield cancel execution at a VM boundary;
 application callbacks and display/binding updates still complete serially. A
-non-yielding loop can prevent USB command processing until completion or a
+non-yielding loop can prevent console command processing until completion or a
 watchdog timeout. Boot/interrupt watchdog configuration remains separate.
 
 ```sh

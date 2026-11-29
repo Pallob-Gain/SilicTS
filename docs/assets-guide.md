@@ -85,7 +85,7 @@ export function App() {
 }
 ```
 
-Import that component from a bootstrap `main.ts`, create a display, and call `render(App, { display })` as in the [application guide](application-guide.md#display-application). A local component in a bootstrap `.tsx` entry works too. Legacy direct exported-`App` TSX builds do not support Image assets.
+Import that component from a bootstrap `main.ts`, attach an optional touch resource to `createDisplay({ width, height, touch })`, and call `render(App, { display })` as in the [application guide](application-guide.md#display-application). For display-only applications, omit the display's `touch`; see [display and touch setup](display-touch-guide.md). A local component in a bootstrap `.tsx` entry works too. Legacy direct exported-`App` TSX builds do not support Image assets.
 
 The PNG import is a typed, compile-time `ImageSource` handle; static const aliases are supported. It is not a filename string, a general runtime object, or a filesystem API. Image source and fit are static; changing them requires rebuilding the package. An Image has no children, click handler, or reactive binding. Use adjacent Text and Button widgets for labels and interactions.
 

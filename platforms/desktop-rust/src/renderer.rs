@@ -2,11 +2,61 @@
 // GTK owns the window and blits pixels; application widgets are drawn exclusively by LVGL.
 use gtk::cairo;
 use serde_json::Value;
-pub use uvm_lvgl::{DEFAULT_CACHE_BYTES, MAX_CACHE_BYTES, Point, Rect};
+pub use uvm_lvgl::{DEFAULT_CACHE_BYTES, InputEvent, MAX_CACHE_BYTES, Point, Rect};
 
 pub struct Renderer {
     scene: uvm_lvgl::Renderer,
     surface: Option<cairo::ImageSurface>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn brightness_dims_only_application_viewport_and_keeps_input() {
+        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+        renderer.sync(&json!({"widgets":[
+            {"id":0,"parent":null,"kind":"View","text":"","style":"{\"backgroundColor\":\"#ffffff\"}"},
+            {"id":1,"parent":0,"kind":"Button","text":"","style":"{\"width\":8,\"height\":8}","clickable":true}
+        ]})).unwrap();
+        let mut samples = Vec::new();
+        for brightness in [100.0, 50.0, 0.0] {
+            let mut target = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 20).unwrap();
+            let context = cairo::Context::new(&target).unwrap();
+            context.set_source_rgb(1.0, 0.0, 0.0);
+            context.paint().unwrap();
+            renderer
+                .paint(&context, [40.0, 20.0], 20, 20, true, brightness, |_| {
+                    panic!("no assets")
+                })
+                .unwrap();
+            assert_eq!(
+                renderer.hit_test(14.0, 4.0),
+                Some(1),
+                "A dark display must remain interactive"
+            );
+            drop(context);
+            let pixels = target.data().unwrap();
+            let at = |x: usize, y: usize| {
+                u32::from_ne_bytes(
+                    pixels[(y * 40 + x) * 4..(y * 40 + x + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            assert_eq!(
+                at(0, 10),
+                0xffff0000,
+                "Workspace outside display must not dim"
+            );
+            samples.push(at(25, 15) & 0xffffff);
+        }
+        assert_eq!(samples[0], 0xffffff);
+        assert!((0x7e7e7e..=0x818181).contains(&samples[1]));
+        assert_eq!(samples[2], 0);
+    }
 }
 impl std::ops::Deref for Renderer {
     type Target = uvm_lvgl::Renderer;
@@ -40,6 +90,7 @@ impl Renderer {
         width: u32,
         height: u32,
         enabled: bool,
+        brightness: f64,
         load: impl FnMut(usize) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
@@ -94,7 +145,20 @@ impl Renderer {
             context.scale(scale, scale);
             context.set_source_surface(&*surface, 0.0, 0.0)?;
             context.source().set_filter(cairo::Filter::Nearest);
-            context.paint()
+            context.paint()?;
+            // Model the panel backlight only inside the application viewport.
+            // Inspector controls and the surrounding workspace remain readable.
+            let brightness = if brightness.is_finite() {
+                brightness.clamp(0.0, 100.0)
+            } else {
+                100.0
+            };
+            if brightness < 100.0 {
+                context.set_source_rgba(0.0, 0.0, 0.0, 1.0 - brightness / 100.0);
+                context.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
+                context.fill()?;
+            }
+            Ok(())
         })();
         let restored = context.restore();
         result

@@ -1,0 +1,274 @@
+# Display rotation and touch setup
+
+LVGL applications attach optional touch input to their display. `render` receives
+the display, which owns the logical viewport and orientation used for hit testing.
+Drivers, wiring, dimensions, and rotation can come from the selected build target:
+
+```ts
+import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
+import { render } from '@silicts/ui';
+import { App } from './app';
+
+const touch = createTouch();
+const display = createDisplay({ touch });
+render(App, { display });
+```
+
+Build with `--target hosyond-esp32s3-2.8cap` to select the Hosyond board's 320×240,
+90-degree defaults. `createTouch()` is equivalent to `createTouch({})`.
+For a display without touch, `createDisplay()` is equivalent to `createDisplay({})`.
+This setup is static: omit options to use defaults, or pass one options object,
+and declare resources at module top level. There is currently one display,
+one touch resource, and one rendered root. Create the touch handle before the
+display, attach it with `touch`, then pass the display to `render`.
+The handle identifies a validated declaration; it does not probe a connected device.
+
+## Sharing the display between modules
+
+Keep the resource declarations in a module such as `display.ts` when both startup
+and the UI need the same display. Import that handle rather than creating a second
+display:
+
+```ts
+// display.ts
+import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
+
+export const touch = createTouch();
+export const display = createDisplay({ touch });
+```
+
+```ts
+// main.ts
+import { render } from '@silicts/ui';
+import { display } from './display';
+import { App } from './app';
+
+render(App, { display });
+```
+
+The display handle exposes read-only compiled metadata:
+
+| Method | Result |
+| --- | --- |
+| `display.getWidth()` | Final logical viewport width in pixels |
+| `display.getHeight()` | Final logical viewport height in pixels |
+| `display.getRotation()` | Clockwise application rotation: 0, 90, 180, or 270 degrees |
+
+The compiler resolves these calls after applying the selected board's defaults
+and explicit application overrides. They work on the direct static handle and
+through an imported alias, such as `import { display as panel } from './display'`
+followed by `panel.getWidth()`. They do not create mutable runtime display objects
+or query physical hardware. Changing the simulator window, preview size, or saved
+preview settings does not change the returned values; rebuilding for another
+configuration does.
+
+The getter calls can also supply static style values and calculations, for example
+`style={{ width: display.getWidth() - 40, height: display.getHeight() - 80 }}`.
+Scalar `const` aliases, arithmetic, comparisons, and conditional expressions can
+select layout values during compilation. The [Smart Hub example](smart-hub-guide.md)
+uses these expressions to adapt its cards to the compiled display size. Styles
+remain static; state changes and simulator window resizing do not recompute them.
+Runtime-dependent values and arbitrary helper calls are not valid static styles.
+
+The [display example](../examples/display/app.tsx) imports the shared handle to
+describe the compiled display and uses the selected target's chip identifier:
+
+```tsx
+import { View, Text } from '@silicts/ui';
+import { target } from '@silicts/target';
+import { display } from './display';
+
+export function App() {
+	return <View>
+		<Text>{target.chip}</Text>
+		<Text>{display.getWidth()} x {display.getHeight()} / {display.getRotation()} deg</Text>
+	</View>;
+}
+```
+
+## Rotation and dimensions
+
+`rotation` optionally selects `0`, `90`, `180`, or `270` degrees clockwise relative
+to the board's upright native orientation. Optional `width` and `height` are the **final
+logical viewport dimensions**, not dimensions that will be swapped again at runtime.
+For the Hosyond 240×320 panel, use:
+
+| Rotation | Width | Height |
+| --- | --- | --- |
+| `0` or `180` | `240` | `320` |
+| `90` or `270` | `320` | `240` |
+
+Application options override board defaults individually. Hosyond supplies
+`width: 320`, `height: 240`, and `rotation: 90`; it does not silently swap dimensions
+when one setting changes. To select portrait, override all three together:
+
+```ts
+const touch = createTouch();
+const display = createDisplay({ width: 240, height: 320, rotation: 0, touch });
+```
+
+When rotation is omitted, the build uses the matching display's board default. Without an explicit
+board rotation, TFT displays preserve the earlier dimension-based choice:
+portrait/square uses `0`, landscape uses `90`. Virtual displays and SSD1306 default
+to `0`; SSD1306 currently accepts only `0` or `180`.
+Invalid rotation/dimension combinations fail during
+compilation and package validation. Rotation is configured at build time; changing
+it at runtime is not implemented.
+
+The physical adapter maps raw touch positions into this same logical viewport.
+Application handlers and injected simulator/console coordinates always use logical
+display pixels. Do not manually rotate touch coordinates in application code.
+The FT6336G sensor reports its own native portrait coordinate frame. It shares
+the display's application rotation, but does **not** inherit LCD address-order
+mirror flags. Applying Hosyond's LCD `mirrorX` to touch would reflect the hit areas
+vertically at 90 degrees.
+The desktop simulator presents the logical viewport upright; it does not emulate
+the physical mounting of a panel or rotate its host controls.
+
+Panel mounting mirrors, RGB/BGR order, and color inversion belong to the board's
+display defaults. Mounting mirrors apply in native portrait coordinates before
+the application's rotation. They are separate from the application's `rotation`. Inverted
+colors cannot be repaired by changing rotation. The Hosyond defaults include a
+panel correction (`mirrorX: true`, RGB color order, color inversion enabled);
+the example's RGB bars and touch buttons still
+need verification on the actual board revision.
+
+A layout also needs to fit the viewport. Use a root such as
+`<View style={{ flex: 1, padding: 12 }}>` instead of fixing it to portrait dimensions
+when the display is landscape. Board selection and rotation do not rewrite layout
+styles or text labels.
+
+## Board defaults
+
+| Target | Display when `driver` is omitted | `createTouch()` |
+| --- | --- | --- |
+| `desktop` | Virtual display; 320×240 and 0 degrees by default | Virtual touch input |
+| `uvm-esp32s3-reference` | ST7789 with the reference SPI wiring | Inactive touch resource; this board has no default touch controller |
+| `hosyond-esp32s3-2.8cap` | ILI9341V with onboard SPI wiring and backlight; 320×240 and 90 degrees by default | FT6336G with onboard I2C wiring |
+
+Width/height may be omitted when the matching board display provides them; all
+resolved dimensions must fit the selected driver. Board geometry, rotation, and
+panel calibration apply only to that display's driver and wiring. A different
+driver or custom connection requires explicit dimensions and uses its own
+orientation settings, rather than borrowing the onboard panel's defaults.
+A physical target without a default display also requires an explicit supported
+driver and connection. Explicit driver choices remain supported, including the
+`virtual` desktop driver. Board selection does not resize or rewrite a layout.
+The [counter](../examples/counter/README.md) demonstrates explicit SPI2 wiring for
+an ST7789 display and I2C0 wiring for external FT6336G touch, at 320×240 and 90 degrees.
+Its touch reset/interrupt pins are GPIO15/GPIO16; the reference board's default
+touch remains inactive. The [Hosyond example](../examples/hosyond-display/main.ts)
+demonstrates board-default display/touch wiring and geometry at 320×240 and 90 degrees, and the
+[Smart Hub](../examples/smart-hub/main.ts) retains its 800×480 desktop layout.
+
+To disable physical touch explicitly, use:
+
+```ts
+const touch = createTouch({ driver: 'none' });
+const display = createDisplay({ touch });
+render(App, { display });
+```
+
+Omitting `touch`, including `createDisplay()` on a board with complete defaults, leaves physical touch
+disabled. Display creation alone no longer starts a touch controller. Disabled
+touch claims no pins or I2C controller, so the application can use those resources
+separately. `driver: 'virtual'` is desktop-only. Simulator mouse clicks and explicit
+console hit-test injection remain available even when physical touch is disabled.
+
+## Explicit wiring
+
+Display connections still accept the existing SPI/I2C bus handles. For example,
+`createDisplay({ driver: 'st7789', width: 320, height: 240, touch, connection: { bus,
+cs: 10, dc: 9, reset: 8 } })` selects explicit SPI wiring. See the
+[hardware guide](../hardware/README.md#application-configuration).
+
+An external FT6336G controller can use a declared I2C bus:
+
+```ts
+import { i2c } from '@silicts/hardware';
+import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
+
+const touchBus = i2c.open({
+	port: 'I2C1',
+	pins: { sda: 4, scl: 5 },
+});
+const touch = createTouch({
+	driver: 'ft6336g',
+	connection: { bus: touchBus, address: 0x38, reset: 6, interrupt: 7 },
+});
+const display = createDisplay({ width: 320, height: 240, rotation: 90, touch });
+```
+
+This wiring example uses available reference-board pins; adapt it to the selected
+board and actual device. The I2C address defaults to `0x38` and currently must remain
+`0x38`; bus frequency must not exceed 400 kHz. Reset and interrupt pins are optional.
+Conflicting GPIO, bus, console, display, touch, or native-library
+claims fail validation. An explicitly declared I2C bus can be shared with ordinary
+I2C transfers; touch owns its device and optional reset/interrupt pins, while the
+bus owns SDA/SCL and the controller. Touch setup cannot silently borrow an unrelated
+GPIO or change another peripheral's configuration.
+
+The physical FT6336G adapter supports 240×320 portrait or 320×240 landscape
+display geometry. It polls on the runtime owner task and tracks the first contact.
+Buttons activate once per press; movement drives Slider controls. Multi-touch
+and application gesture APIs are not implemented. Setup failure releases resources; read failures follow the platform
+failure/cleanup path. Reset and disposal release the touch driver independently
+of the display's panel and backlight cleanup. Physical alignment and electrical
+behavior still require testing on the chosen board.
+
+## Brightness slider
+
+The Hosyond example includes a controlled horizontal slider:
+
+```tsx
+import { Slider, state } from '@silicts/ui';
+import { setBrightness } from '@silicts/display';
+
+// Inside App:
+const brightness = state(100);
+// In its returned layout:
+<Slider value={brightness.value} onChange={value => {
+	setBrightness(value);
+	brightness.value = value;
+}} />
+```
+
+Values range from 0 to 100. A tap or drag emits an integer percentage; the handler
+updates state to retain that value. The slider accepts static `width`, `height`,
+`color`, and `backgroundColor` styles; its default size is 160×24 logical pixels.
+It has no configurable min/max/step or vertical mode yet.
+
+`setBrightness` controls the single mounted display. Hosyond uses its GPIO45
+backlight with 5 kHz, 12-bit PWM for intermediate levels. The platform allocates
+a free LEDC channel/timer pair when first needed; it reports exhausted resources
+instead of changing application PWM settings. Other physical displays need a
+backlight implementation before this API can control them. The simulator dims
+the application preview and keeps host controls visible.
+
+At zero, the backlight is off but touch remains active. Reset restores 100%.
+The Hosyond example's slider uses the full 0–100 range, so use the simulator reset
+or device reset if you need to recover a dark screen. These are PWM duty values,
+not a calibrated measurement of perceived brightness.
+
+## Packages and compatibility
+
+New bootstrap GUI builds use at least [UVM17](spec/package-v17.md), with explicit display
+orientation and the UVM16 touch descriptor. Both the interpreter and LLVM firmware
+consume the same configuration. Older packages remain readable with their original
+orientation behavior; pre-UVM16 Hosyond packages retain implicit onboard touch.
+Rebuild a package to apply the new board calibration and rotation settings.
+Slider and `setBrightness` select [UVM18](spec/package-v18.md); rebuild the runtime
+or firmware host when adopting these features.
+
+Move the touch handle from the render options into the display options. The older
+`render(App, { display, touch })` spelling remains a deprecated source compatibility
+form. Do not specify touch in both locations; the compiler rejects ambiguous
+attachment. A created touch handle must be attached to the rendered display.
+Touch remains a separate SDK controller resource even though its display owns
+the coordinate mapping.
+
+This API configures retained LVGL device interfaces. HTML server rendering uses
+the separate [`@silicts/ssr` API](ssr-guide.md).

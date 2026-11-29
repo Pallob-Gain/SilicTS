@@ -27,7 +27,7 @@
 
 		"typecheck": "tsc --project tsconfig.json",
 		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test --test-concurrency=2 tests/*.test.mjs",
-		"test:gui": "npm run build:counter && npm run silicts:run -- out/counter.uvm --smoke-test && npm run silicts:run -- out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && npm run silicts:run -- out/headless.uvm --gui --smoke-test && npm run build:peripherals && npm run silicts:run -- out/peripherals.uvm --smoke-test && npm run build:serial && npm run silicts:run -- out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && npm run silicts:run -- out/exceptions.uvm --smoke-test && npm run build:assets && npm run silicts:run -- out/assets.uvm --smoke-test && npm run build:smart-hub && npm run silicts:run -- out/smart-hub.uvm --smoke-test && npm run build:modules && npm run silicts:run -- out/modules.uvm --smoke-test",
+		"test:gui": "npm run build:counter && npm run silicts:run -- out/counter.uvm --smoke-test && npm run silicts:run -- out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && npm run silicts:run -- out/headless.uvm --gui --smoke-test && npm run build:peripherals && npm run silicts:run -- out/peripherals.uvm --smoke-test && npm run build:serial && npm run silicts:run -- out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && npm run silicts:run -- out/exceptions.uvm --smoke-test && npm run build:assets && npm run silicts:run -- out/assets.uvm --smoke-test && npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --smoke-test && npm run build:modules && npm run silicts:run -- out/modules.uvm --smoke-test",
 
 		"build:aot": "npm run silicts:build -- examples/aot/main.ts -o out/aot.uvm && npm run silicts:aot -- out/aot.uvm --emit-ir out/aot.ll",
 		"test:aot": "node --test tests/aot.test.mjs",
@@ -47,7 +47,7 @@
 		"upload:classes": "npm run upload:binary -- --directory out/classes-device --port COM45",
 
 		"build:counter": "npm run silicts:build -- examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm",
-		"sim": "npm run silicts:run -- out/counter.uvm",
+		"sim:counter": "npm run silicts:run -- out/counter.uvm",
 
 		"build:desktop": "npm run silicts:build -- examples/desktop/main.ts --target desktop -o out/desktop.uvm",
 
@@ -83,8 +83,10 @@
 
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
-		"build:smart-hub": "npm run silicts:build -- examples/smart-hub/main.ts --target desktop --assets external -o out/smart-hub.uvm",
-		"sim:smart-hub": "npm run build:smart-hub && npm run silicts:run -- out/smart-hub.uvm",
+		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm",
+		"build:smart-hub": "npm run build:smart-hub:package && npm run silicts:firmware -- out/smart-hub.uvm -o out/smart-hub-device",
+		"sim:smart-hub": "npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --gui",
+		"upload:smart-hub": "npm run upload:binary -- --directory out/smart-hub-device --port COM46",
 
 		"build:collections:package": "npm run silicts:build -- examples/collections/main.ts --target uvm-esp32s3-reference -o out/collections.uvm",
 		"build:collections": "npm run build:collections:package && npm run silicts:firmware -- out/collections.uvm -o out/collections-device",
@@ -95,6 +97,11 @@
 		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device",
 		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",
 		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45",
+
+		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm",
+		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb --core-debug-level info",
+		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
+		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 
 		"build:wifi-server:package": "npm run silicts:build -- examples/wifi-server/main.ts --target uvm-esp32s3-reference --public-dir examples/wifi-server/public --assets external -o out/wifi-server.uvm",
 		"build:wifi-server": "npm run build:wifi-server:package && npm run silicts:firmware -- out/wifi-server.uvm -o out/wifi-server-device",

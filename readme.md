@@ -6,7 +6,7 @@ A TypeScript/TSX platform for embedded applications, with native compilation and
 
 Applications can start from `main.ts` or `index.ts`, import local TypeScript/TSX modules, call ordinary named helpers, and opt into a display. The GPIO SDK includes executable TypeScript functions that compile into the same package. Hardware and display modules own their static setup definitions, and UART bindings describe native methods and callbacks. Build-time targets validate declared buses, GPIOs, and UARTs. The Rust desktop host executes startup, helpers, and callbacks, simulates GPIO input/output, and exchanges UART bytes through desktop transports, including applications with no UI.
 
-The long-term design is in [docs/vision.md](docs/vision.md). Reference firmware implements GPIO and edge callbacks, ADC, LEDC/PWM, MCPWM, PCNT, RMT, UART, and an SPI ST7789 display. The [GPIO workbench guide](docs/gpios-guide.md) describes the supported peripheral subset. Measurements on a chosen board, physical touch, and production deployment remain future work.
+The long-term design is in [docs/vision.md](docs/vision.md). Reference firmware implements GPIO and edge callbacks, ADC, LEDC/PWM, MCPWM, PCNT, RMT, UART, and an SPI ST7789 display. The Hosyond profile adds an ILI9341 display and FT6336G single-contact touch. The [GPIO workbench guide](docs/gpios-guide.md) describes the supported peripheral subset. Electrical validation, measurements on a chosen board, and production deployment remain separate work.
 
 For a richer interface, try the [Smart Hub showcase](docs/smart-hub-guide.md): five retained screens with warm rounded cards, bundled artwork, charging progress, home controls, energy summaries, and climate settings. The counter below remains the smallest starting example.
 
@@ -55,11 +55,11 @@ npm run sim
 
 On Windows PowerShell, use `npm.cmd` in place of `npm` if the system execution policy blocks `npm.ps1`. No execution-policy change is needed.
 
-Open this repository folder in VS Code. The root `tsconfig.json` includes SDK source and declarations for global `console.log`/`console.error`, `@silicts/core`, `@silicts/ui`, `@silicts/display`, `@silicts/hardware`, and `@silicts/target`, plus the examples and hardware descriptions. Its path mappings resolve `@silicts/hardware` and `@silicts/display` to local SDK source modules. Run `npm run typecheck` to check the same project from the command line. These APIs do not need separate npm installations. Compiling also checks the supported language subset.
+Open this repository folder in VS Code. The root `tsconfig.json` includes SDK source and declarations for global `console.log`/`console.error`, `@silicts/core`, `@silicts/ui`, `@silicts/display`, `@silicts/touch`, `@silicts/hardware`, and `@silicts/target`, plus the examples and hardware descriptions. Its path mappings resolve hardware, display, and touch imports to local SDK source modules. Run `npm run typecheck` to check the same project from the command line. These APIs do not need separate npm installations. Compiling also checks the supported language subset.
 
 The simulator opens a native window. Increase, Decrease, and Reset invoke bytecode handlers in the Rust process. The two dependent text widgets update without rebuilding the widget tree. The Runtime, GPIO, Wiring, and Serial inspector tabs show execution state, simulated pin levels, compiled wiring, and UART connections. Application logs appear in the always-visible **Console** pane at the bottom; drag its divider to resize it. The counter records `Counter application started` there on startup. The simulator's reset control remounts the entire application. Close the window to release its in-process VM and serial workers.
 
-The counter builds for the custom `uvm-esp32s3-reference` profile and declares a 320x240 ST7789 display connected to SPI2. Its simulator uses those compiled defaults and displays the fixed build target. Display controls let you explicitly preview another size; Apply resizes the display and Rotate swaps dimensions. Changing the preview preserves application state and widgets. Legacy UVM1 packages retain the selectable preview-only hardware controls.
+The counter builds for `uvm-esp32s3-reference` and demonstrates explicit custom display wiring: its entry opens SPI2 using target pin aliases, selects the ST7789 driver, and connects a 320×240 display. The [Hosyond example](examples/hosyond-display/README.md) demonstrates board-default display and touch setup. The simulator uses the counter's compiled configuration and displays the fixed build target. Display controls let you explicitly preview another size; Apply resizes the display and Rotate swaps dimensions. Changing the preview preserves application state and widgets. Legacy UVM1 packages retain the selectable preview-only hardware controls.
 
 Display presets include 240×240, 320×240, 480×320, 480×480, 800×480, and 1024×600. Custom dimensions range from 1 to 4096 per axis. Hardware profiles identify declared resources; the desktop host simulates GPIO levels but does not emulate CPU, memory, electrical peripherals, or device timing. The RGB565 buffer estimate is `width × height × 2` bytes for one full buffer, not total application memory.
 
@@ -68,6 +68,36 @@ The device rectangle keeps the selected logical resolution inside the larger pre
 Use **Save preview** to store explicit preview overrides next to the package as `NAME.simulator.json`; **Package preview** restores the compiled dimensions for the session. CLI dimensions take precedence over compatible saved overrides, which take precedence over package dimensions. Legacy settings do not silently replace new package defaults. GUI smoke tests ignore saved settings and do not write them.
 
 The `run` command builds the Rust simulator with Cargo automatically. Select a prebuilt GUI with `UVM_SIMULATOR` or `--simulator PATH`. `UVM_RUNTIME`/`--runtime PATH` select the command-line runtime for inspection and headless execution; interactive GUI execution uses the linked VM library.
+
+## Display and touch
+
+Create a touch controller and attach it to the display in the application entry:
+
+```ts
+import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
+import { render } from '@silicts/ui';
+import { App } from './app';
+
+const touch = createTouch({});
+const display = createDisplay({ width: 320, height: 240, rotation: 90, touch });
+render(App, { display });
+```
+
+The build target supplies default drivers and wiring. Desktop uses virtual devices;
+the reference board uses ST7789 and an inactive touch handle; Hosyond uses ILI9341
+and FT6336G. Explicit driver and bus configuration remain available. Use
+`createTouch({ driver: 'none' })`, or omit `touch` from `createDisplay`, to disable physical
+touch in new packages. Simulator mouse/console input still works.
+
+Optional `rotation` selects 0, 90, 180, or 270 clockwise degrees; touch coordinates
+follow automatically. Width/height describe the final logical viewport. Panel
+mounting and color settings come from board defaults. New bootstrap GUI builds
+use UVM17 for orientation and touch; Slider and `setBrightness` select UVM18. Older packages
+retain their original behavior. The physical FT6336G driver supplies single-contact
+button and slider input at 240×320 or 320×240; gestures and multi-touch remain unsupported. See the
+[display and touch guide](docs/display-touch-guide.md) for explicit wiring,
+compatibility, and the [Hosyond example](examples/hosyond-display/README.md).
 
 ## Compile to native code with LLVM
 
@@ -119,6 +149,30 @@ npm.cmd run build:gpios
 
 The output directory contains `firmware.elf`, `firmware.bin`, the bootloader and partition table, `firmware-merged.bin`, and an upload manifest. These commands build firmware without flashing a device. GTK is required for the desktop simulator, not for this firmware-only build. Other hosts or existing custom installations can select tools using the `UVM_ESP_*` paths described in the [firmware guide](docs/firmware-guide.md) and [setup script](tools/setup-esp.mjs).
 
+Select the application console when building firmware with `--console uart|usb|none`:
+
+| Option | Logs and interactive console commands |
+| --- | --- |
+| `uart` (default) | UART0, TX GPIO43 / RX GPIO44, 115200 baud, 8N1 |
+| `usb` | Native USB Serial/JTAG, matching the earlier USB-console behavior |
+| `none` | Application console disabled; UART0 is available to the application |
+
+For example, retain the earlier native USB console with `node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device --console usb`. UART mode reserves UART0 and GPIO43/44; conflicting application or native-library declarations are rejected. USB and none modes release those UART resources. The selected mode applies to both AOT and VM firmware and is recorded in the build manifest. Changing it requires rebuilding and uploading the firmware; upload port selection does not change the console route.
+
+Additional firmware options apply to both execution modes:
+
+| Option | Values and default |
+| --- | --- |
+| `--core-debug-level` | `none`, `error`, `warn`, `info`, **`debug`**, `verbose`; controls native core logging |
+| `--cpu-frequency` | **`highest`**, `80`, `160`, `240`; `highest` selects 240 MHz on the current ESP32-S3 boards |
+| `--usb-dfu-on-boot` | `enable`, **`disable`**; enables the USB DFU runtime interface when requested |
+
+```powershell
+node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device --console uart --core-debug-level debug --cpu-frequency highest --usb-dfu-on-boot disable
+```
+
+DFU enablement lets a host request a restart into the ESP32-S3 ROM DFU downloader. It requires `--console uart` or `--console none` and currently excludes Arduino-library builds. Its USB interface is separate from a serial COM console; the existing COM uploader continues using esptool. Rebuild and upload to change these settings. See [firmware options and DFU behavior](docs/firmware-guide.md#core-debug-level-cpu-clock-and-usb-dfu) for dependency setup, limits, and validation status.
+
 ## Build reference firmware and bind native libraries
 
 ```sh
@@ -128,7 +182,7 @@ node tools/silicts.mjs build examples/tft-espi/main.ts --target uvm-esp32s3-refe
 node tools/silicts.mjs firmware out/tft-espi.uvm -o out/tft-firmware --setup
 ```
 
-The firmware command creates an ESP-IDF ELF, application binary and merged flash image. LLVM AOT is the default; `--mode vm` builds the interpreter variant. `--setup` provisions the pinned toolchain under the repository cache on Windows x64, without global installation. It never flashes a device. The reference profile assumes an ESP32-S3 module with 8 MiB flash and 8 MiB octal PSRAM; the [firmware guide](platforms/esp32s3/README.md) documents wiring, USB console commands and build limitations. Physical timing, wiring and display orientation still need validation on a chosen board.
+The firmware command creates an ESP-IDF ELF, application binary and merged flash image. LLVM AOT is the default; `--mode vm` builds the interpreter variant. `--setup` provisions the pinned toolchain under the repository cache on Windows x64, without global installation. It never flashes a device. The board is inferred from the compiled package; an explicit firmware `--target` must match it. The reference profile uses 8 MiB flash and 8 MiB octal PSRAM; `hosyond-esp32s3-2.8cap` uses 16 MiB flash and 8 MiB octal PSRAM. The [firmware guide](platforms/esp32s3/README.md) documents wiring, console commands and build limitations. Physical timing, wiring and display orientation still need validation on a chosen board.
 
 To upload the configured project build, run `npm run upload:firmware` (currently `out/firmware-device` on COM45). To select another build or port, use `npm run upload:binary -- --directory out/firmware-device --port COM45`. `--directory` (or `--dir`) accepts relative or absolute paths; quote paths containing spaces. Omitting it uses `out/firmware-device`. Keep the whole generated build directory for validation, rather than copying only `firmware.bin`. Upload verifies and flashes the bootloader, partition table, application and external assets. Add `--dry-run` to inspect the upload without opening the port. Building alone never flashes hardware.
 
@@ -254,7 +308,7 @@ cargo test --workspace
 
 ## Implemented language boundary
 
-UVM2 supports a `.ts` or `.tsx` entry with static named SDK/local imports, literal hardware configuration, top-level resource setup, scalar startup computation, bounded loops, logging, and GPIO reads/writes. UVM3 adds UART byte reads/writes and readable callbacks. UVM4 supports explicit throw/catch/finally, restricted Error values, and error-level logging; finally lowers to its existing instructions and handlers. UVM5 adds PNG default imports and static Image widgets. UVM6 adds retained View visibility, numeric Progress ring/bar widgets, and static border/font styling. UVM7 adds `serial.onData(buffer => { ... })` and immutable byte buffers with length, indexing, UTF-8/hex conversion, and direct writes. UVM8 adds external image manifests; native file loading and image caching are lazy for both storage modes. UVM9 adds ordinary helper calls, opaque GPIO handle values, and versioned native binding imports. `render(Component, { display })` explicitly selects one imported or local component. A `.tsx` entry can keep its component and GPIO handles in the same file, as the peripheral example does. The component supports scalar state, a static View/Text/Button/Image/Progress tree, typed property bindings, and event handlers. Supported scalar operations include numeric arithmetic, comparisons, boolean conditions, and state assignments. Event handlers capture state cells by stable IDs. Unsupported syntax is diagnosed at compilation.
+UVM2 supports a `.ts` or `.tsx` entry with static named SDK/local imports, literal hardware configuration, top-level resource setup, scalar startup computation, bounded loops, logging, and GPIO reads/writes. UVM3 adds UART byte reads/writes and readable callbacks. UVM4 supports explicit throw/catch/finally, restricted Error values, and error-level logging; finally lowers to its existing instructions and handlers. UVM5 adds PNG default imports and static Image widgets. UVM6 adds retained View visibility, numeric Progress ring/bar widgets, and static border/font styling. UVM7 adds `serial.onData(buffer => { ... })` and immutable byte buffers with length, indexing, UTF-8/hex conversion, and direct writes. UVM8 adds external image manifests; native file loading and image caching are lazy for both storage modes. UVM9 adds ordinary helper calls, opaque GPIO handle values, and versioned native binding imports. `render(Component, { display })` selects one imported or local component and a display with optional attached touch input. A `.tsx` entry can keep its component and GPIO handles in the same file, as the peripheral example does. The component supports scalar state, a static View/Text/Button/Image/Progress tree, typed property bindings, and event handlers. Supported scalar operations include numeric arithmetic, comparisons, boolean conditions, and state assignments. Event handlers capture state cells by stable IDs. Unsupported syntax is diagnosed at compilation.
 
 This is a restricted TypeScript/TSX language. Source modules support named/default imports and exports, namespace member access, dependency-ordered initialization, generic/overloaded functions, default/optional/rest parameters, and supported destructuring. Only reachable helpers enter the package. Calls accept supported scalars, objects/arrays, class instances, closures, Promises, Error values, binary memory, and opaque native handles. Limits are 32 argument/capture slots including receivers and 32 active frames including generated helpers. Pure scalar helpers can run in bindings; mutable collection access, indirect calls, hardware access, logging, state writes, and exception effects cannot. SDK resource setup and native bindings remain module-owned. See the [library guide](docs/libraries-guide.md) for the exact supported APIs and compatibility limits.
 
@@ -262,7 +316,7 @@ Classic `for`/`while` loops support unlabelled `break` and `continue`, including
 
 Async functions, Promise executors, closures, timers, and Date use the shared scheduler; UVM13 adds Promise chaining and array combinators. See the [async guide](docs/async-guide.md). Named child components with state/static scalar props expand at compile time; dynamic widget trees remain unsupported. UVM11 adds fixed ArrayBuffers, nine numeric typed arrays, DataView, and mutable Buffer operations. UVM12 adds GPIO edge callbacks, ADC1, LEDC/PWM, MCPWM, PCNT, and RMT TX. SPI/I2C libraries can perform bounded transfers through existing handles. Hardware resource setup and callback registration remain entry-level operations; handle conditions do not detect physical availability. UVM13 adds distinct undefined, bounded objects/arrays, classes, accessors, private slots, modern decorators, and core string/Math/JSON operations. Reference counting reclaims acyclic values; unreachable cycles remain charged until reset/disposal. Import cycles, dynamic imports, general Node/browser APIs, full reflection, Error subclasses, and non-scalar reactive state remain unsupported. See the [feature tracker](docs/feature-status.md) for the maintained list.
 
-Legacy direct TSX compilation with an exported `App` component still emits UVM1 and accepts no build target, image assets, exception features, UVM6 UI features, or UVM9 helpers. Bootstrap entries select the required package version, including [UVM13](docs/spec/package-v13.md) for new value/call/Promise features. Older package versions remain loadable with their previous semantics. The entry filename need not literally be `main.ts`. For a co-located TSX entry, use a local component such as `PeripheralDemo` to avoid the legacy entry pattern. The [UVM6 contract](docs/spec/package-v6.md) defines typed updates and hidden-input behavior; [UVM7](docs/spec/package-v7.md) defines data-event buffers. Legacy `onReadable`/`read()` remain supported for older applications.
+Legacy direct TSX compilation with an exported `App` component still emits UVM1 and accepts no build target, image assets, exception features, UVM6 UI features, or UVM9 helpers. New bootstrap GUI entries select at least [UVM17](docs/spec/package-v17.md) for display orientation and explicit touch configuration, or [UVM18](docs/spec/package-v18.md) when using Slider or display brightness; headless entries select the version required by their features, including [UVM13](docs/spec/package-v13.md) for value/call/Promise features. Older package versions remain loadable with their previous semantics. The entry filename need not literally be `main.ts`. For a co-located TSX entry, use a local component such as `PeripheralDemo` to avoid the legacy entry pattern. The [UVM6 contract](docs/spec/package-v6.md) defines typed updates and hidden-input behavior; [UVM7](docs/spec/package-v7.md) defines data-event buffers. Legacy `onReadable`/`read()` remain supported for older applications.
 
 Signals use live values. Components mount once; binding functions record state reads and replace their dependencies on reevaluation. Event writes are batched before dependent bindings run. This is not React's state snapshot model.
 
@@ -289,7 +343,7 @@ main.ts + imports + target -> TypeScript frontend -> startup instructions + reso
 | `hardware/chips/` | Static TypeScript chip capabilities |
 | `hardware/boards/` | Custom target profiles, pin aliases, reservations, and default wiring |
 | `tools/` | Build/run CLI |
-| `examples/counter/` | Configured SPI display application with imported TSX UI |
+| `examples/counter/` | Explicit custom SPI display wiring with imported TSX UI and optional touch |
 | `examples/headless/` | Display-free GPIO and logging application |
 | `examples/desktop/` | Virtual display application independent of physical wiring |
 | `examples/peripherals/` | Interactive GPIO sampling, output updates, logs, and wiring inspection |
@@ -299,7 +353,7 @@ main.ts + imports + target -> TypeScript frontend -> startup instructions + reso
 | `examples/serial/` | Display-free UART buffer echo with `onData` and native desktop connections |
 | `examples/exceptions/` | Caught errors, visible uncaught panic, and application reset |
 | `examples/assets/` | PNG imports, bundled Image widgets, fit modes, and retained image rendering |
-| `examples/smart-hub/` | Five-screen 800×480 dashboard with retained navigation, progress, and simulated home controls |
+| `examples/smart-hub/` | Five-screen dashboard with display-derived layouts, retained navigation, progress, and simulated home controls |
 | `tests/` | Compiler, package, integration, and simulator checks |
 | `docs/spec/` | Authoritative prototype binary/protocol contract |
 | `docs/decisions/` | Implementation decisions and remaining work |
@@ -317,4 +371,4 @@ The shared Rust/LVGL renderer supports the documented layout/style vocabulary in
 
 The full original Moddable checkout is preserved in [reference/moddable](reference/moddable), with its original notices and instructions. [reference/UPSTREAM.md](reference/UPSTREAM.md) records the exact baseline commit. SilicTS starts with a fresh Git history; the inherited history was archived separately before migration. The `upstream` remote remains available locally for reference.
 
-A license has not yet been selected for new SilicTS code. Existing notices in inherited code continue to identify their original licenses; the new prototype does not copy XS implementation code.
+A license has not yet been selected for new SilicTS code. Existing notices in inherited code continue to identify their original licenses; the new prototype does not copy XS implem
