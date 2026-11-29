@@ -221,6 +221,13 @@ use a shared lock across both cores. Firmware configuration requires
 `CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND=y`, including builds without application
 threads. See Espressif's [PSRAM atomic limitation](https://docs.espressif.com/projects/rust/book/application-development/alloc.html#psram).
 
+The generated ESP-IDF project also applies a narrow compatibility fix to its
+pthread thread-local cleanup. Values without destructors remain available until
+deferred cleanup callbacks finish, allowing Rust to release each thread's handle
+and parking resources. The builder copies the pinned IDF source into the build
+directory, preserves its notices, and rejects an unexpected upstream cleanup
+implementation for review. The cached toolchain source is left unchanged.
+
 This is a conservative allocation, not an exact minimum derived from TypeScript
 locals. Arbitrary native recursion, dynamic stack allocation, and unanalysed
 library callbacks cannot be assigned a proven bound from application source

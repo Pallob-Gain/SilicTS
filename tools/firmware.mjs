@@ -18,6 +18,7 @@ import { firmwareFeatures, firmwareComponents } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
+import { preparePthreadCompatibility } from './firmware-pthread.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -133,7 +134,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	await writeFile(join(project,'partitions.csv'),firmwareStoragePartitionCsv(await readFile(join(root,network?'platforms/esp32s3/partitions-network.csv':'platforms/esp32s3/partitions.csv'),'utf8'),storage));
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
-	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n`);
+	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
+	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n${pthreadCompatibility}`);
 	const lvgl=join(root,'.cache/vendor/lvgl');
 	const sources=[...component.sources.map(file=>join(root,'platforms/esp32s3/main',file)),...native.sources];
 	if(gui)sources.push(join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')));
