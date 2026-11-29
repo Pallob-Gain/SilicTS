@@ -32,6 +32,16 @@ test('network firmware replaces conflicting memory settings while preserving the
 		'CONFIG_OTHER=7\n\n# CONFIG_FEATURE is not set\n');
 });
 
+test('WebSocket overlay admits HTTP upgrades without enabling TLS or affecting plain HTTP defaults',async()=>{
+	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
+	const websocket=await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8');
+	assert.doesNotMatch(base,/^CONFIG_HTTPD_WS_SUPPORT=y$/m);
+	const merged=mergeFirmwareSdkconfig(base+'\n# CONFIG_HTTPD_WS_SUPPORT is not set\n',websocket);
+	assert.match(merged,/^CONFIG_HTTPD_WS_SUPPORT=y$/m);
+	assert.doesNotMatch(merged,/# CONFIG_HTTPD_WS_SUPPORT is not set/);
+	assert.doesNotMatch(websocket,/^CONFIG_(?:MBEDTLS|ESP_HTTPS)/m);
+});
+
 test('firmware packs image and raw web resources into one verified aligned flash manifest',async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','firmware-resources-'));
 	try {

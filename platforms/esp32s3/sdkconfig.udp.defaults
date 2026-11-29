@@ -1,0 +1,5 @@
+# SilicTS bounded UDP datagrams may exceed one Wi-Fi/IP packet.
+# Retain the SDK's 4096-byte payload limit and cap native fragment storage.
+CONFIG_LWIP_IP4_FRAG=y
+CONFIG_LWIP_IP4_REASSEMBLY=y
+CONFIG_LWIP_IP_REASS_MAX_PBUFS=10

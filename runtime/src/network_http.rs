@@ -141,8 +141,14 @@ pub(super) enum Scalar {
 /// Native options are deliberately flat and small. Parsing never allocates VM
 /// objects, evaluates code, or accepts arbitrary recursive configuration.
 pub(super) fn parse_object(text: &str) -> Result<BTreeMap<String, Scalar>, String> {
-    if text.len() > MAX_HEADERS {
-        return Err("Native options exceed 4096 bytes".into());
+    parse_object_with_limit(text, MAX_HEADERS)
+}
+pub(super) fn parse_object_with_limit(
+    text: &str,
+    limit: usize,
+) -> Result<BTreeMap<String, Scalar>, String> {
+    if text.len() > limit {
+        return Err(format!("Native options exceed {limit} bytes"));
     }
     struct Parser<'a> {
         bytes: &'a [u8],

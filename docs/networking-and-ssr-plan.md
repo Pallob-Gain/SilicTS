@@ -30,19 +30,19 @@ Dynamic JSX expressions execute for each request. The browser receives rendered 
 | M2: HTTP | Bounded request parsing, streamed responses, routing/middleware, JSON/forms, timeout/error cleanup | Fragmentation/framing, concurrent requests, disconnects, errors, and reset tests |
 | M3: rendering/resources | Marked JSX/TSX, synchronous components, escaped HTML, lazy lists, bounded writers, embedded/external raw files | Interpreter/actual LLVM comparisons, resource integrity and bounded reads |
 | M4: example | ESP32 dashboard, GPIO form control, JSON status, CSS/image routes, build/run/upload commands | Desktop HTTP integration and ESP32 firmware compilation/linking; physical tests remain separate |
-| M5: planned networking extensions | WebSockets, TLS, and UDP | Not implemented; queued for upcoming networking work |
+| M5: networking extensions | WebSocket server upgrades, verified TLS streams, HTTPS/WSS, and bounded IPv4 UDP | Real local protocol peers, certificate/error/lifecycle tests, firmware linkage and separate device probes; see [protocol guide](network-protocols-guide.md) |
 
-The [feature tracker](feature-status.md) separates partial subsets and future APIs. HTTP clients, HTTPS/TLS, UDP, IPv6, authentication/session middleware, general DNS APIs, hydration, and React/Express compatibility remain outside this milestone.
+The [feature tracker](feature-status.md) separates partial subsets and future APIs. HTTP/WebSocket clients, IPv6, authentication/session middleware, general DNS APIs, hydration, and React/Express compatibility remain outside this milestone.
 
 ## Next networking work
 
-The following work is agreed for the networking roadmap. All three features remain unimplemented; detailed APIs and implementation order will be designed before development.
+The following bounded APIs implement the next networking milestone. Their current contracts and exclusions are documented in the [protocol guide](network-protocols-guide.md).
 
-- [ ] **WebSockets:** HTTP upgrades, bounded messages/frames, connection events, ping/pong, and clean shutdown for live browser/device updates.
-- [ ] **TLS:** Encrypted connections, certificate configuration and validation, and integration with HTTPS and secure WebSockets.
-- [ ] **UDP:** Datagram sockets with send/receive operations, peer addresses, bounded buffers, timeouts/cancellation, and close/reset cleanup.
+- [x] **WebSockets:** Server HTTP upgrades, bounded text/binary messages, fragmentation, ping/pong, and close. No client API or compression extensions.
+- [x] **TLS:** Verified streams with explicit CA/name/time checks, server certificate/key configuration, and HTTPS/WSS integration. No mutual client-certificate authentication or automatic time synchronization.
+- [x] **UDP:** IPv4 unicast send/receive, peer addresses, bounded buffers, truncation reporting, timeouts/cancellation, and close/reset cleanup. No multicast or IPv6.
 
-These additions should use the existing async native bridge and support desktop testing and ESP32 firmware. The public real-thread SDK remains a separate design.
+These additions use the existing async native bridge and support desktop testing and ESP32 firmware. The public real-thread SDK remains a separate design.
 
 ## Boundaries
 
@@ -66,6 +66,7 @@ A later explicit thread milestone needs its own ownership and work model: worker
 - [Desktop native socket/HTTP implementation](../runtime/src/network_host.rs)
 - [ESP32 networking adapter](../platforms/esp32s3/main/uvm_network.c)
 - [Compiled networking SDK tests](../tests/network.test.mjs) and [actual LLVM comparisons](../tests/network-aot.test.mjs)
+- [UDP/TLS/HTTPS integration](../tests/network-transports.test.mjs) and [WebSocket/WSS protocol tests](../tests/websocket.test.mjs), including interpreter and LLVM execution
 - [Streaming HTML tests](../tests/ssr.test.mjs) and [actual LLVM rendering](../tests/ssr-aot.test.mjs)
 - [Complete dashboard tests](../tests/wifi-server.test.mjs)
 - [Native async ownership contract](native-async-guide.md) and [UVM15 package contract](spec/package-v15.md)

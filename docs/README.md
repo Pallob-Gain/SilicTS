@@ -2,7 +2,7 @@
 
 For a current checklist of implemented, partial, and missing features, see the [feature implementation tracker](feature-status.md). It separates TypeScript/JavaScript support from platform capabilities and records restrictions, evidence, and how to update each status.
 
-SilicTS compiles a restricted TypeScript/TSX application into a verified `.uvm` package for a Rust desktop interpreter or LLVM native execution. Display support is optional; LVGL images use embedded/external pixels and a bounded image cache. Target profiles and physical GPIO/UART/peripherals are separate from desktop simulation. Application networking now supplies Wi-Fi, TCP, HTTP routing, request-time HTML JSX rendering, and raw resource streaming; see the [networking guide](networking-guide.md). Desktop uses real sockets and explicitly simulated Wi-Fi. UART COM/PTY transports remain independent. Explicit throws, supported rejections, catch/finally, and bounded panic/reset behavior retain their existing policies. ESP32-S3 firmware links against ESP-IDF; physical board validation and embedded performance measurements remain separate.
+SilicTS compiles a restricted TypeScript/TSX application into a verified `.uvm` package for a Rust desktop interpreter or LLVM native execution. Display support is optional; LVGL images use embedded/external pixels and a bounded image cache. Target profiles and physical GPIO/UART/peripherals are separate from desktop simulation. Application networking supplies Wi-Fi, TCP, HTTP routing, request-time HTML JSX rendering, and raw resource streaming, plus bounded UDP, verified TLS streams, HTTPS and WebSocket servers; see the [networking guide](networking-guide.md) and [protocol guide](network-protocols-guide.md). Desktop uses real sockets and explicitly simulated Wi-Fi. UART COM/PTY transports remain independent. Explicit throws, supported rejections, catch/finally, and bounded panic/reset behavior retain their existing policies. ESP32-S3 firmware links against ESP-IDF; physical board validation and embedded performance measurements remain separate.
 
 ## Build and use applications
 
@@ -56,8 +56,9 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
+| [WebSockets, UDP and TLS](network-protocols-guide.md) | Bounded WebSocket servers, IPv4 datagrams, verified TLS streams, HTTPS/WSS, certificate/time setup and network measurements |
 | [Server-side HTML rendering](ssr-guide.md) | Marked JSX/TSX, request data, escaped streaming HTML, components, lazy lists, and raw resource integration |
-| [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M4 scope, later WebSockets, and the separate application-thread design |
+| [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M5 scope, remaining protocol extensions, and the separate application-thread design |
 | [UVM17 display orientation](spec/package-v17.md) | Rotation, panel calibration, logical geometry, display-owned touch attachment, and older-package compatibility |
 | [UVM18 sliders and brightness](spec/package-v18.md) | Numeric slider callbacks, pointer dragging, display backlight control, and simulator brightness |
 | [UVM16 display and touch](spec/package-v16.md) | Explicit touch metadata, independent resource ownership, and compatibility with implicit touch in older packages |

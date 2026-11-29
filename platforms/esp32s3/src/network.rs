@@ -138,7 +138,8 @@ impl Network {
         }
         for _ in 0..16 {
             let (mut token, mut kind, mut number, mut length) = (0, 0, 0.0, 0);
-            let mut bytes = [0u8; 4096];
+            // UDP adds an eight-byte peer/truncation envelope to a bounded datagram.
+            let mut bytes = [0u8; 4104];
             let status = unsafe {
                 uvm_network_next(
                     &mut token,
@@ -175,7 +176,7 @@ impl Network {
                     let handle = NativeHandle {
                         kind: value["kind"]
                             .as_u64()
-                            .filter(|v| (1..=4).contains(v))
+                            .filter(|v| (1..=8).contains(v))
                             .ok_or("Invalid network handle kind")?
                             as u8,
                         id: value["id"]

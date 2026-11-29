@@ -5,6 +5,7 @@ import type { GpioOutput } from '@silicts/hardware';
 import type { InterfaceInfo } from '@silicts/net';
 import { timer } from '@silicts/system';
 import { App } from './app.jsx';
+import { statusChannel } from './live';
 
 function controlRoutes(app: WebApp, led: GpioOutput): void {
 	app.post('/api/led', async (request, response) => {
@@ -56,5 +57,6 @@ export function createDashboard(led: GpioOutput, network: InterfaceInfo, board: 
 		await response.json({ led: led.read(), uptimeUs: timer.getMicroseconds(), requests, address: network.address, simulated: network.simulated });
 	});
 	controlRoutes(app, led);
+	statusChannel(app, led, network, () => requests);
 	return app;
 }

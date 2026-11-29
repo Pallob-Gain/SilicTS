@@ -42,7 +42,37 @@ await render(App, props, writer);         // includes <!doctype html>
 await renderFragment(Card, props, writer); // no doctype
 ```
 
-A writer implements `write(chunk: string): Promise<void>`. The renderer awaits each write, allowing network capacity to govern output. It does not construct a virtual DOM or concatenate the whole page. Individual renderer chunks contain at most 256 UTF-16 code units, preserving surrogate pairs, and at most 1 KiB UTF-8. HTTP responses coalesce these small chunks in a buffer capped at 4 KiB, awaiting network progress when full and flushing on end; explicit `response.flush()` is also available. Static markup remains compiled constants; raw CSS/images use the packaged resource store.
+A writer implements `write(chunk: string): Promise<void>`. The renderer awaits transport writes, allowing network capacity to govern output. It does not construct a virtual DOM or concatenate the whole page. Individual renderer chunks contain at most 256 UTF-16 code units, preserving surrogate pairs, and at most 1 KiB UTF-8. HTTP responses coalesce these small chunks in a buffer capped at 4 KiB, awaiting network progress when full and flushing on end; explicit `response.flush()` is also available. Static markup remains compiled constants; raw CSS/images use the packaged resource store.
+
+Writers may also implement `tryWrite(chunk: string): boolean`. Returning true means
+the **complete chunk** was accepted synchronously into bounded storage; returning
+false must consume **none** of it. The renderer calls and awaits ordinary `write`
+when this optional method is absent or returns false. A rejected or pending write
+prevents later output from overtaking it. Keep `tryWrite` synchronous, bounded, and
+free of pending transport operations; it must never start a background write and
+return true as a substitute for backpressure. The normal `write` API remains
+Promise-based.
+
+HTTP `Response` implements this fast path after its headers have started and while
+no other response write is pending. It writes UTF-8 directly into the existing
+4 KiB buffer, avoiding a temporary Buffer and an already-settled Promise for each
+small chunk. Full buffers and the existing 50 ms flush deadline fall back to the
+awaited path. `end()` still flushes the remaining bytes. The compiler skips unnecessary awaits
+only for synchronously accepted chunks; escaping, URL checks, props snapshots,
+and plain custom writers retain their existing contracts.
+
+HTTP `Response` opts into SSR coalescing through its `coalesce: true` writer hint.
+`render()` and `renderFragment()` check this hint once and combine adjacent small
+tokens before calling that writer. Custom writers keep their existing direct
+path unless they explicitly set `coalesce: true`. The coalescer keeps at most 256 UTF-16 code units (at most
+768 UTF-8 bytes) in one pending string, then forward a bounded chunk. This avoids
+entering the HTTP writer separately for every short text value or attribute.
+The pending string flushes when the next token exceeds the capacity, when the
+next write observes the 50 ms deadline, or when the template completes. A slow
+downstream write is awaited before producing further output. This does not add
+a whole-page allocation or cache, and direct `write()`, `child()`, and
+`attribute()` calls retain their writer behavior. A producer paused without
+issuing another write does not create a background flush timer.
 
 Short dynamic values that need no escaping go directly to the writer. Escaping processes bounded Unicode spans rather than individual UTF-16 units; each temporary escape window is bounded, and its expanded output still uses the same writer limits. Output remains sequential and waits for backpressure before advancing.
 
@@ -80,3 +110,70 @@ This is the only supported script form: an empty body, literal `src`, and enable
 Render modules are data-only: synchronous named components, const data, supported scalar helpers, nested components, and `each`. Hardware/network access, mutation, and unbounded loops belong in request handlers. This restriction keeps rendering predictable and prevents hidden I/O in a component helper.
 
 The [networking guide](networking-guide.md) describes server APIs and the [Wi-Fi example README](../examples/wifi-server/README.md) provides runnable build commands. Interpreter and actual LLVM tests cover escaping, nesting, whitespace, props snapshots, backpressure, reset, and total HTML output larger than 64 KiB.
+
+## Measuring the producer
+
+With the host LLVM toolchain and release runtime already built, run:
+
+```powershell
+node tools/benchmark-ssr.mjs out/ssr-benchmark
+```
+
+This compiles the dashboard JSX at LLVM O2, renders into a bounded sink, discards
+two warmup samples, and records ten render times plus their median in
+`out/ssr-benchmark/results.json`. It also records the package size, output length,
+and chunk count. Run the same command into separate directories before and after
+a change. The benchmark excludes HTTP, radio, and flash access and does not
+predict ESP32 request latency. More generated fast-path instructions can increase
+the package size while reducing Promise scheduling and temporary allocations;
+evaluate both fields when comparing builds. Hardware measurements should include
+initial HTML, a small JSON route, and static resources to separate rendering from
+transport costs.
+
+The runtime also reuses its retained-storage total across operations that cannot
+grow the managed heap, within one synchronous invocation. Calls and potentially
+mutating operations invalidate that total; quota failures recheck the exact
+current heap before rejecting. Active register strings and allocation checks
+remain bounded as before. This reduces repeated scans of unrelated SDK objects
+when rendering in an application with networking libraries loaded.
+
+### ESP32-S3 measurements
+
+On the connected Hosyond ESP32-S3 board at 240 MHz, sequential requests to the
+same combined networking diagnostic application produced these medians (three
+samples per route). The dashboard HTML was approximately 2.3 KiB; the CSS was
+3,614 bytes. Timings include request handling and transmission to the host.
+
+| Implementation | JSON status | SSR HTML | Static CSS |
+| --- | ---: | ---: | ---: |
+| Initial combined application | 964.9 ms | 18,038.3 ms | 1,172.8 ms |
+| Invocation-local retained-storage cache | 741.8 ms | 12,021.7 ms | 865.0 ms |
+| Cache plus HTTP writer coalescing | 739.6 ms | 8,775.0 ms | 857.8 ms |
+
+HTML response time improved by about 51%, but **8.8 seconds is still slow**;
+this does not establish production-ready rendering performance. The retained
+runtime services and HTTP writer remain optimization targets. A pure counting
+sink on the same combined firmware improved from about 2.27 seconds to
+0.99 seconds with accounting caching. Coalescing adds overhead to such a trivial
+sink, so it is an opt-in writer capability enabled by HTTP `Response` rather
+than a default for every renderer.
+
+This diagnostic firmware includes HTTP/HTTPS, WebSockets/WSS, UDP, a TLS echo
+listener, and the public test certificate fixtures. Its live SDK objects,
+listeners, and TLS memory differ from a normal Wi-Fi dashboard or the standalone
+host counting-sink benchmark. Compare like-for-like builds and routes; do not
+attribute that difference to transport alone. Device measurements are recorded
+under `out/web-combined-device-timing.json`,
+`out/web-combined-device-cache-timing.json`, and the corresponding diagnostic
+logs in the development checkout; generated benchmark artifacts are not
+committed.
+
+The final normal Wi-Fi dashboard was also measured separately on the same board:
+JSON status **457.0 ms**, SSR HTML **4,951.5 ms**, and static CSS **526.8 ms**
+(three-sample medians, `out/web-dashboard-final-timing.json`). That firmware
+selects only Wi-Fi, HTTP, and WebSocket support; it omits GUI, UDP, TLS listeners,
+and certificate fixtures. Its smaller live SDK and protocol state means these
+figures are **not** a direct before/after comparison with the 18-second combined
+diagnostic baseline. Initial HTML still takes about five seconds; subsequent
+dashboard updates use the WebSocket channel or HTTP API fallback without
+rendering the whole page again.

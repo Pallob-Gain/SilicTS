@@ -64,6 +64,8 @@ export class Request {
 	}
 }
 export class Response {
+	/** Batch small SSR tokens before entering the bounded HTTP writer. */
+	readonly coalesce = true;
 	private code = 200;
 	private headers: Fields = Object.create(null);
 	private started = false;
@@ -75,6 +77,20 @@ export class Response {
 	constructor(private handle: NativeHandle, private method: string) {}
 	get headersSent(): boolean { return this.started; }
 	get finished(): boolean { return this.ended; }
+	/** Native protocol adapters transfer ownership before any HTTP response bytes. */
+	async upgradeTransport(upgrader: (request: NativeHandle) => Promise<NativeHandle>, release: (handle: NativeHandle) => Promise<void>): Promise<NativeHandle> {
+		if (this.started || this.ended || this.writing) throw new Error('Protocol upgrade requires an untouched HTTP response');
+		this.writing = true;
+		try {
+			const handle = await upgrader(this.handle);
+			if (this.ended) {
+				try { await release(handle); } catch (_) {}
+				throw new Error('HTTP response was closed during protocol upgrade');
+			}
+			this.started = true; this.ended = true; this.buffer = null; this.buffered = 0;
+			return handle;
+		} finally { this.writing = false; }
+	}
 	status(code: number): this {
 		if (this.started) throw new Error('HTTP headers have already been sent');
 		if (!Number.isFinite(code) || code % 1 !== 0 || code < 200 || code > 599) throw new Error('HTTP status must be 200..599');
@@ -101,6 +117,17 @@ export class Response {
 			await native.httpRespondStart(this.handle, this.code, json);
 			this.started = true;
 		}
+	}
+	/** SSR fast path: accept a complete string only when no transport work is due. */
+	tryWrite(chunk: string): boolean {
+		if (!this.started || this.ended || this.writing) return false;
+		if (this.method === 'HEAD' || this.code === 204 || this.code === 205 || this.code === 304) return true;
+		const length = Buffer.byteLength(chunk, 'utf8');
+		if (this.buffered + length >= 4096 || timer.getMicroseconds() - this.flushedAt >= 50000) return false;
+		if (this.buffer === null) this.buffer = Buffer.alloc(4096);
+		this.buffer.write(chunk, this.buffered, length, 'utf8');
+		this.buffered += length;
+		return true;
 	}
 	async write(chunk: string | Buffer): Promise<void> {
 		if (this.ended) throw new Error('HTTP response is finished');

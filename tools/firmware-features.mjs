@@ -3,7 +3,7 @@
 export function firmwareFeatures(description) {
 	const required = new Set();
 	for (const binding of description.nativeImports ?? []) {
-		const match = /^silicts\.(wifi|net|tcp|http)\./.exec(binding.name);
+		const match = /^silicts\.(wifi|net|tcp|http|udp|tls|ws)\./.exec(binding.name);
 		if (match) required.add(match[1]);
 	}
 	return {
@@ -29,7 +29,9 @@ export function validateFirmwareFeatures(features, description) {
 // the builder, including direct display libraries that do not need LVGL.
 export function firmwareComponents(features, { arduino = false, usbDfu = false } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
-	const requires = ['driver', 'esp_adc', 'esp_driver_i2c', 'esp_driver_ledc', 'esp_driver_mcpwm', 'esp_driver_pcnt', 'esp_driver_rmt', 'esp_partition', 'esp_timer', 'pthread', 'vfs'];
+	// Both supported boards require PSRAM even for headless applications. Without
+	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
+	const requires = ['driver', 'esp_adc', 'esp_driver_i2c', 'esp_driver_ledc', 'esp_driver_mcpwm', 'esp_driver_pcnt', 'esp_driver_rmt', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
 	const defines = [];
 	const cargoFeatures = [];
 	if (features.gui) {
@@ -41,6 +43,15 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false }
 	if (features.network) {
 		sources.push('uvm_network.c', 'uvm_network_http.c', 'uvm_network_request.c');
 		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip', 'json');
+	}
+	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
+	if (features.networkApis?.includes('tls')) {
+		requires.push('esp-tls', 'esp_https_server', 'mbedtls');
+		defines.push('UVM_WITH_TLS');
+	}
+	if (features.networkApis?.includes('ws')) {
+		requires.push('mbedtls');
+		defines.push('UVM_WITH_WEBSOCKET');
 	}
 	if (arduino) {
 		sources.push('arduino_init.cpp');

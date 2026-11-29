@@ -12,7 +12,8 @@ import { app, heading, expected, props } from './ssr-fixtures.mjs';
 async function oracle(component = app) {
 	const directory = await mkdtemp(join(tmpdir(), 'silicts-ssr-'));
 	const sources = {
-		'ssr.mjs': 'let snapshotParses = 0; export function snapshotParseCalls() { return snapshotParses; }\n' + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace('@silicts/buffer', 'node:buffer').replace('JSON.parse(encoded)', '(snapshotParses++, JSON.parse(encoded))'),
+		'ssr.mjs': 'let snapshotParses = 0; export function snapshotParseCalls() { return snapshotParses; }\n' + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace('@silicts/buffer', 'node:buffer').replace('@silicts/system', './system.mjs').replace('JSON.parse(encoded)', '(snapshotParses++, JSON.parse(encoded))'),
+		'system.mjs': "import { performance } from 'node:perf_hooks'; export const timer = { getMicroseconds: () => performance.now() * 1000 };",
 		'app.mjs': lowerHtmlSource(component, 'app.jsx', name => name.endsWith('heading.jsx') ? heading : undefined).replaceAll('@silicts/ssr', './ssr.mjs').replace("'./heading'", "'./heading.mjs'"),
 		'heading.mjs': lowerHtmlSource(heading, 'heading.jsx', () => undefined).replaceAll('@silicts/ssr', './ssr.mjs'),
 	};
@@ -25,6 +26,33 @@ test('SSR Node oracle preserves escaping, fragments, components, lists, and exac
 	await render(App, props, { write: async text => { chunks.push(text); } });
 	assert.equal(chunks.join(''), expected);
 	assert.ok(chunks.every(text => Buffer.byteLength(text) <= 1024));
+});
+
+test('SSR fast writers preserve receiver, ordering, backpressure and rejection', async () => {
+	const { render, App } = await oracle(), chunks = [];
+	let active = false, attempts = 0, fallback = 0;
+	const writer = {
+		marker: true,
+		tryWrite(text) {
+			assert.equal(this.marker, true);
+			assert.equal(active, false, 'buffer writes must wait for the pending transport');
+			assert.ok(text.length <= 256);
+			if (++attempts % 3 === 1) return false;
+			chunks.push(text); return true;
+		},
+		async write(text) {
+			assert.equal(active, false);
+			active = true; fallback++;
+			await new Promise(resolve => setImmediate(resolve));
+			chunks.push(text); active = false;
+		},
+	};
+	await render(App, props, writer);
+	assert.equal(chunks.join(''), expected);
+	assert.ok(attempts > 0 && fallback > 1);
+	await assert.rejects(render(App, props, {write: async () => {}, tryWrite: () => { throw new Error('buffer failed'); }}), /buffer failed/);
+	await assert.rejects(render(App, props, {tryWrite: () => false, write: async () => { throw new Error('transport failed'); }}), /transport failed/);
+	await assert.rejects(render(App, {...props, url:'javascript:bad'}, {write: async () => {}, tryWrite: () => true}), /SSR URL/);
 });
 
 test('SSR snapshot preflight preserves value/depth/UTF-8 limits before native parsing', async () => {

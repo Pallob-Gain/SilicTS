@@ -33,6 +33,7 @@
 		"test:aot": "node --test tests/aot.test.mjs",
 		"bench:aot": "node tools/benchmark-aot.mjs",
 		"probe:aot": "node tools/aot-probe.mjs",
+		"bench:web": "node tools/benchmark-web.mjs",
 
 		"build:assets": "npm run silicts:build -- examples/assets/main.tsx --target desktop  -o out/assets.uvm",
 
@@ -113,7 +114,15 @@
 		"build:wifi-server:desktop": "npm run silicts:build -- examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm",
 		"sim:wifi-server": "npm run build:wifi-server:desktop && npm run silicts:run -- out/wifi-server-desktop.uvm --headless",
 		"upload:wifi-server": "npm run upload:binary -- --directory out/wifi-server-device --port COM45",
-		"test:network": "cargo build -p uvm-runtime && cargo test -p uvm-runtime network && node --test --test-concurrency=2 tests/network*.test.mjs tests/ssr*.test.mjs tests/resources*.test.mjs tests/sdk_resources.test.mjs tests/wifi-server*.test.mjs"
+		"build:wifi-server:hosyond:package": "npm run silicts:build -- examples/wifi-server/main.ts --target hosyond-esp32s3-2.8cap --public-dir examples/wifi-server/public --assets external -o out/wifi-server-hosyond.uvm",
+		"build:wifi-server:hosyond": "npm run build:wifi-server:hosyond:package && npm run silicts:firmware -- out/wifi-server-hosyond.uvm -o out/wifi-server-hosyond-device --console usb",
+		"upload:wifi-server:hosyond": "npm run upload:binary -- --directory out/wifi-server-hosyond-device --port COM46",
+
+		"build:udp:package": "npm run silicts:build -- examples/udp/main.ts --target hosyond-esp32s3-2.8cap -o out/udp.uvm",
+		"build:udp": "npm run build:udp:package && npm run silicts:firmware -- out/udp.uvm -o out/udp-device --console usb",
+		"sim:udp": "npm run silicts:build -- examples/udp/main.ts --target desktop -o out/udp-desktop.uvm && npm run silicts:run -- out/udp-desktop.uvm --headless",
+		"upload:udp": "npm run upload:binary -- --directory out/udp-device --port COM46",
+		"test:network": "cargo build -p uvm-runtime && cargo test -p uvm-runtime network && node --test --test-concurrency=2 tests/network*.test.mjs tests/websocket*.test.mjs tests/ssr*.test.mjs tests/resources*.test.mjs tests/sdk_resources.test.mjs tests/wifi-server*.test.mjs"
 	},
 	"dependencies": {
 		"pngjs": "7.0.0",

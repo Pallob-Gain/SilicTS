@@ -1,7 +1,14 @@
 // SilicTS bounded streaming HTML renderer. Project license not selected.
 import { Buffer } from '@silicts/buffer';
+import { timer } from '@silicts/system';
 
-export interface Writer { write(chunk: string): Promise<void>; }
+export interface Writer {
+	write(chunk: string): Promise<void>;
+	/** Optional bounded-buffer fast path. False must consume none of the chunk. */
+	tryWrite?(chunk: string): boolean;
+	/** Opt into small-token coalescing before this expensive transport writer. */
+	readonly coalesce?: boolean;
+}
 export type Template = (writer: Writer) => Promise<void>;
 export type Component<P> = (props: P) => Template;
 export type Child = Template | string | number | boolean | null | undefined;
@@ -63,31 +70,89 @@ function snapshot<P>(props: P): P {
 export async function render<P>(component: Component<P>, props: P, writer: Writer): Promise<void> {
 	const template = component(snapshot(props));
 	await writer.write('<!doctype html>');
-	await template(writer);
+	if (writer.coalesce === true) await stream(template, writer);
+	else await template(writer);
 }
 
 /** Stream a fragment without a doctype or implicit document wrapper. */
 export async function renderFragment<P>(component: Component<P>, props: P, writer: Writer): Promise<void> {
 	const template = component(snapshot(props));
-	await template(writer);
+	if (writer.coalesce === true) await stream(template, writer);
+	else await template(writer);
+}
+
+// Coalesce small dynamic tokens before entering a transport writer. The pending
+// string remains <=256 UTF-16 units (<=768 UTF-8 bytes); no document is retained.
+async function stream(template: Template, writer: Writer): Promise<void> {
+	let pending = '', length = 0, writing = false, finished = false;
+	let flushedAt = timer.getMicroseconds();
+	const flush = async (): Promise<void> => {
+		if (length === 0) return;
+		const text = pending;
+		pending = ''; length = 0;
+		const result = write(writer, text);
+		if (result !== undefined) await result;
+		flushedAt = timer.getMicroseconds();
+	};
+	const sink: Writer = {
+		tryWrite(text: string): boolean {
+			if (writing || finished) return false;
+			if (text.length === 0) return true;
+			if (length + text.length > 256) return false;
+			if (length !== 0 && timer.getMicroseconds() - flushedAt >= 50000) return false;
+			pending += text; length += text.length;
+			return true;
+		},
+		write: async (text: string): Promise<void> => {
+			if (finished) throw new Error('SSR template is finished');
+			if (writing) throw new Error('Await the previous SSR write before writing again');
+			writing = true;
+			try {
+				await flush();
+				if (finished) throw new Error('SSR template is finished');
+				if (text.length > 256) await writeLong(writer, text);
+				else { pending = text; length = text.length; }
+			} finally { writing = false; }
+		},
+	};
+	try {
+		await template(sink);
+		if (writing) throw new Error('Await the previous SSR write before completing the template');
+		writing = true;
+		await flush();
+	} finally { finished = true; }
 }
 
 /** Lazy lists: at most 128 items, one item template alive at a time. */
 export function each<T>(items: readonly T[], component: (item: T, index: number) => Child): Template {
 	if (items.length > 128) throw new Error('SSR list exceeds 128 items');
 	return async (writer: Writer): Promise<void> => {
-		for (let index = 0; index < items.length; index++) await child(writer, component(items[index], index));
+		for (let index = 0; index < items.length; index++) {
+			const pending = child(writer, component(items[index], index));
+			if (pending !== undefined) await pending;
+		}
 	};
 }
 
 /** Compiler implementation detail: bounded chunks, respecting backpressure. */
-export async function write(writer: Writer, value: string): Promise<void> {
-	if (value.length <= 256) { if (value.length) await writer.write(value); return; }
+export function write(writer: Writer, value: string): Promise<void> | void {
+	if (value.length === 0) return;
+	if (value.length > 256) return writeLong(writer, value);
+	return chunk(writer, value);
+}
+
+function chunk(writer: Writer, value: string): Promise<void> | void {
+	if (writer.tryWrite !== undefined && writer.tryWrite(value)) return;
+	return writer.write(value);
+}
+
+async function writeLong(writer: Writer, value: string): Promise<void> {
 	for (let start = 0; start < value.length;) {
 		let end = Math.min(start + 256, value.length);
 		const code = value.charCodeAt(end - 1);
 		if (end < value.length && code >= 0xd800 && code <= 0xdbff) end--;
-		await writer.write(value.slice(start, end));
+		const pending = chunk(writer, value.slice(start, end));
+		if (pending !== undefined) await pending;
 		start = end;
 	}
 }
@@ -119,25 +184,33 @@ function escapeWindow(value: string, attribute: boolean): string {
 	return result;
 }
 
-async function escaped(writer: Writer, value: string, attribute: boolean): Promise<void> {
-	if (!needsEscape(value, attribute)) { await write(writer, value); return; }
+function escaped(writer: Writer, value: string, attribute: boolean): Promise<void> | void {
+	if (!needsEscape(value, attribute)) return write(writer, value);
+	return escapedLong(writer, value, attribute);
+}
+
+async function escapedLong(writer: Writer, value: string, attribute: boolean): Promise<void> {
 	for (let start = 0; start < value.length;) {
 		let end = Math.min(start + 192, value.length);
 		const code = value.charCodeAt(end - 1);
 		if (end < value.length && code >= 0xd800 && code <= 0xdbff) end--;
-		await write(writer, escapeWindow(value.slice(start, end), attribute));
+		const pending = write(writer, escapeWindow(value.slice(start, end), attribute));
+		if (pending !== undefined) await pending;
 		start = end;
 	}
 }
 
 /** Compiler implementation detail. Function children are lazy HTML templates. */
-export async function child(writer: Writer, value: Child): Promise<void> {
+export function child(writer: Writer, value: Child): Promise<void> | void {
 	if (value === null || value === undefined || typeof value === 'boolean') return;
-	if (typeof value === 'function') { await value(writer); return; }
+	if (typeof value === 'function') return value(writer);
 	if (typeof value !== 'string' && typeof value !== 'number') throw new Error('SSR children must be text, numbers, or templates');
 	const text = String(value);
-	if (text.length <= 256 && !needsEscape(text, false)) { if (text.length) await writer.write(text); return; }
-	await escaped(writer, text, false);
+	if (text.length <= 256 && !needsEscape(text, false)) {
+		if (text.length === 0 || (writer.tryWrite !== undefined && writer.tryWrite(text))) return;
+		return writer.write(text);
+	}
+	return escaped(writer, text, false);
 }
 
 /** HTML escaping does not make an executable URL safe. */
@@ -156,11 +229,11 @@ function url(value: string): void {
 }
 
 /** Compiler implementation detail; attribute names come only from checked JSX. */
-export async function attribute(writer: Writer, name: string, value: string | number | boolean | null | undefined, boolean: boolean, isUrl: boolean): Promise<void> {
+export function attribute(writer: Writer, name: string, value: string | number | boolean | null | undefined, boolean: boolean, isUrl: boolean): Promise<void> | void {
 	if (value === null || value === undefined) return;
 	if (boolean) {
 		if (typeof value !== 'boolean') throw new Error('SSR Boolean attribute requires a Boolean');
-		if (value) await write(writer, ' ' + name);
+		if (value) return write(writer, ' ' + name);
 		return;
 	}
 	if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') throw new Error('SSR attribute requires a scalar');
@@ -168,10 +241,14 @@ export async function attribute(writer: Writer, name: string, value: string | nu
 	if (isUrl) url(text);
 	if (text.length <= 192 && !needsEscape(text, true)) {
 		const markup = ' ' + name + '="' + text + '"';
-		if (markup.length <= 256) await writer.write(markup);
-		else await write(writer, markup);
-		return;
+		if (markup.length > 256) return write(writer, markup);
+		if (writer.tryWrite !== undefined && writer.tryWrite(markup)) return;
+		return writer.write(markup);
 	}
+	return attributeLong(writer, name, text);
+}
+
+async function attributeLong(writer: Writer, name: string, text: string): Promise<void> {
 	await write(writer, ' ' + name + '="');
 	await escaped(writer, text, true);
 	await write(writer, '"');

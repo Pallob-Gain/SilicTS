@@ -8,7 +8,9 @@ features by itself. No additional command-line switches are needed.
 | --- | --- |
 | No application display and no networking bindings | Runtime, console, system services and shared peripheral support; no LVGL or SilicTS networking adapter |
 | A display created for the application | LVGL Rust renderer, native LVGL controls/fonts, physical panel and touch adapters, and ESP-IDF LCD support |
-| Linked Wi-Fi, network-info, TCP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
+| Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
+| TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
+| WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
 | Installed native libraries | Only the linked libraries' generated wrappers, sources, and recipe dependencies |
 | `--usb-dfu-on-boot enable` | USB DFU/TinyUSB support, independently of display or networking |
 
@@ -61,9 +63,19 @@ symbols. The uploader runs the same artifact verification before flashing.
 
 GUI and networking are independently optional. A display-only application does
 not pull in the SilicTS networking adapter. A server without a display does not
-pull in LVGL. Within the networking group, Wi-Fi, TCP and HTTP currently share one
+pull in LVGL. TLS and WebSocket additions are selected from their linked native
+operations; plain HTTP does not imply TLS. `@silicts/https` is a separate entry point
+so importing the ordinary HTTP server cannot retain a dormant TLS branch.
+UDP adapter code is also guarded by its linked imports, although it adds no IDF
+dependency beyond the base network group. Wi-Fi, TCP and HTTP currently share one
 adapter and dependency set; choosing only TCP does not yet remove its HTTP and
 Wi-Fi implementation. The `networkApis` list does not claim otherwise.
+
+Both currently supported ESP32-S3 board profiles require octal PSRAM. Its
+`esp_psram` component is retained even for headless builds, and the builder and
+uploader verify that resolved Kconfig enables PSRAM allocation. Otherwise IDF can
+silently omit the settings when selecting minimal components, causing package
+loading to exhaust internal RAM before networking starts.
 
 GPIO, UART, SPI/I2C, ADC, LEDC, MCPWM, PCNT and RMT currently share the platform
 HAL. Unused resources are not initialized, but each peripheral family is not yet

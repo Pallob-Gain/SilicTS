@@ -4,10 +4,12 @@ impl Machine<'_> {
         self.resume
     }
     fn run_current(&mut self) -> i32 {
+        let retained = self.native.retained_storage_bytes();
+        self.retained_storage = Some(retained);
         if *self.live_strings
             + self.register_strings
             + self.suspended_strings
-            + self.native.retained_storage_bytes()
+            + retained
             > MAX_STRING_STORAGE_BYTES
         {
             return self.trap("live string storage exceeds 4 MiB");
@@ -60,6 +62,7 @@ impl Machine<'_> {
             function_id: function,
             registers,
             register_strings: strings,
+            retained_storage: None,
             suspended: Vec::new(),
             suspended_strings: self.suspended_strings + self.register_strings,
             dependencies: vec![0; self.dependencies.len()],
@@ -510,6 +513,7 @@ pub(super) fn poll(
                     function_id: 0,
                     registers: vec![None; package.functions[0].registers],
                     register_strings: 0,
+                    retained_storage: None,
                     suspended: Vec::new(),
                     suspended_strings: 0,
                     dependencies: vec![0; package.states.len().div_ceil(64)],
@@ -612,6 +616,7 @@ pub(super) fn poll(
             function_id: function,
             registers,
             register_strings: strings,
+            retained_storage: None,
             suspended: Vec::new(),
             suspended_strings: 0,
             dependencies: vec![0; package.states.len().div_ceil(64)],

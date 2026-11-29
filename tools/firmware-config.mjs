@@ -37,6 +37,26 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 }
 
 /** Check resolved Kconfig, including hidden choice values, rather than defaults. */
+export function validateFirmwareMemoryConfig(config) {
+	if (config.SPIRAM !== true || config.SPIRAM_MODE_OCT !== true || config.SPIRAM_USE_MALLOC !== true) {
+		throw new Error('Generated ESP-IDF configuration omitted board PSRAM; rebuild with the esp_psram component enabled');
+	}
+}
+
+export function validateFirmwareProtocolConfig(config, features) {
+	if (features.networkApis.includes('tls') && (config.MBEDTLS_HAVE_TIME_DATE !== true
+		|| config.MBEDTLS_EXTERNAL_MEM_ALLOC !== true || config.MBEDTLS_TLS_SERVER !== true)) {
+		throw new Error('Generated TLS configuration must enable certificate-date checks, server support and PSRAM allocation');
+	}
+	if (features.networkApis.includes('udp') && (config.LWIP_IP4_FRAG !== true
+		|| config.LWIP_IP4_REASSEMBLY !== true || config.LWIP_IP_REASS_MAX_PBUFS !== 10)) {
+		throw new Error('Generated UDP configuration must enable bounded IPv4 fragmentation/reassembly for 4096-byte datagrams');
+	}
+	if (features.networkApis.includes('ws') && config.HTTPD_WS_SUPPORT !== true) {
+		throw new Error('Generated WebSocket configuration must enable HTTP upgrade request admission');
+	}
+}
+
 export function validateFirmwareBuildConfig(config, board, console, buildOptions) {
 	const primary = ['ESP_CONSOLE_UART_DEFAULT', 'ESP_CONSOLE_UART_CUSTOM', 'ESP_CONSOLE_USB_CDC', 'ESP_CONSOLE_USB_SERIAL_JTAG', 'ESP_CONSOLE_NONE'];
 	const selected = console.transport === 'uart' ? 'ESP_CONSOLE_UART_CUSTOM' : console.transport === 'usb' ? 'ESP_CONSOLE_USB_SERIAL_JTAG' : 'ESP_CONSOLE_NONE';

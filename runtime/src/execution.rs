@@ -23,6 +23,9 @@ pub(super) struct Machine<'a> {
     function_id: usize,
     registers: Vec<Option<Value>>,
     register_strings: usize,
+    // Invocation-local upper bound. Reads can release values, but cannot grow
+    // the retained heap; every potentially mutating operation invalidates it.
+    retained_storage: Option<usize>,
     suspended: Vec<SuspendedFrame>,
     suspended_strings: usize,
     dependencies: Vec<u64>,
@@ -67,14 +70,21 @@ impl Machine<'_> {
         let destination = self.registers.get_mut(id).ok_or("invalid register")?;
         let previous = destination.as_ref().map_or(0, Value::string_bytes);
         let next = self.register_strings - previous + value.string_bytes();
-        if next > self.register_strings
-            && *self.live_strings
-                + self.suspended_strings
-                + next
-                + self.native.retained_storage_bytes()
-                > MAX_STRING_STORAGE_BYTES
-        {
-            return Err("live string storage exceeds 4 MiB".into());
+        if next > self.register_strings {
+            let active = *self.live_strings + self.suspended_strings + next;
+            let retained = *self
+                .retained_storage
+                .get_or_insert_with(|| self.native.retained_storage_bytes());
+            if active + retained > MAX_STRING_STORAGE_BYTES {
+                // Register replacements may have dropped the last reference to
+                // a retained object. A stale upper bound must not reject a
+                // program which is actually within its exact quota.
+                let retained = self.native.retained_storage_bytes();
+                self.retained_storage = Some(retained);
+                if active + retained > MAX_STRING_STORAGE_BYTES {
+                    return Err("live string storage exceeds 4 MiB".into());
+                }
+            }
         }
         self.register_strings = next;
         *destination = Some(value);
@@ -119,6 +129,7 @@ impl Machine<'_> {
     }
 
     pub(super) fn prepare_call(&mut self, callee: usize, destination: usize, window: usize) -> i32 {
+        self.retained_storage = None;
         match self.push_frame(callee, destination, window) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
@@ -167,6 +178,7 @@ impl Machine<'_> {
     }
 
     pub(super) fn finish_call(&mut self, status: i32) -> i32 {
+        self.retained_storage = None;
         let Some(caller) = self.suspended.pop() else {
             return self.trap("native return without a caller");
         };
@@ -195,6 +207,15 @@ impl Machine<'_> {
     // The interpreter chooses the same specializations in its dispatch loop.
     #[inline]
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        // This is shared by the interpreter and every AOT opcode helper. Only
+        // operations already classified as unable to grow retained storage can
+        // keep the cached bound. Calls/async/native operations default to dirty.
+        if OPCODE >= 35
+            && !(OPCODE == 54 && !buffers::Registry::needs_storage_budget(b)
+                || OPCODE == 55 && !values::needs_storage_budget(b))
+        {
+            self.retained_storage = None;
+        }
         if OPCODE == 54 {
             return match self.buffer_operation(a, b, c) {
                 Ok(()) => OK,
@@ -713,6 +734,7 @@ pub(super) fn execute_arguments(
         function_id: entry,
         registers: vec![None; functions[entry].registers],
         register_strings: 0,
+        retained_storage: None,
         suspended: Vec::new(),
         suspended_strings: 0,
         dependencies,
@@ -788,3 +810,151 @@ pub(super) fn execute_arguments(
 }
 include!("async_execution.rs");
 include!("promise_execution.rs");
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    use crate::tests::{function, instruction};
+
+    fn run(code: Vec<Instruction>, constants: &[Value], native: &mut NativeState) -> std::result::Result<Value, ExecutionFailure> {
+        crate::execute(&function(code, 12), constants, &mut [], &mut [], 0,
+            &mut Metrics::default(), &mut 0, native).map(|value| value.0)
+    }
+
+    fn almost_full(native: &mut NativeState, spare: usize) -> Vec<Value> {
+        (0..4).map(|index| native.buffers.operation(0,
+            &[&Value::Number((buffers::MAX_BUFFER_BYTES - if index == 3 { spare } else { 0 }) as f64)], 0).unwrap()).collect()
+    }
+
+    #[test]
+    fn cached_accounting_invalidates_after_buffer_growth() {
+        let mut native = NativeState::default();
+        let _roots = almost_full(&mut native, 10000);
+        let failure = run(vec![
+            instruction(0, 0, 0, 0), // warm retained bound with a string
+            instruction(0, 0, 1, 0), // release that register payload
+            instruction(0, 1, 2, 0),
+            instruction(54, 2, 0, (1 << 16) | 1), // retain another 9000 bytes
+            instruction(0, 0, 3, 0), // exact heap now has only 1000 bytes free
+            instruction(16, 0, 0, 0),
+        ], &[Value::String("warm".into()), Value::Undefined, Value::Number(9000.0), Value::String("x".repeat(2000))], &mut native).unwrap_err();
+        assert_eq!(failure.pc, 4);
+        assert!(matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB")));
+    }
+
+    #[test]
+    fn cached_accounting_invalidates_shared_cell_mutation() {
+        let mut native = NativeState::default();
+        let _roots = almost_full(&mut native, 5000);
+        let cell = native.asynchronous.cell(Value::Undefined).unwrap();
+        let failure = run(vec![
+            instruction(0, 0, 0, 0),
+            instruction(0, 1, 1, 0), // 2000-byte string warms retained bound
+            instruction(39, 0, 1, 0), // shared cell retains a separate payload
+            instruction(0, 1, 2, 0), // release source register
+            instruction(0, 2, 3, 0),
+            instruction(16, 2, 0, 0),
+        ], &[cell, Value::String("x".repeat(2000)), Value::Undefined, Value::String("y".repeat(4000))], &mut native).unwrap_err();
+        assert_eq!(failure.pc, 4);
+        assert!(matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB")));
+    }
+
+    #[test]
+    fn cached_accounting_invalidates_object_mutation() {
+        let mut native = NativeState::default();
+        let _roots = almost_full(&mut native, 5000);
+        let object = native.values.operation(0, &[&Value::Undefined], 0).unwrap();
+        let failure = run(vec![
+            instruction(0, 0, 0, 0), instruction(0, 1, 1, 0),
+            instruction(0, 2, 2, 0),
+            instruction(55, 3, 2, 3 << 16), // shared object gains a string
+            instruction(0, 2, 3, 0), instruction(0, 3, 3, 0),
+            instruction(0, 4, 4, 0), instruction(16, 4, 0, 0),
+        ], &[object, Value::String("value".into()), Value::String("x".repeat(1300)),
+            Value::Undefined, Value::String("y".repeat(4000))], &mut native).unwrap_err();
+        assert_eq!(failure.pc, 6);
+        assert!(matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB")));
+    }
+
+    unsafe extern "C" fn native_allocate(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let status = uvm_aot_tick(ctx, 1, 0);
+        if status != OK { return status; }
+        let status = uvm_aot_buffer_op(ctx, 1, 0, 1 << 16);
+        if status != OK { return status; }
+        let status = uvm_aot_tick(ctx, 1, 1);
+        if status != OK { return status; }
+        uvm_aot_return(ctx, 1)
+    }
+
+    unsafe extern "C" fn native_caller(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        for pc in 0..6 {
+            let status = uvm_aot_tick(ctx, 0, pc);
+            if status != OK { return status; }
+            let status = match pc {
+                0 => uvm_aot_const(ctx, 0, 0, 0),
+                1 => uvm_aot_const(ctx, 0, 1, 0),
+                2 => uvm_aot_const(ctx, 1, 2, 0),
+                3 => {
+                    let status = uvm_aot_prepare_call(ctx, 1, 2, (1 << 16) | 1);
+                    if status != OK { return status; }
+                    let status = native_allocate(ctx);
+                    uvm_aot_finish_call(ctx, status)
+                }
+                4 => uvm_aot_const(ctx, 0, 3, 0),
+                _ => return uvm_aot_return(ctx, 0),
+            };
+            if status != OK { return status; }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn cached_accounting_invalidates_calls_in_interpreter_and_aot_helpers() {
+        let caller = function(vec![
+            instruction(0, 0, 0, 0), instruction(0, 0, 1, 0),
+            instruction(0, 1, 2, 0), instruction(33, 2, 1, (1 << 16) | 1),
+            instruction(0, 0, 3, 0), instruction(16, 0, 0, 0),
+        ], 3);
+        let mut callee = function(vec![instruction(54, 1, 0, 1 << 16), instruction(16, 1, 0, 0)], 2);
+        callee.arity = 1;
+        let functions = [caller, callee];
+        // The two trusted test functions above implement these exact instructions
+        // through the same ABI helpers called by LLVM-generated machine code.
+        let compiled = unsafe { CompiledProgram::new(0, vec![native_caller, native_allocate]) };
+        for compiled in [None, Some(&compiled)] {
+            let mut native = NativeState::default();
+            let _roots = almost_full(&mut native, 10000);
+            let failure = execute_arguments(&functions, 0, &[], &[], &[
+                Value::String("warm".into()), Value::Undefined,
+                Value::Number(9000.0), Value::String("x".repeat(2000)),
+            ], &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
+                &mut native, &Assets::default(), compiled).unwrap_err();
+            assert_eq!(failure.pc, 4);
+            assert!(matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB")));
+        }
+    }
+
+    #[test]
+    fn cached_accounting_rechecks_after_last_reference_drops() {
+        let mut native = NativeState::default();
+        let mut code = vec![instruction(0, 0, 0, 0)];
+        for register in 1..4 { code.push(instruction(54, register, 0, 1 << 16)); }
+        code.extend([
+            instruction(0, 0, 1, 0),
+            instruction(54, 4, 0, 1 << 16),
+            instruction(0, 5, 2, 0), // caches almost-full retained heap
+            instruction(0, 4, 3, 0), // drops last reference to the fourth backing
+            instruction(0, 5, 4, 0), // stale upper bound would incorrectly reject
+            instruction(16, 5, 0, 0),
+        ]);
+        let value = run(code, &[
+            Value::Number(buffers::MAX_BUFFER_BYTES as f64),
+            Value::Number((buffers::MAX_BUFFER_BYTES - 1024) as f64),
+            Value::String("warm".into()), Value::Undefined,
+            Value::String("x".repeat(65536)),
+        ], &mut native).unwrap();
+        assert_eq!(value.string_bytes(), 65536);
+    }
+}

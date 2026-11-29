@@ -1,9 +1,10 @@
 // SilicTS desktop network service. Project license not yet selected.
 // The VM owner polls nonblocking sockets. Only a bounded connect operation may
 // run on a worker; it transfers owned socket results and never touches VM data.
+use super::tls::{Listener, Stream};
 use super::{
-    http, HTTP_REQUEST, HTTP_SERVER, MAX_CHUNK, MAX_CONNECTIONS, MAX_HEADERS, MAX_LISTENERS,
-    TCP_LISTENER, TCP_SOCKET,
+    http, tls, websocket, HTTP_REQUEST, HTTP_SERVER, MAX_CHUNK, MAX_CONNECTIONS, MAX_HEADERS,
+    MAX_LISTENERS, TCP_LISTENER, TCP_SOCKET, TLS_LISTENER, TLS_SOCKET, UDP_SOCKET, WS_SOCKET,
 };
 use crate::native_async::{
     CompletionSender, NativeHandle, OperationId, Outcome, OwnedValue, Request, SendErrorKind,
@@ -11,7 +12,7 @@ use crate::native_async::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -25,14 +26,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Incoming {
-    stream: TcpStream,
+    stream: Stream,
     bytes: Vec<u8>,
     since: Instant,
     head: Option<http::Head>,
     error: Option<(Vec<u8>, usize)>,
 }
 impl Incoming {
-    fn new(stream: TcpStream, bytes: Vec<u8>) -> Self {
+    fn new(stream: Stream, bytes: Vec<u8>) -> Self {
         Self {
             stream,
             bytes,
@@ -59,7 +60,11 @@ impl Incoming {
                     Err(e) if would_block(&e) => return true,
                     Err(_) => return false,
                 }
-                let _ = self.stream.shutdown(Shutdown::Write);
+            }
+            match self.stream.finish_write() {
+                Ok(()) => (),
+                Err(error) if would_block(&error) => return true,
+                Err(_) => return false,
             }
             // Drain already queued input after a rejection. Dropping a socket
             // with unread bytes can send RST and discard our error response.
@@ -135,7 +140,7 @@ impl Default for Response {
     }
 }
 struct HttpRequest {
-    stream: TcpStream,
+    stream: Stream,
     server: u64,
     head: http::Head,
     bytes: Vec<u8>,
@@ -144,10 +149,16 @@ struct HttpRequest {
     since: Instant,
 }
 enum Resource {
-    Listener(TcpListener),
-    Socket(TcpStream),
+    Listener(Listener),
+    Socket(Stream),
+    Datagram(UdpSocket),
+    WebSocket {
+        stream: Stream,
+        bytes: Vec<u8>,
+        server: u64,
+    },
     Server {
-        listener: TcpListener,
+        listener: Listener,
         incoming: Vec<Incoming>,
     },
     Request(HttpRequest),
@@ -155,8 +166,22 @@ enum Resource {
 impl Resource {
     fn kind(&self) -> u8 {
         match self {
-            Self::Listener(_) => TCP_LISTENER,
-            Self::Socket(_) => TCP_SOCKET,
+            Self::Listener(listener) => {
+                if listener.tls.is_some() {
+                    TLS_LISTENER
+                } else {
+                    TCP_LISTENER
+                }
+            }
+            Self::Socket(stream) => {
+                if stream.is_secure() {
+                    TLS_SOCKET
+                } else {
+                    TCP_SOCKET
+                }
+            }
+            Self::Datagram(_) => UDP_SOCKET,
+            Self::WebSocket { .. } => WS_SOCKET,
             Self::Server { .. } => HTTP_SERVER,
             Self::Request(_) => HTTP_REQUEST,
         }
@@ -167,10 +192,26 @@ enum AfterWrite {
     Count(usize),
     Started,
     Finished,
+    Upgraded,
 }
 enum Action {
     Ready(Outcome),
-    Connect(Receiver<Result<TcpStream, String>>),
+    Connect(Receiver<Result<Stream, String>>),
+    Handshake {
+        handle: NativeHandle,
+        since: Instant,
+        listener: Option<NativeHandle>,
+    },
+    Close(NativeHandle),
+    DatagramRead {
+        handle: NativeHandle,
+        max: usize,
+    },
+    DatagramWrite {
+        handle: NativeHandle,
+        peer: SocketAddr,
+        bytes: Vec<u8>,
+    },
     Accept(NativeHandle),
     Next(NativeHandle),
     Read {
@@ -195,8 +236,8 @@ impl Action {
             (
                 h.id,
                 match self {
-                    Self::Read { .. } => 1,
-                    Self::Write { .. } => 2,
+                    Self::Read { .. } | Self::DatagramRead { .. } => 1,
+                    Self::Write { .. } | Self::DatagramWrite { .. } => 2,
                     _ => 0,
                 },
             )
@@ -205,7 +246,11 @@ impl Action {
     fn handle(&self) -> Option<NativeHandle> {
         match self {
             Self::Accept(h)
+            | Self::Close(h)
+            | Self::Handshake { handle: h, .. }
             | Self::Next(h)
+            | Self::DatagramRead { handle: h, .. }
+            | Self::DatagramWrite { handle: h, .. }
             | Self::Read { handle: h, .. }
             | Self::Write { handle: h, .. } => Some(*h),
             _ => None,
@@ -215,7 +260,7 @@ impl Action {
         match self {
             Self::Ready(Outcome::Resolved(OwnedValue::Buffer(b))) => b.len(),
             Self::Ready(Outcome::Resolved(OwnedValue::String(s))) => s.len(),
-            Self::Write { bytes, .. } => bytes.len(),
+            Self::Write { bytes, .. } | Self::DatagramWrite { bytes, .. } => bytes.len(),
             _ => 0,
         }
     }
@@ -236,6 +281,7 @@ pub struct Service {
     pending: Vec<Pending>,
     wifi: String,
     wifi_events: VecDeque<String>,
+    tls_clock: Option<tls::Clock>,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -246,6 +292,7 @@ impl Default for Service {
             pending: Vec::new(),
             wifi: String::new(),
             wifi_events: VecDeque::new(),
+            tls_clock: None,
         }
     }
 }
@@ -281,7 +328,10 @@ impl Service {
             }
             // Closing a partially written stream prevents another operation
             // from accidentally treating a cancelled prefix as a full message.
-            else if let Action::Write { handle, .. } = pending.action {
+            else if let Action::Write { handle, .. }
+            | Action::Handshake { handle, .. }
+            | Action::Close(handle) = pending.action
+            {
                 self.close(handle.id);
             }
         }
@@ -338,7 +388,10 @@ impl Service {
                 } else {
                     if matches!(
                         operation.action,
-                        Action::Write { .. } | Action::Read { http: true, .. }
+                        Action::Write { .. }
+                            | Action::Read { http: true, .. }
+                            | Action::Handshake { .. }
+                            | Action::Close(_)
                     ) {
                         if let Some(h) = handle {
                             self.close(h.id);
@@ -402,7 +455,10 @@ impl Service {
         self.resources
             .values()
             .map(|r| match r {
-                Resource::Socket(_) | Resource::Request(_) => 1,
+                Resource::Socket(_)
+                | Resource::Request(_)
+                | Resource::Datagram(_)
+                | Resource::WebSocket { .. } => 1,
                 Resource::Server { incoming, .. } => incoming.len(),
                 _ => 0,
             })
@@ -415,8 +471,10 @@ impl Service {
     }
     fn close(&mut self, id: u64) {
         if matches!(self.resources.get(&id), Some(Resource::Server { .. })) {
-            self.resources
-                .retain(|_, resource| !matches!(resource, Resource::Request(r) if r.server == id));
+            self.resources.retain(|_, resource| {
+                !matches!(resource, Resource::Request(r) if r.server == id)
+                    && !matches!(resource, Resource::WebSocket { server, .. } if *server == id)
+            });
         }
         if let Some(Resource::Socket(s)) = self.resources.remove(&id) {
             let _ = s.shutdown(Shutdown::Both);
@@ -428,7 +486,121 @@ impl Service {
         args: Vec<OwnedValue>,
     ) -> Result<(Action, Option<Instant>), String> {
         let ready = |value| Ok((Action::Ready(Outcome::Resolved(value)), None));
+        let stream_kind = if name.starts_with("silicts.tls.") {
+            TLS_SOCKET
+        } else if name.starts_with("silicts.ws.") {
+            WS_SOCKET
+        } else {
+            TCP_SOCKET
+        };
+        let listener_kind = if stream_kind == TLS_SOCKET {
+            TLS_LISTENER
+        } else if stream_kind == WS_SOCKET {
+            WS_SOCKET
+        } else {
+            TCP_LISTENER
+        };
+        let stream_kinds = [stream_kind];
+        let listener_kinds = [listener_kind];
+        let endpoint_kinds = [listener_kind, stream_kind];
+        let name = match name {
+            "silicts.tls.accept" => "silicts.tcp.accept",
+            "silicts.tls.read" | "silicts.ws.read" => "silicts.tcp.read",
+            "silicts.tls.write" | "silicts.ws.write" => "silicts.tcp.write",
+            "silicts.tls.info" => "silicts.tcp.info",
+            "silicts.tls.close" | "silicts.ws.close" => "silicts.tcp.close",
+            other => other,
+        };
         match name {
+            "silicts.tls.setTime" => {
+                let milliseconds = number(&args, 0, 1577836800000, 4102444800000)?;
+                self.tls_clock = Some(tls::Clock {
+                    milliseconds,
+                    since: Instant::now(),
+                });
+                ready(OwnedValue::Null)
+            }
+            "silicts.udp.bind" => {
+                if self.connections() >= MAX_CONNECTIONS {
+                    return Err("Network connection limit reached".into());
+                }
+                let addr = address(text(&args, 0)?, number(&args, 1, 0, 65535)? as u16)?;
+                let socket = UdpSocket::bind(addr).map_err(io_error)?;
+                socket.set_nonblocking(true).map_err(io_error)?;
+                ready(OwnedValue::Handle(self.insert(Resource::Datagram(socket))))
+            }
+            "silicts.udp.receive"
+            | "silicts.udp.send"
+            | "silicts.udp.info"
+            | "silicts.udp.close" => {
+                let h = handle(&args, 0)?;
+                self.check(h, &[UDP_SOCKET])?;
+                if name == "silicts.udp.close" {
+                    self.close(h.id);
+                    return ready(OwnedValue::Null);
+                }
+                if name == "silicts.udp.info" {
+                    let Some(Resource::Datagram(socket)) = self.resources.get(&h.id) else {
+                        unreachable!()
+                    };
+                    return ready(OwnedValue::String(address_json(
+                        socket.local_addr().map_err(io_error)?,
+                        None,
+                    )));
+                }
+                if name == "silicts.udp.receive" {
+                    return Ok((
+                        Action::DatagramRead {
+                            handle: h,
+                            max: number(&args, 1, 1, MAX_CHUNK as u64)? as usize,
+                        },
+                        deadline(number(&args, 2, 0, 60000)?),
+                    ));
+                }
+                let peer = address(text(&args, 1)?, number(&args, 2, 1, 65535)? as u16)?;
+                let Some(OwnedValue::Buffer(bytes)) = args.get(3) else {
+                    return Err("Expected UDP bytes".into());
+                };
+                if bytes.len() > MAX_CHUNK {
+                    return Err("UDP datagram exceeds 4096 bytes".into());
+                }
+                Ok((
+                    Action::DatagramWrite {
+                        handle: h,
+                        peer,
+                        bytes: bytes.clone(),
+                    },
+                    deadline(number(&args, 4, 0, 60000)?),
+                ))
+            }
+            "silicts.ws.upgrade" => {
+                let h = handle(&args, 0)?;
+                self.check(h, &[HTTP_REQUEST])?;
+                let Some(Resource::Request(request)) = self.resources.get(&h.id) else {
+                    unreachable!()
+                };
+                if request.response.started || request.remaining != 0 {
+                    return Err("WebSocket upgrade requires an unused body-free request".into());
+                }
+                let bytes = websocket::handshake(&request.head, text(&args, 1)?)?;
+                let Some(Resource::Request(request)) = self.resources.remove(&h.id) else {
+                    unreachable!()
+                };
+                let ws = self.insert(Resource::WebSocket {
+                    stream: request.stream,
+                    bytes: request.bytes,
+                    server: request.server,
+                });
+                Ok((
+                    Action::Write {
+                        handle: ws,
+                        bytes,
+                        offset: 0,
+                        after: AfterWrite::Upgraded,
+                    },
+                    Some(Instant::now() + WRITE_TIMEOUT),
+                ))
+            }
             "silicts.wifi.start" => {
                 let config = http::parse_object(text(&args, 0)?)?;
                 for key in config.keys() {
@@ -504,7 +676,10 @@ impl Service {
                 self.wifi.clone()
             })),
             "silicts.wifi.wait" => Ok((Action::WifiWait, deadline(number(&args, 0, 0, 60000)?))),
-            "silicts.tcp.listen" | "silicts.http.listen" => {
+            "silicts.tcp.listen"
+            | "silicts.http.listen"
+            | "silicts.tls.listen"
+            | "silicts.tls.httpListen" => {
                 let count = self
                     .resources
                     .values()
@@ -516,7 +691,16 @@ impl Service {
                 let addr = address(text(&args, 0)?, number(&args, 1, 0, 65535)? as u16)?;
                 let listener = TcpListener::bind(addr).map_err(io_error)?;
                 listener.set_nonblocking(true).map_err(io_error)?;
-                let resource = if name == "silicts.tcp.listen" {
+                let config = if name.starts_with("silicts.tls.") {
+                    Some(tls::server_config(text(&args, 2)?)?)
+                } else {
+                    None
+                };
+                let listener = Listener {
+                    socket: listener,
+                    tls: config,
+                };
+                let resource = if name == "silicts.tcp.listen" || name == "silicts.tls.listen" {
                     Resource::Listener(listener)
                 } else {
                     Resource::Server {
@@ -526,12 +710,21 @@ impl Service {
                 };
                 ready(OwnedValue::Handle(self.insert(resource)))
             }
-            "silicts.tcp.connect" => {
+            "silicts.tcp.connect" | "silicts.tls.connect" => {
                 if self.connections() >= MAX_CONNECTIONS {
                     return Err("Network connection limit reached".into());
                 }
                 let addr = address(text(&args, 0)?, number(&args, 1, 1, 65535)? as u16)?;
-                let timeout = number(&args, 2, 0, 60000)?;
+                let config = if name == "silicts.tls.connect" {
+                    Some(tls::client_config(
+                        text(&args, 2)?,
+                        text(&args, 0)?,
+                        self.tls_clock.as_ref(),
+                    )?)
+                } else {
+                    None
+                };
+                let timeout = number(&args, if config.is_some() { 3 } else { 2 }, 0, 60000)?;
                 let timeout = Duration::from_millis(if timeout == 0 {
                     5000
                 } else {
@@ -562,7 +755,11 @@ impl Service {
                                 s.set_nodelay(true)?;
                                 Ok(s)
                             })
-                            .map_err(io_error);
+                            .map_err(io_error)
+                            .and_then(|stream| match config {
+                                Some((config, name)) => Stream::client(stream, config, name),
+                                None => Ok(Stream::Plain(stream)),
+                            });
                         let _ = send.send(result);
                     })
                 {
@@ -575,13 +772,13 @@ impl Service {
                 let h = handle(&args, 0)?;
                 self.check(
                     h,
-                    &[if name == "silicts.tcp.accept" {
-                        TCP_LISTENER
+                    if name == "silicts.tcp.accept" {
+                        &listener_kinds
                     } else {
-                        HTTP_SERVER
-                    }],
+                        &[HTTP_SERVER]
+                    },
                 )?;
-                let action = if h.kind == TCP_LISTENER {
+                let action = if h.kind == TCP_LISTENER || h.kind == TLS_LISTENER {
                     Action::Accept(h)
                 } else {
                     Action::Next(h)
@@ -591,7 +788,14 @@ impl Service {
             "silicts.tcp.read" | "silicts.http.body" => {
                 let h = handle(&args, 0)?;
                 let is_http = name == "silicts.http.body";
-                self.check(h, &[if is_http { HTTP_REQUEST } else { TCP_SOCKET }])?;
+                self.check(
+                    h,
+                    if is_http {
+                        &[HTTP_REQUEST]
+                    } else {
+                        &stream_kinds
+                    },
+                )?;
                 Ok((
                     Action::Read {
                         handle: h,
@@ -605,11 +809,11 @@ impl Service {
                 let h = handle(&args, 0)?;
                 self.check(
                     h,
-                    &[if name == "silicts.http.write" {
-                        HTTP_REQUEST
+                    if name == "silicts.http.write" {
+                        &[HTTP_REQUEST]
                     } else {
-                        TCP_SOCKET
-                    }],
+                        &stream_kinds
+                    },
                 )?;
                 let OwnedValue::Buffer(bytes) = args.get(1).ok_or("Missing bytes")? else {
                     return Err("Expected bytes".into());
@@ -655,20 +859,25 @@ impl Service {
                 self.check(
                     h,
                     if name == "silicts.tcp.close" {
-                        &[TCP_LISTENER, TCP_SOCKET]
+                        &endpoint_kinds
                     } else {
                         &[HTTP_SERVER, HTTP_REQUEST]
                     },
                 )?;
-                self.close(h.id);
-                ready(OwnedValue::Null)
+                if matches!(self.resources.get(&h.id), Some(Resource::Socket(stream)) if stream.is_secure())
+                {
+                    Ok((Action::Close(h), Some(Instant::now() + WRITE_TIMEOUT)))
+                } else {
+                    self.close(h.id);
+                    ready(OwnedValue::Null)
+                }
             }
             "silicts.tcp.info" | "silicts.http.info" => {
                 let h = handle(&args, 0)?;
                 self.check(
                     h,
                     if name == "silicts.tcp.info" {
-                        &[TCP_LISTENER, TCP_SOCKET]
+                        &endpoint_kinds
                     } else {
                         &[HTTP_SERVER, HTTP_REQUEST]
                     },
@@ -682,6 +891,7 @@ impl Service {
                         s.local_addr().map_err(io_error)?,
                         Some(s.peer_addr().map_err(io_error)?),
                     ),
+                    _ => return Err("Incorrect network metadata handle".into()),
                 };
                 ready(OwnedValue::String(info))
             }
@@ -858,14 +1068,103 @@ impl Service {
                 return Some(outcome);
             }
             Action::WifiWait => Ok(self.wifi_events.pop_front().map(OwnedValue::String)),
+            Action::Handshake {
+                handle,
+                since,
+                listener,
+            } => {
+                let id = *handle;
+                if listener.is_some_and(|parent| self.check(parent, &[TLS_LISTENER]).is_err()) {
+                    self.close(id.id);
+                    return Some(Outcome::Rejected(
+                        "TLS listener closed during accept".into(),
+                    ));
+                }
+                // Waiting for a connection may be indefinite; a peer that has
+                // already connected receives only five seconds to negotiate.
+                if since.elapsed() >= HEADER_TIMEOUT {
+                    self.close(id.id);
+                    return Some(Outcome::Rejected("TLS handshake timed out".into()));
+                }
+                let Some(Resource::Socket(stream)) = self.resources.get_mut(&id.id) else {
+                    unreachable!()
+                };
+                match stream.handshake() {
+                    Ok(true) => Ok(Some(OwnedValue::Handle(id))),
+                    Ok(false) => Ok(None),
+                    Err(error) => {
+                        self.close(id.id);
+                        Err(io_error(error))
+                    }
+                }
+            }
+            Action::Close(handle) => {
+                let id = handle.id;
+                let Some(Resource::Socket(stream)) = self.resources.get_mut(&id) else {
+                    unreachable!()
+                };
+                match stream.finish_write() {
+                    Err(error) if would_block(&error) => Ok(None),
+                    _ => {
+                        self.close(id);
+                        Ok(Some(OwnedValue::Null))
+                    }
+                }
+            }
+            Action::DatagramRead { handle, max } => {
+                let Some(Resource::Datagram(socket)) = self.resources.get(&handle.id) else {
+                    unreachable!()
+                };
+                // Windows recv_from discards peer information on WSAEMSGSIZE.
+                // One bounded wire-sized scratch preserves truncation metadata.
+                let mut bytes = vec![0; 65535];
+                match socket.recv_from(&mut bytes) {
+                    Ok((length, SocketAddr::V4(peer))) => {
+                        let count = length.min(*max);
+                        let mut result = Vec::with_capacity(count + 8);
+                        result.extend_from_slice(&peer.ip().octets());
+                        result.extend_from_slice(&peer.port().to_be_bytes());
+                        result.extend_from_slice(&[u8::from(length > *max), 0]);
+                        result.extend_from_slice(&bytes[..count]);
+                        Ok(Some(OwnedValue::Buffer(result)))
+                    }
+                    Ok(_) => Err("UDP supports IPv4 peers".into()),
+                    Err(e) if would_block(&e) => Ok(None),
+                    Err(e) => Err(io_error(e)),
+                }
+            }
+            Action::DatagramWrite {
+                handle,
+                peer,
+                bytes,
+            } => {
+                let Some(Resource::Datagram(socket)) = self.resources.get(&handle.id) else {
+                    unreachable!()
+                };
+                match socket.send_to(bytes, *peer) {
+                    Ok(n) if n == bytes.len() => Ok(Some(OwnedValue::Number(n as f64))),
+                    Ok(_) => Err("UDP datagram was not sent atomically".into()),
+                    Err(e) if would_block(&e) => Ok(None),
+                    Err(e) => Err(io_error(e)),
+                }
+            }
             Action::Connect(receive) => match receive.try_recv() {
                 Ok(Ok(stream)) => {
                     if self.connections() >= MAX_CONNECTIONS {
                         Err("Network connection limit reached".into())
                     } else {
-                        Ok(Some(OwnedValue::Handle(
-                            self.insert(Resource::Socket(stream)),
-                        )))
+                        let secure = stream.is_secure();
+                        let handle = self.insert(Resource::Socket(stream));
+                        if secure {
+                            *action = Action::Handshake {
+                                handle,
+                                since: Instant::now(),
+                                listener: None,
+                            };
+                            Ok(None)
+                        } else {
+                            Ok(Some(OwnedValue::Handle(handle)))
+                        }
                     }
                 }
                 Ok(Err(e)) => Err(e),
@@ -884,9 +1183,20 @@ impl Service {
                             .set_nonblocking(true)
                             .and_then(|_| stream.set_nodelay(true))
                         {
-                            Ok(()) => Ok(Some(OwnedValue::Handle(
-                                self.insert(Resource::Socket(stream)),
-                            ))),
+                            Ok(()) => {
+                                let secure = stream.is_secure();
+                                let handle = self.insert(Resource::Socket(stream));
+                                if secure {
+                                    *action = Action::Handshake {
+                                        handle,
+                                        since: Instant::now(),
+                                        listener: Some(*h),
+                                    };
+                                    Ok(None)
+                                } else {
+                                    Ok(Some(OwnedValue::Handle(handle)))
+                                }
+                            }
                             Err(e) => Err(io_error(e)),
                         },
                         Err(e) if would_block(&e) => Ok(None),
@@ -926,6 +1236,16 @@ impl Service {
                 let mut out = vec![0u8; *max];
                 let read = match self.resources.get_mut(&handle.id).unwrap() {
                     Resource::Socket(stream) => stream.read(&mut out),
+                    Resource::WebSocket { stream, bytes, .. } => {
+                        if bytes.is_empty() {
+                            stream.read(&mut out)
+                        } else {
+                            let n = out.len().min(bytes.len());
+                            out[..n].copy_from_slice(&bytes[..n]);
+                            bytes.drain(..n);
+                            Ok(n)
+                        }
+                    }
                     Resource::Request(r) => {
                         let length = (*max).min(r.remaining);
                         out.resize(length, 0);
@@ -975,11 +1295,12 @@ impl Service {
             } => {
                 let stream = match self.resources.get_mut(&handle.id).unwrap() {
                     Resource::Socket(s) => s,
+                    Resource::WebSocket { stream, .. } => stream,
                     Resource::Request(r) => &mut r.stream,
                     _ => unreachable!(),
                 };
                 let sent = if *offset == bytes.len() {
-                    Ok(0)
+                    stream.flush().map(|_| 0)
                 } else {
                     stream.write(&bytes[*offset..])
                 };
@@ -993,9 +1314,17 @@ impl Service {
                         if *offset != bytes.len() {
                             Ok(None)
                         } else {
+                            if let Err(error) = stream.flush() {
+                                if would_block(&error) {
+                                    return None;
+                                }
+                                self.close(handle.id);
+                                return Some(Outcome::Rejected(io_error(error)));
+                            }
                             let value = match after {
                                 AfterWrite::Count(n) => OwnedValue::Number(*n as f64),
                                 AfterWrite::Started => OwnedValue::Null,
+                                AfterWrite::Upgraded => OwnedValue::Handle(*handle),
                                 AfterWrite::Finished => {
                                     self.finish(handle.id);
                                     OwnedValue::Null
@@ -1029,7 +1358,6 @@ impl Service {
             } else if let Some(Resource::Server { incoming, .. }) =
                 self.resources.get_mut(&request.server)
             {
-                let _ = request.stream.shutdown(Shutdown::Write);
                 let mut closing = Incoming::new(request.stream, Vec::new());
                 closing.error = Some((Vec::new(), 0));
                 incoming.push(closing);

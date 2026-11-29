@@ -92,6 +92,10 @@ export function lowerHtmlSource(text, fileName, readFile) {
 	const writer = `${prefix}writer`;
 	const quote = JSON.stringify;
 	let nodes = 0, chunks = 0;
+	function wait(expression) {
+		const pending = `${prefix}pending${chunks++}`;
+		return `{ const ${pending} = ${expression}; if (${pending} !== undefined) await ${pending}; }`;
+	}
 	function entities(value, node) {
 		return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name) => {
 			const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
@@ -181,7 +185,7 @@ export function lowerHtmlSource(text, fileName, readFile) {
 		const lines = [];
 		let text = '';
 		const flush = () => {
-			if (text) lines.push(`await ${writer}.write(${quote(text)});`);
+			if (text) lines.push(`if (${writer}.tryWrite === undefined || !${writer}.tryWrite(${quote(text)})) await ${writer}.write(${quote(text)});`);
 			text = '';
 		};
 		for (const piece of pieces) {
@@ -199,11 +203,11 @@ export function lowerHtmlSource(text, fileName, readFile) {
 	function closure(pieces, withWriter = false) {
 		let lines = staticChunks(pieces);
 		// Bound registers in each generated function, even for large static pages.
-		while (lines.length > 8) {
+		while (lines.length > 6) {
 			const grouped = [];
-			for (let index = 0; index < lines.length; index += 8) {
+			for (let index = 0; index < lines.length; index += 6) {
 				const name = `${prefix}chunk${chunks++}`;
-				grouped.push(`{ const ${name} = ${closure(lines.slice(index, index + 8))}; await ${name}(); }`);
+				grouped.push(`{ const ${name} = ${closure(lines.slice(index, index + 6))}; await ${name}(); }`);
 			}
 			lines = grouped;
 		}
@@ -221,7 +225,7 @@ export function lowerHtmlSource(text, fileName, readFile) {
 				const constant = literal(node.expression);
 				if (constant !== undefined) {
 					if (constant.value !== null && typeof constant.value !== 'boolean') raw(escape(String(constant.value)));
-				} else lines.push(`await ${prefix}child(${writer}, ${expression(node.expression)});`);
+				} else lines.push(wait(`${prefix}child(${writer}, ${expression(node.expression)})`));
 			}
 			return lines;
 		}
@@ -251,12 +255,12 @@ export function lowerHtmlSource(text, fileName, readFile) {
 					: ts.isStringLiteral(property.initializer) ? { value: entities(property.initializer.text, property) }
 					: ts.isJsxExpression(property.initializer) ? literal(property.initializer.expression) : undefined;
 				if (constant !== undefined) raw(staticAttribute(attribute, constant.value, property));
-				else lines.push(`await ${prefix}attribute(${writer}, ${quote(attribute)}, ${value}, ${booleans.has(attribute)}, ${urls.has(attribute)});`);
+				else lines.push(wait(`${prefix}attribute(${writer}, ${quote(attribute)}, ${value}, ${booleans.has(attribute)}, ${urls.has(attribute)})`));
 			}
 		}
 		if (component) {
 			if (children.length) props.push(`children: (${closure(children.flatMap(child => emit(child, depth + 1)), true)})`);
-			lines.push(`await ${prefix}child(${writer}, ${tag}({${props.join(', ')}}));`);
+			lines.push(wait(`${prefix}child(${writer}, ${tag}({${props.join(', ')}}))`));
 		} else {
 			if (voidTags.has(tag) && children.some(child => !ts.isJsxText(child) || child.text.trim())) fail(node, `Void element ${tag} cannot contain children`);
 			raw('>');

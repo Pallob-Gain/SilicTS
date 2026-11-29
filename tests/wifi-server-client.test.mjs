@@ -17,7 +17,7 @@ function target() {
 		},
 	};
 }
-function browser({ ignoreAbort = false } = {}) {
+function browser({ ignoreAbort = false, websocket = false, secure = false } = {}) {
 	const elements = new Map();
 	for (const id of ['led-form', 'led-button', 'led-lamp', 'led-value', 'uptime-value', 'requests-value', 'address-value', 'connection-status', 'refresh-status']) {
 		const classes = new Set();
@@ -30,7 +30,18 @@ function browser({ ignoreAbort = false } = {}) {
 	const timers = new Map(), calls = [];
 	const document = { ...target(), hidden: false, body: { dataset: { led: 'false' } }, getElementById: id => elements.get(id) };
 	const window = target();
+	const sockets = [];
+	class FakeWebSocket {
+		readyState = 0;
+		sent = [];
+		constructor(url) { this.url = url; sockets.push(this); }
+		open() { this.readyState = 1; this.onopen?.(); }
+		send(value) { this.sent.push(value); }
+		message(value) { this.onmessage?.({ data: typeof value === 'string' ? value : JSON.stringify(value) }); }
+		close() { this.readyState = 3; this.onclose?.(); }
+	}
 	runInNewContext(script, { document, window, AbortController,
+		...(websocket ? { WebSocket: FakeWebSocket, location: { protocol: secure ? 'https:' : 'http:', host: 'device.local' } } : {}),
 		setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
 		clearTimeout(id) { timers.delete(id); },
 		fetch(url, options) { return new Promise((resolve, reject) => {
@@ -39,11 +50,54 @@ function browser({ ignoreAbort = false } = {}) {
 			if (!ignoreAbort) options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
 		}); },
 	});
-	return { document, window, calls, timers, get: id => elements.get(id),
+	return { document, window, calls, timers, sockets, get: id => elements.get(id),
 		runTimer(delay) { const match = [...timers].find(([, timer]) => timer.delay === delay); assert.ok(match, 'expected timer ' + delay); timers.delete(match[0]); match[1].callback(); },
 	};
 }
 const status = { led: true, uptimeUs: 9000000, requests: 4, address: '192.168.4.1', simulated: false };
+
+test('dashboard reuses WebSocket status while retaining idempotent HTTP commands and fallback', async () => {
+	const page = browser({ websocket: true, secure: true });
+	assert.equal(page.sockets[0].url, 'wss://device.local/ws');
+	page.sockets[0].open();
+	page.runTimer(5000);
+	assert.deepEqual(page.sockets[0].sent, ['status']);
+	assert.equal(page.calls.length, 0);
+	page.get('refresh-status').emit('click');
+	assert.equal(page.sockets[0].sent.length, 1, 'Only one status request may be outstanding');
+	page.sockets[0].message(status); await settle();
+	assert.equal(page.get('led-value').textContent, 'On');
+	assert.match(page.get('connection-status').textContent, /WebSocket/);
+	page.get('led-form').emit('submit');
+	assert.equal(page.calls[0].url, '/api/led');
+	assert.deepEqual(JSON.parse(page.calls[0].options.body), { led: false });
+	page.calls[0].respond({ led: false }); await settle();
+	page.sockets[0].close();
+	page.runTimer(5000);
+	assert.equal(page.calls[1].url, '/api/status', 'HTTP serves status while a replacement channel connects');
+	page.calls[1].respond({ ...status, led: false }); await settle();
+	page.sockets[0].message(status);
+	assert.equal(page.get('led-value').textContent, 'Off', 'A stale socket cannot overwrite current state');
+	page.window.emit('pagehide');
+	assert.ok(page.sockets.every(socket => socket.readyState === 3));
+});
+
+test('WebSocket timeout and malformed messages release the pending operation and preserve confirmed state', async () => {
+	const page = browser({ websocket: true });
+	page.sockets[0].open(); page.runTimer(5000);
+	page.runTimer(15000); await settle();
+	assert.equal(page.sockets[0].readyState, 3);
+	assert.equal(page.get('led-value').textContent, 'Off');
+	page.runTimer(10000);
+	page.sockets[1].open();
+	page.calls[0].respond(status); await settle();
+	page.runTimer(5000);
+	page.sockets[1].message('{bad JSON'); await settle();
+	assert.equal(page.sockets[1].readyState, 3);
+	assert.equal(page.get('led-value').textContent, 'On');
+	assert.equal(page.get('led-button').disabled, false);
+	page.window.emit('pagehide');
+});
 
 test('dashboard enhances SSR with confirmed state, idempotent commands and one request at a time', async () => {
 	const page = browser();

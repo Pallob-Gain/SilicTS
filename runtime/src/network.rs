@@ -9,6 +9,10 @@ pub const TCP_LISTENER: u8 = 1;
 pub const TCP_SOCKET: u8 = 2;
 pub const HTTP_SERVER: u8 = 3;
 pub const HTTP_REQUEST: u8 = 4;
+pub const UDP_SOCKET: u8 = 5;
+pub const TLS_LISTENER: u8 = 6;
+pub const TLS_SOCKET: u8 = 7;
+pub const WS_SOCKET: u8 = 8;
 pub const MAX_CONNECTIONS: usize = 8;
 pub const MAX_LISTENERS: usize = 4;
 pub const MAX_CHUNK: usize = 4096;
@@ -40,6 +44,28 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.http.write", [Handle, Buffer, Number], Number),
     binding!("silicts.http.finish", [Handle], Void),
     binding!("silicts.http.close", [Handle], Void),
+    binding!("silicts.udp.bind", [Text, Number], Handle),
+    binding!("silicts.udp.receive", [Handle, Number, Number], Buffer),
+    binding!(
+        "silicts.udp.send",
+        [Handle, Text, Number, Buffer, Number],
+        Number
+    ),
+    binding!("silicts.udp.info", [Handle], Text),
+    binding!("silicts.udp.close", [Handle], Void),
+    binding!("silicts.tls.setTime", [Number], Void),
+    binding!("silicts.tls.listen", [Text, Number, Text], Handle),
+    binding!("silicts.tls.connect", [Text, Number, Text, Number], Handle),
+    binding!("silicts.tls.accept", [Handle, Number], Handle),
+    binding!("silicts.tls.read", [Handle, Number, Number], Buffer),
+    binding!("silicts.tls.write", [Handle, Buffer, Number], Number),
+    binding!("silicts.tls.close", [Handle], Void),
+    binding!("silicts.tls.info", [Handle], Text),
+    binding!("silicts.tls.httpListen", [Text, Number, Text], Handle),
+    binding!("silicts.ws.upgrade", [Handle, Text], Handle),
+    binding!("silicts.ws.read", [Handle, Number, Number], Buffer),
+    binding!("silicts.ws.write", [Handle, Buffer, Number], Number),
+    binding!("silicts.ws.close", [Handle], Void),
 ];
 
 #[cfg(not(target_os = "espidf"))]
@@ -48,5 +74,11 @@ mod host;
 #[cfg(not(target_os = "espidf"))]
 #[path = "network_http.rs"]
 mod http;
+#[cfg(not(target_os = "espidf"))]
+#[path = "network_tls.rs"]
+mod tls;
+#[cfg(not(target_os = "espidf"))]
+#[path = "network_websocket.rs"]
+mod websocket;
 #[cfg(not(target_os = "espidf"))]
 pub use host::Service;

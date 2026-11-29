@@ -17,9 +17,19 @@
 #include <ctype.h>
 #include <math.h>
 #include <unistd.h>
+#include <time.h>
+#include <sys/time.h>
 #include "cJSON.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
+#ifdef UVM_WITH_TLS
+#include "esp_tls.h"
+#include "esp_https_server.h"
+#include "mbedtls/ssl.h"
+#endif
+#ifdef UVM_WITH_WEBSOCKET
+#include "uvm_network_websocket.h"
+#endif
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
@@ -38,6 +48,9 @@
  * copy reads its parser's NUL-delimited header list before async ownership.
  * No private pointer escapes this file or survives the request callback. */
 #include "esp_httpd_priv.h"
+#ifdef UVM_WITH_WEBSOCKET
+#include "uvm_network_ws_observer.h"
+#endif
 #if ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(5, 5, 1)
 #error "Review SilicTS HTTP header-copy adapter before changing ESP-IDF"
 #endif
@@ -48,11 +61,12 @@
 #define JOBS 32
 #define RESOURCES 32
 #define CLIENTS 8
+#define HTTP_SERVERS 2
 #define CHUNK 4096
 #define BODY_LIMIT 16384
 enum { FREE, READY, RUNNING, DONE, TAKEN };
 enum { RESULT_VOID, RESULT_NUMBER, RESULT_STRING, RESULT_BUFFER, RESULT_HANDLE, RESULT_ERROR };
-enum { TCP_LISTENER=1, TCP_SOCKET=2, HTTP_SERVER=3, RESOURCE_HTTP_REQUEST=4 };
+enum { TCP_LISTENER=1, TCP_SOCKET=2, HTTP_SERVER=3, RESOURCE_HTTP_REQUEST=4, UDP_SOCKET=5, TLS_LISTENER=6, TLS_SOCKET=7, WS_SOCKET=8 };
 typedef struct {
     uint32_t kind;
     uint64_t id, generation;
@@ -65,6 +79,18 @@ typedef struct {
     size_t body_left;
     char *metadata, *status;
     cJSON *headers;
+    bool secure, tls_server_side, http11;
+#ifdef UVM_WITH_WEBSOCKET
+    uint64_t ws_writer;
+#endif
+#ifdef UVM_WITH_TLS
+    esp_tls_t *tls;
+    uint64_t tls_writer;
+    bool tls_closing;
+    cJSON *tls_config;
+    esp_tls_cfg_t tls_client;
+    esp_tls_cfg_server_t tls_server;
+#endif
 } resource_t;
 typedef struct {
     int state, result_kind, phase;
@@ -87,7 +113,7 @@ static volatile int workers_active;
 static unsigned workers_blocked;
 static uvm_network_pool worker_pool;
 static TaskHandle_t worker_tasks[UVM_NETWORK_MAX_WORKERS];
-static httpd_handle_t pending_http_wakeup;
+static httpd_handle_t pending_http_wakeup[HTTP_SERVERS];
 static bool started, net_initialized, wifi_initialized, wifi_running, event_loop_owned;
 static esp_netif_t *wifi_interface;
 static esp_event_handler_instance_t wifi_handler, ip_handler;
@@ -184,6 +210,7 @@ static resource_t *allocate(int kind) {
     }return NULL;
 }
 static unsigned count_kind(int kind) { unsigned n=0;for(int i=0;i<RESOURCES;i++)n+=resources[i].kind==kind;return n; }
+static unsigned transport_connections(void);
 static void release(resource_t *r);
 static void handle_result(job_t *j,resource_t *r) {
     char bytes[128];int n=snprintf(bytes,sizeof(bytes),"{\"kind\":%u,\"id\":%llu,\"generation\":%llu}",(unsigned)r->kind,(unsigned long long)r->id,(unsigned long long)r->generation);
@@ -195,23 +222,33 @@ static void handle_result(job_t *j,resource_t *r) {
 static void interrupt_request(void *request) { shutdown(httpd_req_to_sockfd(request),SHUT_RDWR); }
 static void http_wakeup(void *context) { (void)context; }
 static void retry_http_wakeup(void) {
-    if(!pending_http_wakeup)return;
-    if(httpd_queue_work(pending_http_wakeup,http_wakeup,NULL)==ESP_OK)pending_http_wakeup=NULL;
-    else {
-        static bool warned;
-        if(!warned){warned=true;ESP_LOGW("silicts-http","HTTP completion wakeup could not be queued; retrying from worker poll");}
+    for(unsigned index=0;index<HTTP_SERVERS;index++) {
+        if(!pending_http_wakeup[index])continue;
+        if(httpd_queue_work(pending_http_wakeup[index],http_wakeup,NULL)==ESP_OK)pending_http_wakeup[index]=NULL;
+        else {
+            static bool warned;
+            if(!warned){warned=true;ESP_LOGW("silicts-http","HTTP completion wakeup could not be queued; retrying from worker poll");}
+        }
     }
 }
 static void cancel_http_wakeup(httpd_handle_t server) {
-    if(pending_http_wakeup==server)pending_http_wakeup=NULL;
+    for(unsigned index=0;index<HTTP_SERVERS;index++)if(pending_http_wakeup[index]==server)pending_http_wakeup[index]=NULL;
 }
 static void complete_request(void *request) {
     httpd_handle_t server=((httpd_req_t *)request)->handle;
+#ifdef UVM_WITH_WEBSOCKET
+    uvm_ws_observer_arm(request);
+#endif
     if(httpd_req_async_handler_complete(request)==ESP_OK) {
         /* IDF removed the busy socket from select(). Completing ownership alone
          * does not wake that wait; re-arm it for keep-alive traffic via its
          * control socket. No request pointer escapes into queued work. */
-        pending_http_wakeup=server;retry_http_wakeup();
+        bool queued=false;
+        for(unsigned index=0;index<HTTP_SERVERS;index++)queued|=pending_http_wakeup[index]==server;
+        if(!queued)for(unsigned index=0;index<HTTP_SERVERS;index++) {
+            if(!pending_http_wakeup[index]){pending_http_wakeup[index]=server;break;}
+        }
+        retry_http_wakeup();
     }
 }
 static void release_request(resource_t *r,bool close_connection) {
@@ -222,18 +259,37 @@ static void release_request(resource_t *r,bool close_connection) {
     free(r->metadata);free(r->status);cJSON_Delete(r->headers);memset(r,0,sizeof(*r));
 }
 static void release(resource_t *r) {
-    if(r->kind==RESOURCE_HTTP_REQUEST) { release_request(r,true);return; }
+    if(r->kind==TLS_LISTENER)for(int i=0;i<RESOURCES;i++)if(resources[i].kind==TLS_SOCKET&&resources[i].parent==r->id)release(&resources[i]);
+    if(r->kind==RESOURCE_HTTP_REQUEST || r->kind==WS_SOCKET) { release_request(r,true);return; }
     if(r->kind==HTTP_SERVER) {
         /* Caller verifies every child is idle before closing its server. */
-        for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST && resources[i].parent==r->id)release_request(&resources[i],true);
-        httpd_handle_t server=r->server;memset(r,0,sizeof(*r));
+        for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id)release_request(&resources[i],true);
+        httpd_handle_t server=r->server;bool secure=r->secure;
+#ifdef UVM_WITH_TLS
+        cJSON *configuration=r->tls_config;
+#endif
+        memset(r,0,sizeof(*r));
         cancel_http_wakeup(server);
         /* A handler may be waiting for this mutex; stop must not hold it. */
-        unlock();httpd_stop(server);lock();return;
+        unlock();
+#ifdef UVM_WITH_TLS
+        if(secure)httpd_ssl_stop(server);else httpd_stop(server);
+        cJSON_Delete(configuration);
+#else
+        (void)secure;httpd_stop(server);
+#endif
+        lock();return;
     }
+#ifdef UVM_WITH_TLS
+    if(r->tls){
+        if(r->tls_server_side)esp_tls_server_session_delete(r->tls);
+        else {esp_tls_conn_destroy(r->tls);r->fd=-1;}
+    }
+    cJSON_Delete(r->tls_config);
+#endif
     if(r->fd>=0){shutdown(r->fd,SHUT_RDWR);close(r->fd);}memset(r,0,sizeof(*r));
 }
-static bool children_busy(resource_t *r) { for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST && resources[i].parent==r->id && resources[i].owner.busy)return true;return false; }
+static bool children_busy(resource_t *r) { for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id && resources[i].owner.busy)return true;return false; }
 static cJSON *network_info(void) {
     cJSON *v=cJSON_CreateObject(); char address[32]="0.0.0.0";
     esp_netif_ip_info_t ip;
@@ -351,11 +407,14 @@ static esp_err_t http_handler(httpd_req_t *req) {
     if(!text || strlen(text)>CHUNK){free(text);httpd_resp_send_err(req,HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE,"Request metadata exceeds 4 KiB");return ESP_FAIL;}
     lock();resource_t *parent=NULL;
     for(int i=0;i<RESOURCES;i++)if(resources[i].kind==HTTP_SERVER && resources[i].server==req->handle)parent=&resources[i];
-    resource_t *r=parent && !resetting && count_kind(RESOURCE_HTTP_REQUEST)<CLIENTS?allocate(RESOURCE_HTTP_REQUEST):NULL;
+    resource_t *r=parent && !resetting && transport_connections()<CLIENTS?allocate(RESOURCE_HTTP_REQUEST):NULL;
     if(!r){unlock();free(text);httpd_resp_set_status(req,"503 Service Unavailable");httpd_resp_sendstr(req,"Request capacity reached");return ESP_FAIL;}
     esp_err_t err=httpd_req_async_handler_begin(req,&r->request);
     if(err!=ESP_OK){memset(r,0,sizeof(*r));unlock();free(text);return err;}
     r->owner.request=r->request;
+#ifdef UVM_WITH_WEBSOCKET
+    r->http11=uvm_ws_request_http11(req);
+#endif
     r->server=req->handle;r->parent=parent->id;r->body_left=req->content_len;r->metadata=text;r->head=req->method==HTTP_HEAD;r->close_connection=close_connection;
     unlock();return ESP_OK;
 }
@@ -373,19 +432,36 @@ static esp_err_t http_socket_open(httpd_handle_t server,int fd) {
         }
         errno=saved;
     }
-    /* This is a performance hint. IDF retains socket ownership on either
-     * outcome; option failure must not reject or close a working connection. */
+    /* TCP_NODELAY failure alone must not reject a working connection. */
+#ifdef UVM_WITH_WEBSOCKET
+    return uvm_ws_observer_install(server,fd);
+#else
     return ESP_OK;
+#endif
 }
 static void listen_http(job_t *j) {
     const char *host=text_arg(j,0);double port=number_arg(j,1);
     if(!host || (strcmp(host,"0.0.0.0") && strcmp(host,"")) || !integer(port,0,65535)){fail(j,"ESP HTTP listen requires host 0.0.0.0 and port 0..65535");return;}
-    if(count_kind(HTTP_SERVER)){fail(j,"ESP supports one HTTP server per application");return;}
+    if(count_kind(HTTP_SERVER)>=HTTP_SERVERS){fail(j,"ESP supports at most two HTTP/HTTPS servers per application");return;}
+    if(count_kind(TCP_LISTENER)+count_kind(TLS_LISTENER)+count_kind(HTTP_SERVER)>=4){fail(j,"Network listener capacity reached");return;}
     resource_t *r=allocate(HTTP_SERVER);if(!r){fail(j,"Network resource capacity reached");return;}
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.server_port=(uint16_t)port;cfg.max_open_sockets=CLIENTS;cfg.lru_purge_enable=true;cfg.uri_match_fn=httpd_uri_match_wildcard;cfg.recv_wait_timeout=1;cfg.send_wait_timeout=1;cfg.max_resp_headers=32;cfg.stack_size=8192;cfg.open_fn=http_socket_open;
-    esp_err_t err=httpd_start(&r->server,&cfg);
+    /* Each live resource occupies a unique slot. Keep IDF control sockets
+     * distinct even when a listener is closed and reopened out of order. */
+    cfg.ctrl_port+=(uint16_t)(r-resources);
+    esp_err_t err;
+#ifdef UVM_WITH_TLS
+    esp_err_t tls_http_start(job_t *,resource_t *,httpd_config_t *);
+    if(!strcmp(j->operation,"silicts.tls.httpListen"))err=tls_http_start(j,r,&cfg);
+    else
+#endif
+    err=httpd_start(&r->server,&cfg);
     if(err==ESP_OK){httpd_uri_t handler={.uri="/*",.method=HTTP_ANY,.handler=http_handler};err=httpd_register_uri_handler(r->server,&handler);}
-    if(err!=ESP_OK){if(r->server){httpd_handle_t server=r->server;memset(r,0,sizeof(*r));unlock();httpd_stop(server);lock();}else memset(r,0,sizeof(*r));fail_esp(j,"HTTP listen",err);return;}
+    if(err!=ESP_OK){if(r->server)release(r);else {
+#ifdef UVM_WITH_TLS
+        cJSON_Delete(r->tls_config);
+#endif
+        memset(r,0,sizeof(*r));}if(j->phase!=-1)fail_esp(j,"HTTP listen",err);return;}
     struct sockaddr_in address;socklen_t address_size=sizeof(address);
     r->fd=getsockname(((struct httpd_data *)r->server)->listen_fd,(struct sockaddr *)&address,&address_size)==0?ntohs(address.sin_port):(int)port;
     handle_result(j,r);
@@ -393,7 +469,7 @@ static void listen_http(job_t *j) {
 static void tcp_listen(job_t *j) {
     const char *host=text_arg(j,0);double port=number_arg(j,1);struct sockaddr_in address={.sin_family=AF_INET};
     if(!host || !integer(port,0,65535) || inet_pton(AF_INET,host,&address.sin_addr)!=1){fail(j,"TCP listen requires an IPv4 address and port 0..65535");return;}
-    if(count_kind(TCP_LISTENER)>=4){fail(j,"TCP listener capacity reached");return;}
+    if(count_kind(TCP_LISTENER)+count_kind(TLS_LISTENER)+count_kind(HTTP_SERVER)>=4){fail(j,"Network listener capacity reached");return;}
     int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP),yes=1;address.sin_port=htons((uint16_t)port);
     if(fd<0){fail_errno(j,"TCP socket");return;}
     setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
@@ -406,7 +482,7 @@ static void tcp_connect(job_t *j) {
         if(!host||strlen(host)>253||!integer(port,1,65535)){fail(j,"TCP connect requires a host and port 1..65535");return;}
         deadline(j,2,5000);if(j->phase==-1)return;
         if(j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
-        if(count_kind(TCP_SOCKET)>=CLIENTS){fail(j,"TCP connection capacity reached");return;}
+        if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
         dns_query_t *query=NULL;
         portENTER_CRITICAL(&job_mux);
         for(int i=0;i<4;i++){if(dns_queries[i].used&&dns_queries[i].done&&dns_queries[i].abandoned)dns_queries[i].used=false;if(!dns_queries[i].used&&!query){query=&dns_queries[i];memset(query,0,sizeof(*query));query->used=true;query->token=j->token;strcpy(query->host,host);}}
@@ -447,7 +523,7 @@ static void tcp_operation(job_t *j,const char *op) {
     }
     if(j->phase==0){deadline(j,!strcmp(op,"accept")?1:2,0);if(j->phase==-1)return;j->phase=1;}
     if(!strcmp(op,"accept")) {
-        if(count_kind(TCP_SOCKET)>=CLIENTS){fail(j,"TCP connection capacity reached");return;}
+        if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
         int fd=accept(r->fd,NULL,NULL);
         if(fd>=0){fcntl(fd,F_SETFL,O_NONBLOCK);resource_t *socket=allocate(TCP_SOCKET);if(!socket){close(fd);fail(j,"Network resource capacity reached");return;}socket->fd=fd;handle_result(j,socket);return;}
     } else if(!strcmp(op,"read")) {
@@ -492,7 +568,7 @@ static void http_operation(job_t *j,const char *op) {
     if(r->kind!=HTTP_SERVER && r->kind!=RESOURCE_HTTP_REQUEST){fail(j,"Expected HTTP handle");return;}
     if(!strcmp(op,"close")){
         if(r->owner.busy){j->phase=1;uvm_http_interrupt(&r->owner,interrupt_request);return;}
-        if(children_busy(r)){j->phase=1;for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST && resources[i].parent==r->id && resources[i].owner.busy)uvm_http_interrupt(&resources[i].owner,interrupt_request);return;}
+        if(children_busy(r)){j->phase=1;for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id && resources[i].owner.busy)uvm_http_interrupt(&resources[i].owner,interrupt_request);return;}
         release(r);void_result(j);return;
     }
     if(!strcmp(op,"next")) {
@@ -554,6 +630,7 @@ static void http_operation(job_t *j,const char *op) {
     r->response_sent=true;
     if(finish){release_request(r,r->body_left!=0||r->close_connection);void_result(j);}else{j->number=amount;result(j,RESULT_NUMBER,NULL,0);}
 }
+#include "uvm_network_transports.h"
 static void step(job_t *j) {
     const char *op=j->operation;
     lock();
@@ -572,10 +649,43 @@ static void step(job_t *j) {
     }
     else if(!strncmp(op,"silicts.tcp.",12))tcp_operation(j,op+12);
     else if(!strncmp(op,"silicts.http.",13))http_operation(j,op+13);
+#ifdef UVM_WITH_UDP
+    else if(!strncmp(op,"silicts.udp.",12))udp_operation(j,op+12);
+#endif
+#ifdef UVM_WITH_TLS
+    else if(!strncmp(op,"silicts.tls.",12))tls_operation(j,op+12);
+#endif
+#ifdef UVM_WITH_WEBSOCKET
+    else if(!strncmp(op,"silicts.ws.",11))ws_operation(j,op+11);
+#endif
     else fail(j,"Unknown ESP network operation");
     unlock();
 }
 static void clear_job(job_t *j) { cJSON_Delete(j->args);free(j->input);free(j->output);memset(j,0,sizeof(*j)); }
+/* Cancellation must keep retry buffers alive until every unlocked I/O owner
+ * has returned. Interrupt first, then let a later worker poll release/free. */
+static bool cancel_resource(uint64_t id) {
+    resource_t *r=by_id(id);if(!r)return true;
+    if(r->kind==HTTP_SERVER) {
+        bool busy=false;
+        for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id) {
+            uvm_http_interrupt(&resources[i].owner,interrupt_request);
+            busy|=resources[i].owner.busy;
+        }
+        if(busy)return false;
+    }
+    if(r->owner.busy){uvm_http_interrupt(&r->owner,interrupt_request);return false;}
+    release(r);return true;
+}
+static bool cancel_job_resources(job_t *j) {
+    bool ready=cancel_resource(j->created);
+    if(!strcmp(j->operation,"silicts.wifi.start") && wifi_owner_token==j->token)stop_wifi();
+    if((!strncmp(j->operation,"silicts.http.",13)||!strncmp(j->operation,"silicts.ws.",11)||!strcmp(j->operation,"silicts.tls.write")||!strcmp(j->operation,"silicts.tls.close")) && !j->created) {
+        const cJSON *id=cJSON_GetObjectItemCaseSensitive(arg(j,0),"id");
+        if(cJSON_IsNumber(id))ready=cancel_resource((uint64_t)id->valuedouble)&&ready;
+    }
+    return ready;
+}
 static void worker(void *argument) {
     (void)argument;unsigned cursor=0;
     for(;;) {
@@ -587,12 +697,13 @@ static void worker(void *argument) {
         if(!cancelled(j))step(j);
         if(cancelled(j)) {
             abandon_dns(j->token);
-            lock();resource_t *r=by_id(j->created);if(r&&!r->owner.busy)release(r);
-            if(!strcmp(j->operation,"silicts.wifi.start") && wifi_owner_token==j->token)stop_wifi();
-            if(!strncmp(j->operation,"silicts.http.",13) && !j->created){const cJSON *id=cJSON_GetObjectItemCaseSensitive(arg(j,0),"id");if(cJSON_IsNumber(id)){r=by_id((uint64_t)id->valuedouble);if(r && r->kind==RESOURCE_HTTP_REQUEST && !r->owner.busy)release(r);}}
-            unlock();
-            cJSON_Delete(j->args);free(j->input);free(j->output);
-            portENTER_CRITICAL(&job_mux);memset(j,0,sizeof(*j));workers_active--;portEXIT_CRITICAL(&job_mux);
+            lock();bool ready=cancel_job_resources(j);unlock();
+            if(ready) {
+                cJSON_Delete(j->args);free(j->input);free(j->output);
+                portENTER_CRITICAL(&job_mux);memset(j,0,sizeof(*j));workers_active--;portEXIT_CRITICAL(&job_mux);
+            } else {
+                portENTER_CRITICAL(&job_mux);j->state=READY;workers_active--;portEXIT_CRITICAL(&job_mux);
+            }
         } else {
             portENTER_CRITICAL(&job_mux);j->state=j->phase==-1?DONE:READY;workers_active--;portEXIT_CRITICAL(&job_mux);
         }
@@ -661,14 +772,14 @@ int uvm_network_shutdown(void) {
      * objects. Only after workers leave do we complete/free those objects. */
     lock();
     for(int i=0;i<RESOURCES;i++) {
-        if(resources[i].kind==RESOURCE_HTTP_REQUEST)uvm_http_interrupt(&resources[i].owner,interrupt_request);
-        else if(resources[i].kind==TCP_SOCKET || resources[i].kind==TCP_LISTENER)shutdown(resources[i].fd,SHUT_RDWR);
+        if(resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET)uvm_http_interrupt(&resources[i].owner,interrupt_request);
+        else if(resources[i].fd>=0 && resources[i].kind!=HTTP_SERVER)shutdown(resources[i].fd,SHUT_RDWR);
     }
     unlock();
     int64_t until=now_ms()+6000;
     while(workers_active && now_ms()<until)vTaskDelay(pdMS_TO_TICKS(5));
     if(workers_active)return -1; /* Keep live worker references valid; refuse restart. */
-    lock();for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST)release(&resources[i]);
+    lock();for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET)release(&resources[i]);
     for(int i=0;i<RESOURCES;i++)if(resources[i].kind)release(&resources[i]);
     stop_wifi();
     if(event_loop_owned){esp_event_loop_delete_default();event_loop_owned=false;}generation++;unlock();

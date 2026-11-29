@@ -1,5 +1,8 @@
 # Wi-Fi, TCP, and HTTP
 
+WebSocket, UDP, TLS streams and HTTPS APIs are described in the
+[protocol extensions guide](network-protocols-guide.md).
+
 SilicTS networking runs the same executable TypeScript SDK modules in the desktop interpreter, desktop LLVM AOT, and ESP32-S3 firmware. The [Wi-Fi server example](../examples/wifi-server/README.md) serves a dashboard rendered on the device for each request. Its forms work with browser JavaScript disabled.
 
 This is an experimental, bounded networking subset. Desktop sockets are real operating-system sockets; desktop Wi-Fi reports `simulated: true` and does not change the computer's network settings. ESP32 uses ESP-IDF Wi-Fi, lwIP TCP, and the ESP-IDF HTTP server. Firmware compilation/linking and physical radio testing are separate checks.
@@ -12,6 +15,10 @@ This is an experimental, bounded networking subset. Desktop sockets are real ope
 | `@silicts/net` | [sdk/net](../sdk/net/index.ts) | Interface information and shared types |
 | `@silicts/tcp` | [sdk/tcp](../sdk/tcp/index.ts) | Listening, connecting, accepting, and byte streams |
 | `@silicts/http` | [sdk/http](../sdk/http/index.ts) | Requests, streamed responses, server lifecycle |
+| `@silicts/https` | [sdk/https](../sdk/https/index.ts) | Certificate-configured HTTPS listeners |
+| `@silicts/tls` | [sdk/tls](../sdk/tls/index.ts) | Verified encrypted streams and explicit verification time |
+| `@silicts/udp` | [sdk/udp](../sdk/udp/index.ts) | Bounded IPv4 datagrams |
+| `@silicts/websocket` | [sdk/websocket](../sdk/websocket/index.ts) | HTTP upgrades, bounded text/binary messages and control frames |
 | `@silicts/web` | [sdk/web](../sdk/web/index.ts) | Routing and middleware |
 | `@silicts/ssr` | [sdk/ssr](../sdk/ssr/index.ts) | Request-time HTML rendering; see [SSR](ssr-guide.md) |
 | `@silicts/resources` | [sdk/resources](../sdk/resources/index.ts) | Packaged raw files, metadata, bounded reads |
@@ -64,7 +71,7 @@ try {
 }
 ```
 
-`connect({ host, port, timeoutMs })` returns the same `Socket` type. `info()` reports the local address and actual port, including when a listener selected port `0`; accepted/connected sockets also report peer information. Use IPv4 addresses for portable host/device behavior. Desktop DNS and TLS are not implemented in this milestone.
+`connect({ host, port, timeoutMs })` returns the same `Socket` type. `info()` reports the local address and actual port, including when a listener selected port `0`; accepted/connected sockets also report peer information. Use IPv4 addresses for portable host/device behavior. General DNS resolution is not provided by this API. Use `@silicts/tls` for verified encrypted streams.
 
 TCP has no message boundaries. One `read()` can contain part of a message or several messages; application protocols must frame their data. Each read is bounded to 1–4096 bytes. `write()` divides larger data into chunks and awaits local transport progress. Completion means the local transport accepted the bytes, not that the peer application processed them. Keep the source Buffer unchanged until `write()` finishes, since later chunks are copied when submitted.
 
@@ -134,7 +141,7 @@ The desktop provider allows eight connections, four listeners, 4 KiB HTTP header
 
 Ambiguous framing and duplicate headers are rejected. Chunked request bodies are explicitly unsupported and rejected; chunked response streaming and eligible HTTP/1.1 connection reuse are supported. The ESP32 header enumeration adapter is pinned to ESP-IDF 5.5.1 and checked at compile time. Upgrading IDF requires reviewing that adapter.
 
-WebSockets, a general HTTP client, HTTPS/TLS, UDP, IPv6, authentication/session middleware, automatic hydration, and a public real-thread API remain later work. This milestone provides a local development server.
+WebSockets, HTTPS/TLS and UDP are available as [separate protocol modules](network-protocols-guide.md). A general HTTP client, IPv6, authentication/session middleware, automatic hydration, and a public real-thread API remain later work. The dashboard is a local development server.
 
 ## Validation
 

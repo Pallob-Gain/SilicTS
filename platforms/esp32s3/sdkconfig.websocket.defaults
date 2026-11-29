@@ -1,0 +1,5 @@
+# SilicTS optional WebSocket request admission. Project license not selected.
+# IDF rejects Upgrade requests before dispatch unless this is enabled.
+# Our wildcard handler stays is_websocket=false: SilicTS owns validation,
+# the 101 response, bounded framing, and the asynchronous connection lifetime.
+CONFIG_HTTPD_WS_SUPPORT=y

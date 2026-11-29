@@ -5,8 +5,8 @@ import * as wifi from '@silicts/wifi';
 import { createDashboard } from './routes';
 import { settings } from './config';
 
-// GPIO7 is STATUS_LED on the reference board and exists on the desktop profile.
-const statusLedPin = 7;
+// Use an exposed output on Hosyond; neither pin implies an onboard LED.
+const statusLedPin = target.id === 'hosyond-esp32s3-2.8cap' ? target.pins.GPIO2 : 7;
 const led = gpio.output({ pin: statusLedPin, initial: false });
 const network = settings.mode === 'station'
 	? await wifi.connect({ ssid: settings.ssid, password: settings.password, timeoutMs: 15000, powerSave: 'none' })

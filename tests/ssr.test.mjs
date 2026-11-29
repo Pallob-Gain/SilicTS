@@ -61,7 +61,7 @@ test('literal HTML attributes and adjacent markup are emitted as coalesced const
 	const source = `/** @jsxImportSource @silicts/ssr */
 export function App() { return <main className="dashboard"><a href="/settings?a=1&amp;b=2">Home</a><input disabled checked={false} value={'<&"'}/><p data-count={-2}>{'hello'}{17}{null}{false}</p></main>; }`;
 	const lowered = lowerHtmlSource(source, 'app.jsx', () => undefined);
-	assert.doesNotMatch(lowered, /await __silicts_html_(attribute|child|write)\(/);
+	assert.doesNotMatch(lowered, /__silicts_html_(attribute|child)\(/);
 	assert.equal((lowered.match(/await __silicts_html_writer\.write\(/g) ?? []).length, 1);
 	assert.match(lowered, /&lt;&amp;&quot;/);
 	assert.match(lowered, /disabled/);
@@ -75,7 +75,7 @@ test('unsafe literal URLs and invalid literal Boolean attributes fail before com
 	}
 	assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return <input disabled="false"/>; }`, 'app.jsx', () => undefined), /Boolean attribute/);
 	const dynamic = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <a title={props.title} href={props.url}>x</a>; }`, 'app.jsx', () => undefined);
-	assert.match(dynamic, /await __silicts_html_attribute\(__silicts_html_writer, "title", props.title/);
-	assert.match(dynamic, /await __silicts_html_attribute\(__silicts_html_writer, "href", props.url/);
+	assert.match(dynamic, /__silicts_html_attribute\(__silicts_html_writer, "title", props.title/);
+	assert.match(dynamic, /__silicts_html_attribute\(__silicts_html_writer, "href", props.url/);
 	assert.ok(dynamic.indexOf('"title", props.title') < dynamic.indexOf('"href", props.url'));
 });

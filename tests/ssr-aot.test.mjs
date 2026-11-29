@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
-import { app, heading, main, expected } from './ssr-fixtures.mjs';
+import { app, heading, main, expected, fastWriterChecks } from './ssr-fixtures.mjs';
+import { coalescingChecks } from './ssr-coalescing-fixture.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
@@ -80,7 +81,7 @@ test('LLVM streams request-time JSX with interpreter parity at O0/O2 and reset',
 	assert.ok(clang, missing);
 	await mkdir(join(root, 'out'), { recursive: true });
 	const directory = await mkdtemp(join(root, 'out', 'ssr-aot-'));
-	const binary = compileSource(`import { Large } from './large';\n${main}${tail}`, {
+	const binary = compileSource(`import { Large } from './large';\n${main}${fastWriterChecks}${coalescingChecks}${tail}`, {
 		fileName: join(directory, 'main.ts'), files: { 'app.jsx': app, 'heading.jsx': heading, 'large.jsx': large }, target: 'desktop',
 	});
 	const input = join(directory, 'app.uvm'); await writeFile(input, binary);

@@ -11,7 +11,7 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
-import { validateFirmwareBuildConfig } from './firmware-config.mjs';
+import { validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareFeatures } from './firmware-features.mjs';
@@ -29,7 +29,7 @@ export async function verifyFirmware(directory,tools) {
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
 	const board=firmwareBoard(manifest.target);
 	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
-	let buildOptions;
+	let buildOptions,resolvedConfig;
 	if(manifest.buildOptions!==undefined) {
 		check(manifest.console!==undefined,'Firmware build options require a console descriptor');
 		buildOptions=validateFirmwareOptions(manifest.buildOptions,board,manifest.console);
@@ -38,7 +38,10 @@ export async function verifyFirmware(directory,tools) {
 		const expected=firmwareConsole(manifest.console?.transport,board);
 		check(Object.keys(manifest.console).length===Object.keys(expected).length&&Object.entries(expected).every(([key,value])=>manifest.console[key]===value),'Invalid firmware console descriptor');
 		const configFile=await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json'));
-		validateFirmwareBuildConfig(JSON.parse(await readFile(configFile,'utf8')),board,expected,buildOptions);
+		const config=JSON.parse(await readFile(configFile,'utf8'));
+		resolvedConfig=config;
+		validateFirmwareMemoryConfig(config);
+		validateFirmwareBuildConfig(config,board,expected,buildOptions);
 	}
 	const layout=firmwareFlashLayout(manifest.flashLayout);
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
@@ -62,6 +65,7 @@ export async function verifyFirmware(directory,tools) {
 		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
 	}
 	let externalBytes=0;const externalAssets=[];
+	if(features&&resolvedConfig)validateFirmwareProtocolConfig(resolvedConfig,features);
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
 		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');

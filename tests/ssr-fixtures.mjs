@@ -74,3 +74,36 @@ console.log(chunks.join(''));
 ${snapshotChecks}
 ${escapeChecks}
 `;
+
+export const fastWriterChecks = `
+async function checkFastWriter(): Promise<void> {
+	const output: string[] = [];
+	let attempts = 0, fallback = 0, active = false;
+	const writer = {
+		tryWrite(text: string): boolean {
+			if (active) throw new Error('SSR advanced while fallback write was pending');
+			if (text.length > 256) throw new Error('Oversized fast SSR chunk');
+			attempts++;
+			if (attempts % 3 === 1) return false;
+			output.push(text); return true;
+		},
+		write: async (text: string): Promise<void> => {
+			if (active) throw new Error('Overlapping SSR fallback writes');
+			active = true; fallback++;
+			await Promise.resolve();
+			output.push(text); active = false;
+		}
+	};
+	await render(App, ${JSON.stringify(props)}, writer);
+	if (output.join('') !== ${JSON.stringify(expected)}) throw new Error('Fast SSR output differs');
+	if (attempts === 0 || fallback < 2) throw new Error('SSR fast/fallback paths were not exercised');
+	output.length = 0;
+	await child(writer, ${JSON.stringify(unicodeCases[2])});
+	if (output.join('') !== ${JSON.stringify(escapedText(unicodeCases[2]))}) throw new Error('Fast escaped Unicode mismatch');
+	let rejected = false;
+	try { await attribute(writer, 'href', 'javascript:alert(1)', false, true); }
+	catch (error) { rejected = true; }
+	if (!rejected) throw new Error('Fast writer bypassed URL validation');
+}
+await checkFastWriter();
+`;

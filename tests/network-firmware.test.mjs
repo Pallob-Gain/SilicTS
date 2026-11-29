@@ -221,18 +221,19 @@ typedef struct { httpd_handle_t handle; } httpd_req_t;
 #define ESP_OK 0
 #define WIFI_PS_NONE 0
 #define WIFI_PS_MIN_MODEM 1
-static httpd_handle_t pending_http_wakeup;
+#define HTTP_SERVERS 2
+static httpd_handle_t pending_http_wakeup[HTTP_SERVERS];
 static unsigned wake_calls,wake_warnings,async_completions;
-static int server_token;
+static int server_token,second_server_token;
 static bool queue_failure;
 static void (*queued_work)(void *);
 static int httpd_queue_work(httpd_handle_t handle,void (*work)(void *),void *context) {
-    assert(handle==&server_token && work && !context);wake_calls++;
+    assert((handle==&server_token || handle==&second_server_token) && work && !context);wake_calls++;
     if(queue_failure)return -1;
     queued_work=work;return ESP_OK;
 }
 static int httpd_req_async_handler_complete(void *value) {
-    httpd_req_t *request=value;assert(request->handle==&server_token);
+    httpd_req_t *request=value;assert(request->handle==&server_token || request->handle==&second_server_token);
     request->handle=NULL;async_completions++;return ESP_OK;
 }
 #define ESP_LOGW(...) (++wake_warnings)
@@ -240,21 +241,28 @@ static int httpd_req_async_handler_complete(void *value) {
 static void wakeup_policy(void) {
     httpd_req_t request={.handle=&server_token};
     complete_request(&request);
-    assert(!request.handle && async_completions==1 && wake_calls==1 && !pending_http_wakeup);
+    assert(!request.handle && async_completions==1 && wake_calls==1 && !pending_http_wakeup[0]);
     assert(queued_work);queued_work(NULL); /* Wake work retains no freed request. */
     queued_work=NULL;queue_failure=true;request.handle=&server_token;
     complete_request(&request);
-    assert(!request.handle && async_completions==2 && pending_http_wakeup==&server_token);
+    assert(!request.handle && async_completions==2 && pending_http_wakeup[0]==&server_token);
     assert(wake_calls==2 && wake_warnings==1 && !queued_work);
-    retry_http_wakeup();assert(wake_calls==3 && wake_warnings==1 && pending_http_wakeup);
+    retry_http_wakeup();assert(wake_calls==3 && wake_warnings==1 && pending_http_wakeup[0]);
     queue_failure=false;retry_http_wakeup();
-    assert(wake_calls==4 && !pending_http_wakeup && queued_work);queued_work(NULL);
+    assert(wake_calls==4 && !pending_http_wakeup[0] && queued_work);queued_work(NULL);
     retry_http_wakeup();assert(wake_calls==4); /* No work queued without a pending completion. */
     queue_failure=true;request.handle=&server_token;complete_request(&request);
-    assert(pending_http_wakeup==&server_token && async_completions==3);
-    cancel_http_wakeup(NULL);assert(pending_http_wakeup==&server_token);
-    cancel_http_wakeup(&server_token);assert(!pending_http_wakeup);
+    assert(pending_http_wakeup[0]==&server_token && async_completions==3);
+    cancel_http_wakeup(NULL);assert(pending_http_wakeup[0]==&server_token);
+    cancel_http_wakeup(&server_token);assert(!pending_http_wakeup[0]);
     retry_http_wakeup();assert(wake_calls==5); /* Closed servers cannot be retried. */
+    request.handle=&server_token;complete_request(&request);
+    request.handle=&second_server_token;complete_request(&request);
+    assert(pending_http_wakeup[0]==&server_token && pending_http_wakeup[1]==&second_server_token);
+    cancel_http_wakeup(&server_token);
+    request.handle=&second_server_token;complete_request(&request);
+    assert(!pending_http_wakeup[0] && pending_http_wakeup[1]==&second_server_token); /* No duplicate loses the other listener's slot. */
+    queue_failure=false;retry_http_wakeup();assert(!pending_http_wakeup[0] && !pending_http_wakeup[1]);
 }
 static void station_policy(const char *json,bool ap,int expected) {
     cJSON *config=cJSON_Parse(json);assert(config);

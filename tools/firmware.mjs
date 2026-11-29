@@ -10,7 +10,7 @@ import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout } from './firmware-layout.mjs';
-import { mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig } from './firmware-config.mjs';
+import { mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
@@ -93,6 +93,9 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
+	if(features.networkApis.includes('tls'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.tls.defaults'),'utf8'));
+	if(features.networkApis.includes('udp'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.udp.defaults'),'utf8'));
+	if(features.networkApis.includes('ws'))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8'));
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareBoardSdkconfig(board,console,buildOptions));
 	if(native.needsArduino) {
 		defaults=mergeFirmwareSdkconfig(defaults,CORE_DEBUG_LEVELS.map(level=>`CONFIG_ARDUHAL_LOG_DEFAULT_LEVEL_${level.toUpperCase()}=${level===buildOptions.coreDebugLevel?'y':'n'}`).join('\n')+'\nCONFIG_ARDUHAL_ESP_LOG=n\n');
@@ -184,7 +187,10 @@ export async function buildFirmware(options) {
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
 	const buildEnv={...tools.env,IDF_COMPONENT_MANAGER:'0'};
 	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
-	validateFirmwareBuildConfig(JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8')),board,consoleConfig,buildOptions);
+	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
+	validateFirmwareMemoryConfig(resolvedConfig);
+	validateFirmwareProtocolConfig(resolvedConfig,features);
+	validateFirmwareBuildConfig(resolvedConfig,board,consoleConfig,buildOptions);
 	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
 	const elf=join(directory,'firmware.elf'),appBin=join(directory,'firmware.bin'),mergedBin=join(directory,'firmware-merged.bin');
 	await copyFile(join(build,'uvm_firmware.elf'),elf);await copyFile(join(build,'uvm_firmware.bin'),appBin);
