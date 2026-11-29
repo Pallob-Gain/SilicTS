@@ -466,6 +466,24 @@ impl Package {
         } else {
             output.push_str("null");
         }
+        // Include every retained widget, including initially hidden tabs. Build
+        // tooling must select native controls without executing startup or bindings.
+        output.push_str(",\"widgets\":[");
+        for (id, widget) in self.widgets.iter().enumerate() {
+            if id != 0 {
+                output.push(',');
+            }
+            output.push_str("{\"kind\":");
+            json_string(&mut output, widgets::NAMES[widget.kind as usize]);
+            output.push_str(",\"config\":");
+            if let Some(control) = &widget.control {
+                output.push_str(&control.config);
+            } else {
+                output.push_str("null");
+            }
+            output.push('}');
+        }
+        output.push(']');
         output.push_str(",\"assets\":");
         self.assets.json(&mut output);
         if !self.assets.resources.is_empty() {

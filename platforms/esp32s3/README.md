@@ -23,7 +23,11 @@ firmware omits the LVGL Rust dependency, native LVGL sources/fonts, panel and to
 adapters, and direct `esp_lcd` dependency. Packages without network native imports
 omit the SilicTS network backend and its direct Wi-Fi/HTTP requirements. Native
 library recipes preserve any dependencies they require. The manifest records
-`features` and `platformComponents`; see [firmware feature selection](../../docs/firmware-features.md)
+`features`, `guiWidgets` and `platformComponents`. Only the selected panel/touch
+adapter and required advanced LVGL controls are included; complete fonts and basic
+controls remain shared. GUI apps with imported native libraries conservatively
+retain controls until native recipes describe their LVGL requirements.
+See [firmware feature selection](../../docs/firmware-features.md)
 for evidence and the current shared networking/peripheral groups.
 
 Display applications create an optional touch controller before the display:

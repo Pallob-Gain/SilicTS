@@ -18,10 +18,10 @@ use uvm_runtime::{
     platform::{Bus, GpioEvent, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
-#[cfg(uvm_network)]
-mod network;
 #[cfg(uvm_filesystem)]
 mod filesystem;
+#[cfg(uvm_network)]
+mod network;
 mod application {
     include!(concat!(env!("OUT_DIR"), "/app.rs"));
 }
@@ -29,9 +29,9 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 extern "C" {
     fn uvm_board_id() -> *const std::ffi::c_char;
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
     fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
     fn uvm_touch_open(
         port: u32,
         sda: u32,
@@ -45,7 +45,7 @@ extern "C" {
         rotation: i32,
         calibration_flags: u32,
     ) -> i32;
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
     fn uvm_touch_close();
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
     fn uvm_gpio_read(pin: u32) -> i32;
@@ -257,7 +257,9 @@ impl PlatformHardware for Hardware {
         if !request.operation.starts_with("silicts.fs.") {
             return self.0.borrow_mut().network.start(request, completion);
         }
-        Err(uvm_runtime::native_async::StartError::Rejected("ENOTSUP: native provider is not linked".into()))
+        Err(uvm_runtime::native_async::StartError::Rejected(
+            "ENOTSUP: native provider is not linked".into(),
+        ))
     }
     #[cfg(any(uvm_network, uvm_filesystem))]
     fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
@@ -291,6 +293,10 @@ impl PlatformHardware for Hardware {
             .map_err(|_| "Invalid firmware board identity")?;
         if hardware.target != board || hardware.chip != "esp32s3" {
             return Err(format!("Firmware requires the {board} target"));
+        }
+        #[cfg(all(feature = "gui", not(uvm_touch_ft6336g)))]
+        if hardware.resolved_touch()?.is_some() {
+            return Err("Touch driver is not included in this firmware".into());
         }
         let mut device = self.0.borrow_mut();
         device.buses = hardware.buses.clone();
@@ -436,7 +442,7 @@ impl PlatformHardware for Hardware {
         {
             return Err("Virtual touch is only available in the desktop simulator".into());
         }
-        #[cfg(feature = "gui")]
+        #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
         if let Some(touch) = hardware.resolved_touch()? {
             let (width, height) = device.display.ok_or("Physical touch requires a display")?;
             if touch.driver != "ft6336g" {
@@ -669,13 +675,16 @@ impl PlatformHardware for Hardware {
             uvm_peripherals_close_all();
             #[cfg(feature = "gui")]
             {
+                #[cfg(uvm_touch_ft6336g)]
                 uvm_touch_close();
                 uvm_display_close();
             }
         }
         #[cfg(uvm_filesystem)]
         device.filesystem.shutdown();
-        unsafe { uvm_buses_close(); }
+        unsafe {
+            uvm_buses_close();
+        }
         #[cfg(uvm_network)]
         device.network.shutdown();
         device.buses.clear();
@@ -939,30 +948,33 @@ fn run() -> Result<(), String> {
                     renderer = None;
                 }
             }
-            let (mut x, mut y) = (0u32, 0u32);
-            match unsafe { uvm_touch_poll(&mut x, &mut y) } {
-                phase @ 1..=3 => {
-                    let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
-                        1 => renderer.pointer_down(x.into(), y.into()),
-                        2 => renderer.pointer_move(x.into(), y.into()),
-                        _ => renderer.pointer_up(x.into(), y.into()),
-                    });
-                    if let Some(event) = event {
-                        command(
-                            &mut runtime,
-                            &control,
-                            &device,
-                            &mut renderer,
-                            &event.command(),
-                        );
+            #[cfg(uvm_touch_ft6336g)]
+            {
+                let (mut x, mut y) = (0u32, 0u32);
+                match unsafe { uvm_touch_poll(&mut x, &mut y) } {
+                    phase @ 1..=3 => {
+                        let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
+                            1 => renderer.pointer_down(x.into(), y.into()),
+                            2 => renderer.pointer_move(x.into(), y.into()),
+                            _ => renderer.pointer_up(x.into(), y.into()),
+                        });
+                        if let Some(event) = event {
+                            command(
+                                &mut runtime,
+                                &control,
+                                &device,
+                                &mut renderer,
+                                &event.command(),
+                            );
+                        }
                     }
+                    -1 => {
+                        println!("console.error: Touch controller read failed; reset required");
+                        runtime.command("dispose");
+                        renderer = None;
+                    }
+                    _ => {}
                 }
-                -1 => {
-                    println!("console.error: Touch controller read failed; reset required");
-                    runtime.command("dispose");
-                    renderer = None;
-                }
-                _ => {}
             }
             // Timers and pointer input may both enqueue native control
             // events. Deliver them outside renderer/driver borrows, with a

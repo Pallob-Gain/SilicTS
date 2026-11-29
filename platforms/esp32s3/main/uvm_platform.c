@@ -5,7 +5,9 @@
 #include "uvm_board_config.h"
 #include "uvm_i2c.h"
 #ifdef UVM_WITH_GUI
+#ifdef UVM_DISPLAY_ILI9341
 #include "uvm_panel_ili9341.h"
+#endif
 #include "uvm_display_orientation.h"
 #endif
 #include "uvm_console.h"
@@ -242,6 +244,13 @@ int32_t uvm_display_set_brightness(double percent) {
 
 int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode, int32_t rotation, uint32_t mirrors, uint32_t color_order, uint32_t invert_color) {
     if (driver > 1 || (driver == 1 && !((width == 240 && height == 320) || (width == 320 && height == 240)))) return ESP_ERR_INVALID_ARG;
+    /* Reject unlinked drivers before changing a live display or allocating DMA. */
+#ifndef UVM_DISPLAY_ST7789
+    if (driver == 0) return ESP_ERR_NOT_SUPPORTED;
+#endif
+#ifndef UVM_DISPLAY_ILI9341
+    if (driver == 1) return ESP_ERR_NOT_SUPPORTED;
+#endif
     if ((port != 2 && port != 3) || width < 1 || width > 320 || height < 1 || height > 320 || mode > 3 || hz == 0 || hz > 40000000 || !valid_pin(sck) || !valid_pin(mosi) || !valid_pin(dc) || (miso >= 0 && !valid_pin(miso)) || (cs >= 0 && !valid_pin(cs)) || (reset >= 0 && !valid_pin(reset))) return ESP_ERR_INVALID_ARG;
     if ((rotation != -1 && !uvm_rotation_valid(rotation)) || mirrors > 3 || color_order > 1 || invert_color > 1) return ESP_ERR_INVALID_ARG;
     if (rotation >= 0) {
@@ -282,7 +291,15 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
      * packages. New descriptions carry panel-specific color calibration. */
     bool bgr = rotation < 0 ? driver == 1 : color_order == 1;
     esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = bgr ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
-    if (error == ESP_OK) error = driver == 1 ? uvm_new_panel_ili9341(panel_io, &device, &panel) : esp_lcd_new_panel_st7789(panel_io, &device, &panel);
+    if (error == ESP_OK) {
+        error = ESP_ERR_NOT_SUPPORTED;
+#ifdef UVM_DISPLAY_ILI9341
+        if (driver == 1) error = uvm_new_panel_ili9341(panel_io, &device, &panel);
+#endif
+#ifdef UVM_DISPLAY_ST7789
+        if (driver == 0) error = esp_lcd_new_panel_st7789(panel_io, &device, &panel);
+#endif
+    }
     if (error == ESP_OK) error = esp_lcd_panel_reset(panel);
     if (error == ESP_OK) error = esp_lcd_panel_init(panel);
     if (error == ESP_OK && rotation >= 0) {

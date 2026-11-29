@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CHIP_PROFILES, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
-import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
+import { firmwareBoard, firmwareConsole, firmwareLegacyTouch } from './firmware-boards.mjs';
 
 export const MAX_FIRMWARE_PACKAGE_BYTES=8*1024*1024;
 const markerText='uvm-firmware-v1\n';
@@ -96,7 +96,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 		pins.add(console.tx);pins.add(console.rx);
 	}
 	const onboard=usesOnboardDisplay(board,validated.display,validated.buses);
-	const legacyTouch=onboard&&!Object.hasOwn(hardware,'touch')?board.defaultTouch:null;
+	const legacyTouch=firmwareLegacyTouch({...hardware,display:validated.display,buses:validated.buses},board);
 	if(onboard) {
 		if(board.defaultDisplay.backlightPin!==undefined)pins.add(board.defaultDisplay.backlightPin);
 	}

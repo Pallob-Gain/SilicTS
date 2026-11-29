@@ -447,8 +447,8 @@ int main(void) {
 `);
 });
 
-test('display setup propagates calibrated orientation and releases failed panel resources', options, () => {
-	check('display-lifecycle-', 'uvm_platform.c', common + orientation + String.raw`
+const displayImplementation = source => source.slice(source.indexOf('void uvm_display_close('), source.indexOf('#endif /* UVM_WITH_GUI */'));
+const displayStubs = common + orientation + String.raw`
 #define UVM_BOARD_BACKLIGHT_PIN 45
 #define SPI2_HOST 2
 #define SPI3_HOST 3
@@ -500,10 +500,15 @@ static int esp_lcd_new_panel_io_spi(void *host,const esp_lcd_panel_io_spi_config
     assert((uintptr_t)host==2&&live_bus);int e=configure_step();if(!e){*out=(void*)2;live_io++;}return e;
 }
 static int esp_lcd_panel_io_del(void *p) { assert(p&&live_io&&!live_panel&&live_allocs&&live_sems);live_io--;return ESP_OK; }
-static int uvm_new_panel_ili9341(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) {
+static int create_panel(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) {
     assert(io&&live_io);int e=configure_step();if(!e){*out=(void*)3;live_panel++;actual_color=cfg->rgb_ele_order;}return e;
 }
-static int esp_lcd_new_panel_st7789(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) { return uvm_new_panel_ili9341(io,cfg,out); }
+#ifdef UVM_DISPLAY_ILI9341
+static int uvm_new_panel_ili9341(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) { return create_panel(io,cfg,out); }
+#endif
+#ifdef UVM_DISPLAY_ST7789
+static int esp_lcd_new_panel_st7789(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) { return create_panel(io,cfg,out); }
+#endif
 static int esp_lcd_panel_del(void *p) { assert(p&&live_panel);live_panel--;return ESP_OK; }
 static int esp_lcd_panel_reset(void *p) { assert(p);return configure_step(); }
 static int esp_lcd_panel_init(void *p) { assert(p);return configure_step(); }
@@ -515,7 +520,9 @@ static int esp_lcd_panel_draw_bitmap(void *p,int x1,int y1,int x2,int y2,const v
     assert(p&&x1==0&&y1==0&&x2==3&&y2==1);
     const uint8_t expected[6]={0xF8,0,0x07,0xE0,0,0x1F};assert(memcmp(bytes,expected,6)==0);return ESP_OK;
 }
-`, String.raw`
+`;
+test('display setup propagates calibrated orientation and releases failed panel resources', options, () => {
+	check('display-lifecycle-', 'uvm_platform.c', '#define UVM_DISPLAY_ILI9341\n' + displayStubs, String.raw`
 static void clean(void) {
     assert(!panel&&!panel_io&&!transfer_done&&!transfer_pixels&&!transfer_capacity);
     assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel&&!panel_backlight);
@@ -551,5 +558,30 @@ int main(void) {
     assert(invert_calls==0);uvm_display_close();clean();
     return 0;
 }
-`, source => source.slice(source.indexOf('void uvm_display_close('), source.indexOf('#endif /* UVM_WITH_GUI */')));
+`, displayImplementation);
 });
+
+for (const [driver, name] of [[0, 'ST7789'], [1, 'ILI9341']]) {
+	test(`${name}-only firmware rejects uncompiled drivers without allocating or changing the live display`, options, () => {
+		check('display-selection-', 'uvm_platform.c', `#define UVM_DISPLAY_${name}\n#define SELECTED_DRIVER ${driver}\n` + displayStubs, String.raw`
+static int open_driver(unsigned driver) {
+    return uvm_display_open(driver,2,320,240,12,11,13,10,46,-1,20000000,0,90,0,0,0);
+}
+int main(void) {
+    unsigned excluded=1-SELECTED_DRIVER;
+    assert(open_driver(excluded)==ESP_ERR_NOT_SUPPORTED);
+    assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel&&!steps&&!resets&&!backlight_closes);
+    assert(open_driver(SELECTED_DRIVER)==ESP_OK);
+    assert(live_allocs==1&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
+    unsigned old_steps=steps,old_setup=setup_stage,old_resets=resets,old_closes=backlight_closes;
+    assert(open_driver(excluded)==ESP_ERR_NOT_SUPPORTED);
+    assert(live_allocs==1&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
+    assert(steps==old_steps&&setup_stage==old_setup&&resets==old_resets&&backlight_closes==old_closes);
+    assert(panel_width==320&&panel_height==240);
+    uvm_display_close();
+    assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel);
+    return 0;
+}
+`, displayImplementation);
+	});
+}

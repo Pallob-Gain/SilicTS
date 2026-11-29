@@ -448,6 +448,6 @@ fn inspecting_metadata_does_not_execute_a_cyclic_startup() {
         Package::from_bytes(&encode(&fixture()))
             .unwrap()
             .description_json(),
-        "{\"type\":\"package\",\"application\":null,\"assets\":[]}"
+        "{\"type\":\"package\",\"application\":null,\"widgets\":[{\"kind\":\"View\",\"config\":null},{\"kind\":\"Text\",\"config\":null},{\"kind\":\"Button\",\"config\":null}],\"assets\":[]}"
     );
 }

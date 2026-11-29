@@ -1,6 +1,22 @@
 /* uVM LVGL configuration. Project license not yet selected. */
 #ifndef LV_CONF_H
 #define LV_CONF_H
+/* Firmware generates a package-specific inventory. Desktop builds keep every
+ * existing control so one simulator can open any package without rebuilding. */
+#ifdef UVM_LVGL_FIRMWARE_WIDGETS
+#include "uvm_lvgl_widgets.h"
+#else
+#define UVM_LVGL_USE_BUTTONMATRIX 1
+#define UVM_LVGL_USE_CALENDAR 1
+#define UVM_LVGL_USE_CALENDAR_HEADER_DROPDOWN 1
+#define UVM_LVGL_USE_CHART 1
+#define UVM_LVGL_USE_CHECKBOX 1
+#define UVM_LVGL_USE_DROPDOWN 1
+#define UVM_LVGL_USE_KEYBOARD 1
+#define UVM_LVGL_USE_SWITCH 1
+#define UVM_LVGL_USE_TABVIEW 1
+#define UVM_LVGL_USE_TEXTAREA 1
+#endif
 #define LV_COLOR_DEPTH 32
 #define LV_USE_OS LV_OS_NONE
 #define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
@@ -24,16 +40,16 @@
 #define LV_USE_THEME_SIMPLE 0
 #define LV_USE_THEME_MONO 0
 #define LV_USE_ANIMIMG 0
-#define LV_USE_BUTTONMATRIX 1
-#define LV_USE_CALENDAR 1
-#define LV_USE_CALENDAR_HEADER_DROPDOWN 1
+#define LV_USE_BUTTONMATRIX UVM_LVGL_USE_BUTTONMATRIX
+#define LV_USE_CALENDAR UVM_LVGL_USE_CALENDAR
+#define LV_USE_CALENDAR_HEADER_DROPDOWN UVM_LVGL_USE_CALENDAR_HEADER_DROPDOWN
 #define LV_USE_CALENDAR_HEADER_ARROW 0
 #define LV_USE_CANVAS 0
-#define LV_USE_CHART 1
-#define LV_USE_CHECKBOX 1
-#define LV_USE_DROPDOWN 1
+#define LV_USE_CHART UVM_LVGL_USE_CHART
+#define LV_USE_CHECKBOX UVM_LVGL_USE_CHECKBOX
+#define LV_USE_DROPDOWN UVM_LVGL_USE_DROPDOWN
 #define LV_USE_IMAGEBUTTON 0
-#define LV_USE_KEYBOARD 1
+#define LV_USE_KEYBOARD UVM_LVGL_USE_KEYBOARD
 #define LV_USE_LED 0
 #define LV_USE_LINE 0
 #define LV_USE_LIST 0
@@ -45,10 +61,10 @@
 #define LV_USE_SPAN 0
 #define LV_USE_SPINBOX 0
 #define LV_USE_SPINNER 0
-#define LV_USE_SWITCH 1
+#define LV_USE_SWITCH UVM_LVGL_USE_SWITCH
 #define LV_USE_TABLE 0
-#define LV_USE_TABVIEW 1
-#define LV_USE_TEXTAREA 1
+#define LV_USE_TABVIEW UVM_LVGL_USE_TABVIEW
+#define LV_USE_TEXTAREA UVM_LVGL_USE_TEXTAREA
 #define LV_USE_TILEVIEW 0
 #define LV_USE_WIN 0
 #endif

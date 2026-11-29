@@ -1,13 +1,18 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
-// Consume verified package metadata, not source import spellings or board defaults.
+// Consume verified package metadata, preserving implicit touch in older packages.
+import { firmwareLegacyTouch } from './firmware-boards.mjs';
+
 export function firmwareFeatures(description) {
+	const hardware = description.application;
 	const required = new Set();
 	for (const binding of description.nativeImports ?? []) {
 		const match = /^silicts\.(wifi|net|tcp|http|udp|tls|ws)\./.exec(binding.name);
 		if (match) required.add(match[1]);
 	}
 	return {
-		gui: Boolean(description.application?.display),
+		gui: Boolean(hardware?.display),
+		displayDriver: hardware?.display?.driver ?? null,
+		touchDriver: hardware?.display ? (hardware.touch ?? firmwareLegacyTouch(hardware))?.driver ?? null : null,
 		network: required.size > 0,
 		networkApis: [...required].sort(),
 		filesystem: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.')),
@@ -18,13 +23,17 @@ export function firmwareFeatures(description) {
 
 export function validateFirmwareFeatures(features, description) {
 	const expected = firmwareFeatures(description);
+	const legacyKeys = ['gui', 'network', 'networkApis'];
+	const filesystemKeys = [...legacyKeys, 'filesystem', 'filesystemDrivers'];
+	const keys = features && typeof features === 'object' ? Object.keys(features) : [];
+	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : Object.keys(expected);
 	if (!features || typeof features !== 'object' || Array.isArray(features)
-		|| ![3, 5].includes(Object.keys(features).length)
-		|| Object.keys(features).some(key => !Object.hasOwn(expected, key))
+		|| keys.length !== schema.length || schema.some(key => !Object.hasOwn(features, key))
 		|| features.gui !== expected.gui || features.network !== expected.network
 		|| JSON.stringify(features.networkApis) !== JSON.stringify(expected.networkApis)
 		|| (features.filesystem ?? false) !== expected.filesystem
-		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)) {
+		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)
+		|| (keys.length === 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
@@ -41,9 +50,15 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false }
 	const defines = [];
 	const cargoFeatures = [];
 	if (features.gui) {
-		sources.push('uvm_panel_ili9341.c', 'uvm_touch_ft6336.c');
+		if (!['st7789', 'ili9341'].includes(features.displayDriver)) throw new Error(`Unsupported ESP32 display driver: ${features.displayDriver}`);
+		if (features.touchDriver !== null && features.touchDriver !== 'ft6336g') throw new Error(`Unsupported ESP32 touch driver: ${features.touchDriver}`);
+		if (features.displayDriver === 'ili9341') sources.push('uvm_panel_ili9341.c');
+		if (features.touchDriver === 'ft6336g') {
+			sources.push('uvm_touch_ft6336.c');
+			defines.push('UVM_TOUCH_FT6336G');
+		}
 		requires.push('esp_lcd');
-		defines.push('UVM_WITH_GUI', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
+		defines.push('UVM_WITH_GUI', `UVM_DISPLAY_${features.displayDriver.toUpperCase()}`, 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');
 	}
 	if (features.network) {

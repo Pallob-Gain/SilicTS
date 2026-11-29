@@ -4,7 +4,51 @@ Investigated on 2026-11-29 against source commit `7edf50c51` and existing ESP-ID
 
 **SilicTS can reduce firmware size further by selecting individual drivers, controls and runtime capabilities.** Whole GUI, network and filesystem groups are already optional. Several dispatchers inside those groups still reference implementations the application does not use, which keeps them in the linked firmware.
 
-This document records findings and a proposed implementation sequence. It does not change firmware selection or claim measured before/after savings.
+The initial audit below records retained code and the remaining implementation
+sequence. The follow-up section records implemented changes and controlled
+before/after measurements separately from historical artifacts.
+
+## Implemented follow-up: selected GUI drivers and controls
+
+Firmware now selects the effective panel and touch driver from verified package
+metadata, including legacy onboard-touch rules. ILI9341 and ST7789 factory
+references are mutually exclusive; display-only packages omit the FT6336G source
+and Rust touch lifecycle. LVGL refresh/event processing remains active without
+physical touch.
+
+`Package::description_json()` now exposes the complete widget inventory and
+validated control configuration without running startup. The builder selects
+advanced LVGL controls and their implicit dependencies from that inventory,
+including hidden tabs and optional keyboards. Matching C guards remove unused
+constructors, update paths and event handlers. Basic controls and fonts remain
+shared. GUI applications importing native libraries conservatively retain all
+controls until recipes describe their private LVGL requirements; the manifest
+records that fallback.
+
+The following controlled comparison used the same basic View/Text/Button package
+(`df4a2e862b518435a07ac351d43e34c9ebcc034777afd5dd9a7c553dcbaae074`),
+Hosyond board, USB console, `info` logging, 240 MHz CPU, Rust archive, sdkconfig and
+generated build directory. Only the generated control header and then the old
+panel factory source were changed. External resources were zero in every case.
+
+| Linked configuration | Application bytes | Static data + BSS/noinit |
+| --- | ---: | ---: |
+| All controls, old factory referencing both panels | 2,221,456 | 19,056 |
+| All controls, selected ILI9341 only | 2,219,408 | 19,056 |
+| Basic controls, selected ILI9341 only | 2,159,808 | 18,968 |
+
+This removes **59,600 bytes** through advanced-control selection and **2,048 bytes**
+through the extra-panel factory: **61,648 bytes (2.78%)** together for this app.
+Both configurations retain the selected FT6336G. These figures do not estimate
+touch-driver removal or font subsetting, and are not a performance benchmark.
+
+`firmware.json` records `features.displayDriver`, `features.touchDriver` and
+`guiWidgets`. The verifier checks actual linked factories and advanced-control
+constructors against those plans. It continues accepting older manifest schemas;
+their historical extra drivers do not trigger the new absence checks. See
+[feature selection](firmware-features.md) for the native-library fallback and
+remaining shared dependencies. Controlled build evidence is saved under ignored
+`out/size-gui-comparison/`.
 
 ## What is already excluded
 
@@ -29,7 +73,7 @@ These are application `.bin` sizes from saved build manifests, excluding externa
 
 These builds contain different programs and some predate the filesystem milestone. They demonstrate retained code and payloads, but are **not a controlled comparison** of feature costs. Future size comparisons must use the same source, board, compiler versions, console, logging and optimization settings, changing one feature at a time.
 
-## Confirmed opportunities
+## Original audit findings and remaining opportunities
 
 | Area | Current evidence | Required change |
 | --- | --- | --- |
@@ -129,7 +173,9 @@ Inspect final ELF symbols and map contributions, not only generated flags. Rebui
 
 ## Reproducing the size evidence
 
-The investigation saved reports under ignored `out/firmware-size-audit/`. Use the installed ESP-IDF Python environment to inspect any existing build:
+The initial investigation saved reports under ignored `out/firmware-size-audit/`.
+Follow-up controlled builds use the separate locations recorded above. Use the
+installed ESP-IDF Python environment to inspect any existing build:
 
 ```powershell
 & .cache/esp/tools/python_env/idf5.5_py3.12_env/Scripts/python.exe `
@@ -137,4 +183,8 @@ The investigation saved reports under ignored `out/firmware-size-audit/`. Use th
   out/widgets-device/build/uvm_firmware.map -o out/widgets-size.json
 ```
 
-The pinned Xtensa `nm -S -C` tool verifies retained symbols in `build/uvm_firmware.elf`. Match those results with `firmware.json`, `application.uvm`, generated `project/main/CMakeLists.txt`, `build/project_description.json`, and resolved sdkconfig. No firmware was rebuilt, flashed or formatted for this investigation.
+The pinned Xtensa `nm -S -C` tool verifies retained symbols in `build/uvm_firmware.elf`.
+Match those results with `firmware.json`, `application.uvm`, generated
+`project/main/CMakeLists.txt`, `build/project_description.json`, and resolved
+sdkconfig. The initial audit was read-only; the follow-up measurements rebuild
+firmware. None of these size experiments formats storage.

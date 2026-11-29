@@ -7,7 +7,8 @@ features by itself. No additional command-line switches are needed.
 | Package uses | Firmware includes |
 | --- | --- |
 | No application display and no networking bindings | Runtime, console, system services and shared peripheral support; no LVGL or SilicTS networking adapter |
-| A display created for the application | LVGL Rust renderer, native LVGL controls/fonts, physical panel and touch adapters, and ESP-IDF LCD support |
+| A display created for the application | LVGL renderer/fonts, selected controls, the selected panel driver and ESP-IDF LCD support |
+| Physical touch attached to the display | Selected touch adapter and its Rust setup/polling/cleanup; display-only builds omit them |
 | Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
 | TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
 | WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
@@ -21,6 +22,26 @@ touch sources, and its direct `esp_lcd` dependency. It also skips the LVGL sourc
 setup check. The firmware host does not create a renderer, initialize a display,
 or poll physical touch. Console output, timers, GPIO and other non-display APIs
 continue working.
+
+Display selection uses the resolved package configuration, including board
+defaults: ILI9341 firmware omits the ST7789 factory, and ST7789 firmware omits the
+ILI9341 adapter. FT6336G is included only when selected. Explicitly absent touch
+stays absent even on a board with a built-in sensor; older packages retain their
+implicit onboard-touch rules. Native libraries may independently require another
+panel factory.
+
+The builder reads the complete verified widget inventory without executing the
+application. Hidden controls and inactive tabs remain included. Advanced LVGL
+controls are enabled only when needed, with dependencies such as Calendar's
+dropdown/buttonmatrix and TextInput's optional keyboard. Generated
+`project/main/uvm_lvgl_widgets.h` and matching renderer guards control compilation.
+The simulator keeps all supported controls. Basic arc/bar/button/image/label/slider
+support and both complete font files remain included in GUI firmware for now.
+
+When a GUI app imports native libraries, the builder conservatively keeps all
+supported LVGL controls: current native recipes do not describe their internal
+LVGL usage. `guiWidgets.nativeLibraries` records this fallback. An installed but
+unused library does not trigger it, and a headless native app still omits LVGL.
 
 A direct drawing library such as TFT_eSPI remains a native-library dependency;
 it does not imply use of the SilicTS LVGL renderer. Native dependencies can bring
@@ -50,11 +71,14 @@ The build prints whether GUI and networking are enabled. The generated
 {
   "features": {
     "gui": false,
+    "displayDriver": null,
+    "touchDriver": null,
     "network": true,
     "networkApis": ["http", "wifi"],
     "filesystem": false,
     "filesystemDrivers": []
   },
+  "guiWidgets": null,
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]
 }
 ```
@@ -68,7 +92,12 @@ and linker evidence. `nativeLibraries` records selected third-party libraries.
 
 `node tools/verify-firmware.mjs OUTPUT_DIRECTORY` compares this feature report with
 the verified package and checks the corresponding linked renderer/network bridge
-symbols. The uploader runs the same artifact verification before flashing.
+symbols. New manifests also record `guiWidgets` with the selected widget kinds
+and LVGL components. Verification rejects missing selected or unexpectedly linked
+panel, touch and advanced-control constructors, allowing independent native-library
+requirements. Older manifest schemas remain supported without retroactively
+requiring their binaries to omit drivers. The uploader runs the same artifact
+verification before flashing.
 
 ## Current granularity
 

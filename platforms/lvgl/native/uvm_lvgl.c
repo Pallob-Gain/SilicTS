@@ -20,8 +20,12 @@ typedef struct {
     uvm_lvgl *owner;
     uint32_t id;
     int keyboard, native_active, enabled;
+#if LV_USE_CALENDAR
     lv_calendar_date_t date;
+#endif
+#if LV_USE_CHART
     lv_chart_series_t *series[8];
+#endif
     uint32_t series_count, point_count;
     int32_t image_fit, image_target_width, image_target_height;
     int image_geometry_dirty, tab_selection_pending;
@@ -338,6 +342,7 @@ int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,
     return 1;
 }
 static void apply_pending_tabs(uvm_lvgl *ctx) {
+#if LV_USE_TABVIEW
     ctx->updating++;
     for(uint32_t i=0;i<ctx->count;i++) {
         widget_slot *slot=&ctx->widgets[i];
@@ -349,16 +354,21 @@ static void apply_pending_tabs(uvm_lvgl *ctx) {
         }
     }
     ctx->updating--;
+#else
+    (void)ctx;
+#endif
 }
 void uvm_lvgl_update_layout(uvm_lvgl *ctx) {
     if(!ctx) return;
     lv_display_set_default(ctx->display);
     apply_pending_tabs(ctx);
     lv_obj_update_layout(lv_display_get_screen_active(ctx->display));
+#if LV_USE_KEYBOARD
     if(ctx->keyboard) {
         lv_obj_t *textarea=lv_keyboard_get_textarea(ctx->keyboard);
         if(textarea && !lv_obj_is_visible(textarea)) hide_keyboard(ctx);
     }
+#endif
 }
 void uvm_lvgl_render(uvm_lvgl *ctx) {
     uvm_lvgl_update_layout(ctx);

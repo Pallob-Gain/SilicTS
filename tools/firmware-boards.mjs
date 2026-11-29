@@ -1,5 +1,13 @@
 // SilicTS firmware board and console configuration. Project license not selected.
-import { resolveTarget } from '../hardware/catalog.mjs';
+import { resolveTarget, usesOnboardDisplay } from '../hardware/catalog.mjs';
+
+// Packages before explicit touch metadata inherited the onboard controller.
+// An explicit null means display-only, even on a board with integrated touch.
+export function firmwareLegacyTouch(hardware, board) {
+	if (!hardware?.display || Object.hasOwn(hardware, 'touch')) return null;
+	board ??= hardware.target ? resolveTarget(hardware.target) : null;
+	return board && usesOnboardDisplay(board, hardware.display, hardware.buses ?? []) ? board.defaultTouch ?? null : null;
+}
 
 const supported = ['uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'];
 

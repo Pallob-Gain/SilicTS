@@ -66,6 +66,22 @@ const DATE: &str = r#"{"minYear":1900,"maxYear":2100}"#;
 const CHART: &str = r##"{"variant":"line","minimum":0,"maximum":100,"series":[{"name":"A","color":"#ff0000","points":[1,2]}]}"##;
 
 #[test]
+fn description_exposes_verified_widget_configs_without_running_startup() {
+    let mut p = package(6, Value::String("old".into()));
+    p.functions[p.startup.unwrap()] = function(
+        vec![instruction(0, 0, 3, 0), instruction(27, 0, 0, 0)],
+        1,
+    );
+    let verified = Package::from_bytes(&bytes(&p, &[(1, TEXT)])).unwrap();
+    let description = verified.description_json();
+    assert!(description.contains(&format!(
+        "\"widgets\":[{{\"kind\":\"View\",\"config\":null}},{{\"kind\":\"TextInput\",\"config\":{TEXT}}}]"
+    )));
+    assert_eq!(verified.startup, p.startup);
+    assert!(Runtime::new(verified, DEFAULT_BUDGET).unwrap().is_faulted());
+}
+
+#[test]
 fn native_controls_dispatch_owned_typed_events_and_reset() {
     for (kind, initial, config, input, expected) in [
         (

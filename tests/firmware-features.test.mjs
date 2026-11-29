@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
+import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
 test('resolved firmware configuration must preserve PSRAM even without display components', () => {
 	const valid = { SPIRAM: true, SPIRAM_MODE_OCT: true, SPIRAM_USE_MALLOC: true };
@@ -28,7 +29,7 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
 	const features = firmwareFeatures({ application: { target: 'hosyond-esp32s3-2.8cap', display: null }, nativeImports: [] });
-	assert.deepEqual(features, { gui: false, network: false, networkApis: [], filesystem: false, filesystemDrivers: [] });
+	assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: false, networkApis: [], filesystem: false, filesystemDrivers: [] });
 	const component = firmwareComponents(features);
 	assert.equal(component.sources.some(name => /panel|touch|network/.test(name)), false);
 	assert.equal(component.requires.some(name => /esp_lcd|esp_wifi|esp_http_server|lwip/.test(name)), false);
@@ -44,15 +45,54 @@ test('GUI alone selects the renderer and physical display without networking', (
 	assert.equal(features.network, false);
 	assert.deepEqual(component.cargoFeatures, ['gui']);
 	assert.ok(component.sources.includes('uvm_panel_ili9341.c'));
-	assert.ok(component.sources.includes('uvm_touch_ft6336.c'));
+	assert.equal(features.displayDriver, 'ili9341');
+	assert.equal(features.touchDriver, null);
+	assert.equal(component.sources.includes('uvm_touch_ft6336.c'), false);
+	assert.ok(component.defines.includes('UVM_DISPLAY_ILI9341'));
+	assert.equal(component.defines.includes('UVM_DISPLAY_ST7789'), false);
 	assert.ok(component.requires.includes('esp_lcd'));
 	assert.equal(component.requires.includes('esp_wifi'), false);
+});
+
+test('physical drivers follow the selected display and explicit touch independently', () => {
+	for (const displayDriver of ['st7789', 'ili9341']) {
+		for (const touchDriver of [null, 'ft6336g']) {
+			const features = firmwareFeatures({ application: {
+				target: 'hosyond-esp32s3-2.8cap', display: { driver: displayDriver }, touch: touchDriver ? { driver: touchDriver } : null,
+			} });
+			const component = firmwareComponents(features);
+			assert.equal(features.displayDriver, displayDriver);
+			assert.equal(features.touchDriver, touchDriver);
+			assert.equal(component.sources.includes('uvm_panel_ili9341.c'), displayDriver === 'ili9341');
+			assert.equal(component.sources.includes('uvm_touch_ft6336.c'), touchDriver === 'ft6336g');
+			assert.equal(component.defines.includes('UVM_DISPLAY_ILI9341'), displayDriver === 'ili9341');
+			assert.equal(component.defines.includes('UVM_DISPLAY_ST7789'), displayDriver === 'st7789');
+			assert.equal(component.defines.includes('UVM_TOUCH_FT6336G'), touchDriver === 'ft6336g');
+		}
+	}
+	assert.throws(() => firmwareComponents(firmwareFeatures({ application: { display: { driver: 'virtual' } } })), /Unsupported ESP32 display driver/);
+	assert.throws(() => firmwareComponents(firmwareFeatures({ application: { display: { driver: 'ili9341' }, touch: { driver: 'virtual' } } })), /Unsupported ESP32 touch driver/);
+});
+
+test('only legacy packages with complete onboard display wiring inherit board touch', () => {
+	const board = firmwareBoard('hosyond-esp32s3-2.8cap');
+	const application = { target: board.id, buses: [structuredClone(board.defaultDisplay.bus)],
+		display: { driver: board.defaultDisplay.driver, connection: { ...board.defaultDisplay.connection, bus: 0 } } };
+	assert.equal(firmwareFeatures({ application }).touchDriver, 'ft6336g');
+	assert.equal(firmwareFeatures({ application: { ...application, touch: null } }).touchDriver, null);
+	assert.equal(firmwareFeatures({ application: { ...application, display: null } }).touchDriver, null);
+	const rewired = structuredClone(application);
+	rewired.buses[0].pins.miso = null;
+	assert.equal(firmwareFeatures({ application: rewired }).touchDriver, null);
+	rewired.buses = application.buses;
+	rewired.display.connection.dc = 14;
+	assert.equal(firmwareFeatures({ application: rewired }).touchDriver, null);
 });
 
 test('linked network bindings select the network group independently of GUI', () => {
 	for (const name of ['wifi', 'net', 'tcp', 'http', 'udp', 'tls', 'ws']) {
 		const features = firmwareFeatures({ nativeImports: [{ name: `silicts.${name}.operation` }] });
-		assert.deepEqual(features, { gui: false, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [] });
+		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [] });
 		const component = firmwareComponents(features);
 		assert.ok(component.sources.includes('uvm_network.c'));
 		assert.ok(component.requires.includes('esp_http_server'));
@@ -108,7 +148,25 @@ test('manifest feature reports cannot disable dependencies required by the packa
 	for (const declared of [
 		{ ...expected, gui: false }, { ...expected, network: false },
 		{ ...expected, networkApis: [] }, { ...expected, networkApis: ['wifi'] },
+		{ ...expected, displayDriver: 'st7789' }, { ...expected, touchDriver: 'ft6336g' },
 		{ ...expected, extra: true }, null, [],
 	]) assert.throws(() => validateFirmwareFeatures(declared, description), /disagree/);
 	assert.throws(() => validateFirmwareFeatures(expected, { application: { display: null } }), /disagree/);
+});
+
+test('legacy feature manifests remain valid while incomplete driver declarations are rejected', () => {
+	const description = { application: { display: { driver: 'st7789' }, touch: null } };
+	const expected = firmwareFeatures(description);
+	const { displayDriver, touchDriver, ...five } = expected;
+	const { filesystem, filesystemDrivers, ...three } = five;
+	assert.deepEqual(validateFirmwareFeatures(five, description), expected);
+	assert.deepEqual(validateFirmwareFeatures(three, description), expected);
+	for (const partial of [{ ...five, displayDriver }, { ...three, displayDriver, touchDriver },
+		{ ...expected, displayDriver: undefined }, { ...expected, touchDriver: undefined }]) {
+		assert.throws(() => validateFirmwareFeatures(partial, description), /disagree/);
+	}
+	const fsDescription = { ...description, nativeImports: [{ name: 'silicts.fs.readFile' }] };
+	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, ...oldFilesystem } = firmwareFeatures(fsDescription);
+	assert.deepEqual(validateFirmwareFeatures(oldFilesystem, fsDescription), firmwareFeatures(fsDescription));
+	assert.throws(() => validateFirmwareFeatures(three, fsDescription), /disagree/);
 });

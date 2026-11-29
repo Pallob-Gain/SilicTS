@@ -60,7 +60,7 @@ test('client entrypoints select only their transport without HTTP server, SSR or
 		await writeFile(input,compileSource(`import {request} from '@silicts/${secure?'https':'http'}/client';await request({host:'localhost'${secure?",ca:'explicit PEM trust'":''}});`,{fileName:join(directory,'main.ts'),target:'hosyond-esp32s3-2.8cap'}));
 		const result=spawnSync(runtime,[input,'--inspect'],{cwd:root,encoding:'utf8',windowsHide:true,timeout:10000});
 		assert.equal(result.status,0,result.stderr);const metadata=JSON.parse(result.stdout);
-		assert.deepEqual(firmwareFeatures(metadata),{gui:false,network:true,networkApis:[secure?'tls':'tcp'],filesystem:false,filesystemDrivers:[]});
+		assert.deepEqual(firmwareFeatures(metadata),{gui:false,displayDriver:null,touchDriver:null,network:true,networkApis:[secure?'tls':'tcp'],filesystem:false,filesystemDrivers:[]});
 		assert.ok(metadata.nativeImports.every(binding=>!/^silicts\.(http|ssr|display|wifi|ws)\./.test(binding.name)));
 	}
 });

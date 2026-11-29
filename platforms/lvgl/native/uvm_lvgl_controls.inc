@@ -19,6 +19,7 @@ static void queue_event(widget_slot *slot,uint32_t kind,int32_t number,const cha
     free(event->text); ctx->event_bytes=(uint32_t)(ctx->event_bytes-old_bytes+bytes);
     event->id=slot->id; event->kind=kind; event->number=number; event->text=copy;
 }
+#if LV_USE_KEYBOARD
 static void hide_keyboard(uvm_lvgl *ctx) {
     if(ctx->keyboard_scroll) {
         lv_obj_set_style_pad_bottom(ctx->keyboard_scroll,0,0);
@@ -68,22 +69,32 @@ static void show_keyboard(widget_slot *slot) {
         }
     }
 }
+#endif
 static void control_event(lv_event_t *event) {
     widget_slot *slot=lv_event_get_user_data(event);
     uvm_lvgl *ctx=slot->owner;
     if(ctx->updating || !slot->obj) return;
     lv_event_code_t code=lv_event_get_code(event);
+#if LV_USE_KEYBOARD
     if(slot->kind==7 && (code==LV_EVENT_FOCUSED || code==LV_EVENT_CLICKED)) show_keyboard(slot);
     if(slot->kind==7 && code==LV_EVENT_DEFOCUSED && ctx->keyboard && lv_keyboard_get_textarea(ctx->keyboard)==slot->obj) {
         hide_keyboard(ctx);
     }
+#endif
     if(slot->kind==2 && code==LV_EVENT_CLICKED) queue_event(slot,1,0,NULL);
     if(code!=LV_EVENT_VALUE_CHANGED) return;
     switch(slot->kind) {
         case 6: queue_event(slot,2,(lv_slider_get_value(slot->child)+50)/100,NULL); break;
+#if LV_USE_TEXTAREA
         case 7: queue_event(slot,5,0,lv_textarea_get_text(slot->obj)); break;
+#endif
+#if LV_USE_SWITCH || LV_USE_CHECKBOX
         case 8: case 9: queue_event(slot,3,lv_obj_has_state(slot->obj,LV_STATE_CHECKED),NULL); break;
+#endif
+#if LV_USE_DROPDOWN
         case 10: queue_event(slot,4,(int32_t)lv_dropdown_get_selected(slot->obj),NULL); break;
+#endif
+#if LV_USE_CALENDAR
         case 11: {
             lv_calendar_date_t date;
             if(lv_calendar_get_pressed_date(slot->obj,&date)==LV_RESULT_OK) {
@@ -92,10 +103,14 @@ static void control_event(lv_event_t *event) {
             }
             break;
         }
+#endif
+#if LV_USE_TABVIEW
         case 15: queue_event(slot,4,(int32_t)lv_tabview_get_tab_active(slot->obj),NULL); break;
+#endif
         default: break;
     }
 }
+#if LV_USE_TABVIEW
 static void set_tab_input(widget_slot *slot) {
     lv_obj_t *bar=lv_tabview_get_tab_bar(slot->obj);
     lv_obj_t *content=lv_tabview_get_content(slot->obj);
@@ -112,6 +127,8 @@ static void set_tab_input(widget_slot *slot) {
         else lv_obj_remove_flag(button,LV_OBJ_FLAG_CLICKABLE);
     }
 }
+#endif
+#if LV_USE_TEXTAREA || LV_USE_DROPDOWN || LV_USE_CALENDAR
 static void block_compound_input(widget_slot *slot,int input) {
     if(input) {
         if(slot->blocker) lv_obj_add_flag(slot->blocker,LV_OBJ_FLAG_HIDDEN);
@@ -129,6 +146,7 @@ static void block_compound_input(widget_slot *slot,int input) {
     lv_obj_remove_flag(slot->blocker,LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(slot->blocker);
 }
+#endif
 static void set_input(widget_slot *slot,const uvm_lvgl_widget *v) {
     const uvm_lvgl_control *c=v->control;
     int enabled=!c || c->enabled;
@@ -149,17 +167,25 @@ static void set_input(widget_slot *slot,const uvm_lvgl_widget *v) {
         if(input) lv_obj_add_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
         else lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
     }
+#if LV_USE_TABVIEW
     if(v->kind==15) set_tab_input(slot);
+#endif
     if(v->kind==14 || v->kind==16) {
         if(enabled) lv_obj_add_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
         else lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
     }
+#if LV_USE_TEXTAREA || LV_USE_DROPDOWN || LV_USE_CALENDAR
     if(v->kind==7 || v->kind==10 || v->kind==11) block_compound_input(slot,input);
+#endif
+#if LV_USE_DROPDOWN
     if(v->kind==10 && !input && lv_dropdown_is_open(slot->obj)) lv_dropdown_close(slot->obj);
+#endif
     if(slot->child && v->kind!=6) lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
+#if LV_USE_KEYBOARD
     if((!enabled || v->hidden) && slot->owner->keyboard && lv_keyboard_get_textarea(slot->owner->keyboard)==slot->obj) {
         hide_keyboard(slot->owner);
     }
+#endif
 }
 static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const uvm_lvgl_widget *v) {
     const uvm_lvgl_control *c=v->control;
@@ -168,24 +194,43 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
     if(!slot->obj) {
         slot->kind=v->kind; slot->parent=v->parent; slot->id=v->id; slot->owner=ctx;
         switch(v->kind) {
+#if LV_USE_TEXTAREA
             case 7: slot->obj=lv_textarea_create(parent); break;
+#endif
+#if LV_USE_SWITCH
             case 8: slot->obj=lv_switch_create(parent); break;
+#endif
+#if LV_USE_CHECKBOX
             case 9: slot->obj=lv_checkbox_create(parent); break;
+#endif
+#if LV_USE_DROPDOWN
             case 10: slot->obj=lv_dropdown_create(parent); break;
+#endif
+#if LV_USE_CALENDAR
             case 11: slot->obj=lv_calendar_create(parent); break;
+#endif
+#if LV_USE_CHART
             case 12: slot->obj=lv_chart_create(parent); break;
+#endif
             case 13: slot->obj=lv_arc_create(parent); break;
             case 14: slot->obj=lv_obj_create(parent); break;
+#if LV_USE_TABVIEW
             case 15: slot->obj=lv_tabview_create(parent); break;
             case 16: slot->obj=lv_tabview_add_tab(parent,c->label?c->label:""); break;
+#endif
         }
         if(!slot->obj) { ctx->updating--; return 0; }
+#if LV_USE_TABVIEW
         if(v->kind==16) set_tab_input(&ctx->widgets[v->parent]);
+#endif
         /* The host owns frame scheduling. Immediate native states avoid
          * depending on an independently ticking LVGL animation task. */
         lv_obj_set_style_anim_duration(slot->obj,0,0);
         lv_obj_add_event_cb(slot->obj,control_event,LV_EVENT_ALL,slot);
+#if LV_USE_TEXTAREA
         if(v->kind==7) lv_textarea_set_one_line(slot->obj,true);
+#endif
+#if LV_USE_CALENDAR
         if(v->kind==11) {
             slot->child=lv_calendar_header_dropdown_create(slot->obj);
             size_t capacity=(size_t)(c->maximum-c->minimum+1)*5+1;
@@ -195,16 +240,19 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             for(int32_t year=c->maximum;year>=c->minimum;year--) used+=(size_t)snprintf(slot->options+used,capacity-used,"%04d%s",(int)year,year>c->minimum?"\n":"");
             lv_calendar_header_dropdown_set_year_list(slot->obj,slot->options);
         }
+#endif
         if(v->kind==13) {
             slot->child=lv_label_create(slot->obj);
             lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         }
+#if LV_USE_TABVIEW
         if(v->kind==15) {
             lv_tabview_set_tab_bar_size(slot->obj,44);
             lv_obj_set_style_pad_all(lv_tabview_get_content(slot->obj),0,0);
             lv_obj_set_style_border_width(lv_tabview_get_content(slot->obj),0,0);
             lv_obj_set_style_anim_duration(slot->obj,0,0);
         }
+#endif
     }
     lv_obj_t *obj=slot->obj;
     if(v->hidden) lv_obj_add_flag(obj,LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(obj,LV_OBJ_FLAG_HIDDEN);
@@ -230,6 +278,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
     slot->keyboard=c->keyboard;
     set_input(slot,v);
     switch(v->kind) {
+#if LV_USE_TEXTAREA
         case 7: {
             lv_textarea_set_max_length(obj,(uint32_t)c->max_length);
             lv_textarea_set_password_mode(obj,c->password!=0);
@@ -242,15 +291,23 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             }
             break;
         }
+#endif
+#if LV_USE_SWITCH || LV_USE_CHECKBOX
         case 8: case 9:
             lv_obj_set_style_bg_color(obj,lv_color_hex(v->foreground&0xffffff),LV_PART_INDICATOR|LV_STATE_CHECKED);
             if(c->selected) lv_obj_add_state(obj,LV_STATE_CHECKED); else lv_obj_remove_state(obj,LV_STATE_CHECKED);
+#if LV_USE_CHECKBOX
             if(v->kind==9) lv_checkbox_set_text(obj,c->label?c->label:"");
+#endif
             break;
+#endif
+#if LV_USE_DROPDOWN
         case 10:
             if(strcmp(lv_dropdown_get_options(obj),c->options?c->options:"")) lv_dropdown_set_options(obj,c->options?c->options:"");
             if(lv_dropdown_get_selected(obj)!=(uint32_t)c->selected) lv_dropdown_set_selected(obj,(uint32_t)c->selected);
             break;
+#endif
+#if LV_USE_CALENDAR
         case 11: {
             unsigned year=0,month=0,day=0;
             if(c->string_value && sscanf(c->string_value,"%u-%u-%u",&year,&month,&day)==3 &&
@@ -262,6 +319,8 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             }
             break;
         }
+#endif
+#if LV_USE_CHART
         case 12:
             lv_chart_set_type(obj,c->variant?LV_CHART_TYPE_BAR:LV_CHART_TYPE_LINE);
             lv_chart_set_range(obj,LV_CHART_AXIS_PRIMARY_Y,c->minimum,c->maximum);
@@ -280,6 +339,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
                 }
             }
             break;
+#endif
         case 13:
             lv_obj_set_style_arc_color(obj,lv_color_hex(v->foreground&0xffffff),LV_PART_INDICATOR);
             colors(obj,v->foreground,LV_PART_KNOB,0);
@@ -289,6 +349,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             lv_obj_set_style_text_align(slot->child,LV_TEXT_ALIGN_CENTER,0);
             lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
             break;
+#if LV_USE_TABVIEW
         case 15:
             /* Reapplied after children exist, including the first frame. */
             slot->point_count=(uint32_t)c->selected;
@@ -296,6 +357,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             if(lv_tabview_get_tab_count(obj) && lv_tabview_get_tab_active(obj)!=(uint32_t)c->selected)
                 lv_tabview_set_active(obj,(uint32_t)c->selected,LV_ANIM_OFF);
             break;
+#endif
         default: break;
     }
     ctx->updating--;
