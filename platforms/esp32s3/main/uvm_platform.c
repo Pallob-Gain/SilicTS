@@ -65,28 +65,82 @@ static bool valid_pin(uint32_t pin) {
 }
 const char *uvm_board_id(void) { return UVM_BOARD_ID; }
 
-int32_t uvm_gpio_open(uint32_t pin, uint32_t output, uint32_t initial, uint32_t pull) {
-    if (!valid_pin(pin) || output > 1 || initial > 1 || pull > 2) return ESP_ERR_INVALID_ARG;
+enum { UVM_GPIO_INPUT, UVM_GPIO_INPUT_PULLUP, UVM_GPIO_INPUT_PULLDOWN,
+       UVM_GPIO_OUTPUT, UVM_GPIO_OUTPUT_OPEN_DRAIN };
+static uint64_t gpio_owned;
+static uint8_t gpio_modes[64];
+
+static bool gpio_mode_valid(uint32_t pin, uint32_t mode, uint32_t initial) {
+    return valid_pin(pin) && GPIO_IS_VALID_GPIO((int)pin) && mode <= UVM_GPIO_OUTPUT_OPEN_DRAIN && initial <= 1 &&
+        (mode < UVM_GPIO_OUTPUT || GPIO_IS_VALID_OUTPUT_GPIO((int)pin));
+}
+
+static esp_err_t gpio_apply_mode(uint32_t pin, uint32_t mode, uint32_t initial) {
+    /* Release the driver before changing open-drain behavior. Setting direction
+     * directly to INPUT_OUTPUT_OD enables output before setting OD in IDF. A
+     * released input stage prevents an unintended push-pull high pulse. */
+    esp_err_t error = gpio_set_direction((gpio_num_t)pin, GPIO_MODE_INPUT);
+    if (error == ESP_OK && mode >= UVM_GPIO_OUTPUT) {
+        error = gpio_set_level((gpio_num_t)pin, initial);
+    }
     gpio_config_t config = {
         .pin_bit_mask = 1ULL << pin,
-        .mode = output ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT,
-        .pull_up_en = pull == 1 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
-        .pull_down_en = pull == 2 ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
+        .mode = mode == UVM_GPIO_OUTPUT_OPEN_DRAIN ? GPIO_MODE_INPUT_OUTPUT_OD :
+            mode == UVM_GPIO_OUTPUT ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT,
+        .pull_up_en = mode == UVM_GPIO_INPUT_PULLUP ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = mode == UVM_GPIO_INPUT_PULLDOWN ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    if (output) gpio_set_level((gpio_num_t)pin, initial);
-    esp_err_t error = gpio_config(&config);
-    if (error != ESP_OK) gpio_reset_pin((gpio_num_t)pin);
+    if (error == ESP_OK) error = gpio_config(&config);
     return error;
 }
+
+int32_t uvm_gpio_open(uint32_t pin, uint32_t output, uint32_t initial, uint32_t pull) {
+    if (output > 1 || pull > 2 || (output && pull)) return ESP_ERR_INVALID_ARG;
+    uint32_t mode = output ? UVM_GPIO_OUTPUT : pull;
+    if (!gpio_mode_valid(pin, mode, initial)) return ESP_ERR_INVALID_ARG;
+    if (gpio_owned & (1ULL << pin)) return ESP_ERR_INVALID_STATE;
+    esp_err_t error = gpio_apply_mode(pin, mode, initial);
+    if (error != ESP_OK) {
+        gpio_reset_pin((gpio_num_t)pin);
+        return error;
+    }
+    gpio_owned |= 1ULL << pin;
+    gpio_modes[pin] = (uint8_t)mode;
+    return ESP_OK;
+}
+
+int32_t uvm_gpio_set_mode(uint32_t pin, uint32_t mode, uint32_t initial) {
+    if (!gpio_mode_valid(pin, mode, initial)) return ESP_ERR_INVALID_ARG;
+    if (!(gpio_owned & (1ULL << pin))) return ESP_ERR_INVALID_STATE;
+    if (gpio_modes[pin] == mode) return ESP_OK;
+    /* Only this pin's owned subscription is retired; other/native subscribers
+     * and the shared ISR service remain alive. Removed callbacks never rearm. */
+    esp_err_t error = uvm_gpio_interrupt_remove(pin);
+    if (error == ESP_OK) error = gpio_apply_mode(pin, mode, initial);
+    if (error != ESP_OK) {
+        gpio_reset_pin((gpio_num_t)pin);
+        gpio_owned &= ~(1ULL << pin);
+        return error;
+    }
+    gpio_modes[pin] = (uint8_t)mode;
+    return ESP_OK;
+}
+
 int32_t uvm_gpio_read(uint32_t pin) {
-    return valid_pin(pin) ? gpio_get_level((gpio_num_t)pin) : -1;
+    return valid_pin(pin) && (gpio_owned & (1ULL << pin)) ? gpio_get_level((gpio_num_t)pin) : -1;
 }
 int32_t uvm_gpio_write(uint32_t pin, uint32_t value) {
-    return valid_pin(pin) && value <= 1 ? gpio_set_level((gpio_num_t)pin, value) : ESP_ERR_INVALID_ARG;
+    if (!valid_pin(pin) || value > 1) return ESP_ERR_INVALID_ARG;
+    if (!(gpio_owned & (1ULL << pin)) || gpio_modes[pin] < UVM_GPIO_OUTPUT) return ESP_ERR_INVALID_STATE;
+    return gpio_set_level((gpio_num_t)pin, value);
 }
 void uvm_gpio_close(uint32_t pin) {
-    if (valid_pin(pin)) gpio_reset_pin((gpio_num_t)pin);
+    if (valid_pin(pin) && (gpio_owned & (1ULL << pin))) {
+        uvm_gpio_interrupt_remove(pin);
+        gpio_reset_pin((gpio_num_t)pin);
+        gpio_owned &= ~(1ULL << pin);
+    }
 }
 
 int32_t uvm_uart_open(uint32_t port, uint32_t tx, uint32_t rx, uint32_t baud, uint32_t bits, uint32_t parity, uint32_t stop) {

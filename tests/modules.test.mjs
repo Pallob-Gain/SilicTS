@@ -319,7 +319,9 @@ test('module initialization executes once while GPIO capabilities cannot be forg
 	}));
 	healthy(initialized);assert.deepEqual(initialized.replies[0].logs,['module effect','1']);
 	assert.throws(() => compile(`${hardware}function allocate():GpioOutput{return gpio.output({pin:7});}allocate();`), /entry top level|resource setup|static/i);
-	assert.throws(() => compile(`${hardware}const input=gpio.input({pin:6});toggle(input);`), /GpioOutput|write|assignable/);
+	const inputWrite=execute(compile(`${hardware}const input=gpio.input({pin:6});toggle(input);`));
+	assert.notEqual(inputWrite.status,0);assert.equal(inputWrite.replies[0].faulted,true);
+	assert.match(inputWrite.replies[0].failure.message,/output/);
 	assert.throws(() => compile(`${hardware}const fake:GpioOutput={read(){return false;},write(value:boolean){}};toggle(fake);`), /__uvmGpio|missing|assignable/);
 	assert.throws(() => compile(`${hardware}import {state} from '@uvm/core';const pin=gpio.output({pin:7});const saved=state(pin);`), /overload|scalar/);
 	assert.throws(() => compile(`${hardware}const first=gpio.output({pin:7});const second=gpio.input({pin:7});toggle(first);`), /conflicts/);

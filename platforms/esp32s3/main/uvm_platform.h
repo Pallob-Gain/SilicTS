@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 int32_t uvm_gpio_open(uint32_t pin, uint32_t output, uint32_t initial, uint32_t pull);
+/* mode: 0 input, 1 input-pullup, 2 input-pulldown, 3 output, 4 output-open-drain. */
+int32_t uvm_gpio_set_mode(uint32_t pin, uint32_t mode, uint32_t initial);
 int32_t uvm_gpio_read(uint32_t pin);
 int32_t uvm_gpio_write(uint32_t pin, uint32_t value);
 void uvm_gpio_close(uint32_t pin);

@@ -126,6 +126,39 @@ test('attachInterrupt validates trigger, callback and exclusive top-level pin ow
 		/Reactive|reactive|pure|hardware/);
 });
 
+test('GPIO mode methods and executable helpers retain opaque handles and select UVM12', () => {
+	for (const module of ['@silicts/hardware', '@uvm/hardware']) {
+		for (const mode of ['input', 'input-pullup', 'input-pulldown', 'output', 'output-open-drain']) {
+			const binary = compile(`import {gpio,setMode,getMode,type GpioPin,type GpioMode} from '${module}';
+				const pin=gpio.input({pin:6});
+				function configure(value:GpioPin,mode:GpioMode):void{setMode(value,mode);console.log(getMode(value));}
+				pin.setMode('${mode}');console.log(pin.getMode());configure(pin,'${mode}');`);
+			assert.equal(binary.readUInt16LE(4), 12);
+		}
+	}
+	assert.equal(compile(`import {gpio,setMode,getMode} from '@silicts/hardware';
+		const pin=gpio.output({pin:7});pin.write(true);`).readUInt16LE(4), 2);
+	assert.equal(compile(`${imports}const pin=gpio.input({pin:6});pin.setMode('output');pin.write(true);`).readUInt16LE(4), 12);
+});
+
+test('GPIO mode changes preserve static ownership and reject invalid shapes and hidden reactive effects', () => {
+	for (const [source, error] of [
+		[`const pin=gpio.input({pin:6});pin.setMode('analog');`, /assignable|GpioMode/],
+		[`const pin=gpio.input({pin:6});pin.setMode();`, /argument/],
+		[`const pin=gpio.input({pin:6});pin.setMode('output',{initial:true});`, /argument/],
+		[`const pin=gpio.input({pin:6});pin.setMode('output');const other=gpio.output({pin:6});`, /conflicts/],
+		[`const pin=gpio.output({pin:7});pin.setMode('input');const other=gpio.input({pin:7});`, /conflicts/],
+	]) assert.throws(() => compile(imports + source), error);
+	for (const action of [`gpio.setMode(pin,'output');return 1;`, `return gpio.getMode(pin)==='input'?1:0;`]) {
+		assert.throws(() => compile(`${imports}import {View,Text,render} from '@silicts/ui';
+			import {createDisplay} from '@silicts/display';const pin=gpio.input({pin:6});
+			function access():number{${action}}function wrapper():number{return access();}
+			function Screen(){return <View><Text>{wrapper()}</Text></View>;}
+			const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`),
+			/Reactive|reactive|pure|hardware/);
+	}
+});
+
 test('peripheral handles cannot enter state or hide hardware reads in reactive helpers', () => {
 	assert.throws(() => compile(`${imports}import {state} from '@uvm/core';const a=adc.open({pin:1});const s=state(a);`), /scalar|overload|assignable/);
 	assert.throws(() => compile(`${imports}import {View,Text,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';

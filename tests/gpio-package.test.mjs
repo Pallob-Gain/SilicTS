@@ -62,7 +62,7 @@ test('UVMC requires version 12 and rejects peripheral native imports in older pa
 	const downgraded = Buffer.from(good); downgraded.write('UVMB'); downgraded.writeUInt16LE(11, 4); downgraded.writeUInt16LE(11, 6);
 	rejects(downgraded, /UVM12|trailing/i);
 	for (const name of ['uvm.peripheral.handle', 'uvm.adc.read', 'uvm.pwm.setDuty', 'uvm.pwm.readDuty',
-		'uvm.pcnt.read', 'uvm.pcnt.clear', 'uvm.rmt.transmit', 'uvm.gpio.eventLevel']) {
+		'uvm.pcnt.read', 'uvm.pcnt.clear', 'uvm.rmt.transmit', 'uvm.gpio.eventLevel', 'uvm.gpio.setMode', 'uvm.gpio.getMode']) {
 		const program = fixture(); program.minimumVersion = 9; program.nativeImports[0].name = name;
 		rejects(program, /require UVM12/i);
 	}

@@ -149,6 +149,92 @@ test('removeInterrupt rejects output handles at runtime', () => {
 	assert.match(result.replies[0].failure.message, /input/);
 });
 
+const modeSource = `import {gpio,setMode,getMode,type GpioPin,type GpioMode} from '@silicts/hardware';
+const pin=gpio.input({pin:6,pull:'up'});
+const companion=gpio.output({pin:7,initial:true});
+function configure(value:GpioPin,mode:GpioMode):void{setMode(value,mode);}
+function report(value:GpioPin):void{console.log(getMode(value),gpio.read(value));}
+console.log('initial',pin.getMode(),pin.read(),companion.getMode(),companion.read());
+pin.setMode('output');console.log(pin.getMode(),pin.read());
+pin.write(true);configure(pin,'input-pulldown');report(pin);
+configure(pin,'output-open-drain');report(pin);
+gpio.write(pin,false);pin.setMode('input-pullup');report(pin);
+pin.setMode('output');report(pin);
+pin.setMode('input');report(pin);
+configure(companion,'input-pulldown');report(companion);
+configure(companion,'output-open-drain');report(companion);`;
+const modeLogs = ['initial input-pullup true output true', 'output false', 'input-pulldown false',
+	'output-open-drain true', 'input-pullup true', 'output false', 'input false',
+	'input-pulldown false', 'output-open-drain true'];
+
+test('GPIO mode changes preserve output latches independently of sampled inputs and report live direction', () => {
+	const result = execute(compile(modeSource), ['gpio 6 1', 'gpio 7 0', 'snapshot', 'reset', 'dispose']);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.replies[0].logs, modeLogs);
+	assert.equal(result.replies[0].gpio.find(pin => pin.pin === 6).direction, 'input');
+	assert.equal(result.replies[0].gpio.find(pin => pin.pin === 7).direction, 'output');
+	assert.equal(result.replies[0].gpio.find(pin => pin.pin === 6).mode, 'input');
+	assert.equal(result.replies[0].gpio.find(pin => pin.pin === 6).pull, 'none');
+	assert.equal(result.replies[0].gpio.find(pin => pin.pin === 7).mode, 'output-open-drain');
+	assert.equal(result.replies[1].gpio.find(pin => pin.pin === 6).value, true);
+	assert.equal(result.replies[2].type, 'error');
+	assert.equal(result.replies[3].gpio.find(pin => pin.pin === 7).value, true);
+	assert.deepEqual(result.replies[4].logs, modeLogs);
+	assert.deepEqual(result.replies[4].gpio, result.replies[0].gpio);
+	assert.equal(result.replies[5].disposed, true);
+});
+
+const modeInterruptSource = `import {gpio} from '@silicts/hardware';
+const pin=gpio.input({pin:6,pull:'up'});
+const control=gpio.input({pin:5,pull:'up'});
+const independent=gpio.input({pin:4,pull:'up'});
+pin.attachInterrupt(level=>{pin.setMode('input-pullup');console.log('pin',level);},'both');
+control.attachInterrupt(level=>{
+	if(level){gpio.setMode(pin,'input');}else{pin.setMode('output');pin.write(true);}
+	console.log('mode',gpio.getMode(pin),pin.read());
+},'both');
+independent.attachInterrupt(level=>console.log('independent',level),'both');
+pin.setMode('input-pullup');`;
+const modeInterruptCommands = ['gpio 6 0', 'gpio 6 1', 'gpio 5 0', 'gpio 6 0', 'gpio 4 0',
+	'gpio 5 1', 'gpio 6 1', 'gpio 6 0', 'gpio 4 1', 'reset', 'gpio 6 0'];
+
+test('same GPIO mode preserves interrupts while changes detach them until reset without affecting other pins', () => {
+	const result = execute(compile(modeInterruptSource), modeInterruptCommands);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.replies.map(reply => reply.logs ?? []), [[], ['pin false'], ['pin true'],
+		['mode output true'], [], ['independent false'], ['mode input true'], [], [], ['independent true'], [], ['pin false']]);
+	assert.equal(result.replies[4].type, 'error');
+	assert.equal(result.replies[3].gpio.find(pin => pin.pin === 6).direction, 'output');
+	assert.equal(result.replies[6].gpio.find(pin => pin.pin === 6).direction, 'input');
+	assert.equal(result.replies[7].gpio.find(pin => pin.pin === 6).value, true);
+});
+
+test('changing only the GPIO input bias also removes its interrupt', () => {
+	const result = execute(compile(`import {gpio} from '@silicts/hardware';
+		const pin=gpio.input({pin:6,pull:'up'});
+		pin.attachInterrupt(level=>{console.log('edge',level);pin.setMode('input-pulldown');},'both');`),
+		['gpio 6 0', 'gpio 6 1', 'gpio 6 0', 'reset', 'gpio 6 0']);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.replies.map(reply => reply.logs ?? []), [[], ['edge false'], [], [], [], ['edge false']]);
+});
+
+test('GPIO writes use live mode and invalid dynamic modes remain fatal native errors', () => {
+	for (const operation of [
+		`pin.setMode('input');pin.write(true);`,
+		`gpio.setMode(pin,'input-pulldown');gpio.write(pin,true);`,
+		`pin.setMode(invalid());`,
+	]) {
+		const result = execute(compile(`import {gpio,type GpioMode} from '@silicts/hardware';
+			const pin=gpio.output({pin:7,initial:true});
+			function invalid():GpioMode{return 'sideways' as GpioMode;}
+			try{${operation}}catch(error){console.log('caught');}finally{console.log('finally');}`));
+		assert.notEqual(result.status, 0);
+		assert.equal(result.replies[0].faulted, true);
+		assert.match(result.replies[0].failure.message, /output|mode/i);
+		assert.deepEqual(result.replies[0].logs, []);
+	}
+});
+
 test('runtime validates PWM duty and RMT payloads and releases resources on panic', () => {
 	for (const action of ['light.setDuty(1.01);', 'light.setDuty(0/0);', 'tx.transmit(new Uint8Array(3));', 'tx.transmit(new Uint32Array([0]));']) {
 		const file = compile(source + `try{${action}}catch(error){console.log('caught');}finally{console.log('finally');}`);
@@ -192,5 +278,25 @@ test('LLVM AOT GPIO interrupt removal and reset agree with interpreter at O0/O2'
 		const native = execute(input, removalCommands, app.output, true);
 		assert.equal(native.status, 0, native.stderr);
 		assert.deepEqual(native.replies, interpreted.replies);
+	}
+});
+
+test('LLVM AOT GPIO mode switching, latch state and interrupt lifecycle agree with interpreter at O0/O2', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 300000,
+}, async () => {
+	assert.ok(clang, missing);
+	for (const [name, source, actions] of [
+		['modes', modeSource, ['gpio 6 1', 'gpio 7 0', 'reset', 'dispose']],
+		['mode-interrupts', modeInterruptSource, modeInterruptCommands],
+	]) {
+		const input = compile(source);
+		const interpreted = execute(input, actions);
+		assert.equal(interpreted.status, 0, interpreted.stderr);
+		for (const opt of ['0', '2']) {
+			const app = await buildAot({ input, output: join(directory, `${name}-${opt}${process.platform === 'win32' ? '.exe' : '.native'}`), clang, opt }, { build: opt === '0', quiet: true });
+			const native = execute(input, actions, app.output, true);
+			assert.equal(native.status, 0, native.stderr);
+			assert.deepEqual(native.replies, interpreted.replies);
+		}
 	}
 });

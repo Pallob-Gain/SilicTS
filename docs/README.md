@@ -44,7 +44,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
 | [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
 | [Async, timers, and clocks](async-guide.md) | Async/await, Promise executors, captured variables, timer cancellation, Date, and monotonic microseconds |
-| [GPIO and peripheral workbench](gpios-guide.md) | Digital I/O, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT, simulator controls and reference wiring |
+| [GPIO and peripheral workbench](gpios-guide.md) | Digital I/O, runtime pin modes, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT, simulator controls and reference wiring |
 | [Quadrature encoders](encoder-guide.md) | Signed PCNT position, synchronized RMT A/B generation, explicit simulator loopback and selected firmware drivers |
 | [UVM22 encoder resources](spec/package-v22.md) | Two-pin resource metadata, shared PCNT/RMT capacity and compatible native operations |
 | [Buffers and binary data](buffer-guide.md) | ArrayBuffer storage, typed arrays, DataView, Buffer text/packet operations, sharing, copying, UART/native access, and bounds |

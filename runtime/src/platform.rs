@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use super::gpio::GpioMode;
 pub use super::hardware::{
     Bus, Connection, Display, DisplayOrientation, DriveConfig, DriveConnection, FlashPartition,
     Gpio, Hardware as HardwareDescription, ResolvedTouch, Touch, TouchConnection, TouchOrientation,
@@ -17,6 +18,16 @@ pub trait PlatformHardware {
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String>;
     fn gpio_read(&mut self, pin: u16) -> Result<bool, String>;
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String>;
+    /// Reconfigure an owned GPIO and return its observed level. `initial` is
+    /// the retained output latch, applied before enabling either output mode.
+    fn gpio_set_mode(
+        &mut self,
+        _pin: u16,
+        _mode: GpioMode,
+        _initial: bool,
+    ) -> Result<bool, String> {
+        Err("GPIO mode changes are unsupported on this platform".into())
+    }
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String>;
     /// Set a configured display's backlight percentage. A platform may reject
     /// displays that do not have a controllable backlight.
@@ -214,6 +225,9 @@ impl super::NativeState {
     }
 
     pub(super) fn gpio_write(&mut self, resource: usize, value: bool) -> Result<(), String> {
+        if !self.gpio_mode(resource)?.is_output() {
+            return Err("native GPIO write requires an output handle in its current mode".into());
+        }
         let output = self
             .gpio_values
             .get_mut(resource)
@@ -226,6 +240,7 @@ impl super::NativeState {
             platform.borrow_mut().gpio_write(pin, value)?;
         }
         *output = value;
+        self.gpio_latches[resource] = value;
         Ok(())
     }
 }

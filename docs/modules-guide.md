@@ -83,10 +83,12 @@ console.log(read(led));
 
 `gpio.input` and `gpio.output` still declare resources at entry top level. Their option schemas and defaults live in the SDK's trusted build descriptor. Input pull defaults to `none`; output initial level defaults to `false`. The hardware catalog validates pin capabilities and resource conflicts against the selected target.
 
+An existing GPIO handle can change its live configuration using `setMode(mode)` and report it using `getMode()`. Both input and output declarations support these operations; writes require a current output mode. The executable `gpio.setMode(pin, mode)` and `gpio.getMode(pin)` helpers use the same trusted native bindings, with no API-specific compiler branch. Mode changes preserve ownership and the output latch, and remove that pin's interrupt. See [GPIO modes](gpios-guide.md#changing-a-pins-mode).
+
 `read`, `write`, and `toggle` are real TypeScript functions, also available as `gpio.read`, `gpio.write`, and `gpio.toggle`. For example, [toggle's implementation](../sdk/hardware/src/gpio.ts) is:
 
 ```ts
-export function toggle(pin: GpioOutput): void {
+export function toggle(pin: GpioInput): void {
 	pin.write(!pin.read());
 }
 ```

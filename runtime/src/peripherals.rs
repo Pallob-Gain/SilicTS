@@ -379,6 +379,13 @@ impl State {
                 .retain(|(queued_gpio, _, _)| *queued_gpio != gpio);
         }
     }
+    pub fn gpio_mode_changed(&mut self, gpio: usize, level: bool) {
+        if let Some(previous) = self.levels.get_mut(gpio) {
+            *previous = Some(level);
+        }
+        self.queue
+            .retain(|(queued_gpio, _, _)| *queued_gpio != gpio);
+    }
     pub fn enqueue(&mut self, gpio: usize, _old: bool, event: GpioEvent) -> Result<()> {
         let previous = self
             .levels
@@ -843,6 +850,9 @@ impl Runtime {
                 .iter()
                 .position(|pin| *pin == event.pin)
             {
+                if self.native.gpio_modes[gpio].is_output() {
+                    continue;
+                }
                 let old = self.native.gpio_values[gpio];
                 self.native.gpio_values[gpio] = event.level;
                 if let Err(error) = self.native.peripherals.enqueue(gpio, old, event) {

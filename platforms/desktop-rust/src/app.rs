@@ -3,13 +3,13 @@
 use crate::{
     options::{self, Options},
     renderer::{InputEvent, Point, Renderer},
-    serial::{self, MAX_TX_BYTES, SerialBridge, SerialConfig},
+    serial::{self, SerialBridge, SerialConfig, MAX_TX_BYTES},
     session::Session,
     settings::{self, Preview},
     viewport::Zoom,
 };
 use gtk::{glib, prelude::*};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -783,9 +783,11 @@ type Model = Rc<RefCell<Simulator>>;
 
 struct PinWidget {
     pin: u64,
-    input: bool,
+    input: Cell<bool>,
     button: gtk::Button,
     state: gtk::Label,
+    mode: gtk::Label,
+    hint: gtk::Label,
 }
 struct SerialWidget {
     port: u8,
@@ -1281,40 +1283,46 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         button.set_size_request(48, 48);
         button.set_valign(gtk::Align::Center);
         button_action(&button, model, move |state| {
-            if !state.healthy() || !input {
+            if !state.healthy() {
                 return;
             }
-            let value = state.session.snapshot["gpio"]
+            let gpio = state.session.snapshot["gpio"]
                 .as_array()
                 .and_then(|levels| {
                     levels
                         .iter()
                         .find(|level| level["pin"].as_u64() == Some(pin))
-                })
-                .and_then(|level| level["value"].as_bool())
-                .unwrap_or(false);
+                });
+            let Some(gpio) = gpio.filter(|gpio| gpio["direction"] == "input") else {
+                return;
+            };
+            let value = gpio["value"].as_bool().unwrap_or(false);
             state.submit(&format!("gpio {pin} {}", u8::from(!value)));
         });
         row.append(&button);
         let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        details.append(&label(&format!(
+        let mode = label(&format!(
             "GPIO {pin} - {}",
             if input { "input" } else { "output" }
-        )));
+        ));
+        details.append(&mode);
         let level = label("");
         details.append(&level);
-        details.append(&note(if input {
+        let hint = note(if input {
             "Click the pin to toggle"
         } else {
             "Application controlled"
-        }));
+        });
+        details.append(&hint);
         row.append(&details);
         gpio_box.append(&row);
         pins.push(PinWidget {
             pin,
-            input,
+            input: Cell::new(input),
             button,
             state: level,
+            mode,
+            hint,
         });
     }
     if pins.is_empty() {
@@ -1513,6 +1521,9 @@ impl Widgets {
         mode: &str,
         phase: &Cell<usize>,
     ) -> Result<Option<Value>, String> {
+        if mode == "gpio-modes" {
+            return self.gpio_modes_smoke(model, phase);
+        }
         enum Action {
             Wait,
             Stop,
@@ -1605,6 +1616,90 @@ impl Widgets {
                 json!({"ok":true,"host":"rust-gtk4","executionWorker":true,
                 "gtkSignalsVerified":true,"resetVerified":true,"cancellationVerified":mode=="stop",
                 "watchdogTimeoutVerified":mode=="watchdog", "asyncTimersVerified":mode=="async"}),
+            )),
+        }
+    }
+
+    fn gpio_modes_smoke(
+        &self,
+        model: &Model,
+        phase: &Cell<usize>,
+    ) -> Result<Option<Value>, String> {
+        enum Action {
+            Wait,
+            Advance,
+            Click,
+            Reset,
+            Done,
+        }
+        let pin = self
+            .pins
+            .first()
+            .ok_or("GPIO mode smoke requires one declared GPIO")?;
+        let action = {
+            let state = model.borrow();
+            if state.started.elapsed() > Duration::from_secs(10) {
+                return Err("GPIO mode smoke timed out".into());
+            }
+            if let Some(error) = &state.host_error {
+                return Err(error.clone());
+            }
+            if state.session.is_faulted() {
+                return Err(format!(
+                    "GPIO mode smoke faulted: {}",
+                    state.session.snapshot["failure"]
+                ));
+            }
+            let gpio = state.session.snapshot["gpio"].as_array().and_then(|gpios| {
+                gpios
+                    .iter()
+                    .find(|gpio| gpio["pin"].as_u64() == Some(pin.pin))
+            });
+            if state.frames < 3 || state.session.is_busy() || gpio.is_none() {
+                Action::Wait
+            } else {
+                let gpio = gpio.unwrap();
+                let mode = gpio["mode"].as_str().unwrap_or("");
+                let input = gpio["direction"] == "input";
+                // The diagnostic runs before refresh, so wait for the next GTK
+                // frame when the worker has just reported a mode transition.
+                let refreshed = pin.input.get() == input
+                    && pin.button.is_sensitive() == input
+                    && pin.mode.text().as_str() == format!("GPIO {} - {mode}", pin.pin);
+                if !refreshed {
+                    Action::Wait
+                } else {
+                    match phase.get() {
+                        0 if mode == "output" => Action::Advance,
+                        1 if mode == "input-pullup" => Action::Click,
+                        2 if gpio["value"] == false => Action::Advance,
+                        3 if mode == "output" => Action::Advance,
+                        4 if mode == "input-pulldown" => Action::Reset,
+                        5 if mode == "output" && gpio["value"] == true => Action::Done,
+                        _ => Action::Wait,
+                    }
+                }
+            }
+        };
+        match action {
+            Action::Wait => Ok(None),
+            Action::Advance => {
+                phase.set(phase.get() + 1);
+                Ok(None)
+            }
+            Action::Click => {
+                phase.set(phase.get() + 1);
+                pin.button.emit_clicked();
+                Ok(None)
+            }
+            Action::Reset => {
+                phase.set(phase.get() + 1);
+                self.reset.emit_clicked();
+                Ok(None)
+            }
+            Action::Done => Ok(Some(
+                json!({"ok":true,"host":"rust-gtk4","gtkSignalsVerified":true,
+                "gpioModeControlsVerified":true,"resetVerified":true}),
             )),
         }
     }
@@ -1702,7 +1797,7 @@ impl Widgets {
                 } else if phase == 3 {
                     self.pins
                         .iter()
-                        .find(|pin| pin.input)
+                        .find(|pin| pin.input.get())
                         .ok_or("Missing encoder GPIO trigger")?
                         .button
                         .emit_clicked();
@@ -1719,7 +1814,7 @@ impl Widgets {
                 } else if phase == 4 {
                     self.pins
                         .iter()
-                        .find(|pin| pin.input)
+                        .find(|pin| pin.input.get())
                         .ok_or("Missing GPIO input control")?
                         .button
                         .emit_clicked();
@@ -1741,7 +1836,7 @@ impl Widgets {
             } else if action == "gpio" {
                 self.pins
                     .iter()
-                    .find(|pin| pin.input)
+                    .find(|pin| pin.input.get())
                     .ok_or("Smoke GPIO button is missing")?
                     .button
                     .emit_clicked();
@@ -1837,15 +1932,24 @@ impl Widgets {
                 .pins
                 .iter()
                 .map(|pin| {
-                    state.session.snapshot["gpio"]
+                    let gpio = state.session.snapshot["gpio"]
                         .as_array()
                         .and_then(|levels| {
                             levels
                                 .iter()
                                 .find(|level| level["pin"].as_u64() == Some(pin.pin))
+                        });
+                    let value = gpio
+                        .and_then(|gpio| gpio["value"].as_bool())
+                        .filter(|_| healthy);
+                    let input = gpio.is_some_and(|gpio| gpio["direction"] == "input");
+                    let mode = gpio
+                        .and_then(|gpio| {
+                            gpio["mode"].as_str().or_else(|| gpio["direction"].as_str())
                         })
-                        .and_then(|level| level["value"].as_bool())
-                        .filter(|_| healthy)
+                        .unwrap_or("unavailable")
+                        .to_owned();
+                    (value, input, mode)
                 })
                 .collect::<Vec<_>>();
             let serial=self.serial.iter().map(|widget|state.serial.get(&widget.port).map(|row|{let mut text=if let Some(bridge)=&row.bridge {let status=bridge.snapshot();format!("{}\nSimulator device: {}\nMonitor device: {}\n{}\nReceived {} bytes / Sent {} bytes",if bridge.kind()=="tcp"{"TCP (explicit network transport)"}else{"Native serial device"},bridge.simulator_endpoint(),bridge.monitor_endpoint().unwrap_or("Unknown peer; specify COM11:COM12"),status.error.as_deref().unwrap_or(&status.status),status.received,status.sent)}else{row.status.clone()};if !row.pending.is_empty(){text.push_str(&format!("\n{} startup/output bytes waiting",row.pending.len()));}text}).unwrap_or_default()).collect::<Vec<_>>();
@@ -1901,8 +2005,17 @@ impl Widgets {
         self.runtime.set_text(&runtime);
         let peripheral_snapshot = model.borrow().session.snapshot.clone();
         self.peripherals.refresh(&peripheral_snapshot, healthy);
-        for (widget, value) in self.pins.iter().zip(pins) {
-            widget.button.set_sensitive(healthy && widget.input);
+        for (widget, (value, input, mode)) in self.pins.iter().zip(pins) {
+            widget.input.set(input);
+            widget.button.set_sensitive(healthy && input);
+            widget
+                .mode
+                .set_text(&format!("GPIO {} - {mode}", widget.pin));
+            widget.hint.set_text(if input {
+                "Click the pin to toggle"
+            } else {
+                "Application controlled"
+            });
             for class in ["pin-high", "pin-low", "pin-off"] {
                 widget.button.remove_css_class(class);
             }
@@ -2004,10 +2117,10 @@ fn capture_window(
 pub fn run(options: Options) -> Result<(), String> {
     let execution_smoke = std::env::var("UVM_SIMULATOR_SMOKE_EXECUTION").ok();
     if execution_smoke.as_ref().is_some_and(|mode| {
-        !options.smoke || !matches!(mode.as_str(), "stop" | "watchdog" | "async")
+        !options.smoke || !matches!(mode.as_str(), "stop" | "watchdog" | "async" | "gpio-modes")
     }) {
         return Err(
-            "UVM_SIMULATOR_SMOKE_EXECUTION requires --smoke-test and stop, watchdog or async"
+            "UVM_SIMULATOR_SMOKE_EXECUTION requires --smoke-test and stop, watchdog, async or gpio-modes"
                 .into(),
         );
     }
@@ -2239,11 +2352,9 @@ mod tests {
         let mut rows = BTreeMap::from([(0, row(0, "COM11:COM12")), (1, row(1, "COM31:COM32"))]);
         rows.get_mut(&0).unwrap().endpoint = "COM21:COM22".into();
         rows.get_mut(&1).unwrap().endpoint = "COM12:COM13".into();
-        assert!(
-            commit_serial_selection(&mut rows, 1)
-                .unwrap_err()
-                .contains("monitor side")
-        );
+        assert!(commit_serial_selection(&mut rows, 1)
+            .unwrap_err()
+            .contains("monitor side"));
         assert_eq!(rows[&0].committed_endpoint, "COM11:COM12");
         assert_eq!(rows[&1].committed_endpoint, "COM31:COM32");
         assert_eq!(

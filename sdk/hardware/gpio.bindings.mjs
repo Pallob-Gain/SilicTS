@@ -17,7 +17,18 @@ export const NATIVE_BINDINGS = Object.freeze([
 		source: native, export: 'gpioWrite', id: 'uvm.gpio.write', version: 1,
 		parameters: ['gpio', 'boolean'], result: 'void', effect: 'hardware-write',
 		legacyOpcode: 'GPIO_WRITE',
-		methods: [{ source: types, type: 'GpioOutput', member: 'write' }],
+		handles: [{ source: types, type: 'GpioOutput', kind: 'gpio' }],
+		methods: [{ source: types, type: 'GpioInput', member: 'write' }],
+	},
+	{
+		source: native, export: 'gpioSetMode', id: 'uvm.gpio.setMode', version: 1,
+		parameters: ['gpio', 'string'], result: 'void', effect: 'hardware-write', minimumVersion: 12,
+		methods: [{ source: types, type: 'GpioInput', member: 'setMode' }],
+	},
+	{
+		source: native, export: 'gpioGetMode', id: 'uvm.gpio.getMode', version: 1,
+		parameters: ['gpio'], result: 'string', effect: 'hardware-read', minimumVersion: 12,
+		methods: [{ source: types, type: 'GpioInput', member: 'getMode' }],
 	},
 	{
 		source: native, export: 'gpioRemoveInterrupt', id: 'uvm.gpio.removeInterrupt', version: 1,

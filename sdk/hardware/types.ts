@@ -15,10 +15,18 @@ export interface I2cBus {
 	writeRead(address: number, data: SerialBuffer | ArrayBuffer | ArrayBufferView, length: number): SerialBuffer | null;
 }
 export type GpioInterruptTrigger = 'rising' | 'falling' | 'both';
+export type GpioMode = 'input' | 'input-pullup' | 'input-pulldown' | 'output' | 'output-open-drain';
 
+/** An owned digital pin. Input/output names describe its initial configuration. */
 export interface GpioInput {
 	readonly __uvmGpio: unique symbol;
 	read(): boolean;
+	/** Requires a current output mode. In open-drain mode true releases the line. */
+	write(value: boolean): void;
+	/** Change mode without releasing the pin. A changed mode removes its interrupt; the output latch is preserved. */
+	setMode(mode: GpioMode): void;
+	/** Current runtime configuration, including an input pull when enabled. */
+	getMode(): GpioMode;
 	/** Declare an interrupt at entry top level. Callbacks run on the application owner, never inside the ISR. */
 	attachInterrupt(handler: (level: boolean) => void, trigger: GpioInterruptTrigger): void;
 	/** Disable this pin's interrupt and discard its pending callbacks. Safe to call repeatedly; reset restores declarations. */
@@ -26,7 +34,9 @@ export interface GpioInput {
 	/** @deprecated Use attachInterrupt(handler, trigger). The trigger here comes from gpio.input({ edge }). */
 	onChange(handler: (level: boolean) => void): void;
 }
-export interface GpioOutput extends GpioInput { write(value: boolean): void }
+export interface GpioOutput extends GpioInput {}
+/** Common handle type for helpers which change a pin's mode at runtime. */
+export type GpioPin = GpioInput;
 /** Immutable incoming bytes. This is a bounded uVM buffer, not Node's Buffer or a general Uint8Array. */
 export interface SerialBuffer {
 	readonly __uvmSerialBuffer: unique symbol;

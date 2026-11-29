@@ -25,6 +25,7 @@ pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
 mod date;
 mod execution;
 pub mod filesystem;
+mod gpio;
 mod hardware;
 mod io;
 pub mod native;
@@ -1085,7 +1086,10 @@ impl Package {
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
-                native::Import::Peripheral(_) | native::Import::GpioRemoveInterrupt
+                native::Import::Peripheral(_)
+                    | native::Import::GpioRemoveInterrupt
+                    | native::Import::GpioSetMode
+                    | native::Import::GpioGetMode
             )
         }) {
             return Err("peripheral native imports require UVM12".into());
@@ -1613,7 +1617,9 @@ fn verify_function_full(
                     && c == 0
                     && hardware
                         .and_then(|hardware| hardware.gpios.get(b))
-                        .is_some_and(|gpio| gpio.direction == 1)
+                        .is_some_and(|gpio| {
+                            gpio.direction == 1 || imports.contains(&native::Import::GpioSetMode)
+                        })
             }
             20 => {
                 a < function.registers
@@ -1875,6 +1881,8 @@ struct NativeState {
     gpio_pins: Vec<u16>,
     external_states: native::ExternalState,
     gpio_values: Vec<bool>,
+    gpio_modes: Vec<gpio::GpioMode>,
+    gpio_latches: Vec<bool>,
     gpio_handles: Vec<Rc<native::GpioHandle>>,
     peripherals: peripherals::State,
     logs: Vec<String>,
@@ -2391,6 +2399,16 @@ impl Runtime {
                 .configure(self.package.filesystem_source.clone(), &hardware.drives);
             self.native.display_brightness = hardware.display.as_ref().map(|_| 100.0);
             self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
+            self.native.gpio_modes = hardware
+                .gpios
+                .iter()
+                .map(gpio::GpioMode::declared)
+                .collect();
+            self.native.gpio_latches = hardware
+                .gpios
+                .iter()
+                .map(|gpio| gpio.direction == 1 && gpio.initial)
+                .collect();
             self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
             self.native.gpio_handles = native::gpio_handles(hardware);
             self.native.peripherals = peripherals::State::configure(hardware);
@@ -2753,8 +2771,14 @@ impl Runtime {
         let id = hardware
             .gpios
             .iter()
-            .position(|gpio| gpio.pin == pin && gpio.direction == 0)
-            .ok_or("pin is not a declared input GPIO")?;
+            .position(|gpio| gpio.pin == pin)
+            .filter(|id| {
+                self.native
+                    .gpio_modes
+                    .get(*id)
+                    .is_some_and(|mode| !mode.is_output())
+            })
+            .ok_or("pin is not a declared input GPIO in its current mode")?;
         let old = self.native.gpio_values[id];
         self.native.gpio_values[id] = value;
         let timestamp_us = self.native.monotonic_us()? as u64;
@@ -2961,13 +2985,15 @@ impl Runtime {
                 let gpio = &hardware.gpios[id];
                 let _ = write!(
                     output,
-                    "{{\"id\":{id},\"pin\":{},\"direction\":\"{}\",\"value\":{value}}}",
+                    "{{\"id\":{id},\"pin\":{},\"direction\":\"{}\",\"value\":{value},\"mode\":\"{}\",\"pull\":\"{}\"}}",
                     gpio.pin,
-                    if gpio.direction == 0 {
-                        "input"
-                    } else {
+                    if self.native.gpio_modes[id].is_output() {
                         "output"
-                    }
+                    } else {
+                        "input"
+                    },
+                    self.native.gpio_modes[id].name(),
+                    self.native.gpio_modes[id].pull()
                 );
             }
         }

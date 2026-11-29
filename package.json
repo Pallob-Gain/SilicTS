@@ -67,6 +67,10 @@
 		"upload:filesystem": "npm run upload:binary -- --directory out/filesystem-device --port COM46",
 		"test:filesystem": "cargo build -p uvm-runtime && cargo test -p uvm-runtime filesystem && node --test --test-concurrency=2 tests/filesystem*.test.mjs",
 
+		"build:gpio-modes:package": "npm run silicts:build -- examples/gpio-modes/main.ts --target uvm-esp32s3-reference -o out/gpio-modes.uvm",
+		"build:gpio-modes": "npm run build:gpio-modes:package && npm run silicts:firmware -- out/gpio-modes.uvm -o out/gpio-modes-device",
+		"sim:gpio-modes": "npm run build:gpio-modes:package && npm run silicts:run -- out/gpio-modes.uvm --gui",
+
 		"build:gpios:package": "npm run silicts:build -- examples/gpios/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm",
 		"build:gpios": "npm run build:gpios:package && npm run silicts:firmware -- out/gpios.uvm -o out/gpios-device",
 		"sim:gpios": "npm run build:gpios:package && npm run silicts:run -- out/gpios.uvm --gui",

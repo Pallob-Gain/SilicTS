@@ -72,7 +72,7 @@ node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-refer
 node tools/silicts.mjs inspect out/counter.uvm
 ```
 
-`@silicts/target` exposes `target.pins` aliases and target identity. Direct GPIO numbers are also accepted and validated against the same profile. `@silicts/hardware` provides `spi.open`, `i2c.open`, `gpio.input`, `gpio.output`, and `uart.open`. Handles must be declared with `const` at entry top level. GPIO handles support `read()`; output handles also support `write(boolean)`.
+`@silicts/target` exposes `target.pins` aliases and target identity. Direct GPIO numbers are also accepted and validated against the same profile. `@silicts/hardware` provides `spi.open`, `i2c.open`, `gpio.input`, `gpio.output`, and `uart.open`. Handles must be declared with `const` at entry top level. GPIO handles support `read()`, `setMode(mode)` and `getMode()`; `write(boolean)` requires a current output mode. Mode changes retain the original reservation and can select input, pull-up/pull-down input, push-pull output or open-drain output. See [GPIO modes](../docs/gpios-guide.md#changing-a-pins-mode).
 
 Resources are statically validated declarations. A direct condition on a valid
 handle is true and `!handle` is false; this is not a physical-device presence test.

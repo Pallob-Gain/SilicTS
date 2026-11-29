@@ -229,6 +229,8 @@ pub(super) enum Import {
     Io(super::io::Operation),
     GpioWrite,
     GpioRemoveInterrupt,
+    GpioSetMode,
+    GpioGetMode,
     DisplayBrightness,
     SchedulerYield,
     ClockMicroseconds,
@@ -256,6 +258,8 @@ impl Import {
             Self::Io(op) => op.name(),
             Self::GpioWrite => "uvm.gpio.write",
             Self::GpioRemoveInterrupt => "uvm.gpio.removeInterrupt",
+            Self::GpioSetMode => "uvm.gpio.setMode",
+            Self::GpioGetMode => "uvm.gpio.getMode",
             Self::DisplayBrightness => "uvm.display.brightness.set",
             Self::SchedulerYield => "uvm.scheduler.yield",
             Self::ClockMicroseconds => "uvm.clock.microseconds",
@@ -275,6 +279,8 @@ impl Import {
             Self::Io(op) => op.arity(),
             Self::GpioWrite => 2,
             Self::GpioRemoveInterrupt => 1,
+            Self::GpioSetMode => 2,
+            Self::GpioGetMode => 1,
             Self::DisplayBrightness => 1,
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
@@ -376,6 +382,8 @@ pub(super) fn read_imports(
             ("uvm.gpio.read", 1) => Import::GpioRead,
             ("uvm.gpio.write", 1) => Import::GpioWrite,
             ("uvm.gpio.removeInterrupt", 1) => Import::GpioRemoveInterrupt,
+            ("uvm.gpio.setMode", 1) => Import::GpioSetMode,
+            ("uvm.gpio.getMode", 1) => Import::GpioGetMode,
             ("uvm.display.brightness.set", 1) => Import::DisplayBrightness,
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
@@ -418,7 +426,6 @@ pub(super) fn read_imports(
 pub(super) struct GpioHandle {
     resource: usize,
     pin: usize,
-    output: bool,
 }
 
 impl GpioHandle {
@@ -436,7 +443,6 @@ pub(super) fn gpio_handles(hardware: &Hardware) -> Vec<Rc<GpioHandle>> {
             Rc::new(GpioHandle {
                 resource,
                 pin: gpio.pin,
-                output: gpio.direction == 1,
             })
         })
         .collect()
@@ -518,15 +524,12 @@ pub(super) fn invoke(
     match import {
         Import::GpioRead => Ok(Value::Bool(native.gpio_read(handle.resource)?)),
         Import::GpioWrite => {
-            if !handle.output {
-                return Err("native GPIO write requires an output handle".into());
-            }
             let value = arguments[1].boolean()?;
             native.gpio_write(handle.resource, value)?;
             Ok(Value::Null)
         }
         Import::GpioRemoveInterrupt => {
-            if handle.output {
+            if native.gpio_mode(handle.resource)?.is_output() {
                 return Err("GPIO interrupt removal requires an input handle".into());
             }
             if native.peripherals.interrupt_enabled(handle.resource) {
@@ -539,6 +542,16 @@ pub(super) fn invoke(
             }
             Ok(Value::Null)
         }
+        Import::GpioSetMode => {
+            let Value::String(mode) = arguments[1] else {
+                return Err("GPIO mode must be a string".into());
+            };
+            native.gpio_set_mode(handle.resource, super::gpio::GpioMode::parse(mode)?)?;
+            Ok(Value::Null)
+        }
+        Import::GpioGetMode => Ok(Value::String(
+            native.gpio_mode(handle.resource)?.name().into(),
+        )),
         _ => unreachable!("other bindings were handled above"),
     }
 }

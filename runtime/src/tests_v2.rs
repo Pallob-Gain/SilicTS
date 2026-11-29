@@ -123,7 +123,7 @@ fn startup_runs_without_widgets_and_gpio_resources_reset_and_dispose() {
     let initial = runtime.snapshot_json().unwrap();
     assert!(initial.contains("\"display\":null"));
     assert!(
-        initial.contains("\"gpio\":[{\"id\":0,\"pin\":2,\"direction\":\"output\",\"value\":true}")
+        initial.contains("\"gpio\":[{\"id\":0,\"pin\":2,\"direction\":\"output\",\"value\":true,\"mode\":\"output\",\"pull\":\"none\"}")
     );
     assert!(runtime.command("gpio 3 0").unwrap().contains("\"logs\":[]"));
     assert_eq!(runtime.native.gpio_values, [true, false]);

@@ -37,6 +37,9 @@ No instruction opcodes are added. Generic SDK resource descriptors materialize h
 | `uvm.pcnt.clear` | peripheral | void |
 | `uvm.rmt.transmit` | peripheral, buffer | void |
 | `uvm.gpio.eventLevel` | none | Boolean |
+| `uvm.gpio.setMode` | opaque GPIO handle, string | void |
+| `uvm.gpio.getMode` | opaque GPIO handle | string |
+| `uvm.gpio.removeInterrupt` | opaque GPIO handle | void |
 
 The runtime verifies each handle's mount identity and resource kind. Peripheral handles cannot enter scalar state or cross the external native-library ABI. ADC reads return raw 12-bit counts; PWM reads return requested duty. These effectful operations are forbidden in reactive bindings, including through helpers. GPIO callback prologues obtain the queued Boolean level through their descriptor's native initializer; event level is unavailable outside that callback context.
 
@@ -63,6 +66,8 @@ ADC/PCNT injection and loopback commands are rejected on physical platforms. Inv
 ## AOT and platform lifecycle
 
 GPIO `attachInterrupt(handler, trigger)` reuses the existing GPIO callback table and numeric edge encoding without changing the package layout. Legacy `onChange` declarations remain readable. The built-in native import `uvm.gpio.removeInterrupt` version 1 takes one opaque input GPIO handle and returns void. It disables physical delivery and drops pending callbacks for that GPIO while preserving other pins, readable input state, and the immutable package declaration. It is idempotent for inputs without an active subscription; reset restores the declaration. This operation requires package version 12 or newer and a runtime that recognizes the import. No package-format or external C-library ABI change is required.
+
+The version-1 native imports `uvm.gpio.setMode` and `uvm.gpio.getMode` also require UVM12 or newer without changing its binary layout. Modes are `input`, `input-pullup`, `input-pulldown`, `output`, and `output-open-drain`. The runtime stores live mode and output latch separately from immutable hardware declarations. All direct and native GPIO writes check the live output mode; handles retain their mount identity and resource reservation across changes. Changing mode detaches the pin's interrupt and clears its pending events and debounce history. Selecting the same mode leaves them intact. The output latch survives input sampling and mode changes; its initial value is the compiled output level, or LOW for an originally input pin. Reset recreates the original configuration before startup runs. Snapshot GPIO records report the live `mode`, `direction`, and `pull`; application metadata remains the original declaration.
 
 AOT ABI version 2 remains unchanged. LLVM emits the existing direct native calls and callback functions; the interpreter and native functions share peripheral semantics. The compiled-program fingerprint includes the new peripheral and callback metadata, preventing attachment to a package with different hardware routing. Package and opcode validation still precede AOT compilation.
 

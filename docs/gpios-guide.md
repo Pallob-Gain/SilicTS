@@ -67,6 +67,7 @@ pulse.transmit(symbols);
 | API | Supported options and methods |
 | --- | --- |
 | `gpio.input` | `pin`, optional `pull`; `debounceMs` is 0..60000 |
+| GPIO `setMode(mode)` / `getMode()` | Change/read the live mode using the same reserved pin handle; namespace helpers `gpio.setMode(pin, mode)` and `gpio.getMode(pin)` are also available |
 | Input `attachInterrupt(handler, trigger)` | One synchronous arrow callback at entry top level. Optional Boolean level parameter; explicit static trigger: `rising`, `falling`, or `both` |
 | Input `removeInterrupt()` | Disable this pin's interrupt and discard its queued callbacks; repeat calls are harmless. Also available as `gpio.removeInterrupt(input)` or imported `removeInterrupt(input)` |
 | `adc.open` | ADC1 pins 1..10 subject to board reservations; attenuation 0, 2.5, 6, or 12 dB; `read()` returns 0..4095 |
@@ -78,6 +79,38 @@ pulse.transmit(symbols);
 | `rmt.symbol` | Executable SDK helper packing `(level0, duration0, level1, duration1)` into one numeric 32-bit symbol |
 
 The compiler assigns unrequested controller slots and rejects exhausted capacity or conflicting pins, including conflicts with GPIO, buses, displays, UARTs, and other peripherals. LEDC uses at most four independently configured channel/timer pairs; MCPWM uses at most two groups; PCNT and RMT TX allow four each. LEDC frequency is 1..40000 Hz with a valid 80 MHz APB divider/resolution combination. MCPWM frequency is 50..20000 Hz and must divide its 1 MHz timer clock exactly.
+
+## Changing a pin's mode
+
+Declare the pin once, then change its direction and pull at runtime:
+
+```ts
+import { gpio } from '@silicts/hardware';
+
+const pin = gpio.input({ pin: 4, pull: 'up' });
+pin.setMode('output');
+pin.write(true);
+pin.setMode('input-pulldown');
+console.log(pin.getMode(), pin.read());
+```
+
+| Mode | Direction | Pull | Output behavior |
+| --- | --- | --- | --- |
+| `input` | Input | None | High impedance |
+| `input-pullup` | Input | Up | High impedance with internal pull-up |
+| `input-pulldown` | Input | Down | High impedance with internal pull-down |
+| `output` | Output | None | Push-pull Boolean output |
+| `output-open-drain` | Output | None | `false` drives LOW; `true` releases the line |
+
+`read()` senses the pin in every mode. `write()` and `gpio.toggle()` require a current output mode; otherwise execution faults. `GpioInput` and `GpioOutput` describe the initial declarations, not permanent directions. Use the common `GpioPin` type for helpers that accept either. The SDK offers both handle methods and the executable `setMode(pin, mode)` / `getMode(pin)` helpers, also available on `gpio`.
+
+The output latch is separate from the sampled input. Changing modes preserves the last written output value. An originally input pin starts with a LOW output latch even if its input pull-up reads HIGH; an originally output pin uses `initial`. Configuring open-drain output does not enable an internal pull-up: use an external pull-up when a released physical line must read HIGH. The simulator exposes requested digital levels without modeling electrical contention or floating voltage.
+
+Selecting the current mode again is a no-op. Any actual mode change detaches that pin's interrupt, clears its debounce history, and discards its queued callbacks. Returning to input does not automatically reattach it. Reset restores the original mode, pull, level and interrupt declaration, then runs startup again. The simulator updates its GPIO labels and makes input squares clickable according to the current mode.
+
+Changing mode never changes pin ownership or takes a pin away from SPI, UART, display, storage, or another resource. It uses the existing GPIO driver and does not select interrupt, PWM, GUI or networking support by itself. Unsupported modes and invalid writes use the existing fatal native-error contract. A mode change may run inside a helper or callback, but is forbidden inside a reactive UI binding.
+
+Run `npm.cmd run sim:gpio-modes` for the [mode-switching example](../examples/gpio-modes/README.md), or `npm.cmd run build:gpio-modes` to build its ESP32-S3 firmware.
 
 ## Events, bounds, and cleanup
 
@@ -93,13 +126,13 @@ button.attachInterrupt(() => {
 }, 'falling');
 ```
 
-Removal is a runtime operation and may run in an ordinary helper, timer, or the interrupt callback itself. On ESP32 it disables and removes the pin's ISR subscription; the simulator stops dispatching that pin's events. Queued callbacks for other pins remain intact. The input remains readable, and removing an interrupt that is already removed or was never declared is a no-op. The currently executing callback finishes normally. Reset restores the compiled interrupt declarations.
+Removal is a runtime operation and may run in an ordinary helper, timer, or the interrupt callback itself. On ESP32 it disables and removes the pin's ISR subscription; the simulator stops dispatching that pin's events. Queued callbacks for other pins remain intact. The pin must currently be in an input mode and remains readable. Removing an interrupt that is already removed or was never declared is a no-op for an input. A switch to output already detaches it; calling `removeInterrupt()` while in output mode is invalid. The currently executing callback finishes normally. Reset restores the compiled interrupt declarations.
 
 Registration remains static: put one `attachInterrupt` declaration at entry top level. Runtime reattachment or replacement of the callback is not supported yet. Legacy `onChange(handler)` and `gpio.input({ edge })` remain deprecated compatibility APIs; `attachInterrupt` uses its own explicit trigger, overriding the legacy `edge` setting. Do not register both names on the same input.
 
 Physical GPIO ISRs enqueue observations; they never execute TypeScript or allocate application values. The runtime owner dispatches callbacks between application turns, using the configured edge filter and minimum interval between accepted events. Debouncing is event suppression, not proof that an electrical input has stabilized. A long synchronous function delays callback delivery; the bounded event queue holds at most 64 observations. Queue overflow is a fatal diagnostic rather than silent event loss. Reset/disposal removes subscriptions and pending work.
 
-ADC values are raw counts, not calibrated millivolts. This version uses ADC1 oneshot reads; ADC2, calibration, continuous sampling, and DMA sampling are not exposed. GPIO output supports Boolean levels, not open-drain configuration. PWM is fixed-frequency with runtime duty changes; complementary motor pairs, dead time, capture, fault/brake inputs, fades, and phase synchronization are not exposed.
+ADC values are raw counts, not calibrated millivolts. This version uses ADC1 oneshot reads; ADC2, calibration, continuous sampling, and DMA sampling are not exposed. GPIO supports Boolean push-pull and open-drain outputs. PWM is fixed-frequency with runtime duty changes; complementary motor pairs, dead time, capture, fault/brake inputs, fades, and phase synchronization are not exposed.
 
 The ordinary `pcnt.open()` pulse counter must be cleared before its count reaches 32767; reaching the limit faults the application instead of reporting a wrapped count. For signed quadrature position, use `pcnt.openEncoder()` with two pins and extended counting. Paired RMT generation is available through `rmt.openEncoder()`, including continuous output and finite bursts. See the [encoder guide](encoder-guide.md). Application watchpoint callbacks remain unsupported.
 

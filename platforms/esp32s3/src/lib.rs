@@ -15,7 +15,7 @@ type Renderer = ();
 #[cfg(feature = "gui")]
 use uvm_runtime::platform::Connection;
 use uvm_runtime::{
-    platform::{Bus, GpioEvent, HardwareDescription, PlatformHardware},
+    platform::{Bus, GpioEvent, GpioMode, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 #[cfg(uvm_filesystem)]
@@ -48,6 +48,7 @@ extern "C" {
     #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
     fn uvm_touch_close();
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
+    fn uvm_gpio_set_mode(pin: u32, mode: u32, initial: u32) -> i32;
     fn uvm_gpio_read(pin: u32) -> i32;
     fn uvm_gpio_write(pin: u32, value: u32) -> i32;
     fn uvm_gpio_close(pin: u32);
@@ -584,6 +585,13 @@ impl PlatformHardware for Hardware {
             unsafe { uvm_gpio_write(pin.into(), value.into()) },
             "GPIO write",
         )
+    }
+    fn gpio_set_mode(&mut self, pin: u16, mode: GpioMode, initial: bool) -> Result<bool, String> {
+        checked(
+            unsafe { uvm_gpio_set_mode(pin.into(), mode.as_u8().into(), initial.into()) },
+            "GPIO mode change",
+        )?;
+        self.gpio_read(pin)
     }
     fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
         let mut events = Vec::new();
