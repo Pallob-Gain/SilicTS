@@ -4,7 +4,7 @@ import { CHIP_PROFILES } from '../hardware/catalog.mjs';
 export const CORE_DEBUG_LEVELS = Object.freeze(['none', 'error', 'warn', 'info', 'debug', 'verbose']);
 
 export function resolveFirmwareOptions(options, board) {
-	const coreDebugLevel = options.coreDebugLevel ?? 'debug';
+	const coreDebugLevel = options.coreDebugLevel ?? 'info';
 	if (!CORE_DEBUG_LEVELS.includes(coreDebugLevel)) throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
 	const frequencies = CHIP_PROFILES[board.chip]?.cpuFrequenciesMHz;
 	if (!Array.isArray(frequencies) || !frequencies.length) throw new Error('Board chip has no supported CPU frequency list');

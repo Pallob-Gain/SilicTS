@@ -13,6 +13,7 @@ import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
 import { ComponentTemplates } from './components.mjs';
+import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
 import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
 import { publicResources } from './resources.mjs';
 import { BindingRegistry } from './bindings.mjs';
@@ -648,6 +649,9 @@ class BootstrapCompiler extends Compiler {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
+				// Capture analysis runs before resources are resolved. Keep any cell
+				// it already allocated initialized for ordinary function closures.
+				if (startup.localSymbol(symbol)?.cell) startup.variable(declaration, true);
 			} else {
 				this.startupLocals.add(this.resolveSymbol(declaration.name));
 				startup.variable(declaration, !!(statement.declarationList.flags & ts.NodeFlags.Const));
@@ -720,6 +724,16 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticShape(node, seen = new Set()) {
 		node = unwrap(node);
+		if (isStaticScalarExpression(node)) {
+			// Folding is optional for ordinary program expressions. Non-finite
+			// numbers must retain runtime arithmetic, since package constants
+			// cannot encode them. Probing must not open resources or cache values.
+			try {
+				const value = this.staticValue(node, true);
+				return value === null || ['undefined', 'string', 'boolean'].includes(typeof value) ||
+					(typeof value === 'number' && Number.isFinite(value));
+			} catch { return false; }
+		}
 		if (this.configurationMethod(node)) return node.arguments.length === 0 && this.staticShape(unwrap(node.expression).expression, seen);
 		const resource = this.resourceCall(node);
 		if (resource) return node.arguments.length === 0 ? resource.optionalOptions === true :
@@ -733,21 +747,26 @@ class BootstrapCompiler extends Compiler {
 			const next = new Set(seen); next.add(symbol); return this.staticShape(declaration.initializer, next);
 		}
 		if (ts.isPropertyAccessExpression(node)) return !node.questionDotToken && this.staticShape(node.expression, seen);
-		if (ts.isPrefixUnaryExpression(node)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(node.operator) && this.staticShape(node.operand, seen);
 		if (ts.isObjectLiteralExpression(node)) return node.properties.every(property =>
 			ts.isPropertyAssignment(property) ? this.staticShape(property.initializer, seen) : ts.isShorthandPropertyAssignment(property));
 		return ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind);
 	}
-	staticValue(node) {
+	staticValue(node, probe = false) {
 		node = unwrap(node);
 		const prop = this.components?.prop(node);
 		if (prop?.kind === 'scalar') return prop.value;
+		if (isStaticScalarExpression(node))
+			return evaluateStaticScalar(node, operand => this.staticValue(operand, probe), (expression, message) => this.fail(expression, message));
 		const query = this.configurationMethod(node);
 		if (query) return this.configurationValue(query, node);
 		const resource = this.resourceCall(node);
-		if (resource) return this.createResource(resource, node);
+		if (resource) {
+			if (probe) this.fail(node, 'Static scalar folding cannot initialize resources');
+			return this.createResource(resource, node);
+		}
 		if (ts.isIdentifier(node)) {
+			if (this.asyncLanguage?.global(node, 'undefined')) return undefined;
 			const image = this.graph.assetImports.get(this.checker.getSymbolAtLocation(node));
 			if (image) return { [assetBrand]: image };
 			const api = this.api(node);
@@ -757,21 +776,24 @@ class BootstrapCompiler extends Compiler {
 			if (this.staticValues.has(symbol)) return this.staticValues.get(symbol);
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
+			if (this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
+				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration))))
+				this.fail(node, 'Static configuration cannot read a mutable runtime object');
 			if (this.readingConstants.has(symbol)) this.fail(node, 'Circular static configuration constants are unsupported');
 			this.readingConstants.add(symbol);
-			const value = this.staticValue(declaration.initializer);
-			this.readingConstants.delete(symbol); this.staticValues.set(symbol, value); return value;
+			try {
+				const value = this.staticValue(declaration.initializer, probe);
+				// A finite comparison may read a non-finite intermediate. Never
+				// make that intermediate look like an encodable package constant.
+				if (!probe && (typeof value !== 'number' || Number.isFinite(value))) this.staticValues.set(symbol, value);
+				return value;
+			} finally { this.readingConstants.delete(symbol); }
 		}
 		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-			const object = this.staticValue(node.expression);
+			const object = this.staticValue(node.expression, probe);
 			if (!object || typeof object !== 'object' || !Object.hasOwn(object, node.name.text))
 				this.fail(node, `Unknown static property or target pin alias ${node.name.text}`);
 			return object[node.name.text];
-		}
-		if (ts.isPrefixUnaryExpression(node) && [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(node.operator)) {
-			const value = this.staticValue(node.operand);
-			if (typeof value !== 'number') this.fail(node, 'Static numeric prefixes require a number');
-			return node.operator === ts.SyntaxKind.MinusToken ? -value : value;
 		}
 		if (ts.isObjectLiteralExpression(node)) {
 			const object = Object.create(null);
@@ -781,12 +803,12 @@ class BootstrapCompiler extends Compiler {
 					this.fail(property, 'Static configuration supports literal properties without spreads or computed names');
 				const key = property.name.text;
 				if (Object.hasOwn(object, key)) this.fail(property, `Duplicate configuration property ${key}`);
-				if (ts.isPropertyAssignment(property)) object[key] = this.staticValue(property.initializer);
+				if (ts.isPropertyAssignment(property)) object[key] = this.staticValue(property.initializer, probe);
 				else {
 					const symbol = this.checker.getShorthandAssignmentValueSymbol(property);
 					const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
 					if (!declaration?.name) this.fail(property, 'Unknown shorthand configuration value');
-					object[key] = this.staticValue(declaration.name);
+					object[key] = this.staticValue(declaration.name, probe);
 				}
 			}
 			return object;

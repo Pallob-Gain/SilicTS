@@ -2,6 +2,8 @@
 // No LVGL source or artwork is included. Project license not yet selected.
 import { View, Text, Button, Image } from '@silicts/ui';
 import type { HubState } from '../types';
+import { wide, contentWidth, contentHeight } from '../layout';
+import { OverviewCompact } from './overview-compact';
 import evIcon from '../assets/ev.png';
 import homeIcon from '../assets/home.png';
 import energyIcon from '../assets/energy.png';
@@ -10,9 +12,9 @@ import weatherIcon from '../assets/weather.png';
 
 type Props = Pick<HubState, 'page' | 'charging' | 'battery' | 'lights' | 'locked' | 'temperature' | 'eco'>;
 
-export function Overview(props: Props) {
+function OverviewWide(props: Props) {
 	return (
-		<View visible={props.page.value === 0} style={{ width: 760, height: 364, gap: 14 }}>
+		<View style={{ width: contentWidth, height: contentHeight, gap: 14 }}>
 			<View style={{ width: 760, height: 164, flexDirection: 'row', alignItems: 'center', gap: 24, padding: 20, borderRadius: 18, backgroundColor: '#30221c' }}>
 				<View style={{ width: 344, gap: 5 }}>
 					<Text style={{ fontSize: 12, color: '#d1b7a6' }}>A LITTLE MORE COMFORT. A LITTLE LESS ENERGY.</Text>
@@ -59,4 +61,15 @@ export function Overview(props: Props) {
 			</View>
 		</View>
 	);
+}
+
+export function Overview(props: Props) {
+	return <View visible={props.page.value === 0} style={{ width: contentWidth, height: contentHeight }}>
+		<View visible={wide} style={{ width: contentWidth, height: contentHeight }}>
+			<OverviewWide page={props.page} charging={props.charging} battery={props.battery} lights={props.lights} locked={props.locked} temperature={props.temperature} eco={props.eco} />
+		</View>
+		<View visible={!wide} style={{ width: contentWidth, height: contentHeight }}>
+			<OverviewCompact page={props.page} charging={props.charging} battery={props.battery} lights={props.lights} locked={props.locked} temperature={props.temperature} eco={props.eco} />
+		</View>
+	</View>;
 }

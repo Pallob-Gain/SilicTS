@@ -2,14 +2,16 @@
 // No LVGL source or artwork is included. Project license not yet selected.
 import { View, Text, Button, Image, Progress } from '@silicts/ui';
 import type { HubState } from '../types';
+import { wide, contentWidth, contentHeight } from '../layout';
+import { MeterCompact } from './meter-compact';
 import todayChart from '../assets/today.png';
 import weekChart from '../assets/week.png';
 
 type Props = Pick<HubState, 'page' | 'period'>;
 
-export function Meter(props: Props) {
+function MeterWide(props: Props) {
 	return (
-		<View visible={props.page.value === 3} style={{ width: 760, height: 364, gap: 12 }}>
+		<View style={{ width: contentWidth, height: contentHeight, gap: 12 }}>
 			<View style={{ width: 760, height: 42, flexDirection: 'row', alignItems: 'center', gap: 16 }}>
 				<Button onClick={() => props.page.value = 0} style={{ width: 100, height: 32, fontSize: 12, borderRadius: 9, backgroundColor: '#342720' }}>← Overview</Button>
 				<Text style={{ fontSize: 28 }}>Energy, in balance</Text>
@@ -24,7 +26,7 @@ export function Meter(props: Props) {
 					<Text style={{ fontSize: 12, color: '#b5d0bf' }}>Solar energy used at home</Text>
 					<Text style={{ fontSize: 30 }}>{props.period.value === 0 ? '12.56' : '90.28'} kWh</Text>
 					<Text style={{ fontSize: 12, color: '#b5d0bf' }}>{props.period.value === 0 ? 'Produced today' : 'Produced this week'}</Text>
-					<Text style={{ fontSize: 12, color: '#91d7ba' }}>Less from the grid. More from you.</Text>
+					<Text style={{ fontSize: 12, color: '#91d7ba' }}>More solar. Less from the grid.</Text>
 				</View>
 				<View style={{ width: 522, height: 296, padding: 18, borderRadius: 16, gap: 8, backgroundColor: '#302722' }}>
 					<Text style={{ fontSize: 17, fontWeight: 'bold' }}>{props.period.value === 0 ? 'Today’s energy flow' : 'This week’s energy flow'}</Text>
@@ -40,4 +42,15 @@ export function Meter(props: Props) {
 			</View>
 		</View>
 	);
+}
+
+export function Meter(props: Props) {
+	return <View visible={props.page.value === 3} style={{ width: contentWidth, height: contentHeight }}>
+		<View visible={wide} style={{ width: contentWidth, height: contentHeight }}>
+			<MeterWide page={props.page} period={props.period} />
+		</View>
+		<View visible={!wide} style={{ width: contentWidth, height: contentHeight }}>
+			<MeterCompact page={props.page} period={props.period} />
+		</View>
+	</View>;
 }

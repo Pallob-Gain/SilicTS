@@ -55,6 +55,67 @@ impl Fixture {
     fn session(&self) -> Session {
         Session::load(&self.0, uvm_runtime::DEFAULT_BUDGET).unwrap()
     }
+
+    fn smart_hub(size: (u32, u32), assets: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let directory = root.join(".cache/rust-simulator-tests").join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("app.uvm");
+        // Compile the real example and imported pages. Only the display setup
+        // changes, so these checks exercise its display-derived layout values.
+        let script = r#"
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { compileFileArtifact } from './compiler/index.mjs';
+            const [width, height, assets, output] = process.argv.slice(1);
+            const artifact = compileFileArtifact('examples/smart-hub/main.ts', {
+                target: 'desktop', assets,
+                files: { 'display.ts': `
+                    import { createDisplay } from '@silicts/display';
+                    import { createTouch } from '@silicts/touch';
+                    export const touch = createTouch();
+                    export const display = createDisplay({ driver: 'virtual',
+                        width: ${Number(width)}, height: ${Number(height)}, rotation: 0, touch });
+                ` },
+            });
+            for (const asset of artifact.assets) {
+                if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin)$/.test(asset.path))
+                    throw new Error('Invalid generated asset path');
+                const file = path.join(path.dirname(output), asset.path);
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, asset.data);
+            }
+            fs.writeFileSync(output, artifact.binary);
+        "#;
+        let mut command = Command::new("node");
+        command
+            .current_dir(&root)
+            .args(["--input-type=module", "-e", script])
+            .arg(size.0.to_string())
+            .arg(size.1.to_string())
+            .arg(assets)
+            .arg(&file);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let output = command
+            .output()
+            .expect("Node.js is required for GUI fixtures");
+        assert!(
+            output.status.success(),
+            "Smart Hub {}x{} compilation: {}",
+            size.0,
+            size.1,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Self(file)
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -90,7 +151,7 @@ fn paint(renderer: &mut Renderer, session: &Session, size: (u32, u32)) {
 
 #[test]
 fn hosyond_slider_drags_update_brightness_without_clipping_controls() {
-    let fixture = Fixture::compile("examples/hosyond-display/main.ts", "hosyond-esp32s3-2.8cap");
+    let fixture = Fixture::compile("examples/display/main.ts", "hosyond-esp32s3-2.8cap");
     let mut session = fixture.session();
     let mut renderer = Renderer::new(&session.assets).unwrap();
     paint(&mut renderer, &session, (320, 240));
@@ -163,6 +224,12 @@ fn draw(
     );
 }
 
+fn has_text(widget: &Value, text: &str) -> bool {
+    widget["text"]
+        .as_str()
+        .is_some_and(|label| label.split_whitespace().eq(text.split_whitespace()))
+}
+
 fn button_hit(session: &Session, renderer: &mut Renderer, text: &str) -> usize {
     let display = &session.snapshot["application"]["display"];
     let size = (
@@ -176,7 +243,7 @@ fn button_hit(session: &Session, renderer: &mut Renderer, text: &str) -> usize {
         .iter()
         .find(|widget| {
             widget["kind"] == "Button"
-                && widget["text"] == text
+                && has_text(widget, text)
                 && renderer.is_visible(widget["id"].as_u64().unwrap() as usize)
         })
         .unwrap_or_else(|| panic!("No visible button {text:?}"))
@@ -329,65 +396,151 @@ fn native_serial_session_delivers_binary_buffers_and_consumes_output_once() {
 
 #[test]
 fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
-    let fixture = Fixture::compile("examples/smart-hub/main.ts", "desktop");
-    let mut session = fixture.session();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    let assets = session.assets.clone();
-    let initial = session.snapshot["states"].clone();
-    paint(&mut renderer, &session, (800, 480));
-    for (label, page) in [
-        ("Manage charging →", 1),
-        ("Your devices →", 2),
-        ("Energy insights →", 3),
-        ("Find your comfort →", 4),
-    ] {
-        click(&mut session, &mut renderer, label);
-        assert_eq!(state(&session, "page"), page);
-        paint(&mut renderer, &session, (800, 480));
-        for id in renderer.visible_buttons() {
-            let rect = renderer
-                .node_rect(id)
-                .expect("visible button has a layout rectangle");
-            assert!(
-                rect.min.x >= -0.1
-                    && rect.min.y >= -0.1
-                    && rect.max.x <= 800.1
-                    && rect.max.y <= 480.1,
-                "button {id} outside display: {rect:?}"
+    for size in [(320, 240), (240, 320), (480, 320), (800, 480)] {
+        let fixture = Fixture::smart_hub(size, "external");
+        let mut session = fixture.session();
+        assert_eq!(session.snapshot["application"]["display"]["width"], size.0);
+        assert_eq!(session.snapshot["application"]["display"]["height"], size.1);
+        let mut renderer = Renderer::new(&session.assets).unwrap();
+        let assets = session.assets.clone();
+        let initial = session.snapshot["states"].clone();
+        assert_smart_hub_page(&mut renderer, &session, size, 0);
+        for (label, page) in [
+            ("Manage charging →", 1),
+            ("Your devices →", 2),
+            ("Energy insights →", 3),
+            ("Find your comfort →", 4),
+        ] {
+            click(&mut session, &mut renderer, label);
+            assert_eq!(state(&session, "page"), page);
+            assert_smart_hub_page(&mut renderer, &session, size, page);
+            match page {
+                1 => {
+                    click(&mut session, &mut renderer, "Start charging");
+                    click(&mut session, &mut renderer, "Advance 15 min →");
+                    assert_eq!(state(&session, "battery"), 67);
+                }
+                2 => {
+                    click(&mut session, &mut renderer, "Turn lights off");
+                    click(&mut session, &mut renderer, "Unlock door");
+                    click(&mut session, &mut renderer, "Play music");
+                    assert_eq!(state(&session, "lights"), false);
+                    assert_eq!(state(&session, "locked"), false);
+                    assert_eq!(state(&session, "music"), true);
+                }
+                3 => {
+                    click(&mut session, &mut renderer, "This week");
+                    assert_eq!(state(&session, "period"), 1);
+                }
+                4 => {
+                    click(&mut session, &mut renderer, "+");
+                    assert_eq!(state(&session, "temperature"), 230);
+                    click(&mut session, &mut renderer, "−");
+                    assert_eq!(state(&session, "temperature"), 225);
+                    click(&mut session, &mut renderer, "Switch to comfort mode");
+                    assert_eq!(state(&session, "eco"), false);
+                }
+                _ => unreachable!(),
+            }
+            assert_smart_hub_page(&mut renderer, &session, size, page);
+            click(&mut session, &mut renderer, "← Overview");
+            paint(&mut renderer, &session, size);
+            let hidden: Vec<_> = session.snapshot["widgets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|widget| has_text(widget, "Advance 15 min →"))
+                .map(|widget| widget["id"].as_u64().unwrap() as usize)
+                .collect();
+            assert!(!hidden.is_empty());
+            for id in hidden {
+                assert!(!renderer.is_visible(id));
+                assert!(renderer.hit_rect(id).is_none());
+                assert!(session.command(&format!("click {id}")).is_err());
+            }
+            assert_eq!(session.assets, assets);
+        }
+        assert_eq!(state(&session, "battery"), 67);
+        session.command("reset").unwrap();
+        assert_eq!(session.snapshot["states"], initial);
+        paint(&mut renderer, &session, size);
+    }
+}
+
+fn assert_smart_hub_page(renderer: &mut Renderer, session: &Session, size: (u32, u32), page: i32) {
+    paint(renderer, session, size);
+    save_smart_hub_preview(renderer, session, size, page);
+    for widget in session.snapshot["widgets"].as_array().unwrap() {
+        let id = widget["id"].as_u64().unwrap() as usize;
+        if !renderer.is_visible(id) {
+            continue;
+        }
+        let rect = renderer.node_rect(id).expect("visible widget has a layout");
+        assert!(
+            rect.min.x >= -0.1
+                && rect.min.y >= -0.1
+                && rect.max.x <= size.0 as f64 + 0.1
+                && rect.max.y <= size.1 as f64 + 0.1,
+            "Smart Hub {size:?} page {page}: widget {id} {} {:?} outside display: {rect:?}",
+            widget["kind"],
+            widget["text"],
+        );
+        if widget["kind"] == "Button" {
+            let hit = renderer
+                .hit_rect(id)
+                .expect("visible button has a hit area");
+            assert_eq!(
+                renderer.hit_test(hit.center().x, hit.center().y),
+                Some(id),
+                "Smart Hub {size:?} page {page}: {} must be reachable",
+                widget["text"]
             );
         }
-        if page == 1 {
-            click(&mut session, &mut renderer, "Start charging");
-            click(&mut session, &mut renderer, "Advance 15 min →");
-            assert_eq!(state(&session, "battery"), 67);
-        } else if page == 3 {
-            click(&mut session, &mut renderer, "This week");
-            assert_eq!(state(&session, "period"), 1);
-        }
-        click(&mut session, &mut renderer, "← Overview");
-        paint(&mut renderer, &session, (800, 480));
-        let hidden = session.snapshot["widgets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|widget| widget["text"] == "Advance 15 min →")
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        assert!(!renderer.is_visible(hidden as usize));
-        assert!(renderer.hit_rect(hidden as usize).is_none());
-        assert!(session.command(&format!("click {hidden}")).is_err());
-        assert_eq!(session.assets, assets);
     }
-    assert_eq!(state(&session, "battery"), 67);
-    session.command("reset").unwrap();
-    assert_eq!(session.snapshot["states"], initial);
-    paint(&mut renderer, &session, (800, 480));
+}
+
+fn save_smart_hub_preview(renderer: &mut Renderer, session: &Session, size: (u32, u32), page: i32) {
+    let Some(directory) = std::env::var_os("UVM_SMART_HUB_PREVIEWS") else {
+        return;
+    };
+    // Optional 1:1 real LVGL frames for manual layout review, with no GTK window.
+    let directory = PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut surface = ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32).unwrap();
+    let context = Context::new(&surface).unwrap();
+    renderer
+        .paint(
+            &context,
+            [size.0 as f64, size.1 as f64],
+            size.0,
+            size.1,
+            true,
+            100.0,
+            |id| session.load_asset(id),
+        )
+        .unwrap();
+    drop(context);
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let mut ppm = format!("P6\n{} {}\n255\n", size.0, size.1).into_bytes();
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let start = y * stride + x * 4;
+            let pixel = u32::from_ne_bytes(data[start..start + 4].try_into().unwrap());
+            ppm.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
+        }
+    }
+    std::fs::write(
+        directory.join(format!("{}x{}-page-{page}.ppm", size.0, size.1)),
+        ppm,
+    )
+    .unwrap();
 }
 
 #[test]
 fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnostics() {
-    let fixture = Fixture::compile_with_assets("examples/smart-hub/main.ts", "desktop", "external");
+    let fixture = Fixture::smart_hub((800, 480), "external");
     let directory = fixture.0.parent().unwrap();
     let assets_directory = directory.join("assets");
     let parked = directory.join("parked-assets");

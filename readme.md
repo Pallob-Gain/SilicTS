@@ -163,12 +163,12 @@ Additional firmware options apply to both execution modes:
 
 | Option | Values and default |
 | --- | --- |
-| `--core-debug-level` | `none`, `error`, `warn`, `info`, **`debug`**, `verbose`; controls native core logging |
+| `--core-debug-level` | `none`, `error`, `warn`, **`info`**, `debug`, `verbose`; controls native core logging |
 | `--cpu-frequency` | **`highest`**, `80`, `160`, `240`; `highest` selects 240 MHz on the current ESP32-S3 boards |
 | `--usb-dfu-on-boot` | `enable`, **`disable`**; enables the USB DFU runtime interface when requested |
 
 ```powershell
-node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device --console uart --core-debug-level debug --cpu-frequency highest --usb-dfu-on-boot disable
+node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device --console uart --core-debug-level info --cpu-frequency highest --usb-dfu-on-boot disable
 ```
 
 DFU enablement lets a host request a restart into the ESP32-S3 ROM DFU downloader. It requires `--console uart` or `--console none` and currently excludes Arduino-library builds. Its USB interface is separate from a serial COM console; the existing COM uploader continues using esptool. Rebuild and upload to change these settings. See [firmware options and DFU behavior](docs/firmware-guide.md#core-debug-level-cpu-clock-and-usb-dfu) for dependency setup, limits, and validation status.
@@ -196,7 +196,7 @@ After installing dependencies, run:
 npm run sim:smart-hub
 ```
 
-This builds `examples/smart-hub/main.ts` and opens the **800×480** Hearth dashboard. To build and run separately, use `npm run build:smart-hub` followed by `node tools/silicts.mjs run out/smart-hub.uvm`.
+This builds `examples/smart-hub/main.ts` into a `.uvm` package and opens the Hearth dashboard. Its layout derives from the selected display's width and height; the script currently selects the Hosyond 320×240 board profile. To build and run separately, use `npm run build:smart-hub:package` followed by `node tools/silicts.mjs run out/smart-hub.uvm --gui`. `npm run build:smart-hub` additionally builds ESP32 firmware and is separate from simulation.
 
 | Screen | Try it |
 | --- | --- |
@@ -206,7 +206,7 @@ This builds `examples/smart-hub/main.ts` and opens the **800×480** Hearth dashb
 | Smart Meter | Switch Today/This week to view different chart fixtures and readings |
 | Climate | Change the temperature between 18° and 28° and switch eco/comfort modes |
 
-Returning to Overview preserves the controls' state; **Reset application** restores the initial application. Hidden pages remain mounted, and the VM rejects clicks on hidden controls. Keep the designed 800×480 size: smaller previews do not automatically rearrange the layout.
+Returning to Overview preserves the controls' state; **Reset application** restores the initial application. Hidden pages remain mounted, and the VM rejects clicks on hidden controls. Compact and larger layouts are selected during compilation from `display.getWidth()` and `display.getHeight()`. Rebuild after changing the display configuration; resizing the simulator window scales the compiled viewport.
 
 All values and controls are simulated. Clock/date/weather and charts are fixed fixtures, music does not play audio, and charging advances only when requested. The example controls no physical devices and adds no timer. Its original artwork and interface are inspired by LVGL's Smart Hub workflow, and its widgets now render through LVGL. See the [walkthrough and source organization](docs/smart-hub-guide.md).
 
@@ -371,4 +371,4 @@ The shared Rust/LVGL renderer supports the documented layout/style vocabulary in
 
 The full original Moddable checkout is preserved in [reference/moddable](reference/moddable), with its original notices and instructions. [reference/UPSTREAM.md](reference/UPSTREAM.md) records the exact baseline commit. SilicTS starts with a fresh Git history; the inherited history was archived separately before migration. The `upstream` remote remains available locally for reference.
 
-A license has not yet been selected for new SilicTS code. Existing notices in inherited code continue to identify their original licenses; the new prototype does not copy XS implem
+A license has not yet been selected for new SilicTS code. Existing notices in inherited code continue to identify their original licenses; the new prototype does not copy XS implementation code.

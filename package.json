@@ -84,7 +84,7 @@
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
 		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm",
-		"build:smart-hub": "npm run build:smart-hub:package && npm run silicts:firmware -- out/smart-hub.uvm -o out/smart-hub-device",
+		"build:smart-hub": "npm run build:smart-hub:package && npm run silicts:firmware -- out/smart-hub.uvm -o out/smart-hub-device --console usb",
 		"sim:smart-hub": "npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --gui",
 		"upload:smart-hub": "npm run upload:binary -- --directory out/smart-hub-device --port COM46",
 
@@ -99,7 +99,7 @@
 		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45",
 
 		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm",
-		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb --core-debug-level info",
+		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",
 		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 

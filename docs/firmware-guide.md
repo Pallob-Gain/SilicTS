@@ -64,12 +64,12 @@ These settings belong to the firmware build and apply to both LLVM AOT and
 `--mode vm`:
 
 ```powershell
-node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --console uart --core-debug-level debug --cpu-frequency highest --usb-dfu-on-boot disable
+node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --console uart --core-debug-level info --cpu-frequency highest --usb-dfu-on-boot disable
 ```
 
 | Option | Accepted values | Default |
 | --- | --- | --- |
-| `--core-debug-level` | `none`, `error`, `warn`, `info`, `debug`, `verbose` | `debug` |
+| `--core-debug-level` | `none`, `error`, `warn`, `info`, `debug`, `verbose` | `info` |
 | `--cpu-frequency` | `highest`, `80`, `160`, `240` | `highest` |
 | `--usb-dfu-on-boot` | `enable`, `disable` | `disable` |
 

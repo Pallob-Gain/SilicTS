@@ -1,6 +1,6 @@
 # Smart Hub showcase
 
-Hearth is an original SilicTS example inspired by the warm cards and multi-screen workflow of [LVGL's Smart Hub demo](https://lvgl.io/demos). It includes an overview, EV charging, home controls, an energy summary, and climate control. Its artwork and application are original SilicTS examples. TypeScript/TSX compiles to a package executed by the Rust VM, and the shared LVGL 9.2.2 renderer displays its retained widgets inside the GTK4 simulator. The example build uses UVM8 external images; embedded images require UVM6 or newer.
+Hearth is an original SilicTS example inspired by the warm cards and multi-screen workflow of [LVGL's Smart Hub demo](https://lvgl.io/demos). It includes an overview, EV charging, home controls, an energy summary, and climate control. Its artwork and application are original SilicTS examples. TypeScript/TSX compiles to a package executed by the Rust VM, and the shared LVGL renderer displays its retained widgets inside the GTK4 simulator. The example uses external compiled images in a UVM17 package.
 
 ## Run it
 
@@ -11,16 +11,18 @@ python platforms/lvgl/setup.py
 npm run sim:smart-hub
 ```
 
-On Windows PowerShell, use `npm.cmd run sim:smart-hub`. This builds the example and opens the Rust window labeled **GTK4 DESKTOP SIMULATOR**. Alternatively:
+On Windows PowerShell, use `npm.cmd run sim:smart-hub`. This builds only the application package and opens the Rust window labeled **GTK4 DESKTOP SIMULATOR**. It does not build or upload firmware. Alternatively:
 
 ```sh
-npm run build:smart-hub
-node tools/silicts.mjs run out/smart-hub.uvm
+npm run build:smart-hub:package
+node tools/silicts.mjs run out/smart-hub.uvm --gui
 ```
 
 A window labeled **DESKTOP SIMULATOR** with Tk scrollbars and no GTK4 label is the archived Python host. Close that window and use the command above to launch the current Rust simulator. An already running simulator does not reload host code or a rebuilt package; restart it after updating either. GTK setup requirements are in the [simulator guide](../platforms/desktop-rust/README.md#build-and-run).
 
-The designed display is **800×480 logical pixels**. Use that size to see the full layout. Smaller logical preview sizes do not automatically rearrange the application. The native renderer scales the complete logical display to fit the available window area.
+The package script currently selects `hosyond-esp32s3-2.8cap`, whose display defaults to **320×240 logical pixels**. The layout reads `display.getWidth()` and `display.getHeight()`, using compact arrangements for small viewports and larger cards when space permits. Validation covers 320×240, 240×320, 480×320, and 800×480.
+
+Choose a different board with `--target`, or override `width` and `height` in [display.ts](../examples/smart-hub/display.ts), then rebuild. Physical displays also require dimensions and rotation supported by their driver. Layout choices happen during compilation; changing the simulator preview size or resizing its window does not rerun them. The native renderer scales the compiled display to the available window area. `npm run build:smart-hub` additionally builds firmware for the selected board; simulation uses the package-only command above.
 
 ## Explore the screens
 
@@ -38,7 +40,9 @@ All readings are simulated. The displayed clock/date and weather are fixed desig
 
 ## Source organization
 
-- [main.ts](../examples/smart-hub/main.ts) creates the virtual 800×480 display and renders the app.
+- [main.ts](../examples/smart-hub/main.ts) renders the app on its configured display.
+- [display.ts](../examples/smart-hub/display.ts) creates the display and optional touch using the selected board's defaults.
+- [layout.ts](../examples/smart-hub/layout.ts) derives scalar layout constants from the compiled display dimensions, shared by all screens.
 - [app.tsx](../examples/smart-hub/app.tsx) owns shared state and composes the header, five retained screens, and footer.
 - [types.ts](../examples/smart-hub/types.ts) describes the shared `State<T>` handles. Each component accepts only the handles it uses through a typed `Pick<HubState, ...>`.
 - [components/header.tsx](../examples/smart-hub/components/header.tsx) and [components/footer.tsx](../examples/smart-hub/components/footer.tsx) contain the persistent title, connection, and status areas.
@@ -51,7 +55,9 @@ All readings are simulated. The displayed clock/date and weather are fixed desig
 
 The compiler expands named child components at build time. For example, `<Meter page={page} period={period} />` shares the parent's state handles, and the screen reads or writes `props.page.value` and `props.period.value`. Components add no wrapper widgets or runtime rendering calls. All screens remain mounted once, so navigation retains their values and the original hidden-input checks. See [component composition](modules-guide.md#static-component-composition) for the supported props and restrictions.
 
-Icons and chart pixels are embedded by default. The example's `build:smart-hub` script explicitly uses external assets; `node tools/silicts.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm` keeps them in adjacent compiled asset files. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
+Each screen composes its compact layout from the adjacent `*-compact.tsx` component and keeps the larger layout for displays at least 800×480. Both branches use the same state handles. Visibility selects the appropriate branch; both widget trees remain allocated. Static removal of unused layout branches is not implemented. Shared sizing, spacing, and portrait choices live in `layout.ts`, and [navigation.tsx](../examples/smart-hub/components/navigation.tsx) keeps compact page titles and the Overview button together.
+
+Icons and chart pixels are embedded by default. The example's `build:smart-hub:package` script explicitly uses external assets; `node tools/silicts.mjs build examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm` keeps them in adjacent compiled asset files. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
 
 ## Retained screens
 
@@ -98,6 +104,6 @@ Rounded Views use a painted background with inset content. Effective content pad
 
 ## Validation and boundaries
 
-`npm test` checks compilation, package verification, and VM behavior. `npm run test:gui` includes native Rust Smart Hub navigation/reset smoke coverage. The [compiled simulator integration tests](../platforms/desktop-rust/tests/compiled.rs) exercise all four pages through the in-process VM, check visible buttons fit 800×480, retain application state and packaged assets, and verify hidden input rejection and reset. Native smoke tests close their windows and serial workers. The archived Python tests remain optional implementation comparisons.
+`npm test` checks compilation, package verification, and VM behavior. `npm run test:gui` includes native Rust Smart Hub navigation/reset smoke coverage. The [compiled simulator integration tests](../platforms/desktop-rust/tests/compiled.rs) exercise all five screens through the in-process VM at the four sizes listed above, check visible widgets and hit areas stay inside the display, retain application state and packaged assets, and verify hidden input rejection and reset. Native smoke tests close their windows and serial workers. The archived Python tests remain optional implementation comparisons.
 
-See [package v6](spec/package-v6.md) for typed binding descriptors and protocol fields. Dynamic property updates are limited to text, View visibility, and Progress value; styles, image sources, widget structure, and progress variant remain static. Theme switching, animation, timers, interactive chart primitives, responsive layouts, and physical Smart Hub device validation remain future work. The shared LVGL renderer supplies the firmware display adapter as well; this desktop showcase does not measure hardware performance.
+See [package v6](spec/package-v6.md) for typed binding descriptors and protocol fields. This example updates text, View visibility, and Progress values; styles, image sources, widget structure, and progress variant remain static. Display-dependent layouts are resolved during compilation, without runtime reflow. Theme switching, animation, automatic charging progress, interactive chart primitives, and physical Smart Hub device validation are outside this example. The shared LVGL renderer supplies the firmware display adapter as well; simulator checks do not measure hardware performance.

@@ -2,13 +2,15 @@
 // No LVGL source or artwork is included. Project license not yet selected.
 import { View, Text, Button, Image, Progress } from '@silicts/ui';
 import type { HubState } from '../types';
+import { wide, contentWidth, contentHeight } from '../layout';
+import { ClimateCompact } from './climate-compact';
 import climateIcon from '../assets/climate.png';
 
 type Props = Pick<HubState, 'page' | 'temperature' | 'eco'>;
 
-export function Climate(props: Props) {
+function ClimateWide(props: Props) {
 	return (
-		<View visible={props.page.value === 4} style={{ width: 760, height: 364, gap: 12 }}>
+		<View style={{ width: contentWidth, height: contentHeight, gap: 12 }}>
 			<View style={{ width: 760, height: 42, flexDirection: 'row', alignItems: 'center', gap: 16 }}>
 				<Button onClick={() => props.page.value = 0} style={{ width: 100, height: 32, fontSize: 12, borderRadius: 9, backgroundColor: '#342720' }}>← Overview</Button>
 				<Text style={{ fontSize: 28 }}>Make yourself comfortable</Text>
@@ -36,4 +38,15 @@ export function Climate(props: Props) {
 			</View>
 		</View>
 	);
+}
+
+export function Climate(props: Props) {
+	return <View visible={props.page.value === 4} style={{ width: contentWidth, height: contentHeight }}>
+		<View visible={wide} style={{ width: contentWidth, height: contentHeight }}>
+			<ClimateWide page={props.page} temperature={props.temperature} eco={props.eco} />
+		</View>
+		<View visible={!wide} style={{ width: contentWidth, height: contentHeight }}>
+			<ClimateCompact page={props.page} temperature={props.temperature} eco={props.eco} />
+		</View>
+	</View>;
 }

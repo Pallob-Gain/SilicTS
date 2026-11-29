@@ -35,7 +35,7 @@ Execution has no instruction cap by default; --budget opts into a finite per-com
 firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.
 Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB Serial/JTAG.
 --console none disables application console I/O. Builds never flash a connected device.
-Firmware defaults: core debug level debug, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
+Firmware defaults: core debug level info, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates local C/C++ bindings; targets default to host. Repeat --target for portable libraries.

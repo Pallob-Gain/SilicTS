@@ -41,6 +41,10 @@ test('display arithmetic folds into styles with normal precedence and no package
 		<View style={{width:(80+20)*2,height:100/4,gap:11%4,padding:2**3}}/>
 	</View>;}`);
 	assert.equal(binary.readUInt16LE(4), 17);
+	const literal = compile(`export function App(){return <View style={{width:280,height:160}}>
+		<View style={{width:200,height:25,gap:3,padding:8}}/>
+	</View>;}`);
+	assert.deepEqual(binary, literal, 'static arithmetic must produce the same package as literal styles');
 	const snapshot = execute(binary);
 	assert.deepEqual(JSON.parse(snapshot.widgets[0].style), { width: 280, height: 160 });
 	assert.deepEqual(JSON.parse(snapshot.widgets[1].style), { width: 200, height: 25, gap: 3, padding: 8 });
@@ -89,9 +93,23 @@ test('invalid style results and runtime-dependent expressions are rejected', () 
 
 test('ordinary runtime nonfinite arithmetic and short-circuit effects retain their behavior', () => {
 	const binary = compileSource(`const infinite=1/0;const missing=0/0;const text='ab'+'cd';
+		const equal=missing===missing;const alias=missing;
 		let calls=0;function effect(){calls++;return 12;}
 		const choose=false;const untouched=choose?effect():7;
-		const fallback=choose&&effect();console.log(infinite,missing,text,untouched,fallback,calls);`,
+		const fallback=choose&&effect();
+		const bounds={width:4};bounds.width=9;const measured=bounds.width-1;
+		console.log(infinite,missing,text,untouched,fallback,calls,equal,alias,measured);`,
 		{ fileName: join(directory, 'runtime.ts') });
-	assert.deepEqual(execute(binary).logs, ['Infinity NaN abcd 7 false 0']);
+	assert.deepEqual(execute(binary).logs, ['Infinity NaN abcd 7 false 0 false NaN 8']);
+});
+
+test('display-derived constants initialize cells captured before their declaration', () => {
+	const binary = compile(`const read=()=>width;
+		const width=display.getWidth()-40;
+		console.log('Captured width:',read());
+		export function App(){return <View style={{width:width}}><Text>{width}</Text></View>;}`);
+	const snapshot = execute(binary);
+	assert.deepEqual(snapshot.logs, ['Captured width: 280']);
+	assert.equal(snapshot.widgets[1].text, '280');
+	assert.deepEqual(JSON.parse(snapshot.widgets[0].style), { width: 280 });
 });

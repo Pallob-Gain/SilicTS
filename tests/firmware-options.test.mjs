@@ -13,7 +13,7 @@ const frequencies = [80, 160, 240];
 
 test('firmware CLI parses defaults and every supported build-option value', () => {
 	const defaults = parseFirmware(['out/app.uvm']);
-	assert.equal(defaults.coreDebugLevel, 'debug');
+	assert.equal(defaults.coreDebugLevel, 'info');
 	assert.equal(defaults.cpuFrequency, 'highest');
 	assert.equal(defaults.usbDfuOnBoot, false);
 	for (const target of targets) for (const level of levels) for (const frequency of ['highest', '80', '160', '240']) for (const dfu of ['enable', 'disable']) {
@@ -40,10 +40,10 @@ test('firmware CLI rejects invalid, missing and duplicate build options', () => 
 	}
 });
 
-test('firmware options default to debug, highest supported CPU clock and disabled DFU', () => {
+test('firmware options default to info, highest supported CPU clock and disabled DFU', () => {
 	for (const target of targets) {
 		const board = firmwareBoard(target);
-		assert.deepEqual(resolveFirmwareOptions({}, board), { coreDebugLevel: 'debug', cpuFrequencyMHz: 240, usbDfuOnBoot: false });
+		assert.deepEqual(resolveFirmwareOptions({}, board), { coreDebugLevel: 'info', cpuFrequencyMHz: 240, usbDfuOnBoot: false });
 		for (const coreDebugLevel of levels) for (const cpuFrequency of ['highest', '80', '160', '240']) {
 			const settings = resolveFirmwareOptions({ coreDebugLevel, cpuFrequency }, board);
 			assert.equal(settings.coreDebugLevel, coreDebugLevel);
@@ -135,8 +135,8 @@ test('resolved firmware config rejects stale debug and CPU settings while legacy
 	const board = firmwareBoard(targets[0]), console = firmwareConsole('uart', board), options = resolveFirmwareOptions({}, board);
 	const config = resolvedConfig(board, options);
 	for (const changes of [
-		{ LOG_DEFAULT_LEVEL: 3 }, { LOG_MAXIMUM_LEVEL: 5 }, { LOG_MAXIMUM_EQUALS_DEFAULT: false },
-		{ LOG_DEFAULT_LEVEL_INFO: true }, { LOG_DEFAULT_LEVEL_DEBUG: false },
+		{ LOG_DEFAULT_LEVEL: 4 }, { LOG_MAXIMUM_LEVEL: 5 }, { LOG_MAXIMUM_EQUALS_DEFAULT: false },
+		{ LOG_DEFAULT_LEVEL_DEBUG: true }, { LOG_DEFAULT_LEVEL_INFO: false },
 	]) assert.throws(() => validateFirmwareBuildConfig({ ...config, ...changes }, board, console, options), /core debug level/);
 	for (const changes of [{ ESP_DEFAULT_CPU_FREQ_MHZ: 160 }, { ESP_DEFAULT_CPU_FREQ_MHZ_160: true }, { ESP_DEFAULT_CPU_FREQ_MHZ_240: false }]) {
 		assert.throws(() => validateFirmwareBuildConfig({ ...config, ...changes }, board, console, options), /CPU frequency/);

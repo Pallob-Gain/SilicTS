@@ -2,15 +2,17 @@
 // No LVGL source or artwork is included. Project license not yet selected.
 import { View, Text, Button, Image } from '@silicts/ui';
 import type { HubState } from '../types';
+import { wide, contentWidth, contentHeight } from '../layout';
+import { HomeCompact } from './home-compact';
 import homeIcon from '../assets/home.png';
 import energyIcon from '../assets/energy.png';
 import climateIcon from '../assets/climate.png';
 
 type Props = Pick<HubState, 'page' | 'lights' | 'locked' | 'music' | 'temperature' | 'eco'>;
 
-export function Home(props: Props) {
+function HomeWide(props: Props) {
 	return (
-		<View visible={props.page.value === 2} style={{ width: 760, height: 364, gap: 12 }}>
+		<View style={{ width: contentWidth, height: contentHeight, gap: 12 }}>
 			<View style={{ width: 760, height: 42, flexDirection: 'row', alignItems: 'center', gap: 16 }}>
 				<Button onClick={() => props.page.value = 0} style={{ width: 100, height: 32, fontSize: 12, borderRadius: 9, backgroundColor: '#342720' }}>← Overview</Button>
 				<Text style={{ fontSize: 28 }}>Your home, connected</Text>
@@ -45,10 +47,21 @@ export function Home(props: Props) {
 					<Text style={{ fontSize: 16, fontWeight: 'bold' }}>Evening radio</Text>
 					<Text style={{ fontSize: 28 }}>{props.music.value ? 'Playing' : 'Paused'}</Text>
 					<Text style={{ fontSize: 12, color: '#c9b6dc' }}>Slow mornings</Text>
-					<Text style={{ fontSize: 12, color: '#c9b6dc' }}>A simulated music control</Text>
+					<Text style={{ fontSize: 12, color: '#c9b6dc' }}>Simulated music control</Text>
 					<Button onClick={() => { props.music.value = !props.music.value; console.log('Music control', props.music.value); }} style={{ width: 149, height: 34, fontSize: 12, borderRadius: 9, backgroundColor: '#634b7e' }}>{props.music.value ? 'Pause music' : 'Play music'}</Button>
 				</View>
 			</View>
 		</View>
 	);
+}
+
+export function Home(props: Props) {
+	return <View visible={props.page.value === 2} style={{ width: contentWidth, height: contentHeight }}>
+		<View visible={wide} style={{ width: contentWidth, height: contentHeight }}>
+			<HomeWide page={props.page} lights={props.lights} locked={props.locked} music={props.music} temperature={props.temperature} eco={props.eco} />
+		</View>
+		<View visible={!wide} style={{ width: contentWidth, height: contentHeight }}>
+			<HomeCompact page={props.page} lights={props.lights} locked={props.locked} music={props.music} temperature={props.temperature} eco={props.eco} />
+		</View>
+	</View>;
 }

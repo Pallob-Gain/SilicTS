@@ -159,9 +159,10 @@ driver and connection. Explicit driver choices remain supported, including the
 The [counter](../examples/counter/README.md) demonstrates explicit SPI2 wiring for
 an ST7789 display and I2C0 wiring for external FT6336G touch, at 320×240 and 90 degrees.
 Its touch reset/interrupt pins are GPIO15/GPIO16; the reference board's default
-touch remains inactive. The [Hosyond example](../examples/hosyond-display/main.ts)
+touch remains inactive. The [display example](../examples/display/main.ts)
 demonstrates board-default display/touch wiring and geometry at 320×240 and 90 degrees, and the
-[Smart Hub](../examples/smart-hub/main.ts) retains its 800×480 desktop layout.
+[Smart Hub](../examples/smart-hub/main.ts) derives its compact or larger layout from
+the compiled display dimensions; see its [layout guide](smart-hub-guide.md).
 
 To disable physical touch explicitly, use:
 

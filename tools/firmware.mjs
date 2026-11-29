@@ -25,7 +25,7 @@ function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	return result.stdout;
 }
 export function parseFirmware(args) {
-	const options={command:'firmware',mode:'aot',console:'uart',coreDebugLevel:'debug',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
+	const options={command:'firmware',mode:'aot',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
 	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--usb-dfu-on-boot':'usbDfuOnBoot'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {

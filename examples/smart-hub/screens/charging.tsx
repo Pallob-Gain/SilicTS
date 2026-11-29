@@ -2,13 +2,15 @@
 // No LVGL source or artwork is included. Project license not yet selected.
 import { View, Text, Button, Image, Progress } from '@silicts/ui';
 import type { HubState } from '../types';
+import { wide, contentWidth, contentHeight } from '../layout';
+import { ChargingCompact } from './charging-compact';
 import evIcon from '../assets/ev.png';
 
 type Props = Pick<HubState, 'page' | 'charging' | 'battery' | 'sessionMinutes' | 'deliveredWh'>;
 
-export function Charging(props: Props) {
+function ChargingWide(props: Props) {
 	return (
-		<View visible={props.page.value === 1} style={{ width: 760, height: 364, gap: 12 }}>
+		<View style={{ width: contentWidth, height: contentHeight, gap: 12 }}>
 			<View style={{ width: 760, height: 42, flexDirection: 'row', alignItems: 'center', gap: 16 }}>
 				<Button onClick={() => props.page.value = 0} style={{ width: 100, height: 32, fontSize: 12, borderRadius: 9, backgroundColor: '#342720' }}>← Overview</Button>
 				<Text style={{ fontSize: 28 }}>EV charging</Text>
@@ -53,4 +55,15 @@ export function Charging(props: Props) {
 			</View>
 		</View>
 	);
+}
+
+export function Charging(props: Props) {
+	return <View visible={props.page.value === 1} style={{ width: contentWidth, height: contentHeight }}>
+		<View visible={wide} style={{ width: contentWidth, height: contentHeight }}>
+			<ChargingWide page={props.page} charging={props.charging} battery={props.battery} sessionMinutes={props.sessionMinutes} deliveredWh={props.deliveredWh} />
+		</View>
+		<View visible={!wide} style={{ width: contentWidth, height: contentHeight }}>
+			<ChargingCompact page={props.page} charging={props.charging} battery={props.battery} sessionMinutes={props.sessionMinutes} deliveredWh={props.deliveredWh} />
+		</View>
+	</View>;
 }

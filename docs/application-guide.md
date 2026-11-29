@@ -222,7 +222,7 @@ The [Smart Hub showcase](smart-hub-guide.md) is the larger UI example:
 npm run sim:smart-hub
 ```
 
-Its 800×480 overview opens EV charging, Smart Home, Smart Meter, and Climate screens. Start/pause and manually advance charging, toggle home controls, switch energy fixtures, or adjust temperature. Returning to Overview preserves state; **Reset application** restores the complete initial application. Clock/date/weather/chart values are fixtures, charging advances only after a button event, and no real device or audio playback is involved.
+Its display-sized overview opens EV charging, Smart Home, Smart Meter, and Climate screens. Layout constants derived from `display.getWidth()` and `display.getHeight()` choose compact or larger arrangements during compilation. Start/pause and manually advance charging, toggle home controls, switch energy fixtures, or adjust temperature. Returning to Overview preserves state; **Reset application** restores the complete initial application. Clock/date/weather/chart values are fixtures, charging advances only after a button event, and no real device or audio playback is involved.
 
 Use `visible={booleanExpression}` on a non-root View to switch retained pages. The root is always visible. Hidden pages leave the layout and reject input, but their widgets, state, bindings, subscriptions, and images stay allocated; hidden bindings can still update. Navigation does not rerun startup or mount new components. Both the renderer and Rust runtime reject clicks through hidden ancestors. This does not implement structural conditional JSX or lazy loading.
 
@@ -231,6 +231,8 @@ Use `visible={booleanExpression}` on a non-root View to switch retained pages. T
 Additional static styling includes View/Button borderRadius (integer 0..128), borderWidth (0..16), and borderColor; View/Text/Button fontWeight (`normal`/`bold`, inherited through Views); and Text/Button textAlign (`left`/`center`/`right`). Rounded View content uses an inset of `max(padding, borderWidth, borderRadius)`. This paints rounded panels without arbitrary rounded child clipping, shadows, gradients, or CSS layout. Rounded Buttons retain mouse, Space/Enter, focus, and disabled behavior.
 
 These features select [UVM6](spec/package-v6.md). The VM produces typed updates only for text, View visibility, and Progress value. Styles, widget structure, image sources, and Progress variants remain static. See the [Smart Hub guide](smart-hub-guide.md#retained-screens) for source patterns and lifecycle details.
+
+Static style values can use scalar constants, display metadata getters, arithmetic, comparisons, and conditional expressions. For example, `width: display.getWidth() - 24` resolves during compilation. Imported scalar layout constants can be shared across components. Runtime state and arbitrary helper calls cannot determine styles; changing the display configuration requires recompilation. See [display metadata](display-touch-guide.md) and the [Smart Hub layout](../examples/smart-hub/layout.ts).
 
 ## Images and source assets
 
