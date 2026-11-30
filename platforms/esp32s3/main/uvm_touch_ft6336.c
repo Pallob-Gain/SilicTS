@@ -18,6 +18,18 @@ static uint32_t last_x, last_y;
 static int32_t reset_pin = -1, interrupt_pin = -1;
 static int64_t next_poll;
 
+#ifdef UVM_PROFILE
+static uvm_touch_profile_t profile;
+static int64_t last_read_started;
+void uvm_touch_profile_read(uvm_touch_profile_t *out) {
+    if (out) *out = profile;
+}
+void uvm_touch_profile_reset(void) {
+    profile = (uvm_touch_profile_t){0};
+    last_read_started = 0;
+}
+#endif
+
 void uvm_touch_close(void) {
     if (touch) { i2c_master_bus_rm_device(touch); touch = NULL; }
     if (reset_pin >= 0) uvm_gpio_close(reset_pin);
@@ -63,6 +75,9 @@ esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
     const uint8_t mode[] = { 0xA4, 0x00 };
     if (error == ESP_OK) error = i2c_master_transmit(touch, mode, sizeof(mode), 20);
     if (error != ESP_OK) uvm_touch_close();
+#ifdef UVM_PROFILE
+    else uvm_touch_profile_reset();
+#endif
     return error;
 }
 int32_t uvm_touch_poll(uint32_t *x, uint32_t *y) {
@@ -71,12 +86,30 @@ int32_t uvm_touch_poll(uint32_t *x, uint32_t *y) {
     if (now < next_poll) return 0;
     next_poll = now + 20000; /* At most 50 reads/s and one 20 ms bounded I2C wait. */
     uint8_t address = 0x02, data[5];
-    if (i2c_master_transmit_receive(touch, &address, 1, data, sizeof(data), 20) != ESP_OK) return -1;
+#ifdef UVM_PROFILE
+    int64_t read_started = esp_timer_get_time();
+#endif
+    esp_err_t error = i2c_master_transmit_receive(touch, &address, 1, data, sizeof(data), 20);
+#ifdef UVM_PROFILE
+    uint64_t duration = (uint64_t)(esp_timer_get_time() - read_started);
+    if (profile.samples) {
+        uint64_t gap = (uint64_t)(read_started - last_read_started);
+        if (gap > profile.max_gap_us) profile.max_gap_us = gap;
+    }
+    last_read_started = read_started;
+    profile.samples++;
+    if (duration > profile.max_read_us) profile.max_read_us = duration;
+    if (error != ESP_OK) profile.errors++;
+#endif
+    if (error != ESP_OK) return -1;
     uint8_t count = data[0] & 0x0F, event = data[1] >> 6;
     if (count == 0 || event == 1) {
         if (!pressed) return 0;
         pressed = false;
         *x = last_x; *y = last_y;
+#ifdef UVM_PROFILE
+        profile.up++;
+#endif
         return 3;
     }
     if (count > 2 || event == 3) return 0;
@@ -87,6 +120,10 @@ int32_t uvm_touch_poll(uint32_t *x, uint32_t *y) {
     if (!uvm_touch_orientation_point(display_rotation, touch_calibration, 240, 320, px, py, x, y)) return 0;
     if (pressed && *x == last_x && *y == last_y) return 0;
     int32_t result = pressed ? 2 : 1;
+#ifdef UVM_PROFILE
+    if (pressed) profile.move++;
+    else profile.down++;
+#endif
     pressed = true;
     last_x = *x; last_y = *y;
     return result;

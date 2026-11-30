@@ -27,7 +27,24 @@ mod application {
 }
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
+#[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+#[repr(C)]
+#[derive(Default)]
+struct TouchProfile {
+    samples: u64,
+    down: u64,
+    movement: u64,
+    up: u64,
+    errors: u64,
+    max_gap_us: u64,
+    max_read_us: u64,
+}
+
 extern "C" {
+    #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+    fn uvm_touch_profile_read(profile: *mut TouchProfile);
+    #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+    fn uvm_touch_profile_reset();
     fn uvm_board_id() -> *const std::ffi::c_char;
     #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
     fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
@@ -902,7 +919,11 @@ fn command(
 ) {
     if line == "profile reset" {
         runtime.reset_profile();
-        println!("console.info: Function profile reset");
+        #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+        unsafe {
+            uvm_touch_profile_reset();
+        }
+        println!("console.info: Profile counters reset");
         return;
     }
     if line == "profile" {
@@ -916,6 +937,14 @@ fn command(
             memory.reclaimed_nodes, memory.peak_scratch_bytes);
         println!("console.info: Physical memory bytes: internal_free={} largest={} minimum={} psram_free={} main_stack_min_free={}",
             physical[0], physical[1], physical[2], physical[3], physical[4]);
+        #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+        {
+            let mut touch = TouchProfile::default();
+            unsafe { uvm_touch_profile_read(&mut touch) };
+            println!("console.info: Touch samples={} down={} move={} up={} errors={} max_gap_us={} max_read_us={}",
+                touch.samples, touch.down, touch.movement, touch.up, touch.errors,
+                touch.max_gap_us, touch.max_read_us);
+        }
         if !profile.enabled {
             println!("console.info: Function timing disabled; rebuild firmware with --profile");
             return;

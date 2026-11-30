@@ -12,13 +12,18 @@ const root = resolve(import.meta.dirname, '..');
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
 const orientation = readFileSync(join(root, 'platforms/esp32s3/main/uvm_display_orientation.h'), 'utf8')
 	.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
-function check(name, source, before, after, select = source => source) {
+function check(name, source, before, after, select = source => source, inspect = null) {
 	assert.ok(!missing, missing);
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out', name));
 	try {
 		const implementation = select(readFileSync(join(root, 'platforms/esp32s3/main', source), 'utf8')).replace(/^#include[^\r\n]*/gm, '');
 		writeFileSync(join(temp, 'test.c'), before + implementation + after);
+		if (inspect) {
+			const expanded = spawnSync(clang, ['-std=c11', '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
+			assert.equal(expanded.status, 0, expanded.stdout + expanded.stderr);
+			inspect(expanded.stdout);
+		}
 		const exe = join(temp, process.platform === 'win32' ? 'test.exe' : 'test');
 		const built = spawnSync(clang, ['-std=c11', join(temp, 'test.c'), '-o', exe, ...(process.platform === 'win32' ? [] : ['-lm'])], { encoding: 'utf8', timeout: 20000 });
 		assert.equal(built.status, 0, built.stdout + built.stderr);
@@ -62,12 +67,13 @@ static void vTaskDelay(unsigned ticks) { clock_us += ticks*1000; }
 static int64_t esp_timer_get_time(void) { return clock_us; }
 `;
 
-test('FT6336G shares I2C, bounds reads, transforms coordinates and releases partial resources', options, () => {
+for (const profile of [false, true]) test(`FT6336G shares I2C, bounds reads, transforms coordinates and releases partial resources${profile ? ' with profiling' : ''}`, options, () => {
 	const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
 	const registry = platform.slice(platform.indexOf('esp_err_t uvm_i2c_device_open('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
-	check('touch-driver-', 'uvm_touch_ft6336.c', common + orientation + String.raw`
+	const header = readFileSync(join(root, 'platforms/esp32s3/main/uvm_touch_ft6336.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	check('touch-driver-', 'uvm_touch_ft6336.c', common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
 #define I2C_CLK_SRC_DEFAULT 0
 #define I2C_ADDR_BIT_LEN_7 0
 #define SPI2_HOST 2
@@ -79,6 +85,7 @@ typedef void *i2c_master_dev_handle_t;
 typedef struct { int i2c_port,sda_io_num,scl_io_num,clk_source,glitch_ignore_cnt;struct { bool enable_internal_pullup; } flags; } i2c_master_bus_config_t;
 typedef struct { int dev_addr_length,device_address,scl_speed_hz; } i2c_device_config_t;
 static unsigned bus_live,device_live,reads,bus_creations;
+static int64_t read_duration_us;
 static uint64_t owned_pins;
 static uint8_t frame[5];
 static i2c_master_bus_handle_t generic_i2c[2];
@@ -112,7 +119,7 @@ static int i2c_master_transmit(void *d,const uint8_t *p,size_t n,int timeout) {
 }
 static int i2c_master_transmit_receive(void *d,const uint8_t *tx,size_t tn,uint8_t *rx,size_t rn,int timeout) {
     assert(d&&tn==1&&tx[0]==2&&rn==5&&timeout==20);reads++;
-    int e=step();if(!e)memcpy(rx,frame,5);return e;
+    int e=step();clock_us+=read_duration_us;if(!e)memcpy(rx,frame,5);return e;
 }
 static int i2c_master_receive(void *d,uint8_t *rx,size_t n,int timeout) { assert(d&&n&&timeout==1000);return step(); }
 ` + registry, String.raw`
@@ -246,9 +253,41 @@ int main(void) {
     frame[4]=200;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==2&&x==200&&y==150);
     frame[0]=0;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==3&&x==200&&y==150);
     uvm_touch_close();uvm_buses_close();assert(!bus_live&&!device_live&&!owned_pins);
+#ifdef UVM_PROFILE
+    /* Count only actual sensor reads; reset must leave contact and throttle state alone. */
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
+    uvm_touch_profile_t stats;
+    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.max_gap_us);
+    read_duration_us=125;frame[0]=1;frame[1]=0;frame[2]=42;frame[3]=0;frame[4]=99;
+    assert(uvm_touch_poll(&x,&y)==1);
+    unsigned sampled=reads;assert(uvm_touch_poll(&x,&y)==0&&reads==sampled);
+    clock_us+=20000;frame[2]=43;assert(uvm_touch_poll(&x,&y)==2);
+    clock_us+=75000;assert(uvm_touch_poll(&x,&y)==0);
+    clock_us+=20000;frame[0]=0;assert(uvm_touch_poll(&x,&y)==3);
+    clock_us+=20000;fail_at=steps+1;assert(uvm_touch_poll(&x,&y)==-1);fail_at=0;
+    uvm_touch_profile_read(&stats);
+    assert(stats.samples==5&&stats.down==1&&stats.move==1&&stats.up==1&&stats.errors==1);
+    assert(stats.max_gap_us==75125&&stats.max_read_us==125);
+    /* Failures remain inspectable after the device is closed. */
+    uvm_touch_close();uvm_touch_profile_read(&stats);assert(stats.errors==1);
+    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
+    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.errors);
+    frame[0]=1;assert(uvm_touch_poll(&x,&y)==1);
+    int64_t due=next_poll;sampled=reads;uvm_touch_profile_reset();
+    assert(pressed&&next_poll==due);
+    assert(uvm_touch_poll(&x,&y)==0&&reads==sampled);
+    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.down&&!stats.move&&!stats.up&&!stats.errors&&!stats.max_gap_us&&!stats.max_read_us);
+    frame[0]=0;clock_us+=30000;assert(uvm_touch_poll(&x,&y)==3);
+    uvm_touch_profile_read(&stats);assert(stats.samples==1&&stats.up==1&&!stats.max_gap_us&&stats.max_read_us==125);
+    uvm_touch_close();uvm_buses_close();
+#endif
     return 0;
 }
-`);
+`, source => source, expanded => {
+		assert.equal(expanded.includes('uvm_touch_profile_t'), profile, 'touch counter storage must be compiled out by default');
+		assert.equal(expanded.includes('uvm_touch_profile_read'), profile, 'touch counter APIs must be compiled out by default');
+		assert.equal(expanded.includes('last_read_started'), profile, 'extra timing state must be compiled out by default');
+	});
 });
 
 test('backlight lazily shares PWM ownership, preserves exact endpoints and releases failed setup', options, () => {

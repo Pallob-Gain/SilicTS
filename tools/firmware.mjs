@@ -192,6 +192,7 @@ export async function buildFirmware(options) {
 	}
 	const layout=firmwareFlashLayout(network?'network-4m':'reference-3m');
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
+	if(options.profile)native.defines.push('UVM_PROFILE');
 	const guiWidgets=firmwareWidgets(description,{nativeLibraries:native.libraries});
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
