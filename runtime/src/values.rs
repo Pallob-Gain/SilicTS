@@ -227,6 +227,66 @@ fn array_index(key: &str) -> Option<usize> {
     let n = key.parse::<usize>().ok()?;
     (n.to_string() == key && n < u32::MAX as usize).then_some(n)
 }
+
+// Canonical numeric array keys never need an allocated intermediate string.
+// Keep non-indices on the ordinary path so its validation and errors remain
+// identical (including fractional, negative and non-finite property keys).
+fn numeric_array_index(key: &Value) -> Option<usize> {
+    let number = match key {
+        Value::Number(number) => *number,
+        // Wide f32 integers can use a shorter decimal spelling that differs
+        // from their exact integer value. Preserve the existing key spelling.
+        Value::Primitive(number) if number.kind != 9 => number.float(),
+        _ => return None,
+    };
+    if !(0.0..u32::MAX as f64).contains(&number) {
+        return None;
+    }
+    let index = number as u32;
+    (index as f64 == number).then_some(index as usize)
+}
+
+/// A guarded replacement whose slot is already included in retained storage.
+/// Committing it cannot add payload bytes or a managed reference. The Machine
+/// must check its current combined storage bound before committing; this is not
+/// a general allocation bypass and must not be used for growing array writes.
+pub(super) struct ScalarArrayStore<'a> {
+    array: &'a Rc<RefCell<Array>>,
+    index: usize,
+    value: &'a Value,
+}
+
+impl ScalarArrayStore<'_> {
+    pub(super) fn commit(self) -> Value {
+        self.array.borrow_mut().items[self.index] = Some(self.value.clone());
+        self.value.clone()
+    }
+}
+
+pub(super) fn scalar_array_store<'a>(args: &[&'a Value]) -> Option<ScalarArrayStore<'a>> {
+    let [Value::Array(array), key, value] = args else {
+        return None;
+    };
+    if !matches!(
+        value,
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(_)
+    ) {
+        return None;
+    }
+    let index = if let Value::String(key) = key {
+        array_index(key)?
+    } else {
+        numeric_array_index(key)?
+    };
+    if index >= array.borrow().items.len() {
+        return None;
+    }
+    Some(ScalarArrayStore {
+        array,
+        index,
+        value,
+    })
+}
 fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
     if matches!(value, Value::Undefined) {
         return Ok(default);
@@ -515,9 +575,23 @@ impl Registry {
                 },
                 other,
             )?,
-            1 => get(args[0], &key(args[1])?)?,
+            1 => match (args[0], numeric_array_index(args[1])) {
+                (Value::Array(array), Some(index)) => array
+                    .borrow()
+                    .items
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .cloned()
+                    .unwrap_or(Value::Undefined),
+                _ => get(args[0], &key(args[1])?)?,
+            },
             2 => self.set(args[0], key(args[1])?, args[2].clone(), other)?,
-            3 => Value::Bool(has(args[0], &key(args[1])?)?),
+            3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
+                (Value::Array(array), Some(index)) => {
+                    array.borrow().items.get(index).is_some_and(Option::is_some)
+                }
+                _ => has(args[0], &key(args[1])?)?,
+            }),
             4 => {
                 let keys = keys(args[0])?;
                 self.new_array(
@@ -2075,5 +2149,93 @@ mod tests {
             panic!()
         };
         assert!(invalid.is_nan());
+    }
+
+    #[test]
+    fn numeric_array_keys_match_canonical_string_keys_and_keep_sparse_holes() {
+        let mut registry = Registry::default();
+        let array = registry
+            .new_array(vec![Some(n(42.0)), None, Some(n(7.0))], 0)
+            .unwrap();
+        let mut keys = vec![
+            n(0.0),
+            n(-0.0),
+            n(1.0),
+            n(2.0),
+            n(3.0),
+            n(-1.0),
+            n(0.5),
+            n(f64::NAN),
+            n(f64::INFINITY),
+            n(f64::NEG_INFINITY),
+            n(u32::MAX as f64),
+            n(1e30),
+        ];
+        for kind in 1..=10 {
+            for number in [0.0, 1.0, 2.0] {
+                keys.push(Value::Primitive(
+                    super::super::primitives::convert(kind, &n(number)).unwrap(),
+                ));
+            }
+        }
+        keys.push(Value::Primitive(
+            super::super::primitives::Primitive::new(7, u64::MAX).unwrap(),
+        ));
+        for key in keys {
+            let text = s(&key.display());
+            for operation in [1, 3] {
+                let numeric = registry.operation(operation, &[&array, &key], 0);
+                let canonical = registry.operation(operation, &[&array, &text], 0);
+                assert_eq!(numeric, canonical, "operation {operation}, key {key:?}");
+            }
+        }
+        assert_eq!(
+            registry.operation(1, &[&array, &n(1.0)], 0).unwrap(),
+            Value::Undefined
+        );
+        assert_eq!(
+            registry.operation(3, &[&array, &n(1.0)], 0).unwrap(),
+            Value::Bool(false)
+        );
+        assert!(registry
+            .operation(1, &[&array, &Value::Bool(true)], 0)
+            .is_err());
+    }
+
+    #[test]
+    fn scalar_array_store_guards_exclude_growth_and_managed_payloads() {
+        let mut registry = Registry::default();
+        let array = registry
+            .new_array(vec![None, Some(s("released"))], 0)
+            .unwrap();
+        for key in [n(-1.0), n(2.0), n(0.5), n(f64::NAN), s("length"), s("01")] {
+            assert!(scalar_array_store(&[&array, &key, &n(1.0)]).is_none());
+        }
+        for value in [s(""), s("payload"), array.clone()] {
+            assert!(scalar_array_store(&[&array, &n(0.0), &value]).is_none());
+        }
+        assert!(scalar_array_store(&[&array, &n(0.0)]).is_none());
+        assert!(scalar_array_store(&[&Value::Null, &n(0.0), &n(1.0)]).is_none());
+        for value in [
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            n(f64::INFINITY),
+            Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+        ] {
+            let before = registry.storage_bytes();
+            let key = n(-0.0);
+            assert_eq!(
+                scalar_array_store(&[&array, &key, &value])
+                    .unwrap()
+                    .commit(),
+                value
+            );
+            assert!(registry.storage_bytes() <= before);
+            assert_eq!(
+                registry.operation(3, &[&array, &n(0.0)], 0).unwrap(),
+                Value::Bool(true)
+            );
+        }
     }
 }

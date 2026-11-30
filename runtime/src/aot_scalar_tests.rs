@@ -550,3 +550,144 @@ fn scalar_registration_rejects_mismatched_version_identity_and_metadata() {
     assert!(ordinary.validate(&package).is_ok());
     assert!(ordinary.scalar_kernels[0].is_none());
 }
+
+#[test]
+fn managed_frame_transitions_preserve_or_refresh_retained_upper_bounds() {
+    with_machine(
+        vec![Some(Value::String("length".into())), None, None],
+        0,
+        |machine| {
+            machine.retained_storage = Some(1024);
+            assert_eq!(machine.prepare_call(0, 2, 1 << 16), OK);
+            assert_eq!(machine.retained_storage, Some(1024));
+            assert_eq!(machine.return_value(0), OK);
+            assert_eq!(machine.finish_call(OK), OK);
+            assert_eq!(machine.retained_storage, Some(1024));
+            assert_eq!(machine.register_strings, 12);
+            assert_eq!(machine.registers[2], Some(Value::String("length".into())));
+
+            // Dropped roots can make a previously valid bound too high. A
+            // prospective rejection refreshes it instead of rejecting early.
+            machine.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
+            assert_eq!(machine.prepare_call(0, 2, 1 << 16), OK);
+            assert_eq!(machine.retained_storage, Some(0));
+            assert_eq!(machine.return_value(0), OK);
+            assert_eq!(machine.finish_call(OK), OK);
+
+            // A genuinely over-quota frame remains rejected before cloning its
+            // parameters, with the same error and unchanged caller registers.
+            *machine.live_strings = MAX_STRING_STORAGE_BYTES - 12;
+            assert_eq!(machine.prepare_call(0, 2, 1 << 16), TRAP);
+            assert!(machine.suspended.is_empty());
+            assert!(matches!(&machine.error, Some(ExecutionError::Trap(message))
+                if message == "live string storage exceeds 4 MiB"));
+        },
+    );
+}
+
+#[test]
+fn existing_scalar_array_slots_preserve_bounds_and_growth_invalidates_them() {
+    with_machine(vec![None; 4], 0, |machine| {
+        let array = machine
+            .native
+            .values
+            .new_array(vec![None, Some(Value::String("old".into()))], 0)
+            .unwrap();
+        machine.assign(0, array.clone()).unwrap();
+        machine.assign(1, Value::Number(0.0)).unwrap();
+        machine
+            .assign(
+                2,
+                Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()),
+            )
+            .unwrap();
+        let bound = machine.native.retained_storage_bytes();
+        machine.retained_storage = Some(bound);
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert_eq!(machine.retained_storage, Some(bound));
+        let Value::Array(array) = array else {
+            unreachable!()
+        };
+        assert_eq!(array.borrow().items[0], machine.registers[2]);
+
+        // Replacing a string with a scalar shrinks payload; a conservative old
+        // bound survives, and a would-be quota rejection refreshes it later.
+        machine.assign(1, Value::Number(1.0)).unwrap();
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert_eq!(machine.retained_storage, Some(bound));
+        assert_eq!(machine.native.retained_storage_bytes(), bound - 3);
+        machine.retained_storage = Some(MAX_STRING_STORAGE_BYTES + 1);
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert_eq!(machine.retained_storage, Some(bound - 3));
+
+        // A new index must take the generic checked growth path.
+        machine.assign(1, Value::Number(4.0)).unwrap();
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert!(machine.retained_storage.is_none());
+        assert_eq!(array.borrow().items.len(), 5);
+        machine.retained_storage = Some(machine.native.retained_storage_bytes());
+        machine.assign(1, Value::Number(0.0)).unwrap();
+        machine
+            .assign(2, Value::String("new retained payload".into()))
+            .unwrap();
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert_eq!(
+            machine.retained_storage,
+            Some(machine.native.retained_storage_bytes())
+        );
+
+        // Resizing through a managed call also dirties the parent's bound.
+        machine.assign(1, Value::String("length".into())).unwrap();
+        machine.assign(2, Value::Number(1.0)).unwrap();
+        assert_eq!(machine.prepare_call(0, 3, 3 << 16), OK);
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+        assert!(machine.retained_storage.is_none());
+        assert_eq!(machine.return_value(3), OK);
+        assert_eq!(machine.finish_call(OK), OK);
+        assert!(machine.retained_storage.is_none());
+        assert_eq!(array.borrow().items.len(), 1);
+    });
+}
+
+#[test]
+fn guarded_scalar_array_store_keeps_exact_quota_failure_and_gc_invalidation() {
+    with_machine(vec![None; 4], 0, |machine| {
+        let array = machine.native.values.new_array(vec![None], 0).unwrap();
+        machine.assign(0, array.clone()).unwrap();
+        machine.assign(1, Value::Number(0.0)).unwrap();
+        machine.assign(2, Value::Number(9.0)).unwrap();
+        let bound = machine.native.retained_storage_bytes();
+        machine.retained_storage = Some(bound);
+        *machine.live_strings = MAX_STRING_STORAGE_BYTES;
+        assert_eq!(machine.perform::<55>(3, 2, 3 << 16), TRAP);
+        assert!(matches!(&machine.error, Some(ExecutionError::Trap(message))
+            if message == "managed value storage exceeds 4 MiB"));
+        let Value::Array(array) = array else {
+            unreachable!()
+        };
+        assert!(array.borrow().items[0].is_none());
+        *machine.live_strings = 0;
+        machine.error = None;
+
+        let cycle = machine.native.values.new_array(vec![None], 0).unwrap();
+        if let Value::Array(cycle_array) = &cycle {
+            cycle_array.borrow_mut().items[0] = Some(cycle.clone());
+        }
+        drop(cycle);
+        machine.retained_storage = Some(machine.native.retained_storage_bytes());
+        machine.native.values.gc_requested.set(true);
+        assert_eq!(machine.perform::<55>(3, 1, 2 << 16), OK);
+        assert!(machine.retained_storage.is_none());
+        assert_eq!(machine.native.retained_storage_bytes(), bound);
+
+        // Async and native boundaries remain dirty even when the previous
+        // managed call preserved its upper bound.
+        machine.retained_storage = Some(bound);
+        assert_eq!(machine.perform::<44>(3, 2, 0), OK);
+        assert!(machine.retained_storage.is_none());
+        machine.retained_storage = Some(bound);
+        machine.imports = &[native::Import::ClockMicroseconds];
+        assert_eq!(machine.perform::<35>(3, 0, 0), OK);
+        assert!(machine.retained_storage.is_none());
+    });
+}

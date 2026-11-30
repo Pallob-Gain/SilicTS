@@ -1972,13 +1972,33 @@ struct NativeState {
 
 impl NativeState {
     fn retained_storage_bytes(&self) -> usize {
+        self.owner_retained_storage_bytes() + self.external_retained_storage_bytes()
+    }
+
+    // Only owner-local payloads can use a Machine's conservative cached bound.
+    // Completion producers and real workers may grow their queues concurrently.
+    fn owner_retained_storage_bytes(&self) -> usize {
         self.asynchronous.storage_bytes()
-            + self.native_async.storage_bytes()
             + self.buffers.storage_bytes()
             + self.values.storage_bytes()
             + self.io.storage_bytes()
+    }
+
+    fn external_retained_storage_bytes(&self) -> usize {
+        self.native_async.storage_bytes()
             + self.network_storage_bytes()
             + self.thread_storage_bytes()
+    }
+
+    fn retained_storage_bound(&self, owner_bound: &mut Option<usize>) -> usize {
+        *owner_bound.get_or_insert_with(|| self.owner_retained_storage_bytes())
+            + self.external_retained_storage_bytes()
+    }
+
+    fn refresh_retained_storage_bound(&self, owner_bound: &mut Option<usize>) -> usize {
+        let owner = self.owner_retained_storage_bytes();
+        *owner_bound = Some(owner);
+        owner + self.external_retained_storage_bytes()
     }
 
     fn thread_storage_bytes(&self) -> usize {
@@ -2463,7 +2483,9 @@ impl Runtime {
         let profiler = std::mem::take(&mut self.native.profiler);
         self.native = NativeState::default();
         #[cfg(feature = "profiling")]
-        { self.native.profiler = profiler; }
+        {
+            self.native.profiler = profiler;
+        }
         if let Some(platform) = platform {
             platform.borrow_mut().shutdown();
         }

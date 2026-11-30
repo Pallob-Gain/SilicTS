@@ -40,6 +40,14 @@ Dynamic invocation checks the exact descriptor before allocating a managed calle
 
 Ordinary `Array.map` benefits through the same generic callback dispatch used by other call sites. There is no compiler helper-name match or special array storage assumption. The executable array helper continues to handle holes, length snapshots, mutations, `thisArg`, captures, exceptions, and allocation limits.
 
+## Managed array storage checks
+
+The runtime retains a conservative upper bound for owner-local container, binary, async and I/O payloads. Same-Machine call-frame transitions preserve that bound: they copy existing roots, and parameter strings remain separately charged. Operations that can increase retained payload invalidate it before execution. A potential quota rejection refreshes the bound so released storage cannot cause a spurious failure. Native completion queues, network service storage and real-thread transfer storage are read freshly at every combined check; producers can change those bytes without executing an application instruction.
+
+An indexed array store can retain the bound only when the array slot already exists in its charged length and the new value is a primitive scalar, Boolean, null or undefined. Filling a hole preserves its presence semantics but adds no storage beyond the existing slot. Resizing and any managed/string payload use the ordinary checked path. Canonical numeric array reads and existence checks avoid an intermediate numeric-key string when that preserves the existing key spelling. These runtime optimizations apply equally to interpreter and native execution; they do not fuse callbacks or remove any original instruction charges.
+
+Ordinary arrays still use managed values, checked indexing, reference counting, property dispatch and allocation quotas. Scalar callback specialization removes one source of overhead; it does not turn `Array.map` into a packed C++ array loop. Use the device benchmark and optional function profiling to measure the remaining cost.
+
 ## Verification
 
 `tests/native-calls.test.mjs` compares interpreter and LLVM snapshots, instruction counts, outputs and failures at O0 and O2, including exact u64 and f32 behavior, guard misses, sparse/mutating maps, captures, receiver callbacks, exceptions, every explicit-budget boundary, and call-depth failures. The emitted IR assertions check that proven direct calls use native scalar kernels without managed operation helpers. `examples/native-calls` provides device benchmarks; host results alone do not establish firmware performance.

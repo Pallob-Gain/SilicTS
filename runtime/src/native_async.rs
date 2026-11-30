@@ -1414,4 +1414,114 @@ mod tests {
             SendErrorKind::Closed
         );
     }
+
+    thread_local! {
+        static CACHE_COMPLETION: RefCell<Option<CompletionSender>> = const { RefCell::new(None) };
+    }
+    unsafe extern "C" fn cache_completion_entry(ctx: *mut aot::Context) -> i32 {
+        use aot::*;
+        macro_rules! checked {
+            ($call:expr) => {
+                let status = $call;
+                if status != OK {
+                    return status;
+                }
+            };
+        }
+        checked!(uvm_aot_tick(ctx, 0, 0));
+        checked!(uvm_aot_value_op(ctx, 3, 2, 3 << 16));
+        // Model a provider posting owned bytes while the owner keeps running.
+        // This does not settle a Promise or execute application/native opcodes.
+        CACHE_COMPLETION.with(|pending| {
+            pending
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .complete(Outcome::Resolved(OwnedValue::Buffer(vec![9; 1024])))
+                .unwrap();
+        });
+        checked!(uvm_aot_tick(ctx, 0, 1));
+        checked!(uvm_aot_const(ctx, 2, 0, 0));
+        checked!(uvm_aot_tick(ctx, 0, 2));
+        checked!(uvm_aot_value_op(ctx, 3, 2, 3 << 16));
+        checked!(uvm_aot_tick(ctx, 0, 3));
+        uvm_aot_return(ctx, 3)
+    }
+    #[test]
+    fn queued_completion_growth_is_counted_after_same_machine_heap_cache_priming() {
+        static EMPTY_BUFFER: Binding = Binding {
+            name: "test.async.cacheBytes",
+            version: 1,
+            parameters: &[],
+            result: Type::Buffer,
+        };
+        for budget in [0, 100] {
+            for headroom in [512, 2048] {
+                let observed = Rc::new(RefCell::new(Observed::default()));
+                let mut native = NativeState::default();
+                native.platform = Some(Rc::new(RefCell::new(Box::new(Host(observed.clone())))));
+                let _pending = start(&EMPTY_BUFFER, &[], &mut native).unwrap();
+                let (_, sender) = observed.borrow_mut().requests.pop().unwrap();
+                CACHE_COMPLETION.with(|pending| *pending.borrow_mut() = Some(sender));
+                let array = native
+                    .values
+                    .new_array(vec![Some(Value::Number(0.0))], 0)
+                    .unwrap();
+                let mut entry = function(
+                    vec![
+                        instruction(55, 3, 2, 3 << 16),
+                        instruction(0, 2, 0, 0),
+                        instruction(55, 3, 2, 3 << 16),
+                        instruction(16, 3, 0, 0),
+                    ],
+                    4,
+                );
+                entry.arity = 3;
+                entry.modern_values = true;
+                let functions = [entry];
+                let constants = [Value::Number(22.0)];
+                let mut live_strings =
+                    crate::MAX_STRING_STORAGE_BYTES - native.retained_storage_bytes() - headroom;
+                // This trusted fixture implements the four verified-style
+                // operations above; the injected arrival is external activity.
+                let compiled =
+                    unsafe { aot::CompiledProgram::new(0, vec![cache_completion_entry]) };
+                let result = crate::execution::execute_arguments(
+                    &functions,
+                    0,
+                    &[array.clone(), Value::Number(0.0), Value::Number(11.0)],
+                    &[],
+                    &constants,
+                    &mut [],
+                    &mut [],
+                    budget,
+                    &mut crate::Metrics::default(),
+                    &mut live_strings,
+                    &mut native,
+                    &crate::Assets::default(),
+                    Some(&compiled),
+                );
+                assert_eq!(native.native_async.storage_bytes(), 1024);
+                let stored = native
+                    .values
+                    .operation(1, &[&array, &Value::Number(0.0)], 0)
+                    .unwrap();
+                if headroom < 1024 {
+                    let failure = result.unwrap_err();
+                    assert!(
+                        matches!(failure.error, crate::ExecutionError::Trap(message) if message.contains("4 MiB"))
+                    );
+                    assert_eq!(failure.pc, 2);
+                    assert_eq!(
+                        stored,
+                        Value::Number(11.0),
+                        "over-quota second store mutated the array"
+                    );
+                } else {
+                    assert_eq!(result.unwrap().0, Value::Number(22.0));
+                    assert_eq!(stored, Value::Number(22.0));
+                }
+            }
+        }
+    }
 }

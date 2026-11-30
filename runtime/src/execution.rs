@@ -25,6 +25,8 @@ pub(super) struct Machine<'a> {
     register_strings: usize,
     // Invocation-local upper bound. Reads can release values, but cannot grow
     // the retained heap; every potentially mutating operation invalidates it.
+    // Upper bound for owner-local retained payload only; external queues and
+    // thread transfer storage are read freshly at every combined quota check.
     retained_storage: Option<usize>,
     suspended: Vec<SuspendedFrame>,
     suspended_strings: usize,
@@ -165,15 +167,16 @@ impl Machine<'_> {
         let next = self.register_strings - previous + value.string_bytes();
         if next > self.register_strings {
             let active = *self.live_strings + self.suspended_strings + next;
-            let retained = *self
-                .retained_storage
-                .get_or_insert_with(|| self.native.retained_storage_bytes());
+            let retained = self
+                .native
+                .retained_storage_bound(&mut self.retained_storage);
             if active + retained > MAX_STRING_STORAGE_BYTES {
                 // Register replacements may have dropped the last reference to
                 // a retained object. A stale upper bound must not reject a
                 // program which is actually within its exact quota.
-                let retained = self.native.retained_storage_bytes();
-                self.retained_storage = Some(retained);
+                let retained = self
+                    .native
+                    .refresh_retained_storage_bound(&mut self.retained_storage);
                 if active + retained > MAX_STRING_STORAGE_BYTES {
                     return Err("live string storage exceeds 4 MiB".into());
                 }
@@ -222,7 +225,9 @@ impl Machine<'_> {
     }
 
     pub(super) fn prepare_call(&mut self, callee: usize, destination: usize, window: usize) -> i32 {
-        self.retained_storage = None;
+        // Moving between frames on this Machine only clones existing roots.
+        // Retained allocations cannot grow until a callee operation invalidates
+        // the bound; dropping a frame can only make this upper bound looser.
         match self.push_frame(callee, destination, window) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
@@ -242,15 +247,22 @@ impl Machine<'_> {
         for id in range.clone() {
             argument_strings += register(&self.registers, id)?.string_bytes();
         }
-        if argument_strings > 0
-            && *self.live_strings
+        if argument_strings > 0 {
+            let active = *self.live_strings
                 + self.suspended_strings
                 + self.register_strings
-                + argument_strings
-                + self.native.retained_storage_bytes()
-                > MAX_STRING_STORAGE_BYTES
-        {
-            return Err("live string storage exceeds 4 MiB".into());
+                + argument_strings;
+            let retained = self
+                .native
+                .retained_storage_bound(&mut self.retained_storage);
+            if active + retained > MAX_STRING_STORAGE_BYTES {
+                let retained = self
+                    .native
+                    .refresh_retained_storage_bound(&mut self.retained_storage);
+                if active + retained > MAX_STRING_STORAGE_BYTES {
+                    return Err("live string storage exceeds 4 MiB".into());
+                }
+            }
         }
         let mut parameters = vec![None; target.registers];
         for (parameter, id) in range.enumerate() {
@@ -276,7 +288,6 @@ impl Machine<'_> {
     }
 
     pub(super) fn finish_call(&mut self, status: i32) -> i32 {
-        self.retained_storage = None;
         let Some(caller) = self.suspended.pop() else {
             return self.trap("native return without a caller");
         };
@@ -371,7 +382,9 @@ impl Machine<'_> {
             // allocating a frame or mutating the managed heap.
             && !matches!(OPCODE, 40 | 56..=58)
             && !(OPCODE == 54 && !buffers::Registry::needs_storage_budget(b)
-                || OPCODE == 55 && !values::needs_storage_budget(b))
+                // The value handler can prove some existing-slot scalar stores
+                // cannot grow storage. It invalidates all other growing ops.
+                || OPCODE == 55)
         {
             self.retained_storage = None;
         }
@@ -447,6 +460,28 @@ impl Machine<'_> {
             *slot = register(&self.registers, id)?;
         }
         let args = &slots[..count];
+        if operation == 2 {
+            if let Some(store) = values::scalar_array_store(args) {
+                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let mut retained = self
+                    .native
+                    .retained_storage_bound(&mut self.retained_storage);
+                if active + retained > MAX_STRING_STORAGE_BYTES {
+                    retained = self
+                        .native
+                        .refresh_retained_storage_bound(&mut self.retained_storage);
+                }
+                if active + retained <= MAX_STRING_STORAGE_BYTES {
+                    let value = store.commit();
+                    return self.assign(destination, value);
+                }
+                // Preserve the generic mutation's exact quota accounting and
+                // error if this conservative combined bound cannot prove room.
+            }
+        }
+        if values::needs_storage_budget(operation) {
+            self.retained_storage = None;
+        }
         let other = if values::needs_storage_budget(operation) {
             *self.live_strings
                 + self.register_strings

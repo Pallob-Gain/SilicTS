@@ -42,14 +42,15 @@ impl Machine<'_> {
             return Some(Err("call stack depth exceeds 32 frames".into()));
         }
         let active = *self.live_strings + self.register_strings + self.suspended_strings;
-        let mut retained = *self
-            .retained_storage
-            .get_or_insert_with(|| self.native.retained_storage_bytes());
+        let mut retained = self
+            .native
+            .retained_storage_bound(&mut self.retained_storage);
         if active + retained > MAX_STRING_STORAGE_BYTES {
             // Dead references can make the cached upper bound stale. Refresh
             // before rejecting, just as register assignment already does.
-            retained = self.native.retained_storage_bytes();
-            self.retained_storage = Some(retained);
+            retained = self
+                .native
+                .refresh_retained_storage_bound(&mut self.retained_storage);
         }
         if active + retained > MAX_STRING_STORAGE_BYTES {
             self.failure_function = function;
@@ -112,8 +113,9 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        let retained = self.native.retained_storage_bytes();
-        self.retained_storage = Some(retained);
+        let retained = self
+            .native
+            .refresh_retained_storage_bound(&mut self.retained_storage);
         if *self.live_strings + self.register_strings + self.suspended_strings + retained
             > MAX_STRING_STORAGE_BYTES
         {
@@ -324,9 +326,8 @@ impl Machine<'_> {
                     + if matches!(OPCODE, 40 | 56..=58) {
                         // Only a guarded pure scalar invocation can retain a
                         // valid bound here. Generic calls cleared it above.
-                        *self
-                            .retained_storage
-                            .get_or_insert_with(|| self.native.retained_storage_bytes())
+                        self.native
+                            .retained_storage_bound(&mut self.retained_storage)
                     } else {
                         self.native.retained_storage_bytes()
                     }
