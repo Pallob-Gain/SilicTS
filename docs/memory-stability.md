@@ -1,0 +1,145 @@
+# Managed memory and cycle collection
+
+SilicTS uses reference counting for managed values in the interpreter and LLVM
+firmware. Acyclic values release when their last owner disappears. A bounded
+cycle collector also reclaims unreachable groups such as an object retaining a
+callback that captures that same object.
+
+The collector is part of the portable runtime. It adds no package instructions
+and requires no application import. It does not create a thread, run application
+callbacks, move values, or inspect another runtime's heap. Each real thread owns
+its own collector and asynchronous scheduler.
+
+## What stays alive
+
+Collection counts the owning references inside each managed graph, then treats
+remaining references as roots. This preserves values held by active or suspended
+function registers, timers, Promise reactions, native operations, thread joins,
+application state and native call arguments. Awaiting a Promise does not make its
+locals collectible.
+
+Tracked edges include object properties, getters and setters, constructors,
+prototypes, private fields and brands, arrays, Map keys and values, Set entries,
+iterator sources, closure captures, captured-variable cells, Promise results and
+AggregateError contents. Duplicate references are counted separately. Buffer
+backing stores and packed arrays remain reference counted leaves; releasing a
+cycle also releases their storage when no other view or owner retains it.
+
+Unhandled rejections remain rooted until the scheduler reports them. Promise
+adoption remains a scheduler obligation until processed. Consequently, unresolved
+mutual Promise-adoption cycles can remain charged; the collector does not change
+Promise scheduling to reclaim them.
+
+## When collection happens
+
+Ordinary allocation counts provide a cheap trigger. A pass normally becomes
+eligible after 64 new managed allocations with at least 64 tracked entries. Near
+container, closure, cell or Promise quotas, new allocations can trigger an earlier
+pass. Managed payload growth at three quarters of the existing 4 MiB quota also
+requests a pass. Rewriting a live object property or buffer without growing its
+storage does not repeat that request. Async payload checks retry for increasing
+bytes or a new async allocation; their quota validation still runs every time.
+
+Passes run on the runtime owner at execution or event boundaries, before managed
+operations take their borrows. A heap close to its node quota is not repeatedly
+scanned simply because the application reads it. Pure scalar arithmetic does not
+run a collection pass. Allocation-heavy programs can still pause for collection;
+this is not an incremental or hard real-time collector.
+
+A pass walks at most 4,096 graph nodes and 32,768 owning edges. Its estimated
+scratch-capacity budget is 512 KiB. Capacity growth uses fallible reservations;
+allocator bookkeeping and temporary reallocation overhead are not included in
+that estimate. Node and edge limits bound the traversal independently of the
+estimate. Scratch storage is released after each pass.
+
+If a tracked value is borrowed, scratch allocation fails, or a graph exceeds a
+bound, the complete pass is deferred before changing application values. The
+existing quotas still apply; collection does not turn an oversized graph or an
+out-of-memory condition into an unbounded allocation. Deferred cycles remain
+charged until a later successful pass or reset/disposal. Reclamation and graph
+traversal are iterative, including deep immutable Error/callback ownership chains.
+
+## Runtime diagnostics
+
+These Rust APIs are available to runtime hosts. There is currently no application
+TypeScript `gc()` API.
+
+```rust
+let before = runtime.memory_statistics();
+let collection = runtime.collect_cycles();
+let after = runtime.memory_statistics();
+
+println!("reclaimed nodes: {}", collection.reclaimed_nodes);
+println!("retained payload bytes: {} -> {}",
+    before.managed_bytes, after.managed_bytes);
+if collection.deferred {
+    println!("collection deferred: {:?}", collection.reason);
+}
+```
+
+Call them on the runtime's execution owner, outside application/native borrows.
+`collect_cycles()` performs one bounded pass; it does not force pending work to
+finish or collect values still owned by the host.
+
+| Statistic | Meaning |
+| --- | --- |
+| `managed_bytes` | Registered retained payload: managed containers, asynchronous state, binary stores and tracked native/I/O/network/thread payloads. |
+| `binary_bytes` | Binary backing-store bytes, included in `managed_bytes`; shared views charge a backing once. |
+| `tracked_nodes` | Current registry entries, including weak entries awaiting pruning. Error nodes discovered while tracing are not separate registry entries. |
+| `collection_attempts` | Number of automatic and explicit collection attempts. |
+| `collections_completed`, `collections_deferred` | Successful passes and safely deferred passes. |
+| `reclaimed_nodes` | Cumulative managed graph nodes reclaimed by completed passes. |
+| `last_collection` | Nodes scanned/reclaimed, estimated scratch capacity, and any deferral reason for the latest pass. |
+| `peak_scratch_bytes` | Largest estimated scratch capacity observed by this runtime. |
+
+These are runtime accounting statistics, not ESP-IDF free-heap measurements.
+They exclude allocator overhead, firmware/static storage, native thread stacks,
+and execution-register storage accounted separately by the runtime. They should
+not be used as a measurement of total device RAM consumption. Taking the memory
+snapshot walks bounded registries; polling it in every arithmetic iteration adds
+avoidable diagnostic overhead.
+
+## Validation and limits
+
+Focused Rust regressions cover live values across await frames, timers, Promise
+reactions, pending native work and pending thread joins; rejection reporting;
+prototype/private/accessor graphs; duplicate edges; borrowed-value deferral;
+and deep-chain/bounded-graph behavior.
+
+A sustained test creates and retires 20,000 callback/object/cell cycles with binary
+payloads while retaining a live repeating-timer callback. Retained payload returns
+to the same baseline at each checkpoint, the live callback's data stays intact,
+and final timer cleanup releases its remaining cycle. Regressions also check
+that 10,000 owner checks near the node quota and 10,000 buffer/object writes above
+3 MiB do not repeatedly scan unchanged live storage. Increasing storage still
+requests collection, and repeated over-quota checks still reject growth. These
+are host correctness and bounded-memory checks, not ESP32 latency or long-duration
+device measurements.
+
+The [memory-stability example](../examples/memory-stability/main.ts) exercises
+20,000 callback cycles with binary payloads, live timer captures and locals held
+across awaits. It yields to the platform every 64 iterations and logs progress
+every 1,000. It uses no display, networking, filesystem or application threads.
+
+```powershell
+node tools/silicts.mjs build examples/memory-stability/main.ts --target hosyond-esp32s3-2.8cap -o out/memory-stability.uvm
+node tools/silicts.mjs firmware out/memory-stability.uvm -o out/memory-stability-device --console usb
+npm run upload:binary -- --directory out/memory-stability-device --port COM46
+```
+
+A passing run ends with `Memory stability stress complete`; the example verifies
+captured values and timer progress, while host/firmware memory diagnostics provide
+retained-payload and collector statistics. Completing it establishes bounded
+stress behavior for that run, not indefinite operation under every workload.
+
+Reset, disposal, runtime drop and fatal cleanup remain the final resource-cleanup
+boundaries. After native/worker work is cancelled, teardown severs every registered
+mutable edge before discarding registries or application roots. It does not use
+the ordinary collection graph budget, so graphs deferred for excessive nodes or
+edges are still cleaned up. Teardown pins only the bounded registered containers,
+cells and callbacks; unique Error chains and callback chains release iteratively.
+Regression tests retain weak probes across 64 resets of graphs larger than the
+collector limit, and also cover disposal, fatal cleanup and runtime drop.
+
+No weak-reference, finalization-registry, moving-GC or unrestricted JavaScript
+heap behavior is implied by this implementation.

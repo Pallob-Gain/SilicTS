@@ -300,6 +300,9 @@ impl Machine<'_> {
     // The interpreter chooses the same specializations in its dispatch loop.
     #[inline]
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if (35..=59).contains(&OPCODE) && self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
         #[cfg(feature = "threading")]
         {
             if self.native.threading.worker() && matches!(OPCODE, 1 | 2 | 19..=22 | 29..=32 | 34) {

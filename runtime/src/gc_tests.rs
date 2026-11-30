@@ -1,0 +1,778 @@
+// SilicTS cycle collector regression tests. Project license not selected.
+use super::*;
+use std::rc::Weak;
+fn array(native: &mut NativeState) -> Rc<RefCell<values::Array>> {
+    let Value::Array(array) = native.values.new_array(Vec::new(), 0).unwrap() else {
+        unreachable!()
+    };
+    array
+}
+fn cycle(native: &mut NativeState) -> Weak<RefCell<values::Array>> {
+    let array = array(native);
+    array
+        .borrow_mut()
+        .items
+        .push(Some(Value::Array(array.clone())));
+    Rc::downgrade(&array)
+}
+fn collect(native: &mut NativeState) -> CollectionStats {
+    let stats = native.collect_cycles();
+    assert!(!stats.deferred, "{stats:?}");
+    stats
+}
+#[test]
+fn gc_external_owners_preserve_cycles_until_the_last_owner_is_dropped() {
+    let mut native = NativeState::default();
+    let value = array(&mut native);
+    value.borrow_mut().items.extend([
+        Some(Value::Array(value.clone())),
+        Some(Value::Array(value.clone())),
+    ]);
+    let weak = Rc::downgrade(&value);
+    let registers = vec![Value::Array(value.clone())];
+    drop(value);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    assert_eq!(weak.upgrade().unwrap().borrow().items.len(), 2);
+    drop(registers);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(native.values.storage_bytes(), 0);
+}
+#[test]
+fn gc_traces_prototypes_private_brands_accessors_closures_and_cells() {
+    let mut native = NativeState::default();
+    let Value::Object(first) = native.values.new_object(None, 0).unwrap() else {
+        unreachable!()
+    };
+    let Value::Object(second) = native.values.new_object(Some(first.clone()), 0).unwrap() else {
+        unreachable!()
+    };
+    let cell = native
+        .asynchronous
+        .cell(Value::Object(second.clone()))
+        .unwrap();
+    let closure = native
+        .asynchronous
+        .callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![cell.clone()],
+        })
+        .unwrap();
+    first.borrow_mut().prototype = Some(second.clone());
+    first.borrow_mut().constructor = Some(closure.clone());
+    first
+        .borrow_mut()
+        .private
+        .push((second.clone(), cell.clone()));
+    first.borrow_mut().properties.push(values::Property {
+        key: "accessor".into(),
+        value: Value::Undefined,
+        getter: closure.clone(),
+        setter: closure.clone(),
+        accessor: true,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+    });
+    let weak = Rc::downgrade(&first);
+    drop(first);
+    drop(second);
+    drop(cell);
+    drop(closure);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 4);
+    assert!(weak.upgrade().is_none());
+}
+#[test]
+fn gc_traces_maps_sets_iterators_fulfilled_promises_and_aggregate_errors() {
+    let mut native = NativeState::default();
+    let map = native.values.operation(160, &[], 0).unwrap();
+    let set = native.values.operation(167, &[], 0).unwrap();
+    let iterator = native
+        .values
+        .operation(173, &[&map, &Value::Number(0.0)], 0)
+        .unwrap();
+    native
+        .values
+        .operation(162, &[&map, &iterator, &set], 0)
+        .unwrap();
+    native.values.operation(168, &[&set, &map], 0).unwrap();
+    let errors = array(&mut native);
+    let error = Value::Error(Rc::new(ErrorValue {
+        name: "AggregateError",
+        message: "test".into(),
+        errors: Some(Value::Array(errors.clone())),
+    }));
+    let promise = native.asynchronous.promise().unwrap();
+    async_state::settle(&promise, error.clone(), false);
+    errors.borrow_mut().items.extend([
+        Some(error.clone()),
+        Some(map.clone()),
+        Some(Value::Promise(promise.clone())),
+    ]);
+    native
+        .values
+        .operation(
+            162,
+            &[
+                &map,
+                &Value::String("errors".into()),
+                &Value::Array(errors.clone()),
+            ],
+            0,
+        )
+        .unwrap();
+    let weak = Rc::downgrade(&errors);
+    drop(map);
+    drop(set);
+    drop(iterator);
+    drop(errors);
+    drop(error);
+    drop(promise);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 6);
+    assert!(weak.upgrade().is_none());
+    assert!(native.asynchronous.promises.is_empty());
+}
+#[test]
+fn gc_keeps_suspended_await_frames_and_timer_callbacks_rooted() {
+    let mut native = NativeState::default();
+    let value = array(&mut native);
+    value
+        .borrow_mut()
+        .items
+        .push(Some(Value::Array(value.clone())));
+    let weak = Rc::downgrade(&value);
+    let waiting = native.asynchronous.promise().unwrap();
+    let completion = native.asynchronous.promise().unwrap();
+    native.asynchronous.tasks.push_back(async_state::Task {
+        function: 0,
+        registers: vec![Some(Value::Array(value.clone()))],
+        pc: 0,
+        await_pc: 0,
+        destination: 0,
+        ready_order: 0,
+        registered_order: 1,
+        waiting,
+        completion,
+    });
+    let callback = native
+        .asynchronous
+        .callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![Value::Array(value.clone())],
+        })
+        .unwrap();
+    native.asynchronous.timer(callback, 1000.0, false).unwrap();
+    drop(value);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    native.asynchronous.tasks.clear();
+    collect(&mut native);
+    assert!(weak.upgrade().is_some());
+    native.asynchronous.timers.clear();
+    // The acyclic callback releases immediately through Rc; only its captured
+    // self-cycle needs the collector.
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+}
+#[test]
+fn gc_preserves_promise_reactions_and_unhandled_rejections() {
+    let mut native = NativeState::default();
+    let value = array(&mut native);
+    value
+        .borrow_mut()
+        .items
+        .push(Some(Value::Array(value.clone())));
+    let weak = Rc::downgrade(&value);
+    let waiting = native.asynchronous.promise().unwrap();
+    let completion = native.asynchronous.promise().unwrap();
+    let callback = native
+        .asynchronous
+        .callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![Value::Array(value.clone())],
+        })
+        .unwrap();
+    native
+        .asynchronous
+        .reaction(
+            waiting,
+            async_state::ReactionAction::Then {
+                fulfilled: callback,
+                rejected: Value::Undefined,
+                completion,
+            },
+        )
+        .unwrap();
+    let rejected = native.asynchronous.promise().unwrap();
+    async_state::settle(&rejected, Value::Array(value.clone()), true);
+    drop(value);
+    drop(rejected);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    native.asynchronous.reactions.clear();
+    collect(&mut native);
+    assert!(weak.upgrade().is_some());
+    let reported = native.asynchronous.rejected().unwrap();
+    assert!(matches!(reported, Value::Array(_)));
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1); // Handled promise; result is still rooted.
+    drop(reported);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+}
+#[test]
+fn gc_defers_without_mutation_when_a_tracked_value_is_borrowed() {
+    let mut native = NativeState::default();
+    let unreachable = cycle(&mut native);
+    let value = array(&mut native);
+    let borrowed = value.borrow();
+    let deferred = native.collect_cycles();
+    assert!(deferred.deferred);
+    assert_eq!(deferred.reclaimed_nodes, 0);
+    assert!(unreachable.upgrade().is_some());
+    drop(borrowed);
+    drop(value);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(unreachable.upgrade().is_none());
+}
+#[test]
+fn gc_bounds_graph_scratch_and_releases_deep_immutable_chains_iteratively() {
+    let mut native = NativeState::default();
+    let root = array(&mut native);
+    let weak = Rc::downgrade(&root);
+    let mut next = Value::Array(root.clone());
+    for _ in 0..2048 {
+        next = Value::Error(Rc::new(ErrorValue {
+            name: "Error",
+            message: String::new(),
+            errors: Some(next),
+        }));
+    }
+    root.borrow_mut().items.push(Some(next));
+    drop(root);
+    let stats = collect(&mut native);
+    assert_eq!(stats.reclaimed_nodes, 2049);
+    assert!(stats.scratch_bytes <= MAX_SCRATCH_BYTES);
+    assert!(weak.upgrade().is_none());
+    let root = array(&mut native);
+    root.borrow_mut().items = (0..MAX_EDGES + 1)
+        .map(|_| Some(Value::Array(root.clone())))
+        .collect();
+    let weak = Rc::downgrade(&root);
+    drop(root);
+    let stats = native.collect_cycles();
+    assert!(stats.deferred);
+    assert_eq!(stats.reclaimed_nodes, 0);
+    assert!(weak.upgrade().is_some());
+    native.values.clear();
+}
+#[test]
+fn gc_reclaims_at_allocation_and_payload_pressure_without_touching_scalar_loops() {
+    let mut native = NativeState::default();
+    for _ in 0..512 {
+        cycle(&mut native);
+        native.collect_cycles_if_needed();
+    }
+    assert!(native.gc.completed >= 8);
+    assert!(native.values.arrays.len() < 64);
+    let attempts = native.gc.attempts;
+    for _ in 0..10000 {
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc.attempts, attempts);
+    for _ in 0..3 {
+        let buffer = native
+            .buffers
+            .operation(0, &[&Value::Number(1024.0 * 1024.0)], 0)
+            .unwrap();
+        let value = array(&mut native);
+        value
+            .borrow_mut()
+            .items
+            .extend([Some(Value::Array(value.clone())), Some(buffer)]);
+    }
+    assert_eq!(native.buffers.storage_bytes(), 3 * 1024 * 1024);
+    assert!(native.collect_cycles_if_needed());
+    assert_eq!(native.buffers.storage_bytes(), 0);
+}
+struct PendingHost;
+impl crate::platform::PlatformHardware for PendingHost {
+    fn configure(&mut self, _: &crate::platform::HardwareDescription) -> crate::Result<()> {
+        Ok(())
+    }
+    fn gpio_read(&mut self, _: u16) -> crate::Result<bool> {
+        Ok(false)
+    }
+    fn gpio_write(&mut self, _: u16, _: bool) -> crate::Result<()> {
+        Ok(())
+    }
+    fn serial_write(&mut self, _: u8, _: &[u8]) -> crate::Result<()> {
+        Ok(())
+    }
+    fn native_async_start(
+        &mut self,
+        _: crate::native_async::Request,
+        _: crate::native_async::CompletionSender,
+    ) -> Result<(), crate::native_async::StartError> {
+        Ok(())
+    }
+    fn shutdown(&mut self) {}
+}
+#[test]
+fn gc_pending_native_operation_keeps_its_promise_alive_until_retired() {
+    static BINDING: crate::native_async::Binding = crate::native_async::Binding {
+        name: "test.gc.pending",
+        version: 1,
+        parameters: &[],
+        result: crate::native::Type::Void,
+    };
+    let mut native = NativeState::default();
+    native.platform = Some(Rc::new(RefCell::new(Box::new(PendingHost))));
+    let Value::Promise(promise) = crate::native_async::start(&BINDING, &[], &mut native).unwrap()
+    else {
+        unreachable!()
+    };
+    let weak = Rc::downgrade(&promise);
+    drop(promise);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    assert!(weak.upgrade().is_some());
+    native.native_async.shutdown(native.platform.as_ref());
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn gc_does_not_rescan_unchanged_live_heaps_near_the_node_quota() {
+    let mut native = NativeState::default();
+    let mut roots = Vec::new();
+    for _ in 0..1010 {
+        roots.push(array(&mut native));
+        native.collect_cycles_if_needed();
+    }
+    let attempts = native.gc.attempts;
+    for _ in 0..10000 {
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc.attempts, attempts);
+    assert_eq!(roots.len(), 1010);
+    // A new allocation still triggers a pass while the quota is close.
+    let pending = cycle(&mut native);
+    assert!(native.collect_cycles_if_needed());
+    assert!(pending.upgrade().is_none());
+    assert_eq!(native.gc.attempts, attempts + 1);
+    assert_eq!(roots.len(), 1010);
+}
+
+#[test]
+fn gc_sustained_callback_object_cycles_keep_payload_and_live_data_stable() {
+    let mut native = NativeState::default();
+    let live = array(&mut native);
+    live.borrow_mut().items.extend([
+        Some(Value::Array(live.clone())),
+        Some(Value::String("retained across every callback".into())),
+    ]);
+    let persistent_callback = native
+        .asynchronous
+        .callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![Value::Array(live.clone())],
+        })
+        .unwrap();
+    native
+        .asynchronous
+        .timer(persistent_callback, 1000.0, true)
+        .unwrap();
+    let live_weak = Rc::downgrade(&live);
+    drop(live);
+    collect(&mut native);
+    let baseline = native.retained_storage_bytes();
+    let mut peak = baseline;
+    for round in 0..20000 {
+        native.collect_cycles_if_needed();
+        let object = native
+            .values
+            .new_object(None, native.buffers.storage_bytes())
+            .unwrap();
+        let cell = native.asynchronous.cell(object.clone()).unwrap();
+        let callback = native
+            .asynchronous
+            .callable(async_state::Callable::Function {
+                function: 0,
+                captures: vec![cell.clone()],
+            })
+            .unwrap();
+        let bytes = native
+            .buffers
+            .operation(0, &[&Value::Number(256.0)], 0)
+            .unwrap();
+        let Value::Object(record) = &object else {
+            unreachable!()
+        };
+        record.borrow_mut().properties.extend([
+            values::Property::data("callback".into(), callback.clone()),
+            values::Property::data("payload".into(), bytes),
+        ]);
+        // While this callback is pending it owns the cycle and remains live.
+        let timer = native
+            .asynchronous
+            .timer(callback.clone(), 1000.0, false)
+            .unwrap();
+        if round % 250 == 0 {
+            let before = Rc::downgrade(record);
+            collect(&mut native);
+            assert!(before.upgrade().is_some());
+            assert_eq!(record.borrow().properties.len(), 2);
+        }
+        let Value::Number(id) = timer else {
+            unreachable!()
+        };
+        native
+            .asynchronous
+            .timers
+            .retain(|timer| timer.id != id as u64);
+        drop(callback);
+        drop(cell);
+        drop(object);
+        peak = peak.max(native.retained_storage_bytes());
+        assert!(native.retained_storage_bytes() <= baseline + 64 * 1024);
+        if round % 250 == 249 {
+            collect(&mut native);
+            assert_eq!(native.retained_storage_bytes(), baseline);
+            let retained = live_weak.upgrade().unwrap();
+            assert_eq!(
+                retained.borrow().items[1],
+                Some(Value::String("retained across every callback".into()))
+            );
+        }
+    }
+    assert!(peak > baseline);
+    assert!(native.gc.completed > 500);
+    assert_eq!(native.gc.deferred, 0);
+    assert_eq!(native.retained_storage_bytes(), baseline);
+    assert_eq!(native.buffers.storage_bytes(), 0);
+    native.asynchronous.timers.clear();
+    collect(&mut native);
+    assert!(live_weak.upgrade().is_none());
+    assert_eq!(native.retained_storage_bytes(), 0);
+}
+
+#[test]
+fn gc_oversized_deep_graph_defers_without_damaging_its_ownership_chain() {
+    let mut native = NativeState::default();
+    let root = array(&mut native);
+    let weak = Rc::downgrade(&root);
+    let mut next = Value::Array(root.clone());
+    for _ in 0..MAX_NODES + 1 {
+        next = Value::Error(Rc::new(ErrorValue {
+            name: "Error",
+            message: String::new(),
+            errors: Some(next),
+        }));
+    }
+    root.borrow_mut().items.push(Some(next));
+    drop(root);
+    let stats = native.collect_cycles();
+    assert!(stats.deferred);
+    assert_eq!(stats.reclaimed_nodes, 0);
+    assert!(matches!(
+        stats.reason,
+        Some("cycle collector node limit" | "cycle collector scratch limit")
+    ));
+    // Every original edge remains intact after an incomplete graph walk.
+    // Explicit iterative test cleanup also avoids relying on recursive Rc drop.
+    let root = weak.upgrade().unwrap();
+    let mut next = root.borrow_mut().items.pop().unwrap().unwrap();
+    let mut visited = 0;
+    while let Value::Error(error) = next {
+        next = Rc::try_unwrap(error).unwrap().errors.take().unwrap();
+        visited += 1;
+    }
+    assert_eq!(visited, MAX_NODES + 1);
+    assert!(matches!(&next, Value::Array(array) if Rc::ptr_eq(array, &root)));
+    drop(next);
+    drop(root);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(collect(&mut native).scanned_nodes, 0);
+}
+
+#[test]
+fn gc_large_live_payload_rewrites_do_not_rescan_and_growth_keeps_quota_checks() {
+    let mut native = NativeState::default();
+    let mut roots = Vec::new();
+    for _ in 0..3 {
+        roots.push(
+            native
+                .buffers
+                .operation(
+                    2,
+                    &[
+                        &Value::Number(1.0),
+                        &Value::Number(1024.0 * 1024.0),
+                        &Value::Null,
+                        &Value::Null,
+                    ],
+                    0,
+                )
+                .unwrap(),
+        );
+    }
+    let object = native
+        .values
+        .new_object(None, native.buffers.storage_bytes())
+        .unwrap();
+    let key = Value::String("value".into());
+    native
+        .values
+        .operation(
+            2,
+            &[&object, &key, &Value::Number(0.0)],
+            native.buffers.storage_bytes(),
+        )
+        .unwrap();
+    collect(&mut native);
+    let attempts = native.gc.attempts;
+    for index in 0..10000 {
+        native
+            .values
+            .operation(
+                2,
+                &[&object, &key, &Value::Number(index as f64)],
+                native.buffers.storage_bytes(),
+            )
+            .unwrap();
+        native
+            .buffers
+            .operation(
+                8,
+                &[
+                    &roots[0],
+                    &Value::Number(0.0),
+                    &Value::Number((index % 256) as f64),
+                ],
+                native.values.storage_bytes(),
+            )
+            .unwrap();
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc.attempts, attempts);
+    // A larger value is new pressure and requests another pass.
+    native
+        .values
+        .operation(
+            2,
+            &[&object, &key, &Value::String("larger".into())],
+            native.buffers.storage_bytes(),
+        )
+        .unwrap();
+    native.collect_cycles_if_needed();
+    assert_eq!(native.gc.attempts, attempts + 1);
+    // Both actual buffer growth and zero-growth writes still enforce quotas.
+    assert!(native
+        .buffers
+        .operation(
+            2,
+            &[
+                &Value::Number(1.0),
+                &Value::Number(1024.0 * 1024.0),
+                &Value::Null,
+                &Value::Null
+            ],
+            native.values.storage_bytes()
+        )
+        .unwrap_err()
+        .contains("4 MiB"));
+    assert!(native
+        .values
+        .check_growth(0, crate::MAX_STRING_STORAGE_BYTES)
+        .unwrap_err()
+        .contains("4 MiB"));
+    assert_eq!(native.buffers.storage_bytes(), 3 * 1024 * 1024);
+    assert_eq!(
+        native.values.operation(1, &[&object, &key], 0).unwrap(),
+        Value::String("larger".into())
+    );
+}
+
+#[test]
+fn gc_async_payload_pressure_requires_growth_or_a_new_allocation() {
+    let mut native = NativeState::default();
+    let mut roots = Vec::new();
+    for _ in 0..48 {
+        roots.push(
+            native
+                .asynchronous
+                .cell(Value::String("x".repeat(65536)))
+                .unwrap(),
+        );
+    }
+    native.asynchronous.check_storage().unwrap();
+    collect(&mut native);
+    let attempts = native.gc.attempts;
+    for _ in 0..10000 {
+        native.asynchronous.check_storage().unwrap();
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc.attempts, attempts);
+    // A new scalar cell changes the allocation frontier without changing bytes.
+    roots.push(native.asynchronous.cell(Value::Number(1.0)).unwrap());
+    native.asynchronous.check_storage().unwrap();
+    native.collect_cycles_if_needed();
+    assert_eq!(native.gc.attempts, attempts + 1);
+    // A retained cell growing beyond the quota is rejected on every check.
+    let Value::Cell(cell) = &roots[0] else {
+        unreachable!()
+    };
+    *cell.borrow_mut() = Value::String("x".repeat(2 * 1024 * 1024));
+    for _ in 0..2 {
+        assert!(native
+            .asynchronous
+            .check_storage()
+            .unwrap_err()
+            .contains("4 MiB"));
+    }
+}
+
+struct TeardownProbes {
+    array: Weak<RefCell<values::Array>>,
+    cell: Weak<RefCell<Value>>,
+    callback: Weak<async_state::Callable>,
+    promise: Weak<RefCell<async_state::Promise>>,
+    error: Weak<ErrorValue>,
+}
+impl TeardownProbes {
+    fn assert_released(&self) {
+        assert_eq!(self.array.strong_count(), 0);
+        assert_eq!(self.cell.strong_count(), 0);
+        assert_eq!(self.callback.strong_count(), 0);
+        assert_eq!(self.promise.strong_count(), 0);
+        assert_eq!(self.error.strong_count(), 0);
+    }
+}
+fn oversized_teardown_cycle(native: &mut NativeState) -> TeardownProbes {
+    let array = array(native);
+    let cell_value = native
+        .asynchronous
+        .cell(Value::Array(array.clone()))
+        .unwrap();
+    let Value::Cell(cell) = &cell_value else {
+        unreachable!()
+    };
+    let callback_value = native
+        .asynchronous
+        .callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![cell_value.clone()],
+        })
+        .unwrap();
+    let Value::Callable(callback) = &callback_value else {
+        unreachable!()
+    };
+    let promise = native.asynchronous.promise().unwrap();
+    let mut next = Value::Array(array.clone());
+    for _ in 0..MAX_NODES + 1 {
+        next = Value::Error(Rc::new(ErrorValue {
+            name: "Error",
+            message: String::new(),
+            errors: Some(next),
+        }));
+    }
+    let Value::Error(error) = &next else {
+        unreachable!()
+    };
+    let probes = TeardownProbes {
+        array: Rc::downgrade(&array),
+        cell: Rc::downgrade(cell),
+        callback: Rc::downgrade(callback),
+        promise: Rc::downgrade(&promise),
+        error: Rc::downgrade(error),
+    };
+    // Preserve a scheduler obligation too; teardown must retire it even though
+    // ordinary collection deliberately retains unresolved adoption promises.
+    promise.borrow_mut().state = async_state::Settlement::Adopt(promise.clone());
+    array.borrow_mut().items.extend([
+        Some(next),
+        Some(callback_value.clone()),
+        Some(Value::Promise(promise)),
+    ]);
+    native
+        .asynchronous
+        .timer(callback_value, 1000.0, true)
+        .unwrap();
+    probes
+}
+#[test]
+fn gc_reset_and_dispose_reclaim_deferred_cycles_before_discarding_registries() {
+    let mut runtime = Runtime::new(crate::tests::fixture(), 0).unwrap();
+    for _ in 0..64 {
+        let probes = oversized_teardown_cycle(&mut runtime.native);
+        assert!(runtime.collect_cycles().deferred);
+        runtime.reset();
+        probes.assert_released();
+        assert_eq!(runtime.native.tracked_gc_nodes(), 0);
+    }
+    let probes = oversized_teardown_cycle(&mut runtime.native);
+    assert!(runtime.collect_cycles().deferred);
+    runtime.release();
+    probes.assert_released();
+    assert!(runtime.disposed);
+    assert_eq!(runtime.native.tracked_gc_nodes(), 0);
+}
+#[test]
+fn gc_runtime_drop_and_fatal_cleanup_reclaim_deferred_graphs() {
+    let mut runtime = Runtime::new(crate::tests::fixture(), 0).unwrap();
+    let probes = oversized_teardown_cycle(&mut runtime.native);
+    assert!(runtime.collect_cycles().deferred);
+    drop(runtime);
+    probes.assert_released();
+    let mut runtime = Runtime::new(crate::tests::fixture(), 0).unwrap();
+    let probes = oversized_teardown_cycle(&mut runtime.native);
+    runtime.fail(crate::Failure {
+        kind: "runtime",
+        name: "RuntimeError",
+        message: "test failure".into(),
+        function: "test".into(),
+        pc: 0,
+        phase: "startup",
+    });
+    probes.assert_released();
+    assert!(runtime.faulted);
+}
+#[test]
+fn gc_teardown_keeps_immutable_callback_chain_destruction_bounded() {
+    let mut native = NativeState::default();
+    let array = array(&mut native);
+    let mut next = Value::Array(array.clone());
+    let mut probes = Vec::new();
+    for _ in 0..256 {
+        next = native
+            .asynchronous
+            .callable(async_state::Callable::Function {
+                function: 0,
+                captures: vec![next],
+            })
+            .unwrap();
+        let Value::Callable(callback) = &next else {
+            unreachable!()
+        };
+        probes.push(Rc::downgrade(callback));
+    }
+    array.borrow_mut().items.push(Some(next));
+    let weak_array = Rc::downgrade(&array);
+    drop(array);
+    drop(native);
+    assert_eq!(weak_array.strong_count(), 0);
+    assert!(probes.iter().all(|callback| callback.strong_count() == 0));
+}
+
+#[test]
+fn gc_teardown_severs_managed_root_chains_before_runtime_field_drop() {
+    let mut runtime = Runtime::new(crate::tests::fixture(), 0).unwrap();
+    let mut next = Value::Undefined;
+    let mut probes = Vec::new();
+    for _ in 0..1024 {
+        let array = array(&mut runtime.native);
+        array.borrow_mut().items.push(Some(next));
+        probes.push(Rc::downgrade(&array));
+        next = Value::Array(array);
+    }
+    runtime.states.push(next);
+    drop(runtime);
+    assert!(probes.iter().all(|array| array.strong_count() == 0));
+}

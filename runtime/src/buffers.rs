@@ -119,6 +119,7 @@ pub(super) fn bytes(value: &Value) -> Result<Bytes<'_>> {
 
 #[derive(Default)]
 pub(super) struct Registry {
+    pub(super) gc_requested: bool,
     backings: Vec<Weak<Backing>>,
     views: Vec<Weak<View>>,
 }
@@ -143,6 +144,14 @@ impl Registry {
             .sum()
     }
     fn allocate(&mut self, length: usize, other_bytes: usize) -> Result<Rc<Backing>> {
+        if length != 0
+            && other_bytes
+                .saturating_add(self.storage_bytes())
+                .saturating_add(length)
+                >= MAX_STRING_STORAGE_BYTES * 3 / 4
+        {
+            self.gc_requested = true;
+        }
         self.backings.retain(|b| b.strong_count() > 0);
         if length > MAX_BUFFER_BYTES {
             return Err("buffer allocation exceeds 1 MiB".into());

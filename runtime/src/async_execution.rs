@@ -98,6 +98,9 @@ impl Machine<'_> {
         self.resume
     }
     fn run_current(&mut self) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
         let retained = self.native.retained_storage_bytes();
         self.retained_storage = Some(retained);
         if *self.live_strings + self.register_strings + self.suspended_strings + retained

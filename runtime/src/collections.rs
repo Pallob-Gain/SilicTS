@@ -21,6 +21,16 @@ pub(super) struct Table {
     next_sequence: u64,
 }
 impl Table {
+    pub(super) fn visit_values<E>(
+        &self,
+        visitor: &mut impl FnMut(&Value) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        for entry in &self.entries {
+            visitor(&entry.key)?;
+            visitor(&entry.value)?;
+        }
+        Ok(())
+    }
     pub fn storage_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
@@ -56,6 +66,9 @@ pub(super) struct Iterator {
     enumeration: Option<Enumeration>,
 }
 impl Iterator {
+    pub(super) fn source_value(&self) -> Option<&Value> {
+        self.source.as_ref()
+    }
     pub fn storage_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.source.as_ref().map_or(0, Value::string_bytes)
@@ -134,6 +147,7 @@ impl values::Registry {
         self.room(std::mem::size_of::<Table>(), other)?;
         let table = Rc::new(RefCell::new(Table::default()));
         self.tables.push(Rc::downgrade(&table));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(if is_set {
             Value::Set(table)
         } else {
@@ -215,6 +229,7 @@ impl values::Registry {
             enumeration: (mode == 4).then(Enumeration::default),
         }));
         self.iterators.push(Rc::downgrade(&result));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Iterator(result))
     }
     fn iterator_result(&mut self, value: Option<Value>, other: usize) -> Result<Value> {

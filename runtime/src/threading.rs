@@ -1509,6 +1509,20 @@ mod tests {
         assert!(Data::from_value(&too_large).is_err());
     }
 
+    #[test]
+    fn gc_pending_thread_join_keeps_its_promise_alive() {
+        let group = Arc::new(Group::new());
+        let mut native = owner(group.clone(), 0);
+        let promise = native.asynchronous.promise().unwrap();
+        let weak = Rc::downgrade(&promise);
+        native.threading.joins.push((worker(&group, 1), promise));
+        assert_eq!(native.collect_cycles().reclaimed_nodes, 0);
+        assert!(weak.upgrade().is_some());
+        native.threading.joins.clear();
+        assert_eq!(native.collect_cycles().reclaimed_nodes, 1);
+        assert!(weak.upgrade().is_none());
+    }
+
     fn owner(group: Arc<Group>, id: u64) -> NativeState {
         let mut native = NativeState::default();
         native.threading.group = Some(group);

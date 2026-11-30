@@ -87,6 +87,10 @@ pub(super) struct Reaction {
 }
 #[derive(Default)]
 pub(super) struct Scheduler {
+    pub(super) allocations: u64,
+    pub(super) gc_requested: std::cell::Cell<bool>,
+    gc_checked_bytes: std::cell::Cell<usize>,
+    gc_checked_allocations: std::cell::Cell<u64>,
     pub tasks: VecDeque<Task>,
     pub timers: Vec<Timer>,
     pub reactions: VecDeque<Reaction>,
@@ -173,7 +177,16 @@ impl Scheduler {
         bytes
     }
     pub fn check_storage(&self) -> Result<()> {
-        if self.storage_bytes() > super::MAX_STRING_STORAGE_BYTES {
+        let bytes = self.storage_bytes();
+        let previous_bytes = self.gc_checked_bytes.replace(bytes);
+        let previous_allocations = self.gc_checked_allocations.replace(self.allocations);
+        if bytes >= super::MAX_STRING_STORAGE_BYTES * 3 / 4
+            && (bytes > previous_bytes || self.allocations != previous_allocations)
+        {
+            self.gc_requested.set(true);
+        }
+        // Pressure retry gating never bypasses the live-payload quota.
+        if bytes > super::MAX_STRING_STORAGE_BYTES {
             Err("retained async value storage exceeds 4 MiB".into())
         } else {
             Ok(())
@@ -192,6 +205,7 @@ impl Scheduler {
             clock: self.clock.clone(),
         }));
         self.promises.push(p.clone());
+        self.allocations = self.allocations.saturating_add(1);
         Ok(p)
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
@@ -201,6 +215,7 @@ impl Scheduler {
         }
         let c = Rc::new(c);
         self.closures.push(Rc::downgrade(&c));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Callable(c))
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
@@ -210,6 +225,7 @@ impl Scheduler {
         }
         let c = Rc::new(RefCell::new(value));
         self.cells.push(Rc::downgrade(&c));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Cell(c))
     }
     pub fn timer(&mut self, callback: Value, delay: f64, repeat: bool) -> Result<Value> {

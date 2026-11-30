@@ -53,8 +53,10 @@ pub(super) struct Array {
 }
 #[derive(Default)]
 pub(super) struct Registry {
-    objects: Vec<Weak<RefCell<Object>>>,
-    arrays: Vec<Weak<RefCell<Array>>>,
+    pub(super) allocations: u64,
+    pub(super) gc_requested: std::cell::Cell<bool>,
+    pub(super) objects: Vec<Weak<RefCell<Object>>>,
+    pub(super) arrays: Vec<Weak<RefCell<Array>>>,
     pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
     pub(super) iterators: Vec<Weak<RefCell<super::collections::Iterator>>>,
 }
@@ -309,13 +311,16 @@ impl Registry {
                 .sum::<usize>()
     }
     pub(super) fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
-        if additional > MAX_STRING_STORAGE_BYTES
-            || self
-                .storage_bytes()
-                .saturating_add(other)
-                .saturating_add(additional)
-                > MAX_STRING_STORAGE_BYTES
-        {
+        let total = self
+            .storage_bytes()
+            .saturating_add(other)
+            .saturating_add(additional);
+        // Rewriting existing storage does not add pressure. Keep the quota
+        // check below unconditional, including for zero-growth mutations.
+        if additional != 0 && total >= MAX_STRING_STORAGE_BYTES * 3 / 4 {
+            self.gc_requested.set(true);
+        }
+        if additional > MAX_STRING_STORAGE_BYTES || total > MAX_STRING_STORAGE_BYTES {
             Err("managed value storage exceeds 4 MiB".into())
         } else {
             Ok(())
@@ -346,6 +351,7 @@ impl Registry {
             private: Vec::new(),
         }));
         self.objects.push(Rc::downgrade(&o));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Object(o))
     }
     pub(super) fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
@@ -362,6 +368,7 @@ impl Registry {
         self.room(bytes, other)?;
         let a = Rc::new(RefCell::new(Array { items }));
         self.arrays.push(Rc::downgrade(&a));
+        self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Array(a))
     }
     fn copied_array(&mut self, items: &[Option<Value>], other: usize) -> Result<Value> {
@@ -469,8 +476,8 @@ impl Registry {
         Ok(value)
     }
     pub fn clear(&mut self) {
-        // Break retained object/array cycles at reset/disposal. Unreachable cycles
-        // count against the live quota until then; no tracing GC is claimed.
+        // Reset/disposal remains the unconditional cleanup boundary, including
+        // cycles a bounded automatic collection pass could not reclaim.
         let objects: Vec<_> = self.objects.iter().filter_map(Weak::upgrade).collect();
         let arrays: Vec<_> = self.arrays.iter().filter_map(Weak::upgrade).collect();
         let tables: Vec<_> = self.tables.iter().filter_map(Weak::upgrade).collect();

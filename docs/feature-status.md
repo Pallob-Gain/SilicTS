@@ -188,7 +188,7 @@ These are current restrictions, not missing syntax:
 
 - Functions have at most 32 parameters/captures combined and 32 active call frames. Timers, Promises, callback values, captured cells, and suspended tasks each have documented limits; see [async limits](async-guide.md#implemented-language-subset).
 - One binary backing allocation is capped at 1 MiB; combined managed payload is capped at 4 MiB. Ordinary containers are capped at 1,024 live values and arrays at 65,536 elements. These limits do not guarantee that a board has that much free memory.
-- Reference counting reclaims acyclic storage. Unreachable object/closure cycles remain charged until reset/disposal/panic; tracing garbage collection remains unfinished.
+- Reference counting reclaims acyclic storage. A bounded owner-thread collector reclaims unreachable object/closure/container cycles; oversized or temporarily borrowed graphs remain charged and unresolved Promise-adoption obligations stay rooted. Reset/disposal also sever deferred graphs. See [memory stability](memory-stability.md).
 - Hardware setup and UART/GPIO callback registration are static entry-level operations. They cannot be moved into arbitrary runtime helper calls or used to detect physical device presence.
 - Reactive bindings reject side effects, mutable binary-memory operations, async scheduling, and clock reads, including effects hidden in helper calls.
 - Implicit coercion, formatting, reflection, and fatal-error handling have the compatibility differences described above. Passing a TypeScript check alone is insufficient. [UVM13](spec/package-v13.md) documents the shared value and call contract.

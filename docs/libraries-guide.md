@@ -59,7 +59,7 @@ These are bounded operations on supported value kinds, not full ECMAScript coerc
 
 ## Ownership and limits
 
-Objects, arrays, prototypes, and class state use bounded reference-counted storage. Acyclic values are reclaimed when their references are released. Unreachable cycles remain charged until reset, disposal, or panic cleanup; a tracing garbage collector is not implemented. Avoid retaining a subscription or callback that unnecessarily keeps its owner alive.
+Objects, arrays, prototypes, and class state use bounded reference-counted storage. Acyclic values are reclaimed when their references are released. A bounded owner-thread collector reclaims unreachable managed cycles at allocation-pressure boundaries. Deferred oversized/borrowed graphs remain charged; unresolved Promise-adoption obligations are conservatively retained. Reset, disposal and fatal cleanup invalidate the entire owner's managed graph. Avoid retaining a subscription or callback that unnecessarily keeps its owner alive. See [memory stability](memory-stability.md) for limits and diagnostics.
 
 At most 1,024 ordinary containers may remain live, and arrays are limited to 65,536 elements. Container storage shares the 4 MiB managed-value quota with binary memory and other retained values. The 32-frame and 32-argument/capture bounds remain. These limits do not imply that a particular microcontroller has that much RAM.
 

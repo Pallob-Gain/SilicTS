@@ -25,6 +25,8 @@ pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
 mod date;
 mod execution;
 pub mod filesystem;
+mod gc;
+pub use gc::{CollectionStats, MemoryStatistics};
 mod gpio;
 mod hardware;
 mod io;
@@ -1932,6 +1934,7 @@ struct SerialState {
 
 #[derive(Default)]
 struct NativeState {
+    gc: gc::State,
     system: system::SystemState,
     #[cfg(feature = "threading")]
     threading: threading::State,
@@ -2135,6 +2138,9 @@ fn execute_entry(
 
 /// One mounted application. Native resource ownership stays in the platform host.
 pub struct Runtime {
+    // Rust drops fields in declaration order. Invalidate managed edges while
+    // application roots still exist, before their Rc values are released.
+    native: NativeState,
     package: Package,
     compiled: Option<aot::CompiledProgram>,
     platform: Option<platform::SharedHardware>,
@@ -2149,7 +2155,6 @@ pub struct Runtime {
     faulted: bool,
     failure: Option<Failure>,
     live_strings: usize,
-    native: NativeState,
 }
 
 impl Runtime {
@@ -2285,6 +2290,7 @@ impl Runtime {
         if self.disposed || self.faulted {
             return false;
         }
+        self.native.collect_cycles_if_needed();
         let peripheral_events = self.poll_encoders();
         if peripheral_events {
             self.clear_command();
@@ -2443,6 +2449,7 @@ impl Runtime {
         self.native.network.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.native.filesystem.shutdown();
+        self.native.release_managed_values();
         self.states.clear();
         self.widgets.clear();
         self.dependencies.clear();
@@ -3358,11 +3365,14 @@ fn json_string(output: &mut String, value: &str) {
 
 impl Drop for NativeState {
     fn drop(&mut self) {
+        #[cfg(feature = "threading")]
+        self.threading.shutdown();
         self.native_async.shutdown(self.platform.as_ref());
         #[cfg(not(target_os = "espidf"))]
         self.network.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.filesystem.shutdown();
+        self.release_managed_values();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.
         drop(std::mem::take(&mut self.external_states));
