@@ -66,6 +66,172 @@ fn event(id: usize, value: Value) -> Option<InputEvent> {
     })
 }
 
+fn button(id: usize, parent: usize, label: &str) -> Value {
+    let mut n = node(
+        id,
+        Some(parent),
+        "Button",
+        json!({"width":180,"height":40}),
+        json!({}),
+        Value::Null,
+    );
+    n["text"] = json!(label);
+    n
+}
+
+#[test]
+fn native_buttons_deliver_every_rapid_press_release_without_duplicate_clicks() {
+    let (mut r, _) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "ScrollView",
+            json!({"width":304,"height":224}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        button(2, 1, "Tap"),
+    ]);
+    assert!(r.uses_native_input());
+    let p = r.native_rect(2).unwrap().center();
+    // No delay between samples: an already observed quick press/release must
+    // not depend on a later frame/timer tick to deliver its click.
+    for attempt in 0..100 {
+        assert!(r.pointer_down(p.x, p.y).is_none());
+        assert_eq!(
+            r.pointer_up(p.x, p.y),
+            Some(InputEvent::Click(2)),
+            "tap {attempt}"
+        );
+        assert!(
+            r.poll_native_event().is_none(),
+            "tap {attempt} emitted a duplicate"
+        );
+        if attempt % 7 == 0 {
+            r.prepare().unwrap();
+            frame(&mut r);
+        }
+    }
+}
+
+#[test]
+fn unrelated_snapshot_updates_preserve_a_held_native_button() {
+    let mut label = node(
+        3,
+        Some(1),
+        "Text",
+        json!({"height":24,"fontSize":14}),
+        json!({}),
+        Value::Null,
+    );
+    label["text"] = json!("tick 0");
+    let (mut r, mut snapshot) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "ScrollView",
+            json!({"width":304,"height":224,"gap":8}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        button(2, 1, "Tap"),
+        label,
+    ]);
+    for tick in 0..20 {
+        let p = r.native_rect(2).unwrap().center();
+        assert!(r.pointer_down(p.x, p.y).is_none());
+        snapshot["widgets"][3]["text"] = json!(format!("tick {tick}"));
+        r.sync(&snapshot).unwrap();
+        r.prepare().unwrap();
+        frame(&mut r);
+        assert_eq!(
+            r.pointer_up(p.x, p.y),
+            Some(InputEvent::Click(2)),
+            "snapshot {tick} cancelled the press"
+        );
+        assert!(r.poll_native_event().is_none());
+    }
+}
+
+#[test]
+fn native_drag_from_button_scrolls_without_activating_the_button() {
+    let (mut r, _) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "ScrollView",
+            json!({"width":304,"height":224,"gap":8}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        button(2, 1, "Tap"),
+        node(
+            3,
+            Some(1),
+            "View",
+            json!({"width":280,"height":500}),
+            json!({}),
+            Value::Null,
+        ),
+    ]);
+    let before = r.native_rect(2).unwrap();
+    let content_before = r.native_rect(3).unwrap();
+    let p = before.center();
+    assert!(r.pointer_down(p.x, p.y).is_none());
+    for distance in [10.0, 20.0, 30.0, 40.0, 50.0, 60.0] {
+        assert!(r.pointer_move(p.x, p.y - distance).is_none());
+    }
+    assert!(r.pointer_up(p.x, p.y - 60.0).is_none());
+    // The button can scroll completely out of the visible viewport; use the
+    // remaining content to verify that the drag actually moved the parent.
+    assert!(r.native_rect(3).unwrap().min.y < content_before.min.y);
+    assert!(r.poll_native_event().is_none());
+}
+
+#[test]
+fn native_button_queue_is_bounded_preserves_order_and_recovers_after_pressure() {
+    let (mut r, _) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "ScrollView",
+            json!({"width":304,"height":224,"gap":8}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        button(2, 1, "First"),
+        button(3, 1, "Second"),
+    ]);
+    let positions = [
+        r.native_rect(2).unwrap().center(),
+        r.native_rect(3).unwrap().center(),
+    ];
+    let display = r.display.as_ref().unwrap();
+    // Feed the driver without its ordinary per-sample drain, simulating an
+    // owner that has temporarily stopped consuming native observations.
+    for index in 0..40 {
+        let p = positions[index % 2];
+        display.pointer(p, true);
+        display.pointer(p, false);
+    }
+    for index in 0..32 {
+        assert_eq!(
+            r.poll_native_event(),
+            Some(InputEvent::Click(2 + index % 2))
+        );
+    }
+    assert!(
+        r.poll_native_event().is_none(),
+        "queue exceeded its 32-event bound"
+    );
+    assert_eq!(click(&mut r, positions[0]), Some(InputEvent::Click(2)));
+    assert!(r.poll_native_event().is_none());
+}
+
 fn rgb565_frame(
     renderer: &mut Renderer,
     load: impl FnMut(usize) -> Result<Vec<u8>, String>,
