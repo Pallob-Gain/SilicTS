@@ -6,10 +6,7 @@ impl Machine<'_> {
     fn run_current(&mut self) -> i32 {
         let retained = self.native.retained_storage_bytes();
         self.retained_storage = Some(retained);
-        if *self.live_strings
-            + self.register_strings
-            + self.suspended_strings
-            + retained
+        if *self.live_strings + self.register_strings + self.suspended_strings + retained
             > MAX_STRING_STORAGE_BYTES
         {
             return self.trap("live string storage exceeds 4 MiB");
@@ -403,6 +400,7 @@ impl Machine<'_> {
                     Value::Null => 0.,
                     Value::Bool(b) => f64::from(b),
                     Value::Number(n) => n,
+                    Value::Primitive(n) => n.lossless_number()?,
                     _ => return Err("unsupported Date constructor value".into()),
                 })))
             }

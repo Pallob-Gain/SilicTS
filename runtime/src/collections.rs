@@ -84,6 +84,10 @@ pub(super) fn valid_operation(operation: usize, count: usize) -> bool {
 }
 
 fn same_value_zero(left: &Value, right: &Value) -> bool {
+    if super::primitives::is_numeric(left) && super::primitives::is_numeric(right) {
+        return left == right
+            || (super::primitives::is_nan(left) && super::primitives::is_nan(right));
+    }
     match (left, right) {
         (Value::Number(left), Value::Number(right)) => {
             left == right || (left.is_nan() && right.is_nan())
@@ -94,6 +98,12 @@ fn same_value_zero(left: &Value, right: &Value) -> bool {
 fn canonical_key(value: &Value) -> Value {
     match value {
         Value::Number(value) if *value == 0.0 => Value::Number(0.0),
+        Value::Primitive(value) if value.kind >= 9 && value.float() == 0.0 => {
+            Value::Primitive(super::primitives::Primitive {
+                kind: value.kind,
+                bits: 0,
+            })
+        }
         value => value.clone(),
     }
 }

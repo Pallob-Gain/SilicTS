@@ -36,6 +36,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [SPI/I2C source libraries](bus-libraries-guide.md) | Reusable opaque bus handles, bounded transfers, TMP102 driver, and simulated replies |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
 | [Native firmware performance](native-performance.md) | Physical ESP32-S3 loop timings, matched C++ arithmetic comparisons, methodology and limits |
+| [Global native numeric types](numeric-types.md) | Fixed-width integers, wrapping arithmetic, f32/f64, exact values and checked conversions |
+| [Native implementation milestones](native-evolution-plan.md) | Packed storage/bindings, calls and map performance, debugging, compatibility and cycle reclamation |
 | [ESP32-S3 firmware](firmware-guide.md) | ELF and flash image builds, reference wiring, physical GPIO/UART, ST7789 display and USB console |
 | [LVGL renderer](../platforms/lvgl/README.md) | Shared widget rendering, bounded image residency, desktop framebuffer and partial RGB565 output |
 | [Native libraries](native-libraries-guide.md) | Arduino installation, Clang signature discovery, generated wrappers, targets and ownership |
@@ -62,7 +64,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
-| [AOT native ABI v3](spec/aot-abi-v3.md) | Native scalar boundaries, bounded checkpoints, strict instruction budgets, and compatibility with the earlier native ABI |
+| [AOT native ABI v4](spec/aot-abi-v4.md) | Exact primitive scalar boundaries, extending the bounded checkpoint and strict budget contracts of v3 |
+| [UVM24 native numeric values](spec/package-v24.md) | Exact numeric constants, typed arithmetic instructions, validation and backward compatibility |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
 | [DNS and hostnames](dns-guide.md) | Bounded IPv4 lookup, TCP/TLS hostname connections, deadlines, cancellation, and TLS peer identity |

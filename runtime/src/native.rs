@@ -90,7 +90,7 @@ pub struct ExternalState {
 fn value_type(value: &Value) -> Option<Type> {
     match value {
         Value::Null => Some(Type::Void),
-        Value::Number(_) => Some(Type::Number),
+        Value::Number(_) | Value::Primitive(_) => Some(Type::Number),
         Value::Bool(_) => Some(Type::Boolean),
         Value::String(_) => Some(Type::String),
         Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_) => Some(Type::Buffer),
@@ -118,6 +118,10 @@ fn external(
             Value::Number(number) => {
                 argument.kind = 1;
                 argument.number = *number;
+            }
+            Value::Primitive(number) => {
+                argument.kind = 1;
+                argument.number = number.lossless_number()?;
             }
             Value::Bool(value) => {
                 argument.kind = 2;
@@ -484,16 +488,14 @@ pub(super) fn invoke(
             if native.display_brightness.is_none() {
                 return Err("display brightness requires a configured display".into());
             }
-            let Value::Number(percent) = arguments[0] else {
-                return Err("display brightness must be a finite number from 0 to 100".into());
-            };
-            if !percent.is_finite() || !(0.0..=100.0).contains(percent) {
+            let percent = arguments[0].number()?;
+            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
                 return Err("display brightness must be a finite number from 0 to 100".into());
             }
             if let Some(platform) = &native.platform {
-                platform.borrow_mut().display_brightness(*percent)?;
+                platform.borrow_mut().display_brightness(percent)?;
             }
-            native.display_brightness = Some(*percent);
+            native.display_brightness = Some(percent);
             return Ok(Value::Null);
         }
         Import::ResourceInfo => {
@@ -644,6 +646,29 @@ mod tests {
         invoke: echo,
         dispose: None,
     };
+    static NUMBER_ECHO: Binding = Binding {
+        name: "test.number_echo",
+        version: 1,
+        library: "number_echo",
+        parameters: &[Type::Number],
+        result: Type::Number,
+        invoke: echo,
+        dispose: None,
+    };
+    #[test]
+    fn primitive_native_number_arguments_require_lossless_representation() {
+        let small = Value::Primitive(super::super::primitives::Primitive::new(1, 255).unwrap());
+        assert_eq!(
+            external(&NUMBER_ECHO, &[&small], &mut ExternalState::default()).unwrap(),
+            Value::Number(255.)
+        );
+        let wide = Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap());
+        assert!(
+            external(&NUMBER_ECHO, &[&wide], &mut ExternalState::default())
+                .unwrap_err()
+                .contains("precision loss")
+        );
+    }
     #[test]
     fn buffers_are_borrowed_for_the_call_and_results_are_copied() {
         let input = Value::Buffer(Rc::from(&b"abc\0\xff"[..]));

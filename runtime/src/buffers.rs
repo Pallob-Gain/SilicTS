@@ -245,7 +245,9 @@ impl Registry {
                         self.view(backing.clone(), kind, offset, length)
                     }
                     _ if kind == 9 => Err("DataView requires an ArrayBuffer".into()),
-                    Value::Number(_) | Value::Null => self.owned(kind, index(args[1], 0)?, other),
+                    Value::Number(_) | Value::Primitive(_) | Value::Null => {
+                        self.owned(kind, index(args[1], 0)?, other)
+                    }
                     source => {
                         let length = element_length(source)?;
                         let result = self.owned(kind, length, other)?;

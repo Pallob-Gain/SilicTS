@@ -1,0 +1,491 @@
+// SilicTS fixed-width primitive arithmetic. Project license not yet selected.
+use super::{Result, Value};
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Primitive {
+    pub kind: u8,
+    pub bits: u64,
+}
+
+pub(super) fn width(kind: u8) -> Option<u32> {
+    match kind {
+        1 | 2 => Some(8),
+        3 | 4 => Some(16),
+        5 | 6 | 9 => Some(32),
+        7 | 8 | 10 => Some(64),
+        _ => None,
+    }
+}
+fn signed(kind: u8) -> bool {
+    matches!(kind, 2 | 4 | 6 | 8)
+}
+fn mask(kind: u8) -> u64 {
+    u64::MAX >> (64 - width(kind).unwrap())
+}
+impl Primitive {
+    pub fn new(kind: u8, bits: u64) -> Result<Self> {
+        let width = width(kind).ok_or("invalid primitive numeric kind")?;
+        if width < 64 && bits >> width != 0 {
+            return Err("noncanonical primitive numeric bits".into());
+        }
+        Ok(Self { kind, bits })
+    }
+    fn wrapped(kind: u8, bits: u64) -> Self {
+        Self {
+            kind,
+            bits: bits & mask(kind),
+        }
+    }
+    fn integer(self) -> i128 {
+        if signed(self.kind) {
+            let shift = 64 - width(self.kind).unwrap();
+            ((self.bits << shift) as i64 >> shift) as i128
+        } else {
+            self.bits as i128
+        }
+    }
+    pub fn float(self) -> f64 {
+        match self.kind {
+            9 => f32::from_bits(self.bits as u32) as f64,
+            10 => f64::from_bits(self.bits),
+            _ => self.integer() as f64,
+        }
+    }
+    pub fn lossless_number(self) -> Result<f64> {
+        let value = self.float();
+        if self.kind <= 8 && value as i128 != self.integer() {
+            return Err("primitive integer cannot cross a number boundary without precision loss; use an explicit Number conversion".into());
+        }
+        Ok(value)
+    }
+    pub fn truthy(self) -> bool {
+        if self.kind <= 8 {
+            self.bits != 0
+        } else {
+            let n = self.float();
+            n != 0.0 && !n.is_nan()
+        }
+    }
+    pub fn display(self) -> String {
+        if self.kind <= 8 {
+            return self.integer().to_string();
+        }
+        let value = self.float();
+        if value.is_nan() {
+            "NaN".into()
+        } else if value == f64::INFINITY {
+            "Infinity".into()
+        } else if value == f64::NEG_INFINITY {
+            "-Infinity".into()
+        } else if value == 0.0 {
+            "0".into()
+        } else if self.kind == 9 {
+            (value as f32).to_string()
+        } else {
+            value.to_string()
+        }
+    }
+    pub fn same_value(self, other: Self) -> bool {
+        self.kind == other.kind
+            && (self.bits == other.bits
+                || (self.kind >= 9 && self.float().is_nan() && other.float().is_nan()))
+    }
+}
+
+fn numeric(value: &Value) -> Option<Numeric> {
+    match value {
+        Value::Primitive(v) if v.kind <= 8 => Some(Numeric::Integer(v.integer())),
+        Value::Primitive(v) => Some(Numeric::Float(v.float())),
+        Value::Number(v) => Some(Numeric::Float(*v)),
+        _ => None,
+    }
+}
+enum Numeric {
+    Integer(i128),
+    Float(f64),
+}
+fn float_integer(float: f64, integer: i128) -> Option<Ordering> {
+    if float.is_nan() {
+        return None;
+    }
+    // Primitive integer magnitudes are at most 2^64. Saturating this conversion
+    // to i128 therefore preserves ordering even for enormous ordinary numbers.
+    match (float as i128).cmp(&integer) {
+        Ordering::Equal => float.fract().partial_cmp(&0.0),
+        order => Some(order),
+    }
+}
+pub(super) fn compare(left: &Value, right: &Value) -> Option<Ordering> {
+    match (numeric(left)?, numeric(right)?) {
+        (Numeric::Integer(a), Numeric::Integer(b)) => Some(a.cmp(&b)),
+        (Numeric::Float(a), Numeric::Float(b)) => a.partial_cmp(&b),
+        (Numeric::Float(a), Numeric::Integer(b)) => float_integer(a, b),
+        (Numeric::Integer(a), Numeric::Float(b)) => float_integer(b, a).map(Ordering::reverse),
+    }
+}
+pub(super) fn is_numeric(value: &Value) -> bool {
+    numeric(value).is_some()
+}
+pub(super) fn is_nan(value: &Value) -> bool {
+    matches!(numeric(value), Some(Numeric::Float(n)) if n.is_nan())
+}
+
+fn bounds(kind: u8) -> (i128, i128) {
+    let width = width(kind).unwrap();
+    if signed(kind) {
+        (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1)
+    } else {
+        (0, (1i128 << width) - 1)
+    }
+}
+fn string_integer(text: &str) -> Result<i128> {
+    let text = text.trim();
+    let (negative, text) = if let Some(t) = text.strip_prefix('-') {
+        (true, t)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let (radix, text) = if let Some(t) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+    {
+        (16, t)
+    } else if let Some(t) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+        (2, t)
+    } else if let Some(t) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+        (8, t)
+    } else {
+        (10, text)
+    };
+    // from_str_radix accepts its own sign; only the single leading sign above
+    // belongs to the public grammar. Reject nested signs before parsing.
+    if text.is_empty() || !text.chars().all(|character| character.is_digit(radix)) {
+        return Err("invalid primitive integer string".into());
+    }
+    let magnitude =
+        i128::from_str_radix(text, radix).map_err(|_| "invalid primitive integer string")?;
+    Ok(if negative { -magnitude } else { magnitude })
+}
+pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
+    width(kind).ok_or("invalid primitive numeric kind")?;
+    if let Value::Primitive(v) = value {
+        if v.kind == kind {
+            return Ok(*v);
+        }
+    }
+    if kind >= 9 {
+        let number = match value {
+            Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| "invalid primitive floating string")?,
+            Value::Number(n) => *n,
+            Value::Primitive(v) => v.float(),
+            _ => {
+                return Err(
+                    "primitive conversion requires a number, primitive or numeric string".into(),
+                )
+            }
+        };
+        return Ok(Primitive {
+            kind,
+            bits: if kind == 9 {
+                (number as f32).to_bits() as u64
+            } else {
+                number.to_bits()
+            },
+        });
+    }
+    let (min, max) = bounds(kind);
+    let integer = match value {
+        Value::String(s) => string_integer(s)?,
+        Value::Primitive(v) if v.kind <= 8 => v.integer(),
+        Value::Number(n) => checked_float_integer(*n, min, max)?,
+        Value::Primitive(v) => checked_float_integer(v.float(), min, max)?,
+        _ => {
+            return Err(
+                "primitive conversion requires a number, primitive or numeric string".into(),
+            )
+        }
+    };
+    if integer < min || integer > max {
+        return Err("primitive integer conversion is out of range".into());
+    }
+    Ok(Primitive::wrapped(kind, integer as u64))
+}
+fn checked_float_integer(number: f64, min: i128, max: i128) -> Result<i128> {
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err("primitive integer conversion requires a finite integral value".into());
+    }
+    let integer = number as i128;
+    if integer < min || integer > max {
+        return Err("primitive integer conversion is out of range".into());
+    }
+    Ok(integer)
+}
+pub(super) fn unary(op: usize) -> bool {
+    matches!(op, 0 | 6 | 15)
+}
+pub fn valid_operation(kind: u8, op: usize) -> bool {
+    width(kind).is_some() && op <= 15 && (kind <= 8 || !matches!(op, 7..=11 | 15))
+}
+pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>) -> Result<Value> {
+    if !valid_operation(kind, op) {
+        return Err("invalid primitive operation".into());
+    }
+    if op == 0 {
+        return convert(kind, left).map(Value::Primitive);
+    }
+    let Value::Primitive(left) = left else {
+        return Err("primitive operation requires a typed operand".into());
+    };
+    if left.kind != kind {
+        return Err("primitive numeric kind mismatch".into());
+    }
+    let right = if unary(op) {
+        *left
+    } else {
+        let Some(Value::Primitive(right)) = right else {
+            return Err("primitive operation requires a typed operand".into());
+        };
+        if right.kind != kind {
+            return Err("primitive numeric kind mismatch".into());
+        }
+        *right
+    };
+    if matches!(op, 12..=14) {
+        let order = compare(&Value::Primitive(*left), &Value::Primitive(right));
+        return Ok(Value::Bool(match op {
+            12 => order == Some(Ordering::Equal),
+            13 => order == Some(Ordering::Less),
+            _ => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+        }));
+    }
+    if kind >= 9 {
+        let a = left.float();
+        let b = right.float();
+        // Separate f32 expressions ensure every operation rounds at its declared
+        // precision; no fused operation or fast-math semantics are introduced.
+        let bits = if kind == 9 {
+            let a = a as f32;
+            let b = b as f32;
+            let r = match op {
+                1 => a + b,
+                2 => a - b,
+                3 => a * b,
+                4 => a / b,
+                5 => a % b,
+                6 => -a,
+                _ => unreachable!(),
+            };
+            r.to_bits() as u64
+        } else {
+            let r = match op {
+                1 => a + b,
+                2 => a - b,
+                3 => a * b,
+                4 => a / b,
+                5 => a % b,
+                6 => -a,
+                _ => unreachable!(),
+            };
+            r.to_bits()
+        };
+        return Ok(Value::Primitive(Primitive { kind, bits }));
+    }
+    let a = left.bits;
+    let b = right.bits;
+    let shift = (b & (width(kind).unwrap() as u64 - 1)) as u32;
+    let bits = match op {
+        1 => a.wrapping_add(b),
+        2 => a.wrapping_sub(b),
+        3 => a.wrapping_mul(b),
+        6 => a.wrapping_neg(),
+        7 => a & b,
+        8 => a | b,
+        9 => a ^ b,
+        10 => a.wrapping_shl(shift),
+        11 => {
+            if signed(kind) {
+                (left.integer() >> shift) as u64
+            } else {
+                a >> shift
+            }
+        }
+        15 => !a,
+        4 | 5 => {
+            if b == 0 {
+                return Err("primitive integer division by zero".into());
+            }
+            let a = left.integer();
+            let b = right.integer();
+            // i128 intermediates define narrow signed MIN/-1 without overflow.
+            if op == 4 {
+                (a / b) as u64
+            } else {
+                (a % b) as u64
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(Value::Primitive(Primitive::wrapped(kind, bits)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(kind: u8, text: &str) -> Value {
+        Value::Primitive(convert(kind, &Value::String(text.into())).unwrap())
+    }
+    fn op(kind: u8, op: usize, a: &Value, b: &Value) -> Value {
+        operation(kind, op, a, Some(b)).unwrap()
+    }
+    #[test]
+    fn exact_wide_values_and_checked_conversions() {
+        let max = n(7, "18446744073709551615");
+        assert_eq!(max.display(), "18446744073709551615");
+        assert!(max.number().is_err());
+        assert_eq!(
+            n(8, "-9223372036854775808").display(),
+            "-9223372036854775808"
+        );
+        assert!(convert(1, &Value::Number(1.5)).is_err());
+        assert!(convert(1, &Value::Number(256.)).is_err());
+        assert!(convert(7, &Value::Number(18446744073709551616.)).is_err());
+        assert!(convert(8, &Value::Number(9223372036854775808.)).is_err());
+        assert!(convert(7, &Value::Number(f64::NAN)).is_err());
+        for text in [
+            "--1",
+            "-+1",
+            "+-1",
+            "0x-1",
+            "--170141183460469231731687303715884105728",
+        ] {
+            assert!(convert(7, &Value::String(text.into())).is_err());
+        }
+        assert_eq!(
+            compare(&max, &Value::Number(18446744073709551616.)),
+            Some(Ordering::Less)
+        );
+    }
+    #[test]
+    fn widths_wrap_and_signed_division_is_defined() {
+        assert_eq!(op(1, 1, &n(1, "255"), &n(1, "1")).display(), "0");
+        assert_eq!(op(2, 1, &n(2, "127"), &n(2, "1")).display(), "-128");
+        assert_eq!(
+            op(7, 1, &n(7, "18446744073709551615"), &n(7, "1")).display(),
+            "0"
+        );
+        assert_eq!(
+            op(8, 4, &n(8, "-9223372036854775808"), &n(8, "-1")).display(),
+            "-9223372036854775808"
+        );
+        assert_eq!(
+            op(8, 5, &n(8, "-9223372036854775808"), &n(8, "-1")).display(),
+            "0"
+        );
+        assert_eq!(op(6, 4, &n(6, "-7"), &n(6, "2")).display(), "-3");
+        assert!(operation(6, 4, &n(6, "1"), Some(&n(6, "0"))).is_err());
+        assert_eq!(op(1, 10, &n(1, "1"), &n(1, "8")).display(), "1");
+    }
+    #[test]
+    fn f32_rounds_each_operation_and_keeps_signed_zero() {
+        assert_eq!(
+            op(9, 1, &n(9, "16777216"), &n(9, "1")).display(),
+            "16777216"
+        );
+        assert_eq!(
+            op(10, 1, &n(10, "16777216"), &n(10, "1")).display(),
+            "16777217"
+        );
+        let minus = convert(9, &Value::Number(-0.0)).unwrap();
+        assert_eq!(minus.bits, 0x80000000);
+        assert!(!minus.same_value(convert(9, &Value::Number(0.0)).unwrap()));
+        assert!(Primitive::new(1, 256).is_err());
+        assert!(Primitive::new(9, 1 << 32).is_err());
+        for bits in [
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+        ] {
+            assert_eq!(
+                Primitive::new(9, u64::from(bits)).unwrap().bits,
+                u64::from(bits)
+            );
+        }
+        for bits in [
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            f64::NAN.to_bits(),
+        ] {
+            assert_eq!(Primitive::new(10, bits).unwrap().bits, bits);
+        }
+    }
+    #[test]
+    fn primitive_verifier_rejects_old_versions_bad_fields_and_uninitialized_operands() {
+        use crate::tests::{function, instruction};
+        let make = |packed| {
+            function(
+                vec![
+                    instruction(0, 0, 0, 0),
+                    instruction(60, 1, 0, packed),
+                    instruction(16, 1, 0, 0),
+                ],
+                2,
+            )
+        };
+        let check = |code: &crate::Function, version| {
+            crate::verify_function_full(code, 1, 0, None, version, 0, &[], &[])
+        };
+        assert!(check(&make(5), 24).is_ok());
+        assert!(check(&make(5), 23).is_err());
+        assert!(check(&make(11), 24).is_err());
+        assert!(check(&make(5 | (16 << 8)), 24).is_err());
+        assert!(check(&make(5 | (1 << 16)), 24).is_err());
+        assert!(check(&make(9 | (7 << 8)), 24).is_err());
+        assert!(check(&make(5 | (1 << 8) | (1 << 16)), 24).is_err());
+    }
+
+    #[test]
+    fn primitive_numbers_keep_exact_keys_json_truth_and_explicit_number_conversion() {
+        let max = n(7, "18446744073709551615");
+        let next = n(7, "18446744073709551614");
+        assert_ne!(max, next);
+        assert_eq!(n(1, "1"), Value::Number(1.));
+        let mut registry = crate::values::Registry::default();
+        assert_eq!(
+            registry.operation(34, &[&max], 0).unwrap(),
+            Value::String("number".into())
+        );
+        assert_eq!(
+            registry.operation(128, &[&max], 0).unwrap(),
+            Value::String("18446744073709551615".into())
+        );
+        assert_eq!(
+            registry.operation(35, &[&max], 0).unwrap(),
+            Value::Number(18446744073709551616.)
+        );
+        assert_eq!(
+            registry.operation(32, &[&n(7, "0")], 0).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            registry.operation(32, &[&max], 0).unwrap(),
+            Value::Bool(true)
+        );
+        let map = registry.operation(160, &[], 0).unwrap();
+        registry
+            .operation(162, &[&map, &max, &Value::String("max".into())], 0)
+            .unwrap();
+        registry
+            .operation(162, &[&map, &next, &Value::String("next".into())], 0)
+            .unwrap();
+        assert_eq!(
+            registry.operation(161, &[&map, &max], 0).unwrap(),
+            Value::String("max".into())
+        );
+        assert_eq!(
+            registry.operation(161, &[&map, &next], 0).unwrap(),
+            Value::String("next".into())
+        );
+    }
+}

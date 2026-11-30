@@ -327,6 +327,9 @@ pub(super) fn validate_tree(widgets: &mut [Widget]) -> Result<()> {
 
 impl Control {
     pub fn value(&self, kind: u8, value: &Value) -> Result<Data> {
+        if let Value::Primitive(value) = value {
+            return self.value(kind, &Value::Number(value.lossless_number()?));
+        }
         match (kind, value) {
             (6, Value::String(text))
                 if !text.contains('\0')
@@ -361,12 +364,20 @@ impl Control {
                     items
                         .iter()
                         .map(|item| match item {
-                            Some(Value::Number(value)) if value.is_finite() => Ok(*value),
+                            Some(value) if super::primitives::is_numeric(value) => {
+                                let value = value.number()?;
+                                if value.is_finite() {
+                                    Ok(value)
+                                } else {
+                                    Err("Chart points must be finite numbers".into())
+                                }
+                            }
                             _ => Err("Chart points must be finite numbers".into()),
                         })
                         .collect()
                 };
-                if matches!(series.items.first(), Some(Some(Value::Number(_)))) {
+                if matches!(series.items.first(), Some(Some(value)) if super::primitives::is_numeric(value))
+                {
                     if self.count != 1 {
                         return Err("Chart data series count does not match configuration".into());
                     }

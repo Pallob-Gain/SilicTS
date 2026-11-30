@@ -52,7 +52,7 @@ fn exported_constants_preserve_numeric_bits_and_own_strings() {
         Value::String("literal".into()),
     ];
     let mut ir = package.aot_ir();
-    assert_eq!(ir.abi_version, 3);
+    assert_eq!(ir.abi_version, 4);
     assert!(matches!(ir.constants[0], Constant::Undefined));
     assert!(matches!(ir.constants[1], Constant::Null));
     assert!(matches!(ir.constants[2], Constant::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));
@@ -60,6 +60,74 @@ fn exported_constants_preserve_numeric_bits_and_own_strings() {
     assert!(matches!(ir.constants[4], Constant::Bool(true)));
     ir.constants[5] = Constant::String("edited snapshot".into());
     assert_eq!(package.constants[5], Value::String("literal".into()));
+}
+
+#[test]
+fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
+    let wide = primitives::Primitive::new(7, u64::MAX).unwrap();
+    with_machine(
+        vec![
+            Some(Value::Primitive(wide)),
+            Some(Value::String("old".into())),
+        ],
+        0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 42;
+            assert_eq!(uvm_aot_try_get_primitive(ctx, 0, 7, &mut bits), 1);
+            assert_eq!(bits, u64::MAX);
+            assert_eq!(uvm_aot_try_get_primitive(ctx, 0, 8, &mut bits), 0);
+            assert_eq!(bits, u64::MAX);
+            assert!(machine.error.is_none());
+            assert_eq!(uvm_aot_set_primitive(ctx, 1, 7, bits), OK);
+            assert_eq!(machine.register_strings, 0);
+            assert!(
+                matches!(machine.registers[1],Some(Value::Primitive(value)) if value.kind==7 && value.bits==u64::MAX)
+            );
+            assert_eq!(machine.metrics.instructions, 0);
+            assert_eq!(uvm_aot_set_primitive(ctx, 1, 1, 256), TRAP);
+        },
+    );
+    let mut package = crate::tests::fixture();
+    package.constants.push(Value::Primitive(wide));
+    assert!(matches!(
+        package.aot_ir().constants.last(),
+        Some(Constant::Primitive {
+            kind: 7,
+            bits: u64::MAX
+        })
+    ));
+    let before = package.aot_ir().fingerprint;
+    package
+        .constants
+        .last_mut()
+        .map(|value| *value = Value::Primitive(primitives::Primitive::new(8, u64::MAX).unwrap()));
+    assert_ne!(
+        package.aot_ir().fingerprint,
+        before,
+        "kind participates in executable identity"
+    );
+}
+
+#[test]
+fn primitive_instruction_dispatch_runs_conversions_and_wrapping_arithmetic() {
+    with_machine(vec![Some(Value::Number(255.)), None, None], 0, |machine| {
+        assert_eq!(machine.perform::<60>(1, 0, 1), OK);
+        assert!(
+            matches!(machine.registers[1],Some(Value::Primitive(value)) if value.kind==1 && value.bits==255)
+        );
+        assert_eq!(
+            machine.set_scalar(
+                0,
+                Value::Primitive(primitives::Primitive::new(1, 1).unwrap())
+            ),
+            OK
+        );
+        assert_eq!(machine.perform::<60>(2, 1, 1 | (1 << 8)), OK);
+        assert!(
+            matches!(machine.registers[2],Some(Value::Primitive(value)) if value.kind==1 && value.bits==0)
+        );
+    });
 }
 
 #[test]

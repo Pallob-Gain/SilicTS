@@ -24,8 +24,9 @@ precision has 24 significant binary bits, compared with binary64's 53. Such a
 conversion can alter rounding, accumulated error and branch decisions. ESP32-S3
 has hardware single-precision support, while double-precision arithmetic uses
 software, as described in the [ESP-IDF speed guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32s3/api-guides/performance/speed.html).
-Explicit native numeric types, including `f32`, remain a separate pending feature;
-ordinary TypeScript aliases would not implement their arithmetic or ABI semantics.
+Explicit [native numeric types](numeric-types.md), including `f32`, were added
+after these measurements. They have distinct arithmetic and ABI representations;
+the historical results below measure ordinary `number`, not those newer types.
 
 ## Unchanged loop example
 

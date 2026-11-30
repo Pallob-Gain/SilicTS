@@ -125,6 +125,7 @@ pub(super) fn truthy(value: &Value) -> bool {
         Value::Undefined | Value::Null => false,
         Value::Bool(v) => *v,
         Value::Number(v) => *v != 0.0 && !v.is_nan(),
+        Value::Primitive(v) => v.truthy(),
         Value::String(v) => !v.is_empty(),
         _ => true,
     }
@@ -139,6 +140,7 @@ fn string(value: &Value) -> Result<&str> {
 fn number(value: &Value) -> Result<f64> {
     Ok(match value {
         Value::Number(v) => *v,
+        Value::Primitive(v) => v.lossless_number()?,
         Value::Undefined => f64::NAN,
         Value::Null => 0.0,
         Value::Bool(v) => f64::from(*v),
@@ -201,7 +203,7 @@ fn uint32(value: &Value) -> Result<u32> {
 fn key(value: &Value) -> Result<String> {
     match value {
         Value::String(v) => Ok(v.clone()),
-        Value::Number(_) => Ok(value.display()),
+        Value::Number(_) | Value::Primitive(_) => Ok(value.display()),
         _ => Err("property keys require strings or numbers".into()),
     }
 }
@@ -819,6 +821,7 @@ impl Registry {
                 Value::Undefined
                     | Value::Null
                     | Value::Number(_)
+                    | Value::Primitive(_)
                     | Value::String(_)
                     | Value::Bool(_)
             )),
@@ -873,7 +876,7 @@ impl Registry {
                 match args[0] {
                     Value::Undefined => "undefined",
                     Value::Bool(_) => "boolean",
-                    Value::Number(_) => "number",
+                    Value::Number(_) | Value::Primitive(_) => "number",
                     Value::String(_) => "string",
                     Value::Callable(_) => "function",
                     Value::Object(o) if o.borrow().constructor.is_some() => "function",
@@ -881,7 +884,10 @@ impl Registry {
                 }
                 .into(),
             ),
-            35 => Value::Number(number(args[0])?),
+            35 => Value::Number(match args[0] {
+                Value::Primitive(v) => v.float(),
+                value => number(value)?,
+            }),
             36 => Value::String(to_string(args[0], 0)?),
             37..=43 => {
                 let a = uint32(args[0])?;
@@ -1265,12 +1271,14 @@ impl Registry {
 }
 fn math(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 112 {
-        return Ok(Value::Bool(
-            matches!(args[0],Value::Number(v)if v.is_finite()),
-        ));
+        return Ok(Value::Bool(match args[0] {
+            Value::Number(v) => v.is_finite(),
+            Value::Primitive(v) => v.kind <= 8 || v.float().is_finite(),
+            _ => false,
+        }));
     }
     if op == 113 {
-        return Ok(Value::Bool(matches!(args[0],Value::Number(v)if v.is_nan())));
+        return Ok(Value::Bool(super::primitives::is_nan(args[0])));
     }
     if op == 114 {
         return Ok(Value::Number(parse_int(
@@ -1438,6 +1446,13 @@ fn json_value(
         Value::Number(v) => {
             if v.is_finite() {
                 out.push_str(&value.display());
+            } else {
+                out.push_str("null");
+            }
+        }
+        Value::Primitive(v) => {
+            if v.kind <= 8 || v.float().is_finite() {
+                out.push_str(&v.display());
             } else {
                 out.push_str("null");
             }

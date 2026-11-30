@@ -7,7 +7,7 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
@@ -62,6 +62,7 @@ pub enum Constant {
     Undefined,
     Null,
     Number(f64),
+    Primitive { kind: u8, bits: u64 },
     Bool(bool),
     String(String),
 }
@@ -129,6 +130,10 @@ impl Package {
                     super::Value::Undefined => Constant::Undefined,
                     super::Value::Null => Constant::Null,
                     super::Value::Number(value) => Constant::Number(*value),
+                    super::Value::Primitive(value) => Constant::Primitive {
+                        kind: value.kind,
+                        bits: value.bits,
+                    },
                     super::Value::Bool(value) => Constant::Bool(*value),
                     super::Value::String(value) => Constant::String(value.clone()),
                     _ => unreachable!("verified package literals are scalar values"),
@@ -198,6 +203,11 @@ fn fingerprint(package: &Package) -> u64 {
                 super::Value::Number(number) => {
                     self.number(1);
                     self.bytes(&number.to_bits().to_le_bytes());
+                }
+                super::Value::Primitive(value) => {
+                    self.number(5);
+                    self.number(value.kind as usize);
+                    self.bytes(&value.bits.to_le_bytes());
                 }
                 super::Value::Bool(value) => {
                     self.number(2);
@@ -393,6 +403,48 @@ pub unsafe extern "C" fn uvm_aot_set_number(ctx: *mut Context, register: u32, va
     machine(ctx).set_scalar(register as usize, super::Value::Number(value))
 }
 
+/// Read exact fixed-width bits without trapping or coercing a different kind.
+/// # Safety
+/// `out` must be writable aligned u64 storage, separate from the context.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_get_primitive(
+    ctx: *mut Context,
+    register: u32,
+    kind: u32,
+    out: *mut u64,
+) -> i32 {
+    if kind > 255 {
+        return 0;
+    }
+    match machine(ctx).try_primitive(register as usize, kind as u8) {
+        Some(bits) => {
+            out.write(bits);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Store canonical fixed-width bits in an opaque managed register.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_set_primitive(
+    ctx: *mut Context,
+    register: u32,
+    kind: u32,
+    bits: u64,
+) -> i32 {
+    let machine = machine(ctx);
+    if kind > 255 {
+        return machine.scalar_trap("invalid primitive numeric kind".into());
+    }
+    match super::primitives::Primitive::new(kind as u8, bits) {
+        Ok(value) => machine.set_scalar(register as usize, super::Value::Primitive(value)),
+        Err(error) => machine.scalar_trap(error),
+    }
+}
+
 /// Read a managed Boolean: 0=false, 1=true, 2=trap.
 /// # Safety
 /// See the module's native execution contract.
@@ -499,6 +551,7 @@ operation!(uvm_aot_gpio_read, 20);
 operation!(uvm_aot_serial_read, 21);
 operation!(uvm_aot_serial_write, 22);
 operation!(uvm_aot_new_error, 23);
+operation!(uvm_aot_primitive_op, 60);
 operation!(uvm_aot_error_message, 24);
 operation!(uvm_aot_error_name, 25);
 operation!(uvm_aot_is_error, 26);

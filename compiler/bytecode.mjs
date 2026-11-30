@@ -12,7 +12,7 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	SET_TIMER: 46, CLEAR_TIMER: 47, DATE_NOW: 48, MONOTONIC_US: 49,
 	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54,
 	VALUE_OP: 55, INVOKE_ARRAY: 56, INVOKE_METHOD: 57, INVOKE_METHOD_ARRAY: 58,
-	PROMISE_OP: 59 });
+	PROMISE_OP: 59, PRIMITIVE: 60 });
 
 export function crc32(bytes) {
 	let crc = 0xffffffff;
@@ -28,6 +28,7 @@ class Writer {
 	u8(value) { const bytes = Buffer.alloc(1); bytes.writeUInt8(value); this.parts.push(bytes); }
 	u16(value) { const bytes = Buffer.alloc(2); bytes.writeUInt16LE(value); this.parts.push(bytes); }
 	u32(value) { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); this.parts.push(bytes); }
+	u64(value) { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); this.parts.push(bytes); }
 	f64(value) { const bytes = Buffer.alloc(8); bytes.writeDoubleLE(value); this.parts.push(bytes); }
 	string(value) {
 		const bytes = Buffer.from(value, 'utf8');
@@ -41,7 +42,11 @@ export function encodePackage(program) {
 	const writer = new Writer();
 	writer.u16(program.constants.length);
 	for (const constant of program.constants) {
-		if (constant === null) writer.u8(0);
+		if (constant && typeof constant === 'object' && Number.isInteger(constant.primitive) && typeof constant.bits === 'string') {
+			if ((program.minimumVersion ?? 1) < 24) throw new Error('Native primitive constants require UVM24');
+			writer.u8(5); writer.u8(constant.primitive); writer.u64(constant.bits);
+		}
+		else if (constant === null) writer.u8(0);
 		else if (constant === undefined) {
 			if ((program.minimumVersion ?? 1) < 13) throw new Error('Undefined constants require UVM13');
 			writer.u8(4);
@@ -249,7 +254,7 @@ export function encodePackage(program) {
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

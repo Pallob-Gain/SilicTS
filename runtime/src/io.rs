@@ -307,7 +307,7 @@ pub(super) fn invoke(
             let borrowed;
             let bytes = match args[1] {
                 Value::String(value) => value.as_bytes(),
-                Value::Number(_) => {
+                Value::Number(_) | Value::Primitive(_) => {
                     byte = [integer(args[1], 0, 255, "UART byte")? as u8];
                     &byte
                 }

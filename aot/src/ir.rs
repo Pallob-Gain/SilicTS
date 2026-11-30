@@ -170,7 +170,7 @@ impl Program {
                             arguments: c,
                         }
                     }
-                    0..=59 => Operation::Value { opcode, a, b, c },
+                    0..=60 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -230,6 +230,13 @@ impl Program {
         if self.functions.len() > 4096 {
             return Err("AOT program exceeds 4096 functions".into());
         }
+        for constant in &self.constants {
+            if let aot::Constant::Primitive { kind, bits } = constant {
+                if !crate::primitive::valid_constant(*kind, *bits) {
+                    return Err("invalid AOT primitive constant".into());
+                }
+            }
+        }
         let mut instructions = 0;
         let mut names = 0;
         for function in &self.functions {
@@ -281,7 +288,7 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=59) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=60) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
@@ -378,6 +385,23 @@ impl Program {
                                 return Err(
                                     "invalid AOT Promise operation or argument count".into()
                                 );
+                            }
+                        }
+                        if opcode == 60 {
+                            register(b)?;
+                            let (kind, operation, right) = crate::primitive::decode(c);
+                            if !(1..=10).contains(&kind)
+                                || operation > 15
+                                || (kind >= 9 && matches!(operation, 7..=11 | 15))
+                            {
+                                return Err("invalid AOT primitive operation".into());
+                            }
+                            if crate::primitive::unary(operation) {
+                                if right != 0 {
+                                    return Err("invalid AOT primitive unary operand".into());
+                                }
+                            } else {
+                                register(right)?;
                             }
                         }
                     }

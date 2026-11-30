@@ -92,6 +92,7 @@ enum Data {
     Undefined,
     Null,
     Number(f64),
+    Primitive(super::primitives::Primitive),
     Bool(bool),
     String(String),
     Buffer(Vec<u8>),
@@ -112,6 +113,7 @@ impl Data {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Number(v) => Self::Number(*v),
+            Value::Primitive(v) => Self::Primitive(*v),
             Value::Bool(v) => Self::Bool(*v),
             Value::String(v) => Self::String(v.clone()),
             Value::Buffer(v) => Self::Buffer(v.to_vec()),
@@ -130,6 +132,7 @@ impl Data {
             Self::Undefined => Value::Undefined,
             Self::Null => Value::Null,
             Self::Number(v) => Value::Number(*v),
+            Self::Primitive(v) => Value::Primitive(*v),
             Self::Bool(v) => Value::Bool(*v),
             Self::String(v) => Value::String(v.clone()),
             Self::Buffer(v) | Self::ByteView(v, _) => Value::Buffer(Rc::from(v.clone())),
@@ -1459,6 +1462,16 @@ impl NativeState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_thread_data_keeps_primitive_kind_and_all_integer_bits() {
+        for (kind, bits) in [(7, u64::MAX), (8, 1u64 << 63), (9, 0x80000000)] {
+            let value =
+                Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+            let copied = Data::from_value(&value).unwrap().value();
+            assert!(matches!(copied,Value::Primitive(p) if p.kind==kind && p.bits==bits));
+        }
+    }
+
     fn owner(group: Arc<Group>, id: u64) -> NativeState {
         let mut native = NativeState::default();
         native.threading.group = Some(group);
@@ -1475,18 +1488,35 @@ mod tests {
         *group.fatal.lock().unwrap() = Some("worker failed before native entry".into());
         group.has_fatal.store(true, Ordering::Release);
         let mut native = owner(group, 0);
-        let functions = [crate::tests::function(vec![crate::tests::instruction(16, 0, 0, 0)], 1)];
+        let functions = [crate::tests::function(
+            vec![crate::tests::instruction(16, 0, 0, 0)],
+            1,
+        )];
         // The fatal checkpoint precedes the one original instruction, so this
         // test's native entry exits before either managed or native side effects.
         let compiled = unsafe { crate::aot::CompiledProgram::new(0, vec![checked_entry]) };
         let mut metrics = crate::Metrics::default();
         let failure = crate::execution::execute_arguments(
-            &functions, 0, &[], &[], &[], &mut [], &mut [], 0,
-            &mut metrics, &mut 0, &mut native, &crate::Assets::default(), Some(&compiled),
-        ).unwrap_err();
+            &functions,
+            0,
+            &[],
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+            0,
+            &mut metrics,
+            &mut 0,
+            &mut native,
+            &crate::Assets::default(),
+            Some(&compiled),
+        )
+        .unwrap_err();
         assert_eq!(failure.pc, 0);
         assert_eq!(metrics.instructions, 0);
-        assert!(matches!(failure.error, crate::ExecutionError::Trap(message) if message == "worker failed before native entry"));
+        assert!(
+            matches!(failure.error, crate::ExecutionError::Trap(message) if message == "worker failed before native entry")
+        );
     }
     fn handle(value: &Value) -> Arc<Handle> {
         match value {

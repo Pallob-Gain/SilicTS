@@ -16,6 +16,8 @@ declare module '@uvm/ui' {
 	export function state(value: string): State<string>;
 	export function state(value: boolean): State<boolean>;
 	export function state(value: null): State<null>;
+	/** Use an explicit native type, for example state<u32>(0), to retain its width. */
+	export function state<T extends number>(value: T): State<T>;
 	export interface Style {
 		flex?: number;
 		flexDirection?: 'row' | 'column';

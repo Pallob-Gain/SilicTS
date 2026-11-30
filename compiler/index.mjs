@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
+import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -131,6 +132,7 @@ class Compiler {
 	apiSymbols = new Map();
 	constructor(sourceFile, checker, program) {
 		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
+		this.primitiveLanguage = new PrimitiveLanguage(this);
 		const consoleSource = program.getSourceFile(path.join(sdkDirectory, 'console.d.ts'));
 		const consoleDeclaration = consoleSource?.statements.filter(ts.isVariableStatement)
 			.flatMap(statement => [...statement.declarationList.declarations])
@@ -246,7 +248,7 @@ class Compiler {
 	}
 	constant(value, node = this.sourceFile) {
 		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
-		if (value !== null && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
+		if (value !== null && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string' && !value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
 		if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
@@ -322,13 +324,13 @@ class Compiler {
 			const api = init && ts.isCallExpression(init) ? this.api(init.expression) : undefined;
 			if (!ts.isIdentifier(declaration.name) || !init || !ts.isCallExpression(init) ||
 				!api || api.name !== 'state' || !['@uvm/core', '@uvm/ui'].includes(api.module) ||
-				init.arguments.length !== 1 || init.typeArguments?.length)
+				init.arguments.length !== 1 || (init.typeArguments?.length ?? 0) > 1)
 				this.fail(declaration, 'Component declarations must be const name = state(scalarLiteral)');
 			const name = declaration.name.text;
 			if (this.states.length >= 1024) this.fail(declaration, 'At most 1024 states are supported');
 			this.stateIds.set(name, this.states.length);
 			this.stateSymbols.set(this.checker.getSymbolAtLocation(declaration.name), this.states.length);
-			this.states.push({ name: this.constant(name), initial: this.constant(this.literal(init.arguments[0]), init) });
+			this.states.push({ name: this.constant(name), initial: this.constant(this.primitiveLanguage.stateValue(init), init) });
 		}
 	}
 	widget(node, parent) {
@@ -572,6 +574,7 @@ class BootstrapCompiler extends Compiler {
 			this.fail(this.sourceFile, 'A created touch controller must be used by createDisplay({ ..., touch })');
 		for (let next = 0; next < this.callableQueue.length; next++) {
 			const { declaration, fn, captures = new Map(), compile } = this.callableQueue[next];
+			this.primitiveLanguage.functionReturn(fn, declaration);
 			if (compile) { compile(fn); continue; }
 			if (this.components.declarations.has(declaration)) this.fail(declaration, 'Rendered components cannot be called as runtime functions');
 			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, { register: fn.register(declaration), cell: true, mutable: local.mutable });
@@ -593,7 +596,10 @@ class BootstrapCompiler extends Compiler {
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
 			this.assertValueType(type, declaration, true);
 			if (ts.isBlock(declaration.body)) fn.block(declaration.body);
-			else fn.returnValue(fn.expression(declaration.body));
+			else {
+				if (fn.primitiveNumberReturn && this.primitiveLanguage.kind(declaration.body)) this.fail(declaration.body, 'Use Number(value) explicitly when returning an ordinary number');
+				fn.returnValue(fn.expression(declaration.body, fn.primitiveReturnKind));
+			}
 			fn.finish();
 		}
 		this.validateCallEffects();
@@ -612,7 +618,7 @@ class BootstrapCompiler extends Compiler {
 	makeFunction(name) { return new FunctionCompiler(this, name, false); }
 	assertValueType(type, node, allowVoid = false) {
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
-		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
+		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
 			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
 			this.fail(node, 'Runtime function values require scalars, Error, binary buffers/views, opaque SDK handles or unknown catch values');
 	}
@@ -685,7 +691,7 @@ class BootstrapCompiler extends Compiler {
 			} else if (this.isApiCall(init, '@uvm/core', 'state') || this.isApiCall(init, '@uvm/ui', 'state')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if ((statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
+			} else if (!this.primitiveLanguage.kind(declaration.name) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -734,7 +740,7 @@ class BootstrapCompiler extends Compiler {
 		const flags = { number: ts.TypeFlags.NumberLike, string: ts.TypeFlags.StringLike, boolean: ts.TypeFlags.BooleanLike, null: ts.TypeFlags.Null };
 		const alternatives = Array.isArray(allowed) ? allowed : [allowed];
 		return (type.isUnion() ? type.types : [type]).every(item => alternatives.some(kind =>
-			(flags[kind] && (item.flags & flags[kind])) || (kind === 'SerialBuffer' && this.isSerialBufferType(item)) || (kind === 'buffer' && this.bufferLanguage.isBinary(item))));
+			(flags[kind] && (item.flags & flags[kind])) || (kind === 'number' && this.primitiveLanguage.typeKind(item)) || (kind === 'SerialBuffer' && this.isSerialBufferType(item)) || (kind === 'buffer' && this.bufferLanguage.isBinary(item))));
 	}
 	registerStaticCallback(node) {
 		node = unwrap(node);
@@ -1185,7 +1191,7 @@ class FunctionCompiler {
 		const type = this.compiler.checker.getTypeAtLocation(node);
 		const flag = kind === 'boolean' ? ts.TypeFlags.BooleanLike : kind === 'string' ? ts.TypeFlags.StringLike : ts.TypeFlags.NumberLike;
 		const types = type.isUnion() ? type.types : [type];
-		if (!types.every(item => item.flags & flag)) this.fail(node, `This operation requires a ${kind}; implicit coercion is unsupported`);
+		if (!types.every(item => (item.flags & flag) || (kind === 'number' && this.compiler.primitiveLanguage.typeKind(item)))) this.fail(node, `This operation requires a ${kind}; implicit coercion is unsupported`);
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);
@@ -1236,6 +1242,7 @@ class FunctionCompiler {
 	}
 	writeTarget(node, value) {
 		if (this.pure) this.fail(node, 'Reactive bindings cannot modify state or local variables');
+		value = this.compiler.primitiveLanguage.boundary(this, node, value);
 		const stateId = this.stateId(node);
 		if (stateId !== undefined) { this.emit(OP.STORE_STATE, value, stateId); return; }
 		const reference=this.compiler.classes?.reference?.(this,node)??this.compiler.libraryLanguage?.reference(this,node);
@@ -1246,7 +1253,12 @@ class FunctionCompiler {
 		}
 		this.fail(node, 'Assignment requires a mutable local variable or state.value');
 	}
-	expression(node) {
+	expression(node, primitiveKind = 0, skipPrimitive = false) {
+		if (!skipPrimitive) {
+			if (ts.isCallExpression(node)) this.compiler.primitiveLanguage.checkCall(node);
+			const primitive = this.compiler.primitiveLanguage.expression(this, node, primitiveKind);
+			if (primitive !== undefined) return primitive;
+		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
 		node = unwrap(node);
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
@@ -1390,7 +1402,9 @@ class FunctionCompiler {
 			const register = this.register(declaration); this.emit(OP.CELL, register, 65535);
 			this.bind(declaration.name, { register, cell: true, mutable: !constant });
 		}
-		const value = this.expression(declaration.initializer), local = this.local(declaration.name);
+		this.compiler.primitiveLanguage.checkNumberBoundary(declaration.name, declaration.initializer);
+		const kind = this.compiler.primitiveLanguage.kind(declaration.name);
+		const value = this.expression(declaration.initializer, kind), local = this.local(declaration.name);
 		if (local?.cell) { this.emit(OP.CELL_SET, local.register, value); return; }
 		const register = this.register(declaration); this.emit(OP.MOVE, register, value);
 		this.bind(declaration.name, { register, mutable: !constant });
@@ -1483,6 +1497,7 @@ class FunctionCompiler {
 		this.patch(done);
 	}
 	returnValue(value) {
+		value = this.compiler.primitiveLanguage.convert(this, value, this.primitiveReturnKind, this.primitiveReturnNode ?? this.compiler.sourceFile);
 		const frame = this.finalizers.at(-1);
 		if (!frame) { this.emit(OP.RETURN, value); return; }
 		// Snapshot the value before cleanup can modify locals or state.
@@ -1546,7 +1561,10 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isExpressionStatement(node)) { this.discardExpression(node.expression); return; }
-		if (ts.isReturnStatement(node)) { this.returnValue(node.expression ? this.expression(node.expression) : this.implicitReturnValue(node)); return; }
+		if (ts.isReturnStatement(node)) {
+			if (node.expression && this.primitiveNumberReturn && this.compiler.primitiveLanguage.kind(node.expression)) this.fail(node.expression, 'Use Number(value) explicitly when returning an ordinary number');
+			this.returnValue(node.expression ? this.expression(node.expression, this.primitiveReturnKind) : this.implicitReturnValue(node)); return;
+		}
 		if (ts.isEmptyStatement(node)) return;
 		if (ts.isVariableStatement(node)) {
 			this.variables(node.declarationList);

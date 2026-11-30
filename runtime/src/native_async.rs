@@ -334,6 +334,10 @@ fn arguments(
     for (value, expected) in values.iter().zip(types) {
         let (kind, length) = match value {
             Value::Number(_) => (Type::Number, 0),
+            Value::Primitive(v) => {
+                v.lossless_number()?;
+                (Type::Number, 0)
+            }
             Value::Bool(_) => (Type::Boolean, 0),
             Value::String(v) => (Type::String, v.len()),
             Value::Buffer(v) => (Type::Buffer, v.len()),
@@ -357,6 +361,7 @@ fn arguments(
     for value in values {
         owned.push(match value {
             Value::Number(v) => OwnedValue::Number(*v),
+            Value::Primitive(v) => OwnedValue::Number(v.lossless_number()?),
             Value::Bool(v) => OwnedValue::Boolean(*v),
             Value::String(v) => OwnedValue::String(v.clone()),
             Value::NativeHandle(v) => OwnedValue::Handle(v.token),
@@ -364,6 +369,20 @@ fn arguments(
         });
     }
     Ok((owned, total))
+}
+
+#[cfg(test)]
+#[test]
+fn primitive_async_arguments_check_precision_before_copying() {
+    let small = Value::Primitive(super::primitives::Primitive::new(5, u32::MAX as u64).unwrap());
+    assert_eq!(
+        arguments(&[&small], &[Type::Number], 1).unwrap().0,
+        vec![OwnedValue::Number(u32::MAX as f64)]
+    );
+    let wide = Value::Primitive(super::primitives::Primitive::new(7, u64::MAX).unwrap());
+    assert!(arguments(&[&wide], &[Type::Number], 1)
+        .unwrap_err()
+        .contains("precision loss"));
 }
 
 pub(super) fn start(

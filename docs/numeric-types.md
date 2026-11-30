@@ -1,0 +1,111 @@
+# Global native numeric types
+
+SilicTS supplies global numeric types and conversion functions. No imports are
+required. These are compiler-supported types with runtime representations;
+ordinary TypeScript tooling alone does not implement their execution semantics.
+
+```ts
+let count: u32 = 0;
+let gain: f32 = 0.5;
+const sequence: u64 = u64('9007199254740993');
+```
+
+| Types | Representation |
+| --- | --- |
+| `u8`, `u16`, `u32`, `u64` | Unsigned integers of the stated width |
+| `i8`, `i16`, `i32`, `i64` | Signed two's-complement integers of the stated width |
+| `f32` | IEEE 754 binary32; arithmetic rounds after each operation |
+| `f64` | IEEE 754 binary64 |
+| `usize`, `isize` | Target-sized unsigned/signed integers: 32 bits on ESP32-S3, 64 bits for the desktop target |
+
+The interpreter uses the **compiled target's** width for `usize` and `isize`, even
+when the simulator runs on a different machine. Ordinary `number` retains its
+existing binary64 semantics and automatic safe integer optimization.
+
+## Arithmetic and conversions
+
+Integer addition, subtraction, multiplication, negation and increment/decrement
+wrap within the selected width. There is no signed-overflow undefined behavior.
+For example, incrementing `u8(255)` produces zero, while incrementing `i8(127)`
+produces -128. Integer division truncates toward zero. Division or remainder by
+zero is a fatal runtime error. Signed minimum divided by -1 wraps to the signed
+minimum; its remainder is zero.
+
+Integer bitwise operations retain the selected width. Shift counts are masked
+by width minus one; signed `>>` extends the sign bit and unsigned `>>` inserts
+zeros. Primitive `>>>` and exponentiation are currently rejected rather than
+silently applying ordinary JavaScript's 32-bit or double-precision rules.
+
+Assignments to typed destinations, typed function parameters/results and explicit
+integer conversions are checked for integral, finite, in-range input. Conversion
+does not wrap an out-of-range value: `u8(300)` is invalid. Use matching primitive
+types for arithmetic; explicit constructors convert between different widths.
+
+```ts
+let byte: u8 = 255;
+byte++;                         // 0: arithmetic wraps
+const wide: u64 = u64(byte);     // checked conversion
+const exact: u64 = u64('18446744073709551615');
+```
+
+Use decimal strings for exact large 64-bit constants, especially when the text
+also passes through ordinary JavaScript tooling. Integer literals directly in a
+native typed context are parsed from their source text without first rounding
+through `number`. A value already calculated as an ordinary `number` cannot
+recover precision that it has lost.
+
+Floating-point conversions use IEEE rounding. `f32` can produce infinity when a
+finite input exceeds its range; NaN and signed zero are preserved. `f64` and
+ordinary `number` are not silently narrowed to `f32`.
+Native floating operations explicitly preserve separate rounding; the target
+optimizer must not silently fuse a multiply and addition into one rounding step.
+
+`Number(value)` explicitly converts back to ordinary double precision and may
+round a large 64-bit integer. Source declarations that explicitly require ordinary
+`number` require this conversion. A type assertion such as `value as u32` does
+not perform a conversion and cannot grant a numeric representation.
+
+## Values across calls and storage
+
+Native numeric values retain their kind and exact bits in supported variables,
+arrays, object/class fields, captured locals, Promise continuations and explicit
+thread transfers. `Shared<T>`, signals, queues and joins copy the scalar bits;
+they do not convert exact wide integers through floating point.
+
+For UI state, use an explicit type argument, such as `state<u32>(0)`, so the
+state's width is retained. Existing `state(0)` continues to use ordinary `number`.
+
+Existing SDK/native APIs whose contract accepts `number` allow native numeric
+values only when the conversion is lossless. The existing external-library ABI
+v1 still represents its numeric arguments as binary64; an exact wide-integer
+binding requires a dedicated width-preserving ABI rather than a cast to double.
+
+JSON output writes exact integer decimal tokens, but JSON input still creates
+ordinary `number` values. JSON therefore does not round-trip the native type or
+all 64-bit integers. Use a string field for wide identifiers shared with ordinary
+JavaScript consumers.
+
+## Compilation and example
+
+Programs using native numeric values select [UVM24](spec/package-v24.md).
+The simulator executes typed instructions; LLVM emits native integer and floating
+operations where verified, with checked runtime boundaries for conversions and
+dynamic values. Unsupported or unsafe native specialization uses the checked
+implementation. Existing budgets, watchdog/cancellation checks and async semantics
+remain active. New native builds use [AOT ABI v4](spec/aot-abi-v4.md).
+
+See [the primitive example](../examples/primitives/README.md) for build, simulation
+and ESP32-S3 upload commands. Fixed-width scalar types do not by themselves turn
+ordinary arrays or class instances into packed C memory layouts.
+
+## Validation
+
+The conformance tests compare interpreted execution with actual LLVM builds at
+O0 and O2, including exact values across functions, classes, async and threads.
+On the Hosyond ESP32-S3 at COM46, all integer widths wrapped correctly, adding
+two to `9007199254740993` returned exactly `9007199254740995`, and f32/f64 precision
+differed as specified. Separate device checks preserved subnormal addition,
+normal-to-subnormal multiplication, signed zero and separate multiply/add
+rounding. Generated Xtensa code uses hardware `add.s`/`mul.s` for these native
+operations. These checks establish those cases, not a general C++ performance
+equivalence claim.

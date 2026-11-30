@@ -2,6 +2,7 @@
 // The native representation is private to generated code. Managed values cross
 // the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
 use crate::ir::{Function, Operation, Program};
+use crate::primitive;
 use crate::{check_status, operation_name, throw_status};
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -18,6 +19,7 @@ enum Kind {
     Number,
     UInt32,
     Bool,
+    Primitive(u8),
     Dynamic,
 }
 
@@ -32,7 +34,10 @@ impl Kind {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Self::Number | Self::UInt32 | Self::Bool)
+        matches!(
+            self,
+            Self::Number | Self::UInt32 | Self::Bool | Self::Primitive(_)
+        )
     }
     fn numeric(self) -> bool {
         matches!(self, Self::Number | Self::UInt32)
@@ -42,6 +47,7 @@ impl Kind {
             Self::Number => "double",
             Self::UInt32 => "i32",
             Self::Bool => "i1",
+            Self::Primitive(kind) => primitive::llvm(kind),
             _ => unreachable!(),
         }
     }
@@ -73,6 +79,7 @@ fn constant_kind(constant: Option<&Constant>) -> Kind {
     match constant {
         Some(Constant::Number(_)) => Kind::Number,
         Some(Constant::Bool(_)) => Kind::Bool,
+        Some(Constant::Primitive { kind, .. }) => Kind::Primitive(*kind),
         _ => Kind::Dynamic,
     }
 }
@@ -98,6 +105,19 @@ fn input_candidates(function: &Function) -> Vec<Kind> {
             }
             Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool),
             Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number),
+            Operation::Value {
+                opcode: 60, b, c, ..
+            } => {
+                let (kind, operation, right) = primitive::decode(c);
+                // Conversion accepts other kinds; its input must not be
+                // specialized under an assumption that changes that behavior.
+                if operation != 0 {
+                    require(b, Kind::Primitive(kind));
+                    if !primitive::unary(operation) {
+                        require(right, Kind::Primitive(kind));
+                    }
+                }
+            }
             Operation::Branch { register, .. } => require(register, Kind::Bool),
             _ => {}
         }
@@ -159,6 +179,14 @@ fn infer(program: &Program, function: &Function) -> Vec<Kind> {
                         10 | 11 => binary_type(kinds[b], kinds[c], Kind::Bool, false),
                         12 => unary_type(kinds[b], Kind::Bool, Kind::Bool),
                         13 => unary_type(kinds[b], Kind::Number, Kind::Number),
+                        60 => {
+                            let (kind, operation, _) = primitive::decode(c);
+                            if primitive::comparison(operation) {
+                                Kind::Bool
+                            } else {
+                                Kind::Primitive(kind)
+                            }
+                        }
                         // These operations only read `a` and never replace it.
                         2 | 18 | 19 | 22 | 28 | 39 | 47 => continue,
                         _ => Kind::Dynamic,
@@ -180,7 +208,7 @@ fn infer(program: &Program, function: &Function) -> Vec<Kind> {
     }
 }
 
-fn pure(operation: Operation, kinds: &[Kind], program: &Program) -> bool {
+fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool]) -> bool {
     match operation {
         Operation::Value {
             opcode: 0, a, b, ..
@@ -219,9 +247,75 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program) -> bool {
         Operation::Value {
             opcode: 12, a, b, ..
         } => kinds[a] == Kind::Bool && kinds[b] == Kind::Bool,
+        Operation::Value {
+            opcode: 60,
+            a,
+            b,
+            c,
+        } => {
+            let (kind, operation, right) = primitive::decode(c);
+            let input = Kind::Primitive(kind);
+            kinds[b] == input
+                && kinds[a] == if primitive::comparison(operation) { Kind::Bool } else { input }
+                && (primitive::unary(operation) || kinds[right] == input)
+                // Only side-effect-free, nontrapping operations join a pure
+                // checkpoint group. Other divisions use the checked helper.
+                && (!primitive::integer(kind) || !matches!(operation, 4 | 5) || nonzero[right])
+        }
         Operation::Jump { .. } => true,
         Operation::Branch { register, .. } => kinds[register] == Kind::Bool,
         _ => false,
+    }
+}
+
+/// Whole-function nonzero proof for immutable primitive literal registers.
+/// Conservatively reject reassigned registers and propagate simple moves.
+fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
+    let mut definitions = vec![None; function.registers];
+    let mut repeated = vec![false; function.registers];
+    for register in 0..function.arity {
+        repeated[register] = true;
+    }
+    for block in &function.blocks {
+        if let Some(catch) = block.catch {
+            repeated[catch.register] = true;
+        }
+        let destination = match block.operation {
+            Operation::Value {
+                opcode: 2 | 18 | 19 | 22 | 28 | 39 | 47,
+                ..
+            } => continue,
+            Operation::Value { a, .. } => a,
+            Operation::Call { destination, .. } => destination,
+            _ => continue,
+        };
+        if definitions[destination].is_some() {
+            repeated[destination] = true;
+        }
+        definitions[destination] = Some(block.operation);
+    }
+    let mut nonzero = vec![false; function.registers];
+    loop {
+        let mut changed = false;
+        for register in 0..function.registers {
+            if repeated[register] || nonzero[register] {
+                continue;
+            }
+            let value = match definitions[register] {
+                Some(Operation::Value { opcode: 0, b, .. }) => {
+                    matches!(program.constants.get(b), Some(Constant::Primitive { kind: 1..=8, bits }) if *bits != 0)
+                }
+                Some(Operation::Value { opcode: 3, b, .. }) => nonzero[b],
+                _ => false,
+            };
+            if value {
+                nonzero[register] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return nonzero;
+        }
     }
 }
 
@@ -319,16 +413,21 @@ impl Analysis {
                 *kind = Kind::UInt32;
             }
         }
+        let nonzero = nonzero_constants(program, function);
         let pure: Vec<_> = function
             .blocks
             .iter()
-            .map(|block| pure(block.operation, &kinds, program))
+            .map(|block| pure(block.operation, &kinds, program, &nonzero))
             .collect();
         if !pure.iter().any(|value| *value) {
             return None;
         }
         let dirty_at = dirty_boundaries(function, &pure);
+        let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
+            !pure[*pc] && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if kinds[a].native())
+        }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
+            + reload_slots
             + if suspends {
                 kinds.iter().filter(|kind| kind.native()).count()
             } else {
@@ -419,6 +518,10 @@ fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
             Kind::UInt32 => writeln!(out, "  %flush_number_{pc}_{register} = uitofp i32 %flush_value_{pc}_{register} to double\n  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {register}, double %flush_number_{pc}_{register})").unwrap(),
             Kind::Number => writeln!(out, "  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {register}, double %flush_value_{pc}_{register})").unwrap(),
             Kind::Bool => writeln!(out, "  %flush_bool_{pc}_{register} = zext i1 %flush_value_{pc}_{register} to i32\n  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {register}, i32 %flush_bool_{pc}_{register})").unwrap(),
+            Kind::Primitive(kind) => {
+                let bits = primitive::to_bits(out, *kind, &format!("%flush_value_{pc}_{register}"), &format!("flush_primitive_{pc}_{register}"));
+                writeln!(out, "  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_primitive(ptr %ctx, i32 {register}, i32 {kind}, i64 {bits})").unwrap();
+            }
             _ => unreachable!(),
         }
         check_status(
@@ -447,12 +550,31 @@ fn emit_scalar(
             Constant::Number(number) if kinds[a] == Kind::UInt32 => (number as u32).to_string(),
             Constant::Number(number) => format!("0x{:016X}", number.to_bits()),
             Constant::Bool(value) => value.to_string(),
+            Constant::Primitive { kind, bits } => primitive::literal(kind, bits),
             _ => unreachable!(),
         }
     } else {
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
-        if opcode == 3 {
+        if opcode == 60 {
+            let (kind, operation, right) = primitive::decode(c);
+            if !primitive::unary(operation) {
+                writeln!(
+                    out,
+                    "  %right_{pc} = load {}, ptr %r{right}",
+                    primitive::llvm(kind)
+                )
+                .unwrap();
+            }
+            primitive::emit(
+                out,
+                kind,
+                operation,
+                &format!("%left_{pc}"),
+                &format!("%right_{pc}"),
+                pc,
+            )
+        } else if opcode == 3 {
             if kinds[a] == kinds[b] {
                 format!("%left_{pc}")
             } else {
@@ -536,10 +658,21 @@ fn emit_scalar(
 /// A resumed strict frame may hold a different scalar kind; failing a guard
 /// resumes the strict function at its saved PC before any effect is executed.
 fn guard_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str) {
+    load_scalar(out, register, kind, prefix, "guard_fallback");
+}
+
+fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, failure: &str) {
+    if let Kind::Primitive(primitive_kind) = kind {
+        let label = format!("{prefix}_{register}");
+        writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_primitive(ptr %ctx, i32 {register}, i32 {primitive_kind}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}\n{label}_loaded:\n  %{label}_value = load i64, ptr %guard_temp_{register}").unwrap();
+        let value = primitive::from_bits(out, primitive_kind, &format!("%{label}_value"), &label);
+        writeln!(out, "  store {} {value}, ptr %r{register}", kind.llvm()).unwrap();
+        return;
+    }
     let name = if kind.numeric() { "number" } else { "bool" };
     let ty = if kind.numeric() { "double" } else { "i32" };
     let label = format!("{prefix}_{register}");
-    writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_{name}(ptr %ctx, i32 {register}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %guard_fallback\n{label}_loaded:\n  %{label}_value = load {ty}, ptr %guard_temp_{register}").unwrap();
+    writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_{name}(ptr %ctx, i32 {register}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}\n{label}_loaded:\n  %{label}_value = load {ty}, ptr %guard_temp_{register}").unwrap();
     match kind {
         Kind::Number => writeln!(out, "  store double %{label}_value, ptr %r{register}").unwrap(),
         Kind::Bool => writeln!(out, "  %{label}_bool = trunc i32 %{label}_value to i1\n  store i1 %{label}_bool, ptr %r{register}").unwrap(),
@@ -559,7 +692,7 @@ pub(crate) fn emit(
     id: usize,
     analysis: &Analysis,
 ) {
-    writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
+    writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
     for (register, kind) in analysis
         .kinds
         .iter()
@@ -567,8 +700,14 @@ pub(crate) fn emit(
         .filter(|(_, kind)| kind.native())
     {
         writeln!(out, "  %r{register} = alloca {}\n  %dirty_{register} = alloca i1\n  store i1 false, ptr %dirty_{register}", kind.llvm()).unwrap();
-        if register < function.arity || analysis.suspends {
-            let ty = if kind.numeric() { "double" } else { "i32" };
+        let reload = function.blocks.iter().enumerate().any(|(pc, block)| !analysis.pure[pc]
+            && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if a == register));
+        if register < function.arity || analysis.suspends || reload {
+            let ty = match kind {
+                Kind::Primitive(_) => "i64",
+                kind if kind.numeric() => "double",
+                _ => "i32",
+            };
             writeln!(out, "  %guard_temp_{register} = alloca {ty}").unwrap();
         }
     }
@@ -657,7 +796,17 @@ pub(crate) fn emit(
             Operation::Value { opcode, a, b, c } => {
                 let name = operation_name(opcode).unwrap();
                 writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
-                if matches!(opcode, 40..=43 | 56..=58) {
+                if opcode == 60 && analysis.kinds[a].native() {
+                    // A checked primitive conversion/operation can establish a
+                    // native result even when its input was dynamically typed.
+                    // The helper already wrote the managed frame: reload clean,
+                    // never restart a strict function after a completed effect.
+                    let reload = format!("primitive_reload_{pc}");
+                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    writeln!(out, "{reload}:").unwrap();
+                    load_scalar(out, a, analysis.kinds[a], &reload, "primitive_reload_trap");
+                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                } else if matches!(opcode, 40..=43 | 56..=58) {
                     throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
@@ -682,7 +831,7 @@ pub(crate) fn emit(
     }
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
-    writeln!(out, "pc_{}:\n  unreachable\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
+    writeln!(out, "pc_{}:\n  unreachable\nprimitive_reload_trap:\n  ret i32 2\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
 }
 
 #[cfg(test)]

@@ -56,7 +56,7 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Numbers, strings, booleans, `null` | Implemented | Numbers use f64. String/number formatting is not complete ECMAScript conformance. |
-| Explicit native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`, `usize`/`isize`) | Not implemented | Planned compiler/runtime types, not ordinary aliases of `number`. Exact wide integers require package, runtime, shared-data and native-binding support. AOT optimizations must preserve ordinary `number` results. |
+| Global native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`/`f64`, `usize`/`isize`) | Implemented | Exact values, wrapping integer arithmetic, checked conversions, typed calls/containers/async/thread transfer and native LLVM arithmetic. Ordinary `number` remains binary64. External-library ABI v1 still has Number-based boundaries; packed layouts and width-preserving bindings are separate pending work. See [numeric types](numeric-types.md) and [conformance tests](../tests/primitives.test.mjs). |
 | `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |

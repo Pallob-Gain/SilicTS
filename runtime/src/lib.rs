@@ -32,6 +32,8 @@ pub mod native;
 pub mod native_async;
 pub mod network;
 mod peripherals;
+mod primitives;
+pub use primitives::valid_operation as valid_primitive_operation;
 pub mod platform;
 mod storage_config;
 mod system;
@@ -75,6 +77,7 @@ enum Value {
     Undefined,
     Null,
     Number(f64),
+    Primitive(primitives::Primitive),
     Bool(bool),
     String(String),
     Error(Rc<ErrorValue>),
@@ -102,6 +105,9 @@ enum Value {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
+                primitives::compare(self, other) == Some(std::cmp::Ordering::Equal)
+            }
             (Self::Null, Self::Null) => true,
             (Self::Undefined, Self::Undefined) => true,
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
@@ -147,6 +153,9 @@ impl Value {
         }
     }
     fn same_type(&self, other: &Self) -> bool {
+        if let (Self::Primitive(a), Self::Primitive(b)) = (self, other) {
+            return a.kind == b.kind;
+        }
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
@@ -155,6 +164,7 @@ impl Value {
     // Instruction EQ continues to use strict scalar equality via PartialEq.
     fn same_value(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Primitive(left), Self::Primitive(right)) => left.same_value(*right),
             (Self::Number(left), Self::Number(right)) => {
                 (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits()
             }
@@ -164,6 +174,7 @@ impl Value {
 
     fn display(&self) -> String {
         match self {
+            Self::Primitive(value) => value.display(),
             Self::Undefined => "undefined".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
@@ -208,6 +219,9 @@ impl Value {
     }
 
     fn number(&self) -> Result<f64> {
+        if let Self::Primitive(value) = self {
+            return value.lossless_number();
+        }
         if let Self::Number(value) = self {
             Ok(*value)
         } else {
@@ -229,6 +243,9 @@ impl Value {
             Self::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
             Self::Number(value) if value.is_finite() => {
                 let _ = write!(output, "{value}");
+            }
+            Self::Primitive(value) if value.kind <= 8 || value.float().is_finite() => {
+                output.push_str(&value.display())
             }
             _ => json_string(output, &self.display()),
         }
@@ -663,6 +680,7 @@ impl Package {
             b"UVML" => 21,
             b"UVMM" => 22,
             b"UVMN" => 23,
+            b"UVMO" => 24,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -723,6 +741,13 @@ impl Package {
                 },
                 3 => Value::String(reader.string()?),
                 4 if version >= 13 => Value::Undefined,
+                5 if version >= 24 => {
+                    let kind = reader.u8()? as u8;
+                    let mut bits = [0; 8];
+                    bits.copy_from_slice(&reader.bytes(8)?);
+                    let primitive = primitives::Primitive::new(kind, u64::from_le_bytes(bits))?;
+                    Value::Primitive(primitive)
+                }
                 _ => return Err("unknown constant tag".into()),
             };
             add_string_storage(&mut decoded_strings, value.string_bytes())?;
@@ -1553,7 +1578,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=59 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=60 => {
             Some(instruction.a)
         }
         _ => None,
@@ -1572,6 +1597,10 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
         56 => [Some(instruction.b), Some(instruction.c)],
         57 | 58 => [Some(instruction.b), None],
         47 => [Some(instruction.a), None],
+        60 => [
+            Some(instruction.b),
+            (!primitives::unary((instruction.c >> 8) & 255)).then_some(instruction.c >> 16),
+        ],
         _ => [None, None],
     }
 }
@@ -1625,6 +1654,17 @@ fn verify_function_full(
     for (pc, instruction) in function.code.iter().enumerate() {
         let Instruction { opcode, a, b, c } = *instruction;
         let valid = match opcode {
+            60 => {
+                version >= 24
+                    && a < function.registers
+                    && b < function.registers
+                    && primitives::valid_operation((c & 255) as u8, (c >> 8) & 255)
+                    && if primitives::unary((c >> 8) & 255) {
+                        c >> 16 == 0
+                    } else {
+                        c >> 16 < function.registers
+                    }
+            }
             0 => a < function.registers && b < constants && c == 0,
             1 | 2 => a < function.registers && b < states && c == 0,
             3 | 12 | 13 | 17 => a < function.registers && b < function.registers && c == 0,
@@ -2647,7 +2687,7 @@ impl Runtime {
                     }
                 }
                 Property::Value => {
-                    let Value::Number(value) = value else {
+                    let Ok(value) = value.number() else {
                         return Err(binding_failure(
                             "Progress value binding must return a finite number from 0 to 100",
                         ));

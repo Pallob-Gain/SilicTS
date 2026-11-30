@@ -84,7 +84,7 @@ export class CallbackContracts {
 							} else {
 								const immutable = ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
 									&& !!(declaration.parent.flags & ts.NodeFlags.Const);
-								const scalar = (type.isUnion() ? type.types : [type]).every(item => item.flags & scalarFlags);
+								const scalar = (type.isUnion() ? type.types : [type]).every(item => (item.flags & scalarFlags) || compiler.primitiveLanguage.typeKind(item));
 								if (!immutable || !scalar) compiler.fail(node, 'An isolated thread may capture const scalars or explicit Shared/Mutex/Signal/Notify/SignalQueue handles; ordinary mutable variables and objects are not shared');
 							}
 						}

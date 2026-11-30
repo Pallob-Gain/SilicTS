@@ -400,6 +400,7 @@ export class LibraryLanguage {
 	}
 	bindPattern(fn, name, value, constant, node = name) {
 		if (ts.isIdentifier(name)) {
+			if (!(ts.isVariableDeclaration(node) && !node.initializer)) value = this.compiler.primitiveLanguage.boundary(fn, name, value);
 			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(name));
 			if(existing?.cell) { fn.emit(OP.CELL_SET,existing.register,value); return; }
 			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);

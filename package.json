@@ -96,6 +96,12 @@
 
 		"build:peripherals": "npm run silicts:build -- examples/peripherals/main.tsx --target uvm-esp32s3-reference -o out/peripherals.uvm",
 
+		"build:primitives:package": "npm run silicts:build -- examples/primitives/main.ts --target hosyond-esp32s3-2.8cap -o out/primitives.uvm",
+		"build:primitives": "npm run build:primitives:package && npm run silicts:firmware -- out/primitives.uvm -o out/primitives-device --console usb",
+		"sim:primitives": "npm run build:primitives:package && npm run silicts:run -- out/primitives.uvm --headless",
+		"upload:primitives": "npm run upload:binary -- --directory out/primitives-device --port COM46",
+		"test:primitives": "cargo build -p uvm-runtime && node --test tests/primitives.test.mjs",
+
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
 		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm",

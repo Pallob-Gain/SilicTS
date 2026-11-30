@@ -4,6 +4,7 @@
 //! generated code never fetches bytecode or enters an opcode dispatch loop.
 mod integer;
 pub mod ir;
+mod primitive;
 mod scalar;
 
 use ir::{CatchTarget, Operation, Program};
@@ -71,6 +72,7 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         57 => "invoke_method",
         58 => "invoke_method_array",
         59 => "promise_op",
+        60 => "primitive_op",
         _ => return None,
     })
 }
@@ -248,7 +250,9 @@ fn emit_llvm_inner(
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
-    for opcode in 0..=59 {
+    out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
+    primitive::declarations(&mut out);
+    for opcode in 0..=60 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
