@@ -229,6 +229,7 @@ pub(crate) fn emit_kernels(
             else {
                 unreachable!()
             };
+            writeln!(out, "  ; silicts-pc {}", kernel.instructions - 1).unwrap();
             writeln!(
                 out,
                 "  %result = load {result_type}, ptr %r{register}\n  ret {result_type} %result\n}}"
@@ -769,6 +770,7 @@ impl Analysis {
 }
 
 fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
+    out.push_str("  ; silicts-internal\n");
     writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
     check_status(
         out,
@@ -784,6 +786,7 @@ fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
 }
 
 fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
+    out.push_str("  ; silicts-internal\n");
     for &register in registers {
         let kind = &kinds[register];
         debug_assert!(kind.native());
@@ -819,6 +822,9 @@ fn emit_scalar(
     let Operation::Value { opcode, a, b, c } = operation else {
         return;
     };
+    // Debug consumers cannot recover the individual PCs from a fused native
+    // region's entry label. Keep exact provenance without changing execution.
+    writeln!(out, "  ; silicts-pc {pc}").unwrap();
     let result_type = kinds[a].llvm();
     let result = if opcode == 0 {
         match constants[b] {
@@ -1035,7 +1041,7 @@ pub(crate) fn emit(
         out.push_str("  br label %pc_0\n");
     }
     for &(start, end) in &analysis.groups {
-        writeln!(out, "pc_{start}:").unwrap();
+        writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         if analysis.pure[start] {
             let count = match function.blocks[start].operation {
                 Operation::Call { target, .. } => {
@@ -1058,6 +1064,7 @@ pub(crate) fn emit(
                     writeln!(out, "  %depth_ok_{pc} = icmp ult i32 %call_depth, 32\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:").unwrap();
                     checkpoint(out, id, pc, &format!("depth_{pc}"));
                     writeln!(out, "  %depth_failure_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc})\n  ret i32 %depth_failure_{pc}\nkernel_call_{pc}:").unwrap();
+                    writeln!(out, "  ; silicts-pc {pc}").unwrap();
                     let first = arguments & 0xffff;
                     let mut parameters = Vec::new();
                     for (i, expected) in kernel.parameters.iter().enumerate() {
@@ -1088,7 +1095,13 @@ pub(crate) fn emit(
                     block.pc,
                 );
             }
-            writeln!(out, "  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
+            writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
+            if matches!(
+                function.blocks[end - 1].operation,
+                Operation::Jump { .. } | Operation::Branch { .. }
+            ) {
+                writeln!(out, "  ; silicts-pc {}", end - 1).unwrap();
+            }
             match function.blocks[end - 1].operation {
                 Operation::Jump { target } => writeln!(out, "  br label %pc_{target}").unwrap(),
                 Operation::Branch { register, when_false } => writeln!(out, "  %branch_{start} = load i1, ptr %r{register}\n  br i1 %branch_{start}, label %pc_{end}, label %pc_{when_false}").unwrap(),
@@ -1110,7 +1123,7 @@ pub(crate) fn emit(
             &format!("tick_{pc}"),
             &format!("op_{pc}"),
         );
-        writeln!(out, "op_{pc}:").unwrap();
+        writeln!(out, "op_{pc}:\n  ; silicts-pc {pc}").unwrap();
         let block = &function.blocks[pc];
         let next = format!("pc_{}", pc + 1);
         match block.operation {
@@ -1124,7 +1137,7 @@ pub(crate) fn emit(
                     // never restart a strict function after a completed effect.
                     let reload = format!("primitive_reload_{pc}");
                     check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
-                    writeln!(out, "{reload}:").unwrap();
+                    writeln!(out, "{reload}:\n  ; silicts-internal").unwrap();
                     load_scalar(out, a, analysis.kinds[a], &reload, "primitive_reload_trap");
                     writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                 } else if matches!(opcode, 40..=43 | 56..=58) {
@@ -1152,7 +1165,7 @@ pub(crate) fn emit(
     }
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
-    writeln!(out, "pc_{}:\n  unreachable\nprimitive_reload_trap:\n  ret i32 2\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
+    writeln!(out, "pc_{}:\n  ; silicts-internal\n  unreachable\nprimitive_reload_trap:\n  ret i32 2\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
 }
 
 #[cfg(test)]

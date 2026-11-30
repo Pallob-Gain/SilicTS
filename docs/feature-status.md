@@ -154,6 +154,8 @@ Implementation status does not establish physical board performance or electrica
 | Feature | Status | Details and evidence |
 | --- | --- | --- |
 | `.uvm` interpreter and LLVM AOT | Implemented | Shared semantics, verification, and format compatibility; [AOT guide](aot-guide.md) and [native comparisons](../tests/aot.test.mjs). |
+| Firmware source locations | Implemented | Package-hashed source-map sidecars, TS line metadata in LLVM ELF output, and offline runtime-PC/native-backtrace decoding. Generated SSR locations are marked as generated; optimized/internal instructions may have no source line. [Debugging guide](debugging-and-profiling.md). |
+| Memory, stack and function profiling | Partial | Console `profile` reports managed/physical memory and main-task stack headroom; `--profile` adds per-function inclusive elapsed timing and async segment counts. Default timing hooks compile out. Inlined costs belong to callers; worker aggregation and CPU-cycle sampling are not implemented. [Profiling guide](profiling-guide.md). |
 | Native scalar optimization | Partial | LLVM scalar locals/arithmetic with guarded inputs and bounded cancellation checkpoints; exact instruction budgets use the strict path. Proven nonnegative integer ranges use 32-bit instructions. Dynamic and managed operations retain checked helpers. See [physical measurements](native-performance.md). |
 | Rust GTK4 simulator and LVGL renderer | Implemented | Compiled packages, Console, UI events, and hardware controls; [simulator guide](../platforms/desktop-rust/README.md). |
 | ESP32-S3 reference firmware and upload tooling | Implemented | Experimental reference profile, firmware artifacts, and explicit upload; [firmware guide](firmware-guide.md). Hardware validation is a separate step. |

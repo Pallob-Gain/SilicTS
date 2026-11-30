@@ -267,6 +267,11 @@ impl Machine<'_> {
         self.function_id = callee;
         self.returned = None;
         self.resume = 0;
+        #[cfg(feature = "profiling")]
+        {
+            let depth = self.call_depth() as usize;
+            self.native.profiler.enter(callee, false, depth);
+        }
         Ok(())
     }
 
@@ -275,6 +280,8 @@ impl Machine<'_> {
         let Some(caller) = self.suspended.pop() else {
             return self.trap("native return without a caller");
         };
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave();
         self.suspended_strings -= caller.register_strings;
         self.registers = caller.registers;
         self.register_strings = caller.register_strings;
@@ -982,6 +989,8 @@ pub(super) fn execute_arguments(
             }
         }
     }
+    #[cfg(feature = "profiling")]
+    let profile_mark = machine.native.profiler.enter(entry, false, 1);
     let status = if let Some(compiled) = compiled {
         let context = (&mut machine as *mut Machine<'_>).cast::<Context>();
         // SAFETY: CompiledProgram's constructor requires trusted ABI-compatible
@@ -990,6 +999,8 @@ pub(super) fn execute_arguments(
     } else {
         machine.interpret()
     };
+    #[cfg(feature = "profiling")]
+    machine.native.profiler.leave_to(profile_mark);
     if status == SUSPENDED && machine.error.is_none() {
         return Ok((Value::Null, machine.dependencies, machine.failure_pc));
     }

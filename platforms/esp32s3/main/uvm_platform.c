@@ -60,6 +60,16 @@ double uvm_monotonic_us(void) {
     return (double)esp_timer_get_time();
 }
 
+// Queried on demand; absent from the hot execution/rendering paths.
+void uvm_memory_profile(uint32_t *values) {
+    values[0] = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    values[1] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    values[2] = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    values[3] = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    // ESP-IDF reports this high-water mark in bytes, unlike upstream FreeRTOS.
+    values[4] = uxTaskGetStackHighWaterMark(NULL);
+}
+
 static bool valid_pin(uint32_t pin) {
     return pin < 64 && (UVM_BOARD_GPIO_MASK & (1ULL << pin)) != 0;
 }

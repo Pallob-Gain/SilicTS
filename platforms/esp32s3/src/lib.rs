@@ -136,6 +136,7 @@ extern "C" {
     fn uvm_scheduler_yield();
     fn uvm_wall_time_ms() -> f64;
     fn uvm_monotonic_us() -> f64;
+    fn uvm_memory_profile(values: *mut u32);
     fn uvm_watchdog_start(timeout_ms: u32) -> i32;
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
@@ -899,6 +900,34 @@ fn command(
     renderer: &mut Option<(u64, Renderer)>,
     line: &str,
 ) {
+    if line == "profile reset" {
+        runtime.reset_profile();
+        println!("console.info: Function profile reset");
+        return;
+    }
+    if line == "profile" {
+        let memory = runtime.memory_statistics();
+        let profile = runtime.profile_snapshot();
+        let mut physical = [0u32; 5];
+        unsafe { uvm_memory_profile(physical.as_mut_ptr()); }
+        println!("console.info: Memory: managed={} binary={} tracked={} collections={} deferred={} reclaimed={} scratch_peak={}",
+            memory.managed_bytes, memory.binary_bytes, memory.tracked_nodes,
+            memory.collections_completed, memory.collections_deferred,
+            memory.reclaimed_nodes, memory.peak_scratch_bytes);
+        println!("console.info: Physical memory bytes: internal_free={} largest={} minimum={} psram_free={} main_stack_min_free={}",
+            physical[0], physical[1], physical[2], physical[3], physical[4]);
+        if !profile.enabled {
+            println!("console.info: Function timing disabled; rebuild firmware with --profile");
+            return;
+        }
+        println!("console.info: Profile: inclusive active elapsed time (includes synchronous waits/preemption); await idle excluded; inlined helpers charged to caller; max_managed_depth={}", profile.max_call_depth);
+        for function in profile.functions {
+            println!("console.info: Function {} {} calls={} segments={} active_us={}",
+                function.function, function.name, function.calls, function.segments,
+                function.active_ns / 1000);
+        }
+        return;
+    }
     #[cfg(feature = "gui")]
     let mut mapped = String::new();
     #[cfg(feature = "gui")]
@@ -944,7 +973,7 @@ fn command(
         || line.starts_with("input ")
         || line.starts_with("serial "))
     {
-        println!("console.error: supported commands: reset, dispose, snapshot, click ID, change ID VALUE, input ID JSON, touch X Y, reboot");
+        println!("console.error: supported commands: reset, dispose, snapshot, profile, profile reset, click ID, change ID VALUE, input ID JSON, touch X Y, reboot");
         return;
     }
     if let Some(snapshot) = runtime.command(line) {

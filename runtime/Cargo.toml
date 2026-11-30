@@ -9,6 +9,7 @@ publish = false
 default = ["native-widgets", "threading"]
 native-widgets = ["dep:serde_json"]
 threading = []
+profiling = []
 
 [dependencies]
 serde_json = { version = "1", optional = true }

@@ -2,6 +2,10 @@
 
 For a current checklist of implemented, partial, and missing features, see the [feature implementation tracker](feature-status.md). It separates TypeScript/JavaScript support from platform capabilities and records restrictions, evidence, and how to update each status.
 
+Recent native work is tracked in [implementation milestones](native-evolution-plan.md),
+[packed numeric storage](packed-memory-guide.md), [source compatibility](language-compatibility-guide.md),
+[debugging and profiling](debugging-and-profiling.md), and [memory stability](memory-stability.md).
+
 SilicTS compiles a restricted TypeScript/TSX application into a verified `.uvm` package for a Rust desktop interpreter or LLVM native execution. Display support is optional; LVGL images use embedded/external pixels and a bounded image cache. Target profiles and physical GPIO/UART/peripherals are separate from desktop simulation. Application networking supplies Wi-Fi, TCP, HTTP routing, request-time HTML JSX rendering, and raw resource streaming, plus bounded UDP, verified TLS streams, HTTPS and WebSocket servers; see the [networking guide](networking-guide.md) and [protocol guide](network-protocols-guide.md). Desktop uses real sockets and explicitly simulated Wi-Fi. UART COM/PTY transports remain independent. Explicit throws, supported rejections, catch/finally, and bounded panic/reset behavior retain their existing policies. ESP32-S3 firmware links against ESP-IDF; physical board validation and embedded performance measurements remain separate.
 
 ## Build and use applications

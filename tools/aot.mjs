@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
+import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, basename, resolve, join, extname } from 'node:path';
@@ -19,6 +20,7 @@ function run(command, args, options = {}) {
 		timeout: 180000, maxBuffer: 8 * 1024 * 1024, ...options });
 	if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
 	if (result.status !== 0) throw new Error(`${basename(command)} failed (${result.status ?? result.signal}):\n${result.stderr || result.stdout || ''}`);
+	if (/ignoring invalid debug info/.test(result.stderr ?? '')) throw new Error(`LLVM rejected source locations:\n${result.stderr}`);
 	return result.stdout;
 }
 
@@ -192,6 +194,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	const library = join(target, 'release', 'libuvm_runtime.rlib');
 	const cargoNativePaths = await cargoNativeLinkArgs(target,{messages:cargoMessages,quiet});
 	const binary = await boundedRead(input, 8 * 1024 * 1024);
+	const sourceMap = await readSourceMap(input, binary);
 	await mkdir(dirname(output), { recursive: true });
 	await regularDestination(output);
 	await regularDestination(`${output}.aot.json`);
@@ -215,6 +218,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple, ...nativeArgs]);
+		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
 		run(clang, ['--target=' + triple, '-Wno-override-module', '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);

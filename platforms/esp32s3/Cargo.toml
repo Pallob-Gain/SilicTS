@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 default = []
 gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
 threading = ["uvm-runtime/threading"]
+profiling = ["uvm-runtime/profiling"]
 
 [dependencies]
 uvm-runtime = { path = "../../runtime", default-features = false }

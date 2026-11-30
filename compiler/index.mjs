@@ -14,6 +14,7 @@ import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
 import { EnumLanguage } from './enums.mjs';
+import { SourceMapCollector } from './source-map.mjs';
 import { ComponentTemplates } from './components.mjs';
 import { nativeWidget } from './widgets.mjs';
 import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
@@ -100,13 +101,14 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	if (legacy && target !== undefined) throw new Error('Build targets require a main.ts bootstrap; legacy App.tsx packages use UVM1');
 	const CompilerType = legacy ? Compiler : BootstrapCompiler;
 	const compiler = new CompilerType(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
+	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		if (legacy) throw new Error('Public resources require a main.ts bootstrap');
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
-	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources] : [] };
+	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources] : [], sourceMap:compiler.sourceMap.finish(compiler,binary) };
 }
 
 class Compiler {
@@ -1178,6 +1180,7 @@ class FunctionCompiler {
 		if (this.instructions.length >= 65536) this.fail(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
 		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL].includes(opcode))
 			this.effectful = true;
+		this.compiler.sourceMap?.record(this,this.instructions.length,this.sourceNode);
 		this.instructions.push([opcode, a, b, c]); return this.instructions.length - 1;
 	}
 	call(opcode, target, arguments_, node) {
@@ -1271,6 +1274,10 @@ class FunctionCompiler {
 		this.fail(node, 'Assignment requires a mutable local variable or state.value');
 	}
 	expression(node, primitiveKind = 0, skipPrimitive = false) {
+		const previous=this.sourceNode;this.sourceNode=node;
+		try{return this.compileExpression(node,primitiveKind,skipPrimitive);}finally{this.sourceNode=previous;}
+	}
+	compileExpression(node, primitiveKind = 0, skipPrimitive = false) {
 		if (!skipPrimitive) {
 			if (ts.isCallExpression(node)) this.compiler.primitiveLanguage.checkCall(node);
 			const primitive = this.compiler.primitiveLanguage.expression(this, node, primitiveKind);
@@ -1562,6 +1569,10 @@ class FunctionCompiler {
 		}
 	}
 	statement(node) {
+		const previous=this.sourceNode;this.sourceNode=node;
+		try{return this.compileStatement(node);}finally{this.sourceNode=previous;}
+	}
+	compileStatement(node) {
 		if(ts.isEnumDeclaration(node)){this.compiler.enumLanguage.declaration(this,node);return;}
 		if(ts.isFunctionDeclaration(node)) {
 			if(node.body&&node.asteriskToken)this.fail(node,'Generator functions are unsupported');

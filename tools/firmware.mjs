@@ -19,6 +19,7 @@ import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { preparePthreadCompatibility } from './firmware-pthread.mjs';
+import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -27,6 +28,7 @@ function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	const result=spawnSync(command,args,{cwd,env,windowsHide:true,encoding:'utf8',stdio:capture?'pipe':'inherit',timeout:20*60*1000,maxBuffer:16*1024*1024});
 	if(result.error)throw result.error;
 	if(result.status!==0)throw new Error(`${basename(command)} failed (${result.status}): ${result.stderr??''}`);
+	if(/ignoring invalid debug info/.test(result.stderr??''))throw new Error(`LLVM rejected source locations:\n${result.stderr}`);
 	return result.stdout;
 }
 export function firmwareRustEnvironment(environment,{threading=false}={}) {
@@ -46,7 +48,7 @@ export function parseFirmware(args) {
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
 		const argument=args[index];
-		if(argument==='--setup'){if(seen.has('setup'))throw new Error('Repeated --setup');seen.add('setup');options.setup=true;}
+		if(argument==='--setup'||argument==='--profile'){const key=argument.slice(2);if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
 		else if(names[argument]){const key=names[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);const value=args[++index];if(!value||value.startsWith('-'))throw new Error(`Missing value for ${argument}`);options[key]=value;}
 		else if(argument.startsWith('-'))throw new Error(`Unknown firmware option: ${argument}`);
 		else if(options.input)throw new Error(`Unexpected argument: ${argument}`);else options.input=resolve(argument);
@@ -161,12 +163,15 @@ export async function buildFirmware(options) {
 	const directory=resolve(options.output??join(dirname(input),`${basename(input,'.uvm')}-firmware`));
 	if(directory===dirname(input))throw new Error('Firmware output must be a dedicated build directory');
 	const binary=await readFirmwarePackage(input);
+	const sourceMap=await readSourceMap(input,binary);
 	await prepareFirmwareDirectory(directory);
 	const buildLock=join(directory,'.build.lock');
 	const lock=await open(buildLock,'wx').catch(error=>{if(error.code==='EEXIST')throw new Error(`Firmware output is locked: ${directory}. Check for another build before removing .build.lock.`);throw error;});
 	try {
 	await lock.writeFile(String(process.pid));
 	const packaged=join(directory,'application.uvm');await writeFile(packaged,binary);
+	if(sourceMap)await writeFile(`${packaged}.map.json`,JSON.stringify(sourceMap)+'\n');
+	else await unlink(`${packaged}.map.json`).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	const tools=await ensureEspTools({setup:options.setup});
 	run('cargo',['build','--release','-p','uvm-aot']);
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
@@ -179,6 +184,7 @@ export async function buildFirmware(options) {
 	const features=firmwareFeatures(description),{gui,network}=features;
 	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
 	const {cargoFeatures}=firmwareComponents(features);
+	if(options.profile)cargoFeatures.push('profiling');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
 		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
@@ -196,9 +202,10 @@ export async function buildFirmware(options) {
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
-		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env});
+		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
 	}
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -243,6 +250,8 @@ export async function buildFirmware(options) {
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	manifest.buildOptions=buildOptions;
+	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
+	manifest.profiling=Boolean(options.profile);
 	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
 	manifest.guiWidgets=guiWidgets;

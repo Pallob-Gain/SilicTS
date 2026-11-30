@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+// SilicTS offline firmware and source-map decoder. No project license selected.
+import { readFile, stat } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { readSourceMap, sourceLocation, packageHash } from './aot-debug.mjs';
+
+async function bounded(path, max) {
+	const info = await stat(path);
+	if (!info.isFile() || info.size > max) throw new Error(`Invalid or oversized debug input: ${path}`);
+	const bytes = await readFile(path);
+	if (bytes.length > max) throw new Error('Debug input grew beyond its size limit');
+	return bytes;
+}
+export async function debugFirmware(args) {
+	const directory = resolve(args.shift() ?? '');
+	const options = {}, addresses = [];
+	while (args.length) {
+		const key = args.shift();
+		if (['--function', '--pc', '--trace', '--addr2line'].includes(key)) {
+			if (options[key] !== undefined || !args.length) throw new Error(`Missing or repeated ${key}`);
+			options[key] = args.shift();
+		} else if (/^0x[0-9a-fA-F]{1,16}$/.test(key)) addresses.push(key);
+		else throw new Error(`Unknown debug argument: ${key}`);
+	}
+	const manifest = JSON.parse((await bounded(join(directory, 'firmware.json'), 4 * 1024 * 1024)).toString('utf8'));
+	const binary = await bounded(join(directory, 'application.uvm'), 8 * 1024 * 1024);
+	if (manifest.packageSha256 !== packageHash(binary)) throw new Error('Firmware manifest and application package do not match');
+	const map = await readSourceMap(join(directory, 'application.uvm'), binary);
+	const results = [];
+	function location(fn, pc) {
+		if (!map) throw new Error('This firmware has no source map; rebuild its .uvm package with current tooling');
+		if (!/^\d+$/.test(String(pc))) throw new Error('--pc must be a non-negative integer');
+		const p = sourceLocation(map, fn, Number(pc));
+		results.push(p ? `${p.name} [function ${p.functionId}, pc ${pc}]\n${p.path}:${p.line}:${p.column}${p.generated ? ' (generated source)' : ''}` : `${fn}, pc ${pc}: compiler-generated instruction without a source location`);
+	}
+	if (options['--function'] !== undefined) {
+		if (options['--pc'] === undefined) throw new Error('--function requires --pc');
+		location(options['--function'], options['--pc']);
+	} else if (options['--pc'] !== undefined) throw new Error('--pc requires --function');
+	if (options['--trace']) {
+		const trace = (await bounded(resolve(options['--trace']), 4 * 1024 * 1024)).toString('utf8');
+		for (const match of trace.matchAll(/\([^\n()]*? in ([^\n,]+), pc (\d+)\)/g)) location(match[1], match[2]);
+		for (const line of trace.split(/\r?\n/)) {
+			if (/Backtrace:/i.test(line)) for (const match of line.matchAll(/(0x[0-9a-fA-F]+):0x[0-9a-fA-F]+/g)) addresses.push(match[1]);
+		}
+	}
+	if (addresses.length) {
+		if (addresses.length > 2048) throw new Error('At most 2048 backtrace addresses are supported');
+		const elf = join(directory, 'firmware.elf');
+		const elfBytes = await bounded(elf, 128 * 1024 * 1024);
+		if (!manifest.debug?.elfSha256 || manifest.debug.elfSha256 !== packageHash(elfBytes)) throw new Error('ELF identity is missing or mismatched; rebuild firmware before decoding addresses');
+		let decoder = options['--addr2line'];
+		if (!decoder) {
+			const { ensureEspTools } = await import('./setup-esp.mjs');
+			const tools = await ensureEspTools({ setup: false });
+			decoder = tools.gcc.replace(/gcc(\.exe)?$/, 'addr2line$1');
+		}
+		const run = spawnSync(decoder, ['-a', '-f', '-C', '-i', '-e', elf, ...addresses], { windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
+		if (run.error || run.status !== 0) throw new Error(run.error?.message ?? run.stderr);
+		results.push(run.stdout.trim());
+	}
+	if (!results.length) throw new Error('Usage: node tools/debug-firmware.mjs DIRECTORY --function ID_OR_NAME --pc PC | --trace SERIAL_LOG | 0xADDRESS ...');
+	return results.join('\n\n');
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+	try { console.log(await debugFirmware(process.argv.slice(2))); }
+	catch (error) { console.error(`SilicTS debug: ${error.message}`); process.exitCode = 1; }
+}

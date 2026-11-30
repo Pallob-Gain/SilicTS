@@ -15,6 +15,7 @@
 		"silicts:run": "node tools/silicts.mjs run",
 		"silicts:aot": "node tools/silicts.mjs aot",
 		"silicts:firmware": "node tools/silicts.mjs firmware",
+		"silicts:debug": "node tools/silicts.mjs debug",
 		"silicts:bind": "node tools/silicts.mjs bind",
 		"silicts:add": "node tools/silicts.mjs add",
 		"silicts:remove": "node tools/silicts.mjs remove",
@@ -101,6 +102,24 @@
 		"sim:primitives": "npm run build:primitives:package && npm run silicts:run -- out/primitives.uvm --headless",
 		"upload:primitives": "npm run upload:binary -- --directory out/primitives-device --port COM46",
 		"test:primitives": "cargo build -p uvm-runtime && node --test tests/primitives.test.mjs",
+
+		"build:packed-memory:package": "npm run silicts:build -- examples/packed-memory/main.ts --target hosyond-esp32s3-2.8cap -o out/packed-memory.uvm",
+		"build:packed-memory": "npm run build:packed-memory:package && npm run silicts:firmware -- out/packed-memory.uvm -o out/packed-memory-device --console usb",
+		"sim:packed-memory": "npm run build:packed-memory:package && npm run silicts:run -- out/packed-memory.uvm --headless",
+		"upload:packed-memory": "npm run upload:binary -- --directory out/packed-memory-device --port COM46",
+
+		"bind:native-numbers": "npm run silicts:bind -- examples/native-numbers/library.h --name native-numbers --source examples/native-numbers/library.cpp --target esp32s3 --target host",
+		"build:native-numbers:package": "npm run bind:native-numbers && npm run silicts:build -- examples/native-numbers/main.ts --target hosyond-esp32s3-2.8cap -o out/native-numbers.uvm",
+		"build:native-numbers": "npm run build:native-numbers:package && npm run silicts:firmware -- out/native-numbers.uvm -o out/native-numbers-device --console usb",
+		"upload:native-numbers": "npm run upload:binary -- --directory out/native-numbers-device --port COM46",
+
+		"build:native-calls:package": "npm run silicts:build -- examples/native-calls/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm",
+		"build:native-calls": "npm run build:native-calls:package && npm run silicts:firmware -- out/native-calls.uvm -o out/native-calls-device --console usb",
+		"upload:native-calls": "npm run upload:binary -- --directory out/native-calls-device --port COM46",
+
+		"build:memory-stability:package": "npm run silicts:build -- examples/memory-stability/main.ts --target hosyond-esp32s3-2.8cap -o out/memory-stability.uvm",
+		"build:memory-stability": "npm run build:memory-stability:package && npm run silicts:firmware -- out/memory-stability.uvm -o out/memory-stability-device --console usb",
+		"upload:memory-stability": "npm run upload:binary -- --directory out/memory-stability-device --port COM46",
 
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 

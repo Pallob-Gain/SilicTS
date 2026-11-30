@@ -42,7 +42,9 @@ impl Machine<'_> {
             return Some(Err("call stack depth exceeds 32 frames".into()));
         }
         let active = *self.live_strings + self.register_strings + self.suspended_strings;
-        let mut retained = *self.retained_storage.get_or_insert_with(|| self.native.retained_storage_bytes());
+        let mut retained = *self
+            .retained_storage
+            .get_or_insert_with(|| self.native.retained_storage_bytes());
         if active + retained > MAX_STRING_STORAGE_BYTES {
             // Dead references can make the cached upper bound stale. Refresh
             // before rejecting, just as register assignment already does.
@@ -67,11 +69,20 @@ impl Machine<'_> {
             return Some(Err(error.into()));
         }
         let mut result = aot::RawScalar::default();
+        #[cfg(feature = "profiling")]
+        let profile_started = std::time::Instant::now();
         // SAFETY: attachment validated the versioned table. The compiler proved
         // a bounded nontrapping scalar prefix; matching inputs are copied above.
         let status = unsafe { (kernel.invoke)(arguments.as_ptr(), &mut result) };
         if status == aot::SCALAR_DECLINED {
             return None;
+        }
+        #[cfg(feature = "profiling")]
+        {
+            let depth = self.call_depth() as usize + 1;
+            self.native
+                .profiler
+                .scalar(function, depth, profile_started);
         }
         self.metrics.instructions = self
             .metrics
@@ -108,13 +119,23 @@ impl Machine<'_> {
         {
             return self.trap("live string storage exceeds 4 MiB");
         }
-        if let Some(compiled) = self.compiled {
+        #[cfg(feature = "profiling")]
+        let profile_mark = {
+            let depth = self.call_depth() as usize;
+            self.native
+                .profiler
+                .enter(self.function_id, self.resume != 0, depth)
+        };
+        let status = if let Some(compiled) = self.compiled {
             let function = compiled.functions[self.function_id];
             let context = (self as *mut Machine<'_>).cast::<Context>();
             unsafe { function(context) }
         } else {
             self.interpret()
-        }
+        };
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave_to(profile_mark);
+        status
     }
     fn call_values(
         &mut self,
@@ -303,8 +324,12 @@ impl Machine<'_> {
                     + if matches!(OPCODE, 40 | 56..=58) {
                         // Only a guarded pure scalar invocation can retain a
                         // valid bound here. Generic calls cleared it above.
-                        *self.retained_storage.get_or_insert_with(|| self.native.retained_storage_bytes())
-                    } else { self.native.retained_storage_bytes() }
+                        *self
+                            .retained_storage
+                            .get_or_insert_with(|| self.native.retained_storage_bytes())
+                    } else {
+                        self.native.retained_storage_bytes()
+                    }
                     > MAX_STRING_STORAGE_BYTES
             {
                 return Err("live string storage exceeds 4 MiB".into());

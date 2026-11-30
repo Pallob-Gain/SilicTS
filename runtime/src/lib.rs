@@ -35,6 +35,7 @@ pub mod native_async;
 pub mod network;
 mod peripherals;
 mod primitives;
+pub mod profiling;
 pub use primitives::valid_operation as valid_primitive_operation;
 pub mod platform;
 mod storage_config;
@@ -1935,6 +1936,8 @@ struct SerialState {
 #[derive(Default)]
 struct NativeState {
     gc: gc::State,
+    #[cfg(feature = "profiling")]
+    profiler: profiling::State,
     system: system::SystemState,
     #[cfg(feature = "threading")]
     threading: threading::State,
@@ -2456,7 +2459,11 @@ impl Runtime {
         self.updates.clear();
         self.disposed = true;
         self.live_strings = 0;
+        #[cfg(feature = "profiling")]
+        let profiler = std::mem::take(&mut self.native.profiler);
         self.native = NativeState::default();
+        #[cfg(feature = "profiling")]
+        { self.native.profiler = profiler; }
         if let Some(platform) = platform {
             platform.borrow_mut().shutdown();
         }
@@ -2477,6 +2484,7 @@ impl Runtime {
 
     fn reset(&mut self) {
         self.release();
+        self.reset_profile();
         self.control.clear_watchdog();
         self.native.system = system::SystemState::with_control(self.control.clone());
         self.clear_command();

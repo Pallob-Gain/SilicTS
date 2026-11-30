@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAot, buildAot } from "./aot.mjs";
+import { validateSourceMap } from "./aot-debug.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -17,12 +18,14 @@ function help() {
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
-                         [--opt 0|1|2|3|s|z]
+                         [--opt 0|1|2|3|s|z] [--profile]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
   node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
+  node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
+                         [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
   node tools/silicts.mjs run PACKAGE.uvm [--headless | --gui] [--click WIDGET_ID ...]
                          [--budget INSTRUCTIONS] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
                          [--hardware esp32s3|desktop] [--display WIDTHxHEIGHT]
@@ -38,6 +41,8 @@ Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB
 --console none disables application console I/O. Builds never flash a connected device.
 Firmware defaults: core debug level info, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
 Firmware --opt selects application LLVM optimization (default 2); s/z favor smaller code.
+Firmware --profile enables optional function timing; console profile reports timings, memory and stack.
+build writes a package-hashed .uvm.map.json sidecar; firmware retains TS line metadata in its ELF.
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
@@ -69,7 +74,7 @@ function parse(argv) {
 	const [command, ...rest] = argv;
 	if (!command || command === "--help" || command === "-h") return { command: "help" };
 	if (command === "aot") return parseAot(rest);
-	if (["firmware", "add", "bind"].includes(command)) return { command, args: rest };
+	if (["firmware", "add", "bind", "debug"].includes(command)) return { command, args: rest };
 	if (command === "targets") {
 		if (rest.length) throw new Error("targets does not accept arguments");
 		return { command };
@@ -268,6 +273,15 @@ async function publishArtifact(output, artifact) {
 	}
 	// All referenced files are durable before the package becomes visible.
 	// Prior assets are never deleted: other packages may still reference them.
+	if (artifact.sourceMap) {
+		validateSourceMap(artifact.sourceMap, artifact.binary);
+		const mapPath = `${output}.map.json`;
+		try { const info = await lstat(mapPath); if (!info.isFile() || info.isSymbolicLink()) throw new Error('Source map output must be a regular file'); }
+		catch (error) { if (error.code !== 'ENOENT') throw error; }
+		const mapTemporary = await temporaryFile(directory, 'silicts-map', JSON.stringify(artifact.sourceMap) + '\n');
+		try { await rename(mapTemporary, mapPath); }
+		finally { await unlink(mapTemporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+	}
 	const temporary = await temporaryFile(directory, "uvm-package", artifact.binary);
 	try { await rename(temporary, output); }
 	finally { await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
@@ -277,6 +291,11 @@ async function main() {
 	const options = parse(process.argv.slice(2));
 	if (options.command === "help") return help();
 	if (options.command === "aot") return buildAot(options);
+	if (options.command === "debug") {
+		const { debugFirmware } = await import('./debug-firmware.mjs');
+		console.log(await debugFirmware(options.args));
+		return;
+	}
 	if (options.command === "firmware") {
 		const { parseFirmware, buildFirmware } = await import("./firmware.mjs");
 		return buildFirmware(parseFirmware(options.args));
