@@ -1007,7 +1007,7 @@ class BootstrapCompiler extends Compiler {
 			this.nativeImports.push({ name: binding.id, version: binding.version });
 		}
 		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 9);
-		if ([binding.result, ...binding.parameters.flat()].some(type => this.primitiveLanguage.nameKind(type))) this.minimumVersion = Math.max(this.minimumVersion, 24);
+		if ([binding.result, ...(binding.parameters ?? []).flat()].some(type => this.primitiveLanguage.nameKind(type))) this.minimumVersion = Math.max(this.minimumVersion, 24);
 		return index;
 	}
 	nativeOptions(fn, binding, arguments_, node) {

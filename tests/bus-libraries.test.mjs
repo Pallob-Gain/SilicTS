@@ -44,6 +44,19 @@ export function exchange(bus:SpiBus):void {
 export function echo(serial:Uart,bytes:SerialBuffer):void {serial.write(bytes);console.log('poll',serial.read());}` };
 const commands = ['i2c 0 72 1900', 'spi 2 aabb', 'serial 1 7f', 'serial 1 00', 'i2c 0 72 ff00', 'reset', 'serial 1 01'];
 
+test('resource materializers and native event initializers coexist with primitive version selection', () => {
+	const input = compile(`${source}
+		import {gpio} from '@silicts/hardware';
+		const button= gpio.input({pin:6,pull:'up'});
+		button.attachInterrupt(level=>{console.log('level',level);},'falling');
+		const word:u32=u32(4294967295);console.log(word);`, files);
+	assert.equal(readFileSync(input).toString('ascii', 0, 4), 'UVMO');
+	const result = execute(input, ['gpio 6 0']);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.replies[0].logs, ['ready', '4294967295']);
+	assert.deepEqual(result.replies[1].logs, ['level false']);
+});
+
 test('ordinary imported functions receive SPI/I2C/UART capabilities and simulation uses explicit replies', () => {
 	const input=compile(source,files);
 	assert.equal(readFileSync(input).toString('ascii',0,4),'UVMD');
