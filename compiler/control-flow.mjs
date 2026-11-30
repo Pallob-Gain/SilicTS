@@ -42,7 +42,8 @@ export class ControlFlowLanguage {
 			// CELL is emitted inside the loop, creating a new lexical environment
 			// on each iteration; earlier callbacks keep their previous cell.
 			this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,!!(initializer.flags&ts.NodeFlags.Const),declaration);
-		}else fn.writeTarget(initializer,value);
+		}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
+		else fn.writeTarget(initializer,value);
 		const loop={finalizerDepth:fn.finalizers.length,breaks:[],continues:[]};fn.loops.push(loop);fn.statement(node.statement);fn.loops.pop();
 		for(const jump of loop.continues)fn.patch(jump);fn.emit(OP.JUMP,0,0,start);fn.patch(exit);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
 	}

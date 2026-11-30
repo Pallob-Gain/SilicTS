@@ -250,25 +250,32 @@ export class LibraryLanguage {
 		fn.emit(OP.ADD, index, index, one); fn.emit(OP.JUMP, 0, 0, start); fn.patch(end);
 		return destination;
 	}
-	copyObject(fn,destination,source,node,define=false) {
-		const name=define?'spread_object':'assign_object';let helper=this.arrayHelpers.get(name);
+	copyObject(fn,destination,source,node,define=false,excluded) {
+		const rest=excluded!==undefined,name=rest?'rest_object':define?'spread_object':'assign_object';let helper=this.arrayHelpers.get(name);
 		if(!helper) {
 			helper=this.compiler.makeFunction(`__${name}`);this.arrayHelpers.set(name,helper);
-			const target=helper.register(node),input=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:2});
+			const target=helper.register(node),input=helper.register(node),omitted=rest?helper.register(node):undefined;this.compiler.callables.push({fn:helper.id,arity:rest?3:2});
 			const nullish=this.op(helper,VALUE.NULLISH,[input],node,false),present=helper.emit(OP.JUMP_FALSE,nullish);helper.emit(OP.RETURN,target);helper.patch(present);
 			const kind=this.op(helper,VALUE.TYPEOF,[input],node,false),supported=[];
 			for(const name of ['object','function','string']){const matches=helper.register(node);helper.emit(OP.EQ,matches,kind,helper.loadConstant(name,node));const next=helper.emit(OP.JUMP_FALSE,matches);supported.push(helper.emit(OP.JUMP));helper.patch(next);}
 			helper.emit(OP.RETURN,target);for(const jump of supported)helper.patch(jump);
 			const keys=this.op(helper,VALUE.KEYS,[input],node),length=this.get(helper,keys,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
 			const begin=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
-			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists),value=this.get(helper,input,key,node);
+			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists);
+			let exclude;
+			if(rest){const included=this.op(helper,VALUE.INCLUDES,[omitted,key,helper.loadConstant(0,node)],node),copy=helper.emit(OP.JUMP_FALSE,included);exclude=helper.emit(OP.JUMP);helper.patch(copy);}
+			const value=this.get(helper,input,key,node);
 			if(define){const yes=helper.loadConstant(true,node);this.op(helper,VALUE.DEFINE,[target,key,value,yes,yes,yes],node);}else this.set(helper,target,key,value,node);
-			helper.patch(skip);helper.emit(OP.ADD,index,index,one);helper.emit(OP.JUMP,0,0,begin);helper.patch(end);helper.emit(OP.RETURN,target);
+			if(exclude!==undefined)helper.patch(exclude);helper.patch(skip);helper.emit(OP.ADD,index,index,one);helper.emit(OP.JUMP,0,0,begin);helper.patch(end);helper.emit(OP.RETURN,target);
 		}
-		fn.calls.add(helper.id);this.use(fn,node);return fn.callValues(OP.CALL,helper.id,[destination,source],node);
+		fn.calls.add(helper.id);this.use(fn,node);return fn.callValues(OP.CALL,helper.id,[destination,source,...(rest?[excluded]:[])],node);
 	}
 	binary(fn, node) {
 		const k = ts.SyntaxKind, kind = node.operatorToken.kind;
+		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
+			this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
+			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value);return value;
+		}
 		if(kind===k.InstanceOfKeyword&&this.global(node.right,'AggregateError')){
 			const value=fn.expression(node.left),result=fn.register(node);fn.emit(OP.IS_ERROR,result,value);
 			const done=fn.emit(OP.JUMP_FALSE,result),name=fn.register(node);fn.emit(OP.ERROR_NAME,name,value);fn.emit(OP.EQ,result,name,fn.loadConstant('AggregateError',node));fn.patch(done);return result;
@@ -407,21 +414,98 @@ export class LibraryLanguage {
 			fn.bind(name,{register,cell:captured,mutable:!constant}); return;
 		}
 		if(!ts.isObjectBindingPattern(name)&&!ts.isArrayBindingPattern(name)) fn.fail(name,'Unsupported binding pattern');
+		const object=ts.isObjectBindingPattern(name);
+		if(object)this.requireObject(fn,value,name);
+		const excluded=object&&name.elements.some(item=>item.dotDotDotToken)?this.op(fn,VALUE.ARRAY,[],name):undefined;
 		for(let index=0;index<name.elements.length;index++) {
 			const item=name.elements[index]; if(ts.isOmittedExpression(item)) continue;
 			let member;
 			if(item.dotDotDotToken) {
-				if(!ts.isArrayBindingPattern(name)) fn.fail(item,'Object rest binding is not implemented');
-				member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
-			} else member=this.get(fn,value,ts.isArrayBindingPattern(name)?fn.loadConstant(index,item):this.key(fn,item.propertyName??item.name,item),item);
-			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item);
+				if(object)member=this.copyObject(fn,this.op(fn,VALUE.OBJECT,[fn.loadConstant(null,item)],item),value,item,true,excluded);
+				else member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
+			} else {
+				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,VALUE.STRING,[key],item,false)],item);
+				member=this.get(fn,value,key,item);
+			}
+			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
 		}
 	}
-	defaultValue(fn, value, initializer, node) {
+	requireObject(fn,value,node) {
+		const nullish=this.op(fn,VALUE.NULLISH,[value],node,false),valid=fn.emit(OP.JUMP_FALSE,nullish);
+		// Use the ordinary fatal operand check; do not invent a catchable error.
+		this.op(fn,VALUE.GET,[value,fn.loadConstant('',node)],node);fn.patch(valid);
+	}
+	assignmentPattern(node) {node=unwrapValue(node);return ts.isObjectLiteralExpression(node)||ts.isArrayLiteralExpression(node);}
+	checkAssignmentPattern(input,sourceType) {
+		if(!sourceType)return;
+		const checker=this.compiler.checker,primitive=this.compiler.primitiveLanguage;let node=unwrapValue(input);
+		if(ts.isBinaryExpression(node)&&node.operatorToken.kind===ts.SyntaxKind.EqualsToken)node=unwrapValue(node.left);
+		if(ts.isObjectLiteralExpression(node)) {
+			for(const property of node.properties)if(!ts.isSpreadAssignment(property)) {
+				let name=property.name;if(ts.isComputedPropertyName(name))name=unwrapValue(name.expression);
+				const key=ts.isIdentifier(property.name)||ts.isStringLiteralLike(name)||ts.isNumericLiteral(name)?name.text:undefined;
+				const symbol=key===undefined?undefined:checker.getPropertyOfType(sourceType,key);
+				const type=symbol?checker.getTypeOfSymbolAtLocation(symbol,node):checker.getIndexTypeOfType(sourceType,ts.IndexKind.String);
+				this.checkAssignmentPattern(ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,type);
+			}
+		}else if(ts.isArrayLiteralExpression(node)) {
+			const kind=this.compiler.collectionLanguage.kind(sourceType),arguments_=sourceType.typeArguments;
+			const element=checker.getIndexTypeOfType(sourceType,ts.IndexKind.Number)??(['set','iterator','iterable'].includes(kind)?arguments_?.[0]:undefined);
+			for(let index=0;index<node.elements.length;index++){
+				const item=node.elements[index];if(ts.isOmittedExpression(item)||ts.isSpreadElement(item))continue;
+				const symbol=checker.getPropertyOfType(sourceType,String(index));
+				this.checkAssignmentPattern(item,symbol?checker.getTypeOfSymbolAtLocation(symbol,node):element);
+			}
+		}else if(primitive.typeKind(sourceType)&&!primitive.kind(node)&&(checker.getTypeAtLocation(node).flags&ts.TypeFlags.NumberLike))
+			this.compiler.fail(node,'Use Number(value) explicitly when destructuring a native primitive into ordinary number');
+	}
+	assignmentElement(fn,input,read,initializer) {
+		let target=unwrapValue(input);
+		if(ts.isBinaryExpression(target)&&target.operatorToken.kind===ts.SyntaxKind.EqualsToken){initializer=target.right;target=unwrapValue(target.left);}
+		const nested=this.assignmentPattern(target),reference=nested?undefined:this.compiler.primitiveLanguage.reference(fn,target);
+		let value=read();
+		if(initializer)value=this.defaultValue(fn,value,initializer,input,this.compiler.primitiveLanguage.kind(target));
+		if(nested)this.assignPattern(fn,target,value);
+		else reference.set(this.compiler.primitiveLanguage.boundary(fn,target,value));
+	}
+	assignPattern(fn,input,value) {
+		const pattern=unwrapValue(input);
+		if(ts.isObjectLiteralExpression(pattern)) {
+			this.requireObject(fn,value,pattern);
+			const excluded=pattern.properties.some(ts.isSpreadAssignment)?this.op(fn,VALUE.ARRAY,[],pattern):undefined;
+			for(const property of pattern.properties) {
+				if(ts.isSpreadAssignment(property)) {
+					this.assignmentElement(fn,property.expression,()=>this.copyObject(fn,this.op(fn,VALUE.OBJECT,[fn.loadConstant(null,property)],property),value,property,true,excluded));
+					continue;
+				}
+				if(!ts.isPropertyAssignment(property)&&!ts.isShorthandPropertyAssignment(property))fn.fail(property,'Destructuring assignments require properties or a final rest target');
+				const key=this.key(fn,property.name);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,VALUE.STRING,[key],property,false)],property);
+				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>this.get(fn,value,key,property),property.objectAssignmentInitializer);
+			}
+			return;
+		}
+		if(ts.isArrayLiteralExpression(pattern)) {
+			const collections=this.compiler.collectionLanguage,iterator=collections.iterator(fn,value,0,pattern);
+			for(const item of pattern.elements) {
+				if(ts.isOmittedExpression(item)){collections.next(fn,iterator,item);continue;}
+				if(ts.isSpreadElement(item)) {
+					this.assignmentElement(fn,item.expression,()=>{
+						const result=this.op(fn,VALUE.ARRAY,[],item);
+						collections.iterate(fn,iterator,item,entry=>this.op(fn,VALUE.PUSH,[result,entry],item));return result;
+					});
+				}else this.assignmentElement(fn,item,()=>collections.value(fn,collections.next(fn,iterator,item).result,item));
+			}
+			return;
+		}
+		fn.fail(pattern,'Unsupported destructuring assignment target');
+	}
+	defaultValue(fn, value, initializer, node, primitiveKind=0) {
 		const result=fn.register(node); fn.emit(OP.MOVE,result,value);
 		const missing=fn.register(node); fn.emit(OP.EQ,missing,value,this.undefined(fn,node));
-		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer)); fn.patch(done); return result;
+		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer,primitiveKind)); fn.patch(done); return result;
 	}
 	call(fn, node) {
 		const expression=unwrapValue(node.expression), args=[...node.arguments];

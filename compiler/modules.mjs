@@ -66,6 +66,10 @@ export class SourceGraph {
 		this.visiting.delete(source); this.visited.add(source); this.files.push(source);
 	}
 	finalize() {
+		// Nested declarations retain lexical identities, but participate in the
+		// same reachability and callback analysis as module functions.
+		const functions=node=>{if(ts.isFunctionDeclaration(node)&&node.body)this.functions.add(node);ts.forEachChild(node,functions);};
+		for(const source of this.files)functions(source);
 		// Retain the compact static function-table path only when all references
 		// are direct member calls. A table used as a value is an ordinary object.
 		const bySymbol=new Map([...this.namespaces].map(declaration=>[this.checker.getSymbolAtLocation(declaration.name),declaration]));
@@ -128,7 +132,7 @@ export class SourceGraph {
 		for (const item of clause?.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings.elements : []) {
 			if (item.isTypeOnly) continue;
 			const target = this.checker.getAliasedSymbol(this.checker.getSymbolAtLocation(item.name));
-			if (!target?.declarations?.some(declaration => ts.isFunctionDeclaration(declaration) || ts.isVariableDeclaration(declaration) || ts.isClassDeclaration(declaration)))
+			if (!target?.declarations?.some(declaration => ts.isFunctionDeclaration(declaration) || ts.isVariableDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isEnumDeclaration(declaration)))
 				this.fail(item, 'Imports must name an executable source declaration');
 		}
 		this.visit(source);

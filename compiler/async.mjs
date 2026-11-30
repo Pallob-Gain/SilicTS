@@ -31,12 +31,13 @@ export class AsyncLanguage {
 	}
 	valueSymbol(node) {
 		const declaration=this.compiler.graph.functionDeclaration(node);
-		return declaration&&this.isFunctionValue(node)?this.namedValues.get(declaration):undefined;
+		return declaration&&(!ts.isSourceFile(declaration.parent)||this.isFunctionValue(node))?this.namedValues.get(declaration):undefined;
 	}
 	prepareNamedValues(fn) {
 		// Module declarations have one identity per mount. Only reachable value
 		// references need a cell; direct calls keep the older function-table path.
 		for(const [declaration,symbol] of this.namedValues) {
+			if(!ts.isSourceFile(declaration.parent))continue;
 			this.use(fn,declaration);
 			const initial=fn.loadConstant(null,declaration),register=fn.register(declaration);
 			fn.emit(OP.CELL,register,initial);fn.scopes[0].set(symbol,{register,cell:true,mutable:false});
@@ -47,6 +48,7 @@ export class AsyncLanguage {
 		if(!symbol)return;
 		const local=fn.localSymbol(symbol);if(!local?.cell)fn.fail(node,'Function declaration value is outside its lexical environment');
 		this.use(fn,node);
+		if(!ts.isSourceFile(declaration.parent)){const value=fn.register(node);fn.emit(OP.CELL_GET,value,local.register);return value;}
 		const value=fn.register(node),missing=fn.register(node);fn.emit(OP.CELL_GET,value,local.register);
 		fn.emit(OP.EQ,missing,value,fn.loadConstant(null,node));const present=fn.emit(OP.JUMP_FALSE,missing);
 		const initialized=this.closure(fn,declaration,node);fn.emit(OP.CELL_SET,local.register,initialized);fn.emit(OP.MOVE,value,initialized);fn.patch(present);return value;
@@ -59,14 +61,14 @@ export class AsyncLanguage {
 			if (ts.isFunctionDeclaration(node)) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 				const fn = this.compiler.graph.functionDeclaration(node);
-				if(fn&&this.compiler.graph.functions.has(fn)&&this.isFunctionValue(node))this.namedValues.set(fn,this.compiler.bindingSymbol(node));
+				if(fn&&this.compiler.graph.functions.has(fn)&&(!ts.isSourceFile(fn.parent)||this.isFunctionValue(node)))this.namedValues.set(fn,this.compiler.bindingSymbol(node));
 				if (fn && this.compiler.graph.functions.has(fn) && !reachable.has(fn)) {
 					reachable.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
 				}
 			}
 			if (ts.isIdentifier(node)) {
 				const symbol = this.compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
-				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration)) && owner(declaration) !== owner(node))
+				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && owner(declaration) !== owner(node))
 					this.captured.add(symbol);
 			}
 			ts.forEachChild(node, visit);
@@ -109,19 +111,28 @@ export class AsyncLanguage {
 		return false;
 	}
 	prepareScope(fn, statements) {
+		this.compiler.enumLanguage?.prepareScope(fn,statements);
+		const prepareName=(name,constant)=>{
+			if(!ts.isIdentifier(name)){for(const item of name.elements)if(!ts.isOmittedExpression(item))prepareName(item.name,constant);return;}
+			const symbol=this.compiler.checker.getSymbolAtLocation(name);
+			if(!this.captured.has(symbol))return;
+			this.use(fn,name);const register=fn.register(name);fn.emit(OP.CELL,register,65535);
+			fn.bind(name,{register,cell:true,mutable:!constant});
+		};
+		for(const statement of statements)if(ts.isClassDeclaration(statement)&&statement.name)prepareName(statement.name,false);
 		for (const statement of statements) if (ts.isVariableStatement(statement)) {
 			for (const declaration of statement.declarationList.declarations) {
-				const symbol = this.compiler.checker.getSymbolAtLocation(declaration.name);
-				if (!this.captured.has(symbol) || !ts.isIdentifier(declaration.name)) continue;
 				// Resource declarations and inert configuration remain compile-time values.
 				const init = declaration.initializer;
 				if (fn === this.startup && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticSetup(init)) continue;
-				this.use(fn, declaration);
-				const register = fn.register(declaration);
-				fn.emit(OP.CELL, register, 65535);
-				fn.bind(declaration.name, { register, cell: true, mutable: !(statement.declarationList.flags & ts.NodeFlags.Const) });
+				prepareName(declaration.name,!!(statement.declarationList.flags&ts.NodeFlags.Const));
 			}
 		}
+		const declarations=statements.filter(node=>ts.isFunctionDeclaration(node)&&!ts.isSourceFile(node.parent)&&this.namedValues.has(node));
+		// Allocate every cell first: mutually recursive declarations and future
+		// let/const captures must share the current activation's environment.
+		for(const declaration of declarations){const register=fn.register(declaration);fn.emit(OP.CELL,register,65535);fn.bind(declaration.name,{register,cell:true,mutable:true});}
+		for(const declaration of declarations)fn.emit(OP.CELL_SET,fn.local(declaration.name).register,this.closure(fn,declaration));
 	}
 	function(fn, declaration, node = declaration) {
 		const compiler = this.compiler;

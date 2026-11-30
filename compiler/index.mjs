@@ -13,6 +13,7 @@ import { LibraryLanguage, VALUE, unwrapValue } from './library.mjs';
 import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
+import { EnumLanguage } from './enums.mjs';
 import { ComponentTemplates } from './components.mjs';
 import { nativeWidget } from './widgets.mjs';
 import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
@@ -521,6 +522,7 @@ class BootstrapCompiler extends Compiler {
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
 		this.libraryLanguage = new LibraryLanguage(this);
+		this.enumLanguage = new EnumLanguage(this);
 		this.collectionLanguage = new CollectionLanguage(this);
 		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		this.classes = new ClassLanguage(this);
@@ -783,6 +785,7 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticShape(node, seen = new Set()) {
 		node = unwrap(node);
+		if(this.enumLanguage?.constantValue(node,true))return true;
 		if (isStaticScalarExpression(node)) {
 			// Folding is optional for ordinary program expressions. Non-finite
 			// numbers must retain runtime arithmetic, since package constants
@@ -813,6 +816,7 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticValue(node, probe = false) {
 		node = unwrap(node);
+		const enumConstant=this.enumLanguage?.constantValue(node,true);if(enumConstant)return enumConstant.value;
 		const prop = this.components?.prop(node);
 		if (prop?.kind === 'scalar') return prop.value;
 		if (isStaticScalarExpression(node))
@@ -1193,7 +1197,7 @@ class FunctionCompiler {
 	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile)); }
 	bind(node, value) { this.scopes.at(-1).set(this.compiler.checker.getSymbolAtLocation(node), value); }
 	local(node) {
-		const symbol = this.compiler.graph?.resolve(this.compiler.checker.getSymbolAtLocation(node)) ?? this.compiler.checker.getSymbolAtLocation(node);
+		const symbol = this.compiler.resolveSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node);
 		return this.localSymbol(symbol);
 	}
 	localSymbol(symbol) {
@@ -1219,6 +1223,7 @@ class FunctionCompiler {
 		}
 	}
 	readTarget(node) {
+		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const functionValue=this.compiler.asyncLanguage?.readNamedValue(this,node);
 		if(functionValue!==undefined)return functionValue;
 		const collection = this.compiler.collectionLanguage?.property(this,node);
@@ -1273,6 +1278,7 @@ class FunctionCompiler {
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
 		node = unwrap(node);
+		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
 		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
 		const collectionValue=this.compiler.collectionLanguage?.construct(this,node);
@@ -1452,7 +1458,7 @@ class FunctionCompiler {
 		}
 	}
 	loop(node) {
-		const isFor = ts.isForStatement(node);
+		const isFor = ts.isForStatement(node), isDo = ts.isDoStatement(node);
 		this.scopes.push(new Map());
 		if (isFor && node.initializer) {
 			if (ts.isVariableDeclarationList(node.initializer)) this.variables(node.initializer);
@@ -1462,7 +1468,7 @@ class FunctionCompiler {
 		// the first iteration's condition and body.
 		if (isFor) this.iterationBindings(node.initializer);
 		const start = this.instructions.length, condition = isFor ? node.condition : node.expression;
-		const exit = condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
+		let exit = !isDo && condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
 		const loop = { finalizerDepth: this.finalizers.length, breaks: [], continues: [] };
 		this.loops.push(loop);
 		this.statement(node.statement);
@@ -1472,6 +1478,7 @@ class FunctionCompiler {
 		// increment. Previously queued closures retain the prior iteration cell.
 		if (isFor) this.iterationBindings(node.initializer);
 		if (isFor && node.incrementor) this.discardExpression(node.incrementor);
+		if (isDo) exit = this.emit(OP.JUMP_FALSE, this.condition(condition));
 		this.emit(OP.JUMP, 0, 0, start);
 		if (exit !== undefined) this.patch(exit);
 		for (const jump of loop.breaks) this.patch(jump);
@@ -1555,6 +1562,12 @@ class FunctionCompiler {
 		}
 	}
 	statement(node) {
+		if(ts.isEnumDeclaration(node)){this.compiler.enumLanguage.declaration(this,node);return;}
+		if(ts.isFunctionDeclaration(node)) {
+			if(node.body&&node.asteriskToken)this.fail(node,'Generator functions are unsupported');
+			if(!ts.isBlock(node.parent)&&!ts.isCaseClause(node.parent)&&!ts.isDefaultClause(node.parent)&&!ts.isSourceFile(node.parent))this.fail(node,'Function declarations require a lexical block');
+			return;
+		}
 		if(this.compiler.controlFlowLanguage?.statement(this,node))return;
 		if(ts.isClassDeclaration(node)&&this.compiler.classes){this.compiler.classes.declaration(this,node);return;}
 		if (ts.isBlock(node)) { this.block(node); return; }
@@ -1589,7 +1602,7 @@ class FunctionCompiler {
 			else this.patch(branch);
 			return;
 		}
-		if (ts.isForStatement(node) || ts.isWhileStatement(node)) { this.loop(node); return; }
+		if (ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node)) { this.loop(node); return; }
 		if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
 			if (node.label) this.fail(node, 'Labeled break and continue are unsupported');
 			const loop = ts.isBreakStatement(node)?this.loops.at(-1):this.loops.findLast(scope=>scope.kind!=='switch');

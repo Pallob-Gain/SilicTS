@@ -22,10 +22,11 @@ Evidence: [module analysis](../compiler/modules.mjs), [compiler checks and lower
 | Generic type aliases, conditional/mapped types, type queries | Implemented | Type-only use is checked and erased; resulting runtime operations must be supported. |
 | Named type-only imports and exports | Implemented | Erased after type checking. |
 | `let` and `const` declarations | Implemented | Lexical scope, shared captures, and supported imported module initialization. |
-| Object/array destructuring | Partial | Binding patterns, nested bindings, defaults, and array rest; object rest and destructuring assignment are not implemented. |
+| Object/array destructuring | Partial | Nested binding and assignment patterns, defaults, object/array rest, computed keys and ordered single evaluation. Array assignment supports built-in iterables; array bindings retain ordinary indexed-array behavior. No custom iterator protocols. See [compatibility tests](../tests/language-compatibility.test.mjs). |
 | `var` declarations | Not implemented | Use lexical `let`/`const`. |
 | Type assertions, `satisfies`, non-null assertions | Implemented | Checked and erased; assertions do not validate runtime values or create native capabilities. |
-| `enum`, `const enum`, runtime `namespace` | Not implemented | Declarations that require these lowering rules are rejected. |
+| `enum`, `const enum` | Implemented | Numeric/string/mixed enums, numeric reverse mappings, computed initializers, merged declarations, local enums and source imports/reexports. Const enum members inline and erase. Ambient runtime enum values require an executable implementation. |
+| Runtime `namespace` | Not implemented | Runtime namespace declarations and enum/namespace merging remain unsupported. |
 | User-defined classes and custom instances | Implemented | Constructors, fields, parameter properties, methods, inheritance/overrides, `super`, static members/blocks, getters/setters, and branded private members; see [class guide](classes-guide.md). Built-in subclassing is separate unfinished work. |
 | Modern decorators and auto-accessors | Partial | Class/member decorators, replacements, initializers, and public/private accessors. No legacy decorators, parameter decorators, Symbol metadata, or emitted type metadata. See [Node comparisons](../tests/class-libraries.test.mjs). |
 | `any` / `unknown` runtime values | Partial | Supported values can cross generic/dynamic boundaries, including JSON and decorator helpers. This does not implement arbitrary JavaScript operations or bypass native-handle checks. |
@@ -38,13 +39,13 @@ Evidence: [module guide](modules-guide.md), [async guide](async-guide.md), [loop
 | --- | --- | --- |
 | Named functions, calls, returns, recursion | Implemented | Supported argument/result types; bounded call depth and register storage. |
 | Arrow functions, function expressions, lexical closures | Implemented | Supported UVM10 contexts; captured variables use shared cells. Static UI/UART roots retain their documented startup-capture restrictions. |
-| Nested named function declarations | Not implemented | Use a supported local arrow or function expression. |
+| Nested named function declarations | Implemented | Lexical-block hoisting, stable identity per activation, mutual recursion, shared captures, per-iteration environments and async declarations. Captured lexical reads retain TDZ checks. |
 | Generic functions and overload declarations | Implemented | Type parameters erase; reachable implementations compile once with supported runtime operations. |
-| Default, optional, rest, or destructured parameters | Partial | Supported binding patterns and array rest; object rest remains unsupported. See [source-library tests](../tests/library.test.mjs). |
+| Default, optional, rest, or destructured parameters | Partial | Supported binding patterns, defaults, array rest and object rest. No arbitrary custom iterator destructuring. See [source-library tests](../tests/library.test.mjs). |
 | `if` / `else`, conditional expressions (`condition ? a : b`) | Implemented | JavaScript truthiness, including objects and empty/non-empty strings. |
 | Classic `for` and `while` | Implemented | Unlabelled `break`/`continue`, lexical loop variables, and applicable `finally` cleanup. There is no default instruction cap; explicit budgets remain available. |
 | `switch` | Implemented | Strict matching, case-expression order, fallthrough, default, break, outer-loop continue, and finally unwinding; interpreter and LLVM AOT. |
-| `do...while` | Not implemented | Use `while` or `for` for now. |
+| `do...while` | Implemented | Body runs before its condition; break/continue, awaited bodies/conditions, finally cleanup and explicit instruction budgets retain their existing semantics. |
 | `for...of`, `for...in`, built-in iterators | Partial | Arrays, strings by Unicode code point, numeric typed arrays, Buffer, Map/Set and their iterators; prototype-aware enumerable string keys for `for...in`. Fresh per-iteration lexical bindings and `await` inside the body. No `for await...of`, custom Symbol iterators, generators, or iterator helpers. See [collections](collections-guide.md). |
 | Labels and labelled `break`/`continue` | Not implemented | Unlabelled loop exits work. |
 | Generators and `yield` | Not implemented | `scheduler.yield()` is a separate SDK operation, not generator syntax. |
