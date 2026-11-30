@@ -10,6 +10,23 @@ application LLVM optimization and C++ component optimization are recorded below.
 No floating-point fast-math flags were enabled. Watchdog/cancellation observation,
 PSRAM-safe atomics and explicit scheduling calls remain enabled.
 
+## Automatic numeric representation
+
+Source `number` still follows binary64 semantics. The native compiler may choose
+a narrower representation only when its type and range analysis proves identical
+results through the relevant operations and control flow. The current integer
+specialization uses nonnegative 32-bit ranges; it is not general signed `i32`
+inference. An integer initializer alone does not prove that later values remain
+integral or fit 32 bits.
+
+Fractional `number` values are not automatically converted to `f32`: single
+precision has 24 significant binary bits, compared with binary64's 53. Such a
+conversion can alter rounding, accumulated error and branch decisions. ESP32-S3
+has hardware single-precision support, while double-precision arithmetic uses
+software, as described in the [ESP-IDF speed guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32s3/api-guides/performance/speed.html).
+Explicit native numeric types, including `f32`, remain a separate pending feature;
+ordinary TypeScript aliases would not implement their arithmetic or ABI semantics.
+
 ## Unchanged loop example
 
 [`examples/loop/main.ts`](../examples/loop/main.ts) increments a `number` counter
@@ -22,14 +39,20 @@ arithmetic benchmark.
 | --- | --- | ---: | ---: |
 | Original operation helpers and per-instruction checks | `-Os` | 32,185,172 | 816,800 |
 | Direct binary64 scalar arithmetic and bounded checkpoints | `-O2` | 2,918,784 / 2,918,815 / 2,918,812 | 821,040 |
-| Proven 32-bit integer arithmetic and bounded checkpoints | `-O2` | 500,354 / 500,389 / 500,385 | 820,976 |
+| Proven 32-bit integer arithmetic, sparse scalar bridges and bounded checkpoints | `-O2` | 500,353 / 500,389 / 500,386 | 820,976 |
 
 The intermediate scalar version improved this example by about 11 times; the
-integer version improves it by about 64.3 times (median 500,385 microseconds). The
+integer version improves it by about 64.3 times (median 500,386 microseconds). The
 optimization level changed as well as code generation, so this comparison is
 the end-to-end firmware improvement, not an isolated measurement of either
 change. The portable package is identical in both builds: SHA-256
 `4b574075d37fceb93236db6b4351856b723686397470d3dc669153e5a8af08de`.
+
+An additional `--opt 3` build produced an application object identical byte for
+byte to `--opt 2` for this example (SHA-256
+`09f6c3d0274c8180a57fd241a2d489dfba75f58d7c8e5b76c5fc3a2fc1008fe4`).
+There is therefore no additional application-code improvement from `-O3` for
+this workload; it was not reported as a separate physical timing sample.
 
 ## Matched C++ binary64 computation
 
@@ -43,17 +66,18 @@ can still make different optimization decisions.
 
 | Workload | SilicTS samples, microseconds | C++ samples, microseconds | Median SilicTS / C++ |
 | --- | --- | --- | ---: |
-| Pure recurrence | 49,176 / 49,143 / 49,122 | 45,650 / 45,636 / 45,620 | 1.077 |
-| Recurrence plus 20 yields | 98,000 / 98,526 / 98,539 | 79,417 / 79,741 / 79,406 | 1.241 |
+| Pure recurrence | 49,170 / 49,068 / 49,133 | 45,649 / 45,556 / 45,629 | 1.077 |
+| Recurrence plus 20 yields | 98,989 / 99,545 / 99,506 | 79,413 / 79,900 / 79,404 | 1.253 |
 
 This demonstrates about 7.7% overhead for this floating-point computation and
-24.1% for its yielding variant. It does not establish universal C++ parity.
+25.3% for its yielding variant. It does not establish universal C++ parity.
 The yielded version uses the same platform yield function on both sides, but
 also performs additional arithmetic and crosses managed/native boundaries.
 Scheduling waits and RTOS preemption contribute to the measurements.
 
-These samples precede integer specialization and retain the `number`/`double`
-contract. An integer C++ kernel or explicit single-precision kernel is a different
+These samples use the final emitter, including sparse scalar bridges. This
+kernel retains the `number`/`double` contract because its runtime arguments do
+not establish a bounded integer range. An integer C++ kernel or explicit single-precision kernel is a different
 comparison. Ordinary `number` is not silently changed to `f32`.
 
 ## Matched C++ integer computation
@@ -67,12 +91,12 @@ seed 17, 53,115 for seed 23. Both application and C++ reference use `-Os`.
 
 | Workload | SilicTS samples, microseconds | C++ samples, microseconds | Median SilicTS / C++ |
 | --- | --- | --- | ---: |
-| Pure integer recurrence | 2,911 / 2,899 / 2,899 | 1,135 / 1,125 / 1,129 | 2.568 |
-| Integer recurrence plus 20 yields | 20,504 / 20,328 / 20,120 | 19,624 / 19,364 / 19,626 | 1.036 |
+| Pure integer recurrence | 2,907 / 2,903 / 2,899 | 1,136 / 1,135 / 1,127 | 2.558 |
+| Integer recurrence plus 20 yields | 20,496 / 20,302 / 20,135 | 19,650 / 19,334 / 19,650 | 1.033 |
 
-The integer computation remains about 2.57 times the C++ reference time, despite
+The integer computation remains about 2.56 times the C++ reference time, despite
 the much larger improvement over the original backend. Yielding dominates the
-second case, reducing the measured difference to about 3.6%. The native backend
+second case, reducing the measured difference to about 3.3%. The native backend
 still accounts for executed instructions and polls cancellation/watchdog state;
 the standalone C++ arithmetic kernel does not. These results identify remaining
 overhead rather than justify removing safety checks or reducing number precision.
@@ -93,8 +117,8 @@ ESP32 performance evidence. Inspect emitted LLVM and target disassembly when
 claiming that a runtime helper or software arithmetic operation was removed.
 
 Local evidence is retained under ignored `out/`: `native-opt-baseline.log`,
-`loop-native-opt-repeat.log`, `loop-native-integer-repeat.log`,
-`native-aot-benchmark-serial.log`, `native-aot-integer-benchmark-serial.log`, and their firmware
+`loop-native-opt-repeat.log`, `loop-native-sparse-repeat.log`,
+`native-aot-benchmark-sparse-serial.log`, `native-aot-integer-benchmark-sparse-serial.log`, and their firmware
 directories, build logs and upload logs. Generated firmware and toolchains are
 not committed. See [AOT ABI v3](spec/aot-abi-v3.md) for checks, numeric semantics,
 strict-budget fallback and native-object compatibility.

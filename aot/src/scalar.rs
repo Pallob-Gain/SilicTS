@@ -3,10 +3,14 @@
 // the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
 use crate::ir::{Function, Operation, Program};
 use crate::{check_status, operation_name, throw_status};
+use std::collections::VecDeque;
 use std::fmt::Write;
 use uvm_runtime::aot::Constant;
 
 const MAX_PENDING: usize = 256;
+// Bound optional bridge expansion even for highly branching functions. A
+// rejected specialization retains the fully supported strict native emitter.
+const MAX_BRIDGE_SLOTS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -228,6 +232,78 @@ pub(crate) struct Analysis {
     groups: Vec<(usize, usize)>,
     resumes: Vec<usize>,
     suspends: bool,
+    dirty_at: Vec<Vec<usize>>,
+}
+
+/// Registers that may have been written natively since the preceding bridge.
+/// A generic operation flushes before either its normal or exception edge, so
+/// both successors start clean. Runtime dirty guards still handle path joins.
+fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
+    let count = function.blocks.len();
+    let mut incoming = vec![vec![false; function.registers]; count];
+    let mut reached = vec![false; count];
+    let mut queued = vec![false; count];
+    let mut work = VecDeque::from([0]);
+    reached[0] = true;
+    queued[0] = true;
+    while let Some(pc) = work.pop_front() {
+        queued[pc] = false;
+        let block = &function.blocks[pc];
+        let mut outgoing = if pure[pc] {
+            incoming[pc].clone()
+        } else {
+            vec![false; function.registers]
+        };
+        if pure[pc] {
+            if let Operation::Value { a, .. } = block.operation {
+                outgoing[a] = true;
+            }
+        }
+        let mut successors = Vec::with_capacity(3);
+        match block.operation {
+            Operation::Jump { target } => successors.push(target),
+            Operation::Branch { when_false, .. } => {
+                successors.push(when_false);
+                successors.push(pc + 1);
+            }
+            Operation::Return { .. } | Operation::Throw { .. } => {}
+            _ => successors.push(pc + 1),
+        }
+        if !pure[pc] {
+            if let Some(catch) = block.catch {
+                successors.push(catch.block);
+            }
+        }
+        for next in successors.into_iter().filter(|next| *next < count) {
+            let mut changed = !reached[next];
+            reached[next] = true;
+            for (destination, source) in incoming[next].iter_mut().zip(&outgoing) {
+                if *source && !*destination {
+                    *destination = true;
+                    changed = true;
+                }
+            }
+            if changed && !queued[next] {
+                work.push_back(next);
+                queued[next] = true;
+            }
+        }
+    }
+    incoming
+        .into_iter()
+        .enumerate()
+        .map(|(pc, dirty)| {
+            if pure[pc] {
+                Vec::new()
+            } else {
+                dirty
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(register, dirty)| dirty.then_some(register))
+                    .collect()
+            }
+        })
+        .collect()
 }
 
 impl Analysis {
@@ -249,6 +325,16 @@ impl Analysis {
             .map(|block| pure(block.operation, &kinds, program))
             .collect();
         if !pure.iter().any(|value| *value) {
+            return None;
+        }
+        let dirty_at = dirty_boundaries(function, &pure);
+        let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
+            + if suspends {
+                kinds.iter().filter(|kind| kind.native()).count()
+            } else {
+                0
+            };
+        if bridge_slots > MAX_BRIDGE_SLOTS {
             return None;
         }
         let mut starts = vec![false; function.blocks.len()];
@@ -303,6 +389,7 @@ impl Analysis {
                 resumes
             },
             suspends,
+            dirty_at,
         })
     }
 }
@@ -322,8 +409,10 @@ fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     .unwrap();
 }
 
-fn flush(out: &mut String, kinds: &[Kind], pc: usize) {
-    for (register, kind) in kinds.iter().enumerate().filter(|(_, kind)| kind.native()) {
+fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
+    for &register in registers {
+        let kind = &kinds[register];
+        debug_assert!(kind.native());
         let ty = kind.llvm();
         writeln!(out, "  %dirty_{pc}_{register} = load i1, ptr %dirty_{register}\n  br i1 %dirty_{pc}_{register}, label %flush_{pc}_{register}, label %flushed_{pc}_{register}\nflush_{pc}_{register}:\n  %flush_value_{pc}_{register} = load {ty}, ptr %r{register}").unwrap();
         match kind {
@@ -549,7 +638,7 @@ pub(crate) fn emit(
         }
         let pc = start;
         checkpoint(out, id, pc, &format!("effect_{pc}"));
-        flush(out, &analysis.kinds, pc);
+        flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
         writeln!(
             out,
             "  %tick_{pc} = call i32 @uvm_aot_tick(ptr %ctx, i32 {id}, i32 {pc})"
@@ -594,4 +683,147 @@ pub(crate) fn emit(
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
     writeln!(out, "pc_{}:\n  unreachable\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, CatchTarget};
+
+    fn function(operations: Vec<Operation>, registers: usize) -> Function {
+        Function {
+            name: "dirty fixture".into(),
+            registers,
+            arity: 0,
+            captures: 0,
+            is_async: false,
+            receives_this: false,
+            rest_index: None,
+            modern_values: true,
+            blocks: operations
+                .into_iter()
+                .enumerate()
+                .map(|(pc, operation)| Block {
+                    pc,
+                    operation,
+                    catch: None,
+                })
+                .collect(),
+        }
+    }
+    fn constant(a: usize) -> Operation {
+        Operation::Value {
+            opcode: 0,
+            a,
+            b: 0,
+            c: 0,
+        }
+    }
+    fn effect(a: usize) -> Operation {
+        Operation::Value {
+            opcode: 18,
+            a,
+            b: 0,
+            c: 0,
+        }
+    }
+
+    #[test]
+    fn dirty_diamond_unions_writes_and_effects_clear_following_boundaries() {
+        let function = function(
+            vec![
+                constant(0),
+                Operation::Branch {
+                    register: 1,
+                    when_false: 4,
+                },
+                constant(2),
+                Operation::Jump { target: 5 },
+                effect(0),
+                effect(0),
+                Operation::Return { register: 0 },
+            ],
+            3,
+        );
+        let dirty = dirty_boundaries(&function, &[true, true, true, true, false, false, false]);
+        assert_eq!(dirty[4], vec![0]);
+        assert_eq!(dirty[5], vec![0, 2]);
+        assert!(dirty[6].is_empty());
+    }
+
+    #[test]
+    fn backedge_reaches_an_effect_before_the_next_native_write() {
+        let function = function(
+            vec![
+                Operation::Jump { target: 2 },
+                effect(0),
+                constant(0),
+                Operation::Branch {
+                    register: 1,
+                    when_false: 1,
+                },
+                Operation::Return { register: 0 },
+            ],
+            2,
+        );
+        let dirty = dirty_boundaries(&function, &[true, false, true, true, false]);
+        assert_eq!(dirty[1], vec![0]);
+        assert_eq!(dirty[4], vec![0]);
+    }
+
+    #[test]
+    fn caught_calls_start_clean_and_handler_writes_become_dirty() {
+        let mut function = function(
+            vec![
+                constant(0),
+                Operation::Call {
+                    target: 0,
+                    destination: 2,
+                    arguments: 0,
+                },
+                effect(0),
+                constant(1),
+                effect(1),
+                Operation::Return { register: 1 },
+            ],
+            3,
+        );
+        function.blocks[1].catch = Some(CatchTarget {
+            block: 3,
+            register: 2,
+        });
+        let dirty = dirty_boundaries(&function, &[true, false, false, true, false, false]);
+        assert_eq!(dirty[1], vec![0]);
+        assert!(dirty[2].is_empty());
+        assert_eq!(dirty[4], vec![1]);
+        assert!(dirty[5].is_empty());
+    }
+
+    #[test]
+    fn many_scalar_effect_pairs_keep_native_ir_growth_linear() {
+        fn emit(pairs: usize) -> String {
+            let mut operations = Vec::new();
+            for register in 0..pairs {
+                operations.extend([constant(register), effect(register)]);
+            }
+            operations.push(Operation::Return { register: 0 });
+            let program = Program {
+                fingerprint: 0,
+                abi_version: uvm_runtime::aot::ABI_VERSION,
+                constants: vec![Constant::Number(1.0)],
+                functions: vec![function(operations, pairs)],
+            };
+            crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap()
+        }
+        let small = emit(64);
+        let large = emit(128);
+        assert!(large.contains("define internal i32 @uvm_aot_fn_0_fast"));
+        assert!(
+            large.len() < small.len() * 3,
+            "IR grew from {} to {} bytes",
+            small.len(),
+            large.len()
+        );
+        assert_eq!(large.matches("call i32 @uvm_aot_set_number").count(), 128);
+    }
 }

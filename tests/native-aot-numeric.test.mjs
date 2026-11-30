@@ -270,6 +270,39 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			assert.match(ir, /call i32 @uvm_aot_register_initialized/, 'Resumption must distinguish absent locals from initialized wrong-type values');
 		});
 
+		await t.test('sparse scalar flushes preserve dirty values across joins, backedges and clean resumes', async () => {
+			const app = await compile(`
+				function diamond(flag:boolean):void{
+					let value=1.25;console.log('base',value);
+					if(flag)value+=2.5;
+					console.log('join',value);
+					if(flag)value+=4;else console.log('branch',value);
+					console.log('join2',value);
+					for(let i=0;i<4;i++){
+						if(i%2===0)value+=0.5;else console.log('clean',value);
+					}
+					console.log('tail',value);
+				}
+				async function resumed(flag:boolean):Promise<void>{
+					let value=2.25;console.log('resume start',value);
+					await Promise.resolve();
+					if(flag)value+=1;
+					await Promise.resolve();
+					console.log('resume end',value);
+				}
+				diamond(true);diamond(false);
+				await resumed(true);await resumed(false);console.log('done');
+			`);
+			const expected = await completeAsync(app.runtime, [app.input]);
+			const actual = await completeAsync(app.output, []);
+			assert.deepEqual(actual, expected);
+			assert.deepEqual(actual, [
+				'base 1.25', 'join 3.75', 'join2 7.75', 'clean 8.25', 'clean 8.75', 'tail 8.75',
+				'base 1.25', 'join 1.25', 'branch 1.25', 'join2 1.25', 'clean 1.75', 'clean 2.25', 'tail 2.25',
+				'resume start 2.25', 'resume end 3.25', 'resume start 2.25', 'resume end 2.25', 'done',
+			]);
+		});
+
 		await t.test('an optimized infinite numeric loop remains interruptible by the watchdog', async () => {
 			const app = await compile(`import {watchdog} from '@silicts/system';
 				watchdog.start({timeoutMs:30});

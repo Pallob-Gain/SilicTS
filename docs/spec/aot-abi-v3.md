@@ -49,8 +49,39 @@ type; a failed type guard on an occupied slot requires the general path.
 
 Materialize modified scalar values before helpers that consume managed registers,
 calls, returns and exceptions. Preserve managed lifetime/accounting rules at the
-boundary. Suspended execution must never retain pointers into a returned native
-stack frame. Unsupported optimization regions use the general implementation.
+boundary. The emitter computes a forward **may-dirty** set for each boundary:
+pure native writes add their destination, control-flow joins take the union,
+and every generic operation flushes the incoming set before clearing it for
+both normal and exception successors. Only registers in that set need emitted
+stores. Per-register runtime dirty flags remain necessary: at a join, a register
+may have been written on only one path and may be uninitialized on another.
+
+Await flushes modified locals before suspension. Resumption restores initialized
+scalar slots through nontrapping guards and starts with clean dirty flags,
+because the managed frame already contains those values. A failed restore guard
+selects strict native execution at the original saved PC, before any effects or
+instruction charges. Suspended execution must never retain pointers into a
+returned native stack frame. Unsupported optimization regions use the general
+implementation.
+
+## Bounded code generation
+
+Scalar specialization is optional and must not cause unbounded IR expansion.
+The current emitter accepts at most 4,096 scalar bridge slots per function:
+the sum of possible register stores across generic boundaries, plus one restore
+slot per selected scalar register when the function contains an await. Above
+that threshold, it emits the strict native implementation for that function.
+This is a code-generation limit, not a runtime register, iteration or allocation
+limit.
+
+Generated LLVM module text remains capped at 128 MiB. If specialized emission
+exceeds that cap, generation retries the whole module with strict native
+lowering and the same cap. If strict emission also exceeds it, compilation
+reports the size error. This retry preserves package identity, native control
+flow, operation semantics and per-instruction checks; it does not introduce a
+bytecode dispatch loop or change simulator execution. It may change performance
+because scalar operations again use checked runtime helpers. These emission
+policies do not alter the ABI or portable package encoding.
 
 ## Execution checks and budgets
 

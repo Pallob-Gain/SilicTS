@@ -1,7 +1,7 @@
 // SilicTS complete SSR dashboard over real HTTP. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, mkdtemp, writeFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSourceArtifact } from '../compiler/index.mjs';
@@ -91,7 +91,14 @@ test('LLVM AOT runs the complete Wi-Fi dashboard and copies raw resources beside
 }, async () => {
 	assert.ok(clang, missing);
 	const { input, directory } = await fixture('external');
-	const result = await buildAot({ input, clang, opt: '2', output: join(directory, 'native', process.platform === 'win32' ? 'dashboard.exe' : 'dashboard') }, { quiet: true });
+	const ir = join(directory, 'dashboard.ll');
+	const result = await buildAot({ input, clang, opt: '2', emitIr: ir,
+		output: join(directory, 'native', process.platform === 'win32' ? 'dashboard.exe' : 'dashboard') }, { quiet: true });
+	// This mixed SDK workload previously expanded past 128 MiB when every managed
+	// operation repeated flush code for all scalar slots. Keep a tighter workload
+	// bound so raising the global emitter limit cannot hide that regression.
+	const irBytes = (await stat(ir)).size;
+	assert.ok(irBytes <= 32 * 1024 * 1024, `Dashboard LLVM IR grew to ${irBytes} bytes (limit 32 MiB)`);
 	const host = startHost(result.output, [], root);
 	try { await dashboard(host); } finally { await host.stop(); }
 });

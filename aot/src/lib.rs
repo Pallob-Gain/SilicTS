@@ -12,6 +12,7 @@ use std::path::Path;
 
 pub const MINIMUM_LLVM_MAJOR: u32 = 17;
 pub const MAX_LLVM_BYTES: usize = 128 * 1024 * 1024;
+const LLVM_SIZE_ERROR: &str = "generated LLVM IR exceeds 128 MiB";
 
 fn operation_name(opcode: u8) -> Option<&'static str> {
     Some(match opcode {
@@ -133,9 +134,117 @@ fn throw_status(
 /// trusted executable code requires an unmodified `Program::from_package` result
 /// and the matching package; native attachment has a separate unsafe contract.
 pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
+    emit_with_size_limit(program, triple, MAX_LLVM_BYTES)
+}
+
+fn emit_with_size_limit(program: &Program, triple: &str, limit: usize) -> Result<String, String> {
     program.validate()?;
     checked_triple(triple)?;
+    match emit_llvm_inner(program, triple, true, limit) {
+        Err(error) if error == LLVM_SIZE_ERROR => {
+            // Optional specialization must not make a supported package fail
+            // solely because it expanded the generated text. Keep the same
+            // hard cap and retry the existing strict native control flow.
+            emit_llvm_inner(program, triple, false, limit)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn optional_native_expansion_falls_back_without_increasing_module_limit() {
+        let mut program = Program {
+            fingerprint: 0,
+            abi_version: uvm_runtime::aot::ABI_VERSION,
+            constants: vec![uvm_runtime::aot::Constant::Number(1.0)],
+            functions: vec![ir::Function {
+                name: "size fixture".into(),
+                registers: 1,
+                arity: 0,
+                captures: 0,
+                is_async: false,
+                receives_this: false,
+                rest_index: None,
+                modern_values: true,
+                blocks: vec![
+                    ir::Block {
+                        pc: 0,
+                        operation: Operation::Value {
+                            opcode: 0,
+                            a: 0,
+                            b: 0,
+                            c: 0,
+                        },
+                        catch: None,
+                    },
+                    ir::Block {
+                        pc: 1,
+                        operation: Operation::Return { register: 0 },
+                        catch: None,
+                    },
+                ],
+            }],
+        };
+        // Exercise inter-function references across a package, not just an
+        // isolated function whose wrapper could accidentally remain behind.
+        let template = program.functions[0].clone();
+        for id in 0..32 {
+            let mut function = template.clone();
+            if id < 31 {
+                function.registers = 2;
+                function.blocks.insert(
+                    1,
+                    ir::Block {
+                        pc: 1,
+                        operation: Operation::Call {
+                            target: id + 1,
+                            destination: 1,
+                            arguments: 0,
+                        },
+                        catch: None,
+                    },
+                );
+                function.blocks[2].pc = 2;
+                function.blocks[2].operation = Operation::Return { register: 1 };
+            }
+            if id == 0 {
+                program.functions[0] = function;
+            } else {
+                program.functions.push(function);
+            }
+        }
+        let triple = "x86_64-pc-windows-msvc";
+        let strict = emit_llvm_inner(&program, triple, false, MAX_LLVM_BYTES).unwrap();
+        let limited = emit_with_size_limit(&program, triple, strict.len()).unwrap();
+        assert_eq!(limited, strict);
+        assert!(!limited.contains("define internal i32 @uvm_aot_fn_0_fast"));
+        assert!(limited.contains("Native scalar specialization omitted"));
+        assert!(limited.contains("call i32 @uvm_aot_fn_31(ptr %ctx)"));
+        assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx)"));
+        assert!(!limited.contains("_strict(ptr"));
+        assert_eq!(
+            emit_with_size_limit(&program, triple, strict.len() - 1).unwrap_err(),
+            LLVM_SIZE_ERROR
+        );
+    }
+}
+
+fn emit_llvm_inner(
+    program: &Program,
+    triple: &str,
+    optimize: bool,
+    limit: usize,
+) -> Result<String, String> {
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
+    if !optimize {
+        out.push_str(
+            "; Native scalar specialization omitted to preserve the LLVM module size limit.\n",
+        );
+    }
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
@@ -145,7 +254,11 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
         }
     }
     for (id, function) in program.functions.iter().enumerate() {
-        let scalar = scalar::Analysis::new(program, function);
+        let scalar = if optimize {
+            scalar::Analysis::new(program, function)
+        } else {
+            None
+        };
         let name = if scalar.is_some() {
             writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
             format!("internal i32 @uvm_aot_fn_{id}_strict")
@@ -245,8 +358,8 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
                     );
                 }
             }
-            if out.len() > MAX_LLVM_BYTES {
-                return Err("generated LLVM IR exceeds 128 MiB".into());
+            if out.len() > limit {
+                return Err(LLVM_SIZE_ERROR.into());
             }
         }
         // The verifier prohibits reachable fallthrough. Retaining an explicit
@@ -255,8 +368,8 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
         if let Some(analysis) = scalar {
             scalar::emit(&mut out, program, function, id, &analysis);
         }
-        if out.len() > MAX_LLVM_BYTES {
-            return Err("generated LLVM IR exceeds 128 MiB".into());
+        if out.len() > limit {
+            return Err(LLVM_SIZE_ERROR.into());
         }
     }
     Ok(out)
