@@ -41,8 +41,8 @@ export function firmwareRustEnvironment(environment,{threading=false}={}) {
 	return env;
 }
 export function parseFirmware(args) {
-	const options={command:'firmware',mode:'aot',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--usb-dfu-on-boot':'usbDfuOnBoot'};
+	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
+	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--usb-dfu-on-boot':'usbDfuOnBoot'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
 		const argument=args[index];
@@ -54,6 +54,7 @@ export function parseFirmware(args) {
 	if(!options.input)throw new Error('firmware requires a compiled .uvm package');
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
+	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
 	if(!['highest','80','160','240'].includes(options.cpuFrequency))throw new Error('--cpu-frequency must be highest, 80, 160, or 240 (MHz)');
@@ -152,6 +153,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 }
 export async function buildFirmware(options) {
 	const input=resolve(options.input),mode=options.mode??'aot',consoleMode=options.console??'uart';
+	const opt=options.opt??'2';
+	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(extname(input).toLowerCase()!=='.uvm'||!['aot','vm'].includes(mode))throw new Error('Invalid firmware input or mode');
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
@@ -195,7 +198,7 @@ export async function buildFirmware(options) {
 		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
-		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir','-Os','-c',ir,'-o',object],{env:tools.env});
+		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env});
 	}
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -240,6 +243,7 @@ export async function buildFirmware(options) {
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	manifest.buildOptions=buildOptions;
+	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
 	manifest.guiWidgets=guiWidgets;
 	manifest.storage=storage;

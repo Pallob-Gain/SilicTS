@@ -14,6 +14,11 @@ The firmware board is inferred from the package. `--mode vm` selects bytecode
 execution. The standalone Cargo workspace intentionally uses the Espressif
 Xtensa toolchain, separately from host `cargo test --workspace`.
 
+`--opt 0|1|2|3|s|z` selects optimization of the application's LLVM code. The
+default is `2`; use `s` or `z` to favor smaller code. This does not change numeric
+semantics, watchdog policy, or the separately built Rust/ESP-IDF runtime settings.
+AOT manifests record the selected level as `optimization`.
+
 See [the firmware guide](../../docs/firmware-guide.md) for setup, wiring,
 artifacts, flash resources, console commands, and native library integration.
 No device is flashed by the build. No project license has been selected.

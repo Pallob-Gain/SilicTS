@@ -16,6 +16,10 @@ test('firmware CLI parses defaults and every supported build-option value', () =
 	assert.equal(defaults.coreDebugLevel, 'info');
 	assert.equal(defaults.cpuFrequency, 'highest');
 	assert.equal(defaults.usbDfuOnBoot, false);
+	assert.equal(defaults.opt, '2');
+	for (const opt of ['0', '1', '2', '3', 's', 'z']) {
+		assert.equal(parseFirmware(['out/app.uvm', '--opt', opt]).opt, opt);
+	}
 	for (const target of targets) for (const level of levels) for (const frequency of ['highest', '80', '160', '240']) for (const dfu of ['enable', 'disable']) {
 		const parsed = parseFirmware(['out/app.uvm', '--target', target, '--core-debug-level', level, '--cpu-frequency', frequency, '--usb-dfu-on-boot', dfu]);
 		assert.equal(parsed.coreDebugLevel, level);
@@ -29,6 +33,7 @@ test('firmware CLI parses defaults and every supported build-option value', () =
 
 test('firmware CLI rejects invalid, missing and duplicate build options', () => {
 	for (const [flag, valid, invalid] of [
+		['--opt', '2', ['4', 'fast', 'O2', '']],
 		['--core-debug-level', 'debug', ['DEBUG', 'warning', '4', '']],
 		['--cpu-frequency', 'highest', ['120', '240.0', '0240', '240MHz', 'fastest', '']],
 		['--usb-dfu-on-boot', 'enable', ['true', 'false', 'enabled', '1', '']],
