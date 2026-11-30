@@ -79,17 +79,17 @@
 		"build:headless": "npm run silicts:build -- examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm",
 
 		"bind:nlib": "npm run silicts:bind -- examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target esp32s3",
-		"build:nlib:package": "npm run bind:nlib && npm run silicts:build -- examples/native-library/main.ts --target uvm-esp32s3-reference -o out/native-library.uvm",
-		"build:nlib": "npm run build:nlib:package && npm run silicts:firmware -- out/native-library.uvm -o out/native-library-device",
-		"upload:nlib": "npm run upload:binary -- --directory out/native-library-device --port COM45",
+		"build:nlib:package": "npm run bind:nlib && npm run silicts:build -- examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm",
+		"build:nlib": "npm run build:nlib:package && npm run silicts:firmware -- out/native-library.uvm -o out/native-library-device --console usb",
+		"upload:nlib": "npm run upload:binary -- --directory out/native-library-device --port COM46",
 		"sim:nlib": "npm run build:nlib:package && npm run silicts:run -- out/native-library.uvm --gui",
 
 		"build:libraries:package": "npm run silicts:build -- examples/libraries/main.ts --target uvm-esp32s3-reference -o out/libraries.uvm",
 		"sim:libraries": "npm run build:libraries:package && npm run silicts:run -- out/libraries.uvm --headless",
 
-		"build:loop": "npm run silicts:build -- examples/loop/main.ts --target uvm-esp32s3-reference -o out/loop.uvm && npm run silicts:firmware --  out/loop.uvm -o out/loop-device",
+		"build:loop": "npm run silicts:build -- examples/loop/main.ts --target uvm-esp32s3-reference -o out/loop.uvm && npm run silicts:firmware --  out/loop.uvm -o out/loop-device --console usb",
 		"sim:loop": "npm run silicts:run -- out/loop.uvm --gui",
-		"upload:loop": "npm run upload:binary -- --directory out/loop-device --port COM45",
+		"upload:loop": "npm run upload:binary -- --directory out/loop-device --port COM46",
 
 		"build:modules": "npm run silicts:build -- examples/modules/main.tsx --target desktop -o out/modules.uvm",
 		"sim:modules": "npm run build:modules && npm run silicts:run -- out/modules.uvm",
@@ -106,7 +106,7 @@
 		"build:collections:package": "npm run silicts:build -- examples/collections/main.ts --target uvm-esp32s3-reference -o out/collections.uvm",
 		"build:collections": "npm run build:collections:package && npm run silicts:firmware -- out/collections.uvm -o out/collections-device",
 		"sim:collections": "npm run build:collections:package && npm run silicts:run -- out/collections.uvm --gui",
-		"upload:collections": "npm run upload:binary -- --directory out/collections-device --port COM45",
+		"upload:collections": "npm run upload:binary -- --directory out/collections-device --port COM46",
 
 		"build:thread:package": "npm run silicts:build -- examples/thread/main.ts --target hosyond-esp32s3-2.8cap -o out/thread.uvm",
 		"build:thread": "npm run build:thread:package && npm run silicts:firmware -- out/thread.uvm -o out/thread-device --console usb",
@@ -115,9 +115,9 @@
 		"test:thread": "cargo build -p uvm-runtime && node --test --test-concurrency=2 tests/thread*.test.mjs",
 
 		"build:timers:package": "npm run silicts:build -- examples/timers/main.ts --target uvm-esp32s3-reference -o out/timers.uvm",
-		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device",
+		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device --console usb",
 		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",
-		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM45",
+		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM46",
 
 		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm",
 		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",
