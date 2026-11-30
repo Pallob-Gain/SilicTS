@@ -8,7 +8,7 @@ console.log("Start time (uS):", startTime);
 let count: number = 0;
 for (let i: number = 0; i < 1000000; i++) {
     count++;
-    if (i % 10000 === 0) {
+    if (i % 100000 === 0) {
         scheduler.yield();
     }
 }
