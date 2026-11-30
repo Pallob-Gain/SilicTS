@@ -24,6 +24,14 @@ enum Kind {
 }
 
 impl Kind {
+    fn tag(self) -> u32 {
+        match self {
+            Self::Primitive(kind) => u32::from(kind),
+            Self::Number => 11,
+            Self::Bool => 12,
+            _ => unreachable!(),
+        }
+    }
     fn join(self, other: Self) -> Self {
         if self == other || other == Self::Bottom {
             self
@@ -51,6 +59,237 @@ impl Kind {
             _ => unreachable!(),
         }
     }
+}
+
+/// A guardable, nontrapping scalar leaf derived only from verified operations.
+/// Its native body cannot observe frame allocation, receiver, or callback state.
+#[derive(Clone)]
+pub(crate) struct Kernel {
+    kinds: Vec<Kind>,
+    parameters: Vec<Kind>,
+    result: Kind,
+    pub(crate) instructions: usize,
+}
+
+impl Kernel {
+    pub(crate) fn parameter_tags(&self) -> Vec<u32> {
+        self.parameters.iter().map(|kind| kind.tag()).collect()
+    }
+    pub(crate) fn result_tag(&self) -> u32 {
+        self.result.tag()
+    }
+    fn call_kind(&self, arguments: usize, kinds: &[Kind]) -> Kind {
+        let first = arguments & 0xffff;
+        let count = arguments >> 16;
+        if count != self.parameters.len() {
+            return Kind::Dynamic;
+        }
+        let mut bottom = false;
+        for (&actual, &expected) in kinds[first..first + count].iter().zip(&self.parameters) {
+            if actual == Kind::Bottom {
+                bottom = true;
+            } else if actual != expected && !(actual == Kind::UInt32 && expected == Kind::Number) {
+                return Kind::Dynamic;
+            }
+        }
+        if bottom {
+            Kind::Bottom
+        } else {
+            self.result
+        }
+    }
+}
+
+pub(crate) fn kernels(program: &Program) -> Vec<Option<Kernel>> {
+    program
+        .functions
+        .iter()
+        .map(|function| {
+            if function.is_async
+                || function.captures != 0
+                || function.receives_this
+                || function.rest_index.is_some()
+                || function.blocks.iter().any(|block| block.catch.is_some())
+            {
+                return None;
+            }
+            let last = function
+                .blocks
+                .iter()
+                .position(|block| matches!(block.operation, Operation::Return { .. }))?;
+            if last + 1 > uvm_runtime::aot::MAX_SCALAR_KERNEL_INSTRUCTIONS {
+                return None;
+            }
+            let mut prefix = function.clone();
+            prefix.blocks.truncate(last + 1);
+            let kinds = infer(program, &prefix, true, &[]);
+            let parameters = kinds[..function.arity].to_vec();
+            if parameters.iter().any(|kind| !kind.native()) {
+                return None;
+            }
+            let nonzero = nonzero_constants(program, &prefix);
+            let mut initialized = vec![false; function.registers];
+            initialized[..function.arity].fill(true);
+            for block in &prefix.blocks[..last] {
+                let Operation::Value { opcode, a, b, c } = block.operation else {
+                    return None;
+                };
+                if !matches!(opcode, 0 | 3..=13 | 60)
+                    || !pure(block.operation, &kinds, program, &nonzero)
+                {
+                    return None;
+                }
+                if opcode != 0 && !initialized[b] {
+                    return None;
+                }
+                let right = if opcode == 60 {
+                    let (_, operation, right) = primitive::decode(c);
+                    (!primitive::unary(operation)).then_some(right)
+                } else {
+                    matches!(opcode, 4..=11).then_some(c)
+                };
+                if right.is_some_and(|right| !initialized[right]) {
+                    return None;
+                }
+                initialized[a] = true;
+            }
+            let Operation::Return { register } = prefix.blocks[last].operation else {
+                unreachable!()
+            };
+            if !initialized[register] || !kinds[register].native() {
+                return None;
+            }
+            Some(Kernel {
+                result: kinds[register],
+                kinds,
+                parameters,
+                instructions: last + 1,
+            })
+        })
+        .collect()
+}
+
+/// Emit the stable raw adapter separately from the private LLVM-typed function.
+/// A size-limited strict module retains tiny declining adapters so registration
+/// remains identical, and the runtime falls back before charging or effects.
+pub(crate) fn emit_kernels(
+    out: &mut String,
+    program: &Program,
+    kernels: &[Option<Kernel>],
+    optimize: bool,
+    limit: usize,
+) -> Result<(), String> {
+    for (id, kernel) in kernels
+        .iter()
+        .enumerate()
+        .filter_map(|(id, kernel)| kernel.as_ref().map(|kernel| (id, kernel)))
+    {
+        let result_type = kernel.result.llvm();
+        if optimize {
+            let parameters = kernel
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| format!("{} %arg{i}", kind.llvm()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(out, "\n; verified pure scalar leaf, {} original instructions\ndefine internal {result_type} @uvm_aot_scalar_kernel_{id}({parameters}) strictfp {{\nentry:", kernel.instructions).unwrap();
+            for (register, kind) in kernel
+                .kinds
+                .iter()
+                .enumerate()
+                .filter(|(_, kind)| kind.native())
+            {
+                writeln!(
+                    out,
+                    "  %r{register} = alloca {}\n  %dirty_{register} = alloca i1",
+                    kind.llvm()
+                )
+                .unwrap();
+            }
+            for (register, kind) in kernel.parameters.iter().enumerate() {
+                writeln!(
+                    out,
+                    "  store {} %arg{register}, ptr %r{register}",
+                    kind.llvm()
+                )
+                .unwrap();
+            }
+            for block in &program.functions[id].blocks[..kernel.instructions - 1] {
+                emit_scalar(
+                    out,
+                    block.operation,
+                    &kernel.kinds,
+                    &program.constants,
+                    block.pc,
+                );
+            }
+            let Operation::Return { register } =
+                program.functions[id].blocks[kernel.instructions - 1].operation
+            else {
+                unreachable!()
+            };
+            writeln!(
+                out,
+                "  %result = load {result_type}, ptr %r{register}\n  ret {result_type} %result\n}}"
+            )
+            .unwrap();
+        }
+        writeln!(out, "define i32 @uvm_aot_scalar_adapter_{id}(ptr %arguments, ptr %result) strictfp {{\nentry:").unwrap();
+        if !optimize {
+            out.push_str("  ret i32 4\n}\n");
+            continue;
+        }
+        let mut arguments = Vec::new();
+        for (register, kind) in kernel.parameters.iter().enumerate() {
+            writeln!(out, "  %slot{register} = getelementptr {{ i64, i32, i32 }}, ptr %arguments, i32 {register}\n  %bits{register} = load i64, ptr %slot{register}, align 8").unwrap();
+            let value = match kind {
+                Kind::Primitive(kind) => primitive::from_bits(
+                    out,
+                    *kind,
+                    &format!("%bits{register}"),
+                    &format!("argument{register}"),
+                ),
+                Kind::Number => {
+                    writeln!(
+                        out,
+                        "  %arg{register} = bitcast i64 %bits{register} to double"
+                    )
+                    .unwrap();
+                    format!("%arg{register}")
+                }
+                Kind::Bool => {
+                    writeln!(out, "  %arg{register} = trunc i64 %bits{register} to i1").unwrap();
+                    format!("%arg{register}")
+                }
+                _ => unreachable!(),
+            };
+            arguments.push(format!("{} {value}", kind.llvm()));
+        }
+        writeln!(
+            out,
+            "  %value = call {result_type} @uvm_aot_scalar_kernel_{id}({})",
+            arguments.join(", ")
+        )
+        .unwrap();
+        let bits = match kernel.result {
+            Kind::Primitive(kind) => primitive::to_bits(out, kind, "%value", "output"),
+            Kind::Number => {
+                out.push_str("  %output = bitcast double %value to i64\n");
+                "%output".into()
+            }
+            Kind::Bool => {
+                out.push_str("  %output = zext i1 %value to i64\n");
+                "%output".into()
+            }
+            _ => unreachable!(),
+        };
+        writeln!(out, "  store i64 {bits}, ptr %result, align 8\n  %tag = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 1\n  store i32 {}, ptr %tag, align 4\n  %reserved = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 2\n  store i32 0, ptr %reserved, align 4\n  ret i32 0\n}}", kernel.result.tag()).unwrap();
+        if out.len() > limit {
+            return Err(crate::LLVM_SIZE_ERROR.into());
+        }
+    }
+    Ok(())
 }
 
 fn binary_type(left: Kind, right: Kind, output: Kind, booleans: bool) -> Kind {
@@ -87,7 +326,7 @@ fn constant_kind(constant: Option<&Constant>) -> Kind {
 /// Candidate parameter representations are derived from operations, then checked
 /// without effects on entry. This is a specialization guard, never a claim that
 /// a TypeScript annotation makes a dynamic caller trustworthy.
-fn input_candidates(function: &Function) -> Vec<Kind> {
+fn input_candidates(function: &Function, conversion_guards: bool) -> Vec<Kind> {
     let mut needs = vec![Kind::Bottom; function.registers];
     for block in &function.blocks {
         let mut require = |register: usize, kind: Kind| {
@@ -111,7 +350,7 @@ fn input_candidates(function: &Function) -> Vec<Kind> {
                 let (kind, operation, right) = primitive::decode(c);
                 // Conversion accepts other kinds; its input must not be
                 // specialized under an assumption that changes that behavior.
-                if operation != 0 {
+                if operation != 0 || conversion_guards {
                     require(b, Kind::Primitive(kind));
                     if !primitive::unary(operation) {
                         require(right, Kind::Primitive(kind));
@@ -145,9 +384,14 @@ fn input_candidates(function: &Function) -> Vec<Kind> {
 /// Monotone whole-function type proof. Every definition of a native register
 /// must agree. Checked inputs seed the proof; catch destinations and general
 /// operation results remain dynamic. Source annotations are never trusted.
-fn infer(program: &Program, function: &Function) -> Vec<Kind> {
+fn infer(
+    program: &Program,
+    function: &Function,
+    conversion_guards: bool,
+    kernels: &[Option<Kernel>],
+) -> Vec<Kind> {
     let mut kinds = vec![Kind::Bottom; function.registers];
-    let candidates = input_candidates(function);
+    let candidates = input_candidates(function, conversion_guards);
     // Arity already includes captured arguments, receiver and rest slots.
     for (register, kind) in kinds.iter_mut().enumerate().take(function.arity) {
         *kind = if candidates[register].native() {
@@ -193,7 +437,17 @@ fn infer(program: &Program, function: &Function) -> Vec<Kind> {
                     };
                     (a, result)
                 }
-                Operation::Call { destination, .. } => (destination, Kind::Dynamic),
+                Operation::Call {
+                    target,
+                    destination,
+                    arguments,
+                } => {
+                    let result = kernels
+                        .get(target)
+                        .and_then(Option::as_ref)
+                        .map_or(Kind::Dynamic, |kernel| kernel.call_kind(arguments, &kinds));
+                    (destination, result)
+                }
                 _ => continue,
             };
             let joined = kinds[destination].join(result);
@@ -349,8 +603,11 @@ fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
             vec![false; function.registers]
         };
         if pure[pc] {
-            if let Operation::Value { a, .. } = block.operation {
-                outgoing[a] = true;
+            match block.operation {
+                Operation::Value { a, .. } | Operation::Call { destination: a, .. } => {
+                    outgoing[a] = true
+                }
+                _ => {}
             }
         }
         let mut successors = Vec::with_capacity(3);
@@ -401,12 +658,16 @@ fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
 }
 
 impl Analysis {
-    pub(crate) fn new(program: &Program, function: &Function) -> Option<Self> {
+    pub(crate) fn with_kernels(
+        program: &Program,
+        function: &Function,
+        kernels: &[Option<Kernel>],
+    ) -> Option<Self> {
         let suspends = function
             .blocks
             .iter()
             .any(|block| matches!(block.operation, Operation::Value { opcode: 42, .. }));
-        let mut kinds = infer(program, function);
+        let mut kinds = infer(program, function, false, kernels);
         let unsigned = crate::integer::unsigned_registers(program, function);
         for (kind, unsigned) in kinds.iter_mut().zip(unsigned) {
             if *kind == Kind::Number && unsigned {
@@ -417,7 +678,20 @@ impl Analysis {
         let pure: Vec<_> = function
             .blocks
             .iter()
-            .map(|block| pure(block.operation, &kinds, program, &nonzero))
+            .map(|block| match block.operation {
+                Operation::Call {
+                    target,
+                    destination,
+                    arguments,
+                } => kernels
+                    .get(target)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|kernel| {
+                        kernel.call_kind(arguments, &kinds) == kinds[destination]
+                            && kinds[destination].native()
+                    }),
+                operation => pure(operation, &kinds, program, &nonzero),
+            })
             .collect();
         if !pure.iter().any(|value| *value) {
             return None;
@@ -462,11 +736,12 @@ impl Analysis {
         let mut start = 0;
         while start < pure.len() {
             let mut end = start + 1;
-            if pure[start] {
+            if pure[start] && !matches!(function.blocks[start].operation, Operation::Call { .. }) {
                 while end < pure.len()
                     && end - start < MAX_PENDING
                     && pure[end]
                     && !starts[end]
+                    && !matches!(function.blocks[end].operation, Operation::Call { .. })
                     && !matches!(
                         function.blocks[end - 1].operation,
                         Operation::Jump { .. } | Operation::Branch { .. }
@@ -691,8 +966,16 @@ pub(crate) fn emit(
     function: &Function,
     id: usize,
     analysis: &Analysis,
+    kernels: &[Option<Kernel>],
 ) {
     writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
+    let has_scalar_calls =
+        function.blocks.iter().enumerate().any(|(pc, block)| {
+            analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
+        });
+    if has_scalar_calls {
+        out.push_str("  %call_depth = call i32 @uvm_aot_call_depth(ptr %ctx)\n");
+    }
     for (register, kind) in analysis
         .kinds
         .iter()
@@ -754,11 +1037,49 @@ pub(crate) fn emit(
     for &(start, end) in &analysis.groups {
         writeln!(out, "pc_{start}:").unwrap();
         if analysis.pure[start] {
-            let count = end - start;
+            let count = match function.blocks[start].operation {
+                Operation::Call { target, .. } => {
+                    1 + kernels[target].as_ref().unwrap().instructions
+                }
+                _ => end - start,
+            };
             writeln!(out, "  %before_{start} = load i32, ptr %pending\n  %needs_check_{start} = icmp ugt i32 %before_{start}, {}\n  br i1 %needs_check_{start}, label %check_{start}, label %body_{start}\ncheck_{start}:", MAX_PENDING - count).unwrap();
             checkpoint(out, id, start, &format!("group_{start}"));
             writeln!(out, "  br label %body_{start}\nbody_{start}:").unwrap();
             for block in &function.blocks[start..end] {
+                if let Operation::Call {
+                    target,
+                    destination,
+                    arguments,
+                } = block.operation
+                {
+                    let kernel = kernels[target].as_ref().unwrap();
+                    let pc = block.pc;
+                    writeln!(out, "  %depth_ok_{pc} = icmp ult i32 %call_depth, 32\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:").unwrap();
+                    checkpoint(out, id, pc, &format!("depth_{pc}"));
+                    writeln!(out, "  %depth_failure_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc})\n  ret i32 %depth_failure_{pc}\nkernel_call_{pc}:").unwrap();
+                    let first = arguments & 0xffff;
+                    let mut parameters = Vec::new();
+                    for (i, expected) in kernel.parameters.iter().enumerate() {
+                        let register = first + i;
+                        let actual = analysis.kinds[register];
+                        writeln!(
+                            out,
+                            "  %kernel_arg_{pc}_{i} = load {}, ptr %r{register}",
+                            actual.llvm()
+                        )
+                        .unwrap();
+                        let value = if actual == Kind::UInt32 && *expected == Kind::Number {
+                            writeln!(out, "  %kernel_number_{pc}_{i} = uitofp i32 %kernel_arg_{pc}_{i} to double").unwrap();
+                            format!("%kernel_number_{pc}_{i}")
+                        } else {
+                            format!("%kernel_arg_{pc}_{i}")
+                        };
+                        parameters.push(format!("{} {value}", expected.llvm()));
+                    }
+                    writeln!(out, "  %kernel_result_{pc} = call {} @uvm_aot_scalar_kernel_{target}({})\n  store {} %kernel_result_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}", kernel.result.llvm(), parameters.join(", "), kernel.result.llvm()).unwrap();
+                    continue;
+                }
                 emit_scalar(
                     out,
                     block.operation,
@@ -875,6 +1196,111 @@ mod tests {
             b: 0,
             c: 0,
         }
+    }
+
+    fn leaf_program(operations: Vec<Operation>, arity: usize) -> Program {
+        let mut function = function(operations, 4);
+        function.arity = arity;
+        Program {
+            fingerprint: 0,
+            abi_version: uvm_runtime::aot::ABI_VERSION,
+            constants: vec![Constant::Primitive { kind: 5, bits: 2 }],
+            functions: vec![function],
+        }
+    }
+
+    #[test]
+    fn scalar_kernel_proof_rejects_effects_captures_branches_and_uninitialized_reads() {
+        let scalar = vec![
+            Operation::Value {
+                opcode: 60,
+                a: 1,
+                b: 0,
+                c: 5,
+            },
+            Operation::Value {
+                opcode: 0,
+                a: 2,
+                b: 0,
+                c: 0,
+            },
+            Operation::Value {
+                opcode: 60,
+                a: 3,
+                b: 1,
+                c: 5 | (1 << 8) | (2 << 16),
+            },
+            Operation::Return { register: 3 },
+        ];
+        let base = leaf_program(scalar, 1);
+        let kernel = kernels(&base)[0]
+            .clone()
+            .expect("guarded typed scalar prefix");
+        assert_eq!(kernel.instructions, 4);
+        assert_eq!(kernel.parameter_tags(), [5]);
+        assert_eq!(kernel.result_tag(), 5);
+        for variant in 0..7 {
+            let mut program = base.clone();
+            match variant {
+                0 => program.functions[0].captures = 1,
+                1 => program.functions[0].is_async = true,
+                2 => program.functions[0].receives_this = true,
+                3 => program.functions[0].rest_index = Some(0),
+                4 => program.functions[0].blocks[1].operation = effect(0),
+                5 => program.functions[0].blocks[1].operation = Operation::Jump { target: 2 },
+                _ => {
+                    program.functions[0].blocks[0].operation = Operation::Value {
+                        opcode: 60,
+                        a: 1,
+                        b: 3,
+                        c: 5,
+                    }
+                }
+            }
+            assert!(kernels(&program)[0].is_none(), "variant {variant}");
+        }
+        let mut division = base.clone();
+        division.functions[0].blocks[2].operation = Operation::Value {
+            opcode: 60,
+            a: 3,
+            b: 1,
+            c: 5 | (4 << 8) | (2 << 16),
+        };
+        assert!(kernels(&division)[0].is_some());
+        division.constants[0] = Constant::Primitive { kind: 5, bits: 0 };
+        assert!(
+            kernels(&division)[0].is_none(),
+            "zero divisors must retain runtime traps"
+        );
+    }
+
+    #[test]
+    fn scalar_kernel_size_cap_and_strict_fallback_keep_original_instructions() {
+        let mut operations = vec![constant(0); 127];
+        operations.push(Operation::Return { register: 0 });
+        let program = leaf_program(operations, 0);
+        assert_eq!(kernels(&program)[0].as_ref().unwrap().instructions, 128);
+        let mut too_large = program.clone();
+        too_large.functions[0].blocks.insert(
+            0,
+            Block {
+                pc: 0,
+                operation: constant(0),
+                catch: None,
+            },
+        );
+        assert!(kernels(&too_large)[0].is_none());
+        let strict = crate::emit_llvm_inner(
+            &program,
+            "x86_64-pc-windows-msvc",
+            false,
+            crate::MAX_LLVM_BYTES,
+        )
+        .unwrap();
+        assert!(strict.contains("define i32 @uvm_aot_scalar_adapter_0"));
+        assert!(strict.contains("ret i32 4"));
+        assert!(!strict.contains("define internal i32 @uvm_aot_scalar_kernel"));
+        assert_eq!(strict.matches("call i32 @uvm_aot_tick").count(), 128);
     }
 
     #[test]

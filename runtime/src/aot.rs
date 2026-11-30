@@ -7,7 +7,7 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
@@ -24,6 +24,32 @@ pub struct Context {
 
 /// A compiled function operates on the current managed frame in `Context`.
 pub type NativeFunction = unsafe extern "C" fn(*mut Context) -> i32;
+
+/// Stable scalar-call wire representation. Tags 1..10 are primitive kinds,
+/// 11 is an ordinary Number, and 12 is a Boolean; reserved must be zero.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawScalar {
+    pub bits: u64,
+    pub tag: u32,
+    pub reserved: u32,
+}
+
+pub type ScalarFunction = unsafe extern "C" fn(*const RawScalar, *mut RawScalar) -> i32;
+pub const SCALAR_KERNEL_VERSION: u32 = 1;
+/// A size-limited native module may decline an optional adapter without effects.
+pub const SCALAR_DECLINED: i32 = 4;
+pub const MAX_SCALAR_KERNEL_INSTRUCTIONS: usize = 128;
+
+/// Trusted adapter for a checked, pure, straight-line scalar function prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct ScalarKernel {
+    pub version: u32,
+    pub parameters: &'static [u32],
+    pub result: u32,
+    pub instructions: u32,
+    pub invoke: ScalarFunction,
+}
 
 #[derive(Clone, Debug)]
 pub struct Instruction {
@@ -81,6 +107,7 @@ pub struct Program {
 pub struct CompiledProgram {
     pub(crate) fingerprint: u64,
     pub(crate) functions: Vec<NativeFunction>,
+    pub(crate) scalar_kernels: Vec<Option<ScalarKernel>>,
 }
 
 impl CompiledProgram {
@@ -93,7 +120,8 @@ impl CompiledProgram {
     /// budgets use one tick before each original instruction. Unlimited native
     /// execution may keep proven scalar values in native locals and account for
     /// completed pure instructions in batches of at most 256. It must poll before
-    /// effects, calls, and returns, and at bounded intervals on every path,
+    /// effects, generic calls, and returns, and at bounded intervals on every path,
+    /// including weighted pure scalar calls with their original depth checks,
     /// including infinite loops. Function IDs must
     /// match `Package::aot_ir()`. Native pointers must remain valid for the entire
     /// runtime lifetime. The fingerprint detects mistakes; it authenticates
@@ -101,15 +129,59 @@ impl CompiledProgram {
     pub unsafe fn new(fingerprint: u64, functions: Vec<NativeFunction>) -> Self {
         Self {
             fingerprint,
+            scalar_kernels: vec![None; functions.len()],
             functions,
+        }
+    }
+
+    /// Attach optional scalar adapters derived from the same verified package.
+    /// # Safety
+    /// The `new` contract applies. Each adapter must have the declared exact
+    /// scalar signature and execute the complete indicated nontrapping prefix,
+    /// ending at RETURN, without allocation, callbacks, captures or side effects.
+    pub unsafe fn new_with_scalar_kernels(
+        fingerprint: u64,
+        functions: Vec<NativeFunction>,
+        scalar_kernels: Vec<Option<ScalarKernel>>,
+    ) -> Self {
+        Self {
+            fingerprint,
+            functions,
+            scalar_kernels,
         }
     }
 
     pub(crate) fn validate(&self, package: &Package) -> Result<(), String> {
         if self.functions.len() != package.functions.len()
+            || self.scalar_kernels.len() != self.functions.len()
             || self.fingerprint != fingerprint(package)
         {
             return Err("native code does not match the verified package".into());
+        }
+        for (function, kernel) in package.functions.iter().zip(&self.scalar_kernels) {
+            let Some(kernel) = kernel else {
+                continue;
+            };
+            let count = kernel.instructions as usize;
+            if kernel.version != SCALAR_KERNEL_VERSION
+                || kernel.parameters.len() != function.arity
+                || kernel
+                    .parameters
+                    .iter()
+                    .any(|kind| !(1..=12).contains(kind))
+                || !(1..=12).contains(&kernel.result)
+                || count == 0
+                || count > MAX_SCALAR_KERNEL_INSTRUCTIONS
+                || count > function.code.len()
+                || function.code[count - 1].opcode != 16
+                || function.is_async
+                || function.captures != 0
+                || function.receives_this
+                || function.rest_index.is_some()
+                || !function.handlers.is_empty()
+            {
+                return Err("invalid native scalar kernel metadata".into());
+            }
         }
         Ok(())
     }
@@ -306,6 +378,16 @@ pub unsafe extern "C" fn uvm_aot_tick(ctx: *mut Context, function: u32, pc: u32)
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_fast_enabled(ctx: *mut Context) -> i32 {
     i32::from(machine(ctx).fast_enabled())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_call_depth(ctx: *mut Context) -> u32 {
+    unsafe { machine(ctx).call_depth() }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_call_depth_trap(ctx: *mut Context, function: u32, pc: u32) -> i32 {
+    unsafe { machine(ctx).call_depth_trap(function as usize, pc as usize) }
 }
 
 /// Account for completed pure instructions and poll control before `next_pc`.

@@ -1,5 +1,99 @@
 // uVM shared resumable execution services. Project license not selected.
 impl Machine<'_> {
+    /// Scalar callbacks never allocate a managed callee frame. The adapter only
+    /// sees copied scalars; unsuccessful guards leave the ordinary call intact.
+    fn try_scalar_call(
+        &mut self,
+        function: usize,
+        values: &[Value],
+    ) -> Option<std::result::Result<Value, ExecutionError>> {
+        if !self.fast_enabled() {
+            return None;
+        }
+        let kernel = self
+            .compiled?
+            .scalar_kernels
+            .get(function)
+            .copied()
+            .flatten()?;
+        if values.len() < kernel.parameters.len() {
+            return None;
+        }
+        let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
+        for ((argument, value), &expected) in
+            arguments.iter_mut().zip(values).zip(kernel.parameters)
+        {
+            let (tag, bits) = match value {
+                Value::Primitive(value) => (u32::from(value.kind), value.bits),
+                Value::Number(value) => (11, value.to_bits()),
+                Value::Bool(value) => (12, u64::from(*value)),
+                _ => return None,
+            };
+            if tag != expected {
+                return None;
+            }
+            *argument = aot::RawScalar {
+                bits,
+                tag,
+                reserved: 0,
+            };
+        }
+        if self.call_depth() as usize >= MAX_CALL_DEPTH {
+            return Some(Err("call stack depth exceeds 32 frames".into()));
+        }
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let mut retained = *self.retained_storage.get_or_insert_with(|| self.native.retained_storage_bytes());
+        if active + retained > MAX_STRING_STORAGE_BYTES {
+            // Dead references can make the cached upper bound stale. Refresh
+            // before rejecting, just as register assignment already does.
+            retained = self.native.retained_storage_bytes();
+            self.retained_storage = Some(retained);
+        }
+        if active + retained > MAX_STRING_STORAGE_BYTES {
+            self.failure_function = function;
+            self.failure_pc = 0;
+            return Some(Err("live string storage exceeds 4 MiB".into()));
+        }
+        let failure = |machine: &mut Self| {
+            #[cfg(feature = "threading")]
+            if let Some(error) = machine.native.threading.fatal() {
+                return Some(error);
+            }
+            machine.native.system.control.failure().map(str::to_owned)
+        };
+        if let Some(error) = failure(self) {
+            self.failure_function = function;
+            self.failure_pc = 0;
+            return Some(Err(error.into()));
+        }
+        let mut result = aot::RawScalar::default();
+        // SAFETY: attachment validated the versioned table. The compiler proved
+        // a bounded nontrapping scalar prefix; matching inputs are copied above.
+        let status = unsafe { (kernel.invoke)(arguments.as_ptr(), &mut result) };
+        if status == aot::SCALAR_DECLINED {
+            return None;
+        }
+        self.metrics.instructions = self
+            .metrics
+            .instructions
+            .saturating_add(u64::from(kernel.instructions));
+        self.failure_function = function;
+        self.failure_pc = kernel.instructions as usize - 1;
+        if let Some(error) = failure(self) {
+            return Some(Err(error.into()));
+        }
+        if status != OK || result.tag != kernel.result || result.reserved != 0 {
+            return Some(Err("invalid native scalar kernel result".into()));
+        }
+        Some(match result.tag {
+            1..=10 => primitives::Primitive::new(result.tag as u8, result.bits)
+                .map(Value::Primitive)
+                .map_err(Into::into),
+            11 => Ok(Value::Number(f64::from_bits(result.bits))),
+            12 if result.bits <= 1 => Ok(Value::Bool(result.bits != 0)),
+            _ => Err("invalid native scalar kernel result".into()),
+        })
+    }
     pub(super) fn resume_pc(&self) -> usize {
         self.resume
     }
@@ -28,6 +122,12 @@ impl Machine<'_> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
+        if !force_async {
+            if let Some(result) = self.try_scalar_call(function, &values) {
+                return result;
+            }
+        }
+        self.retained_storage = None;
         let target = &self.functions[function];
         let asynchronous = force_async || target.is_async;
         let completion = if asynchronous {
@@ -124,6 +224,7 @@ impl Machine<'_> {
         };
         match &*callable {
             async_state::Callable::Resolver { promise, reject } => {
+                self.retained_storage = None;
                 async_state::settle(
                     promise,
                     values.into_iter().next().unwrap_or(
@@ -142,8 +243,21 @@ impl Machine<'_> {
                 })
             }
             async_state::Callable::Function { function, captures } => {
-                let mut all = captures.clone();
                 let target = &self.functions[*function];
+                if target.modern_values
+                    && values.len() + captures.len() + usize::from(target.receives_this)
+                        > MAX_CALL_ARGUMENTS
+                {
+                    return Err("call arguments and captures exceed 32".into());
+                }
+                if captures.is_empty() {
+                    if let Some(result) = self.try_scalar_call(*function, &values) {
+                        return result;
+                    }
+                }
+                self.retained_storage = None;
+                let target = &self.functions[*function];
+                let mut all = captures.clone();
                 if target.modern_values {
                     if values.len() + captures.len() + usize::from(target.receives_this)
                         > MAX_CALL_ARGUMENTS
@@ -183,7 +297,11 @@ impl Machine<'_> {
                 && *self.live_strings
                     + self.register_strings
                     + self.suspended_strings
-                    + self.native.retained_storage_bytes()
+                    + if matches!(OPCODE, 40 | 56..=58) {
+                        // Only a guarded pure scalar invocation can retain a
+                        // valid bound here. Generic calls cleared it above.
+                        *self.retained_storage.get_or_insert_with(|| self.native.retained_storage_bytes())
+                    } else { self.native.retained_storage_bytes() }
                     > MAX_STRING_STORAGE_BYTES
             {
                 return Err("live string storage exceeds 4 MiB".into());

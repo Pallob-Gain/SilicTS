@@ -251,15 +251,18 @@ fn emit_llvm_inner(
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
+    out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
     primitive::declarations(&mut out);
     for opcode in 0..=60 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
     }
+    let kernels = scalar::kernels(program);
+    scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
     for (id, function) in program.functions.iter().enumerate() {
         let scalar = if optimize {
-            scalar::Analysis::new(program, function)
+            scalar::Analysis::with_kernels(program, function, &kernels)
         } else {
             None
         };
@@ -370,7 +373,7 @@ fn emit_llvm_inner(
         // terminator also makes unreachable trailing bytecode well-formed IR.
         out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
         if let Some(analysis) = scalar {
-            scalar::emit(&mut out, program, function, id, &analysis);
+            scalar::emit(&mut out, program, function, id, &analysis, &kernels);
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
@@ -438,7 +441,8 @@ pub fn emit_registration_with_registries(
 ) -> Result<String, String> {
     program.validate()?;
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
-    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction}};\n");
+    let kernels = scalar::kernels(program);
+    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel}};\n");
     if let Some(registry_module) = registry_module {
         let path = registry_module
             .to_str()
@@ -454,6 +458,9 @@ pub fn emit_registration_with_registries(
     out.push_str("extern \"C\" {\n");
     for id in 0..program.functions.len() {
         writeln!(out, "    fn uvm_aot_fn_{id}(context: *mut Context) -> i32;").unwrap();
+        if kernels[id].is_some() {
+            writeln!(out, "    fn uvm_aot_scalar_adapter_{id}(arguments: *const RawScalar, result: *mut RawScalar) -> i32;").unwrap();
+        }
     }
     out.push_str("}\npub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
     let loader = match (registry_module.is_some(), async_registry_module.is_some()) {
@@ -467,6 +474,14 @@ pub fn emit_registration_with_registries(
         writeln!(out, "        uvm_aot_fn_{id},").unwrap();
     }
     out.push_str("    ];\n    // SAFETY: the trusted build must derive this table and native object from\n    // an unmodified Program::from_package result for these exact package bytes.\n    // It must link the matching generated functions and runtime ABI. The public\n    // text emitters and fingerprint alone do not prove this requirement.\n");
-    writeln!(out, "    let compiled = unsafe {{ CompiledProgram::new({}u64, functions) }};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    out.push_str("    let scalar_kernels = vec![\n");
+    for (id, kernel) in kernels.iter().enumerate() {
+        if let Some(kernel) = kernel {
+            writeln!(out, "        Some(ScalarKernel {{ version: 1, parameters: &{:?}, result: {}, instructions: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions).unwrap();
+        } else {
+            out.push_str("        None,\n");
+        }
+    }
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_scalar_kernels({}u64, functions, scalar_kernels) }};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

@@ -4,8 +4,20 @@ use crate::aot::*;
 use crate::tests::{function, instruction};
 
 fn with_machine(registers: Vec<Option<Value>>, budget: u64, test: impl FnOnce(&mut Machine<'_>)) {
+    with_compiled_machine(registers, budget, None, test)
+}
+
+fn with_compiled_machine(
+    registers: Vec<Option<Value>>,
+    budget: u64,
+    compiled: Option<&CompiledProgram>,
+    test: impl FnOnce(&mut Machine<'_>),
+) {
     let assets = Assets::default();
-    let functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
+    let mut functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
+    if let Some(kernel) = compiled.and_then(|compiled| compiled.scalar_kernels[0]) {
+        functions[0].arity = kernel.parameters.len();
+    }
     let mut metrics = Metrics::default();
     let mut native = NativeState::default();
     let mut live_strings = 0;
@@ -34,7 +46,7 @@ fn with_machine(registers: Vec<Option<Value>>, budget: u64, test: impl FnOnce(&m
         failure_pc: 0,
         resume: 0,
         base_depth: 0,
-        compiled: None,
+        compiled,
         completion: None,
     };
     test(&mut machine);
@@ -52,7 +64,7 @@ fn exported_constants_preserve_numeric_bits_and_own_strings() {
         Value::String("literal".into()),
     ];
     let mut ir = package.aot_ir();
-    assert_eq!(ir.abi_version, 4);
+    assert_eq!(ir.abi_version, 5);
     assert!(matches!(ir.constants[0], Constant::Undefined));
     assert!(matches!(ir.constants[1], Constant::Null));
     assert!(matches!(ir.constants[2], Constant::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));
@@ -408,4 +420,133 @@ fn optimized_and_strict_native_execution_match_interpreter_budget_boundaries() {
             }
         }
     }
+}
+
+unsafe extern "C" fn echo_scalar(arguments: *const RawScalar, result: *mut RawScalar) -> i32 {
+    *result = *arguments;
+    OK
+}
+
+unsafe extern "C" fn decline_scalar(_: *const RawScalar, _: *mut RawScalar) -> i32 {
+    SCALAR_DECLINED
+}
+
+unsafe extern "C" fn invalid_scalar(_: *const RawScalar, result: *mut RawScalar) -> i32 {
+    *result = RawScalar {
+        tag: 1,
+        bits: 256,
+        reserved: 0,
+    };
+    OK
+}
+
+fn scalar_table(invoke: ScalarFunction, result: u32) -> CompiledProgram {
+    // SAFETY: tests call only this exact pure one-instruction adapter, with
+    // copied u64 arguments; the managed function pointer is never invoked.
+    unsafe {
+        CompiledProgram::new_with_scalar_kernels(
+            0,
+            vec![scalar_add],
+            vec![Some(ScalarKernel {
+                version: SCALAR_KERNEL_VERSION,
+                parameters: &[7],
+                result,
+                instructions: 1,
+                invoke,
+            })],
+        )
+    }
+}
+
+#[test]
+fn raw_scalar_layout_is_stable_and_guards_preserve_exact_bits() {
+    assert_eq!(std::mem::size_of::<RawScalar>(), 16);
+    assert_eq!(std::mem::align_of::<RawScalar>(), 8);
+    assert_eq!(std::mem::offset_of!(RawScalar, tag), 8);
+    assert_eq!(std::mem::offset_of!(RawScalar, reserved), 12);
+    let compiled = scalar_table(echo_scalar, 7);
+    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
+        assert!(machine.try_scalar_call(0, &[Value::Number(1.0)]).is_none());
+        assert!(machine.try_scalar_call(0, &[]).is_none());
+        assert_eq!(machine.metrics.instructions, 0);
+        assert_eq!(
+            machine
+                .try_scalar_call(0, &[wide.clone()])
+                .unwrap()
+                .unwrap(),
+            wide
+        );
+        assert_eq!(machine.metrics.instructions, 1);
+        assert_eq!(machine.registers, vec![None]);
+        assert!(machine.suspended.is_empty());
+    });
+    with_compiled_machine(vec![None], 100, Some(&compiled), |machine| {
+        assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
+        assert_eq!(machine.metrics.instructions, 0);
+    });
+}
+
+#[test]
+fn scalar_adapters_keep_cancellation_depth_and_canonical_result_checks() {
+    let compiled = scalar_table(echo_scalar, 7);
+    let wide = Value::Primitive(primitives::Primitive::new(7, 1).unwrap());
+    with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
+        machine.base_depth = 31;
+        let error = machine
+            .try_scalar_call(0, &[wide.clone()])
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, ExecutionError::Trap(message) if message.contains("32 frames")));
+        assert_eq!(machine.metrics.instructions, 0);
+        machine.base_depth = 0;
+        machine.native.system.control.cancel();
+        let error = machine
+            .try_scalar_call(0, &[wide.clone()])
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, ExecutionError::Trap(message) if message.contains("cancelled")));
+        assert_eq!(machine.metrics.instructions, 0);
+    });
+    let invalid = scalar_table(invalid_scalar, 1);
+    with_compiled_machine(vec![None], 0, Some(&invalid), |machine| {
+        assert!(machine
+            .try_scalar_call(0, &[wide.clone()])
+            .unwrap()
+            .is_err());
+        assert_eq!(machine.metrics.instructions, 1);
+        assert_eq!(machine.registers, vec![None]);
+    });
+    let declined = scalar_table(decline_scalar, 7);
+    with_compiled_machine(vec![None], 0, Some(&declined), |machine| {
+        assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
+        assert_eq!(machine.metrics.instructions, 0);
+    });
+}
+
+#[test]
+fn scalar_registration_rejects_mismatched_version_identity_and_metadata() {
+    let mut package = crate::tests::fixture();
+    package.functions = vec![function(vec![instruction(16, 0, 0, 0)], 1)];
+    package.functions[0].arity = 1;
+    let mut compiled = scalar_table(echo_scalar, 7);
+    assert!(compiled.validate(&package).is_err());
+    compiled.fingerprint = package.aot_ir().fingerprint;
+    assert!(compiled.validate(&package).is_ok());
+    for field in 0..5 {
+        let mut invalid = compiled.clone();
+        let kernel = invalid.scalar_kernels[0].as_mut().unwrap();
+        match field {
+            0 => kernel.version += 1,
+            1 => kernel.instructions = 129,
+            2 => kernel.parameters = &[],
+            3 => kernel.result = 13,
+            _ => invalid.scalar_kernels.clear(),
+        }
+        assert!(invalid.validate(&package).is_err());
+    }
+    // The compatible constructor has an all-empty scalar table.
+    let ordinary = unsafe { CompiledProgram::new(package.aot_ir().fingerprint, vec![scalar_add]) };
+    assert!(ordinary.validate(&package).is_ok());
+    assert!(ordinary.scalar_kernels[0].is_none());
 }

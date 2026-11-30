@@ -53,6 +53,17 @@ impl Machine<'_> {
         self.budget == 0
     }
 
+    pub(super) fn call_depth(&self) -> u32 {
+        (self.base_depth + self.suspended.len() + 1) as u32
+    }
+
+    pub(super) fn call_depth_trap(&mut self, function: usize, pc: usize) -> i32 {
+        if self.tick(function, pc) != OK {
+            return TRAP;
+        }
+        self.trap("call stack depth exceeds 32 frames")
+    }
+
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
         self.failure_function = self.function_id;
         self.failure_pc = pc;
@@ -345,6 +356,10 @@ impl Machine<'_> {
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
         if (35..=59).contains(&OPCODE)
+            // Invocation guards decide whether an exact scalar leaf can keep
+            // this bound. Every generic callable/resolver invalidates it before
+            // allocating a frame or mutating the managed heap.
+            && !matches!(OPCODE, 40 | 56..=58)
             && !(OPCODE == 54 && !buffers::Registry::needs_storage_budget(b)
                 || OPCODE == 55 && !values::needs_storage_budget(b))
         {
