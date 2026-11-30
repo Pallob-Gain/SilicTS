@@ -11,6 +11,7 @@ fn source(code: &[(u8, usize, usize, usize)]) -> aot::Program {
     aot::Program {
         abi_version: aot::ABI_VERSION,
         fingerprint: 0x1234,
+        constants: vec![aot::Constant::Null],
         functions: vec![Function {
             name: "fixture".into(),
             registers: 4,

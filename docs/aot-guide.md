@@ -1,13 +1,13 @@
 # LLVM ahead-of-time compilation
 
-SilicTS can compile a verified `.uvm` package into a native desktop executable through LLVM. The existing TypeScript/TSX compiler still produces the portable package first. The AOT compiler translates its functions and control flow into LLVM IR, and the native linker combines the resulting object code with Rust runtime support. Application source is not evaluated during this process, and no generated C application is involved.
+SilicTS compiles a verified `.uvm` package into native firmware through LLVM. The existing TypeScript/TSX compiler still produces the portable package first. The AOT compiler translates its functions and control flow into LLVM IR, and the native linker combines the resulting object code with Rust runtime support. Application source is not evaluated during this process, and no generated C application is involved. The GTK simulator continues interpreting `.uvm`; native host executables are available for differential tests and command-line applications.
 
 ```text
 TypeScript / TSX → .uvm → verified intermediate representation → LLVM IR
                                                                   ↓
                                                      native object + runtime
                                                                   ↓
-                                                        desktop executable
+                                                   firmware / native executable
 ```
 
 ## Requirements
@@ -56,6 +56,8 @@ Use `firmware` to link the LLVM output with ESP-IDF for a physical board. The fi
 node tools/silicts.mjs firmware out/app.uvm -o out/app-device --console uart
 ```
 
+Firmware application code defaults to LLVM `-O2`. Select `--opt 0|1|2|3|s|z` to change the application object's optimization level; this does not change the Rust runtime or ESP-IDF/C++ component settings. The firmware manifest records the selected level. Record all three toolchain settings when comparing firmware performance with a C++ reference.
+
 `--console` accepts `uart`, `usb`, or `none` and defaults to `uart`. UART console uses UART0 at 115200 baud, 8N1, with TX GPIO43 and RX GPIO44. The firmware validator reserves both pins and UART0 against application resources and native-library claims. Native USB Serial/JTAG console is selected with `--console usb`; this flag is required to retain the project's earlier USB-console behavior. `--console none` disables application console output and interactive commands. Both USB and none modes leave UART0 available for application use; no secondary USB console is enabled.
 
 This selection applies equally to LLVM AOT and `--mode vm` builds. The generated Kconfig and firmware manifest record it. Change the option, rebuild, and upload the resulting build directory to switch transports. Uploading still uses the separately selected `--port`; choosing an upload COM port does not configure where the running application logs or accepts commands. ESP boot-ROM output is separate from the application console.
@@ -68,7 +70,11 @@ UVM1-10 packages retain their existing encodings. UVM11 adds managed binary-memo
 
 Application `throw`, `catch`, and `finally` keep their defined ordering across helper calls. Uncaught throws follow the panic/reset path. Fatal instruction, type, allocation, and call-depth traps remain uncatchable and skip application `finally`; host/runtime resource cleanup still runs. Generated code uses explicit status results across the native interface instead of Rust/C++ stack unwinding.
 
-The native interface is C-compatible but does not expose Rust memory layouts. [AOT ABI version 2](spec/aot-abi-v2.md) passes an opaque context to generated functions and returns `OK = 0`, `THROWN = 1`, `TRAP = 2`, or `SUSPENDED = 3`. Async functions resume through native instruction blocks; the runtime retains their registers between segments. Every instruction charges the same budget and records its source bytecode position before executing. Generated code and the package must match the function count and executable fingerprint before mounting. That fingerprint detects accidental mismatches; it is not a signature or authentication mechanism. Rebuild older ABI v1 native output before attaching it to the current runtime; UVM1–9 portable packages remain compatible.
+The native interface is C-compatible but does not expose Rust memory layouts. [AOT ABI version 3](spec/aot-abi-v3.md) passes an opaque context to generated functions and returns `OK = 0`, `THROWN = 1`, `TRAP = 2`, or `SUSPENDED = 3`. Async functions resume through native instruction blocks; the runtime retains their registers between segments. Generated code and the package must match the function count and executable fingerprint before mounting. That fingerprint detects accidental mismatches; it is not a signature or authentication mechanism. Rebuild older native objects and firmware for ABI v3; portable package encodings are unchanged.
+
+Verified scalar regions use native LLVM arithmetic, comparisons and local storage. Runtime type guards permit the optimized path for numeric/Boolean inputs; mismatches select the general path before application effects. Managed objects, closures, resources and dynamic operations still cross checked runtime boundaries. Ordinary `number` keeps binary64 semantics, including signed zero, NaN and infinities: integer storage requires proof of equivalent results, and fractional values are not silently narrowed to `f32`.
+
+Normal unlimited execution checks cancellation, explicit watchdog expiry and fatal worker failures at bounded checkpoints, with at most 256 completed pure instructions between checks. Effectful operations retain checks at their boundaries. Explicit instruction budgets use the strict per-instruction implementation, preserving exact failure positions and earlier effects. Checkpoints neither yield nor feed a watchdog. The simulator retains its interpreter execution path.
 
 Built-in GPIO imports and UART instructions share the same execution services as linked native libraries. `add arduino TFT_eSPI` installs the pinned Arduino library and its binding recipe; `bind` discovers supported functions from a C/C++ header using Clang. The AOT build verifies package imports against generated signature metadata, compiles the selected wrappers and library sources, and links their Rust registry into the executable. Target-only libraries fail explicitly on a host without an implementation. See the [native library guide](native-libraries-guide.md) for supported signatures, ownership, and examples.
 
@@ -102,6 +108,9 @@ Compiler metadata is available in the [Espressif LLVM release](https://github.co
 
 ## Measure performance
 
+See [ESP32-S3 native measurements](native-performance.md) for physical loop
+timings and matched C++ comparisons. The commands below measure the host runtime.
+
 ```sh
 node tools/benchmark-aot.mjs
 node tools/benchmark-aot.mjs --iterations 1000 --samples 7 --warmup 100 --opt 2
@@ -127,6 +136,6 @@ The first measured backend uses shared runtime helpers for managed values and ex
 
 Each result uses seven alternating interpreter/native samples, 1,000 command iterations per sample, and 100 warmup iterations. Package loading, process launch, compilation, snapshot serialization and output are excluded. Managed frame allocation, reset, limits and application operations are included. The release interpreter executable was 357,376 bytes; native sizes include the Rust host/runtime and embedded validation package. These are desktop executable sizes, not firmware estimates.
 
-This baseline shows approximate parity for arithmetic and about 12% longer execution for the helper workloads. It does not establish a performance gain from AOT. Runtime-helper boundaries and scalar specialization are candidates for subsequent profiling and optimization. The local `out/aot-benchmark/results.json` report records raw samples, instruction counts, sizes, toolchains and build timings; rerunning `npm run bench:aot` replaces it with a fresh measurement.
+This historical baseline predates ABI v3 scalar specialization and bounded checkpoints. It shows approximate parity for arithmetic and about 12% longer execution for the helper workloads in that original implementation; it does not describe current firmware performance. The local `out/aot-benchmark/results.json` report records raw samples, instruction counts, sizes, toolchains and build timings; rerunning `npm run bench:aot` replaces it with a fresh measurement.
 
 The architectural decision is recorded in [0011: LLVM AOT](decisions/0011-llvm-aot.md).

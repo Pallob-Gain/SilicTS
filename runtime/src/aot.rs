@@ -7,11 +7,14 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
 pub const SUSPENDED: i32 = 3;
+/// Maximum completed pure instructions between optimized native checkpoints.
+/// Effectful operations still enter through the ordinary checked ABI.
+pub const MAX_CHECKPOINT_INSTRUCTIONS: u32 = 256;
 
 /// Only pointers to this opaque, invocation-scoped object cross the native ABI.
 #[repr(C)]
@@ -54,10 +57,21 @@ pub struct Function {
 }
 
 /// An owned inspection snapshot. Editing it cannot change a verified package.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Constant {
+    Undefined,
+    Null,
+    Number(f64),
+    Bool(bool),
+    String(String),
+}
+
+/// An owned inspection snapshot. Editing it cannot change a verified package.
 #[derive(Clone, Debug)]
 pub struct Program {
     pub abi_version: u32,
     pub fingerprint: u64,
+    pub constants: Vec<Constant>,
     pub functions: Vec<Function>,
 }
 
@@ -73,8 +87,13 @@ impl CompiledProgram {
     ///
     /// # Safety
     /// Every function must implement ABI_VERSION, use only its matching verified
-    /// instructions/registers, charge exactly one tick per instruction, preserve
-    /// frame/exception ownership, and return an ABI status. Function IDs must
+    /// instructions/registers, account for every executed original instruction,
+    /// preserve frame/exception ownership, and return an ABI status. Explicit
+    /// budgets use one tick before each original instruction. Unlimited native
+    /// execution may keep proven scalar values in native locals and account for
+    /// completed pure instructions in batches of at most 256. It must poll before
+    /// effects, calls, and returns, and at bounded intervals on every path,
+    /// including infinite loops. Function IDs must
     /// match `Package::aot_ir()`. Native pointers must remain valid for the entire
     /// runtime lifetime. The fingerprint detects mistakes; it authenticates
     /// neither native code nor untrusted packages.
@@ -103,6 +122,18 @@ impl Package {
         Program {
             abi_version: ABI_VERSION,
             fingerprint: fingerprint(self),
+            constants: self
+                .constants
+                .iter()
+                .map(|constant| match constant {
+                    super::Value::Undefined => Constant::Undefined,
+                    super::Value::Null => Constant::Null,
+                    super::Value::Number(value) => Constant::Number(*value),
+                    super::Value::Bool(value) => Constant::Bool(*value),
+                    super::Value::String(value) => Constant::String(value.clone()),
+                    _ => unreachable!("verified package literals are scalar values"),
+                })
+                .collect(),
             functions: self
                 .functions
                 .iter()
@@ -256,6 +287,130 @@ unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_tick(ctx: *mut Context, function: u32, pc: u32) -> i32 {
     machine(ctx).tick(function as usize, pc as usize)
+}
+
+/// Return 1 when this invocation permits bounded native checkpoints, otherwise 0.
+/// Explicit instruction budgets must use the strict per-instruction path.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_fast_enabled(ctx: *mut Context) -> i32 {
+    i32::from(machine(ctx).fast_enabled())
+}
+
+/// Account for completed pure instructions and poll control before `next_pc`.
+/// This never charges a pending effect or feeds an application watchdog.
+/// # Safety
+/// The caller must account for each completed instruction exactly once, flush
+/// live scalar locals before a managed operation observes them, and execute no
+/// more than MAX_CHECKPOINT_INSTRUCTIONS between checks. See the module contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_checkpoint(
+    ctx: *mut Context,
+    function: u32,
+    next_pc: u32,
+    executed: u32,
+) -> i32 {
+    machine(ctx).checkpoint(function as usize, next_pc as usize, executed)
+}
+
+/// Copy a numeric managed register to caller-owned native scalar storage.
+/// # Safety
+/// `out` must be writable, aligned storage for one f64 for the duration of this
+/// call; it must not alias `ctx` or runtime-owned storage. See the module contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_get_number(
+    ctx: *mut Context,
+    register: u32,
+    out: *mut f64,
+) -> i32 {
+    let machine = machine(ctx);
+    match machine.get_number(register as usize) {
+        Ok(value) => {
+            out.write(value);
+            OK
+        }
+        Err(error) => machine.scalar_trap(error),
+    }
+}
+
+/// Nontrapping register presence query: 1=initialized, 0=absent or invalid.
+/// Undefined and Null are initialized values. This distinguishes missing locals
+/// from initialized values of the wrong scalar type when restoring async frames.
+/// It changes neither runtime error state nor instruction accounting.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_register_initialized(ctx: *mut Context, register: u32) -> i32 {
+    i32::from(machine(ctx).register_initialized(register as usize))
+}
+
+/// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.
+/// A failed guard changes no runtime state and leaves `out` untouched. Guards
+/// must precede all effects when failure selects a generic function entry.
+/// # Safety
+/// `out` has the same storage contract as uvm_aot_get_number.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_get_number(
+    ctx: *mut Context,
+    register: u32,
+    out: *mut f64,
+) -> i32 {
+    match machine(ctx).try_number(register as usize) {
+        Some(value) => {
+            out.write(value);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Nontrapping scalar specialization guard: 1=Boolean copied, 0=not Boolean.
+/// Output uses 0=false and 1=true. Mismatch leaves runtime and output unchanged.
+/// # Safety
+/// `out` must address writable aligned u32 caller storage, disjoint from ctx and
+/// runtime-owned storage. Guards selecting a generic entry precede all effects.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_get_bool(
+    ctx: *mut Context,
+    register: u32,
+    out: *mut u32,
+) -> i32 {
+    match machine(ctx).try_bool(register as usize) {
+        Some(value) => {
+            out.write(u32::from(value));
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Materialize a native numeric local in a managed register.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_set_number(ctx: *mut Context, register: u32, value: f64) -> i32 {
+    machine(ctx).set_scalar(register as usize, super::Value::Number(value))
+}
+
+/// Read a managed Boolean: 0=false, 1=true, 2=trap.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_get_bool(ctx: *mut Context, register: u32) -> i32 {
+    machine(ctx).condition(register as usize)
+}
+
+/// Materialize a native Boolean local; only 0 and 1 are valid Boolean encodings.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_set_bool(ctx: *mut Context, register: u32, value: u32) -> i32 {
+    let machine = machine(ctx);
+    match value {
+        0 | 1 => machine.set_scalar(register as usize, super::Value::Bool(value == 1)),
+        _ => machine.scalar_trap("invalid native Boolean".into()),
+    }
 }
 
 /// Read a strict Boolean: 0=false, 1=true, 2=trap.

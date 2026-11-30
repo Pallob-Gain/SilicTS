@@ -132,7 +132,7 @@ node tools/aot-probe.mjs
 node tools/benchmark-aot.mjs
 ```
 
-On Linux, use an executable path without `.exe`. Select Clang through `--clang PATH` or `UVM_CLANG`. Generated LLVM functions use native calls and branches while sharing value management, exception behavior, GPIO/UART operations, and limits with the interpreter. The native executable exposes the command-line JSON protocol; it does not open a simulator window. Its host CPU target is separate from the package's simulated hardware profile.
+On Linux, use an executable path without `.exe`. Select Clang through `--clang PATH` or `UVM_CLANG`. Generated LLVM functions use native calls, branches and proven scalar arithmetic while preserving value management, exception behavior, GPIO/UART operations, and explicit limits. Unlimited native execution uses bounded cancellation/watchdog checkpoints; explicit instruction budgets retain exact per-instruction checks. The native executable exposes the command-line JSON protocol; it does not open a simulator window. The GTK simulator continues interpreting `.uvm`, and its execution path is unchanged by native firmware optimization.
 
 The [AOT guide](docs/aot-guide.md) explains toolchain setup, native execution, comparison tests, and benchmarks. Desktop benchmark results do not measure microcontroller performance.
 

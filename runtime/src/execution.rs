@@ -45,6 +45,70 @@ impl Machine<'_> {
         TRAP
     }
 
+    pub(super) fn scalar_trap(&mut self, message: String) -> i32 {
+        self.trap(message)
+    }
+
+    pub(super) fn fast_enabled(&self) -> bool {
+        self.budget == 0
+    }
+
+    pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
+        self.failure_function = self.function_id;
+        self.failure_pc = pc;
+        if self.budget != 0 {
+            return self.trap("optimized native checkpoints require an unlimited instruction budget");
+        }
+        if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
+            return self.trap("native checkpoint exceeds 256 instructions");
+        }
+        if function != self.function_id || pc >= self.functions[self.function_id].code.len() {
+            return self.trap("instruction pointer out of bounds");
+        }
+        // This is retrospective accounting: these pure operations have already
+        // completed. The next operation/effect must not begin after a failed
+        // checkpoint. A bounded explicit-budget invocation takes the strict path.
+        self.metrics.instructions = self.metrics.instructions.saturating_add(u64::from(executed));
+        #[cfg(feature = "threading")]
+        if let Some(error) = self.native.threading.fatal() {
+            return self.trap(error);
+        }
+        if let Some(error) = self.native.system.control.failure() {
+            return self.trap(error);
+        }
+        OK
+    }
+
+    pub(super) fn get_number(&self, register_id: usize) -> Result<f64> {
+        register(&self.registers, register_id)?.number()
+    }
+
+    pub(super) fn register_initialized(&self, register_id: usize) -> bool {
+        self.registers.get(register_id).is_some_and(Option::is_some)
+    }
+
+    pub(super) fn try_number(&self, register_id: usize) -> Option<f64> {
+        match self.registers.get(register_id)?.as_ref()? {
+            Value::Number(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_bool(&self, register_id: usize) -> Option<bool> {
+        match self.registers.get(register_id)?.as_ref()? {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_scalar(&mut self, register_id: usize, value: Value) -> i32 {
+        debug_assert!(matches!(value, Value::Number(_) | Value::Bool(_)));
+        match self.assign(register_id, value) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
         self.failure_function = self.function_id;
         self.failure_pc = pc;
@@ -912,6 +976,9 @@ pub(super) fn execute_arguments(
 }
 include!("async_execution.rs");
 include!("promise_execution.rs");
+#[cfg(test)]
+#[path = "aot_scalar_tests.rs"]
+mod aot_scalar_tests;
 
 #[cfg(test)]
 mod accounting_tests {

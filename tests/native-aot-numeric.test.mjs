@@ -1,0 +1,293 @@
+// SilicTS native scalar lowering conformance. Project license not yet selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileSource } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const output = join(root, 'out');
+const suffix = process.platform === 'win32' ? '.exe' : '.native';
+let clang, missing;
+try { clang = findClang(); } catch (error) { missing = error.message; }
+
+function execute(executable, args = [], commands = []) {
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
+		input: [...commands, 'quit', ''].join('\n'), timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
+	assert.equal(result.error, undefined, result.error?.message);
+	return { status: result.status, stderr: result.stderr,
+		replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+}
+
+// Awaited jobs must run before stdin is closed; a queued quit cancels them.
+async function completeAsync(executable, args) {
+	const child = spawn(executable, args, { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+	const logs = [];
+	let buffer = '', stderr = '', completed = false, closed = false;
+	child.once('close', () => { closed = true; });
+	try {
+		await new Promise((resolve, reject) => {
+			const deadline = setTimeout(() => { child.kill(); reject(new Error(`Async scalar test timed out: ${stderr}`)); }, 15000);
+			child.once('error', error => { clearTimeout(deadline); reject(error); });
+			child.stderr.on('data', bytes => { stderr += bytes; });
+			child.stdout.on('data', bytes => {
+				buffer += bytes;
+				let newline;
+				while ((newline = buffer.indexOf('\n')) !== -1) {
+					const line = buffer.slice(0, newline).trim(); buffer = buffer.slice(newline + 1);
+					if (!line) continue;
+					try {
+						const snapshot = JSON.parse(line);
+						assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
+						logs.push(...snapshot.logs);
+						if (!completed && snapshot.logs.includes('done')) {
+							completed = true;
+							child.stdin.end('quit\n');
+						}
+					} catch (error) { clearTimeout(deadline); child.kill(); reject(error); }
+				}
+			});
+			child.once('close', code => {
+				clearTimeout(deadline);
+				try {
+					assert.ok(completed, `Host exited before completion: ${stderr}`);
+					assert.equal(code, 0, stderr);
+					resolve();
+				} catch (error) { reject(error); }
+			});
+		});
+		return logs;
+	} finally {
+		if (!closed) { child.kill(); await new Promise(resolve => child.once('close', resolve)); }
+	}
+}
+
+test('native scalar lowering preserves numeric semantics and managed boundaries', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 600000,
+}, async t => {
+	assert.ok(clang, missing);
+	await mkdir(output, { recursive: true });
+	const directory = await mkdtemp(join(output, 'native-aot-numeric-'));
+	let first = true, sequence = 0;
+	async function compile(source, opt = '2') {
+		const id = sequence++;
+		const input = join(directory, `${id}.uvm`);
+		const ir = join(directory, `${id}.ll`);
+		await writeFile(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop' }));
+		const app = await buildAot({ input, output: join(directory, `${id}${suffix}`), clang, opt, emitIr: ir }, { build: first, quiet: true });
+		first = false;
+		return { ...app, input, ir };
+	}
+	function equivalent(app, commands = [], args = []) {
+		const expected = execute(app.runtime, [app.input, ...args], commands);
+		const actual = execute(app.output, args, commands);
+		assert.deepEqual(actual, expected);
+		return actual;
+	}
+	try {
+		await t.test('number/boolean joins, backedges and long straight-line regions retain all values', async () => {
+			const longRegion = Array.from({ length: 70 }, (_, i) => `value=value+${i % 7 + 1};`).join('\n');
+			const app = await compile(`
+				function linear():number{let value=0.25;${longRegion}return value;}
+				let value=0.25;let positive=true;
+				for(let i=0;i<103;i++){
+					const term=i%3===0?i*0.25:-i*0.125;
+					value=positive?value+term:value-term;
+					positive=!positive;
+					if(i%11===0)continue;
+					if(i>91)break;
+					value+=0.5;
+				}
+				console.log(value,positive);
+				console.log(linear(),positive);
+				let round=0;while(round<17){value=value*0.5+round;round++;}
+				console.log(value,round);
+			`);
+			const result = equivalent(app, ['reset']);
+			assert.equal(result.status, 0);
+			assert.equal(result.replies[0].logs.length, 3);
+			const ir = await readFile(app.ir, 'utf8');
+			assert.match(ir, /\bfadd double\b/, 'Arithmetic should reach LLVM as native scalar operations');
+			assert.match(ir, /\bfcmp\b/, 'Numeric comparisons should reach LLVM directly');
+		});
+
+		await t.test('IEEE values and rounding agree at O0 and O2', async () => {
+			const source = `
+				function reciprocal(value:number):number{return 1/value;}
+				function compare(value:number):boolean{return value<=0;}
+				let nan=0/0;let positiveInfinity=1/0;let negativeZero=-0;
+				console.log(nan===nan,nan<0,nan<=0,nan>0,nan>=0);
+				console.log(positiveInfinity,-positiveInfinity,1/negativeZero,negativeZero===0);
+				console.log(1/(-4%2),-5%2,5%-2,0.1+0.2);
+				let rounded=9007199254740992;rounded+=1;console.log(rounded,rounded===9007199254740992);
+				let tiny=1e-300;tiny*=1e-20;console.log(tiny>0,tiny<1e-300);
+				let huge=1e308;huge*=2;console.log(huge===positiveInfinity);
+				console.log(reciprocal(negativeZero),reciprocal(positiveInfinity),compare(nan));
+			`;
+			for (const opt of ['0', '2']) {
+				const result = equivalent(await compile(source, opt));
+				assert.equal(result.status, 0);
+				assert.equal(result.replies[0].logs[0], 'false false false false false');
+				assert.equal(result.replies[0].logs[2], '-Infinity -1 1 0.30000000000000004');
+			}
+		});
+
+		await t.test('calls, captured mutations and catch/finally see current scalar locals', async () => {
+			const app = await compile(`
+				function leaf(value:number):number {if(value===2)throw value;return value*2;}
+				function mixed(value:any):any {return value+1;}
+				function exercise():number {
+					let total=0;let captured=4;const mutate=()=>{captured+=7;};
+					for(let i=0;i<6;i++){
+						try{total+=leaf(i);if(i===3)mutate();}
+						catch(error){total-=3;console.log('caught',error,total);}
+						finally{total+=0.5;}
+					}
+					console.log('locals',total,captured,mixed(5),mixed('value'));
+					try{return total+captured;}finally{console.log('return',total,captured);}
+				}
+				console.log('result',exercise());
+			`);
+			const result = equivalent(app, ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, ['caught 2 0', 'locals 26 11 6 value1', 'return 26 11', 'result 37']);
+		});
+
+		await t.test('integer specialization preserves width boundaries and rejects lossy loop shapes', async () => {
+			const app = await compile(`
+				import {scheduler} from '@silicts/system';
+				function eligible():number{let count=0;for(let i=0;i<1000;i++){count++;if(i%100===0)scheduler.yield();}return count;}
+				function unsignedOverflow():number{let value=4294967294;for(let i=0;i<3;i++)value++;return value;}
+				function signedOverflow():number{let value=2147483646;for(let i=0;i<3;i++)value++;return value;}
+				function precisionLimit():number{let value=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
+				function multiplyWidth():number{let value=1073741824;for(let i=0;i<3;i++)value*=2;return value;}
+				function unsignedCounter():number{let count=0;for(let i=4294967294;i<4294967297;i++)count++;return count;}
+				function signedCounter():number{let count=0;for(let i=2147483646;i<2147483649;i++)count++;return count;}
+				function empty():number{let count=0;for(let i=0;i<0;i++)count++;return count;}
+				function reversed():number{let count=0;for(let i=5;i<3;i++)count++;return count;}
+				function emptyZero():number{let value=-0;for(let i=0;i<0;i++)value++;return 1/value;}
+				function exits():number{let value=0;for(let i=0;i<10;i++){if(i===5)break;if(i===2)continue;value+=i;}return value;}
+				function stride():number{let value=0;for(let i=2;i<9;i+=2)value+=i;return value;}
+				function branches():number{let value=0;for(let i=0;i<8;i++){if(i%2===0)value+=i*3;else value-=i;}return value;}
+				function remainderZero():number{let value=0;for(let i=-4;i>-10;i-=2)value=i%2;return 1/value;}
+				function signedZero():number{let value=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
+				function fractional():number{let value=0.25;for(let i=0;i<3;i++)value++;return value;}
+				function dynamic(limit:number):number{let count=0;for(let i=0;i<limit;i++){if(i===5)break;count++;}return count;}
+				console.log('width',unsignedOverflow(),signedOverflow(),precisionLimit(),multiplyWidth());
+				console.log('counter',unsignedCounter(),signedCounter());
+				console.log('zero',empty(),reversed(),emptyZero());
+				console.log('control',exits(),stride(),branches());
+				console.log('edge',remainderZero(),signedZero(),fractional());
+				console.log('dynamic',dynamic(3.5),dynamic(-1),dynamic(0/0),dynamic(4294967296),dynamic(1e100));
+				console.log('eligible',eligible());
+			`);
+			const result = equivalent(app, ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, [
+				'width 4294967297 2147483649 9007199254740992 8589934592',
+				'counter 3 3', 'zero 0 0 -Infinity', 'control 8 20 20',
+				'edge -Infinity -Infinity 3.25', 'dynamic 4 0 0 5 5', 'eligible 1000',
+			]);
+			const ir = await readFile(app.ir, 'utf8');
+			assert.match(ir, /=\s*urem i32\s/, 'Proven nonnegative integer remainder must avoid floating arithmetic');
+			assert.match(ir, /=\s*icmp ult i32\s/, 'Proven counter comparisons should use native integer operations');
+		});
+
+		await t.test('every explicit budget boundary retains strict effects and diagnostics', async () => {
+			const app = await compile(`
+				let total=0;console.log('start');
+				try{for(let i=0;i<5;i++){total+=i*0.5;if(i===2)console.log('middle',total);}}
+				finally{console.log('finally',total);}
+				console.log('end',total);
+			`);
+			const instructions = equivalent(app).replies[0].metrics.instructions;
+			assert.ok(instructions > 100);
+			for (let budget = 1; budget <= instructions + 1; budget++) {
+				equivalent(app, [], ['--budget', String(budget)]);
+			}
+		});
+
+		await t.test('failed scalar entry guards preserve effects before a fatal numeric operand trap', async () => {
+			const app = await compile(`
+				function late(value:number):number{console.log('before operand');return value*2;}
+				try{console.log(late('not a number' as unknown as number));}
+				finally{console.log('must not finalize');}
+			`);
+			const result = equivalent(app, ['reset']);
+			assert.equal(result.status, 1);
+			assert.deepEqual(result.replies[0].logs, ['before operand']);
+			assert.equal(result.replies[0].failure.kind, 'runtime');
+		});
+
+		await t.test('async suspension preserves typed values and synchronous helpers', async () => {
+			const app = await compile(`
+				function step(value:number,index:number):number{return value*2+index;}
+				async function work():Promise<number>{
+					let value=0.5;let captured=1;const mutate=()=>{captured+=2;};
+					try{for(let i=0;i<4;i++){value=step(value,i);await Promise.resolve(i);mutate();value+=0.25;}}
+					finally{await Promise.resolve();console.log('finally',value,captured);}
+					return value+captured;
+				}
+				console.log('answer',await work());console.log('done');
+			`);
+			const expected = await completeAsync(app.runtime, [app.input]);
+			const actual = await completeAsync(app.output, []);
+			assert.deepEqual(actual, expected);
+			assert.deepEqual(actual, ['finally 22.75 9', 'answer 31.75', 'done']);
+		});
+
+		await t.test('async resume guards preserve initialized dynamic locals and rejection handlers', async () => {
+			const app = await compile(`
+				async function work(value:number):Promise<void>{
+					console.log('before',value);
+					const joined=value+1;
+					value=2;
+					await Promise.resolve();
+					console.log('after',joined,value);
+				}
+				async function rejection():Promise<number>{
+					let value=0.25;
+					try{value+=2;await Promise.reject('rejected');value=100;}
+					catch(error){value*=3;console.log(error,value);await Promise.resolve();value+=0.5;}
+					finally{await Promise.resolve();value+=1;console.log('finalized',value);}
+					return value;
+				}
+				await work('text' as unknown as number);
+				await work(4);
+				console.log('answer',await rejection());console.log('done');
+			`);
+			const expected = await completeAsync(app.runtime, [app.input]);
+			const actual = await completeAsync(app.output, []);
+			assert.deepEqual(actual, expected);
+			assert.deepEqual(actual, ['before text', 'after text1 2', 'before 4', 'after 5 2',
+				'rejected 6.75', 'finalized 8.25', 'answer 8.25', 'done']);
+			const ir = await readFile(app.ir, 'utf8');
+			assert.match(ir, /restore_entry:/, 'Async functions should enter the typed continuation restoration path');
+			assert.match(ir, /call i32 @uvm_aot_register_initialized/, 'Resumption must distinguish absent locals from initialized wrong-type values');
+		});
+
+		await t.test('an optimized infinite numeric loop remains interruptible by the watchdog', async () => {
+			const app = await compile(`import {watchdog} from '@silicts/system';
+				watchdog.start({timeoutMs:30});
+				try{let value=0;for(;;){value=(value+1)%65521;}}
+				catch(error){console.log('must not catch');}
+				finally{console.log('must not finalize');}
+			`);
+			for (const actual of [execute(app.runtime, [app.input]), execute(app.output)]) {
+				assert.equal(actual.status, 1);
+				const snapshot = actual.replies[0];
+				assert.equal(snapshot.faulted, true);
+				assert.equal(snapshot.disposed, true);
+				assert.equal(snapshot.failure.message, 'application watchdog timeout');
+				assert.deepEqual(snapshot.logs, []);
+			}
+		});
+	} finally {
+		assert.equal(dirname(resolve(directory)), output);
+		await rm(directory, { recursive: true, force: true });
+	}
+});

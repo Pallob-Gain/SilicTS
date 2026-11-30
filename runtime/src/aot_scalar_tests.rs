@@ -1,0 +1,343 @@
+// SilicTS native scalar ABI tests. Project license not yet selected.
+use super::*;
+use crate::aot::*;
+use crate::tests::{function, instruction};
+
+fn with_machine(registers: Vec<Option<Value>>, budget: u64, test: impl FnOnce(&mut Machine<'_>)) {
+    let assets = Assets::default();
+    let functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
+    let mut metrics = Metrics::default();
+    let mut native = NativeState::default();
+    let mut live_strings = 0;
+    let register_strings = registers.iter().flatten().map(Value::string_bytes).sum();
+    let mut machine = Machine {
+        assets: &assets,
+        functions: &functions,
+        imports: &[],
+        constants: &[],
+        states: &mut [],
+        changed: &mut [],
+        budget,
+        metrics: &mut metrics,
+        live_strings: &mut live_strings,
+        native: &mut native,
+        function_id: 0,
+        registers,
+        register_strings,
+        retained_storage: None,
+        suspended: Vec::new(),
+        suspended_strings: 0,
+        dependencies: Vec::new(),
+        returned: None,
+        error: None,
+        failure_function: 0,
+        failure_pc: 0,
+        resume: 0,
+        base_depth: 0,
+        compiled: None,
+        completion: None,
+    };
+    test(&mut machine);
+}
+
+#[test]
+fn exported_constants_preserve_numeric_bits_and_own_strings() {
+    let mut package = crate::tests::fixture();
+    package.constants = vec![
+        Value::Undefined,
+        Value::Null,
+        Value::Number(-0.0),
+        Value::Number(f64::from_bits(0x7ff8_0000_0000_1234)),
+        Value::Bool(true),
+        Value::String("literal".into()),
+    ];
+    let mut ir = package.aot_ir();
+    assert_eq!(ir.abi_version, 3);
+    assert!(matches!(ir.constants[0], Constant::Undefined));
+    assert!(matches!(ir.constants[1], Constant::Null));
+    assert!(matches!(ir.constants[2], Constant::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));
+    assert!(matches!(ir.constants[3], Constant::Number(n) if n.to_bits() == 0x7ff8_0000_0000_1234));
+    assert!(matches!(ir.constants[4], Constant::Bool(true)));
+    ir.constants[5] = Constant::String("edited snapshot".into());
+    assert_eq!(package.constants[5], Value::String("literal".into()));
+}
+
+#[test]
+fn native_scalar_transfer_preserves_bits_and_releases_previous_string_accounting() {
+    for bits in [
+        (-0.0_f64).to_bits(),
+        f64::INFINITY.to_bits(),
+        0x7ff8_0000_0000_1234,
+    ] {
+        with_machine(
+            vec![
+                Some(Value::Number(f64::from_bits(bits))),
+                Some(Value::String("old payload".into())),
+            ],
+            0,
+            |machine| unsafe {
+                let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+                let mut value = 0.0;
+                assert_eq!(uvm_aot_get_number(ctx, 0, &mut value), OK);
+                assert_eq!(value.to_bits(), bits);
+                assert_eq!(uvm_aot_set_number(ctx, 1, value), OK);
+                assert_eq!(
+                    machine.registers[1]
+                        .as_ref()
+                        .unwrap()
+                        .number()
+                        .unwrap()
+                        .to_bits(),
+                    bits
+                );
+                assert_eq!(machine.register_strings, 0);
+                assert_eq!(uvm_aot_set_bool(ctx, 1, 1), OK);
+                assert_eq!(uvm_aot_get_bool(ctx, 1), 1);
+                assert_eq!(uvm_aot_set_bool(ctx, 1, 0), OK);
+                assert_eq!(uvm_aot_get_bool(ctx, 1), 0);
+                assert_eq!(
+                    machine.metrics.instructions, 0,
+                    "boundary transfers do not execute source instructions"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn native_scalar_transfer_rejects_wrong_types_uninitialized_slots_and_invalid_booleans() {
+    for registers in [vec![Some(Value::Bool(true))], vec![None]] {
+        with_machine(registers, 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut unchanged = 42.0;
+            assert_eq!(uvm_aot_get_number(ctx, 0, &mut unchanged), TRAP);
+            assert_eq!(unchanged, 42.0);
+        });
+    }
+    with_machine(vec![Some(Value::Bool(false))], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_set_bool(ctx, 0, 2), TRAP);
+        assert_eq!(machine.registers[0], Some(Value::Bool(false)));
+    });
+    with_machine(vec![None], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_set_number(ctx, 1, 1.0), TRAP);
+    });
+}
+
+#[test]
+fn scalar_entry_guards_do_not_change_the_generic_fallback_state() {
+    with_machine(
+        vec![
+            Some(Value::String("42".into())),
+            None,
+            Some(Value::Bool(true)),
+            Some(Value::Number(-0.0)),
+        ],
+        0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            for register in [0, 1, 2, 4] {
+                let mut output = 17.0;
+                assert_eq!(uvm_aot_try_get_number(ctx, register, &mut output), 0);
+                assert_eq!(output, 17.0);
+            }
+            for register in [0, 1, 3, 4] {
+                let mut output = 99;
+                assert_eq!(uvm_aot_try_get_bool(ctx, register, &mut output), 0);
+                assert_eq!(output, 99);
+            }
+            let mut boolean = 99;
+            assert_eq!(uvm_aot_try_get_bool(ctx, 2, &mut boolean), 1);
+            assert_eq!(boolean, 1);
+            let mut number = 17.0;
+            assert_eq!(uvm_aot_try_get_number(ctx, 3, &mut number), 1);
+            assert_eq!(number.to_bits(), (-0.0_f64).to_bits());
+            assert!(machine.error.is_none());
+            assert_eq!(machine.metrics.instructions, 0);
+            assert_eq!(machine.register_strings, 2);
+            assert_eq!(machine.registers[0], Some(Value::String("42".into())));
+        },
+    );
+}
+
+#[test]
+fn register_presence_distinguishes_missing_slots_from_initialized_non_scalar_values() {
+    with_machine(
+        vec![
+            None,
+            Some(Value::Undefined),
+            Some(Value::Null),
+            Some(Value::String("strict fallback".into())),
+            Some(Value::Number(42.0)),
+            Some(Value::Bool(false)),
+        ],
+        0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            machine.error = Some(ExecutionError::Trap("existing error".into()));
+            machine.metrics.instructions = 17;
+            let before = machine.registers.clone();
+            for register in [0, 6, u32::MAX] {
+                assert_eq!(uvm_aot_register_initialized(ctx, register), 0);
+            }
+            for register in 1..=5 {
+                assert_eq!(uvm_aot_register_initialized(ctx, register), 1);
+            }
+            let mut output = 99.0;
+            assert_eq!(uvm_aot_try_get_number(ctx, 3, &mut output), 0);
+            assert_eq!(uvm_aot_register_initialized(ctx, 3), 1);
+            assert_eq!(output, 99.0);
+            assert_eq!(machine.registers, before);
+            assert_eq!(machine.metrics.instructions, 17);
+            assert_eq!(machine.register_strings, "strict fallback".len());
+            assert!(matches!(
+                &machine.error,
+                Some(ExecutionError::Trap(message)) if message == "existing error"
+            ));
+        },
+    );
+}
+
+#[test]
+fn optimized_checkpoints_observe_watchdog_expiry_without_feeding_it() {
+    with_machine(vec![None], 0, |machine| unsafe {
+        let _watchdog = machine.native.watchdog_start(&Value::Number(10.0)).unwrap();
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            let status = uvm_aot_checkpoint(ctx, 0, 0, 1);
+            if status != OK || std::time::Instant::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(
+            status, TRAP,
+            "frequent checkpoints must not keep a watchdog alive"
+        );
+        assert!(
+            matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "application watchdog timeout")
+        );
+    });
+}
+
+#[test]
+fn optimized_checkpoints_account_completed_work_before_observing_cancellation() {
+    with_machine(vec![None], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_fast_enabled(ctx), 1);
+        assert_eq!(uvm_aot_checkpoint(ctx, 0, 0, 0), OK);
+        assert_eq!(uvm_aot_checkpoint(ctx, 0, 0, 256), OK);
+        assert_eq!(machine.metrics.instructions, 256);
+        machine.native.system.control.cancel();
+        assert_eq!(uvm_aot_checkpoint(ctx, 0, 0, 12), TRAP);
+        assert_eq!(machine.metrics.instructions, 268);
+        assert!(
+            matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "application execution cancelled")
+        );
+    });
+}
+
+#[test]
+fn optimized_checkpoints_reject_budgets_invalid_positions_and_unbounded_regions() {
+    with_machine(vec![None], 10, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_fast_enabled(ctx), 0);
+        assert_eq!(uvm_aot_checkpoint(ctx, 0, 0, 3), TRAP);
+        assert_eq!(machine.metrics.instructions, 0);
+    });
+    for (function, pc, executed) in [(1, 0, 0), (0, 1, 0), (0, 0, 257)] {
+        with_machine(vec![None], 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_checkpoint(ctx, function, pc, executed), TRAP);
+            assert_eq!(machine.metrics.instructions, 0);
+        });
+    }
+}
+
+unsafe extern "C" fn scalar_add(ctx: *mut Context) -> i32 {
+    if uvm_aot_fast_enabled(ctx) == 1 {
+        let status = uvm_aot_checkpoint(ctx, 0, 0, 0);
+        if status != OK {
+            return status;
+        }
+        // Verified, pure CONST/CONST/ADD region. Only the live result needs to be
+        // materialized before the runtime return operation.
+        let status = uvm_aot_set_number(ctx, 2, 42.0);
+        if status != OK {
+            return status;
+        }
+        let status = uvm_aot_checkpoint(ctx, 0, 3, 3);
+        if status != OK {
+            return status;
+        }
+    } else {
+        for pc in 0..3 {
+            let status = uvm_aot_tick(ctx, 0, pc);
+            if status != OK {
+                return status;
+            }
+            let status = match pc {
+                0 => uvm_aot_const(ctx, 0, 0, 0),
+                1 => uvm_aot_const(ctx, 1, 1, 0),
+                _ => uvm_aot_add(ctx, 2, 0, 1),
+            };
+            if status != OK {
+                return status;
+            }
+        }
+    }
+    let status = uvm_aot_tick(ctx, 0, 3);
+    if status != OK {
+        return status;
+    }
+    uvm_aot_return(ctx, 2)
+}
+
+#[test]
+fn optimized_and_strict_native_execution_match_interpreter_budget_boundaries() {
+    let functions = [function(
+        vec![
+            instruction(0, 0, 0, 0),
+            instruction(0, 1, 1, 0),
+            instruction(4, 2, 0, 1),
+            instruction(16, 2, 0, 0),
+        ],
+        3,
+    )];
+    let constants = [Value::Number(17.0), Value::Number(25.0)];
+    // Trusted native implementation of the exact four instructions above.
+    let compiled = unsafe { CompiledProgram::new(0, vec![scalar_add]) };
+    for budget in [0, 1, 2, 3, 4] {
+        for native in [None, Some(&compiled)] {
+            let mut metrics = Metrics::default();
+            let result = execute_arguments(
+                &functions,
+                0,
+                &[],
+                &[],
+                &constants,
+                &mut [],
+                &mut [],
+                budget,
+                &mut metrics,
+                &mut 0,
+                &mut NativeState::default(),
+                &Assets::default(),
+                native,
+            );
+            if budget == 0 || budget == 4 {
+                assert_eq!(result.unwrap().0, Value::Number(42.0));
+                assert_eq!(metrics.instructions, 4);
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(failure.pc, budget as usize);
+                assert_eq!(metrics.instructions, budget);
+                assert!(
+                    matches!(failure.error, ExecutionError::Trap(message) if message == "instruction budget exhausted")
+                );
+            }
+        }
+    }
+}

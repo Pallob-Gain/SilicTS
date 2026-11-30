@@ -1,5 +1,10 @@
 # LLVM AOT runtime ABI v2
 
+Historical native contract. New native builds use [ABI v3](aot-abi-v3.md), which
+retains this strict path for explicit instruction budgets and introduces bounded
+checkpoints for optimized unlimited execution. Rebuild older native artifacts;
+portable `.uvm` packages remain compatible.
+
 Status: experimental desktop and ESP32-S3 native-execution contract. This ABI is implemented by `runtime/src/aot.rs`, shared execution services in `runtime/src/execution.rs`, and the LLVM emitter in `aot/`. It describes generated application code calling the runtime; it is separate from the package-native import names described in [UVM9](package-v9.md).
 
 The existing [UVM1](package-v1.md) through [UVM9](package-v9.md) encodings are unchanged. [UVM10](package-v10.md) adds closures and resumable execution; [UVM11](package-v11.md) adds managed binary storage/views through the additive `uvm_aot_buffer_op` export without changing ABI version 2. [UVM12](package-v12.md) uses existing native-call instructions for peripheral operations and adds hardware/callback metadata to compiled-program identity. AOT accepts a package only after the package verifier succeeds. The LLVM compiler emits native functions and explicit control flow, then links those functions with runtime services. Application instructions are not fetched or dispatched at native execution time. Keeping the package as immutable executable metadata also preserves assets, hardware descriptions, widget descriptions, and package inspection.

@@ -1,6 +1,6 @@
 # SilicTS feature implementation tracker
 
-Last reviewed: **2026-11-29**.
+Last reviewed: **2026-11-30**.
 
 This is the living checklist for implemented and missing TypeScript/JavaScript features in SilicTS. It describes the current compiler and runtime, not a promise of full TypeScript, ECMAScript, Node.js, or React compatibility. The interpreter and LLVM AOT use the same supported language frontend; native compilation does not enable additional syntax.
 
@@ -56,6 +56,7 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Numbers, strings, booleans, `null` | Implemented | Numbers use f64. String/number formatting is not complete ECMAScript conformance. |
+| Explicit native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`, `usize`/`isize`) | Not implemented | Planned compiler/runtime types, not ordinary aliases of `number`. Exact wide integers require package, runtime, shared-data and native-binding support. AOT optimizations must preserve ordinary `number` results. |
 | `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |
@@ -150,6 +151,7 @@ Implementation status does not establish physical board performance or electrica
 | Feature | Status | Details and evidence |
 | --- | --- | --- |
 | `.uvm` interpreter and LLVM AOT | Implemented | Shared semantics, verification, and format compatibility; [AOT guide](aot-guide.md) and [native comparisons](../tests/aot.test.mjs). |
+| Native scalar optimization | Partial | LLVM scalar locals/arithmetic with guarded inputs and bounded cancellation checkpoints; exact instruction budgets use the strict path. Proven nonnegative integer ranges use 32-bit instructions. Dynamic and managed operations retain checked helpers. See [physical measurements](native-performance.md). |
 | Rust GTK4 simulator and LVGL renderer | Implemented | Compiled packages, Console, UI events, and hardware controls; [simulator guide](../platforms/desktop-rust/README.md). |
 | ESP32-S3 reference firmware and upload tooling | Implemented | Experimental reference profile, firmware artifacts, and explicit upload; [firmware guide](firmware-guide.md). Hardware validation is a separate step. |
 | Firmware console selection | Implemented | Build-time `--console uart\|usb\|none`, default UART0; selected pins/controllers are reserved and generated ESP-IDF configuration is verified. [Firmware guide](firmware-guide.md#console-destination). |

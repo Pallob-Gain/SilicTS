@@ -1465,6 +1465,29 @@ mod tests {
         native.threading.owner = id;
         native
     }
+
+    #[test]
+    fn native_checkpoint_observes_fatal_worker_failure_before_execution() {
+        unsafe extern "C" fn checked_entry(ctx: *mut crate::aot::Context) -> i32 {
+            crate::aot::uvm_aot_checkpoint(ctx, 0, 0, 0)
+        }
+        let group = Arc::new(Group::new());
+        *group.fatal.lock().unwrap() = Some("worker failed before native entry".into());
+        group.has_fatal.store(true, Ordering::Release);
+        let mut native = owner(group, 0);
+        let functions = [crate::tests::function(vec![crate::tests::instruction(16, 0, 0, 0)], 1)];
+        // The fatal checkpoint precedes the one original instruction, so this
+        // test's native entry exits before either managed or native side effects.
+        let compiled = unsafe { crate::aot::CompiledProgram::new(0, vec![checked_entry]) };
+        let mut metrics = crate::Metrics::default();
+        let failure = crate::execution::execute_arguments(
+            &functions, 0, &[], &[], &[], &mut [], &mut [], 0,
+            &mut metrics, &mut 0, &mut native, &crate::Assets::default(), Some(&compiled),
+        ).unwrap_err();
+        assert_eq!(failure.pc, 0);
+        assert_eq!(metrics.instructions, 0);
+        assert!(matches!(failure.error, crate::ExecutionError::Trap(message) if message == "worker failed before native entry"));
+    }
     fn handle(value: &Value) -> Arc<Handle> {
         match value {
             Value::ThreadHandle(handle) => handle.clone(),

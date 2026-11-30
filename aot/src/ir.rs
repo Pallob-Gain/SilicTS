@@ -99,6 +99,9 @@ pub struct Function {
 pub struct Program {
     pub fingerprint: u64,
     pub abi_version: u32,
+    /// Verified scalar literals; native lowering must not infer their type from
+    /// source annotations or from the mutable managed frame.
+    pub constants: Vec<aot::Constant>,
     pub functions: Vec<Function>,
 }
 
@@ -209,6 +212,7 @@ impl Program {
         let lowered = Self {
             fingerprint: program.fingerprint,
             abi_version: program.abi_version,
+            constants: program.constants,
             functions,
         };
         lowered.validate()?;

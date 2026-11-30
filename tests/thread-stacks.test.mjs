@@ -74,6 +74,58 @@ test('missing target metadata and excessive calculated allocations fail instead 
 	assert.throws(() => firmwareThreadStackHeader({ format: 'silicts-thread-stacks-v1', functions: [{ id: 0, stackBytes: 1 }] }), /allocation/);
 });
 
+test('native scalar wrappers include implementation frames and retain inlined call edges', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %fast = call i32 @uvm_aot_fn_0_fast(ptr %ctx)
+ %strict = call i32 @uvm_aot_fn_0_strict(ptr %ctx)
+ ret i32 %fast
+}
+define internal i32 @uvm_aot_fn_0_fast(ptr %ctx) {
+ %x = call i32 @uvm_aot_fn_1(ptr %ctx)
+ ret i32 %x
+}
+define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {
+ ret i32 0
+}
+define i32 @uvm_aot_fn_1(ptr %ctx) {
+ ret i32 0
+}
+`;
+	const separate = plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_0_fast', 128], ['uvm_aot_fn_0_strict', 64], ['uvm_aot_fn_1', 48]], llvm);
+	assert.equal(separate.functions[0].frameBytes, 160, 'count wrapper plus maximum selected implementation');
+	assert.equal(separate.maximumPathBytes, 208, 'retain calls inside the selected implementation');
+	const inlined = plan([['uvm_aot_fn_0', 160], ['uvm_aot_fn_1', 48]], llvm);
+	assert.equal(inlined.maximumPathBytes, 208, 'inlined implementation frame is already charged to wrapper');
+	const indirect = plan([['uvm_aot_fn_0', 160], ['uvm_aot_fn_1', 48]], llvm.replace('call i32 @uvm_aot_fn_1(ptr %ctx)', 'call i32 @uvm_aot_invoke(ptr %ctx)'));
+	assert.equal(indirect.functions[0].indirect, true, 'retain indirect calls after helper inlining');
+});
+
+test('native scalar guard fallback includes nested strict frames and indirect call edges', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %fast = call i32 @uvm_aot_fn_0_fast(ptr %ctx)
+ %strict = call i32 @uvm_aot_fn_0_strict(ptr %ctx)
+ ret i32 %fast
+}
+define internal i32 @uvm_aot_fn_0_fast(ptr %ctx) {
+ %fallback = call i32 @uvm_aot_fn_0_strict(ptr %ctx)
+ ret i32 %fallback
+}
+define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {
+ %result = call i32 @uvm_aot_invoke(ptr %ctx)
+ ret i32 %result
+}
+`;
+	const separate = plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_0_fast', 128], ['uvm_aot_fn_0_strict', 64]], llvm);
+	assert.equal(separate.functions[0].frameBytes, 224, 'the failing fast guard retains its frame while strict execution runs');
+	assert.equal(separate.functions[0].indirect, true, 'strict fallback can enter any verified function');
+	assert.equal(separate.maximumPathBytes, 224 * 32 + 31 * separate.transitionReserveBytes);
+	const partiallyInlined = plan([['uvm_aot_fn_0', 160], ['uvm_aot_fn_0_strict', 64]], llvm);
+	assert.equal(partiallyInlined.functions[0].frameBytes, 224, 'fast frame is already in the wrapper while strict retains its own frame');
+	assert.equal(partiallyInlined.maximumPathBytes, separate.maximumPathBytes);
+	const fullyInlined = plan([['uvm_aot_fn_0', 224]], llvm);
+	assert.equal(fullyInlined.maximumPathBytes, separate.maximumPathBytes, 'inlined fallback still retains indirect call edges');
+});
+
 test('managed transitions use target runtime frames while audited native calls stay leaves', () => {
 	const object = elf([['uvm_aot_fn_0', 32]]);
 	const runtimeArchive = archive(elf([

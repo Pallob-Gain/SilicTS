@@ -35,6 +35,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Classes and modern decorators](classes-guide.md) | Instances, inheritance, private members, accessors, decorators, initializer ordering, and compatibility boundaries |
 | [SPI/I2C source libraries](bus-libraries-guide.md) | Reusable opaque bus handles, bounded transfers, TMP102 driver, and simulated replies |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
+| [Native firmware performance](native-performance.md) | Physical ESP32-S3 loop timings, matched C++ arithmetic comparisons, methodology and limits |
 | [ESP32-S3 firmware](firmware-guide.md) | ELF and flash image builds, reference wiring, physical GPIO/UART, ST7789 display and USB console |
 | [LVGL renderer](../platforms/lvgl/README.md) | Shared widget rendering, bounded image residency, desktop framebuffer and partial RGB565 output |
 | [Native libraries](native-libraries-guide.md) | Arduino installation, Clang signature discovery, generated wrappers, targets and ownership |
@@ -61,7 +62,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
-| [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
+| [AOT native ABI v3](spec/aot-abi-v3.md) | Native scalar boundaries, bounded checkpoints, strict instruction budgets, and compatibility with the earlier native ABI |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
 | [DNS and hostnames](dns-guide.md) | Bounded IPv4 lookup, TCP/TLS hostname connections, deadlines, cancellation, and TLS peer identity |

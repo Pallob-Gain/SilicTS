@@ -1,0 +1,597 @@
+// SilicTS native scalar analysis and LLVM lowering. Project license not selected.
+// The native representation is private to generated code. Managed values cross
+// the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
+use crate::ir::{Function, Operation, Program};
+use crate::{check_status, operation_name, throw_status};
+use std::fmt::Write;
+use uvm_runtime::aot::Constant;
+
+const MAX_PENDING: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Bottom,
+    Number,
+    UInt32,
+    Bool,
+    Dynamic,
+}
+
+impl Kind {
+    fn join(self, other: Self) -> Self {
+        if self == other || other == Self::Bottom {
+            self
+        } else if self == Self::Bottom {
+            other
+        } else {
+            Self::Dynamic
+        }
+    }
+    fn native(self) -> bool {
+        matches!(self, Self::Number | Self::UInt32 | Self::Bool)
+    }
+    fn numeric(self) -> bool {
+        matches!(self, Self::Number | Self::UInt32)
+    }
+    fn llvm(self) -> &'static str {
+        match self {
+            Self::Number => "double",
+            Self::UInt32 => "i32",
+            Self::Bool => "i1",
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn binary_type(left: Kind, right: Kind, output: Kind, booleans: bool) -> Kind {
+    if left == Kind::Dynamic || right == Kind::Dynamic {
+        Kind::Dynamic
+    } else if left == Kind::Bottom || right == Kind::Bottom {
+        Kind::Bottom
+    } else if (left == Kind::Number && right == Kind::Number)
+        || (booleans && left == Kind::Bool && right == Kind::Bool)
+    {
+        output
+    } else {
+        Kind::Dynamic
+    }
+}
+
+fn unary_type(input: Kind, expected: Kind, output: Kind) -> Kind {
+    match input {
+        Kind::Bottom => Kind::Bottom,
+        kind if kind == expected => output,
+        _ => Kind::Dynamic,
+    }
+}
+
+fn constant_kind(constant: Option<&Constant>) -> Kind {
+    match constant {
+        Some(Constant::Number(_)) => Kind::Number,
+        Some(Constant::Bool(_)) => Kind::Bool,
+        _ => Kind::Dynamic,
+    }
+}
+
+/// Candidate parameter representations are derived from operations, then checked
+/// without effects on entry. This is a specialization guard, never a claim that
+/// a TypeScript annotation makes a dynamic caller trustworthy.
+fn input_candidates(function: &Function) -> Vec<Kind> {
+    let mut needs = vec![Kind::Bottom; function.registers];
+    for block in &function.blocks {
+        let mut require = |register: usize, kind: Kind| {
+            needs[register] = needs[register].join(kind);
+        };
+        match block.operation {
+            Operation::Value {
+                opcode: 4..=11,
+                b,
+                c,
+                ..
+            } => {
+                require(b, Kind::Number);
+                require(c, Kind::Number);
+            }
+            Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool),
+            Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number),
+            Operation::Branch { register, .. } => require(register, Kind::Bool),
+            _ => {}
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in function.blocks.iter().rev() {
+            if let Operation::Value {
+                opcode: 3, a, b, ..
+            } = block.operation
+            {
+                let joined = needs[b].join(needs[a]);
+                if joined != needs[b] {
+                    needs[b] = joined;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return needs;
+        }
+    }
+}
+
+/// Monotone whole-function type proof. Every definition of a native register
+/// must agree. Checked inputs seed the proof; catch destinations and general
+/// operation results remain dynamic. Source annotations are never trusted.
+fn infer(program: &Program, function: &Function) -> Vec<Kind> {
+    let mut kinds = vec![Kind::Bottom; function.registers];
+    let candidates = input_candidates(function);
+    // Arity already includes captured arguments, receiver and rest slots.
+    for (register, kind) in kinds.iter_mut().enumerate().take(function.arity) {
+        *kind = if candidates[register].native() {
+            candidates[register]
+        } else {
+            Kind::Dynamic
+        };
+    }
+    if let Some(rest) = function.rest_index {
+        kinds[rest] = Kind::Dynamic;
+    }
+    for block in &function.blocks {
+        if let Some(catch) = block.catch {
+            kinds[catch.register] = Kind::Dynamic;
+        }
+    }
+    // Every register can change at most twice (bottom -> scalar -> dynamic).
+    // Scanning again propagates both scalar facts and their invalidation.
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            let (destination, result) = match block.operation {
+                Operation::Value { opcode, a, b, c } => {
+                    let result = match opcode {
+                        0 => constant_kind(program.constants.get(b)),
+                        3 => kinds[b],
+                        4..=8 => binary_type(kinds[b], kinds[c], Kind::Number, false),
+                        9 => binary_type(kinds[b], kinds[c], Kind::Bool, true),
+                        10 | 11 => binary_type(kinds[b], kinds[c], Kind::Bool, false),
+                        12 => unary_type(kinds[b], Kind::Bool, Kind::Bool),
+                        13 => unary_type(kinds[b], Kind::Number, Kind::Number),
+                        // These operations only read `a` and never replace it.
+                        2 | 18 | 19 | 22 | 28 | 39 | 47 => continue,
+                        _ => Kind::Dynamic,
+                    };
+                    (a, result)
+                }
+                Operation::Call { destination, .. } => (destination, Kind::Dynamic),
+                _ => continue,
+            };
+            let joined = kinds[destination].join(result);
+            if joined != kinds[destination] {
+                kinds[destination] = joined;
+                changed = true;
+            }
+        }
+        if !changed {
+            return kinds;
+        }
+    }
+}
+
+fn pure(operation: Operation, kinds: &[Kind], program: &Program) -> bool {
+    match operation {
+        Operation::Value {
+            opcode: 0, a, b, ..
+        } => {
+            kinds[a].native()
+                && (kinds[a] == constant_kind(program.constants.get(b))
+                    || kinds[a] == Kind::UInt32
+                        && constant_kind(program.constants.get(b)) == Kind::Number)
+        }
+        Operation::Value {
+            opcode: 3, a, b, ..
+        } => {
+            kinds[a].native() && (kinds[a] == kinds[b] || kinds[a].numeric() && kinds[b].numeric())
+        }
+        Operation::Value {
+            opcode: 4..=8 | 13,
+            a,
+            b,
+            c,
+        } => {
+            kinds[a].numeric()
+                && kinds[b].numeric()
+                && (matches!(operation, Operation::Value { opcode: 13, .. }) || kinds[c].numeric())
+        }
+        Operation::Value { opcode: 9, a, b, c } => {
+            kinds[a] == Kind::Bool
+                && (kinds[b].numeric() && kinds[c].numeric()
+                    || kinds[b] == Kind::Bool && kinds[c] == Kind::Bool)
+        }
+        Operation::Value {
+            opcode: 10 | 11,
+            a,
+            b,
+            c,
+        } => kinds[a] == Kind::Bool && kinds[b].numeric() && kinds[c].numeric(),
+        Operation::Value {
+            opcode: 12, a, b, ..
+        } => kinds[a] == Kind::Bool && kinds[b] == Kind::Bool,
+        Operation::Jump { .. } => true,
+        Operation::Branch { register, .. } => kinds[register] == Kind::Bool,
+        _ => false,
+    }
+}
+
+pub(crate) struct Analysis {
+    kinds: Vec<Kind>,
+    pure: Vec<bool>,
+    /// Pure straight-line groups stop at branch destinations and after effects.
+    groups: Vec<(usize, usize)>,
+    resumes: Vec<usize>,
+    suspends: bool,
+}
+
+impl Analysis {
+    pub(crate) fn new(program: &Program, function: &Function) -> Option<Self> {
+        let suspends = function
+            .blocks
+            .iter()
+            .any(|block| matches!(block.operation, Operation::Value { opcode: 42, .. }));
+        let mut kinds = infer(program, function);
+        let unsigned = crate::integer::unsigned_registers(program, function);
+        for (kind, unsigned) in kinds.iter_mut().zip(unsigned) {
+            if *kind == Kind::Number && unsigned {
+                *kind = Kind::UInt32;
+            }
+        }
+        let pure: Vec<_> = function
+            .blocks
+            .iter()
+            .map(|block| pure(block.operation, &kinds, program))
+            .collect();
+        if !pure.iter().any(|value| *value) {
+            return None;
+        }
+        let mut starts = vec![false; function.blocks.len()];
+        let mut resumes = vec![0];
+        starts[0] = true;
+        for block in &function.blocks {
+            match block.operation {
+                Operation::Jump { target } => starts[target] = true,
+                Operation::Branch { when_false, .. } => starts[when_false] = true,
+                Operation::Value { opcode: 42, .. } => {
+                    if block.pc + 1 < starts.len() {
+                        starts[block.pc + 1] = true;
+                        resumes.push(block.pc + 1);
+                    }
+                    if let Some(catch) = block.catch {
+                        resumes.push(catch.block);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(catch) = block.catch {
+                starts[catch.block] = true;
+            }
+        }
+        let mut groups = Vec::new();
+        let mut start = 0;
+        while start < pure.len() {
+            let mut end = start + 1;
+            if pure[start] {
+                while end < pure.len()
+                    && end - start < MAX_PENDING
+                    && pure[end]
+                    && !starts[end]
+                    && !matches!(
+                        function.blocks[end - 1].operation,
+                        Operation::Jump { .. } | Operation::Branch { .. }
+                    )
+                {
+                    end += 1;
+                }
+            }
+            groups.push((start, end));
+            start = end;
+        }
+        Some(Self {
+            kinds,
+            pure,
+            groups,
+            resumes: {
+                resumes.sort_unstable();
+                resumes.dedup();
+                resumes
+            },
+            suspends,
+        })
+    }
+}
+
+fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
+    writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
+    check_status(
+        out,
+        &format!("checkpoint_{suffix}"),
+        &format!("checkpoint_{suffix}"),
+        &format!("after_checkpoint_{suffix}"),
+    );
+    writeln!(
+        out,
+        "after_checkpoint_{suffix}:\n  store i32 0, ptr %pending"
+    )
+    .unwrap();
+}
+
+fn flush(out: &mut String, kinds: &[Kind], pc: usize) {
+    for (register, kind) in kinds.iter().enumerate().filter(|(_, kind)| kind.native()) {
+        let ty = kind.llvm();
+        writeln!(out, "  %dirty_{pc}_{register} = load i1, ptr %dirty_{register}\n  br i1 %dirty_{pc}_{register}, label %flush_{pc}_{register}, label %flushed_{pc}_{register}\nflush_{pc}_{register}:\n  %flush_value_{pc}_{register} = load {ty}, ptr %r{register}").unwrap();
+        match kind {
+            Kind::UInt32 => writeln!(out, "  %flush_number_{pc}_{register} = uitofp i32 %flush_value_{pc}_{register} to double\n  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {register}, double %flush_number_{pc}_{register})").unwrap(),
+            Kind::Number => writeln!(out, "  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {register}, double %flush_value_{pc}_{register})").unwrap(),
+            Kind::Bool => writeln!(out, "  %flush_bool_{pc}_{register} = zext i1 %flush_value_{pc}_{register} to i32\n  %flushed_status_{pc}_{register} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {register}, i32 %flush_bool_{pc}_{register})").unwrap(),
+            _ => unreachable!(),
+        }
+        check_status(
+            out,
+            &format!("flushed_status_{pc}_{register}"),
+            &format!("flushed_{pc}_{register}"),
+            &format!("flush_done_{pc}_{register}"),
+        );
+        writeln!(out, "flush_done_{pc}_{register}:\n  store i1 false, ptr %dirty_{register}\n  br label %flushed_{pc}_{register}\nflushed_{pc}_{register}:").unwrap();
+    }
+}
+
+fn emit_scalar(
+    out: &mut String,
+    operation: Operation,
+    kinds: &[Kind],
+    constants: &[Constant],
+    pc: usize,
+) {
+    let Operation::Value { opcode, a, b, c } = operation else {
+        return;
+    };
+    let result_type = kinds[a].llvm();
+    let result = if opcode == 0 {
+        match constants[b] {
+            Constant::Number(number) if kinds[a] == Kind::UInt32 => (number as u32).to_string(),
+            Constant::Number(number) => format!("0x{:016X}", number.to_bits()),
+            Constant::Bool(value) => value.to_string(),
+            _ => unreachable!(),
+        }
+    } else {
+        let left_type = kinds[b].llvm();
+        writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
+        if opcode == 3 {
+            if kinds[a] == kinds[b] {
+                format!("%left_{pc}")
+            } else {
+                let conversion = if kinds[a] == Kind::UInt32 {
+                    "fptoui double"
+                } else {
+                    "uitofp i32"
+                };
+                writeln!(
+                    out,
+                    "  %converted_{pc} = {conversion} %left_{pc} to {result_type}"
+                )
+                .unwrap();
+                format!("%converted_{pc}")
+            }
+        } else {
+            if matches!(opcode, 4..=11) {
+                writeln!(out, "  %right_{pc} = load {}, ptr %r{c}", kinds[c].llvm()).unwrap();
+            }
+            let integer = matches!(opcode, 4..=11)
+                && kinds[b] == Kind::UInt32
+                && kinds[c] == Kind::UInt32
+                && (kinds[a] == Kind::UInt32 || matches!(opcode, 9..=11));
+            let code = match (opcode, integer) {
+                (4, true) => "add i32",
+                (5, true) => "sub i32",
+                (6, true) => "mul i32",
+                (8, true) => "urem i32",
+                (9, true) => "icmp eq i32",
+                (10, true) => "icmp ult i32",
+                (11, true) => "icmp ule i32",
+                (4, false) => "fadd double",
+                (5, false) => "fsub double",
+                (6, false) => "fmul double",
+                (7, _) => "fdiv double",
+                (8, false) => "frem double",
+                (9, false) if kinds[b].numeric() => "fcmp oeq double",
+                (9, false) => "icmp eq i1",
+                (10, false) => "fcmp olt double",
+                (11, false) => "fcmp ole double",
+                (12, _) => "xor i1",
+                (13, _) => "fneg double",
+                _ => unreachable!(),
+            };
+            let mut left = format!("%left_{pc}");
+            let mut right = format!("%right_{pc}");
+            if !integer && kinds[b] == Kind::UInt32 {
+                writeln!(out, "  %number_left_{pc} = uitofp i32 {left} to double").unwrap();
+                left = format!("%number_left_{pc}");
+            }
+            if !integer && matches!(opcode, 4..=11) && kinds[c] == Kind::UInt32 {
+                writeln!(out, "  %number_right_{pc} = uitofp i32 {right} to double").unwrap();
+                right = format!("%number_right_{pc}");
+            }
+            let operands = match opcode {
+                13 => left,
+                12 => format!("{left}, true"),
+                _ => format!("{left}, {right}"),
+            };
+            writeln!(out, "  %scalar_{pc} = {code} {operands}").unwrap();
+            if kinds[a] == Kind::UInt32 && !integer {
+                writeln!(
+                    out,
+                    "  %integer_result_{pc} = fptoui double %scalar_{pc} to i32"
+                )
+                .unwrap();
+                format!("%integer_result_{pc}")
+            } else {
+                format!("%scalar_{pc}")
+            }
+        }
+    };
+    writeln!(
+        out,
+        "  store {result_type} {result}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}"
+    )
+    .unwrap();
+}
+
+/// Load through a temporary ABI slot so the native local itself never escapes.
+/// A resumed strict frame may hold a different scalar kind; failing a guard
+/// resumes the strict function at its saved PC before any effect is executed.
+fn guard_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str) {
+    let name = if kind.numeric() { "number" } else { "bool" };
+    let ty = if kind.numeric() { "double" } else { "i32" };
+    let label = format!("{prefix}_{register}");
+    writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_{name}(ptr %ctx, i32 {register}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %guard_fallback\n{label}_loaded:\n  %{label}_value = load {ty}, ptr %guard_temp_{register}").unwrap();
+    match kind {
+        Kind::Number => writeln!(out, "  store double %{label}_value, ptr %r{register}").unwrap(),
+        Kind::Bool => writeln!(out, "  %{label}_bool = trunc i32 %{label}_value to i1\n  store i1 %{label}_bool, ptr %r{register}").unwrap(),
+        Kind::UInt32 => {
+            // Branch before fptoui: NaN/out-of-range conversion is poison in
+            // LLVM. The round trip additionally rejects fractional values.
+            writeln!(out, "  %{label}_low = fcmp oge double %{label}_value, 0.000000e+00\n  %{label}_high = fcmp ole double %{label}_value, 0x{:016X}\n  %{label}_range = and i1 %{label}_low, %{label}_high\n  %{label}_bits = bitcast double %{label}_value to i64\n  %{label}_not_negzero = icmp ne i64 %{label}_bits, 9223372036854775808\n  %{label}_valid = and i1 %{label}_range, %{label}_not_negzero\n  br i1 %{label}_valid, label %{label}_convert, label %guard_fallback\n{label}_convert:\n  %{label}_integer = fptoui double %{label}_value to i32\n  %{label}_roundtrip = uitofp i32 %{label}_integer to double\n  %{label}_exact = fcmp oeq double %{label}_value, %{label}_roundtrip\n  br i1 %{label}_exact, label %{label}_stored, label %guard_fallback\n{label}_stored:\n  store i32 %{label}_integer, ptr %r{register}", f64::from(u32::MAX).to_bits()).unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn emit(
+    out: &mut String,
+    program: &Program,
+    function: &Function,
+    id: usize,
+    analysis: &Analysis,
+) {
+    writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
+    for (register, kind) in analysis
+        .kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| kind.native())
+    {
+        writeln!(out, "  %r{register} = alloca {}\n  %dirty_{register} = alloca i1\n  store i1 false, ptr %dirty_{register}", kind.llvm()).unwrap();
+        if register < function.arity || analysis.suspends {
+            let ty = if kind.numeric() { "double" } else { "i32" };
+            writeln!(out, "  %guard_temp_{register} = alloca {ty}").unwrap();
+        }
+    }
+    if analysis.suspends {
+        out.push_str("  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  %fresh = icmp eq i32 %resume_pc, 0\n  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
+    }
+    for (register, kind) in analysis
+        .kinds
+        .iter()
+        .enumerate()
+        .take(function.arity)
+        .filter(|(_, kind)| kind.native())
+    {
+        guard_scalar(out, register, *kind, "guard");
+    }
+    if analysis.suspends {
+        out.push_str("  br label %resume_ready\nrestore_entry:\n");
+        for (register, kind) in analysis
+            .kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, kind)| kind.native())
+        {
+            writeln!(out, "  %present_{register} = call i32 @uvm_aot_register_initialized(ptr %ctx, i32 {register})\n  %initialized_{register} = icmp eq i32 %present_{register}, 1\n  br i1 %initialized_{register}, label %restore_{register}, label %restored_{register}\nrestore_{register}:").unwrap();
+            guard_scalar(out, register, *kind, "restore");
+            writeln!(out, "  br label %restored_{register}\nrestored_{register}:").unwrap();
+        }
+        writeln!(out, "  br label %resume_ready\nresume_ready:\n  %entry_checkpoint = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 %resume_pc, i32 0)").unwrap();
+        check_status(
+            out,
+            "entry_checkpoint",
+            "entry_checkpoint",
+            "resume_dispatch",
+        );
+        out.push_str("resume_dispatch:\n  switch i32 %resume_pc, label %invalid_resume [\n");
+        for pc in &analysis.resumes {
+            writeln!(out, "    i32 {pc}, label %pc_{pc}").unwrap();
+        }
+        out.push_str("  ]\ninvalid_resume:\n  ret i32 2\n");
+    } else {
+        checkpoint(out, id, 0, "entry");
+        out.push_str("  br label %pc_0\n");
+    }
+    for &(start, end) in &analysis.groups {
+        writeln!(out, "pc_{start}:").unwrap();
+        if analysis.pure[start] {
+            let count = end - start;
+            writeln!(out, "  %before_{start} = load i32, ptr %pending\n  %needs_check_{start} = icmp ugt i32 %before_{start}, {}\n  br i1 %needs_check_{start}, label %check_{start}, label %body_{start}\ncheck_{start}:", MAX_PENDING - count).unwrap();
+            checkpoint(out, id, start, &format!("group_{start}"));
+            writeln!(out, "  br label %body_{start}\nbody_{start}:").unwrap();
+            for block in &function.blocks[start..end] {
+                emit_scalar(
+                    out,
+                    block.operation,
+                    &analysis.kinds,
+                    &program.constants,
+                    block.pc,
+                );
+            }
+            writeln!(out, "  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
+            match function.blocks[end - 1].operation {
+                Operation::Jump { target } => writeln!(out, "  br label %pc_{target}").unwrap(),
+                Operation::Branch { register, when_false } => writeln!(out, "  %branch_{start} = load i1, ptr %r{register}\n  br i1 %branch_{start}, label %pc_{end}, label %pc_{when_false}").unwrap(),
+                _ => writeln!(out, "  br label %pc_{end}").unwrap(),
+            }
+            continue;
+        }
+        let pc = start;
+        checkpoint(out, id, pc, &format!("effect_{pc}"));
+        flush(out, &analysis.kinds, pc);
+        writeln!(
+            out,
+            "  %tick_{pc} = call i32 @uvm_aot_tick(ptr %ctx, i32 {id}, i32 {pc})"
+        )
+        .unwrap();
+        check_status(
+            out,
+            &format!("tick_{pc}"),
+            &format!("tick_{pc}"),
+            &format!("op_{pc}"),
+        );
+        writeln!(out, "op_{pc}:").unwrap();
+        let block = &function.blocks[pc];
+        let next = format!("pc_{}", pc + 1);
+        match block.operation {
+            Operation::Value { opcode, a, b, c } => {
+                let name = operation_name(opcode).unwrap();
+                writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
+                if matches!(opcode, 40..=43 | 56..=58) {
+                    throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                } else {
+                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
+                }
+            }
+            Operation::Branch { register, when_false } => {
+                writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  ret i32 2").unwrap();
+            }
+            Operation::Return { register } => writeln!(out, "  %return_{pc} = call i32 @uvm_aot_return(ptr %ctx, i32 {register})\n  ret i32 %return_{pc}").unwrap(),
+            Operation::Throw { register } => {
+                writeln!(out, "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})").unwrap();
+                throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
+            }
+            Operation::Call { target, destination, arguments } => {
+                writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
+                check_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
+                writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
+                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
+            }
+            Operation::Jump { .. } => unreachable!(),
+        }
+    }
+    // Keep structural validity for unreachable bytecode fallthrough, just as in
+    // the strict emitter. The package verifier rejects reachable fallthrough.
+    writeln!(out, "pc_{}:\n  unreachable\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
+}

@@ -101,15 +101,30 @@ export function archiveStackFrames(input) {
 }
 
 function applicationFunctions(llvm, frames) {
+	const definitions = new Map([...llvm.matchAll(/^define\s+(?:internal\s+)?i32\s+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)\s*\{([\s\S]*?)^\}/gm)]
+		.map(match => [match[1], { id: Number(match[2]), body: match[3] }]));
 	const result = [];
-	for (const match of llvm.matchAll(/^define\s+i32\s+@uvm_aot_fn_(\d+)\([^\n]*\)\s*\{([\s\S]*?)^\}/gm)) {
-		const id = Number(match[1]), name = `uvm_aot_fn_${id}`, body = match[2];
+	for (const [name, { id }] of definitions) {
+		if (name !== `uvm_aot_fn_${id}`) continue;
 		if (id !== result.length || !frames.has(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
-		const calls = [...new Set([...body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)].map(call => Number(call[1])))];
+		const calls = new Set(); let indirect = false;
+		const visit = (symbol, active = new Set()) => {
+			if (active.has(symbol)) throw new Error('Recursive native scalar implementation helper');
+			const definition = definitions.get(symbol);
+			if (!definition || definition.id !== id) throw new Error(`Missing native scalar implementation ${symbol}`);
+			const body = definition.body, next = new Set([...active, symbol]);
+			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)) calls.add(Number(call[1]));
+			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)\(/.test(body);
+			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1]);
+			// At low optimization the wrapper and selected implementation both have
+			// frames. When LLVM inlines a helper, its frame is already in the caller.
+			// Always traverse its IR to retain the logical application's call edges.
+			return (frames.get(symbol) ?? 0) + Math.max(0, ...helpers.map(helper => visit(helper, next)));
+		};
+		const frameBytes = visit(name);
 		// Indirect functions, methods, accessors and async callbacks can enter any
 		// verified function. A conservative candidate set never misses captures.
-		const indirect = /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)\(/.test(body);
-		result.push({ id, frameBytes: frames.get(name), calls, indirect });
+		result.push({ id, frameBytes, calls: [...calls], indirect });
 	}
 	if (!result.length || result.length > 65535 || result.some(fn => fn.calls.some(id => id >= result.length))) throw new Error('Invalid generated application call graph for stack analysis');
 	return result;

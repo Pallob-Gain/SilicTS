@@ -201,6 +201,10 @@ values separately; pending Promises do not each allocate another native stack.
 For ESP32, inspect `thread-stacks.json` in the firmware output directory. It uses
 LLVM/Xtensa function-frame metadata, a maximum managed call depth of 32, and
 runtime/platform reserves plus a safety margin. Internal RAM holds these stacks.
+The analysis includes both the public generated function and any separately
+emitted fast/strict implementations, including guard fallback. Inlined helpers
+are already included in their caller's target frame; their logical call edges
+still participate in the bounded path calculation.
 Thread-enabled firmware prefers PSRAM for all ordinary nonzero heap allocations,
 keeping managed metadata and buffers from consuming the internal heap needed for
 contiguous stacks. Allocations can fall back to internal RAM; explicit internal/DMA

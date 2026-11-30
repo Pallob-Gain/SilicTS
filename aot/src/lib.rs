@@ -2,7 +2,9 @@
 //! Compile verified uVM functions into LLVM functions and explicit control flow.
 //! Dynamic value operations use shared runtime services through the AOT ABI;
 //! generated code never fetches bytecode or enters an opcode dispatch loop.
+mod integer;
 pub mod ir;
+mod scalar;
 
 use ir::{CatchTarget, Operation, Program};
 use std::fmt::Write;
@@ -135,16 +137,24 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
     checked_triple(triple)?;
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
-    out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\n");
+    out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
+    out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
     for opcode in 0..=59 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
     }
     for (id, function) in program.functions.iter().enumerate() {
+        let scalar = scalar::Analysis::new(program, function);
+        let name = if scalar.is_some() {
+            writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
+            format!("internal i32 @uvm_aot_fn_{id}_strict")
+        } else {
+            format!("i32 @uvm_aot_fn_{id}")
+        };
         writeln!(
             out,
-            "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
+            "\ndefine {name}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
         )
         .unwrap();
         // A continuation re-enters native control flow directly. There is no
@@ -242,6 +252,12 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
         // The verifier prohibits reachable fallthrough. Retaining an explicit
         // terminator also makes unreachable trailing bytecode well-formed IR.
         out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
+        if let Some(analysis) = scalar {
+            scalar::emit(&mut out, program, function, id, &analysis);
+        }
+        if out.len() > MAX_LLVM_BYTES {
+            return Err("generated LLVM IR exceeds 128 MiB".into());
+        }
     }
     Ok(out)
 }
