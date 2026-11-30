@@ -31,3 +31,21 @@ retain the general managed path. Ordinary `number` remains binary64; it is not
 silently narrowed to `i32` or `f32`. Native-library ABI2 and LLVM AOT ABI5 are
 different contracts. Old packages remain readable, while native objects must be
 rebuilt for the current AOT ABI.
+
+## Validation record
+
+The 2026-11-30 validation ran `npm.cmd test` with `UVM_REQUIRE_LLVM=1`:
+TypeScript checking, workspace build, all 473 Rust tests and 742 JavaScript tests.
+The JavaScript run initially passed 728 and failed 14, with no skips. Twelve
+failures exposed a native-resource descriptor without a parameter signature;
+two were stale asset-test expectations for the new source-map sidecar. Both
+issues were corrected. Complete reruns of the affected bus, encoder and external
+asset suites passed all 32 tests, including the added descriptor regression and
+required LLVM comparisons. The full 742-test run was not repeated after those
+narrow fixes. Profiling-enabled runtime tests were also checked separately.
+
+Physical COM46 checks covered numeric edge cases, packed storage, exact C++
+bindings, native-call/array timings, 20,000 callback-cycle iterations, source
+address decoding and widgets diagnostics. The board was left running the normal
+widgets firmware with profiling disabled. Physical missed-tap behavior remains
+unconfirmed; console injection verifies dispatch, not sensor recognition.
