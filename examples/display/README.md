@@ -5,16 +5,16 @@ This example targets the user-specified **Hosyond ESP32-S3 2.8-inch capacitive d
 Build from the repository root after [installing the ESP32 toolchain](../../docs/firmware-guide.md):
 
 ```powershell
-node tools/silicts.mjs build examples/hosyond-display/main.ts --target hosyond-esp32s3-2.8cap -o out/hosyond-display.uvm
-node tools/silicts.mjs firmware out/hosyond-display.uvm --console uart -o out/hosyond-display-device
+node tools/silicts.mjs build examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm
+node tools/silicts.mjs firmware out/display.uvm --console usb -o out/display-device
 ```
 
-The firmware command builds without uploading. Select `--console usb` for the native USB Serial/JTAG console or `--console none` to disable the application console. UART console uses UART0, TX43/RX44, 115200 baud; connect a compatible 3.3 V UART adapter and common ground. Console selection does not repurpose the LCD or touch pins.
+The firmware command builds without uploading. These commands match `npm run build:display`, which enables the native USB Serial/JTAG console. Select `--console uart` for UART0, TX43/RX44, 115200 baud, using a compatible 3.3 V UART adapter and common ground, or `--console none` to disable the application console. Console selection does not repurpose the LCD or touch pins.
 
 Upload only to the matching board, using its actual port:
 
 ```powershell
-node tools/upload-firmware.mjs --directory out/hosyond-display-device --port COM<number>
+node tools/upload-firmware.mjs --directory out/display-device --port COM46
 ```
 
 The display uses LVGL with partial RGB565 transfers. The example fills a 320×240 landscape viewport. Red, green, and blue swatches help verify color order; tapping either button checks touch position and event delivery. Resource setup is separated from rendering:

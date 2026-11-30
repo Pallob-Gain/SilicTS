@@ -132,6 +132,16 @@ captured values and timer progress, while host/firmware memory diagnostics provi
 retained-payload and collector statistics. Completing it establishes bounded
 stress behavior for that run, not indefinite operation under every workload.
 
+A physical Hosyond ESP32-S3 run at 240 MHz completed all 20,000 iterations in
+225.3 seconds, with 22 live timer callbacks and the expected checksum 2,493,160.
+The final console report showed 1,563 completed collections, no deferred passes,
+59,973 reclaimed graph nodes, and 8,256 bytes peak estimated collection scratch.
+Retained payload was 4,127 bytes, including 640 bytes of binary storage; pressure
+collection can leave a small final group until the next pass. Internal free heap
+was 265,923 bytes and minimum free main-task stack was 52,240 bytes. No watchdog
+or runtime error occurred. This is a bounded device stress result, not a guarantee
+of indefinite operation or a hard real-time latency measurement.
+
 Reset, disposal, runtime drop and fatal cleanup remain the final resource-cleanup
 boundaries. After native/worker work is cancelled, teardown severs every registered
 mutable edge before discarding registries or application roots. It does not use

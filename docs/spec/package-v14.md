@@ -34,7 +34,7 @@ Map/Set keys use SameValueZero, with reference identity for managed objects. Tab
 
 Array iteration observes current length and yields undefined for holes. Strings iterate Unicode code points. Numeric typed-array and Buffer views iterate their visible elements. For-in snapshots own names at each prototype level, rechecks descriptors when visited, suppresses inherited names shadowed by non-enumerable properties and does not invoke getters. Prototype traversal retains its 64-level bound. Custom Symbol protocols and async iterators are not defined by this format.
 
-Maps, sets and iterators participate in the same weak registry, cycle cleanup, 1,024-container limit and 4 MiB managed payload budget as objects/arrays. There is a 65,536-live-entry limit per table; capacity and contained data count against the byte budget. Iterator sources, pending keys and result records remain charged. Reference counting handles acyclic lifetimes; cycles are retained until reset/dispose/panic severs them.
+Maps, sets and iterators participate in the same weak registry, cycle cleanup, 1,024-container limit and 4 MiB managed payload budget as objects/arrays. There is a 65,536-live-entry limit per table; capacity and contained data count against the byte budget. Iterator sources, pending keys and result records remain charged. Reference counting handles acyclic lifetimes; the current runtime also reclaims unreachable cycles through [bounded owner-thread collection](../memory-stability.md). Reset/dispose/panic still severs graphs deferred by the collector.
 
 ## Asynchronous native imports
 

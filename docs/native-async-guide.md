@@ -4,7 +4,7 @@ SilicTS supports trusted native operations that return application Promises. A p
 
 This is the implemented runtime and SDK integration foundation used by the [Wi-Fi/TCP/HTTP SDK](networking-guide.md). Dynamic network handles and raw resources use [UVM15](spec/package-v15.md); ordinary flat async bindings remain available in UVM14. A general public TypeScript cancellation-token API remains future work; networking exposes explicit socket/server close.
 
-The external C/C++ [native library ABI v1](spec/native-library-abi-v1.md) remains synchronous. Its borrowed arguments cannot be retained after a call, and adding a Promise return type to a generated declaration does not make that ABI asynchronous. The bridge uses a separate trusted registry and platform methods.
+The external C/C++ [native library ABI v2](spec/native-library-abi-v2.md) and compatible ABI1 remain synchronous. Their borrowed arguments cannot be retained after a call, and adding a Promise return type to a generated declaration does not make either ABI asynchronous. The bridge uses a separate trusted registry and platform methods.
 
 ## Execution and ownership
 
@@ -30,7 +30,7 @@ The completion channel uses a mutex and is intended for ordinary thread or task 
 
 `Request`, `CompletionSender`, and completion data can cross threads. Managed application `Value`, `Rc`, callback closures, and borrowed VM buffers cannot. String and buffer arguments are copied before the provider starts; a typed view copies only its visible byte range. Application mutations after the call do not alter the submitted request.
 
-An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v4](spec/aot-abi-v4.md).
+An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v5](spec/aot-abi-v5.md).
 
 ## Declaring an SDK operation
 

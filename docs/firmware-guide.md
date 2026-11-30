@@ -21,7 +21,7 @@ a device or selects a serial port.
 
 The `hosyond-esp32s3-2.8cap` profile supports the supplied ES3C28P wiring with
 16 MiB flash, 8 MiB octal PSRAM, an ILI9341V panel, and FT6336G touch input.
-See the [Hosyond display example](../examples/hosyond-display/README.md) for its
+See the [Hosyond display example](../examples/display/README.md) for its
 wiring and current driver limits. Firmware takes its board from the compiled
 package; an explicit firmware `--target` must match that package.
 

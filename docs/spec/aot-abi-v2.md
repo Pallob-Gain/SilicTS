@@ -1,7 +1,7 @@
 # LLVM AOT runtime ABI v2
 
-Historical native contract. New native builds use [ABI v3](aot-abi-v3.md), which
-retains this strict path for explicit instruction budgets and introduces bounded
+Historical native contract. Current native builds use [ABI v5](aot-abi-v5.md), which
+retains this strict path for explicit instruction budgets and uses bounded
 checkpoints for optimized unlimited execution. Rebuild older native artifacts;
 portable `.uvm` packages remain compatible.
 

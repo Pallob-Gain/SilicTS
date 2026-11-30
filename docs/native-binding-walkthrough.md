@@ -11,7 +11,7 @@ flowchart TD
     Header["library.h: function declarations"] --> Bind["silicts bind --target esp32s3: Clang discovery"]
     Bind --> Types["index.d.ts + binding.json"]
     Bind --> Wrapper["wrapper.cpp: checked C ABI bridge"]
-    App["main.ts"] --> Build["silicts build --target uvm-esp32s3-reference"]
+    App["main.ts"] --> Build["silicts build --target hosyond-esp32s3-2.8cap"]
     Types --> Build
     Build --> Package["out/native-library.uvm"]
     Package --> LLVM["Espressif LLVM: Xtensa application object"]
@@ -70,7 +70,7 @@ node tools/silicts.mjs bind examples/native-library/library.h --name native-exam
 
 `--name` chooses the generated module suffix. `--source` supplies a C/C++ implementation to compile during native linking; repeat it for additional translation units. The header alone does not supply definitions for these functions. `npm run bind:nlib` is the shortcut for this example's ESP32-S3 binding command.
 
-**The two target options serve different purposes.** `bind --target esp32s3` records where the native library is available. `build --target uvm-esp32s3-reference` selects the application's hardware profile. Neither substitutes for the other. Local binding targets are `host` and `esp32s3`; omitting the bind option defaults to `host`. Repeat it to declare both: `--target host --target esp32s3`.
+**The two target options serve different purposes.** `bind --target esp32s3` records where the native library is available. `build --target hosyond-esp32s3-2.8cap` selects the application's hardware profile. Neither substitutes for the other. Select another registered ESP32-S3 profile for another board. Local binding targets are `host` and `esp32s3`; omitting the bind option defaults to `host`. Repeat it to declare both: `--target host --target esp32s3`.
 
 Target availability is a declaration, not automatic porting or target-specific header parsing. Clang still needs a header it can parse with the supplied `--include`/`--define` settings. The source must compile and link with the selected platform toolchain. Choosing `esp32s3` does not add Arduino dependencies, translate desktop-only APIs, or select a physical board.
 
@@ -105,17 +105,17 @@ For example, the canonical package contains this relative types path:
 }
 ```
 
-The declarations include:
+New bindings default to [native-library ABI2](spec/native-library-abi-v2.md). Their declarations preserve the C numeric widths:
 
 ```ts
-export declare function add(left: number, right: number): number;
-export declare function textLength(value: string): number;
-export declare function isPositive(value: number): boolean;
-export declare function byteValue(value: number): number;
-export declare function loopTest(count: number): number;
+export declare function add(left: f64, right: f64): f64;
+export declare function textLength(value: string): i32;
+export declare function isPositive(value: f64): boolean;
+export declare function byteValue(value: u8): u8;
+export declare function loopTest(count: i32): i32;
 ```
 
-These declarations have no executable function bodies. The compiler also reads the registered binding manifest and recognizes these exact declarations as native operations. Merely writing a matching `.d.ts` file or using a type assertion does not register a native function.
+These declarations have no executable function bodies. The compiler also reads the registered binding manifest and recognizes these exact declarations as native operations. Merely writing a matching `.d.ts` file or using a type assertion does not register a native function. The numeric types are global and require no import. Existing ABI1 bindings remain supported; `bind --abi 1` explicitly generates their older `number` declarations.
 
 ## 3. Call the generated module from TypeScript
 
@@ -140,17 +140,17 @@ console.log('Loop test duration (µs):', end - start);
 Compile it:
 
 ```sh
-node tools/silicts.mjs build examples/native-library/main.ts --target uvm-esp32s3-reference -o out/native-library.uvm
+node tools/silicts.mjs build examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
 ```
 
-The compiler type-checks the application, resolves the generated declarations, and emits a native-call instruction plus a name/version import. An identity such as `native.native-example.add.<signature-hash>` includes the signature and library revision; the hash is generated, so do not hard-code it. Native calls require at least UVM9, with a newer format selected if the application uses newer features. `npm run build:nlib:package` first repeats binding, then compiles this package, so newly added exports such as `loopTest` do not depend on stale generated declarations.
+The compiler type-checks the application, resolves the generated declarations, and emits a native-call instruction plus a name/version import. An identity such as `native.native-example.add.<signature-hash>` includes the signature and library revision; the hash is generated, so do not hard-code it. Native calls require at least UVM9; ABI2 primitive signatures select at least UVM24. `npm run build:nlib:package` first repeats binding, then compiles this package, so newly added exports such as `loopTest` do not depend on stale generated declarations.
 
 ## 4. Compile and link ESP32-S3 firmware
 
 For the first firmware build, permit toolchain/dependency setup:
 
 ```sh
-node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-device --setup
+node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-device --console usb --setup
 ```
 
 Once the firmware dependencies are cached, the complete rebuild shortcut is:
@@ -159,7 +159,7 @@ Once the firmware dependencies are cached, the complete rebuild shortcut is:
 npm run build:nlib
 ```
 
-This runs binding generation, builds the package for `uvm-esp32s3-reference`, and links its ESP32-S3 firmware. The build selects libraries referenced by the package, checks `esp32s3` availability, generates the trusted Rust registry, and adds each wrapper and source file to the generated ESP-IDF component. ESP-IDF cross-compiles those sources and links them with the LLVM Xtensa application object. Installing TFT_eSPI alongside this example does not link TFT_eSPI into its firmware because the application does not import it.
+This runs binding generation, builds the package for `hosyond-esp32s3-2.8cap`, and links its ESP32-S3 firmware with the USB console enabled. The build selects libraries referenced by the package, checks `esp32s3` availability, generates the trusted Rust registry, and adds each wrapper and source file to the generated ESP-IDF component. ESP-IDF cross-compiles those sources and links them with the LLVM Xtensa application object. Installing TFT_eSPI alongside this example does not link TFT_eSPI into its firmware because the application does not import it.
 
 The output directory contains `firmware.elf`, `firmware.bin`, `firmware-merged.bin`, and `firmware.json`, plus the generated project and build diagnostics. The manifest records the selected native libraries and flash files. The build does not upload anything; use the separate upload procedure in the [example README](../examples/native-library/README.md) or [firmware guide](firmware-guide.md) for the selected device and port.
 
@@ -198,34 +198,39 @@ On Linux/macOS, choose an executable path without `.exe` and run it with the nor
 ```text
 Compiled TypeScript call
   -> Rust runtime's trusted native binding registry
-  -> uvm_library_native_example_add(uvm_native_call*)
+  -> uvm_library_native_example_add(uvm_native_call_v2*)
   -> ::add(double, double) in library.cpp
-  -> tagged numeric result 42
+  -> tagged f64 result with the exact bits of 42
   -> application value used by console.log
 ```
 
-The generated wrapper exports a stable C ABI symbol even though the original function is C++. Its surrounding code checks the ABI version, argument count and types, and converts supported C++ exceptions into native failure status. This excerpt is the actual call and result conversion inside the generated wrapper:
+The generated wrapper exports a stable C ABI symbol even though the original function is C++. Its surrounding code checks the ABI version, argument count and types, and converts supported C++ exceptions into native failure status. The following shortened excerpt shows the ABI2 bit transfer; generated wrappers also assert matching scalar widths:
 
 ```cpp
-auto result = ::add(
-	static_cast<double>(call->arguments[0].number),
-	static_cast<double>(call->arguments[1].number)
-);
-call->result = {1, static_cast<double>(result), nullptr, 0};
+uint64_t leftBits = call->arguments[0].bits;
+uint64_t rightBits = call->arguments[1].bits;
+double left{}, right{};
+std::memcpy(&left, &leftBits, sizeof(left));
+std::memcpy(&right, &rightBits, sizeof(right));
+auto result = ::add(left, right);
+uint64_t resultBits{};
+std::memcpy(&resultBits, &result, sizeof(result));
+call->result = {26, resultBits, nullptr, 0};
 return 0;
 ```
 
-Here, `1` is the numeric value tag and return status `0` means success. Rust receives the result through the ABI defined in [uvm_native.h](../native/include/uvm_native.h), checks it against the registered result type, and returns it to the application. See the [ABI specification](spec/native-library-abi-v1.md) for all fields and limits.
+Here, `26` is the ABI2 `f64` tag and return status `0` means success. Rust receives the result through the ABI defined in [uvm_native.h](../native/include/uvm_native.h), checks it against the registered result type, and returns it to the application. Integer signatures use the same raw-bit approach without converting through double. See the [ABI2 specification](spec/native-library-abi-v2.md) for all fields and limits; it is separate from the LLVM generated-program ABI5.
 
 | Example C/C++ type | TypeScript surface | Native conversion |
 | --- | --- | --- |
-| `double` | `number` | Numeric argument/result |
+| `float` / `double` | `f32` / `f64` | Exact IEEE argument/result bits |
 | `bool` | `boolean` | Boolean tag with a 0/1 value |
-| `int32_t` / `uint8_t` | `number` | Integer arguments must be finite, integral, and in the C type's range |
+| `int32_t` / `uint8_t` | `i32` / `u8` | Checked source conversion, then exact integer bits |
+| `int64_t` / `uint64_t` | `i64` / `u64` | Exact 64-bit integer bits, including values beyond binary64 integer precision |
 | Input `const char*` | `string` | Wrapper creates a temporary C string; rejects embedded NUL and strings over 64 KiB |
 | Returned `const char*` | Not automatically exported | Ownership/lifetime needs an explicit supported adapter |
 
-For example, `byteValue(256)` passes TypeScript's `number` check but fails the native integer range check. That failure is a fatal native trap under the current runtime policy; it is not a catchable JavaScript `RangeError`. Native calls are synchronous. They must not retain borrowed arguments or reenter the runtime, and their native allocation/time costs are outside the VM's managed-memory and instruction quotas.
+For example, `byteValue(256)` is rejected while compiling its constant conversion to `u8`. An out-of-range value computed at runtime causes a fatal conversion trap before entering the library; it is not a catchable JavaScript `RangeError`. Native calls are synchronous. They must not retain borrowed arguments or reenter the runtime, and their native allocation/time costs are outside the VM's managed-memory and instruction quotas.
 
 ## What changes for C++ classes and Arduino libraries?
 
@@ -246,7 +251,7 @@ Automatic discovery supports a bounded set of signatures. Overloads, returned po
 | Situation | Action |
 | --- | --- |
 | VS Code cannot find `@silicts-libs/native-example` | Run step 2 from the project root. If needed, run **TypeScript: Restart TS Server** afterward. |
-| `@silicts/system` works in a regular example but not in an optional native example | Use the example's local `tsconfig.json`, which extends the root SDK settings. Optional examples are excluded from the root project. Check with `node node_modules/typescript/bin/tsc --project examples/native-library/tsconfig.json`. |
+| An SDK import such as `@silicts/system` is unresolved in the editor | Open the repository root so VS Code uses its `tsconfig.json` SDK mappings. Native examples are included in that project; there is no separate example config. Generate their native bindings before `npm run typecheck`. |
 | Project directory was moved/renamed, or npm removed the generated package alias | Repeat `bind`; it recreates aliases and refreshes absolute native paths. |
 | Header, implementation, or adapter changed | Repeat `bind`, rebuild the `.uvm`, then rerun `aot` or the applicable firmware link. |
 | The header declares `loopTest`, but TypeScript says the generated module has no such export | Run `npm run build:nlib:package` or repeat step 2. This refreshes declarations, wrappers, revision identities, and the lockfile before recompiling. Restart the editor's TS server if its diagnostics remain stale. |

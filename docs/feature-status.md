@@ -18,7 +18,7 @@ Evidence: [module analysis](../compiler/modules.mjs), [compiler checks and lower
 
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
-| Type annotations, interfaces, type aliases, unions | Implemented | Checked by TypeScript and erased; the resulting runtime values must still be supported. |
+| Type annotations, interfaces, type aliases, unions | Implemented | Ordinary type information is checked and erased; supported native numeric types also determine checked numeric representation. Runtime values must still be supported. |
 | Generic type aliases, conditional/mapped types, type queries | Implemented | Type-only use is checked and erased; resulting runtime operations must be supported. |
 | Named type-only imports and exports | Implemented | Erased after type checking. |
 | `let` and `const` declarations | Implemented | Lexical scope, shared captures, and supported imported module initialization. |
@@ -46,7 +46,7 @@ Evidence: [module guide](modules-guide.md), [async guide](async-guide.md), [loop
 | Classic `for` and `while` | Implemented | Unlabelled `break`/`continue`, lexical loop variables, and applicable `finally` cleanup. There is no default instruction cap; explicit budgets remain available. |
 | `switch` | Implemented | Strict matching, case-expression order, fallthrough, default, break, outer-loop continue, and finally unwinding; interpreter and LLVM AOT. |
 | `do...while` | Implemented | Body runs before its condition; break/continue, awaited bodies/conditions, finally cleanup and explicit instruction budgets retain their existing semantics. |
-| `for...of`, `for...in`, built-in iterators | Partial | Arrays, strings by Unicode code point, numeric typed arrays, Buffer, Map/Set and their iterators; prototype-aware enumerable string keys for `for...in`. Fresh per-iteration lexical bindings and `await` inside the body. No `for await...of`, custom Symbol iterators, generators, or iterator helpers. See [collections](collections-guide.md). |
+| `for...of`, `for...in`, built-in iterators | Partial | Arrays, strings by Unicode code point, numeric typed arrays, PackedArray, Buffer, Map/Set and their iterators; prototype-aware enumerable string keys for `for...in`. Fresh per-iteration lexical bindings and `await` inside the body. No `for await...of`, custom Symbol iterators, generators, or iterator helpers. See [collections](collections-guide.md). |
 | Labels and labelled `break`/`continue` | Not implemented | Unlabelled loop exits work. |
 | Generators and `yield` | Not implemented | `scheduler.yield()` is a separate SDK operation, not generator syntax. |
 
@@ -56,13 +56,13 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
-| Numbers, strings, booleans, `null` | Implemented | Numbers use f64. String/number formatting is not complete ECMAScript conformance. |
+| Numbers, strings, booleans, `null` | Implemented | Ordinary `number` uses binary64; explicit native numeric types are listed below. String/number formatting is not complete ECMAScript conformance. |
 | Global native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`/`f64`, `usize`/`isize`) | Implemented | Exact values, wrapping integer arithmetic, checked conversions, typed calls/containers/async/thread transfer and native LLVM arithmetic. Ordinary `number` remains binary64. See [numeric types](numeric-types.md) and [conformance tests](../tests/primitives.test.mjs). |
 | `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |
 | Boolean `!`, `&&`, `\|\|`, nullish `??` | Implemented | Truthiness, operand-returning short circuit, and logical/nullish assignments. |
-| Bitwise operators, shifts, exponentiation | Implemented | `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, `**`, and compound assignments. Bitwise conversion uses JavaScript 32-bit rules. |
+| Bitwise operators, shifts, exponentiation | Implemented | Ordinary `number` supports `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, `**`, and compound assignments with JavaScript 32-bit bitwise conversions. Native integer operators retain their declared width; primitive `>>>` and `**` remain unsupported. |
 | Loose equality | Not implemented | `==`/`!=`; use strict equality. |
 | Optional chaining | Partial | Supported object property/index/call chains skip unevaluated keys/arguments. Opaque hardware native calls retain stricter direct-call rules. |
 | Runtime `typeof` and `instanceof` | Partial | Supported values and user classes; Error/AggregateError checks. No custom Symbol.hasInstance or arbitrary host constructors. |
@@ -116,7 +116,7 @@ Evidence: [buffer guide and exact API list](buffer-guide.md), [buffer tests](../
 | Mutable `Buffer` | Partial | Allocation, text encodings, numeric fields, copying, comparison, and documented edits. Not the complete Node Buffer API. |
 | `PackedArray<T>` and exact 64-bit byte fields | Implemented subset | Contiguous primitive elements, checked stores, copying/aliasing, iteration and thread transfer. DataView `getU64/getI64/setU64/setI64` and Buffer `read/writeUInt64/Int64LE/BE` preserve exact bits. No packed callback methods or arbitrary C struct layouts. See [packed memory](packed-memory-guide.md). |
 | Exact C/C++ numeric bindings | Implemented subset | New generated ABI2 bindings preserve integer widths and f32/f64 bits; ABI1 remains available. Width assertions reject mismatched target ABIs; pointer ownership still needs explicit recipes. Host native and ESP32-S3 exact-value tests pass. See [ABI2](spec/native-library-abi-v2.md). |
-| Numeric array literals for supported binary constructors/helpers | Implemented | Static binary-constructor inputs; ordinary runtime arrays are also supported separately. Dynamic array-to-binary conversion remains restricted. |
+| Numeric array literals for supported binary constructors/helpers | Implemented | Static binary-constructor inputs; PackedArray also accepts supported ordinary runtime numeric arrays with checked element conversion. Other dynamic array-to-binary conversions remain restricted. |
 | Typed-array iteration | Implemented | Numeric views and Buffer support `for...of`, keys/values/entries and iterator next. DataView and raw ArrayBuffer are not iterable. |
 | Typed-array callback methods and sorting | Not implemented | Includes `map`, `filter`, `reduce`, `sort`, and mapping callbacks to `from`. |
 | Shared/resizable/detached storage and BigInt views | Not implemented | No `SharedArrayBuffer`, Atomics-based shared memory, or BigInt typed arrays. |

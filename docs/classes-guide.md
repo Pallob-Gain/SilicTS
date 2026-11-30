@@ -48,6 +48,6 @@ Auto-accessors use hidden backing slots. Wrappers retain original accessor funct
 - Extending built-in/native-host constructors, arbitrary function constructors, proxies, Symbol keys, and complete function/property reflection are not implemented.
 - Classes may contain native handles and call supported APIs, but inheritance or a matching interface cannot create a physical resource.
 - Explicit throws preserve catch/finally. Invalid runtime operations/resource limits retain fatal traps; full JavaScript built-in error conformance is not claimed.
-- Unreachable reference cycles remain retained until reset/disposal; class support does not add tracing garbage collection.
+- Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. See [memory stability](memory-stability.md).
 
 [Class tests](../tests/class-libraries.test.mjs) compare against TypeScript's standard decorator emit executed by Node. [AOT comparisons](../tests/library-aot.test.mjs) include cleanup/reset. See the [library guide](libraries-guide.md) for general source support.

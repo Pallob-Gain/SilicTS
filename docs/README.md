@@ -62,7 +62,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
-| [Hosyond ES3C28P display/touch](../examples/hosyond-display/README.md) | N16R8 profile, ILI9341 RGB565 display, FT6336G single-touch clicks, wiring, console selection and physical validation |
+| [Hosyond ES3C28P display/touch](../examples/display/README.md) | N16R8 profile, ILI9341 RGB565 display, FT6336G single-touch clicks, wiring, console selection and physical validation |
 | [Desktop simulator](../platforms/desktop-rust/README.md) | Runtime/GPIO/Wiring/Serial inspector tabs, bottom Console pane, desktop transports, preview overrides, native layout, and smoke tests |
 | [Renderer contract](../gui/README.md) | Renderer responsibilities and separation from bytecode execution |
 
@@ -70,7 +70,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
-| [AOT native ABI v4](spec/aot-abi-v4.md) | Exact primitive scalar boundaries, extending the bounded checkpoint and strict budget contracts of v3 |
+| [AOT native ABI v5](spec/aot-abi-v5.md) | Verified scalar calls and callback adapters, retaining exact primitive boundaries, bounded checkpoints and strict budgets |
 | [UVM24 native numeric values](spec/package-v24.md) | Exact numeric constants, typed arithmetic instructions, validation and backward compatibility |
 | [UVM25 packed numeric memory](spec/package-v25.md) | Packed views and exact primitive byte read/write operations |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |

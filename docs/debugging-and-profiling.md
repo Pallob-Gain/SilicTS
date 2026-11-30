@@ -115,3 +115,7 @@ Console injection bypasses the sensor:
 this checks firmware dispatch, not physical tap recognition, scrolling feel or
 a missed-contact rate. Actual finger contacts during the affected interaction
 are still needed to diagnose that intermittent symptom.
+
+The normal widgets build was restored afterward. Its linked ELF contains neither
+touch profiling function, and its console reports that function timing is disabled.
+The separate profiling image remains available for gathering contact diagnostics.

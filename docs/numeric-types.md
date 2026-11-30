@@ -93,7 +93,7 @@ The simulator executes typed instructions; LLVM emits native integer and floatin
 operations where verified, with checked runtime boundaries for conversions and
 dynamic values. Unsupported or unsafe native specialization uses the checked
 implementation. Existing budgets, watchdog/cancellation checks and async semantics
-remain active. New native builds use [AOT ABI v4](spec/aot-abi-v4.md).
+remain active. New native builds use [AOT ABI v5](spec/aot-abi-v5.md).
 
 See [the primitive example](../examples/primitives/README.md) for build, simulation
 and ESP32-S3 upload commands. Fixed-width scalar types do not by themselves turn
