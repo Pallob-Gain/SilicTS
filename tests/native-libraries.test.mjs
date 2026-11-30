@@ -190,7 +190,7 @@ bool State::positive(double value) { return value > 0; }
 uint8_t State::byte(uint8_t value) { return value; }
 void State::dispose() { count = 0; }
 `);
-		const manifest=await bindLibrary(directory,{header:'sample.h',sources:['sample.cpp'],name:'sample',className:'State',clang});
+		const manifest=await bindLibrary(directory,{header:'sample.h',sources:['sample.cpp'],name:'sample',className:'State',clang,abiVersion:1});
 		assert.deepEqual(manifest.exports.map(symbol=>symbol.name),['increment','length','positive','byte','dispose']);
 		assert.ok(manifest.rejected.some(item=>item.name==='borrowed'&&item.reason.includes('ownership')));
 		assert.ok(manifest.rejected.some(item=>item.name==='overloaded'&&item.reason.includes('overload')));

@@ -7,6 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { installedLibraries } from '../compiler/libraries.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
+import { primitiveKind } from './native-numerics.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const digest=data=>createHash('sha256').update(data).digest('hex');
@@ -100,7 +101,7 @@ function normalizedManifest(id,settings,symbols) {
 	if(!/^[a-z0-9][a-z0-9-]{0,63}$/.test(id))throw new Error('Library name must contain lowercase letters, digits, and hyphens');
 	if(!symbols.length||symbols.length>64)throw new Error('A binding requires between 1 and 64 supported exports');
 	return {format:'uvm-native-binding-v1',id,module:`@silicts-libs/${id}`,language:'c++',targets:['host'],...settings,exports:symbols.map(symbol=>{
-		const signature=digest(JSON.stringify({symbol,revision:settings.revision})).slice(0,16);
+		const signature=digest(JSON.stringify({symbol,revision:settings.revision,abi:settings.abiVersion??1})).slice(0,16);
 		return {...symbol,id:`native.${id}.${symbol.name.slice(0,32)}.${signature}`,version:1};
 	})};
 }
@@ -119,16 +120,19 @@ function saveLibrary(project,manifest,lockEntry) {
 	return {...manifest,directory};
 }
 async function clangPath(explicit){return (await import('./aot.mjs')).findClang(explicit);}
-export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host']}) {
+export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2}) {
 	if(!Array.isArray(targets)||!targets.length)throw new Error('Native library targets must be a nonempty array of host or esp32s3');
 	for(const target of targets)if(!['host','esp32s3'].includes(target))throw new Error(`Unsupported native library target ${String(target)}; expected host or esp32s3`);
 	targets=[...new Set(targets)];
+	if(![1,2].includes(abiVersion))throw new Error('Native library ABI must be 1 or 2');
+	const numeric={abiVersion,wordBits:targets.includes('esp32s3')?32:process.arch==='ia32'?32:64,longBits:targets.includes('esp32s3')||process.platform==='win32'?32:64};
 	project=path.resolve(project);header=path.resolve(project,header);
 	includeDirectories=includeDirectories.map(file=>path.resolve(project,file));
-	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines});
+	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric});
+	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>/^(?:size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t)$/.test(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType)))))throw new Error('Target-sized native signatures require separate host and ESP32-S3 bindings');
 	const files=[header,...sources.map(file=>path.resolve(project,file))];
 	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(project,file),digest(fs.readFileSync(file))])}));
-	const manifest=normalizedManifest(identifier(name??path.basename(header,path.extname(header))),{header,language,className,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected},discovered.exports);
+	const manifest=normalizedManifest(identifier(name??path.basename(header,path.extname(header))),{header,language,className,abiVersion,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected},discovered.exports);
 	return saveLibrary(project,manifest,{provider:'local',header:relative(project,header),sources:files.slice(1).map(file=>relative(project,file)),targets,revision});
 }
 export async function addArduino(project,name,{version,recipe:recipePath,clang}={}) {
@@ -155,13 +159,14 @@ export async function addArduino(project,name,{version,recipe:recipePath,clang}=
 }
 function registries(libraries,directory) {
 	fs.mkdirSync(directory,{recursive:true});const type={void:'Void',number:'Number',boolean:'Boolean',string:'String',buffer:'Buffer'};
+	const rustType=name=>primitiveKind(name)?`Primitive(${primitiveKind(name)})`:type[name];
 	const bindings=libraries.flatMap(library=>library.exports.map(symbol=>({library,symbol})));
 	if(bindings.length>256)throw new Error('Native registry exceeds 256 bindings');
-	const tsv=bindings.map(({library,symbol})=>[symbol.id,symbol.version,library.id,symbol.parameters.map(p=>p.type).join(','),symbol.result.type].join('\t')).join('\n');
-	let rust='// uVM generated trusted native registry. Project license not yet selected.\nuse uvm_runtime::native::{Binding, Call, Type};\nunsafe extern "C" {\n';
-	for(const library of libraries){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;for(const symbol of library.exports)rust+=` fn ${prefix}_${symbol.name}(call: *mut Call) -> i32;\n`;if(library.className)rust+=` fn ${disposeSymbol(library)}(state: *mut std::ffi::c_void);\n`;}
+	const tsv=bindings.map(({library,symbol})=>[symbol.id,symbol.version,library.id,symbol.parameters.map(p=>p.type).join(','),symbol.result.type,library.abiVersion??1].join('\t')).join('\n');
+	let rust='// SilicTS generated trusted native registry. Project license not yet selected.\nuse uvm_runtime::native::{Binding, Call, CallV2, Invoke, Type};\nunsafe extern "C" {\n';
+	for(const library of libraries){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;for(const symbol of library.exports)rust+=` fn ${prefix}_${symbol.name}(call: *mut ${library.abiVersion===2?'CallV2':'Call'}) -> i32;\n`;if(library.className)rust+=` fn ${disposeSymbol(library)}(state: *mut std::ffi::c_void);\n`;}
 	rust+='}\npub static BINDINGS: &[Binding] = &[\n';
-	for(const {library,symbol} of bindings){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;rust+=` Binding { name: ${JSON.stringify(symbol.id)}, version: ${symbol.version}, library: ${JSON.stringify(library.id)}, parameters: &[${symbol.parameters.map(p=>`Type::${type[p.type]}`).join(',')}], result: Type::${type[symbol.result.type]}, invoke: ${prefix}_${symbol.name}, dispose: ${library.className?`Some(${disposeSymbol(library)})`:'None'} },\n`;}
+	for(const {library,symbol} of bindings){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;rust+=` Binding { name: ${JSON.stringify(symbol.id)}, version: ${symbol.version}, library: ${JSON.stringify(library.id)}, parameters: &[${symbol.parameters.map(p=>`Type::${rustType(p.type)}`).join(',')}], result: Type::${rustType(symbol.result.type)}, invoke: Invoke::V${library.abiVersion??1}(${prefix}_${symbol.name}), dispose: ${library.className?`Some(${disposeSymbol(library)})`:'None'} },\n`;}
 	rust+='];\n';const registryTsv=path.join(directory,'native-registry.tsv'),registryRust=path.join(directory,'native-registry.rs');write(registryTsv,tsv+(tsv?'\n':''));write(registryRust,rust);return {registryTsv,registryRust,bindings:bindings.map(({symbol})=>symbol.id)};
 }
 export async function nativeRegistryForProject(project,{directory}) {return registries(installedLibraries(path.resolve(project)),path.resolve(directory));}
@@ -187,9 +192,10 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 export async function libraryCommand(args,project=process.cwd()) {
 	const [command,...rest]=args;
 	const options={sources:[],includeDirectories:[],defines:[]},positional=[];
-	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets'};
+	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets','--abi':'abiVersion'};
 	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(flag==='targets')(options.targets??=[]).push(value);else if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
 	if(command==='add'&&options.targets)throw new Error('--target is supported by bind; Arduino target support is defined by its recipe');
+	if(options.abiVersion!==undefined){if(command!=='bind'||!['1','2'].includes(options.abiVersion))throw new Error('bind --abi must be 1 or 2');options.abiVersion=Number(options.abiVersion);}
 	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],options);else if(command==='bind'&&positional.length===1)result=await bindLibrary(project,{...options,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--target host|esp32s3 ...]');
 	console.log(`Bound ${result.exports.length} functions as ${result.module}`);for(const rejected of result.rejected??[])console.log(`Not bound: ${rejected.name}: ${rejected.reason}`);return result;
 }

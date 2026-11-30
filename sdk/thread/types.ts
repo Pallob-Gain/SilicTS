@@ -2,7 +2,7 @@
 import type { Buffer } from '@silicts/buffer';
 
 /** Shared payloads are copied at the boundary; ordinary objects are not shared. */
-export type SharedValue = undefined | null | boolean | number | string | Buffer | Uint8Array;
+export type SharedValue = undefined | null | boolean | number | string | Buffer | Uint8Array | PackedArray<NativeNumeric>;
 export type ThreadCore = 'auto' | 0 | 1;
 export type ThreadPriority = 0 | 1 | 2;
 export interface ThreadOptions {

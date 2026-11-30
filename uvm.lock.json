@@ -15,6 +15,19 @@
 			"revision": "0c2894147e1562b7716db418b37ebe2bd0168bb3de428fd20276179e2bdd7265"
 		},
 		{
+			"id": "native-numbers",
+			"manifest": ".uvm/libraries/native-numbers/binding.json",
+			"provider": "local",
+			"header": "examples/native-numbers/library.h",
+			"sources": [
+				"examples/native-numbers/library.cpp"
+			],
+			"targets": [
+				"esp32s3"
+			],
+			"revision": "2a5ae758ae508b01bb2266ace3938d1268605d718ea8aca13bd5fa681d472a59"
+		},
+		{
 			"id": "tft-espi",
 			"manifest": ".uvm/libraries/tft-espi/binding.json",
 			"provider": "arduino",

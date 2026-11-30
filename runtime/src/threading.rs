@@ -103,7 +103,7 @@ impl Data {
         let length = match value {
             Value::String(v) => v.len(),
             Value::Buffer(v) => v.len(),
-            Value::ByteView(v) if matches!(v.kind, 1 | 10) => v.length,
+            Value::ByteView(v) if matches!(v.kind, 1 | 10 | 11..=20) => v.byte_length(),
             _ => 0,
         };
         if length > MAX_DATA {
@@ -117,7 +117,7 @@ impl Data {
             Value::Bool(v) => Self::Bool(*v),
             Value::String(v) => Self::String(v.clone()),
             Value::Buffer(v) => Self::Buffer(v.to_vec()),
-            Value::ByteView(view) if matches!(view.kind, 1 | 10) => {
+            Value::ByteView(view) if matches!(view.kind, 1 | 10 | 11..=20) => {
                 Self::ByteView(buffers::bytes(value)?.as_ref().to_vec(), view.kind)
             }
             _ => return Err("thread data must be a scalar or copied byte buffer".into()),
@@ -1470,6 +1470,43 @@ mod tests {
             let copied = Data::from_value(&value).unwrap().value();
             assert!(matches!(copied,Value::Primitive(p) if p.kind==kind && p.bits==bits));
         }
+    }
+
+    #[test]
+    fn shared_packed_data_preserves_kind_element_count_and_copy_isolation() {
+        let mut source = NativeState::default();
+        let one = Value::Number(1.0);
+        let kind = Value::Number(7.0);
+        let packed = source
+            .buffers
+            .operation(31, &[&kind, &one, &Value::Null, &Value::Null], 0)
+            .unwrap();
+        let exact = Value::Primitive(crate::primitives::Primitive::new(7, u64::MAX).unwrap());
+        source
+            .buffers
+            .operation(8, &[&packed, &Value::Number(0.0), &exact], 0)
+            .unwrap();
+        let transferred = Data::from_value(&packed).unwrap();
+        let mut destination = NativeState::default();
+        let copied = transferred.restore(&mut destination).unwrap();
+        assert!(
+            matches!(&copied, Value::ByteView(v) if v.kind == 17 && v.length == 1 && v.byte_length() == 8)
+        );
+        assert_eq!(buffers::element(&copied, 0).unwrap(), exact);
+        source
+            .buffers
+            .operation(8, &[&packed, &Value::Number(0.0), &Value::Number(0.0)], 0)
+            .unwrap();
+        assert_eq!(buffers::element(&copied, 0).unwrap(), exact);
+        let too_large = source
+            .buffers
+            .operation(
+                31,
+                &[&kind, &Value::Number(513.0), &Value::Null, &Value::Null],
+                0,
+            )
+            .unwrap();
+        assert!(Data::from_value(&too_large).is_err());
     }
 
     fn owner(group: Arc<Group>, id: u64) -> NativeState {

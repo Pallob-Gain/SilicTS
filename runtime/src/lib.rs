@@ -681,6 +681,7 @@ impl Package {
             b"UVMM" => 22,
             b"UVMN" => 23,
             b"UVMO" => 24,
+            b"UVMP" => 25,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1276,6 +1277,11 @@ impl Package {
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
         }
+        if version < 24 && native_imports.iter().any(|import| matches!(import,
+            native::Import::External(binding) if binding.parameters.iter().chain(std::iter::once(&binding.result))
+                .any(|kind| matches!(kind, native::Type::Primitive(_))))) {
+            return Err("primitive native signatures require UVM24".into());
+        }
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
@@ -1776,6 +1782,7 @@ fn verify_function_full(
             }
             54 => {
                 version >= 11
+                    && (b < 31 || version >= 25)
                     && a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|v| valid_buffer_operation(b, v.len()))

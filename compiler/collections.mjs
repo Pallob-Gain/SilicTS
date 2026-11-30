@@ -29,7 +29,7 @@ export class CollectionLanguage {
 		return this.types.get(type.getSymbol());
 	}
 	isResult(type){return this.results.has(type.getSymbol());}
-	iterable(type){return !!this.kind(type)||this.lib.array(type)||this.lib.string(type)||(this.compiler.bufferLanguage.isType(type)&&this.compiler.bufferLanguage.kind(type)<9)||this.compiler.bufferLanguage.kind(type)===10;}
+	iterable(type){return !!this.kind(type)||this.lib.array(type)||this.lib.string(type)||(this.compiler.bufferLanguage.isType(type)&&this.compiler.bufferLanguage.kind(type)<9)||[10,12].includes(this.compiler.bufferLanguage.kind(type));}
 	op(fn,operation,values,node){
 		this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);
 		return this.lib.op(fn,operation,values,node,![COLLECTION.IS_MAP,COLLECTION.IS_SET,COLLECTION.IS_ITERATOR].includes(operation));

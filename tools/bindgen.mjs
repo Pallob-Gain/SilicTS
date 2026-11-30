@@ -1,6 +1,7 @@
 // uVM Clang signature discovery and native wrapper generation. No license selected.
 import { spawnSync } from 'node:child_process';
 import { resolve, basename } from 'node:path';
+import { exactNativeType, exactWrappers } from './native-numerics.mjs';
 
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const cppName = /^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/;
@@ -16,25 +17,29 @@ const scalarTypes = new Map([
 	['int32_t',{type:'number',min:-2147483648,max:2147483647,integer:true}], ['uint32_t',{type:'number',min:0,max:4294967295,integer:true}],
 ]);
 
-export function nativeType(cType, desugared = cType, result = false) {
+export function nativeType(cType, desugared = cType, result = false, numeric = {}) {
 	const canonical = cType.replace(/\s+/g,' ').trim();
 	if(canonical==='_Bool')return {type:'boolean',cType:'bool'};
 	if (/^(?:const char\s*\*|char const\s*\*)$/.test(canonical)) {
 		if (result) throw new Error('returned pointers require an explicit ownership recipe');
 		return {type:'string',cType:canonical};
 	}
+	const exact = numeric.abiVersion === 2 ? exactNativeType(canonical,desugared,numeric) : null;
+	if(exact)return exact;
 	const type = scalarTypes.get(canonical) ?? scalarTypes.get(desugared.replace(/^const\s+/, '').trim());
 	if (!type || (type.type==='void' && !result)) throw new Error(`unsupported C/C++ type ${cType}`);
 	return {...type,cType:canonical};
 }
 
-export function discoverBindings(header,{clang,className,language='c++',includeDirectories=[],defines=[]}={}) {
+export function discoverBindings(header,{clang,className,language='c++',includeDirectories=[],defines=[],numeric={}}={}) {
 	if (className && !cppName.test(className)) throw new Error('Invalid binding class name');
 	const args=['-x',language,'-Xclang','-ast-dump=json','-fsyntax-only',...(language==='c++'?['-std=c++17']:[]),
 		...includeDirectories.flatMap(path=>['-I',resolve(path)]),...defines.map(value=>`-D${value}`),resolve(header)];
 	const process=spawnSync(clang,args,{encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:32*1024*1024});
 	if(process.error||process.status!==0) throw new Error(`Clang could not inspect ${header}: ${process.error?.message??process.stderr}`);
-	const ast=JSON.parse(process.stdout), exports=[],rejected=[];
+	const ast=JSON.parse(process.stdout), exports=[],rejected=[],typedefs=new Map();
+	function aliases(node){if(node.kind==='TypedefDecl'||node.kind==='TypeAliasDecl')typedefs.set(node.name,node.type?.desugaredQualType??node.type?.qualType);for(const child of node.inner??[])aliases(child);}
+	aliases(ast);
 	let currentFile='';
 	function visit(node,namespace='',classScope=null,access='public') {
 		if(node.loc?.file) currentFile=resolve(node.loc.file);
@@ -46,11 +51,11 @@ export function discoverBindings(header,{clang,className,language='c++',includeD
 		if(inHeader && ((node.kind==='FunctionDecl'&&!className)||(node.kind==='CXXMethodDecl'&&classScope===className&&access==='public'))) {
 			try {
 				if(!identifier.test(node.name)||node.variadic||node.isImplicit||node.explicitlyDeleted) throw new Error('unsupported function declaration');
-				const parameters=(node.inner??[]).filter(item=>item.kind==='ParmVarDecl').map((parameter,index)=>({name:identifier.test(parameter.name??'')?parameter.name:`argument${index}`,...nativeType(parameter.type.qualType,parameter.type.desugaredQualType)}));
+				const parameters=(node.inner??[]).filter(item=>item.kind==='ParmVarDecl').map((parameter,index)=>({name:identifier.test(parameter.name??'')?parameter.name:`argument${index}`,...nativeType(parameter.type.qualType,parameter.type.desugaredQualType,false,numeric)}));
 				if(parameters.length>32) throw new Error('more than 32 arguments');
 				const resultType=/^(.*?)\s*\(/.exec(node.type.qualType)?.[1];
 				if(!resultType)throw new Error('Could not determine function return type');
-				const result=nativeType(resultType,resultType,true);
+				const result=nativeType(resultType,typedefs.get(resultType)??resultType,true,numeric);
 				exports.push({name:node.name,cName:namespace+node.name,parameters,result,method:node.kind==='CXXMethodDecl'});
 			}catch(error){rejected.push({name:node.name,reason:error.message});}
 		}
@@ -85,6 +90,7 @@ export function disposeSymbol(manifest) {
 export function wrappers(manifest) {
 	const prefix=`uvm_library_${manifest.id.replaceAll('-','_')}`;
 	if(manifest.className&&!cppName.test(manifest.className))throw new Error('Invalid native class name');
+	if(manifest.abiVersion===2)return exactWrappers(manifest,{prefix,header:includeName(manifest.header),dispose:disposeSymbol(manifest)});
 	let source=`// uVM generated native wrappers. Project license not yet selected.\n#include "uvm_native.h"\n#include <cmath>\n#include <cstring>\n#include <new>\n#include <string>\n`;
 	if(manifest.language==='c')source+='extern "C" {\n';
 	source+=`#include "${includeName(manifest.header)}"\n`;

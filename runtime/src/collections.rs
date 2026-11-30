@@ -316,7 +316,7 @@ impl values::Registry {
             }
             Value::ByteView(_) | Value::Buffer(_) => {
                 if index < buffers::element_length(source)? {
-                    let value = Value::Number(buffers::element(source, index)?);
+                    let value = buffers::element(source, index)?;
                     let value = if mode == 1 {
                         Value::Number(index as f64)
                     } else if mode == 3 {

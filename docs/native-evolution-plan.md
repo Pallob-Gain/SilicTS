@@ -9,7 +9,7 @@ performance claims require measurements on the ESP32-S3.
 | Milestone | Status | Required result |
 | --- | --- | --- |
 | Global native numeric scalars | Implemented; regression validation in progress | All twelve types, wrapping integer arithmetic, checked conversions, exact bits through async/threads, and native f32 arithmetic. See [numeric types](numeric-types.md). |
-| Native memory and C/C++ boundaries | Pending | Packed numeric arrays, exact 64-bit Buffer/DataView reads and writes, and a versioned binding ABI preserving integer widths and f32. Existing Number-based bindings remain compatible. |
+| Native memory and C/C++ boundaries | Implemented; device validation in progress | Packed numeric arrays and exact 64-bit fields pass interpreter/LLVM comparisons. ABI2 C++ exact-value calls pass host and ESP32-S3 checks; ABI1 remains compatible. See [packed memory](packed-memory-guide.md). |
 | Native calls and array callbacks | Pending | Specialize proven typed calls, inline eligible small helpers, reduce boxing and per-element callback costs, and measure `array.map` against equivalent loops. Preserve sparse-array, mutation, evaluation-order and exception behavior with a general fallback. |
 | Debugging and profiling | Pending | TS source positions for firmware failures, memory and stack reporting, and optional per-function timing. Profiling must report its instrumentation overhead and be removable from normal builds. |
 | Source-library compatibility | Pending | `enum`/`const enum`, `do...while`, nested declarations with lexical hoisting, object rest and destructuring assignment, checked against Node where semantics overlap. |

@@ -2,8 +2,9 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
-const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer'];
+const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer', 'PackedArray'];
 const widths = [1, 1, 1, 2, 2, 4, 4, 4, 8];
+const primitiveWidths = [1, 1, 2, 2, 4, 4, 8, 8, 4, 8];
 const numericKinds = { Int8: 0, Uint8: 1, UInt8: 1, Int16: 3, Uint16: 4, UInt16: 4, Int32: 5, Uint32: 6, UInt32: 6, Float32: 7, Float: 7, Float64: 8, Double: 8 };
 const unwrap = node => {
 	while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
@@ -15,7 +16,7 @@ export class BufferLanguage {
 		this.compiler = compiler;
 		this.types = new Map(); this.constructors = new Map();
 		for (const source of compiler.program.getSourceFiles()) {
-			const sdk = source.fileName.replaceAll('\\', '/').endsWith('/sdk/buffer.d.ts');
+			const sdk = /\/sdk\/(buffer|primitives)\.d\.ts$/.test(source.fileName.replaceAll('\\', '/'));
 			if (!sdk && !compiler.program.isSourceFileDefaultLibrary(source)) continue;
 			for (const statement of source.statements) {
 				if (ts.isInterfaceDeclaration(statement) && names.includes(statement.name.text))
@@ -27,6 +28,22 @@ export class BufferLanguage {
 		}
 	}
 	kind(type) { return this.types.get(type.getSymbol()); }
+	packedKind(type, node) {
+		if (this.kind(type) !== 12) return 0;
+		const argument = this.compiler.checker.getTypeArguments(type)[0];
+		const kind = this.compiler.primitiveLanguage.typeKind(argument);
+		if (!kind) this.compiler.fail(node, 'PackedArray requires a concrete native numeric element type such as u32 or f32');
+		return kind;
+	}
+	packedSource(node, allowLength = false) {
+		const type = this.compiler.checker.getTypeAtLocation(node);
+		const supported = (type.isUnion() ? type.types : [type]).every(item => {
+			const kind = this.kind(item);
+			return this.compiler.libraryLanguage.array(item) || (kind !== undefined && kind !== 9) ||
+				(allowLength && ((item.flags & ts.TypeFlags.NumberLike) || this.compiler.primitiveLanguage.typeKind(item)));
+		});
+		if (!supported) this.compiler.fail(node, 'PackedArray sources require an ordinary array, typed array, packed array, or ArrayBuffer; structural ArrayLike objects are unsupported');
+	}
 	isType(type) { return this.kind(type) !== undefined; }
 	isBinary(type) { return (type.isUnion() ? type.types : [type]).every(item => this.isType(item) || this.compiler.isSerialBufferType(item)); }
 	constructorKind(node) {
@@ -42,12 +59,16 @@ export class BufferLanguage {
 		fn.effectful = true;
 		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 11);
 	}
-	op(fn, code, values, node) { this.use(fn, node); return fn.callValues(OP.BUFFER_OP, code, values, node); }
+	op(fn, code, values, node) {
+		this.use(fn, node);
+		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 25);
+		return fn.callValues(OP.BUFFER_OP, code, values, node);
+	}
 	constant(fn, value, node) { return fn.loadConstant(value, node); }
 	value(fn, node) { return node ? fn.expression(node) : this.constant(fn, null, this.compiler.sourceFile); }
-	args(fn, node, min, max) {
+	args(fn, node, min, max, generic = false) {
 		const args = node.arguments ?? [];
-		if (node.questionDotToken || node.typeArguments?.length || args.length < min || args.length > max || args.some(ts.isSpreadElement))
+		if (node.questionDotToken || (!generic && node.typeArguments?.length) || args.length < min || args.length > max || args.some(ts.isSpreadElement))
 			fn.fail(node, `This binary memory operation requires ${min === max ? min : `${min}–${max}`} arguments without spread or generic calls`);
 		return [...args];
 	}
@@ -60,31 +81,45 @@ export class BufferLanguage {
 			this.compiler.fail(node, 'Buffer encoding overloads require a statically known string or numeric argument type');
 		return string;
 	}
-	literal(fn, node, kind, elements = node.elements) {
+	literal(fn, node, kind, elements = node.elements, primitiveKind = 0) {
 		this.use(fn, node);
 		if (elements.some(element => ts.isSpreadElement(element) || ts.isOmittedExpression(element))) fn.fail(node, 'Binary array literals cannot contain holes or spreads');
-		const result = this.op(fn, 2, [this.constant(fn, kind, node), this.constant(fn, elements.length, node), this.constant(fn, null, node), this.constant(fn, null, node)], node);
+		const result = this.op(fn, primitiveKind ? 31 : 2, [this.constant(fn, primitiveKind || kind, node), this.constant(fn, elements.length, node), this.constant(fn, null, node), this.constant(fn, null, node)], node);
 		// Reuse a store argument window, keeping large literal buffers below the register limit.
 		const base = fn.register(node), index = fn.register(node), value = fn.register(node), ignored = fn.register(node);
 		fn.emit(OP.MOVE, base, result);
 		for (let i = 0; i < elements.length; i++) {
 			const element = unwrap(elements[i]); fn.assertType(element, 'number');
 			fn.emit(OP.CONST, index, this.compiler.constant(i, node));
-			if (ts.isNumericLiteral(element)) fn.emit(OP.CONST, value, this.compiler.constant(Number(element.text), element));
-			else fn.emit(OP.MOVE, value, fn.expression(element));
+			const folded = primitiveKind ? this.compiler.primitiveLanguage.constantValue(element, primitiveKind) : undefined;
+			if (folded !== undefined) fn.emit(OP.CONST, value, this.compiler.constant(folded, element));
+			else if (!primitiveKind && ts.isNumericLiteral(element)) fn.emit(OP.CONST, value, this.compiler.constant(Number(element.text), element));
+			else fn.emit(OP.MOVE, value, fn.expression(element, primitiveKind));
 			fn.emit(OP.BUFFER_OP, ignored, 8, (3 << 16) | base);
 		}
 		return result;
 	}
-	source(fn, node, literalKind = 8) {
-		if(node&&!ts.isArrayLiteralExpression(unwrap(node))&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(node)))fn.fail(node,'Dynamic ordinary array sources for binary buffers are unsupported; use an array literal or a typed array');
-		return node && ts.isArrayLiteralExpression(unwrap(node)) ? this.literal(fn, unwrap(node), literalKind) : this.value(fn, node);
+	source(fn, node, literalKind = 8, primitiveKind = 0) {
+		if(!primitiveKind&&node&&!ts.isArrayLiteralExpression(unwrap(node))&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(node)))fn.fail(node,'Dynamic ordinary array sources for binary buffers are unsupported; use an array literal or a typed array');
+		return node && ts.isArrayLiteralExpression(unwrap(node)) ? this.literal(fn, unwrap(node), literalKind, unwrap(node).elements, primitiveKind) : this.value(fn, node);
 	}
 	construct(fn, node) {
 		const kind = this.constructorKind(node.expression);
 		if (kind === undefined) return undefined;
 		this.use(fn, node);
 		if (kind === 10) fn.fail(node, 'Use Buffer.alloc or Buffer.from instead of new Buffer');
+		if (kind === 12) {
+			if (node.typeArguments?.length !== 1) fn.fail(node, 'PackedArray construction requires one concrete native numeric type argument');
+			const primitiveKind = this.compiler.primitiveLanguage.typeKind(this.compiler.checker.getTypeFromTypeNode(node.typeArguments[0]));
+			if (!primitiveKind) fn.fail(node, 'PackedArray requires a concrete native numeric element type such as u32 or f32');
+			const args = this.args(fn, node, 0, 3, true);
+			if (args[0]) this.packedSource(args[0], true);
+			if (args[0] && ts.isArrayLiteralExpression(unwrap(args[0]))) {
+				if (args.length !== 1) fn.fail(node, 'Packed array literals require one constructor argument');
+				return this.literal(fn, unwrap(args[0]), kind, unwrap(args[0]).elements, primitiveKind);
+			}
+			return this.op(fn, 31, [this.constant(fn, primitiveKind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
+		}
 		const args = this.args(fn, node, kind === 9 || kind === 11 ? 1 : 0, kind === 11 ? 1 : 3);
 		if (kind === 11) return this.op(fn, 0, [fn.expression(args[0])], node);
 		if (args[0] && ts.isArrayLiteralExpression(unwrap(args[0]))) {
@@ -104,6 +139,10 @@ export class BufferLanguage {
 		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
 		if (kind === undefined) return undefined;
 		if (node.questionDotToken) fn.fail(node, 'Optional binary memory access is unsupported');
+		if (node.name.text === 'BYTES_PER_ELEMENT' && kind === 12) {
+			this.use(fn, node); fn.expression(node.expression);
+			return this.constant(fn, primitiveWidths[this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node) - 1], node);
+		}
 		if (node.name.text === 'BYTES_PER_ELEMENT' && kind < 9) { this.use(fn, node); fn.expression(node.expression); return this.constant(fn, widths[kind], node); }
 		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[node.name.text];
 		if (op === undefined || (kind === 11 && op !== 4) || (kind === 9 && op === 3)) fn.fail(node, 'Unsupported binary memory property');
@@ -115,6 +154,7 @@ export class BufferLanguage {
 		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
 		if (kind === undefined) return undefined;
 		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
+		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
 		return [fn.expression(node.expression), fn.expression(node.argumentExpression)];
 	}
@@ -182,6 +222,16 @@ export class BufferLanguage {
 		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
 		if (kind === 9 || kind === 10) {
+			const exact = kind === 9 ? /^(get|set)(U64|I64)$/.exec(name) : /^(read|write)(UInt64|Int64)(LE|BE)$/.exec(name);
+			if (exact) {
+				const write = exact[1] === 'set' || exact[1] === 'write', primitiveKind = exact[2].startsWith('U') ? 7 : 8;
+				const args = this.args(fn, node, kind === 9 ? (write ? 2 : 1) : (write ? 1 : 0), kind === 9 ? (write ? 3 : 2) : (write ? 2 : 1));
+				const valueIndex = kind === 10 ? 0 : 1;
+				const registers = args.map((argument, index) => fn.expression(argument, write && index === valueIndex ? primitiveKind : 0));
+				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, 0, node);
+				const endian = kind === 10 ? this.constant(fn, exact[3] === 'LE', node) : registers[write ? 2 : 1] ?? this.constant(fn, false, node);
+				return this.op(fn, write ? 33 : 32, [object, this.constant(fn, primitiveKind, node), offset, ...(write ? [registers[valueIndex]] : []), endian], node);
+			}
 			const match = kind === 9 ? /^(get|set)(Int8|Uint8|Int16|Uint16|Int32|Uint32|Float32|Float64)$/.exec(name) : /^(read|write)(UInt8|Uint8|Int8|UInt16|Uint16|Int16|UInt32|Uint32|Int32|Float|Double)(LE|BE)?$/.exec(name);
 			if (match) {
 				const write = match[1] === 'set' || match[1] === 'write', numeric = numericKinds[match[2]], width = widths[numeric];
@@ -203,13 +253,18 @@ export class BufferLanguage {
 		if (name === 'toString' || name === 'join') { const args = this.args(fn, node, 0, name === 'join' ? 1 : 0); return this.op(fn, 28, [object, this.value(fn, args[0])], node); }
 		if (name === 'fill') {
 			const args = this.args(fn, node, 1, kind === 10 ? 4 : 3);
-			const values = args.map(arg => fn.expression(arg)), nil = this.constant(fn, null, node);
+			const primitiveKind = this.packedKind(this.compiler.checker.getTypeAtLocation(expression.expression), node);
+			const values = args.map((arg, index) => fn.expression(arg, index === 0 ? primitiveKind : 0)), nil = this.constant(fn, null, node);
 			let start = values[1] ?? nil, end = values[2] ?? nil, encoding = values[3] ?? nil;
 			if (kind === 10 && this.string(args[1])) { encoding = start; start = nil; end = nil; }
 			else if (kind === 10 && this.string(args[2])) { encoding = end; end = nil; }
 			return this.op(fn, 11, [object, values[0], start, end, encoding], node);
 		}
-		if (name === 'set') { const args = this.args(fn, node, 1, 2); return this.op(fn, 12, [object, this.source(fn, args[0]), this.value(fn, args[1])], node); }
+		if (name === 'set') {
+			const args = this.args(fn, node, 1, 2), primitiveKind = this.packedKind(this.compiler.checker.getTypeAtLocation(expression.expression), node);
+			if (primitiveKind) this.packedSource(args[0]);
+			return this.op(fn, 12, [object, this.source(fn, args[0], 8, primitiveKind), this.value(fn, args[1])], node);
+		}
 		if (name === 'write' && kind === 10) {
 			const args = this.args(fn, node, 1, 4), values = args.map(arg => fn.expression(arg)), nil = this.constant(fn, null, node);
 			let offset = values[1] ?? nil, length = values[2] ?? nil, encoding = values[3] ?? nil;

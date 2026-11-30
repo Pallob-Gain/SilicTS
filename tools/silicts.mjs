@@ -21,7 +21,7 @@ function help() {
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
-  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...]
+  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
   node tools/silicts.mjs run PACKAGE.uvm [--headless | --gui] [--click WIDGET_ID ...]
                          [--budget INSTRUCTIONS] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
@@ -40,7 +40,7 @@ Firmware defaults: core debug level info, highest supported CPU frequency (ESP32
 Firmware --opt selects application LLVM optimization (default 2); s/z favor smaller code.
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
-bind generates local C/C++ bindings; targets default to host. Repeat --target for portable libraries.
+bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
 --assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.
 Legacy direct App.tsx compilation remains available without --target.

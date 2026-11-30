@@ -3,6 +3,9 @@
 use super::{hardware::Hardware, NativeState, Reader, Result, Value, MAX_STRING_BYTES};
 use std::ffi::c_void;
 use std::rc::Rc;
+#[path = "native_exact.rs"]
+mod exact;
+pub use exact::{AbiValueV2, CallV2};
 
 /// Stable native-library ABI. Library code is trusted linked code; application
 /// values never contain pointers and cannot create native capabilities.
@@ -15,6 +18,8 @@ pub enum Type {
     Boolean,
     String,
     Buffer,
+    /// Exact scalar kinds 1..10; external-library ABI 2 only.
+    Primitive(u8),
     /// Owned async capabilities only; excluded from external C ABI v1.
     Handle,
 }
@@ -50,6 +55,20 @@ pub struct Call {
     pub error_len: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Invoke {
+    V1(unsafe extern "C" fn(*mut Call) -> i32),
+    V2(unsafe extern "C" fn(*mut CallV2) -> i32),
+}
+impl Invoke {
+    pub fn abi_version(self) -> u32 {
+        match self {
+            Self::V1(_) => 1,
+            Self::V2(_) => 2,
+        }
+    }
+}
+
 /// A build-approved symbol. This registry is supplied before package decoding.
 /// Function pointers and returned byte ranges must obey the native ABI for the
 /// entire runtime lifetime. Descriptors may only be made from trusted bindings.
@@ -60,7 +79,7 @@ pub struct Binding {
     pub library: &'static str,
     pub parameters: &'static [Type],
     pub result: Type,
-    pub invoke: unsafe extern "C" fn(*mut Call) -> i32,
+    pub invoke: Invoke,
     pub dispose: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -103,6 +122,9 @@ fn external(
     values: &[&Value],
     state: &mut ExternalState,
 ) -> Result<Value> {
+    if let Invoke::V2(invoke) = binding.invoke {
+        return exact::external(binding, values, state, invoke);
+    }
     if values.len() != binding.parameters.len() || values.len() > 32 {
         return Err("native call argument count mismatch".into());
     }
@@ -176,7 +198,10 @@ fn external(
     };
     // SAFETY: descriptors are trusted statically linked native bindings. Inputs
     // remain borrowed and valid only for this synchronous call; results are copied.
-    let status = unsafe { (binding.invoke)(&mut call) };
+    let Invoke::V1(invoke) = binding.invoke else {
+        unreachable!()
+    };
+    let status = unsafe { invoke(&mut call) };
     if status != 0 {
         if call.error_len > MAX_STRING_BYTES || (call.error_len > 0 && call.error.is_null()) {
             return Err("invalid native library diagnostic".into());
@@ -310,8 +335,13 @@ impl Import {
     pub fn signature_identity(self) -> String {
         match self {
             Self::External(binding) => format!(
-                "{}:{}:{}:{:?}:{:?}",
-                binding.name, binding.version, binding.library, binding.parameters, binding.result
+                "{}:{}:{}:{:?}:{:?}:abi{}",
+                binding.name,
+                binding.version,
+                binding.library,
+                binding.parameters,
+                binding.result,
+                binding.invoke.abi_version()
             ),
             Self::Async(binding) => format!(
                 "async:{}:{}:{:?}:{:?}",
@@ -335,6 +365,11 @@ pub(super) fn read_imports(
             || binding.name.len() > 128
             || binding.parameters.len() > 32
             || binding.parameters.contains(&Type::Void)
+            || binding
+                .parameters
+                .iter()
+                .chain(std::iter::once(&binding.result))
+                .any(|kind| matches!(kind, Type::Primitive(_)))
             || binding.version == 0
             || binding.name.starts_with("uvm.")
             || binding.name.starts_with("silicts.thread.")
@@ -361,6 +396,7 @@ pub(super) fn read_imports(
             || binding.parameters.contains(&Type::Void)
             || binding.parameters.contains(&Type::Handle)
             || binding.result == Type::Handle
+            || binding.parameters.iter().chain(std::iter::once(&binding.result)).any(|kind| matches!(kind, Type::Primitive(k) if !(1..=10).contains(k) || binding.invoke.abi_version() != 2))
             || binding.version == 0
             || binding.name.starts_with("uvm.")
             || binding.name.starts_with("silicts.thread.")
@@ -605,7 +641,7 @@ mod tests {
         library: "counter",
         parameters: &[],
         result: Type::Number,
-        invoke: counter,
+        invoke: Invoke::V1(counter),
         dispose: Some(dispose),
     };
 
@@ -643,7 +679,7 @@ mod tests {
         library: "echo",
         parameters: &[Type::Buffer],
         result: Type::Buffer,
-        invoke: echo,
+        invoke: Invoke::V1(echo),
         dispose: None,
     };
     static NUMBER_ECHO: Binding = Binding {
@@ -652,7 +688,7 @@ mod tests {
         library: "number_echo",
         parameters: &[Type::Number],
         result: Type::Number,
-        invoke: echo,
+        invoke: Invoke::V1(echo),
         dispose: None,
     };
     #[test]
@@ -728,7 +764,7 @@ mod tests {
             library: "aliases",
             parameters: &[Type::Buffer, Type::Buffer],
             result: Type::Buffer,
-            invoke: two_aliases,
+            invoke: Invoke::V1(two_aliases),
             dispose: None,
         };
         let both = external(&BOTH, &[&subset, &whole], &mut ExternalState::default()).unwrap();
@@ -754,7 +790,7 @@ mod tests {
         library: "invalid",
         parameters: &[],
         result: Type::String,
-        invoke: invalid_result,
+        invoke: Invoke::V1(invalid_result),
         dispose: None,
     };
     #[test]

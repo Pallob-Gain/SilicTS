@@ -56,7 +56,7 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
 | Numbers, strings, booleans, `null` | Implemented | Numbers use f64. String/number formatting is not complete ECMAScript conformance. |
-| Global native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`/`f64`, `usize`/`isize`) | Implemented | Exact values, wrapping integer arithmetic, checked conversions, typed calls/containers/async/thread transfer and native LLVM arithmetic. Ordinary `number` remains binary64. External-library ABI v1 still has Number-based boundaries; packed layouts and width-preserving bindings are separate pending work. See [numeric types](numeric-types.md) and [conformance tests](../tests/primitives.test.mjs). |
+| Global native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`/`f64`, `usize`/`isize`) | Implemented | Exact values, wrapping integer arithmetic, checked conversions, typed calls/containers/async/thread transfer and native LLVM arithmetic. Ordinary `number` remains binary64. See [numeric types](numeric-types.md) and [conformance tests](../tests/primitives.test.mjs). |
 | `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |
@@ -113,6 +113,8 @@ Evidence: [buffer guide and exact API list](buffer-guide.md), [buffer tests](../
 | --- | --- | --- |
 | Fixed `ArrayBuffer`, nine numeric typed arrays, `DataView` | Partial | Constructors, indexing, shared views, copying, and documented methods. Not the entire ECMAScript API. |
 | Mutable `Buffer` | Partial | Allocation, text encodings, numeric fields, copying, comparison, and documented edits. Not the complete Node Buffer API. |
+| `PackedArray<T>` and exact 64-bit byte fields | Implemented subset | Contiguous primitive elements, checked stores, copying/aliasing, iteration and thread transfer. DataView `getU64/getI64/setU64/setI64` and Buffer `read/writeUInt64/Int64LE/BE` preserve exact bits. No packed callback methods or arbitrary C struct layouts. See [packed memory](packed-memory-guide.md). |
+| Exact C/C++ numeric bindings | Implemented subset | New generated ABI2 bindings preserve integer widths and f32/f64 bits; ABI1 remains available. Width assertions reject mismatched target ABIs; pointer ownership still needs explicit recipes. Host native and ESP32-S3 exact-value tests pass. See [ABI2](spec/native-library-abi-v2.md). |
 | Numeric array literals for supported binary constructors/helpers | Implemented | Static binary-constructor inputs; ordinary runtime arrays are also supported separately. Dynamic array-to-binary conversion remains restricted. |
 | Typed-array iteration | Implemented | Numeric views and Buffer support `for...of`, keys/values/entries and iterator next. DataView and raw ArrayBuffer are not iterable. |
 | Typed-array callback methods and sorting | Not implemented | Includes `map`, `filter`, `reduce`, `sort`, and mapping callbacks to `from`. |

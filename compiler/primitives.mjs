@@ -181,6 +181,11 @@ export class PrimitiveLanguage {
 	}
 	reference(fn, node) {
 		node = unparen(node);
+		const binary = this.compiler.bufferLanguage?.reference(fn, node);
+		if (binary) return {
+			get: () => this.compiler.bufferLanguage.op(fn, 7, binary, node),
+			set: value => this.compiler.bufferLanguage.op(fn, 8, [...binary, value], node),
+		};
 		const ref = this.compiler.classes?.reference?.(fn, node) ?? this.compiler.libraryLanguage?.reference(fn, node);
 		return ref ?? { get: () => fn.readTarget(node), set: value => fn.writeTarget(node, value) };
 	}
@@ -247,6 +252,10 @@ export class PrimitiveLanguage {
 				return this.op(fn, kind, node.operator === ts.SyntaxKind.MinusToken ? 6 : 15, fn.expression(node.operand, kind), 0, node);
 			}
 		}
+		// Packed element reads already carry their verified primitive kind. Keep
+		// the established binary-view null result for out-of-range direct reads.
+		if (ts.isElementAccessExpression(node) && this.compiler.bufferLanguage?.kind(checker.getTypeAtLocation(node.expression)) === 12)
+			return fn.expression(node, 0, true);
 		return this.convert(fn, fn.expression(node, 0, true), kind, node);
 	}
 	boundary(fn, node, value) { return this.convert(fn, value, this.kind(node), node); }

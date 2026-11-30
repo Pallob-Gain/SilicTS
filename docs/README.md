@@ -37,12 +37,14 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
 | [Native firmware performance](native-performance.md) | Physical ESP32-S3 loop timings, matched C++ arithmetic comparisons, methodology and limits |
 | [Global native numeric types](numeric-types.md) | Fixed-width integers, wrapping arithmetic, f32/f64, exact values and checked conversions |
+| [Packed native memory](packed-memory-guide.md) | Contiguous numeric arrays, exact 64-bit byte fields, aliases/copies and thread transfers |
 | [Native implementation milestones](native-evolution-plan.md) | Packed storage/bindings, calls and map performance, debugging, compatibility and cycle reclamation |
 | [ESP32-S3 firmware](firmware-guide.md) | ELF and flash image builds, reference wiring, physical GPIO/UART, ST7789 display and USB console |
 | [LVGL renderer](../platforms/lvgl/README.md) | Shared widget rendering, bounded image residency, desktop framebuffer and partial RGB565 output |
 | [Native libraries](native-libraries-guide.md) | Arduino installation, Clang signature discovery, generated wrappers, targets and ownership |
 | [Native binding walkthrough](native-binding-walkthrough.md) | Bind and run the C++ example; generated files, LLVM linking, ABI call flow, and import troubleshooting |
 | [Native-library ABI v1](spec/native-library-abi-v1.md) | Trusted registry, borrowed arguments, copied results, errors and per-mount disposal |
+| [Native-library ABI v2](spec/native-library-abi-v2.md) | Exact-width C/C++ integers and floating bits with compatible legacy bindings |
 | [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
 | [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
@@ -66,6 +68,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | --- | --- |
 | [AOT native ABI v4](spec/aot-abi-v4.md) | Exact primitive scalar boundaries, extending the bounded checkpoint and strict budget contracts of v3 |
 | [UVM24 native numeric values](spec/package-v24.md) | Exact numeric constants, typed arithmetic instructions, validation and backward compatibility |
+| [UVM25 packed numeric memory](spec/package-v25.md) | Packed views and exact primitive byte read/write operations |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
 | [Networking SDK](networking-guide.md) | Wi-Fi AP/station lifecycle, TCP sockets, HTTP routing/middleware, bounded responses, native ownership, and current limits |
 | [DNS and hostnames](dns-guide.md) | Bounded IPv4 lookup, TCP/TLS hostname connections, deadlines, cancellation, and TLS peer identity |

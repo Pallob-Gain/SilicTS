@@ -6,11 +6,19 @@ use std::rc::{Rc, Weak};
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_BACKINGS: usize = 256;
 const MAX_VIEWS: usize = 1024;
-const WIDTHS: [usize; 11] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1];
+const WIDTHS: [usize; 21] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8,
+];
+fn primitive_kind(kind: usize) -> Option<u8> {
+    (11..=20)
+        .contains(&kind)
+        .then_some(kind.wrapping_sub(10) as u8)
+}
 
 pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
-    const ARITIES: [usize; 31] = [
-        1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2, 2,
+    const ARITIES: [usize; 34] = [
+        1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2,
+        2, 4, 4, 5,
     ];
     if operation == 18 {
         (1..=32).contains(&arguments)
@@ -37,7 +45,7 @@ impl View {
     fn width(&self) -> usize {
         WIDTHS[self.kind]
     }
-    fn byte_length(&self) -> usize {
+    pub(super) fn byte_length(&self) -> usize {
         self.length * self.width()
     }
     pub fn display(&self) -> String {
@@ -56,6 +64,11 @@ impl View {
             }
             text.push('>');
             text
+        } else if let Some(kind) = primitive_kind(self.kind) {
+            let name = [
+                "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64",
+            ][(kind - 1) as usize];
+            format!("<PackedArray<{name}> byteLength={}>", self.byte_length())
         } else {
             format!(
                 "<{} byteLength={}>",
@@ -191,7 +204,11 @@ impl Registry {
         self.view(backing, kind, 0, length)
     }
     pub(super) fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
-        let result = self.owned(kind, source.len(), other)?;
+        let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
+        if source.len() % width != 0 {
+            return Err("copied binary data has an unaligned byte length".into());
+        }
+        let result = self.owned(kind, source.len() / width, other)?;
         view(&result)?
             .backing
             .bytes
@@ -204,7 +221,7 @@ impl Registry {
         // These operations only inspect or modify existing backing bytes (or
         // return a scalar/string checked by Machine::assign). Keep allocation
         // and scratch-buffer operations on the full combined-budget path.
-        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23)
+        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23 | 32..=33)
     }
 
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
@@ -228,9 +245,20 @@ impl Registry {
                     .copy_from_slice(&source.bytes.borrow()[start..end]);
                 Ok(Value::ArrayBuffer(result))
             }
-            2 => {
-                let kind = index(args[0], 0)?;
-                let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
+            2 | 31 => {
+                let supplied = exact_index(args[0], 0)?;
+                let kind = if op == 31 {
+                    if !(1..=10).contains(&supplied) {
+                        return Err("invalid packed primitive kind".into());
+                    }
+                    supplied + 10
+                } else {
+                    if supplied > 10 {
+                        return Err("invalid legacy binary view kind".into());
+                    }
+                    supplied
+                };
+                let width = WIDTHS[kind];
                 match args[1] {
                     Value::ArrayBuffer(backing) => {
                         let offset = index(args[2], 0)?;
@@ -249,7 +277,7 @@ impl Registry {
                         self.owned(kind, index(args[1], 0)?, other)
                     }
                     source => {
-                        let length = element_length(source)?;
+                        let length = source_length(source, op == 31)?;
                         let result = self.owned(kind, length, other)?;
                         let dest = view(&result)?;
                         if let Value::ByteView(source) = source {
@@ -262,7 +290,7 @@ impl Registry {
                             }
                         }
                         for i in 0..length {
-                            set(dest, i, element(source, i)?)?;
+                            set(dest, i, &source_element(source, i, op == 31)?)?;
                         }
                         Ok(result)
                     }
@@ -287,17 +315,21 @@ impl Registry {
                 if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= source.length as f64 {
                     return Ok(Value::Null);
                 }
-                Ok(Value::Number(get(source, n as usize)?))
+                get(source, n as usize)
             }
             8 => {
                 let target = view(args[0])?;
                 let n = number(1)?;
-                let value = number(2)?;
+                let value = if primitive_kind(target.kind).is_some() {
+                    args[2].clone()
+                } else {
+                    Value::Number(number(2)?)
+                };
                 if target.kind == 9 {
                     return Err("DataView has no indexed elements".into());
                 }
                 if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n < target.length as f64 {
-                    set(target, n as usize, value)?;
+                    set(target, n as usize, &value)?;
                 }
                 Ok(args[2].clone())
             }
@@ -372,9 +404,19 @@ impl Registry {
                         }
                     }
                 } else {
-                    let value = if null(args[1]) { 0.0 } else { number(1)? };
+                    let value = if null(args[1]) {
+                        Value::Number(0.0)
+                    } else {
+                        args[1].clone()
+                    };
+                    // Check the value once even when the selected range is empty.
+                    let value = if let Some(kind) = primitive_kind(target.kind) {
+                        Value::Primitive(super::primitives::convert(kind, &value)?)
+                    } else {
+                        Value::Number(value.number()?)
+                    };
                     for i in start..end {
-                        set(target, i, value)?;
+                        set(target, i, &value)?;
                     }
                 }
                 Ok(args[0].clone())
@@ -382,7 +424,8 @@ impl Registry {
             12 => {
                 let target = view(args[0])?;
                 indexed(target)?;
-                let length = element_length(args[1])?;
+                let packed = primitive_kind(target.kind).is_some();
+                let length = source_length(args[1], packed)?;
                 let offset = index(args[2], 0)?;
                 if offset > target.length || length > target.length - offset {
                     return Err("TypedArray.set source exceeds destination length".into());
@@ -427,18 +470,18 @@ impl Registry {
                         );
                         for i in 0..length {
                             let start = i * source.width();
-                            let value = read_number(
+                            let value = read_value(
                                 &snapshot[start..start + source.width()],
                                 source.kind,
                                 cfg!(target_endian = "little"),
-                            );
-                            set(target, offset + i, value)?;
+                            )?;
+                            set(target, offset + i, &value)?;
                         }
                         return Ok(Value::Null);
                     }
                 }
                 for i in 0..length {
-                    set(target, offset + i, element(args[1], i)?)?;
+                    set(target, offset + i, &source_element(args[1], i, packed)?)?;
                 }
                 Ok(Value::Null)
             }
@@ -496,7 +539,7 @@ impl Registry {
                     let length = element_length(source)?;
                     let result = self.owned(10, length, other)?;
                     for i in 0..length {
-                        set(view(&result)?, i, element(source, i)?)?;
+                        set(view(&result)?, i, &element(source, i)?)?;
                     }
                     Ok(result)
                 }
@@ -679,7 +722,7 @@ impl Registry {
                 let separator = if null(args[1]) { "," } else { string(args[1])? };
                 let mut text = String::new();
                 for i in 0..source.length {
-                    let item = Value::Number(get(source, i)?).display();
+                    let item = get(source, i)?.display();
                     let extra = item.len() + if i == 0 { 0 } else { separator.len() };
                     if text.len() + extra > MAX_STRING_BYTES {
                         return Err("produced string exceeds 65536 bytes".into());
@@ -695,9 +738,58 @@ impl Registry {
                 let kind = index(args[1], 0)?;
                 Ok(Value::Bool(match args[0] {
                     Value::ArrayBuffer(_) => kind == 11,
-                    Value::ByteView(v) => v.kind == kind || (kind == 1 && v.kind == 10),
+                    Value::ByteView(v) => match kind {
+                        11 => false, // ArrayBuffer is not a view, even PackedArray<u8>.
+                        12 => primitive_kind(v.kind).is_some(),
+                        _ => v.kind == kind || (kind == 1 && v.kind == 10),
+                    },
                     _ => false,
                 }))
+            }
+            32 | 33 => {
+                let target = view(args[0])?;
+                if target.kind != 9 && target.kind != 10 {
+                    return Err("primitive byte access requires DataView or Buffer".into());
+                }
+                let kind = exact_index(args[1], 0)?;
+                if !(1..=10).contains(&kind) {
+                    return Err("invalid primitive byte access kind".into());
+                }
+                let width = WIDTHS[kind + 10];
+                let offset = if target.kind == 10 {
+                    exact_index(args[2], 0)?
+                } else {
+                    index(args[2], 0)?
+                };
+                if offset > target.byte_length() || width > target.byte_length() - offset {
+                    return Err("primitive buffer offset is out of bounds".into());
+                }
+                let endian = args[if op == 32 { 3 } else { 4 }];
+                let little = if null(endian) {
+                    false
+                } else {
+                    endian.boolean()?
+                };
+                let start = target.offset + offset;
+                if op == 32 {
+                    read_value(
+                        &target.backing.bytes.borrow()[start..start + width],
+                        kind + 10,
+                        little,
+                    )
+                } else {
+                    let value = super::primitives::convert(kind as u8, args[3])?;
+                    write_bits(
+                        &mut target.backing.bytes.borrow_mut()[start..start + width],
+                        value.bits,
+                        little,
+                    );
+                    Ok(if target.kind == 10 {
+                        Value::Number((offset + width) as f64)
+                    } else {
+                        Value::Undefined
+                    })
+                }
             }
             _ => Err("unknown buffer operation".into()),
         }
@@ -817,32 +909,97 @@ pub(super) fn element_length(value: &Value) -> Result<usize> {
         _ => Err("expected a typed array or byte buffer".into()),
     }
 }
-pub(super) fn element(value: &Value, index: usize) -> Result<f64> {
+fn source_length(value: &Value, allow_array: bool) -> Result<usize> {
+    if allow_array {
+        if let Value::Array(array) = value {
+            return Ok(array.borrow().items.len());
+        }
+    }
+    element_length(value)
+}
+fn source_element(value: &Value, index: usize, allow_array: bool) -> Result<Value> {
+    if allow_array {
+        if let Value::Array(array) = value {
+            return array
+                .borrow()
+                .items
+                .get(index)
+                .map(|item| item.clone().unwrap_or(Value::Undefined))
+                .ok_or_else(|| "packed source index is out of bounds".into());
+        }
+    }
+    element(value, index)
+}
+pub(super) fn element(value: &Value, index: usize) -> Result<Value> {
     match value {
         Value::ByteView(v) => get(v, index),
-        Value::Buffer(v) => Ok(v[index] as f64),
+        Value::Buffer(v) => v
+            .get(index)
+            .map(|v| Value::Number(*v as f64))
+            .ok_or_else(|| "buffer element is out of bounds".into()),
         _ => Err("expected a typed array or byte buffer".into()),
     }
 }
-fn get(v: &View, index: usize) -> Result<f64> {
+fn get(v: &View, index: usize) -> Result<Value> {
     indexed(v)?;
+    if index >= v.length {
+        return Err("buffer element is out of bounds".into());
+    }
     let start = v.offset + index * v.width();
-    Ok(read_number(
+    read_value(
         &v.backing.bytes.borrow()[start..start + v.width()],
         v.kind,
         cfg!(target_endian = "little"),
-    ))
+    )
 }
-fn set(v: &View, index: usize, value: f64) -> Result<()> {
+fn set(v: &View, index: usize, value: &Value) -> Result<()> {
     indexed(v)?;
+    if index >= v.length {
+        return Err("buffer element is out of bounds".into());
+    }
     let start = v.offset + index * v.width();
-    write_number(
-        &mut v.backing.bytes.borrow_mut()[start..start + v.width()],
-        v.kind,
-        value,
-        cfg!(target_endian = "little"),
-    );
+    if let Some(kind) = primitive_kind(v.kind) {
+        let value = super::primitives::convert(kind, value)?;
+        write_bits(
+            &mut v.backing.bytes.borrow_mut()[start..start + v.width()],
+            value.bits,
+            cfg!(target_endian = "little"),
+        );
+    } else {
+        let number = value.number()?;
+        write_number(
+            &mut v.backing.bytes.borrow_mut()[start..start + v.width()],
+            v.kind,
+            number,
+            cfg!(target_endian = "little"),
+        );
+    }
     Ok(())
+}
+fn read_value(bytes: &[u8], kind: usize, little: bool) -> Result<Value> {
+    if let Some(kind) = primitive_kind(kind) {
+        let mut raw = [0u8; 8];
+        for (index, byte) in bytes.iter().enumerate() {
+            raw[if little {
+                index
+            } else {
+                bytes.len() - 1 - index
+            }] = *byte;
+        }
+        Ok(Value::Primitive(super::primitives::Primitive::new(
+            kind,
+            u64::from_le_bytes(raw),
+        )?))
+    } else {
+        Ok(Value::Number(read_number(bytes, kind, little)))
+    }
+}
+fn write_bits(bytes: &mut [u8], bits: u64, little: bool) {
+    let raw = bits.to_le_bytes();
+    let len = bytes.len();
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = raw[if little { index } else { len - 1 - index }];
+    }
 }
 fn read_number(bytes: &[u8], kind: usize, little: bool) -> f64 {
     let mut raw = [0u8; 8];
@@ -1398,3 +1555,7 @@ mod tests {
         assert_eq!(native.retained_storage_bytes(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "buffer_primitive_tests.rs"]
+mod primitive_tests;

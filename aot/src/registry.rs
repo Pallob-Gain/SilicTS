@@ -2,9 +2,13 @@
 // This file loads data only; native library code is never executed by the compiler.
 use std::io::Read;
 use std::path::Path;
-use uvm_runtime::native::{Binding, Call, Type};
+use uvm_runtime::native::{Binding, Call, CallV2, Invoke, Type};
 
 unsafe extern "C" fn metadata_only(_: *mut Call) -> i32 {
+    1
+}
+
+unsafe extern "C" fn metadata_only_v2(_: *mut CallV2) -> i32 {
     1
 }
 
@@ -15,6 +19,16 @@ fn kind(value: &str) -> Result<Type, String> {
         "boolean" => Ok(Type::Boolean),
         "string" => Ok(Type::String),
         "buffer" => Ok(Type::Buffer),
+        "u8" => Ok(Type::Primitive(1)),
+        "i8" => Ok(Type::Primitive(2)),
+        "u16" => Ok(Type::Primitive(3)),
+        "i16" => Ok(Type::Primitive(4)),
+        "u32" => Ok(Type::Primitive(5)),
+        "i32" => Ok(Type::Primitive(6)),
+        "u64" => Ok(Type::Primitive(7)),
+        "i64" => Ok(Type::Primitive(8)),
+        "f32" => Ok(Type::Primitive(9)),
+        "f64" => Ok(Type::Primitive(10)),
         _ => Err(format!("unsupported native signature type {value}")),
     }
 }
@@ -86,6 +100,13 @@ fn parse_async(text: &str) -> Result<&'static [uvm_runtime::native_async::Bindin
             return Err("invalid async native binding parameters".into());
         }
         let result = kind(fields[3])?;
+        if parameters
+            .iter()
+            .chain(std::iter::once(&result))
+            .any(|kind| matches!(kind, Type::Primitive(_)))
+        {
+            return Err("async primitive signatures are not supported".into());
+        }
         bindings.push(uvm_runtime::native_async::Binding {
             name: Box::leak(fields[0].to_string().into_boxed_str()),
             version,
@@ -104,7 +125,7 @@ fn parse(text: &str) -> Result<&'static [Binding], String> {
     let mut names = std::collections::HashSet::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 5 || !name(fields[0]) || !name(fields[2]) {
+        if !(fields.len() == 5 || fields.len() == 6) || !name(fields[0]) || !name(fields[2]) {
             return Err("invalid native registry record".into());
         }
         if !names.insert(fields[0]) {
@@ -127,13 +148,31 @@ fn parse(text: &str) -> Result<&'static [Binding], String> {
             return Err("invalid native binding parameters".into());
         }
         let result = kind(fields[4])?;
+        let abi = if fields.len() == 6 {
+            fields[5].parse::<u8>().map_err(|_| "invalid native ABI")?
+        } else {
+            1
+        };
+        if !(1..=2).contains(&abi)
+            || (abi == 1
+                && parameters
+                    .iter()
+                    .chain(std::iter::once(&result))
+                    .any(|kind| matches!(kind, Type::Primitive(_))))
+        {
+            return Err("invalid native ABI signature".into());
+        }
         bindings.push(Binding {
             name: Box::leak(fields[0].to_string().into_boxed_str()),
             version,
             library: Box::leak(fields[2].to_string().into_boxed_str()),
             parameters: Box::leak(parameters.into_boxed_slice()),
             result,
-            invoke: metadata_only,
+            invoke: if abi == 2 {
+                Invoke::V2(metadata_only_v2)
+            } else {
+                Invoke::V1(metadata_only)
+            },
             dispose: None,
         });
         if bindings.len() > 256 {

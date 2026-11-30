@@ -740,7 +740,9 @@ class BootstrapCompiler extends Compiler {
 		const flags = { number: ts.TypeFlags.NumberLike, string: ts.TypeFlags.StringLike, boolean: ts.TypeFlags.BooleanLike, null: ts.TypeFlags.Null };
 		const alternatives = Array.isArray(allowed) ? allowed : [allowed];
 		return (type.isUnion() ? type.types : [type]).every(item => alternatives.some(kind =>
-			(flags[kind] && (item.flags & flags[kind])) || (kind === 'number' && this.primitiveLanguage.typeKind(item)) || (kind === 'SerialBuffer' && this.isSerialBufferType(item)) || (kind === 'buffer' && this.bufferLanguage.isBinary(item))));
+			(flags[kind] && (item.flags & flags[kind])) || (kind === 'number' && this.primitiveLanguage.typeKind(item)) ||
+			(this.primitiveLanguage.nameKind(kind) && ((item.flags & ts.TypeFlags.NumberLike) || this.primitiveLanguage.typeKind(item) === this.primitiveLanguage.nameKind(kind))) ||
+			(kind === 'SerialBuffer' && this.isSerialBufferType(item)) || (kind === 'buffer' && this.bufferLanguage.isBinary(item))));
 	}
 	registerStaticCallback(node) {
 		node = unwrap(node);
@@ -967,6 +969,8 @@ class BootstrapCompiler extends Compiler {
 				if (!this.asyncLanguage.isCallable(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native callback parameters require a function');
 			} else if (type === 'value') {
 				this.assertRuntimeValue(argument);
+			} else if (this.primitiveLanguage.nameKind(type)) {
+				if (!this.matchesBindingType(this.checker.getTypeAtLocation(argument), type)) this.fail(argument, `Native argument requires ${type}; use an explicit numeric constructor to convert another primitive kind`);
 			} else fn.assertType(argument, type);
 		}
 		const receiver = arguments_[0] && unwrap(arguments_[0]);
@@ -979,7 +983,14 @@ class BootstrapCompiler extends Compiler {
 			const result = fn.register(node); fn.emit(opcode, result, handle.index); return result;
 		}
 		const index = this.nativeImport(binding, node);
-		return projected ? fn.callValues(OP.NATIVE_CALL, index, projected, node) : fn.call(OP.NATIVE_CALL, index, arguments_, node);
+		if (projected) return fn.callValues(OP.NATIVE_CALL, index, projected, node);
+		const values = arguments_.map((argument, position) => {
+			const type = binding.parameters[position];
+			const actual = this.checker.getTypeAtLocation(argument), actualKind = this.primitiveLanguage.kind(argument);
+			const primitive = Array.isArray(type) ? type.find(name => this.primitiveLanguage.nameKind(name) && (actualKind === this.primitiveLanguage.nameKind(name) || (actual.flags & ts.TypeFlags.NumberLike))) : type;
+			return fn.expression(argument, this.primitiveLanguage.nameKind(primitive));
+		});
+		return fn.callValues(OP.NATIVE_CALL, index, values, node);
 	}
 	nativeImport(binding, node) {
 		for (const requirement of binding.hardware ?? []) this.hardwareRequirements.add(requirement);
@@ -990,6 +1001,7 @@ class BootstrapCompiler extends Compiler {
 			this.nativeImports.push({ name: binding.id, version: binding.version });
 		}
 		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 9);
+		if ([binding.result, ...binding.parameters.flat()].some(type => this.primitiveLanguage.nameKind(type))) this.minimumVersion = Math.max(this.minimumVersion, 24);
 		return index;
 	}
 	nativeOptions(fn, binding, arguments_, node) {

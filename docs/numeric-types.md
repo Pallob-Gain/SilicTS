@@ -77,8 +77,9 @@ state's width is retained. Existing `state(0)` continues to use ordinary `number
 
 Existing SDK/native APIs whose contract accepts `number` allow native numeric
 values only when the conversion is lossless. The existing external-library ABI
-v1 still represents its numeric arguments as binary64; an exact wide-integer
-binding requires a dedicated width-preserving ABI rather than a cast to double.
+v1 still represents its numeric arguments as binary64. New generated C/C++
+bindings use [ABI2](spec/native-library-abi-v2.md), preserving primitive kinds and
+bits without a cast to double. Existing ABI1 bindings remain supported.
 
 JSON output writes exact integer decimal tokens, but JSON input still creates
 ordinary `number` values. JSON therefore does not round-trip the native type or
@@ -96,7 +97,8 @@ remain active. New native builds use [AOT ABI v4](spec/aot-abi-v4.md).
 
 See [the primitive example](../examples/primitives/README.md) for build, simulation
 and ESP32-S3 upload commands. Fixed-width scalar types do not by themselves turn
-ordinary arrays or class instances into packed C memory layouts.
+ordinary arrays or class instances into packed C memory layouts. Use an explicit
+[PackedArray](packed-memory-guide.md) for contiguous native-width elements.
 
 ## Validation
 

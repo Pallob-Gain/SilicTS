@@ -52,3 +52,38 @@ declare function f64(value: number | string): f64;
 declare function usize(value: number | string): usize;
 /** Checked conversion to the signed width of the compiled target. */
 declare function isize(value: number | string): isize;
+
+/** The concrete native element kinds supported by PackedArray. */
+type NativeNumeric = u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 | f32 | f64 | usize | isize;
+
+/**
+ * Contiguous native-width numeric storage. The concrete type argument is reified
+ * by the compiler. Integer stores are checked; arithmetic retains its wrapping
+ * primitive semantics. Multi-byte elements use the package target's byte order.
+ */
+interface PackedArray<T extends NativeNumeric> extends ArrayBufferView<ArrayBuffer> {
+	readonly length: number;
+	readonly BYTES_PER_ELEMENT: number;
+	[index: number]: T;
+	at(index: number): T | undefined;
+	/** Copies elements into independent storage. */
+	slice(start?: number, end?: number): PackedArray<T>;
+	/** Creates a view sharing this array's backing storage. */
+	subarray(start?: number, end?: number): PackedArray<T>;
+	fill(value: T, start?: number, end?: number): this;
+	set(source: ArrayLike<T>, offset?: number): void;
+	copyWithin(target: number, start: number, end?: number): this;
+	reverse(): this;
+	join(separator?: string): string;
+	toString(): string;
+	keys(): ArrayIterator<number>;
+	values(): ArrayIterator<T>;
+	entries(): ArrayIterator<[number, T]>;
+	[Symbol.iterator](): ArrayIterator<T>;
+}
+interface PackedArrayConstructor {
+	new<T extends NativeNumeric>(length?: number): PackedArray<T>;
+	new<T extends NativeNumeric>(source: ArrayLike<T>): PackedArray<T>;
+	new<T extends NativeNumeric>(buffer: ArrayBuffer, byteOffset?: number, length?: number): PackedArray<T>;
+}
+declare const PackedArray: PackedArrayConstructor;
