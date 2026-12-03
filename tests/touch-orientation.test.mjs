@@ -34,7 +34,7 @@ test('touch SDK preserves individual false overrides until board defaults are re
 		},
 	});
 	assert.deepEqual(explicit, { driver: 'ft6336g', orientation: { swapXY: true },
-		connection: { kind: 'i2c', bus: 2, address: 0x38, reset: 18, interrupt: 17 } });
+		connection: { kind: 'i2c', bus: 2, address: undefined, reset: 18, interrupt: 17 } });
 });
 
 test('touch orientation defaults merge per flag only for implicit onboard wiring', () => {

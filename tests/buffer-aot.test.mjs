@@ -166,7 +166,7 @@ test('LLVM buffers match Node copy/view, coercion, endian and encoding semantics
 	try {
 		const input = join(directory, 'buffers.uvm');
 		const binary = compileSource(source, { fileName: join(directory, 'main.ts') });
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMB');
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 		await writeFile(input, binary);
 		for (const opt of ['0', '2']) {
 			const ir = join(directory, `buffers-${opt}.ll`);

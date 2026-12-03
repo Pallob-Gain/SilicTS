@@ -22,6 +22,7 @@ function help() {
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
+  node tools/silicts.mjs add driver PATH_TO_DRIVER_DIRECTORY
   node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
@@ -58,7 +59,9 @@ UART applications default to native OS serial: a PTY on Linux, or a setup-requir
 Windows needs an installed virtual COM pair; choose an existing pair in the Serial inspector.
 Bare COM11 remains an explicit legacy mapping with an unknown monitor-side port.
 TCP is opt-in with --serial UART1=tcp:9001 (tcp:0 selects an available local network port).
-build/firmware --target chooses the board profile; bind --target declares native-library availability.
+build --target accepts a board ID or JSON file path; firmware uses the frozen package configuration.
+add driver installs a local native driver package with its source identity; drivers are selected at build time.
+bind --target declares native-library availability.
 --hardware/--display are graphical preview options.
 --asset-cache-mib bounds decoded image pixels retained by the native GUI (default 4 MiB).
 The simulator also provides hardware, display preset, custom size, and Rotate controls.
@@ -301,6 +304,13 @@ async function main() {
 		return buildFirmware(parseFirmware(options.args));
 	}
 	if (["add", "bind"].includes(options.command)) {
+		if (options.command === "add" && options.args[0] === "driver") {
+			if (options.args.length !== 2) throw new Error('Usage: silicts add driver PATH_TO_DRIVER_DIRECTORY');
+			const { installDriverPackage } = await import('../hardware/drivers.mjs');
+			const installed = await installDriverPackage(options.args[1], { project: process.cwd() });
+			console.log(`Installed native driver: ${installed.id ?? options.args[1]}`);
+			return;
+		}
 		const { libraryCommand } = await import("./libraries.mjs");
 		return libraryCommand([options.command, ...options.args], process.cwd());
 	}

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
 import { nativeSimulatorStub } from './native_simulator_stub.mjs';
 
@@ -41,19 +42,19 @@ function cli(file, args = []) {
 	});
 }
 
-test('UART packages use UVM3 while applications without UART retain UVM1 and UVM2', () => {
+test('UART bootstrap packages include board policy while legacy direct TSX remains UVM1', () => {
 	const binary = compile(prelude);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM3');
-	assert.equal(binary.readUInt16LE(4), 3);
-	assert.equal(binary.readUInt16LE(6), 3);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.readUInt16LE(6), 26);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const { status, stderr, replies } = execute(binary);
 	assert.equal(status, 0, stderr);
-	assert.deepEqual(replies[0].application.uarts, [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: null }]);
+	assert.deepEqual(replies[0].application.uarts, [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: null, onData: null }]);
 	assert.deepEqual(replies[0].serial, [{ id: 0, port: 1, rxPending: 0 }]);
-	const v2 = compile('console.log("without UART");');
-	assert.equal(v2.toString('ascii', 0, 4), 'UVM2');
-	assert.equal(Object.hasOwn(execute(v2).replies[0].application, 'uarts'), false);
+	const withoutUart = compile('console.log("without UART");');
+	assert.equal(withoutUart.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(Object.hasOwn(execute(withoutUart).replies[0].application, 'uarts'), false);
 	const v1 = compileSource(`import {View} from '@uvm/ui'; export function App(){return <View/>;}`, { fileName: 'app.tsx' });
 	assert.equal(v1.toString('ascii', 0, 4), 'UVM1');
 	assert.equal(execute(v1).status, 0);
@@ -124,7 +125,7 @@ test('callbacks resolve later handles and route serial bytes by controller rathe
 	const { status, stderr, replies } = execute(binary, ['serial 2 00ff804142', 'serial 0 1122']);
 	assert.equal(status, 0, stderr);
 	assert.deepEqual(replies[0].logs, ['null']);
-	assert.deepEqual(replies[0].application.uarts[0], { port: 2, pins: { tx: 17, rx: 18 }, baudRate: 9600, dataBits: 7, parity: 'even', stopBits: 2, onReadable: 1 });
+	assert.deepEqual(replies[0].application.uarts[0], { port: 2, pins: { tx: 17, rx: 18 }, baudRate: 9600, dataBits: 7, parity: 'even', stopBits: 2, onReadable: 1, onData: null });
 	assert.equal(sent(replies[1], 0), '00ff804142');
 	assert.equal(replies[1].serial[0].rxPending, 0);
 	assert.equal(replies[2].serial[1].rxPending, 2);
@@ -172,11 +173,14 @@ test('UART I/O cannot appear in a reactive binding', () => {
 
 test('runtime rejects invalid UART callback references from otherwise checksummed compiler output', () => {
 	const binary = compile(`${prelude} serial.onReadable(()=>{serial.write('echo');});`);
-	binary.writeUInt16LE(65534, binary.length - 2);
+	const uarts = packageSections(binary).uarts;
+	assert.equal(binary.readUInt16LE(uarts), 1);
+	assert.equal(binary.readUInt16LE(uarts + 2 + 12), 1, 'Mutate the declared onReadable function, not UART framing');
+	binary.writeUInt16LE(65534, uarts + 2 + 12);
 	binary.writeUInt32LE(crc32(binary.subarray(16)), 12);
 	const { status, stderr, replies } = execute(binary);
 	assert.equal(status, 1);
-	assert.match(stderr, /callback|function|handler/i);
+	assert.match(stderr, /invalid UART controller or serial configuration/i);
 	assert.deepEqual(replies, []);
 });
 

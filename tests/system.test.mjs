@@ -41,7 +41,8 @@ test('normal execution completes one million iterations without an explicit budg
 
 test('unused system imports stay inert and unreachable watchdog start never arms a timer', () => {
 	const unused = compile(`${system}console.log('unused');`);
-	assert.equal(unused.toString('ascii', 0, 4), 'UVM2');
+	assert.equal(unused.toString('ascii', 0, 4), 'UVMQ');
+	assert.deepEqual(execute(unused, [], ['--inspect']).replies[0].nativeImports, []);
 	healthy(execute(unused));
 	const result = execute(compile(`${system}
 		if(false){watchdog.start({timeoutMs:1});}

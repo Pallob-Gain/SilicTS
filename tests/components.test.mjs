@@ -42,7 +42,7 @@ test('imported components forward shared state and static scalar props without w
 			export function Readout(props:{count:State<number>}){return <ValueText count={props.count}/>;}`,
 		'value.tsx': `import {Text,type State} from '@uvm/ui';export function ValueText(props:{count:State<number>}){return <Text>{props.count.value}</Text>;}`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const initial = run(binary)[0];
 	assert.deepEqual(initial.widgets.map(widget => widget.kind), ['View', 'View', 'Button', 'Text', 'Text']);
 	assert.equal(JSON.parse(initial.widgets[1].style).width, 120);

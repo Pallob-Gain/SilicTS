@@ -24,7 +24,7 @@ import { BindingRegistry } from './bindings.mjs';
 import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { compilerLibraries } from './libraries.mjs';
-import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
+import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, PURE_CLASSES, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 
 const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
@@ -607,9 +607,13 @@ class BootstrapCompiler extends Compiler {
 			fn.finish();
 		}
 		this.validateCallEffects();
+		// UVM26 metadata must not turn formerly synchronous startup into a Promise.
+		// Async flags were only serialized once language features required UVM10.
+		if (this.minimumVersion < 10) startup.async = false;
 		if(this.minimumVersion>=13) for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
-			this.application = validateHardwareConfig({ target: this.target, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
+			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
+			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		return encodePackage(this);
 	}
@@ -1055,7 +1059,7 @@ class BootstrapCompiler extends Compiler {
 			this.fail(node, `${binding.member} requires no arguments, optional calls, or type arguments`);
 		const { resource } = this.staticReceiver(expression, binding);
 		let application;
-		try { application = validateHardwareConfig({ target: this.target, ...this.sdk.records }); }
+		try { application = validateHardwareConfig({ target: this.profile, ...this.sdk.records }); }
 		catch (error) { this.fail(node, error.message); }
 		const collection = application[binding.configuration.collection];
 		const record = Array.isArray(collection) ? collection[resource.index] : collection;

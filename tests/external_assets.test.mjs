@@ -11,6 +11,7 @@ import { compileSource, compileFile, compileSourceArtifact, compileFileArtifact 
 import { ImageAssets } from '../compiler/assets.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { validateSourceMap } from '../tools/aot-debug.mjs';
+import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -42,7 +43,7 @@ function deploy(file) {
 	return packageFile;
 }
 
-test('artifact APIs retain embedded bytes and emit deterministic UVM17 GUI sidecars without writing', () => {
+test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars without writing', () => {
 	const { dir, file } = fixture(), before = readdirSync(dir).sort();
 	const embedded = compileFile(file);
 	assert.deepEqual(compileFile(file, { assets: 'embedded' }), embedded);
@@ -51,11 +52,11 @@ test('artifact APIs retain embedded bytes and emit deterministic UVM17 GUI sidec
 	assert.deepEqual(embeddedArtifact.assets, []);
 	validateSourceMap(embeddedArtifact.sourceMap, embedded);
 	assert.deepEqual(compileFileArtifact(file), embeddedArtifact);
-	assert.equal(embedded.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(embedded.toString('ascii', 0, 4), 'UVMQ');
 	const artifact = compileFileArtifact(file, { assets: 'external' });
 	validateSourceMap(artifact.sourceMap, artifact.binary);
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMH');
-	assert.equal(artifact.binary.readUInt16LE(4), 17); assert.equal(artifact.binary.readUInt16LE(6), 17);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(artifact.binary.readUInt16LE(4), 26); assert.equal(artifact.binary.readUInt16LE(6), 26);
 	assert.equal(artifact.assets.length, 1);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
 	const path = `assets/${createHash('sha256').update(dimensions).update(pixels).digest('hex')}.rgba8`;
@@ -69,14 +70,15 @@ test('artifact APIs retain embedded bytes and emit deterministic UVM17 GUI sidec
 	assert.equal(artifact.binary.readUInt32LE(location - 4), path.length);
 	assert.equal(artifact.binary.readUInt32LE(location + path.length), crc32(pixels));
 	// Empty raw-resource table, absent touch, and explicit upright RGB orientation.
-	assert.deepEqual(artifact.binary.subarray(-10), Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+	const sections = packageSections(artifact.binary);
+	assert.deepEqual(artifact.binary.subarray(sections.resources, sections.displayOrientation + 7), Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
 	assert.deepEqual(compileSourceArtifact(readFileSync(file, 'utf8'), { fileName: file, assets: 'external' }), artifact);
 	assert.deepEqual(readdirSync(dir).sort(), before);
 	assert.throws(() => compileFile(file, { assets: 'external' }), /compileSourceArtifact or compileFileArtifact/);
 	assert.throws(() => compileSource('', { assets: 'other' }), /embedded or external/);
 	assert.throws(() => compileSourceArtifact('', { assets: null }), /embedded or external/);
 	const unused = compileSourceArtifact(`import unused from './missing.png';console.log('No images');`, { fileName: join(dir, 'main.ts'), assets: 'external' });
-	assert.equal(unused.binary.toString('ascii', 0, 4), 'UVM2'); assert.deepEqual(unused.assets, []);
+	assert.equal(unused.binary.toString('ascii', 0, 4), 'UVMQ'); assert.deepEqual(unused.assets, []);
 });
 
 test('external asset identity includes dimensions and deduplicates pixels independently of source names', () => {
@@ -121,7 +123,7 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMH');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMQ');
 	validateSourceMap(JSON.parse(readFileSync(`${packageFile}.map.json`, 'utf8')), readFileSync(packageFile));
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });

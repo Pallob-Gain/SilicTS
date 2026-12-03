@@ -1,5 +1,6 @@
 // SilicTS board-derived GUI defaults. Project license not yet selected.
 // Normalize declarations only; capability and ownership checks follow in catalog.
+import { resolveDriver } from './drivers.mjs';
 function defaultBus(buses, defaults, label) {
 	let index = buses.findIndex(bus => bus.kind === defaults.kind && bus.port === defaults.port);
 	if (index < 0) { index = buses.length; buses.push(structuredClone(defaults)); }
@@ -11,13 +12,13 @@ function defaultBus(buses, defaults, label) {
 	return index;
 }
 
-export function resolveGuiDefaults(board, buses, display, touch) {
+export function resolveGuiDefaults(board, buses, display, touch, lookup = resolveDriver) {
 	if (display) {
 		display.driver ??= board.defaultDisplay?.driver;
 		if (!display.driver) throw new Error(`Target ${board.id} has no default display driver; specify driver and connection`);
 		if (!display.connection && board.chip !== 'desktop') {
 			const defaults = board.defaultDisplay;
-			if (!defaults?.bus || defaults.driver !== display.driver)
+			if (!defaults?.bus || lookup('display', defaults.driver).id !== lookup('display', display.driver).id)
 				throw new Error(`Display ${display.driver} requires an explicit connection for ${board.id}`);
 			display.connection = { ...defaults.connection, bus: defaultBus(buses, defaults.bus, 'display') };
 		}
@@ -44,12 +45,13 @@ export function resolveGuiDefaults(board, buses, display, touch) {
 			touch = null;
 		} else {
 			touch.driver = driver;
-			if (driver === 'ft6336g' && !touch.connection) {
+			const manifest = lookup('touch', driver);
+			if (manifest.transport === 'i2c' && !touch.connection) {
 				if (defaults?.driver !== driver) throw new Error(`Touch ${driver} requires an explicit connection for ${board.id}`);
-				const bus = defaultBus(buses, { kind: 'i2c', port: defaults.port,
-					pins: { sda: defaults.sda, scl: defaults.scl }, frequencyHz: 400000 }, 'touch');
-				touch.connection = { kind: 'i2c', bus, address: defaults.address,
-					reset: defaults.reset ?? null, interrupt: defaults.interrupt ?? null };
+				const bus = defaultBus(buses, defaults.bus ?? { kind: 'i2c', port: defaults.port,
+					pins: { sda: defaults.sda, scl: defaults.scl }, frequencyHz: manifest.maxFrequencyHz }, 'touch');
+				touch.connection = { kind: 'i2c', ...(defaults.connection ?? { address: defaults.address ?? manifest.defaults?.address,
+					reset: defaults.reset ?? null, interrupt: defaults.interrupt ?? null }), bus };
 			}
 		}
 	}
@@ -84,26 +86,28 @@ export function resolveDisplayDefaults(display, defaults, target) {
 }
 
 /** Calibration is in native portrait axes; application dimensions are logical. */
-export function resolveDisplayOrientation(display, calibration = {}) {
+export function resolveDisplayOrientation(display, calibration = {}, manifest = resolveDriver('display', display.driver)) {
 	// Older package descriptions have no rotation field and retain their ABI.
 	if (!Object.hasOwn(display, 'rotation')) return {};
-	const fallback = ['ili9341', 'st7789'].includes(display.driver) && display.width > display.height ? 90 : 0;
+	const geometry = manifest.geometry;
+	const fallback = geometry && geometry.nativeHeight > geometry.nativeWidth && display.width > display.height && geometry.rotations.includes(90) ? 90 : 0;
 	const rotation = display.rotation !== undefined ? display.rotation :
 		calibration.rotation !== undefined ? calibration.rotation : fallback;
 	if (![0, 90, 180, 270].includes(rotation)) throw new Error('Display rotation must be 0, 90, 180, or 270 degrees');
 	const rotated = rotation === 90 || rotation === 270;
 	const nativeWidth = rotated ? display.height : display.width;
 	const nativeHeight = rotated ? display.width : display.height;
-	if (display.driver === 'ili9341' && (nativeWidth !== 240 || nativeHeight !== 320))
-		throw new Error('ILI9341 logical dimensions must be 240x320 at rotation 0/180 or 320x240 at rotation 90/270');
-	if (display.driver === 'st7789' && (nativeWidth > 240 || nativeHeight > 320))
-		throw new Error('ST7789 logical dimensions exceed the rotated 240x320 panel');
-	if (display.driver === 'ssd1306' && rotated)
-		throw new Error('SSD1306 currently supports only rotation 0 or 180');
+	if (geometry) {
+		if (!geometry.rotations.includes(rotation)) throw new Error(`${manifest.id.toUpperCase()} does not support rotation ${rotation}`);
+		if (nativeWidth > geometry.nativeWidth || nativeHeight > geometry.nativeHeight ||
+			(geometry.sizes?.length && !geometry.sizes.some(([width, height]) => width === nativeWidth && height === nativeHeight)) ||
+			(geometry.exact && (nativeWidth !== geometry.nativeWidth || nativeHeight !== geometry.nativeHeight)))
+			throw new Error(`${manifest.id.toUpperCase()} logical dimensions must fit the rotated ${geometry.nativeWidth}x${geometry.nativeHeight} panel`);
+	}
 	const result = { rotation,
 		mirrorX: display.mirrorX ?? calibration.mirrorX ?? false,
 		mirrorY: display.mirrorY ?? calibration.mirrorY ?? false,
-		colorOrder: display.colorOrder ?? calibration.colorOrder ?? (display.driver === 'ili9341' ? 'bgr' : 'rgb'),
+		colorOrder: display.colorOrder ?? calibration.colorOrder ?? manifest.defaults?.colorOrder ?? 'rgb',
 		invertColor: display.invertColor ?? calibration.invertColor ?? false };
 	if (['mirrorX', 'mirrorY', 'invertColor'].some(key => typeof result[key] !== 'boolean'))
 		throw new Error('Display mirroring and inversion must be boolean');

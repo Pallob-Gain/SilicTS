@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { resolve, join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
+import { nativeDriver, selectedDriverHeader } from '../hardware/drivers.mjs';
+const selectedHeader = id => selectedDriverHeader(nativeDriver('display', id), { defaultDisplay: { driver: id, bus: { kind:'spi', port:2, pins:{sck:12,mosi:11,miso:13} }, connection:{cs:10,dc:46,reset:null} } }).replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -566,7 +568,7 @@ static int esp_lcd_panel_draw_bitmap(void *p,int x1,int y1,int x2,int y2,const v
 }
 `;
 test('display setup propagates calibrated orientation and releases failed panel resources', options, () => {
-	check('display-lifecycle-', 'uvm_platform.c', '#define UVM_DISPLAY_ILI9341\n' + displayStubs, String.raw`
+	check('display-lifecycle-', 'uvm_platform.c', '#define UVM_DISPLAY_ILI9341\n' + selectedHeader('ili9341') + displayStubs, String.raw`
 static void clean(void) {
     assert(!panel&&!panel_io&&!transfer_done&&!transfer_pixels&&!transfer_capacity);
     assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel&&!panel_backlight);
@@ -607,7 +609,7 @@ int main(void) {
 
 for (const [driver, name] of [[0, 'ST7789'], [1, 'ILI9341']]) {
 	test(`${name}-only firmware rejects uncompiled drivers without allocating or changing the live display`, options, () => {
-		check('display-selection-', 'uvm_platform.c', `#define UVM_DISPLAY_${name}\n#define SELECTED_DRIVER ${driver}\n` + displayStubs, String.raw`
+		check('display-selection-', 'uvm_platform.c', `#define UVM_DISPLAY_${name}\n#define SELECTED_DRIVER ${driver}\n` + selectedHeader(name.toLowerCase()) + displayStubs, String.raw`
 static int open_driver(unsigned driver) {
     return uvm_display_open(driver,2,320,240,12,11,13,10,46,-1,20000000,0,90,0,0,0);
 }

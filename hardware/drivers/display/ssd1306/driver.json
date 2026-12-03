@@ -1,0 +1,31 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "ssd1306",
+	"kind": "display",
+	"transport": "i2c",
+	"geometry": {
+		"nativeWidth": 128,
+		"nativeHeight": 64,
+		"exact": false,
+		"rotations": [
+			0,
+			180
+		],
+		"sizes": [
+			[
+				128,
+				32
+			],
+			[
+				128,
+				64
+			]
+		]
+	},
+	"maxFrequencyHz": 1000000,
+	"defaults": {
+		"colorOrder": "rgb"
+	},
+	"platforms": {}
+}

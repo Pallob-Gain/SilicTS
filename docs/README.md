@@ -26,6 +26,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Display and touch setup](display-touch-guide.md) | Display rotation, attached touch, board defaults, explicit FT6336G wiring, and package/source compatibility |
+| [Board references and native drivers](board-and-driver-guide.md) | Custom JSON boards, independently packaged drivers, frozen configuration, and native build selection |
+| [Board/driver device validation](board-driver-validation.md) | Hosyond transfer benchmarks, external-package proof, artifact sizes, and unused-feature checks |
 | [Native widgets](widgets-guide.md) | Reusable native controls, keyboard, tabs, scrolling, charts, bounded events, and the TSX Widgets demo |
 | [UVM19 package and protocol](spec/package-v19.md) | Native widget descriptors, typed input events, controlled values, enabled controls, and chart construction purity |
 | [UVM20 touch calibration](spec/package-v20.md) | Independent touch axis swapping and mirroring, board defaults, and compatible package validation |

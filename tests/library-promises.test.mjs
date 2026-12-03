@@ -17,7 +17,7 @@ async function compare(source){
 	const js=ts.transpileModule(full,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(full,{fileName:join(temporary,'main.ts')});assert.equal(binary.toString('ascii',0,4),'UVMD');
+	const binary=compileSource(full,{fileName:join(temporary,'main.ts')});assert.equal(binary.toString('ascii',0,4),'UVMQ');
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',complete=false;

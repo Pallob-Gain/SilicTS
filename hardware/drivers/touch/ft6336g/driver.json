@@ -1,0 +1,49 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "ft6336g",
+	"kind": "touch",
+	"transport": "i2c",
+	"geometry": {
+		"nativeWidth": 240,
+		"nativeHeight": 320,
+		"exact": true,
+		"rotations": [
+			0,
+			90,
+			180,
+			270
+		]
+	},
+	"maxFrequencyHz": 400000,
+	"defaults": {
+		"address": 56
+	},
+	"platforms": {
+		"esp32s3": {
+			"interface": "i2c-touch-v1",
+			"sources": [
+				"../../../../platforms/esp32s3/main/uvm_touch_ft6336.c"
+			],
+			"files": [
+				"../../../../platforms/esp32s3/main/uvm_touch_ft6336.h",
+				"../../../../platforms/esp32s3/main/uvm_display_orientation.h",
+				"../../../../platforms/esp32s3/main/uvm_i2c.h"
+			],
+			"includeDirectories": [
+				"../../../../platforms/esp32s3/main"
+			],
+			"requires": [],
+			"defines": [
+				"UVM_TOUCH_FT6336G"
+			],
+			"symbols": [
+				"uvm_touch_open",
+				"uvm_touch_poll",
+				"uvm_touch_close"
+			],
+			"profiling": true
+		}
+	},
+	"address": 56
+}

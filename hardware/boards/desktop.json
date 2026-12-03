@@ -1,15 +1,25 @@
-// uVM hardware description. A project license has not yet been selected.
-import type { BoardDefinition } from '@uvm/hardware/definitions';
-
-export default {
+{
+	"format": "silicts-board-v1",
 	"id": "desktop",
 	"name": "Desktop simulated hardware",
 	"chip": "desktop",
 	"module": "simulated",
 	"revision": "1",
-	"drives": { "flash": { "type": "directory", "filesystem": "host" } },
-	"defaultDisplay": { "driver": "virtual", "width": 320, "height": 240, "rotation": 0 },
-	"defaultTouch": { "driver": "virtual" },
+	"drives": {
+		"flash": {
+			"type": "directory",
+			"filesystem": "host"
+		}
+	},
+	"defaultDisplay": {
+		"driver": "virtual",
+		"width": 320,
+		"height": 240,
+		"rotation": 0
+	},
+	"defaultTouch": {
+		"driver": "virtual"
+	},
 	"exposedPins": [
 		0,
 		1,
@@ -143,5 +153,4 @@ export default {
 		"GPIO62": 62,
 		"GPIO63": 63
 	}
-} satisfies BoardDefinition;
-
+}

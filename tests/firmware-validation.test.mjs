@@ -111,7 +111,7 @@ test('firmware validates complete native pin ownership and display configuration
 	assert.throws(()=>validateFirmwareHardware({application:application()},{claimedControllers:[{kind:'spi',port:0}]}),/controller.*unavailable/);
 	for(const pin of [0,19,20,35,49,-1,1.5])assert.throws(()=>validateFirmwareHardware({application:application()},{claimedPins:[pin]}),/unavailable or reserved/);
 	const oversized=display();oversized.display.width=321;assert.throws(()=>validateFirmwareHardware({application:oversized}),/ST7789/);
-	const fast=display();fast.display.connection.frequencyHz=80000000;assert.throws(()=>validateFirmwareHardware({application:fast}),/40 MHz/);
+	const fast=display();fast.display.connection.frequencyHz=80000000;assert.throws(()=>validateFirmwareHardware({application:fast}),/Display SPI frequency exceeds the selected native driver limit/);
 	assert.throws(()=>validateFirmwareHardware({application:{...application(),target:'desktop'}}),/Unsupported firmware target/);
 	assert.throws(()=>validateFirmwareHardware({application:{...application(),revision:'2'}}),/revision/);
 });

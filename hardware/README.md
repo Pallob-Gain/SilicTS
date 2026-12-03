@@ -4,7 +4,7 @@ Status: static target validation, desktop simulation, and experimental ESP32-S3 
 
 For the complete entry-to-package workflow, see the [application guide](../docs/application-guide.md). This document describes the hardware configuration accepted by that workflow.
 
-Chip and board descriptions are literal TypeScript data checked by the SDK types. The compiler parses their syntax; it never executes these files. `catalog.mjs` resolves registered profiles and validates application resource declarations. The Rust package verifier independently validates the supported profile identities, wiring, and driver contracts before startup.
+Chip and board descriptions are versioned JSON data. The compiler discovers definitions by ID or accepts a local board path; there is no source-code-maintained list of board names. Legacy explicitly selected literal TypeScript descriptions remain readable as data and are never executed. The build freezes only required capability and driver metadata into UVM26, and Rust independently validates resource bounds and wiring before startup. Follow the [board and driver guide](../docs/board-and-driver-guide.md) to add your own board or native driver package.
 
 ## Custom reference target
 
@@ -47,7 +47,7 @@ The profile exposes the module's GPIO set and reserves GPIO35-37 for octal PSRAM
 
 The `hosyond-esp32s3-2.8cap` profile describes the user-specified Hosyond ES3C28P N16R8 board (16 MiB flash and 8 MiB octal PSRAM). Its onboard ILI9341V LCD uses SPI2 SCK12/MOSI11/MISO13/CS10/DC46; GPIO45 drives its active-high backlight. LCD reset shares CHIP_PU and uses software reset. The FT6336G uses I2C0 SDA16/SCL15, reset18, interrupt17, address0x38. The [display/touch example](../examples/hosyond-display/README.md) documents setup, limits, and physical checks.
 
-Selecting its onboard display reserves the backlight. Select touch separately with `createTouch({})`, attach that handle in `createDisplay({ width, height, rotation, touch })`, and call `render(App, { display })`; touch claims its I2C bus and control pins. The display maps touch into its logical viewport for all four rotations. Omit the display's touch option or attach `createTouch({ driver: 'none' })` for a display-only application. Older packages retain their original orientation and implicit onboard touch behavior. Touch is a single-contact click interface, polled by the runtime owner; PWM brightness, drag, gestures, and multi-touch remain unimplemented. The original user wiring comment remains in the board file. No SD/audio driver support is implied by pin aliases.
+Selecting its onboard display reserves the backlight. Select touch separately with `createTouch({})`, attach that handle in `createDisplay({ width, height, rotation, touch })`, and call `render(App, { display })`; touch claims its I2C bus and control pins. The display maps touch into its logical viewport for all four rotations. Omit the display's touch option or attach `createTouch({ driver: 'none' })` for a display-only application. Older packages retain their original orientation and implicit onboard touch behavior. Touch is single-contact input, including button, slider, and native LVGL scroll interaction. PWM brightness is available; multi-touch remains unsupported. The user-supplied hardware provenance is preserved below. Pin aliases alone do not enable peripheral drivers.
 
 Physical sensor calibration belongs to `defaultTouch.orientation`, independently
 of `defaultDisplay.orientation`. The optional Boolean flags are `swapXY`,
@@ -186,6 +186,24 @@ for complete API examples, connection setup, and lifecycle limits.
 
 UVM2 stores a target ID/revision, chip ID, normalized resource configuration, optional display, and startup function. UVM3 adds UART descriptors and readable callback references; UVM4 adds application exceptions and error logs while preserving that hardware data. Older encodings remain supported. A caught explicit throw can let application code continue, but fatal VM/native-operation traps still release active resources and require reset; see [error handling](../docs/error-handling.md). Firmware must implement the required native capabilities; choosing a driver in an application does not install native code. The current desktop host models resource state, transports UART bytes, and renders widgets without reproducing electrical behavior, panel timing, or MCU memory use.
 
-Changing aliases/default wiring within a supported profile changes the package's explicit pin assignments. Adding a new chip/profile or changing reserved-pin policy currently requires updating the compiler catalog and Rust verifier together and extending cross-language tests. Future platform hosts should supply their own versioned capability catalogs; there is no arbitrary custom-target plugin loader yet.
+Changing aliases/default wiring changes the next package's explicit pin assignments. A new board using a supported platform requires a new JSON definition, not compiler or Rust board-name changes. Native display and touch implementations are selected through driver packages during the build. A new chip architecture still requires its platform/toolchain implementation. UVM26 retains frozen pin capabilities, controller limits, selected drivers, and a policy hash; firmware generation uses that snapshot rather than reloading an edited board source. Older packages retain their original profile validation.
 
-The editable reference definition is [boards/uvm-esp32s3-reference.ts](boards/uvm-esp32s3-reference.ts), with chip capabilities in [chips/esp32s3.ts](chips/esp32s3.ts). Profile registration and compiler validation live in [catalog.mjs](catalog.mjs); the host enforces its supported targets in [runtime/src/hardware.rs](../runtime/src/hardware.rs). After changing shared target rules, run `npm test` (including Cargo tests) and the applicable simulator checks described in the [project README](../readme.md#tests).
+The editable reference definition is [boards/uvm-esp32s3-reference.json](boards/uvm-esp32s3-reference.json), with chip capabilities in [chips/esp32s3.json](chips/esp32s3.json). Discovery and data validation live in [board-packages.mjs](board-packages.mjs), resource ownership in [catalog.mjs](catalog.mjs), and the independent consumer in [runtime/src/board_policy.rs](../runtime/src/board_policy.rs). After changing shared target rules, run `npm test` (including Cargo tests) and the applicable simulator checks described in the [project README](../readme.md#tests).
+
+## Hosyond source specification provenance
+
+The original TypeScript definition contained user-supplied specifications and a statement that its wiring had been checked against the manufacturer's circuit schematic. Migration to [JSON](boards/hosyond-esp32s3-2.8cap.json) preserves that wiring; this provenance note is not an additional independent schematic verification.
+
+The supplied specification identifies model ES3C28P, ESP32-S3 N16R8, dual-core Xtensa LX7 at 240 MHz, 16 MB flash, 8 MB octal PSRAM, and 512 KB internal SRAM. The 2.8-inch IPS TFT has native 240×320 geometry, ILI9341V control over four-wire SPI, and RGB565/RGB666 support. The FT6336G sensor supports up to two hardware contacts; the current SilicTS adapter uses one. Native USB, an ES8311 audio codec, FM8002E amplifier, MEMS microphone, four-bit SDIO storage, and 3.7 V battery/charging connections are listed in the supplied hardware notes. Listing hardware does not select those features into firmware.
+
+| Peripheral | Supplied wiring |
+| --- | --- |
+| LCD | CS10, SCK12, MOSI11, MISO13, DC46, reset shared with CHIP_PU, active-high PWM backlight45 |
+| Touch | SDA16, SCL15, reset18, interrupt17, address0x38 |
+| MicroSD | CLK38, CMD40, D0-39, D1-41, D2-48, D3-47 |
+| Native USB | D−19, D+20 |
+| UART0 | TX43, RX44 |
+| Auxiliary | WS2812 data42, battery ADC9, active-low audio enable1, BOOT0 |
+| Expansion | GPIO2, GPIO3, GPIO14, GPIO21 |
+
+The display's native mirrorX/RGB/inversion calibration and independent identity touch calibration are retained in the JSON definition. No project license has been selected for these SilicTS descriptions.

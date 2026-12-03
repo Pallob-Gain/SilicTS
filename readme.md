@@ -26,14 +26,18 @@ Reusable source libraries now support objects/arrays, generic functions, importe
 
 SilicTS is the platform name. **uVM** remains the name of the intermediate bytecode format and its interpreter, and compiled packages keep the **`.uvm`** extension.
 
+Custom boards use JSON references and native drivers are selected during the build. See the [board and driver guide](docs/board-and-driver-guide.md) to create a board, install a driver, and build firmware without adding board-specific compiler code. The firmware retains static native transfers and includes only application-selected drivers.
+
 ```mermaid
 flowchart TD
 	Source["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
+	Board["Selected board JSON + driver packages"] --> Compiler
 	Compiler --> Package["app.uvm"]
 	Package --> Interpreter["uVM interpreter"]
 	Interpreter --> Simulator["Desktop simulator"]
 	Package --> AOT["LLVM AOT compiler"]
 	AOT --> Native["Native executable / firmware"]
+	Drivers["Selected native driver implementations"] --> Native
 ```
 
 Both execution paths validate the `.uvm` package before use. The simulator executes its bytecode; the AOT path translates it through LLVM IR into machine code linked with runtime and platform support. The interpreter also supports headless execution and optional interpreter-based firmware.
@@ -316,7 +320,7 @@ node tools/silicts.mjs run out/smart-hub.uvm --asset-cache-mib 4
 
 The cache defaults to 4 MiB of RGBA pixels; the Runtime inspector shows occupancy. Hidden unused images can be evicted, and an oversized visible working set reports an error. This budget excludes LVGL draw buffers, fonts, widget storage, and GTK/compositor overhead. Image sources/styles remain static; application-imported fonts, audio, SVG, JPEG, animation, and general application file APIs remain future work. See the [assets guide](docs/assets-guide.md) for storage limits, relocation, and fit modes.
 
-The custom reference profile is example hardware, not a claim about a purchased board. Its pin aliases and default wiring are in [hardware/boards/uvm-esp32s3-reference.ts](hardware/boards/uvm-esp32s3-reference.ts); see [hardware configuration](hardware/README.md) for SPI, I2C, GPIO capabilities, and validation rules. Select targets during `build`; the simulator cannot rebind an existing package to another target.
+The custom reference profile is example hardware, not a claim about a purchased board. Its pin aliases and default wiring are in [hardware/boards/uvm-esp32s3-reference.json](hardware/boards/uvm-esp32s3-reference.json); see [hardware configuration](hardware/README.md) for SPI, I2C, GPIO capabilities, and validation rules. Select targets during `build`; the simulator cannot rebind an existing package to another target.
 
 The simulator loads **the compiled `.uvm` package**, independently of its source file. The native Rust host links the portable VM for instructions and callbacks, while separate host modules render widgets and transport serial bytes. This is an application simulator, not an ESP32 emulator: it cannot run ESP32 firmware `.bin`/ELF images or validate hardware timing, electrical behavior, PSRAM behavior, or physical display performance.
 
@@ -364,8 +368,9 @@ main.ts + imports + target -> TypeScript frontend -> startup instructions + reso
 | `aot/` | Verified bytecode to native LLVM control flow and shared runtime ABI |
 | `platforms/desktop/` | Archived Python/Tk host for implementation reference |
 | `sdk/` | TypeScript module entries/helpers, module-owned resource/default/callback definitions, and native bindings |
-| `hardware/chips/` | Static TypeScript chip capabilities |
+| `hardware/chips/` | Declarative JSON chip capabilities, with legacy TypeScript compatibility |
 | `hardware/boards/` | Custom target profiles, pin aliases, reservations, and default wiring |
+| `hardware/drivers/` | Native driver package manifests selected during firmware construction |
 | `tools/` | Build/run CLI |
 | `examples/counter/` | Explicit custom SPI display wiring with imported TSX UI and optional touch |
 | `examples/headless/` | Display-free GPIO and logging application |

@@ -56,7 +56,7 @@ test('ordinary imported functions and named reexports resolve aliases and scalar
 			export function empty():null{return null;}`,
 		'api.ts': `export {double as scale,words,empty} from './math';`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM9');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const result = execute(binary);
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['10 5 yes no null']);
@@ -118,7 +118,7 @@ test('SDK toggle is compiled TypeScript and an SDK source overlay changes its be
 	const source = `${hardware}const led=gpio.output({pin:7,initial:false});toggle(led);console.log(led.read());`;
 	const normal = compile(source);
 	const changed = compile(source, { [sdkPath]: altered });
-	assert.equal(normal.toString('ascii', 0, 4), 'UVM9');
+	assert.equal(normal.toString('ascii', 0, 4), 'UVMQ');
 	assert.notDeepEqual(normal, changed);
 	const before = execute(normal), after = execute(changed);
 	healthy(before); healthy(after);
@@ -328,12 +328,12 @@ test('module initialization executes once while GPIO capabilities cannot be forg
 	assert.throws(() => compile(`${hardware}const first=gpio.output({pin:7});const second=gpio.input({pin:7});toggle(first);`), /conflicts/);
 });
 
-test('older entry styles retain their package versions when no executable source helpers are called', () => {
-	assert.equal(compile('console.log("startup");').toString('ascii', 0, 4), 'UVM2');
-	assert.equal(compile(`${hardware}const pin=gpio.output({pin:7});pin.write(true);console.log(pin.read());`).toString('ascii', 0, 4), 'UVM2');
-	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), 'UVM3');
-	assert.equal(compile(`try{console.log('body');}finally{console.log('cleanup');}`).toString('ascii', 0, 4), 'UVM4');
-	assert.equal(compile(`${uart}serial.onData(buffer=>serial.write(buffer));`).toString('ascii', 0, 4), 'UVM7');
+test('bootstrap entry styles carry board policy while direct TSX retains UVM1', () => {
+	assert.equal(compile('console.log("startup");').toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`${hardware}const pin=gpio.output({pin:7});pin.write(true);console.log(pin.read());`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`try{console.log('body');}finally{console.log('cleanup');}`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`${uart}serial.onData(buffer=>serial.write(buffer));`).toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }).toString('ascii', 0, 4), 'UVM1');
 });
 

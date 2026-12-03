@@ -131,7 +131,7 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 	const binary = compileSource(`import {render} from '@uvm/ui'; import {createDisplay} from '@uvm/display';
 		import {Screen} from './screen'; const display=createDisplay({driver:'virtual',width:320,height:240});render(Screen,{display});`,
 	{ fileName: join(temporary, 'main.ts'), files: { 'screen.tsx': component } });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	for (const name of ['logo.png', 'other.png', 'same.png']) rmSync(join(temporary, name));
 	const [mounted, reply, clicked, reset, again] = execute(binary, ['assets', 'click 5', 'reset', 'assets'], { cwd: output });
 	assert.equal(mounted.faulted, false);
@@ -146,7 +146,7 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 
 test('unused PNG imports do not read missing files, bundle data or change package version', () => {
 	const binary = compileSource(`import ignored from './missing.png'; console.log('ordinary');`, { fileName: join(temporary, 'main.ts') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM2');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	assert.deepEqual(execute(binary)[0].assets, []);
 });
 
@@ -177,7 +177,7 @@ test('GUI packages retain UART callbacks and exception handlers compiled after a
 		imports: `import {uart} from '@uvm/hardware';`,
 		prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});serial.onReadable(()=>{let value=serial.read();while(value!==null){serial.write(value);value=serial.read();}});`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const replies = execute(binary, ['click 2', 'serial 1 00ff80', 'assets']);
 	assert.equal(replies[1].faulted, false);
 	assert.deepEqual(replies[1].logs, ['Error: click']); assert.deepEqual(replies[1].logLevels, ['error']);

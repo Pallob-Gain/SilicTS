@@ -50,7 +50,7 @@ test('raw public resources retain original bytes in embedded and relocated exter
 	for (const mode of ['embedded', 'external']) {
 		const folder = join(directory, mode); await mkdir(folder);
 		const artifact = compileSourceArtifact(source, { fileName: join(folder, 'main.ts'), target: 'desktop', assets: mode, publicDir });
-		assert.equal(artifact.binary.subarray(0, 4).toString(), 'UVMF');
+		assert.equal(artifact.binary.subarray(0, 4).toString(), 'UVMQ');
 		const input = join(folder, 'app.uvm'); await writeFile(input, artifact.binary);
 		if (mode === 'external') {
 			assert.equal(artifact.assets.length, 2);

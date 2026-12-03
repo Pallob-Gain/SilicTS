@@ -17,6 +17,7 @@ declare module '@uvm/hardware/definitions' {
 			kind: 'spi'; port: 2 | 3; frequencyHz: number; pins: { sck: number; mosi: number; miso: number; cs: number };
 		} };
 	export interface ChipDefinition {
+		format?: 'silicts-chip-v1';
 		id: string;
 		cpuFrequenciesMHz?: readonly number[];
 		pins: readonly { number: number; capabilities: readonly string[] }[];
@@ -26,9 +27,12 @@ declare module '@uvm/hardware/definitions' {
 		peripherals?: { adcPins: readonly number[]; ledcChannels: number; pcntUnits: number; mcpwmGroups: number; rmtTxChannels: number };
 	}
 	export interface BoardDefinition {
+		format?: 'silicts-board-v1';
 		id: string;
 		name: string;
 		chip: string;
+		/** Optional data-only chip JSON path, relative to the board file. */
+		chipDefinition?: string;
 		module: string;
 		revision: string;
 		exposedPins: readonly number[];
@@ -47,11 +51,15 @@ declare module '@uvm/hardware/definitions' {
 			backlightPin?: number;
 			/** Native portrait mounting and panel calibration, applied before user rotation. */
 			orientation?: { rotation?: 0 | 90 | 180 | 270; mirrorX?: boolean; mirrorY?: boolean; colorOrder?: 'rgb' | 'bgr'; invertColor?: boolean };
-			bus: { kind: 'spi'; port: number; pins: { sck: number; mosi: number; miso: number | null }; frequencyHz: number };
-			connection: { kind: 'spi'; cs: number; dc: number; reset: number | null; frequencyHz: number; mode: number };
+			bus: { kind: 'spi'; port: number; pins: { sck: number; mosi: number; miso: number | null }; frequencyHz: number } |
+				{ kind: 'i2c'; port: number; pins: { sda: number; scl: number }; frequencyHz: number };
+			connection: { kind: 'spi'; cs: number; dc: number; reset: number | null; frequencyHz: number; mode: number } |
+				{ kind: 'i2c'; address: number; reset?: number | null };
 		});
 		defaultTouch?: { driver: 'virtual' } | {
-			driver: 'ft6336g'; port: number; sda: number; scl: number; reset: number; interrupt: number; address: number;
+			driver: string; port?: number; sda?: number; scl?: number; reset?: number; interrupt?: number; address?: number;
+			bus?: { kind: 'i2c'; port: number; pins: { sda: number; scl: number }; frequencyHz: number };
+			connection?: { kind: 'i2c'; address?: number; reset?: number | null; interrupt?: number | null };
 			/** Sensor calibration: swap raw axes, then mirror native axes, before display rotation. */
 			orientation?: { swapXY?: boolean; mirrorX?: boolean; mirrorY?: boolean };
 		};

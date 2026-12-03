@@ -51,7 +51,7 @@ test('SDK constructor aliases and named reexports preserve existing package byte
 		'exports.ts': `export {spi as spiAlias,i2c as i2cAlias,uart as uartAlias} from '@uvm/hardware';export {createDisplay as displayAlias} from '@uvm/display';`,
 	});
 	assert.deepEqual(aliased, original);
-	assert.equal(original.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(original.toString('ascii', 0, 4), 'UVMQ');
 	const replies = execute(aliased, ['serial 1 00ff80c3a9', 'reset']);
 	assert.deepEqual(replies[0].application.buses, [
 		{ kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: null }, frequencyHz: 0 },
@@ -77,7 +77,7 @@ test('source constructor namespaces configure an I2C display and independent leg
 		'setup.ts': `import {openI2c,openUart} from '@uvm/hardware';import {createDisplay} from '@uvm/display';
 			export const setup={i2c:openI2c,uart:openUart,display:createDisplay};`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const replies = execute(binary, ['serial 2 ff']);
 	assert.deepEqual(replies[0].application.display.connection, { kind: 'i2c', bus: 0, address: 60, reset: null });
 	assert.deepEqual(replies[1].serialTx, [{ port: 2, data: 'ff' }]);
@@ -164,7 +164,7 @@ test('SDK method and callback declarations define UART dispatch without compiler
 		outgoing.onBytes(()=>{const byte=outgoing.receiveByte();if(byte!==null)incoming.send(byte);});`, {
 		fileName: join(directory, 'main.ts'), target,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM7');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const replies = execute(binary, ['serial 1 00ff80', 'serial 2 42']);
 	assert.deepEqual(replies[1].serialTx, [{ port: 2, data: '00ff80' }]);
 	assert.deepEqual(replies[1].logs, ['3']);

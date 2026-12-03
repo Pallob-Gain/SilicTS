@@ -18,8 +18,8 @@ function compile(source,target='desktop') {
 }
 for(const [name,source,logs] of [['packed arrays',packedStorage,packedStorageLogs],['exact 64-bit byte access',exactAccess,exactAccessLogs],['packed thread transfers',packedThreads,packedThreadLogs]]) {
 	test(`${name} preserve exact values and memory aliasing`,async()=>{
-		const app=compile(source);assert.equal(app.bytes.subarray(0,4).toString(),'UVMP');
-		assert.equal(app.bytes.readUInt16LE(4),25);
+		const app=compile(source);assert.equal(app.bytes.subarray(0,4).toString(),'UVMQ');
+		assert.equal(app.bytes.readUInt16LE(4),26);
 		assert.deepEqual((await execute(runtime,[app.input])).logs,logs);
 	});
 }
@@ -63,7 +63,7 @@ test('invalid dynamic packed writes, alignment and byte accesses trap',async()=>
 });
 test('ordinary typed arrays retain their existing conversion and package behavior',async()=>{
 	const app=compile(`const bytes=new Uint8Array([257,-1,1.9]);console.log(bytes.join(','));console.log('done');`);
-	assert.equal(app.bytes.subarray(0,4).toString(),'UVMB');
+	assert.equal(app.bytes.subarray(0,4).toString(),'UVMQ');
 	assert.deepEqual((await execute(runtime,[app.input])).logs,['1,255,1','done']);
 });
 

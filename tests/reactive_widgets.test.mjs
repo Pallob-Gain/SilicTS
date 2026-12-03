@@ -30,15 +30,15 @@ function execute(binary, commands = []) {
 }
 const version = bytes => bytes.toString('ascii', 0, 4);
 
-test('bootstrap GUI features select UVM17 while legacy direct TSX remains UVM1', () => {
+test('bootstrap GUI features include board policy while legacy direct TSX remains UVM1', () => {
 	for (const [children, options] of [
 		['<View visible={true}/>', {}], ['<Progress value={0}/>', {}],
 		['', { rootStyle: "{borderRadius:12,borderWidth:1,borderColor:'#123456'}" }],
 		['<Text style={{fontWeight:"bold",textAlign:"right"}}>text</Text>', {}],
-	]) assert.equal(version(compile(children, options)), 'UVMH');
-	assert.equal(version(compile('<Text>ordinary</Text>')), 'UVMH');
-	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), 'UVMH');
-	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), 'UVMH');
+	]) assert.equal(version(compile(children, options)), 'UVMQ');
+	assert.equal(version(compile('<Text>ordinary</Text>')), 'UVMQ');
+	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), 'UVMQ');
+	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), 'UVMQ');
 	assert.equal(version(compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' })), 'UVM1');
 });
 
@@ -151,7 +151,7 @@ test('UVM17 combines embedded images, visibility, Progress, errors and UART call
 		prefix: `const charge=state(10);const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});
 			serial.onReadable(()=>{let byte=serial.read();while(byte!==null){serial.write(byte);charge.value=byte%101;byte=serial.read();}});`,
 	});
-	assert.equal(version(binary), 'UVMH');
+	assert.equal(version(binary), 'UVMQ');
 	const result = execute(binary, ['click 4', 'serial 1 ff', 'assets']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies[1].logs, ['Error: notice']); assert.deepEqual(result.replies[1].logLevels, ['error']);

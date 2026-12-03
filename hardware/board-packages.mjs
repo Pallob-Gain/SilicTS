@@ -1,0 +1,171 @@
+// SilicTS data-only board/platform discovery. Project license not selected.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const origins = new WeakMap();
+const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+export const PIN_CAPABILITIES = Object.freeze(['input', 'output', 'pull-up', 'pull-down', 'open-drain', 'interrupt', 'spi', 'i2c', 'uart', 'adc']);
+
+export function freezeDescription(value) {
+	if (value && typeof value === 'object') { Object.values(value).forEach(freezeDescription); Object.freeze(value); }
+	return value;
+}
+
+/** Parse legacy literal TS as data. Never import or evaluate a board file. */
+export function readDescription(filename) {
+	const source = fs.readFileSync(filename, 'utf8');
+	if (Buffer.byteLength(source) > 131072) throw new Error(`Hardware description too large: ${filename}`);
+	const file = ts.createSourceFile(filename, source, ts.ScriptTarget.ES2022, true,
+		filename.endsWith('.json') ? ts.ScriptKind.JSON : ts.ScriptKind.TS);
+	if (file.parseDiagnostics.length) throw new Error(`Invalid hardware description: ${filename}`);
+	function literal(node, depth = 0) {
+		if (depth > 24) throw new Error('Hardware description exceeds nesting limit');
+		if (ts.isSatisfiesExpression(node) || ts.isParenthesizedExpression(node)) return literal(node.expression, depth);
+		if (ts.isStringLiteral(node)) return node.text;
+		if (ts.isNumericLiteral(node)) return Number(node.text);
+		if (node.kind === ts.SyntaxKind.NullKeyword) return null;
+		if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+		if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+		if (ts.isArrayLiteralExpression(node)) return node.elements.map(item => literal(item, depth + 1));
+		if (ts.isObjectLiteralExpression(node)) {
+			const result = Object.create(null);
+			for (const property of node.properties) {
+				if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name))) break;
+				const key = property.name.text;
+				if (Object.hasOwn(result, key)) throw new Error(`Duplicate hardware field ${key}`);
+				if (['__proto__', 'constructor', 'prototype'].includes(key)) throw new Error(`Invalid hardware field ${key}`);
+				result[key] = literal(property.initializer, depth + 1);
+			}
+			if (Object.keys(result).length === node.properties.length) return result;
+		}
+		throw new Error(`Hardware description ${filename} requires literal data`);
+	}
+	if (filename.endsWith('.json')) {
+		// JSON.parse enforces JSON syntax; the AST walk also rejects duplicate keys.
+		JSON.parse(source);
+		if (file.statements.length !== 1 || !ts.isExpressionStatement(file.statements[0])) throw new Error('Expected a JSON hardware object');
+		return literal(file.statements[0].expression);
+	}
+	let result;
+	for (const statement of file.statements) {
+		if (ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly) continue;
+		if (ts.isExportAssignment(statement) && !statement.isExportEquals && !result) result = literal(statement.expression);
+		else throw new Error(`Unsupported statement in hardware description ${filename}`);
+	}
+	if (!result) throw new Error(`Missing hardware description in ${filename}`);
+	return result;
+}
+
+function object(value, label) {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must be an object`);
+	return value;
+}
+function integer(value, min, max, label) {
+	if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${label} must be an integer from ${min} to ${max}`);
+}
+function numbers(value, min, max, limit, label) {
+	if (!Array.isArray(value) || value.length > limit || new Set(value).size !== value.length) throw new Error(`Invalid ${label}`);
+	for (const item of value) integer(item, min, max, label);
+}
+export function validateChip(chip) {
+	object(chip, 'Chip');
+	if (!identifier.test(chip.id) || (chip.format !== undefined && chip.format !== 'silicts-chip-v1')) throw new Error('Invalid chip identity or format');
+	if (!Array.isArray(chip.pins) || !chip.pins.length || chip.pins.length > 64) throw new Error('Invalid chip pins');
+	const used = new Set();
+	for (const pin of chip.pins) {
+		integer(pin.number, 0, 63, 'Chip pin');
+		if (used.has(pin.number)) throw new Error('Duplicate chip pin');
+		used.add(pin.number);
+		if (!Array.isArray(pin.capabilities) || !pin.capabilities.length || new Set(pin.capabilities).size !== pin.capabilities.length ||
+			pin.capabilities.some(capability => !PIN_CAPABILITIES.includes(capability))) throw new Error('Invalid chip pin capabilities');
+	}
+	for (const key of ['spiPorts', 'i2cPorts', 'uartPorts']) numbers(chip[key], 0, 15, 16, key);
+	if (chip.cpuFrequenciesMHz) numbers(chip.cpuFrequenciesMHz, 1, 1000, 16, 'CPU frequencies');
+	if (chip.peripherals) {
+		object(chip.peripherals, 'Chip peripherals');
+		numbers(chip.peripherals.adcPins, 0, 63, 64, 'ADC pins');
+		for (const pin of chip.peripherals.adcPins) if (!chip.pins.some(p => p.number === pin && p.capabilities.includes('adc'))) throw new Error('ADC pin lacks chip capability');
+		for (const key of ['ledcChannels', 'pcntUnits', 'mcpwmGroups', 'rmtTxChannels']) integer(chip.peripherals[key], 0, 64, key);
+	}
+	return chip;
+}
+export function validateBoard(board, chip) {
+	object(board, 'Board');
+	if (!identifier.test(board.id) || !identifier.test(board.chip) || typeof board.revision !== 'string' || board.revision.length > 128 ||
+		(board.format !== undefined && board.format !== 'silicts-board-v1')) throw new Error('Invalid board identity or format');
+	if (board.chip !== chip.id) throw new Error('Board/chip identity mismatch');
+	numbers(board.exposedPins, 0, 63, 64, 'exposed pins');
+	for (const pin of board.exposedPins) if (!chip.pins.some(p => p.number === pin)) throw new Error(`Board exposes unavailable chip GPIO${pin}`);
+	for (const [key, reason] of Object.entries(object(board.reservedPins, 'Reserved pins'))) {
+		if (!/^(0|[1-9][0-9]?)$/.test(key) || !chip.pins.some(p => p.number === Number(key)) || typeof reason !== 'string') throw new Error('Invalid reserved pin');
+	}
+	const aliases = Object.entries(object(board.pins, 'Pin aliases'));
+	if (aliases.length > 256) throw new Error('Too many board pin aliases');
+	for (const [key, pin] of aliases) if (!/^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(key) || !board.exposedPins.includes(pin)) throw new Error(`Invalid board pin alias ${key}`);
+	if (board.firmware) {
+		object(board.firmware, 'Firmware defaults');
+		integer(board.firmware.flashSizeMiB, 1, 128, 'Flash size');
+		if (board.firmware.consoleUart) {
+			const uart = board.firmware.consoleUart;
+			if (!chip.uartPorts.includes(uart.port)) throw new Error('Invalid console UART port');
+			for (const pin of [uart.tx, uart.rx]) if (!board.exposedPins.includes(pin) || Object.hasOwn(board.reservedPins, pin)) throw new Error('Console UART pin is unavailable');
+			integer(uart.baudRate, 1, 5000000, 'Console baud rate');
+			if (uart.tx === uart.rx) throw new Error('Console UART TX and RX must differ');
+		}
+	}
+	return board;
+}
+
+function directories(kind, project = process.cwd()) {
+	return [...new Set([path.join(project, '.uvm', kind), path.join(project, kind), path.join(project, 'hardware', kind), path.join(root, kind)])];
+}
+function locate(kind, name, { project = process.cwd(), baseDir = project } = {}) {
+	if (typeof name !== 'string' || !name.length) throw new Error(`Invalid ${kind} selection`);
+	if (path.isAbsolute(name) || /[\\/]/.test(name) || /\.(json|ts)$/.test(name)) {
+		const file = path.resolve(baseDir, name);
+		if (!/\.(json|ts)$/.test(file) || !fs.existsSync(file)) throw new Error(`Hardware definition not found: ${file}`);
+		return file;
+	}
+	if (!identifier.test(name)) throw new Error(`Invalid ${kind} identifier ${name}`);
+	for (const directory of directories(kind, project)) {
+		for (const relative of [`${name}.json`, `${name}/${kind === 'boards' ? 'board' : 'chip'}.json`, `${name}.ts`]) {
+			const file = path.join(directory, relative);
+			if (fs.existsSync(file)) return file;
+		}
+	}
+	throw new Error(`Unknown ${kind === 'boards' ? 'target' : 'chip'} ${name}`);
+}
+export function loadChip(name, options) {
+	const file = locate('chips', name, options), chip = validateChip(readDescription(file));
+	origins.set(chip, { file, directory: path.dirname(file) });
+	return freezeDescription(chip);
+}
+export function loadBoard(name = 'desktop', options = {}) {
+	const file = locate('boards', name, options), board = readDescription(file);
+	const chip = loadChip(board.chipDefinition ?? board.chip, { ...options, baseDir: path.dirname(file) });
+	validateBoard(board, chip);
+	origins.set(board, { file, directory: path.dirname(file), chip });
+	return freezeDescription(board);
+}
+export function boardOrigin(board) { return origins.get(board); }
+export function chipForBoard(board) { return origins.get(board)?.chip ?? loadChip(board.chip); }
+export function retainBoardChip(board, chip) { origins.set(board, { chip }); return board; }
+
+/** JSON directory discovery has no source-code-maintained list of board IDs. */
+export function descriptionCatalog(kind, project = process.cwd()) {
+	const result = Object.create(null);
+	for (const directory of directories(kind, project)) {
+		if (!fs.existsSync(directory)) continue;
+		for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const file = entry.isFile() && entry.name.endsWith('.json') ? path.join(directory, entry.name) :
+				entry.isDirectory() ? path.join(directory, entry.name, kind === 'boards' ? 'board.json' : 'chip.json') : null;
+			if (!file || !fs.existsSync(file)) continue;
+			const description = kind === 'boards' ? loadBoard(file, { project }) : loadChip(file, { project });
+			if (!Object.hasOwn(result, description.id)) result[description.id] = description;
+		}
+	}
+	return freezeDescription(result);
+}

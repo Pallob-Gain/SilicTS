@@ -25,7 +25,7 @@ before(() => { mkdirSync(output, { recursive: true }); directory = mkdtempSync(j
 after(() => { if (directory) { assert.equal(dirname(resolve(directory)), output); rmSync(directory, { recursive: true, force: true }); } });
 function compile(source) {
 	const binary = compileSource(source, { fileName: join(directory, 'main.ts'), files, target: 'desktop' });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMD');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const input = join(directory, `${sequence++}.uvm`); writeFileSync(input, binary); return input;
 }
 function execute(input, commands = [], executable = runtime, native = false) {

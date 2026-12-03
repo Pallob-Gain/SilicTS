@@ -15,16 +15,16 @@ const input = (a, b) => configureEncoder({ pins: { a, b } });
 const output = (a, b) => configureEncoderGenerator({ pins: { a, b }, frequencyHz: 1000 });
 const validate = peripherals => validateHardwareConfig({ target, peripherals }).peripherals;
 
-test('encoder resources select UVM22; unused imports and ordinary PCNT keep older formats', () => {
-	assert.equal(compile(`console.log('unused');`).readUInt16LE(4), 2);
-	assert.equal(compile(`const p=pcnt.open({pin:4});console.log(p.read());`).readUInt16LE(4), 12);
+test('encoder resources compile while unused imports add no bindings', () => {
+	assert.deepEqual(compile(`console.log('unused');`), compileSource(`console.log('unused');`, { target, fileName: join(root, 'out/encoder-sdk-main.tsx') }));
+	assert.equal(compile(`const p=pcnt.open({pin:4});console.log(p.read());`).readUInt16LE(4), 26);
 	for (const source of [
 		`const p=pcnt.openEncoder({pins:{a:4,b:5}});console.log(p.read());p.clear();`,
 		`const p=rmt.openEncoder({pins:{a:8,b:9},frequencyHz:1000});p.generate(10,1);p.start(-1);p.stop();`,
 	]) {
 		const binary = compile(source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMM');
-		assert.equal(binary.readUInt16LE(4), 22);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.readUInt16LE(4), 26);
 	}
 });
 

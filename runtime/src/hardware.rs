@@ -129,6 +129,8 @@ pub struct Hardware {
     pub peripherals: Vec<super::peripherals::Peripheral>,
     pub interrupts: Vec<super::peripherals::GpioInterrupt>,
     pub drives: Vec<DriveConfig>,
+    /// UVM26 frozen board/driver metadata, parsed only during package loading.
+    pub board_policy: Option<crate::board_policy::BoardPolicy>,
 }
 
 fn optional_pin(value: usize) -> Option<usize> {
@@ -240,6 +242,7 @@ impl Hardware {
             peripherals: Vec::new(),
             interrupts: Vec::new(),
             drives: Vec::new(),
+            board_policy: None,
         };
         if version < 16 && hardware.uses_onboard_display() {
             add_string_storage(strings, "ft6336g".len())?;
@@ -249,7 +252,9 @@ impl Hardware {
                 orientation: None,
             });
         }
-        hardware.validate(widgets, functions)?;
+        if version < 26 {
+            hardware.validate(widgets, functions)?;
+        }
         Ok(hardware)
     }
 
@@ -285,7 +290,11 @@ impl Hardware {
         Ok(())
     }
 
-    pub(super) fn read_touch_orientation(&mut self, reader: &mut Reader<'_>) -> Result<()> {
+    pub(super) fn read_touch_orientation(
+        &mut self,
+        reader: &mut Reader<'_>,
+        generic: bool,
+    ) -> Result<()> {
         let flags = reader.u8()?;
         if flags & !7 != 0 {
             return Err("touch orientation has reserved flags".into());
@@ -295,10 +304,14 @@ impl Hardware {
                 .touch
                 .as_mut()
                 .filter(|touch| {
-                    touch.driver == "ft6336g"
+                    (generic || touch.driver == "ft6336g")
                         && matches!(touch.connection, TouchConnection::I2c { .. })
                 })
-                .ok_or("touch orientation requires physical FT6336G touch")?;
+                .ok_or(if generic {
+                    "touch orientation requires physical I2C touch"
+                } else {
+                    "touch orientation requires physical FT6336G touch"
+                })?;
             touch.orientation = Some(TouchOrientation {
                 mirror_x: flags & 1 != 0,
                 mirror_y: flags & 2 != 0,
@@ -350,13 +363,22 @@ impl Hardware {
             return Ok(None);
         };
         match &touch.connection {
-            TouchConnection::Virtual if touch.driver == "virtual" => Ok(None),
+            TouchConnection::Virtual
+                if touch.driver == "virtual"
+                    || self.board_policy.as_ref().is_some_and(|policy| {
+                        policy.driver(1).is_some_and(|driver| {
+                            driver.transport == 0 && driver.id == touch.driver
+                        })
+                    }) =>
+            {
+                Ok(None)
+            }
             TouchConnection::I2c {
                 bus,
                 address,
                 reset,
                 interrupt,
-            } if touch.driver == "ft6336g" => {
+            } if touch.driver == "ft6336g" || self.board_policy.is_some() => {
                 let bus = self
                     .buses
                     .get(*bus)
@@ -398,6 +420,9 @@ impl Hardware {
     }
 
     pub(super) fn validate(&self, widgets: usize, functions: usize) -> Result<()> {
+        if let Some(policy) = &self.board_policy {
+            return policy.validate(self, widgets, functions);
+        }
         let desktop = match (
             self.target.as_str(),
             self.chip.as_str(),
@@ -624,6 +649,7 @@ impl Hardware {
             &self.drives,
             &self.target,
             desktop,
+            None,
             &mut ports,
             claim_pin,
         )?;
@@ -631,6 +657,14 @@ impl Hardware {
     }
 
     pub fn json(&self, output: &mut String, on_data: Option<&[Option<usize>]>) {
+        self.json_with_policy(output, on_data, false);
+    }
+    pub(crate) fn json_with_policy(
+        &self,
+        output: &mut String,
+        on_data: Option<&[Option<usize>]>,
+        _include_policy: bool,
+    ) {
         output.push_str("{\"target\":");
         json_string(output, &self.target);
         output.push_str(",\"chip\":");
@@ -786,6 +820,15 @@ impl Hardware {
         }
         super::peripherals::configuration_json(self, output);
         crate::storage_config::json(&self.drives, output);
+        // Host build inspection needs this metadata. Do not link its serializer
+        // into MCU firmware or include it in ordinary rendering snapshots.
+        #[cfg(not(target_os = "espidf"))]
+        if _include_policy {
+            if let Some(policy) = &self.board_policy {
+                output.push_str(",\"boardPolicy\":");
+                policy.json(output);
+            }
+        }
         output.push('}');
     }
 }
@@ -805,6 +848,7 @@ mod tests {
     fn hosyond() -> Hardware {
         Hardware {
             drives: Vec::new(),
+            board_policy: None,
             touch: Some(Touch {
                 driver: "ft6336g".into(),
                 connection: TouchConnection::LegacyOnboard,

@@ -1,6 +1,7 @@
 // uVM ESP32-S3 firmware build inputs. Project license not selected.
 use std::{env, fs, path::PathBuf};
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     for key in [
         "UVM_FIRMWARE_APP",
         "UVM_FIRMWARE_ASSETS",
@@ -8,6 +9,9 @@ fn main() {
         "UVM_FIRMWARE_NETWORK",
         "UVM_FIRMWARE_FILESYSTEM",
         "UVM_FIRMWARE_TOUCH_DRIVER",
+        "UVM_FIRMWARE_DISPLAY_DRIVER",
+        "UVM_FIRMWARE_DISPLAY_SELECTOR",
+        "UVM_FIRMWARE_TOUCH_PROFILE",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -23,11 +27,20 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(uvm_aot)");
     println!("cargo:rustc-check-cfg=cfg(uvm_network)");
     println!("cargo:rustc-check-cfg=cfg(uvm_filesystem)");
-    println!("cargo:rustc-check-cfg=cfg(uvm_touch_ft6336g)");
-    match env::var("UVM_FIRMWARE_TOUCH_DRIVER").as_deref() {
-        Ok("ft6336g") => println!("cargo:rustc-cfg=uvm_touch_ft6336g"),
-        Ok("none" | "") | Err(_) => {}
-        Ok(driver) => panic!("unsupported firmware touch driver: {driver}"),
+    println!("cargo:rustc-check-cfg=cfg(uvm_touch)");
+    println!("cargo:rustc-check-cfg=cfg(uvm_touch_profile)");
+    for key in ["UVM_FIRMWARE_DISPLAY_DRIVER", "UVM_FIRMWARE_TOUCH_DRIVER", "UVM_FIRMWARE_DISPLAY_SELECTOR"] {
+        let value = env::var(key).unwrap_or_else(|_| if key.ends_with("SELECTOR") { "0" } else { "none" }.into());
+        assert!(!value.contains(['\n', '\r']), "invalid selected driver identity");
+        println!("cargo:rustc-env={key}={value}");
+    }
+    let selector: u32 = env::var("UVM_FIRMWARE_DISPLAY_SELECTOR").unwrap_or_else(|_| "0".into()).parse().expect("invalid native display selector");
+    fs::write(out.join("selected_driver.rs"), format!("pub const DISPLAY_SELECTOR: u32 = {selector};\n")).expect("write selected native driver");
+    if env::var("UVM_FIRMWARE_TOUCH_DRIVER").is_ok_and(|id| !id.is_empty() && id != "none") {
+        println!("cargo:rustc-cfg=uvm_touch");
+        if env::var("UVM_FIRMWARE_TOUCH_PROFILE").as_deref() == Ok("1") {
+            println!("cargo:rustc-cfg=uvm_touch_profile");
+        }
     }
     if env::var("UVM_FIRMWARE_FILESYSTEM").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=uvm_filesystem");

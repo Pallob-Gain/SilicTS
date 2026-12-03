@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use super::board_policy::{
+    BoardPolicy, ConsoleUart, DriverPolicy, Geometry as DriverGeometry, PinPolicy,
+};
 pub use super::gpio::GpioMode;
 pub use super::hardware::{
     Bus, Connection, Display, DisplayOrientation, DriveConfig, DriveConnection, FlashPartition,

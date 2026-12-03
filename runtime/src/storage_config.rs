@@ -96,6 +96,7 @@ pub(crate) fn validate(
     drives: &[DriveConfig],
     target: &str,
     desktop: bool,
+    flash_size_mib: Option<u8>,
     ports: &mut BTreeSet<(u8, u8)>,
     mut claim: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
@@ -128,7 +129,9 @@ pub(crate) fn validate(
                     .offset
                     .checked_add(p.size)
                     .ok_or("storage partition overflow")?;
-                let flash_size = if target == "hosyond-esp32s3-2.8cap" {
+                let flash_size = if let Some(size) = flash_size_mib {
+                    u32::from(size) * 1024 * 1024
+                } else if target == "hosyond-esp32s3-2.8cap" {
                     16 * 1024 * 1024
                 } else {
                     8 * 1024 * 1024

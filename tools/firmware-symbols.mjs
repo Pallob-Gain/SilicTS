@@ -1,9 +1,6 @@
 // SilicTS linked hardware driver verification. Project license not yet selected.
 import { validatePeripheralDrivers } from './firmware-features.mjs';
-const displaySymbols = {
-	st7789: 'esp_lcd_new_panel_st7789',
-	ili9341: 'uvm_new_panel_ili9341',
-};
+import { driverSymbolCatalog, driverSymbolMetadata } from '../hardware/drivers.mjs';
 const touchSymbols = ['uvm_touch_open', 'uvm_touch_poll', 'uvm_touch_close'];
 const peripheralSymbols = {
 	adc: 'adc_oneshot_new_unit',
@@ -39,31 +36,36 @@ export function validateFirmwarePeripheralSymbols(symbols, features, { nativeLib
 }
 
 /** Validate exact function definitions from GNU nm -C --defined-only output. */
-export function validateFirmwareDriverSymbols(symbols, features, { nativeLibraries = [] } = {}) {
+export function validateFirmwareDriverSymbols(symbols, features, { nativeLibraries = [], project, driverSnapshots } = {}) {
 	if (typeof symbols !== 'string' || !Array.isArray(nativeLibraries)) throw new Error('Invalid firmware driver symbol inputs');
-	if (!features || typeof features.gui !== 'boolean'
-		|| (features.gui ? !Object.hasOwn(displaySymbols, features.displayDriver) : features.displayDriver !== null)
-		|| ![null, 'ft6336g'].includes(features.touchDriver) || (!features.gui && features.touchDriver !== null)) {
+	if (!features || typeof features.gui !== 'boolean' || (!features.gui && (features.displayDriver !== null || features.touchDriver !== null)))
 		throw new Error('Invalid firmware display/touch driver selection');
+	function selected(kind, id) {
+		if (driverSnapshots === undefined) return driverSymbolMetadata(kind, id, { project });
+		const snapshot = driverSnapshots.find(item => item.kind === kind && item.id === id);
+		if (!snapshot) throw new Error('Missing frozen selected driver');
+		return { driver: snapshot.manifest, native: snapshot.manifest.platforms.esp32s3 };
 	}
-	// Address-less U/w entries are undefined. Match complete names, so a clone,
-	// C++ method or debug string containing a driver name cannot satisfy checks.
+	let display, touch;
+	try {
+		display = features.gui ? selected('display', features.displayDriver) : null;
+		touch = features.touchDriver == null ? null : selected('touch', features.touchDriver);
+	} catch (error) { throw new Error(`Invalid firmware display/touch driver selection: ${error.message}`); }
 	const defined = functionDefinitions(symbols);
-	for (const [driver, symbol] of Object.entries(displaySymbols)) {
-		const present = defined.has(symbol);
-		if (features.displayDriver === driver && !present) throw new Error(`Missing selected ${driver} display driver symbol: ${symbol}`);
-		// Native recipes may legitimately use a different panel independently of
-		// the LVGL display (or in an otherwise headless application).
-		if (features.displayDriver !== driver && present && nativeLibraries.length === 0) {
-			throw new Error(`Unused display driver linked into firmware: ${driver} (${symbol})`);
-		}
+	const candidates = driverSymbolCatalog({ project, builtinsOnly: driverSnapshots !== undefined });
+	if (display && !candidates.some(driver => driver.platforms.esp32s3.factory === display.native.factory)) candidates.push(display.driver);
+	if (display && !defined.has(display.native.factory)) throw new Error(`Missing selected ${display.driver.id} display driver symbol: ${display.native.factory}`);
+	const displaySymbols = new Set();
+	for (const driver of candidates) {
+		const symbol = driver.platforms.esp32s3.factory;
+		if (defined.has(symbol)) displaySymbols.add(symbol);
+		// Multiple package IDs can intentionally wrap the same vendor factory.
+		if (display?.native.factory !== symbol && defined.has(symbol) && nativeLibraries.length === 0)
+			throw new Error(`Unused display driver linked into firmware: ${driver.id} (${symbol})`);
 	}
 	for (const symbol of touchSymbols) {
-		if (features.touchDriver === 'ft6336g' && !defined.has(symbol)) throw new Error(`Missing selected ft6336g touch driver symbol: ${symbol}`);
-		if (features.touchDriver === null && defined.has(symbol)) throw new Error(`Unused touch driver linked into firmware: ${symbol}`);
+		if (touch && !defined.has(symbol)) throw new Error(`Missing selected ${touch.driver.id} touch driver symbol: ${symbol}`);
+		if (!touch && defined.has(symbol)) throw new Error(`Unused touch driver linked into firmware: ${symbol}`);
 	}
-	return {
-		display: Object.values(displaySymbols).filter(symbol => defined.has(symbol)),
-		touch: touchSymbols.filter(symbol => defined.has(symbol)),
-	};
+	return { display: [...displaySymbols], touch: touchSymbols.filter(symbol => defined.has(symbol)) };
 }

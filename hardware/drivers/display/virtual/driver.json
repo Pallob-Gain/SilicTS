@@ -1,0 +1,12 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "virtual",
+	"kind": "display",
+	"transport": "virtual",
+	"maxFrequencyHz": 0,
+	"defaults": {
+		"colorOrder": "rgb"
+	},
+	"platforms": {}
+}

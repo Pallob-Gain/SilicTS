@@ -1,0 +1,41 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "st7789",
+	"kind": "display",
+	"transport": "spi",
+	"geometry": {
+		"nativeWidth": 240,
+		"nativeHeight": 320,
+		"exact": false,
+		"rotations": [
+			0,
+			90,
+			180,
+			270
+		]
+	},
+	"maxFrequencyHz": 40000000,
+	"defaults": {
+		"colorOrder": "rgb"
+	},
+	"platforms": {
+		"esp32s3": {
+			"interface": "esp-lcd-spi-rgb565-v1",
+			"factory": "esp_lcd_new_panel_st7789",
+			"selector": 0,
+			"headers": [
+				"esp_lcd_panel_vendor.h"
+			],
+			"requires": [
+				"esp_lcd"
+			],
+			"defines": [
+				"UVM_DISPLAY_ST7789"
+			],
+			"symbols": [
+				"esp_lcd_new_panel_st7789"
+			]
+		}
+	}
+}

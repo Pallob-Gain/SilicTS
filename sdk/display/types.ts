@@ -34,11 +34,8 @@ export type DisplayOptions = {
 	mirrorXY?: boolean;
 	/** Optional controller whose coordinates follow this display's orientation. */
 	touch?: Touch;
-} & (
-	/** Omitted driver selects the target board's default display. */
-	{ driver?: undefined; connection?: SpiConnection | I2cConnection } |
-	{ driver: 'virtual'; connection?: never } |
-	{ driver: 'st7789'; connection?: SpiConnection } |
-	{ driver: 'ili9341'; connection?: SpiConnection } |
-	{ driver: 'ssd1306'; connection?: I2cConnection }
-);
+	/** Installed driver ID or local manifest path. Omitted selects the board default. */
+	driver?: string;
+	/** The selected driver manifest validates transport, geometry, and constraints at build time. */
+	connection?: SpiConnection | I2cConnection;
+};

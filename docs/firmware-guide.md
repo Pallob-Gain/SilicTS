@@ -264,7 +264,7 @@ not rebuild the project; ordinary builds still never flash a device.
 | Console | UART0 TX43/RX44 by default; `--console usb` uses native USB GPIO19/20 |
 
 The reference reserves boot strapping pins and octal PSRAM pins as declared in
-`hardware/boards/uvm-esp32s3-reference.ts`. USB console traffic is independent of
+`hardware/boards/uvm-esp32s3-reference.json`. USB console traffic is independent of
 application UART0/1/2 when USB is selected. UART console mode reserves UART0 instead.
 UART callbacks receive real RX bytes, and writes enter a
 bounded 64 KiB shared TX queue before draining into the physical transmitter.

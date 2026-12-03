@@ -1,0 +1,166 @@
+# Board references and native driver packages
+
+SilicTS resolves board references and native drivers during the build. The application still compiles to a `.uvm` package: the desktop simulator interprets it, and the LLVM AOT path links the selected native drivers into MCU firmware.
+
+Board JSON is development input. Firmware receives bounded binary configuration, generated constants, and native code. It does not discover packages, parse board JSON, or look up drivers by name while transferring pixels.
+
+## Create a board reference
+
+Start with a board using the same chip and peripherals. For example, from the repository root in PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force boards
+Copy-Item hardware/boards/hosyond-esp32s3-2.8cap.json boards/my-panel-board.json
+```
+
+Change `id` to `my-panel-board`, give it a descriptive `name`, and update the physical wiring and memory settings. JSON uses decimal numbers: I2C address `0x38` is `56`. Comments and hexadecimal literals are not valid JSON.
+
+The main fields are:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `silicts-board-v1` |
+| `id`, `name`, `revision` | Stable target ID, readable name, and hardware revision |
+| `chip` | Supported platform capability definition, such as `esp32s3` |
+| `module` | Descriptive module designation |
+| `exposedPins` | GPIO numbers physically usable on this board |
+| `reservedPins` | GPIO numbers mapped to reasons they cannot be claimed by applications |
+| `pins` | Application aliases, such as `STATUS_LED` and `DISPLAY_DC` |
+| `firmware` | Flash capacity and console UART wiring |
+| `defaultDisplay` | Optional display driver, logical dimensions, rotation, calibration, backlight, and bus wiring |
+| `defaultTouch` | Optional touch driver, I2C wiring, address, and sensor calibration |
+| `drives` | Optional flash/SD storage declarations; see the [filesystem guide](filesystem-guide.md) |
+
+Do not mark flash, PSRAM, or reserved USB pins available simply to satisfy validation. A board definition describes the actual hardware; it does not change a chip's capabilities. Changing the board ID does not change the CPU architecture.
+
+For a Hosyond-compatible panel, the relevant display and touch defaults look like this:
+
+```json
+{
+	"defaultDisplay": {
+		"driver": "ili9341",
+		"width": 320,
+		"height": 240,
+		"rotation": 90,
+		"backlightPin": 45,
+		"orientation": { "mirrorX": true, "mirrorY": false, "colorOrder": "rgb", "invertColor": true },
+		"bus": { "kind": "spi", "port": 2, "pins": { "sck": 12, "mosi": 11, "miso": 13 }, "frequencyHz": 0 },
+		"connection": { "kind": "spi", "cs": 10, "dc": 46, "reset": null, "frequencyHz": 20000000, "mode": 0 }
+	},
+	"defaultTouch": {
+		"driver": "ft6336g",
+		"port": 0, "sda": 16, "scl": 15, "reset": 18, "interrupt": 17, "address": 56,
+		"orientation": { "swapXY": false, "mirrorX": false, "mirrorY": false }
+	}
+}
+```
+
+This is an excerpt, not a complete board file. Keep the chip, exposed/reserved pins, firmware settings, and identity from your edited copy.
+
+Display width and height are the final logical viewport dimensions. Touch calibration first swaps raw sensor axes if requested, then mirrors the calibrated axes, then follows display rotation. LCD address-order mirrors and touch-sensor mirrors are independent; do not copy one to the other. See [display and touch configuration](display-touch-guide.md).
+
+Applications can use the selected defaults:
+
+```ts
+import { createDisplay } from '@silicts/display';
+import { createTouch } from '@silicts/touch';
+import { render } from '@silicts/ui';
+import { App } from './app';
+
+const touch = createTouch();
+const display = createDisplay({ touch });
+render(App, { display });
+```
+
+Omit touch when the application does not need it. Explicit supported options in `createDisplay` and `createTouch` override defaults. `@silicts/target` continues exposing the selected board's constants; importing it does not execute the board definition on the MCU.
+
+## Build and upload
+
+```powershell
+node tools/silicts.mjs build examples/widgets/main.ts --target ./boards/my-panel-board.json --assets external -o out/my-panel.uvm
+node tools/silicts.mjs firmware out/my-panel.uvm --console usb -o out/my-panel-device
+node tools/upload-firmware.mjs --directory out/my-panel-device --port COM46
+```
+
+Use the port belonging to your board. Building does not flash a device. The firmware step uses the frozen board policy carried by the package; editing the original JSON requires rebuilding `.uvm` before the change takes effect. Upload uses the generated firmware manifest and verifies the corresponding package and binaries. Completed firmware directories carry the configuration and driver snapshots needed for verification and upload; the original board and driver source directories are not required at that stage.
+
+A default peripheral is a configuration fallback, not a request to include its implementation. A headless application on a display-equipped board still omits GUI/display/touch support. Storage and networking remain independently selected by actual application use.
+
+## Add a native driver
+
+A board using an existing driver needs only configuration. A new controller needs a driver package containing its native implementation. Install a project-local package with:
+
+```powershell
+node tools/silicts.mjs add driver ./drivers/my-panel
+```
+
+Then use its manifest ID in the board's `defaultDisplay.driver`, or explicitly in `createDisplay`. Driver selection and configuration checks happen before firmware execution.
+
+A minimal SPI panel package can contain:
+
+```text
+drivers/my-panel/
+  driver.json
+  panel.c
+  panel.h
+```
+
+Example `driver.json`:
+
+```json
+{
+	"format": "silicts-driver-v1",
+	"id": "my-panel",
+	"version": "1.0.0",
+	"kind": "display",
+	"transport": "spi",
+	"geometry": { "nativeWidth": 240, "nativeHeight": 320, "exact": true, "rotations": [0, 90, 180, 270] },
+	"maxFrequencyHz": 40000000,
+	"defaults": { "colorOrder": "rgb" },
+	"platforms": {
+		"esp32s3": {
+			"interface": "esp-lcd-spi-rgb565-v1",
+			"factory": "my_new_panel",
+			"sources": ["panel.c"],
+			"files": ["panel.h"],
+			"includeDirectories": ["."],
+			"headers": ["panel.h"],
+			"requires": ["esp_lcd"],
+			"symbols": ["my_new_panel"]
+		}
+	}
+}
+```
+
+`my_new_panel` must implement the ESP-IDF panel factory signature:
+
+```c
+esp_err_t my_new_panel(esp_lcd_panel_io_handle_t io,
+    const esp_lcd_panel_dev_config_t *config,
+    esp_lcd_panel_handle_t *out_panel);
+```
+
+Provide reset, initialization, drawing, orientation, inversion, display enable, and deletion operations required by the shared panel transport. The generated adapter calls the selected factory directly. Pixel transfers continue through the existing native ESP-IDF panel/DMA path; there is no managed per-pixel wrapper.
+
+Local headers included by the generated adapter or quoted by native source are fingerprinted automatically. List other compilation inputs under `files`. Reinstall after editing an installed package, bump its version when distributing changes, and rebuild the application package. A driver identity mismatch must be resolved by rebuilding, not by silently substituting new native code.
+
+Use C linkage for native entry points implemented in C++. The public touch ABI header already supplies `extern "C"` guards. If an adapter includes an existing C-only helper header without these guards, wrap that include in `extern "C" { ... }` in the C++ source.
+
+The initial native contracts cover SPI RGB565 panels (`esp-lcd-spi-rgb565-v1`) and I2C touch controllers (`i2c-touch-v1`). A touch package implements the initialization/poll/close contract declared in [the public touch ABI header](../platforms/esp32s3/main/uvm_touch_driver.h); samples stay native and application callbacks remain on the runtime owner. Preserve transfer completion and resource ownership: never free DMA memory while a transaction is active, and release devices before buses on cleanup.
+
+The [ILI9341 manifest](../hardware/drivers/display/ili9341/driver.json) and [FT6336G manifest](../hardware/drivers/touch/ft6336g/driver.json) show the full built-in configurations. Their paths outside the manifest directory are permitted only for built-ins; installed packages must keep their files inside the package. Panel `reverseAxes` describes the controller adapter's address-axis convention. `legacyMirrorX` and `legacyBgr` preserve behavior for old packages without explicit orientation; new applications use their compiled calibration. A touch package sets `profiling: true` only if it also implements the profiling functions in the public header. These flags do not add per-pixel managed calls.
+
+These interfaces allow additional controllers without compiler branches. A different transport or resource category may need a new versioned native interface. A different CPU architecture requires platform/toolchain support; a JSON file cannot supply that implementation. Driver selection alone does not guarantee a third-party driver's correctness or throughput.
+
+## Verification and troubleshooting
+
+- An unknown board ID: use the explicit JSON path or check the discovered board directory.
+- An unknown driver: install the package and check its `kind` and `id`.
+- A configuration or pin conflict: check reserved pins, shared buses, console pins, display backlight, and application claims.
+- A driver hash mismatch: reinstall the intended driver revision and rebuild `.uvm` and firmware together.
+- A changed board file has no effect: rebuild `.uvm`; existing packages intentionally retain their compiled configuration.
+- A new driver is slower: compare the same CPU/SPI clocks, buffers, native implementation, and optimization settings. Package discovery is outside the MCU execution path, but driver implementation choices still matter.
+
+For a performance comparison, use identical workloads and build settings before and after a change, inspect linked symbols for omitted drivers, and measure on hardware. Simulator timings do not establish MCU performance. Profiling-only diagnostics should be disabled again for the normal production build.
+
+See the [Hosyond device validation report](board-driver-validation.md) for measured transfer timings, binary-size costs, the external-package test, and commands to repeat the benchmark.

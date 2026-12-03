@@ -1,61 +1,20 @@
 // uVM static hardware catalog and resource validation. No project license selected.
 
-import fs from 'node:fs';
-import ts from 'typescript';
 import { validatePeripherals } from './peripherals.mjs';
 import { resolveDrives } from './storage.mjs';
 import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayOrientation } from './gui-defaults.mjs';
+import { descriptionCatalog, loadBoard, chipForBoard, boardOrigin } from './board-packages.mjs';
+import { resolveDriver } from './drivers.mjs';
+import { createPolicy, resolveHardwareBoard, resolveHardwareChip } from './board-policy.mjs';
+export { resolveHardwareBoard, resolveHardwareChip } from './board-policy.mjs';
 
-// Descriptions are data expressed in TypeScript, never imported/evaluated as code.
-function readDescription(relative) {
-	const name = new URL(relative, import.meta.url);
-	const source = fs.readFileSync(name, 'utf8');
-	if (Buffer.byteLength(source) > 131072) throw new Error(`Hardware description too large: ${relative}`);
-	const file = ts.createSourceFile(name.pathname, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-	if (file.parseDiagnostics.length) throw new Error(`Invalid hardware description: ${relative}`);
-	function literal(node) {
-		if (ts.isSatisfiesExpression(node) || ts.isParenthesizedExpression(node)) return literal(node.expression);
-		if (ts.isStringLiteral(node)) return node.text;
-		if (ts.isNumericLiteral(node)) return Number(node.text);
-		if (node.kind === ts.SyntaxKind.NullKeyword) return null;
-		if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
-		if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
-		if (ts.isArrayLiteralExpression(node)) return node.elements.map(literal);
-		if (ts.isObjectLiteralExpression(node)) {
-			const result = Object.create(null);
-			for (const property of node.properties) {
-				if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name))) break;
-				const key = property.name.text;
-				if (Object.hasOwn(result, key)) throw new Error(`Duplicate hardware field ${key}`);
-				result[key] = literal(property.initializer);
-			}
-			if (Object.keys(result).length === node.properties.length) return result;
-		}
-		throw new Error(`Hardware description ${relative} requires literal data`);
-	}
-	let result;
-	for (const statement of file.statements) {
-		if (ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly) continue;
-		if (ts.isExportAssignment(statement) && !statement.isExportEquals && !result) result = literal(statement.expression);
-		else throw new Error(`Unsupported statement in hardware description ${relative}`);
-	}
-	if (!result) throw new Error(`Missing hardware description in ${relative}`);
-	return result;
-}
-
-function freeze(value) {
-	if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
-	return value;
-}
-
-export const CHIP_PROFILES = freeze(Object.fromEntries(['desktop', 'esp32s3'].map(id => [id, readDescription(`chips/${id}.ts`)])));
-export const BOARD_PROFILES = freeze(Object.fromEntries(['desktop', 'uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'].map(id => [id, readDescription(`boards/${id}.ts`)])));
-export const DISPLAY_DRIVERS = freeze({ virtual: { transport: null }, st7789: { transport: 'spi' }, ili9341: { transport: 'spi' }, ssd1306: { transport: 'i2c' } });
-
-export function resolveTarget(id = 'desktop') {
-	if (typeof id !== 'string' || !Object.hasOwn(BOARD_PROFILES, id))
-		throw new Error(`Unknown target ${String(id)}; available targets: ${Object.keys(BOARD_PROFILES).join(', ')}`);
-	return BOARD_PROFILES[id];
+export const CHIP_PROFILES = descriptionCatalog('chips');
+export const BOARD_PROFILES = descriptionCatalog('boards');
+export function resolveTarget(id = 'desktop') { return loadBoard(id); }
+const selectedDrivers = new WeakMap();
+export function createBoardPolicy(board, hardware) {
+	if (typeof board === 'string') board = resolveTarget(board);
+	return createPolicy(board, hardware, { onboard: usesOnboardDisplay(board, hardware.display, hardware.buses), drivers: selectedDrivers.get(hardware) });
 }
 
 function integer(value, min, max, label) {
@@ -64,13 +23,24 @@ function integer(value, min, max, label) {
 }
 
 /** Validate normalized compiler descriptors and produce the application record. */
-export function validateHardwareConfig({ target = 'desktop', buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch, drives, hardwareRequirements = [] }) {
-	const board = resolveTarget(target);
+export function validateHardwareConfig({ target = 'desktop', chip: chipId, revision, boardPolicy, buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch, drives, hardwareRequirements = [] }) {
+	const hardware = { target, chip: chipId, revision, boardPolicy, display, touch, buses, drives };
+	const board = boardPolicy ? resolveHardwareBoard(hardware) : target && typeof target === 'object' ? target : resolveTarget(target);
 	if (drives !== undefined && !Array.isArray(drives)) throw new Error('Storage metadata must be an array');
-	const chip = CHIP_PROFILES[board.chip];
+	const chip = boardPolicy ? resolveHardwareChip(hardware) : chipForBoard(board);
+	const driverLookup = (kind, id) => {
+		if (boardPolicy) {
+			const item = boardPolicy.drivers.find(driver => driver.kind === kind && driver.id === id);
+			if (!item) throw new Error(`Unsupported ${kind} driver ${id} in frozen board policy`);
+			return { ...item, defaults: { address: item.address }, geometry: item.geometry };
+		}
+		try { return resolveDriver(kind, id, { baseDir: boardOrigin(board)?.directory }); }
+		catch (error) { throw new Error(`Unsupported ${kind} driver ${id}: ${error.message}`); }
+	};
+	const selected = [];
 	buses = structuredClone(buses); gpios = structuredClone(gpios); uarts = structuredClone(uarts);
 	display = structuredClone(display); touch = structuredClone(touch);
-	({ display, touch } = resolveGuiDefaults(board, buses, display, touch));
+	({ display, touch } = resolveGuiDefaults(board, buses, display, touch, driverLookup));
 	if (buses.length > 16 || gpios.length > 64 || !Array.isArray(uarts) || uarts.length > 3) throw new Error('Hardware resource limit exceeded');
 	const claimed = new Map();
 	function pin(value, label, capability, optional = false) {
@@ -139,23 +109,23 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 		...(Object.hasOwn(uart, 'onData') ? { onData: uart.onData == null ? null : integer(uart.onData, 0, 4095, 'UART onData callback function') } : {}) };
 	});
 	if (display) {
-		if (!Object.hasOwn(DISPLAY_DRIVERS, display.driver)) throw new Error(`Unsupported display driver ${display.driver}`);
-		const { driver } = display;
+		const manifest = driverLookup('display', display.driver);
+		selected.push(manifest);
+		const driver = manifest.id;
+		display.driver = driver;
 		const defaults = usesOnboardDisplay(board, display, buses) ||
-			(driver === 'virtual' && board.defaultDisplay?.driver === 'virtual' && !display.connection)
+			(manifest.transport === 'virtual' && board.defaultDisplay?.driver && driverLookup('display', board.defaultDisplay.driver).id === driver && !display.connection)
 			? board.defaultDisplay : undefined;
 		resolveDisplayDefaults(display, defaults, board.id);
 		const width = integer(display.width, 1, 4096, 'Display width');
 		const height = integer(display.height, 1, 4096, 'Display height');
-		if (driver === 'st7789' && (Math.max(width, height) > 320 || Math.min(width, height) > 240)) throw new Error('ST7789 display must fit 240x320 or 320x240');
-		if (driver === 'ili9341' && !((width === 240 && height === 320) || (width === 320 && height === 240))) throw new Error('ILI9341 display requires 240x320 or 320x240');
-		if (driver === 'ssd1306' && (width !== 128 || ![32, 64].includes(height))) throw new Error('SSD1306 supports 128x32 or 128x64 in this prototype');
+		if (!Object.hasOwn(display, 'rotation')) validateLegacyGeometry(manifest, width, height);
 		let connection = display.connection ?? null;
-		if (driver === 'virtual' && (board.chip !== 'desktop' || connection)) throw new Error('Virtual displays require the desktop target and no physical connection');
+		if (manifest.transport === 'virtual' && (board.chip !== 'desktop' || connection)) throw new Error('Virtual displays require the desktop target and no physical connection');
 		if (!connection && board.chip !== 'desktop') throw new Error('Hardware displays require a connection');
 		if (connection) {
 			const bus = buses[integer(connection.bus, 0, buses.length - 1, 'Display bus')];
-			if (bus.kind !== DISPLAY_DRIVERS[driver].transport || (connection.kind && connection.kind !== bus.kind)) throw new Error(`${driver} does not support this display connection`);
+			if (bus.kind !== manifest.transport || (connection.kind && connection.kind !== bus.kind)) throw new Error(`${driver} does not support this display connection`);
 			if (bus.kind === 'spi') connection = { kind: 'spi', bus: connection.bus,
 				cs: pin(connection.cs, 'Display CS', 'output', true),
 				dc: pin(connection.dc, 'Display DC', 'output'),
@@ -169,14 +139,14 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 			};
 		}
 		const calibration = usesOnboardDisplay(board, { ...display, connection }, buses) ? board.defaultDisplay.orientation : undefined;
-		const orientation = resolveDisplayOrientation(display, calibration);
+		const orientation = resolveDisplayOrientation(display, calibration, manifest);
 		display = { driver, width, height, connection, ...orientation };
 		if (usesOnboardDisplay(board, display, buses)) {
 			if (board.defaultDisplay.backlightPin != null) pin(board.defaultDisplay.backlightPin, 'Onboard display backlight', 'output');
 			// Metadata from packages before UVM16 omitted touch entirely. Preserve
 			// their implicit onboard controller; explicit null means display-only.
 			const legacyTouch = touch === undefined ? board.defaultTouch : null;
-			if (legacyTouch?.driver === 'ft6336g') {
+			if (legacyTouch?.port !== undefined) {
 				if (ports.has(`i2c${legacyTouch.port}`)) throw new Error('Onboard touch requires its dedicated I2C controller');
 				pin(legacyTouch.sda, 'Onboard touch SDA', ['input', 'output', 'i2c']);
 				pin(legacyTouch.scl, 'Onboard touch SCL', ['output', 'i2c']);
@@ -187,39 +157,56 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 	}
 	if (touch) {
 		if (!display) throw new Error('A touch controller requires a rendered display');
-		if (touch.driver === 'virtual') {
+		const manifest = driverLookup('touch', touch.driver);
+		selected.push(manifest);
+		if (manifest.transport === 'virtual') {
 			if (board.chip !== 'desktop' || touch.connection) throw new Error('Virtual touch requires the desktop target and no physical connection');
-			touch = { driver: 'virtual', connection: null };
-		} else if (touch.driver === 'ft6336g') {
-			if (!((display.width === 240 && display.height === 320) || (display.width === 320 && display.height === 240)))
-				throw new Error('FT6336G touch requires a 240x320 or 320x240 display');
+			touch = { driver: manifest.id, connection: null };
+		} else if (manifest.transport === 'i2c') {
+			validateLegacyGeometry(manifest, display.width, display.height);
 			const connection = touch.connection;
-			if (!connection || connection.kind !== 'i2c') throw new Error('FT6336G touch requires an I2C connection');
+			if (!connection || connection.kind !== 'i2c') throw new Error(`${manifest.id.toUpperCase()} touch requires an I2C connection`);
 			const bus = buses[integer(connection.bus, 0, buses.length - 1, 'Touch bus')];
-			if (bus.kind !== 'i2c' || bus.frequencyHz > 400000) throw new Error('FT6336G touch requires an I2C bus at up to 400000 Hz');
-			if (connection.address !== 0x38) throw new Error('FT6336G touch requires I2C address 0x38');
+			if (bus.kind !== 'i2c' || bus.frequencyHz > manifest.maxFrequencyHz) throw new Error(`${manifest.id.toUpperCase()} touch requires an I2C bus at up to ${manifest.maxFrequencyHz} Hz`);
+			connection.address ??= manifest.defaults?.address;
+			integer(connection.address, 0x08, 0x77, 'Touch I2C address');
+			if (manifest.address != null && connection.address !== manifest.address) throw new Error(`${manifest.id.toUpperCase()} touch requires I2C address 0x${manifest.address.toString(16)}`);
 			if (display.connection?.kind === 'i2c' && display.connection.bus === connection.bus && display.connection.address === connection.address)
 				throw new Error('Touch I2C address conflicts with the display');
-			touch = { driver: 'ft6336g', connection: { kind: 'i2c', bus: connection.bus, address: connection.address,
+			touch = { driver: manifest.id, connection: { kind: 'i2c', bus: connection.bus, address: connection.address,
 				reset: pin(connection.reset, 'Touch reset', 'output', true),
 				interrupt: pin(connection.interrupt, 'Touch interrupt', 'input', true) },
 				...(touch.orientation ? { orientation: touch.orientation } : {}) };
 		} else throw new Error(`Unsupported touch driver ${touch.driver}`);
 	}
 	const storage = hardwareRequirements.includes('drives') || drives?.length ? resolveDrives(board, chip, { pin, ports }, drives) : [];
-	return { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display,
+	const result = { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display,
+		...(boardPolicy ? { boardPolicy } : {}),
 		...(storage.length ? { drives: storage } : {}),
 		...(touch !== undefined ? { touch } : {}), ...(uarts.length ? { uarts } : {}), ...(peripherals.length ? { peripherals } : {}) };
+	selectedDrivers.set(result, selected);
+	return result;
+}
+
+function validateLegacyGeometry(manifest, width, height) {
+	const geometry = manifest.geometry;
+	if (!geometry) return;
+	const dimensions = (a, b) => (geometry.exact ? a === geometry.nativeWidth && b === geometry.nativeHeight : a <= geometry.nativeWidth && b <= geometry.nativeHeight) &&
+		(!geometry.sizes?.length || geometry.sizes.some(([w, h]) => w === a && h === b));
+	const canSwap = geometry.rotations.includes(90) || geometry.rotations.includes(270);
+	if (!dimensions(width, height) && !(canSwap && dimensions(height, width)))
+		throw new Error(`${manifest.id.toUpperCase()} dimensions require ${geometry.nativeWidth}x${geometry.nativeHeight} geometry`);
 }
 
 /** Physical auxiliaries activate only for the board's complete onboard wiring. */
 export function usesOnboardDisplay(board, display, buses) {
 	const defaults = board.defaultDisplay;
-	if (!defaults?.bus || display?.driver !== defaults.driver || display.connection?.kind !== 'spi') return false;
+	if (!defaults?.bus || !display || display.connection?.kind !== defaults.bus.kind) return false;
+	if (display.driver !== defaults.driver && display.driver !== resolveDriver('display', defaults.driver, { baseDir: boardOrigin(board)?.directory }).id) return false;
 	const connection = display.connection, bus = buses[connection.bus];
+	const pins = defaults.bus.kind === 'spi' ? ['sck', 'mosi', 'miso'] : ['sda', 'scl'];
+	const signals = defaults.bus.kind === 'spi' ? ['cs', 'dc', 'reset'] : ['address', 'reset'];
 	return bus?.kind === defaults.bus.kind && bus.port === defaults.bus.port &&
-		bus.pins.sck === defaults.bus.pins.sck && bus.pins.mosi === defaults.bus.pins.mosi &&
-		(bus.pins.miso ?? null) === defaults.bus.pins.miso &&
-		(connection.cs ?? null) === defaults.connection.cs && connection.dc === defaults.connection.dc &&
-		(connection.reset ?? null) === defaults.connection.reset;
+		pins.every(key => (bus.pins[key] ?? null) === (defaults.bus.pins[key] ?? null)) &&
+		signals.every(key => (connection[key] ?? null) === (defaults.connection[key] ?? null));
 }

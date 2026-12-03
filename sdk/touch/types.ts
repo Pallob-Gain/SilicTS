@@ -5,7 +5,7 @@ import type { I2cBus } from '../hardware/types';
 export interface Touch { readonly __touch: unique symbol }
 export interface TouchI2cConnection {
 	bus: I2cBus;
-	/** FT6336G defaults to address 0x38. */
+	/** Omitted address uses the selected driver's default (FT6336G: 0x38). */
 	address?: number;
 	reset?: number;
 	interrupt?: number;
@@ -19,8 +19,10 @@ export interface TouchOrientation {
 	/** Mirror the calibrated native portrait Y axis, after an optional swap. */
 	mirrorY?: boolean;
 }
-export type TouchOptions =
-	/** Board default, or an inactive controller on a board without touch. */
-	{ driver?: undefined; connection?: TouchI2cConnection; orientation?: TouchOrientation } |
-	{ driver: 'ft6336g'; connection?: TouchI2cConnection; orientation?: TouchOrientation } |
-	{ driver: 'virtual' | 'none'; connection?: never; orientation?: never };
+export interface TouchOptions {
+	/** Installed driver ID or local manifest path; omitted uses the board default. */
+	driver?: string;
+	/** Driver-owned constraints are checked during compilation. */
+	connection?: TouchI2cConnection;
+	orientation?: TouchOrientation;
+}

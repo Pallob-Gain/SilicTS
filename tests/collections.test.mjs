@@ -7,7 +7,9 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
+import {crc32} from '../compiler/bytecode.mjs';
 import {collectionCases} from './collection-fixtures.mjs';
+import {packageSections} from './package-sections.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 let temporary,sequence=0;
@@ -18,7 +20,7 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),fixture.version);
+	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),26);
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',complete=false;
@@ -70,11 +72,18 @@ test('Map and Set validate callbacks even when empty and retain fatal operand po
 
 test('collection instructions cannot be loaded by changing only the package version header',()=>{
 	const binary=compileSource(`const values=new Map([['key',1]]);console.log(values.get('key'));`,{fileName:join(temporary,'main.ts')});
-	assert.equal(binary.toString('ascii',0,4),'UVME');
+	assert.equal(binary.toString('ascii',0,4),'UVMQ');
+	const legacyEnd=packageSections(binary).resources;
 	binary.write('UVMD',0,'ascii');binary.writeUInt16LE(13,4);binary.writeUInt16LE(13,6);
 	const file=join(temporary,'downgraded.uvm');writeFileSync(file,binary);
 	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
-	assert.equal(result.status,1,result.stderr||result.stdout);assert.match(result.stderr+result.stdout,/invalid instruction|collection.*(?:UVM14|version 14)/i);
+	assert.equal(result.status,1,result.stderr||result.stdout);assert.match(result.stderr,/trailing payload bytes/i);
+	// Remove newer sections too, so validation reaches the version-gated collection opcode.
+	const legacy=Buffer.from(binary.subarray(0,legacyEnd));
+	legacy.writeUInt32LE(legacy.length-16,8);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);
+	writeFileSync(file,legacy);
+	const checked=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
+	assert.equal(checked.status,1,checked.stderr||checked.stdout);assert.match(checked.stderr,/invalid instruction|collection.*(?:UVM14|version 14)/i);
 });
 
 test('imported aliases and namespace reads share one named function identity',()=>{

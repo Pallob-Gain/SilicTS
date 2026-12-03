@@ -408,6 +408,7 @@ mod tests {
     fn hardware() -> Hardware {
         Hardware {
             drives: Vec::new(),
+            board_policy: None,
             touch: None,
             touch_explicit: false,
             target: "desktop".into(),

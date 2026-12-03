@@ -1,0 +1,53 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "ili9341",
+	"kind": "display",
+	"transport": "spi",
+	"geometry": {
+		"nativeWidth": 240,
+		"nativeHeight": 320,
+		"exact": true,
+		"rotations": [
+			0,
+			90,
+			180,
+			270
+		]
+	},
+	"maxFrequencyHz": 40000000,
+	"defaults": {
+		"colorOrder": "bgr"
+	},
+	"platforms": {
+		"esp32s3": {
+			"interface": "esp-lcd-spi-rgb565-v1",
+			"factory": "uvm_new_panel_ili9341",
+			"selector": 1,
+			"reverseAxes": true,
+			"legacyMirrorX": true,
+			"legacyBgr": true,
+			"sources": [
+				"../../../../platforms/esp32s3/main/uvm_panel_ili9341.c"
+			],
+			"files": [
+				"../../../../platforms/esp32s3/main/uvm_panel_ili9341.h"
+			],
+			"includeDirectories": [
+				"../../../../platforms/esp32s3/main"
+			],
+			"headers": [
+				"uvm_panel_ili9341.h"
+			],
+			"requires": [
+				"esp_lcd"
+			],
+			"defines": [
+				"UVM_DISPLAY_ILI9341"
+			],
+			"symbols": [
+				"uvm_new_panel_ili9341"
+			]
+		}
+	}
+}

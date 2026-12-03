@@ -1,0 +1,10 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "none",
+	"kind": "touch",
+	"transport": "none",
+	"maxFrequencyHz": 0,
+	"defaults": {},
+	"platforms": {}
+}

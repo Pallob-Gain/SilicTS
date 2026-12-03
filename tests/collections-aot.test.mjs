@@ -61,7 +61,7 @@ test('LLVM collections and loop control match Node and the interpreter at O0/O2'
 		assert.equal(oracle.status, 0, oracle.stderr);
 		const expected = oracle.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
 		const binary = compileSource(source, { fileName: join(directory, `case-${index}.ts`) });
-		assert.equal(binary.readUInt16LE(4), fixture.version);
+		assert.equal(binary.readUInt16LE(4), 26);
 		const input = join(directory, `case-${index}.uvm`); await writeFile(input, binary);
 		for (const opt of ['0', '2']) {
 			const stem = join(directory, `case-${index}-${opt}`), ir = `${stem}.ll`;

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -36,11 +37,11 @@ function healthy(result) {
 	assert.ok(result.replies.every(reply => reply.type === 'snapshot' && reply.faulted === false && reply.failure === null));
 }
 
-test('new features emit UVM4 while ordinary scalar, UART and legacy sources retain their versions', () => {
-	assert.equal(compile('console.error("diagnostic");').toString('ascii', 0, 4), 'UVM4');
-	assert.equal(compile('const error=new Error(); console.log(error);').toString('ascii', 0, 4), 'UVM4');
-	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), 'UVM2');
-	assert.equal(compile(uart).toString('ascii', 0, 4), 'UVM3');
+test('bootstrap errors, scalars and UART retain board policy while direct TSX retains UVM1', () => {
+	assert.equal(compile('console.error("diagnostic");').toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile('const error=new Error(); console.log(error);').toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(uart).toString('ascii', 0, 4), 'UVMQ');
 	const legacy = `import {View} from '@uvm/ui'; export function App(){return <View/>;}`;
 	assert.equal(compile(legacy, { fileName: 'app.tsx' }).toString('ascii', 0, 4), 'UVM1');
 });
@@ -128,9 +129,11 @@ test('protected region depth is bounded and malformed handler tables are rejecte
 	healthy(execute(compile(nest(32))));
 	assert.throws(() => compile(nest(33)), /32 nested/);
 	const original = compile(`try{throw new Error('caught');}catch(error){console.error(error);}`);
-	for (const [offset, bytes, value] of [[-10, 4, 0], [-6, 4, 0], [-2, 2, 65535]]) {
+	const handlers = packageSections(original).handlers;
+	assert.equal(original.readUInt16LE(handlers), 1);
+	for (const [offset, bytes, value] of [[6, 4, 0], [10, 4, 0], [14, 2, 65535]]) {
 		const binary = Buffer.from(original);
-		binary.writeUIntLE(value, binary.length + offset, bytes);
+		binary.writeUIntLE(value, handlers + 2 + offset, bytes);
 		binary.writeUInt32LE(crc32(binary.subarray(16)), 12);
 		const result = execute(binary);
 		assert.equal(result.status, 1);

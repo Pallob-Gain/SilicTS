@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { startHost } from './network-fixtures.mjs';
 import { filesystemSource, filesystemLogs } from './filesystem-fixtures.mjs';
+import { packageSections } from './package-sections.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 
@@ -15,7 +16,7 @@ test('filesystem imports are opt-in and cannot forge native file capabilities',(
 	for(const source of [`import {mount} from '@silicts/fs';console.log('plain');`,`import {mount} from '@silicts/fs';async function unused(){await mount('flash');}console.log('plain');`]) {
 		const binary=compileSource(source,options);
 		assert.equal(binary.includes(Buffer.from('silicts.fs.')),false,'Unused filesystem import must not link native bindings');
-		assert.ok(binary.readUInt16LE(4)<21,'Unused filesystem import must not request storage metadata');
+		assert.equal(binary.readUInt16LE(packageSections(binary).drives),0,'Unused filesystem import must not reserve board drives');
 	}
 	assert.throws(()=>compileSource(`import {fsRead} from '../sdk/fs/native';import type {NativeFileHandle} from '../sdk/fs/types';await fsRead(1 as unknown as NativeFileHandle,1,-1);`,options),/Type assertions cannot forge an opaque SDK native handle/);
 });
@@ -23,7 +24,7 @@ test('filesystem imports are opt-in and cannot forge native file capabilities',(
 test('compiled filesystem performs bounded I/O, preserves data across mounts and returns recoverable errors',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true}); const directory=await mkdtemp(join(root,'out','filesystem-test-'));
 	const input=join(directory,'app.uvm'); const binary=compileSource(filesystemSource,{fileName:join(directory,'main.ts'),target:'desktop'});
-	assert.equal(binary.subarray(0,4).toString(),'UVML'); await writeFile(input,binary);
+	assert.equal(binary.subarray(0,4).toString(),'UVMQ'); await writeFile(input,binary);
 	const host=startHost(runtime,[input],root);
 	try { await host.waitLog(log=>log==='DONE'); assert.deepEqual(host.logs,filesystemLogs); }
 	finally { await host.stop(); }

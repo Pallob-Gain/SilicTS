@@ -110,7 +110,7 @@ async function compareSource(source, prefix, asynchronous = false) {
 	const directory = await mkdtemp(join(root, 'out', `${prefix}-aot-`));
 	const input = join(directory, 'library.uvm');
 	const binary = compileSource(source, { fileName: join(directory, 'main.ts') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMD');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	await writeFile(input, binary);
 	for (const opt of ['0', '2']) {
 		const ir = join(directory, `library-${opt}.ll`);

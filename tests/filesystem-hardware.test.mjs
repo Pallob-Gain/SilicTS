@@ -6,6 +6,7 @@ import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 import { resolveTarget, validateHardwareConfig, CHIP_PROFILES } from '../hardware/catalog.mjs';
 import { resolveDrives } from '../hardware/storage.mjs';
 import { firmwareFeatures, firmwareComponents } from '../tools/firmware-features.mjs';
@@ -27,9 +28,9 @@ function inspect(binary, reject) {
 }
 function checksum(binary) { binary.writeUInt32LE(binary.length - 16, 8); binary.writeUInt32LE(crc32(binary.subarray(16)), 12); return binary; }
 
-test('linked filesystem gets UVM21 board drives independently of GUI and networking', () => {
+test('linked filesystem gets board drives independently of GUI and networking', () => {
 	const binary = compile("import {mount} from '@silicts/fs'; await mount('flash');");
-	assert.equal(binary.toString('ascii', 0, 4), 'UVML'); assert.equal(binary.readUInt16LE(4), 21);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
 	const description = inspect(binary), drives = description.application.drives;
 	assert.equal(description.application.display, null);
 	assert.deepEqual(drives, validateHardwareConfig({ target: hosyond, hardwareRequirements: ['drives'] }).drives);
@@ -50,7 +51,7 @@ test('unused filesystem imports/helpers retain no filesystem bindings and claim 
 	const plain = compile(source);
 	for (const prefix of ["import {mount} from '@silicts/fs';", "import {mount} from '@silicts/fs'; async function unused(){await mount('sd');}"]) {
 		const binary = compile(prefix + source), description = inspect(binary);
-		assert.ok(binary.readUInt16LE(4) < 21);
+		assert.ok(!description.nativeImports.some(binding => binding.name.startsWith('silicts.fs.')));
 		assert.equal(description.application.drives, undefined);
 		assert.equal(firmwareFeatures(description).filesystem, false);
 	}
@@ -96,12 +97,10 @@ test('storage schemas reject overlapping partitions and malformed SD/eMMC wiring
 test('runtime independently rejects corrupt storage tables and downgraded filesystem imports', () => {
 	const source = "import {mount} from '@silicts/fs'; await mount('flash');";
 	const original = compile(source, 'desktop');
-	// Desktop table ends: count, three length-prefixed strings, two absent flags.
-	const tableBytes = 2 + 4 + 5 + 4 + 9 + 4 + 4 + 2;
-	const start = original.length - tableBytes;
+	const sections = packageSections(original), start = sections.drives;
 	const badCount = Buffer.from(original); badCount.writeUInt16LE(5, start); inspect(checksum(badCount), /storage drives/);
 	const badKind = Buffer.from(original); badKind[start + 2 + 4 + 5 + 4] = 120; inspect(checksum(badKind), /unsupported drive/);
-	const badPresence = Buffer.from(original); badPresence[badPresence.length - 1] = 2; inspect(checksum(badPresence), /connection presence/);
+	const badPresence = Buffer.from(original); badPresence[sections.driveEnd - 1] = 2; inspect(checksum(badPresence), /connection presence/);
 	const downgraded = Buffer.from(original.subarray(0, start)); downgraded.write('UVMK'); downgraded.writeUInt16LE(20, 4); downgraded.writeUInt16LE(20, 6);
 	inspect(checksum(downgraded), /require UVM21/);
 	const physical = compile(source), overlap = Buffer.from(physical);

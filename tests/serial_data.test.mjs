@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -30,20 +31,20 @@ function healthy(result) {
 	assert.ok(result.replies.every(reply => reply.type === 'snapshot' && reply.faulted === false));
 }
 
-test('onData selects UVM7 while legacy UART source and metadata retain UVM3 behavior', () => {
+test('onData and onReadable remain distinct callback modes in board-policy packages', () => {
 	const binary = compile(`${prelude} serial.onData(buffer=>serial.write(buffer));`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM7');
-	assert.equal(binary.readUInt16LE(4), 7); assert.equal(binary.readUInt16LE(6), 7);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.readUInt16LE(4), 26); assert.equal(binary.readUInt16LE(6), 26);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const result = execute(binary);
 	healthy(result);
 	const descriptor = result.replies[0].application.uarts[0];
 	assert.equal(descriptor.onReadable, null); assert.equal(typeof descriptor.onData, 'number');
 	const legacy = compile(`${prelude} serial.onReadable(()=>{let byte=serial.read();while(byte!==null){serial.write(byte);byte=serial.read();}});`);
-	assert.equal(legacy.toString('ascii', 0, 4), 'UVM3');
+	assert.equal(legacy.toString('ascii', 0, 4), 'UVMQ');
 	const previous = execute(legacy, ['serial 1 00ff']);
 	healthy(previous);
-	assert.equal(Object.hasOwn(previous.replies[0].application.uarts[0], 'onData'), false);
+	assert.equal(previous.replies[0].application.uarts[0].onData, null);
 	assert.equal(sent(previous.replies[1]), '00ff');
 });
 
@@ -181,8 +182,9 @@ test('buffer callbacks share serial execution and transmit budgets with ordinary
 
 test('UVM7 data-callback references are verified before execution even with a valid checksum', () => {
 	const binary = compile(`${prelude}serial.onData(buffer=>serial.write(buffer));`);
-	assert.equal(binary.readUInt16LE(binary.length - 6), 1);
-	for (const [offset, value] of [[binary.length - 4, 65535], [binary.length - 2, 65534]]) {
+	const callbacks = packageSections(binary).dataCallbacks;
+	assert.equal(binary.readUInt16LE(callbacks), 1);
+	for (const [offset, value] of [[callbacks + 2, 65535], [callbacks + 4, 65534]]) {
 		const corrupt = Buffer.from(binary); corrupt.writeUInt16LE(value, offset);
 		corrupt.writeUInt32LE(crc32(corrupt.subarray(16)), 12);
 		const result = execute(corrupt);
@@ -203,7 +205,7 @@ test('onData composes with retained widgets, Progress, PNG assets and exception 
 			<Progress value={count.value}/><Image source={icon}/><Text>{count.value}</Text>
 			<Button onClick={()=>count.value++}>Increment</Button></View></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const result = execute(binary, ['serial 1 0020ff', 'click 5', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].widgets[2].value, 3); assert.equal(result.replies[1].widgets[4].text, '3');

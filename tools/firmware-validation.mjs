@@ -2,7 +2,8 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { CHIP_PROFILES, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
+import { resolveHardwareChip, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
+import { resolveDriver } from '../hardware/drivers.mjs';
 import { firmwareBoard, firmwareConsole, firmwareLegacyTouch } from './firmware-boards.mjs';
 
 export const MAX_FIRMWARE_PACKAGE_BYTES=8*1024*1024;
@@ -74,12 +75,14 @@ export async function readFirmwarePackage(input) {
 export function validateFirmwareHardware(description,native={},consoleMode='uart') {
 	const hardware=description?.application;
 	if(!hardware||hardware.chip!=='esp32s3')throw new Error('Rebuild the application with a supported ESP32-S3 --target');
-	const board=firmwareBoard(hardware.target),console=firmwareConsole(consoleMode,board);
+	const board=firmwareBoard(hardware),console=firmwareConsole(consoleMode,board);
 	if(hardware.revision!==board.revision)throw new Error('Firmware hardware revision does not match the selected board profile');
 	if(hardware.display){
 		if(native.exclusiveDisplay)throw new Error('Native display library owns the display; do not also create an LVGL display');
-		if(!['st7789','ili9341'].includes(hardware.display.driver)||hardware.display.connection?.kind!=='spi')throw new Error('ESP firmware display requires ST7789 or ILI9341 with SPI wiring');
-		if(hardware.display.connection.frequencyHz>40000000)throw new Error('Reference display SPI frequency must not exceed 40 MHz');
+		const frozen=hardware.boardPolicy?.drivers?.find(driver=>driver.kind==='display');
+		const driver=frozen??resolveDriver('display',hardware.display.driver);
+		if((!frozen&&driver.platforms?.esp32s3?.interface!=='esp-lcd-spi-rgb565-v1')||driver.transport!=='spi'||hardware.display.connection?.kind!=='spi')throw new Error('ESP firmware display requires a native SPI RGB565 driver package');
+		if(hardware.display.connection.frequencyHz>(driver.maxFrequencyHz??40000000))throw new Error('Display SPI frequency exceeds the selected native driver limit');
 	}
 	// Reuse the declarative board/chip catalog; no duplicate lists of valid pins.
 	const filesystem=(description.nativeImports??[]).some(binding=>binding.name.startsWith('silicts.fs.'));
@@ -113,7 +116,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	for(const drive of validated.drives??[])if(drive.connection)controllers.add(`${drive.connection.kind}:${drive.connection.port}`);
 	if(console.transport==='uart')controllers.add(`uart:${console.port}`);
 	if(legacyTouch)controllers.add(`i2c:${legacyTouch.port}`);
-	const claimedControllers=new Set(),chip=CHIP_PROFILES[board.chip];
+	const claimedControllers=new Set(),chip=resolveHardwareChip(hardware);
 	if(!Array.isArray(native.claimedControllers??[]))throw new Error('Native controller claims must be an array');
 	for(const controller of native.claimedControllers??[]){
 		const ports={spi:chip.spiPorts,i2c:chip.i2cPorts,uart:chip.uartPorts}[controller?.kind],key=`${controller?.kind}:${controller?.port}`;

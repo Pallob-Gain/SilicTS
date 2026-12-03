@@ -27,6 +27,7 @@ mod execution;
 pub mod filesystem;
 mod gc;
 pub use gc::{CollectionStats, MemoryStatistics};
+mod board_policy;
 mod gpio;
 mod hardware;
 mod io;
@@ -495,7 +496,7 @@ impl Package {
     pub fn description_json(&self) -> String {
         let mut output = String::from("{\"type\":\"package\",\"application\":");
         if let Some(hardware) = &self.hardware {
-            hardware.json(&mut output, self.on_data.as_deref());
+            hardware.json_with_policy(&mut output, self.on_data.as_deref(), true);
         } else {
             output.push_str("null");
         }
@@ -685,6 +686,7 @@ impl Package {
             b"UVMN" => 23,
             b"UVMO" => 24,
             b"UVMP" => 25,
+            b"UVMQ" => 26,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1103,10 +1105,15 @@ impl Package {
                 .as_mut()
                 .ok_or("peripherals require hardware metadata")?;
             peripherals::read(&mut reader, description, version)?;
-            description.validate(widgets.len(), functions.len())?;
+            if version < 26 {
+                description.validate(widgets.len(), functions.len())?;
+            }
             let mut callbacks = std::collections::BTreeSet::new();
             for irq in &description.interrupts {
                 let id = irq.function;
+                if id >= functions.len() {
+                    return Err("invalid GPIO interrupt function".into());
+                }
                 if !callbacks.insert(id)
                     || startup == Some(id)
                     || events.contains(&Some(id))
@@ -1218,14 +1225,18 @@ impl Package {
                 .as_mut()
                 .ok_or("touch metadata requires hardware metadata")?;
             description.read_touch(&mut reader, &mut decoded_strings)?;
-            description.validate(widgets.len(), functions.len())?;
+            if version < 26 {
+                description.validate(widgets.len(), functions.len())?;
+            }
         }
         if version >= 17 {
             let description = hardware
                 .as_mut()
                 .ok_or("display orientation requires hardware metadata")?;
             description.read_display_orientation(&mut reader)?;
-            description.validate(widgets.len(), functions.len())?;
+            if version < 26 {
+                description.validate(widgets.len(), functions.len())?;
+            }
         }
         if version >= 19 {
             let mut storage = 0usize;
@@ -1267,15 +1278,27 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("touch orientation requires hardware metadata")?;
-            description.read_touch_orientation(&mut reader)?;
-            description.validate(widgets.len(), functions.len())?;
+            description.read_touch_orientation(&mut reader, version >= 26)?;
+            if version < 26 {
+                description.validate(widgets.len(), functions.len())?;
+            }
         }
         if version >= 21 {
             let description = hardware.as_mut().ok_or("storage requires hardware metadata")?;
             description.drives = storage_config::read(&mut reader, &mut decoded_strings)?;
-            description.validate(widgets.len(), functions.len())?;
+            if version < 26 { description.validate(widgets.len(), functions.len())?; }
         } else if native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.name.starts_with("silicts.fs."))) {
             return Err("filesystem imports require UVM21 storage metadata".into());
+        }
+        if version >= 26 {
+            let description = hardware
+                .as_mut()
+                .ok_or("board policy requires hardware metadata")?;
+            description.board_policy = Some(board_policy::BoardPolicy::read(
+                &mut reader,
+                &mut decoded_strings,
+            )?);
+            description.validate(widgets.len(), functions.len())?;
         }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());

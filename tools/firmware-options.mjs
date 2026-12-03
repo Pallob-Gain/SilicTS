@@ -1,12 +1,12 @@
 // SilicTS firmware core settings. Project license not selected.
-import { CHIP_PROFILES } from '../hardware/catalog.mjs';
+import { chipForBoard } from '../hardware/board-packages.mjs';
 
 export const CORE_DEBUG_LEVELS = Object.freeze(['none', 'error', 'warn', 'info', 'debug', 'verbose']);
 
 export function resolveFirmwareOptions(options, board) {
 	const coreDebugLevel = options.coreDebugLevel ?? 'info';
 	if (!CORE_DEBUG_LEVELS.includes(coreDebugLevel)) throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
-	const frequencies = CHIP_PROFILES[board.chip]?.cpuFrequenciesMHz;
+	const frequencies = chipForBoard(board).cpuFrequenciesMHz;
 	if (!Array.isArray(frequencies) || !frequencies.length) throw new Error('Board chip has no supported CPU frequency list');
 	const requested = options.cpuFrequency ?? 'highest';
 	const cpuFrequencyMHz = requested === 'highest' ? Math.max(...frequencies)

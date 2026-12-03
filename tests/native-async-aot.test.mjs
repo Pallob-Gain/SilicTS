@@ -69,7 +69,7 @@ export const NATIVE_BINDINGS=[
 			(await readFile(catalog, 'utf8')).replace('const modules = [', 'const modules = [asyncFixture, '));
 		const { compileSource } = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);
 		const binary = compileSource(source, { fileName: join(directory, 'main.ts'), target: 'desktop' });
-		assert.equal(binary.toString('ascii', 0, 4), 'UVME');
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 		const input = join(directory, 'async.uvm');
 		await writeFile(input, binary);
 		const metadata = join(directory, 'async.tsv');

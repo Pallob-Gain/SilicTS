@@ -56,7 +56,7 @@ test('for supports multiple declarations, expression initializers, omitted claus
 		for(;;){sum++;break;}
 		for(;index<4;index++);
 		console.log(sum,index);`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM2', 'Loops reuse existing instructions and package formats');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ', 'Loops reuse existing instructions and package formats');
 	const result = execute(binary);
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['17 4']);
@@ -126,7 +126,7 @@ test('imported loop helpers remain pure and preserve reactive dependencies', () 
 		render(Screen,{display});`, {
 		'logic.ts': `export function sum(limit:number):number{let sum=0;for(let index=0;index<limit;index++){if(index===1)continue;if(index===5)break;sum+=index;}return sum;}`,
 	}, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMH');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const result = execute(binary, ['click 2', 'reset']);
 	healthy(result);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ['5', '9', '5']);

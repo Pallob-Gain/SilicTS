@@ -16,7 +16,7 @@ after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output)
 
 function compare(source, files = {}) {
 	const fileName = join(temporary, `case-${sequence++}.ts`), binary = compileSource(source, { fileName, files });
-	assert.equal(binary.subarray(0, 4).toString(), 'UVMD');
+	assert.equal(binary.subarray(0, 4).toString(), 'UVMQ');
 	const packageName = `${fileName}.uvm`; writeFileSync(packageName, binary);
 	const actual = spawnSync(runtime, [packageName], { cwd: root, input: 'quit\n', encoding: 'utf8', timeout: 10000, windowsHide: true });
 	assert.equal(actual.error, undefined); assert.equal(actual.status, 0, actual.stderr || actual.stdout);

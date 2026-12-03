@@ -51,11 +51,33 @@ async function run(source, { fault = false, reset = false, budget, commands = []
 	return { snapshots, logs };
 }
 
-test('async and timer capabilities select UVMA while unused async helpers keep older packages', () => {
-	assert.equal(compile(`async function unused():Promise<void>{await Promise.resolve();}console.log('plain');`).readUInt16LE(4), 2);
-	assert.equal(compile(`let value=0;async function unused():Promise<void>{console.log(value);await Promise.resolve();}console.log('plain');`).readUInt16LE(4), 2);
+test('async and timer capabilities compile while unused async helpers add no runtime work', () => {
+	assert.deepEqual(compile(`async function unused():Promise<void>{await Promise.resolve();}console.log('plain');`), compile(`console.log('plain');`));
+	assert.deepEqual(compile(`let value=0;async function unused():Promise<void>{console.log(value);await Promise.resolve();}console.log('plain');`), compile(`let value=0;console.log('plain');`));
 	const binary = compile(`async function work():Promise<void>{await new Promise(resolve=>setTimeout(resolve,1));}await work();`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMA'); assert.equal(binary.readUInt16LE(4), 10);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
+});
+
+test('UVM26 policy preserves immediate synchronous startup failure and GPIO cleanup', async () => {
+	const result = await run(`import {gpio} from '@silicts/hardware';const led=gpio.output({pin:7});
+		led.write(true);try{throw new Error('panic');}finally{console.error('cleanup');}`, { fault: true });
+	assert.equal(result.snapshots[0].faulted, true);
+	assert.deepEqual(result.snapshots[0].gpio, []);
+	assert.deepEqual(result.snapshots[0].logs, ['cleanup']);
+	assert.equal('boardPolicy' in result.snapshots[0].application, false);
+});
+
+test('UVM26 policy preserves top-level await and explicit async Promise ordering', async () => {
+	const result = await run(`import {gpio} from '@silicts/hardware';const led=gpio.output({pin:7});
+		async function value():Promise<number>{return 42;}
+		led.write(true);const pending=value();console.log('before');
+		await new Promise<void>(resolve=>setTimeout(resolve,10));
+		console.log('value',await pending);led.write(false);console.log('done');`);
+	assert.deepEqual(result.snapshots[0].logs, ['before']);
+	assert.equal(result.snapshots[0].faulted, false);
+	assert.equal(result.snapshots[0].gpio[0].value, true);
+	assert.deepEqual(result.logs, ['before', 'value 42', 'done']);
+	assert.equal(result.snapshots.at(-1).gpio[0].value, false);
 });
 
 test('microtasks run after their current task and before the next timer', async () => {

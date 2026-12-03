@@ -20,6 +20,7 @@ import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols } from
 import { firmwareStorage } from './firmware-storage.mjs';
 import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
+import { validateDriverSnapshots } from '../hardware/drivers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -32,7 +33,8 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
-	const board=firmwareBoard(manifest.target);
+	const board=firmwareBoard(manifest.hardware ?? manifest.target);
+	check(board.id===manifest.target,'Frozen board identity disagrees with firmware target');
 	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
 	let buildOptions,resolvedConfig;
 	if(manifest.buildOptions!==undefined) {
@@ -62,11 +64,13 @@ export async function verifyFirmware(directory,tools) {
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
-	let description,features,guiWidgets;
+	let description,features,guiWidgets,driverSnapshots;
 	if(manifest.features!==undefined||manifest.externalAssetBytes||manifest.storage!==undefined||Object.hasOwn(manifest,'guiWidgets')) {
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
+		if(manifest.hardware!==undefined)check(JSON.stringify(manifest.hardware)===JSON.stringify(description.application),'Frozen hardware configuration disagrees with the verified package');
+		if(description.application?.boardPolicy)driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
 		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
 		if(Object.hasOwn(manifest,'guiWidgets'))guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:manifest.nativeLibraries});
 		if(features?.filesystem)validateFirmwareHardware(description,{},manifest.console?.transport??'uart');
@@ -120,7 +124,7 @@ export async function verifyFirmware(directory,tools) {
 	// Older manifests predate selective factories/controls and may legitimately
 	// contain unused implementations. Apply absence checks only to new plans.
 	const driverSymbols=Object.hasOwn(manifest.features??{},'displayDriver')
-		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries}):undefined;
+		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries,driverSnapshots}):undefined;
 	const peripheralSymbols=Object.hasOwn(manifest.features??{},'peripheralDrivers')
 		?validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries}):undefined;
 	const widgetSymbols=guiWidgets!==undefined
@@ -138,7 +142,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,target:board.id,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

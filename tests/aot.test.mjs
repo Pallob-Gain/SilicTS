@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, rename, readdir, stat } from '
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
+import { encodePackage, OP } from '../compiler/bytecode.mjs';
 import { findClang, parseAot, buildAot } from '../tools/aot.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -74,11 +75,15 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
 				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
 			});
-			assert.equal(binary.toString('ascii', 0, 4), 'UVMK');
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
+			assert.equal(description.application.boardPolicy.version, 1);
+			assert.deepEqual(description.application.boardPolicy.drivers.map(driver => driver.id),
+				[description.application.display.driver, description.application.touch.driver]);
 			const result = equal(app, ['click 2', 'reset']);
+			assert.equal('boardPolicy' in result.replies[0].application, false);
 			assert.equal(result.replies[1].widgets[1].text, '1');
 			assert.equal(result.replies[2].widgets[1].text, '0');
 		});
@@ -136,12 +141,26 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			const legacy = compileFileArtifact(join(root, 'examples', 'counter', 'app.tsx'));
 			assert.equal(legacy.binary.toString('ascii', 0, 4), 'UVM1');
 			assert.equal(equal(await compile(legacy.binary), ['click 3', 'click 4', 'reset']).status, 0);
-			const serial = compileSource(`import {uart} from '@uvm/hardware';
-				const port=uart.open({port:'UART1',pins:{tx:17,rx:18}});
-				port.onReadable(()=>{let byte=port.read();while(byte!==null){port.write(byte);byte=port.read();}});`,
-			{ fileName: join(directory, 'legacy.ts') });
+			// Current bootstrap compilation emits UVM26. Build a genuine UVM3
+			// fixture so this test continues exercising the legacy loader/AOT path.
+			const serial = encodePackage({
+				minimumVersion: 3, constants: ['startup', 'receive', null], states: [],
+				functions: [
+					{ name: 0, registers: 1, instructions: [[OP.CONST, 0, 2, 0], [OP.RETURN, 0, 0, 0]] },
+					{ name: 1, registers: 3, instructions: [
+						[OP.SERIAL_READ, 0, 0, 0], [OP.CONST, 1, 2, 0], [OP.EQ, 2, 0, 1],
+						[OP.JUMP_FALSE, 2, 0, 5], [OP.RETURN, 1, 0, 0],
+						[OP.SERIAL_WRITE, 0, 0, 0], [OP.JUMP, 0, 0, 0],
+					] },
+				],
+				widgets: [], bindings: [], events: [], startup: 0,
+				application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null,
+					uarts: [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: 1 }] },
+			});
 			assert.equal(serial.toString('ascii', 0, 4), 'UVM3');
-			assert.equal(equal(await compile(serial), ['serial 0 00017fff', 'reset']).status, 0);
+			const result = equal(await compile(serial), ['serial 1 00017fff', 'reset']);
+			assert.equal(result.status, 0);
+			assert.equal(result.replies[1].serialTx.map(record => record.data).join(''), '00017fff');
 		});
 
 		await t.test('scalar operations, direct helper calls and error identity match at O0 and O2', async () => {

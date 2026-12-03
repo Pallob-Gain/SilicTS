@@ -27,7 +27,7 @@ mod application {
 }
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-#[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+#[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
 #[repr(C)]
 #[derive(Default)]
 struct TouchProfile {
@@ -41,14 +41,16 @@ struct TouchProfile {
 }
 
 extern "C" {
-    #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+    #[cfg(all(feature = "gui", feature = "profiling"))]
+    fn uvm_display_benchmark(iterations: u32, metrics: *mut u64) -> i32;
+    #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
     fn uvm_touch_profile_read(profile: *mut TouchProfile);
-    #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+    #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
     fn uvm_touch_profile_reset();
     fn uvm_board_id() -> *const std::ffi::c_char;
-    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
+    #[cfg(all(feature = "gui", uvm_touch))]
     fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
-    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
+    #[cfg(all(feature = "gui", uvm_touch))]
     fn uvm_touch_open(
         port: u32,
         sda: u32,
@@ -62,7 +64,7 @@ extern "C" {
         rotation: i32,
         calibration_flags: u32,
     ) -> i32;
-    #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
+    #[cfg(all(feature = "gui", uvm_touch))]
     fn uvm_touch_close();
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
     fn uvm_gpio_set_mode(pin: u32, mode: u32, initial: u32) -> i32;
@@ -319,7 +321,7 @@ impl PlatformHardware for Hardware {
         if hardware.target != board || hardware.chip != "esp32s3" {
             return Err(format!("Firmware requires the {board} target"));
         }
-        #[cfg(all(feature = "gui", not(uvm_touch_ft6336g)))]
+        #[cfg(all(feature = "gui", not(uvm_touch)))]
         if hardware.resolved_touch()?.is_some() {
             return Err("Touch driver is not included in this firmware".into());
         }
@@ -420,11 +422,10 @@ impl PlatformHardware for Hardware {
         }
         #[cfg(feature = "gui")]
         if let Some(display) = &hardware.display {
-            let driver = match display.driver.as_str() {
-                "st7789" => 0,
-                "ili9341" => 1,
-                _ => return Err("Physical display supports ST7789 or ILI9341 over SPI".into()),
-            };
+            if display.driver != env!("UVM_FIRMWARE_DISPLAY_DRIVER") {
+                return Err("Display driver differs from the selected native package".into());
+            }
+            let driver = selected_driver::DISPLAY_SELECTOR;
             let Connection::Spi {
                 bus,
                 cs,
@@ -479,11 +480,11 @@ impl PlatformHardware for Hardware {
         {
             return Err("Virtual touch is only available in the desktop simulator".into());
         }
-        #[cfg(all(feature = "gui", uvm_touch_ft6336g))]
+        #[cfg(all(feature = "gui", uvm_touch))]
         if let Some(touch) = hardware.resolved_touch()? {
             let (width, height) = device.display.ok_or("Physical touch requires a display")?;
-            if touch.driver != "ft6336g" {
-                return Err("Physical touch supports FT6336G over I2C".into());
+            if touch.driver != env!("UVM_FIRMWARE_TOUCH_DRIVER") {
+                return Err("Touch driver differs from the selected native package".into());
             }
             // Panel mirror flags correct LCD address order, not FT6336G sensor
             // coordinates. Sensor axis swaps/mirrors use independent calibration;
@@ -748,7 +749,7 @@ impl PlatformHardware for Hardware {
             uvm_peripherals_close_all();
             #[cfg(feature = "gui")]
             {
-                #[cfg(uvm_touch_ft6336g)]
+                #[cfg(uvm_touch)]
                 uvm_touch_close();
                 uvm_display_close();
             }
@@ -917,9 +918,24 @@ fn command(
     renderer: &mut Option<(u64, Renderer)>,
     line: &str,
 ) {
+    #[cfg(all(feature = "gui", feature = "profiling"))]
+    if let Some(count) = line.strip_prefix("display-benchmark ") {
+        let Ok(iterations) = count.trim().parse::<u32>() else {
+            println!("console.error: display-benchmark expects 1..500 transfers");
+            return;
+        };
+        let mut metrics = [0u64; 3];
+        let result = unsafe { uvm_display_benchmark(iterations, metrics.as_mut_ptr()) };
+        if result == 0 {
+            println!("console.info: Display benchmark: iterations={} pixels={} elapsed_us={}; reset restores the UI", metrics[0], metrics[1], metrics[2]);
+        } else {
+            println!("console.error: Display benchmark failed: {}", result);
+        }
+        return;
+    }
     if line == "profile reset" {
         runtime.reset_profile();
-        #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+        #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
         unsafe {
             uvm_touch_profile_reset();
         }
@@ -937,7 +953,7 @@ fn command(
             memory.reclaimed_nodes, memory.peak_scratch_bytes);
         println!("console.info: Physical memory bytes: internal_free={} largest={} minimum={} psram_free={} main_stack_min_free={}",
             physical[0], physical[1], physical[2], physical[3], physical[4]);
-        #[cfg(all(feature = "gui", uvm_touch_ft6336g, feature = "profiling"))]
+        #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
         {
             let mut touch = TouchProfile::default();
             unsafe { uvm_touch_profile_read(&mut touch) };
@@ -1061,7 +1077,7 @@ fn run() -> Result<(), String> {
                     renderer = None;
                 }
             }
-            #[cfg(uvm_touch_ft6336g)]
+            #[cfg(uvm_touch)]
             {
                 let (mut x, mut y) = (0u32, 0u32);
                 match unsafe { uvm_touch_poll(&mut x, &mut y) } {
@@ -1168,4 +1184,9 @@ pub extern "C" fn uvm_firmware_main() {
     if let Err(error) = run() {
         println!("console.error: Firmware startup failed: {error}");
     }
+}
+
+#[cfg(feature = "gui")]
+mod selected_driver {
+    include!(concat!(env!("OUT_DIR"), "/selected_driver.rs"));
 }

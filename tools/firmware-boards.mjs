@@ -1,20 +1,19 @@
 // SilicTS firmware board and console configuration. Project license not selected.
-import { resolveTarget, usesOnboardDisplay } from '../hardware/catalog.mjs';
+import { resolveTarget, resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
 
 // Packages before explicit touch metadata inherited the onboard controller.
 // An explicit null means display-only, even on a board with integrated touch.
 export function firmwareLegacyTouch(hardware, board) {
 	if (!hardware?.display || Object.hasOwn(hardware, 'touch')) return null;
-	board ??= hardware.target ? resolveTarget(hardware.target) : null;
+	board ??= hardware.target ? resolveHardwareBoard(hardware) : null;
 	return board && usesOnboardDisplay(board, hardware.display, hardware.buses ?? []) ? board.defaultTouch ?? null : null;
 }
 
-const supported = ['uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'];
-
 export function firmwareBoard(target) {
-	if (!supported.includes(target)) throw new Error(`Unsupported firmware target ${String(target)}; supported: ${supported.join(', ')}`);
-	const board = resolveTarget(target);
-	if (board.chip !== 'esp32s3' || ![8, 16].includes(board.firmware?.flashSizeMiB)) throw new Error('Invalid ESP32-S3 firmware board configuration');
+	let board;
+	try { board = target && typeof target === 'object' ? resolveHardwareBoard(target) : resolveTarget(target); }
+	catch (error) { throw new Error(`Unsupported firmware target: ${error.message}`); }
+	if (board.chip !== 'esp32s3' || ![8, 16].includes(board.firmware?.flashSizeMiB)) throw new Error('Unsupported firmware target: requires an ESP32-S3 board with 8 or 16 MiB flash');
 	return board;
 }
 

@@ -23,7 +23,7 @@ function compile(source,target='desktop') {
 
 test('all twelve global numeric types preserve widths, precision and exact integer values',async()=>{
 	const app=compile(arithmetic);
-	assert.equal(app.bytes.subarray(0,4).toString(),'UVMO');
+	assert.equal(app.bytes.subarray(0,4).toString(),'UVMQ');
 	assert.deepEqual((await execute(runtime,[app.input])).logs,arithmeticLogs);
 });
 
@@ -41,9 +41,9 @@ test('usize and isize use the compiled target width in the interpreter',async()=
 	assert.deepEqual((await execute(runtime,[compile(source,'desktop').input])).logs,['size 4294967296','done']);
 });
 
-test('ordinary numbers retain old package encoding and IEEE semantics',async()=>{
+test('ordinary numbers retain IEEE semantics in board-policy packages',async()=>{
 	const app=compile(`console.log('number',16777216+1,1/2);console.log('done');`);
-	assert.notEqual(app.bytes.subarray(0,4).toString(),'UVMO');
+	assert.equal(app.bytes.subarray(0,4).toString(),'UVMQ');
 	assert.deepEqual((await execute(runtime,[app.input])).logs,['number 16777217 0.5','done']);
 });
 

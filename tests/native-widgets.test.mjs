@@ -33,7 +33,7 @@ test('native widgets use typed controlled callbacks and reset correctly', () => 
 		<Checkbox label="Notify" checked={enabled.value} onChange={value=>enabled.value=value}/>
 		<Dropdown options={['A','B','C']} selected={selected.value} onChange={value=>selected.value=value}/>
 		<Calendar value={date.value} onChange={value=>date.value=value}/><Text>{text.value}</Text>`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMJ');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	const replies = run(binary, ['input 1 "Hello 世界"', 'input 2 false', 'input 3 true', 'input 4 2', 'input 5 "2024-02-29"', 'reset']);
 	assert.equal(replies[0].faulted, false);
 	assert.equal(replies[1].widgets[1].value, 'Hello 世界');
@@ -84,7 +84,7 @@ test('native widget attributes accept parentheses, Boolean shorthand and JSX tex
 
 test('Widgets example compiles board defaults into UVM19 with external artwork', () => {
 	const artifact = compileFileArtifact(join(root, 'examples/widgets/main.ts'), { target: 'hosyond-esp32s3-2.8cap', assets: 'external' });
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMJ');
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(artifact.assets.length, 2);
 	assert.ok(artifact.binary.length < 65536);
 });

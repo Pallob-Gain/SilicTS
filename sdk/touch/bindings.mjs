@@ -18,7 +18,7 @@ export function configureTouch(value, context) {
 		const info = configuration(value.connection, ['bus', 'address', 'reset', 'interrupt'], ['bus']);
 		const bus = context.resource(info.bus, 'bus');
 		if (bus?.kind !== 'i2c') throw new Error('Touch connection.bus must reference an opened I2C bus handle');
-		connection = { kind: 'i2c', bus: bus.index, address: info.address ?? 0x38,
+		connection = { kind: 'i2c', bus: bus.index, address: info.address,
 			reset: info.reset ?? null, interrupt: info.interrupt ?? null };
 	}
 	return { driver: value.driver, connection, ...(orientation !== undefined ? { orientation } : {}) };

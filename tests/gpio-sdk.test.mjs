@@ -13,9 +13,9 @@ const target = 'uvm-esp32s3-reference';
 const imports = `import {gpio,adc,pwm,ledc,pcnt,mcpwm,rmt} from '@uvm/hardware';`;
 const compile = (source, files = {}) => compileSource(source, { target, fileName: join(root, 'out/gpio-sdk-main.tsx'), files });
 
-test('peripheral resources and GPIO edges select UVM12 while unused SDK imports preserve old packages', () => {
-	assert.equal(compile(`${imports}console.log('legacy');`).readUInt16LE(4), 2);
-	assert.equal(compile(`${imports}const button=gpio.input({pin:6,pull:'up'});console.log(button.read());`).readUInt16LE(4), 2);
+test('peripheral resources and GPIO edges compile while unused SDK imports add no bindings', () => {
+	assert.deepEqual(compile(`${imports}console.log('legacy');`), compile(`console.log('legacy');`));
+	assert.equal(compile(`${imports}const button=gpio.input({pin:6,pull:'up'});console.log(button.read());`).readUInt16LE(4), 26);
 	for (const source of [
 		`const button=gpio.input({pin:6,pull:'up',edge:'both',debounceMs:30});button.onChange(level=>console.log(level));`,
 		`const analog=adc.open({pin:1});console.log(analog.read());`,
@@ -25,8 +25,8 @@ test('peripheral resources and GPIO edges select UVM12 while unused SDK imports 
 		`const tx=rmt.open({pin:16});tx.transmit(new Uint32Array([rmt.symbol(true,500,false,500)]));`,
 	]) {
 		const binary = compile(imports + source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMC');
-		assert.equal(binary.readUInt16LE(4), 12);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.readUInt16LE(4), 26);
 	}
 });
 
@@ -92,7 +92,7 @@ test('GPIO edge registration requires an input, one typed callback, and entry-le
 	]) assert.throws(() => compile(imports + source), error);
 });
 
-test('attachInterrupt declares an explicit trigger with optional level argument and removeInterrupt selects UVM12', () => {
+test('attachInterrupt declares an explicit trigger with optional level argument and removeInterrupt', () => {
 	for (const source of [
 		`const button=gpio.input({pin:6,pull:'up'});button.attachInterrupt(level=>console.log(level),'rising');`,
 		`const trigger='falling';const button=gpio.input({pin:6});button.attachInterrupt(()=>console.log('pressed'),trigger);`,
@@ -100,8 +100,8 @@ test('attachInterrupt declares an explicit trigger with optional level argument 
 		`const button=gpio.input({pin:6});button.removeInterrupt();`,
 	]) {
 		const binary = compile(imports + source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMC');
-		assert.equal(binary.readUInt16LE(4), 12);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.readUInt16LE(4), 26);
 	}
 });
 
@@ -126,19 +126,19 @@ test('attachInterrupt validates trigger, callback and exclusive top-level pin ow
 		/Reactive|reactive|pure|hardware/);
 });
 
-test('GPIO mode methods and executable helpers retain opaque handles and select UVM12', () => {
+test('GPIO mode methods and executable helpers retain opaque handles', () => {
 	for (const module of ['@silicts/hardware', '@uvm/hardware']) {
 		for (const mode of ['input', 'input-pullup', 'input-pulldown', 'output', 'output-open-drain']) {
 			const binary = compile(`import {gpio,setMode,getMode,type GpioPin,type GpioMode} from '${module}';
 				const pin=gpio.input({pin:6});
 				function configure(value:GpioPin,mode:GpioMode):void{setMode(value,mode);console.log(getMode(value));}
 				pin.setMode('${mode}');console.log(pin.getMode());configure(pin,'${mode}');`);
-			assert.equal(binary.readUInt16LE(4), 12);
+			assert.equal(binary.readUInt16LE(4), 26);
 		}
 	}
 	assert.equal(compile(`import {gpio,setMode,getMode} from '@silicts/hardware';
-		const pin=gpio.output({pin:7});pin.write(true);`).readUInt16LE(4), 2);
-	assert.equal(compile(`${imports}const pin=gpio.input({pin:6});pin.setMode('output');pin.write(true);`).readUInt16LE(4), 12);
+		const pin=gpio.output({pin:7});pin.write(true);`).readUInt16LE(4), 26);
+	assert.equal(compile(`${imports}const pin=gpio.input({pin:6});pin.setMode('output');pin.write(true);`).readUInt16LE(4), 26);
 });
 
 test('GPIO mode changes preserve static ownership and reject invalid shapes and hidden reactive effects', () => {
@@ -176,6 +176,6 @@ test('RMT symbol packing is executable SDK source rather than compiler API dispa
 	const altered = text.replace('return duration0 +', 'return 1 + duration0 +');
 	assert.notEqual(altered, text);
 	const binary = compile(source);
-	assert.equal(binary.readUInt16LE(4), 9);
+	assert.equal(binary.readUInt16LE(4), 26);
 	assert.notDeepEqual(compile(source, { [helper]: altered }), binary);
 });

@@ -108,9 +108,9 @@ test('reset creates fresh shared values and joins old worker resources', async (
 	assert.deepEqual(result.logs, ['reset result 1', 'done', 'reset result 1', 'done']);
 });
 
-test('unused threading imports leave existing package versions and native imports alone', () => {
+test('unused threading imports link no thread native imports', () => {
 	const {binary}=files.compile(`console.log('no threads');`);
-	assert.ok(binary.readUInt16LE(4)<23);
+	assert.equal(binary.includes(Buffer.from('silicts.thread.')), false);
 });
 
 test('copied shared buffers preserve their type without cross-thread aliases', async () => {

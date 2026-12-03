@@ -5,9 +5,7 @@
 #include "uvm_board_config.h"
 #include "uvm_i2c.h"
 #ifdef UVM_WITH_GUI
-#ifdef UVM_DISPLAY_ILI9341
-#include "uvm_panel_ili9341.h"
-#endif
+#include "uvm_selected_driver.h"
 #include "uvm_display_orientation.h"
 #endif
 #include "uvm_console.h"
@@ -307,24 +305,20 @@ int32_t uvm_display_set_brightness(double percent) {
 }
 
 int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode, int32_t rotation, uint32_t mirrors, uint32_t color_order, uint32_t invert_color) {
-    if (driver > 1 || (driver == 1 && !((width == 240 && height == 320) || (width == 320 && height == 240)))) return ESP_ERR_INVALID_ARG;
-    /* Reject unlinked drivers before changing a live display or allocating DMA. */
-#ifndef UVM_DISPLAY_ST7789
-    if (driver == 0) return ESP_ERR_NOT_SUPPORTED;
-#endif
-#ifndef UVM_DISPLAY_ILI9341
-    if (driver == 1) return ESP_ERR_NOT_SUPPORTED;
-#endif
-    if ((port != 2 && port != 3) || width < 1 || width > 320 || height < 1 || height > 320 || mode > 3 || hz == 0 || hz > 40000000 || !valid_pin(sck) || !valid_pin(mosi) || !valid_pin(dc) || (miso >= 0 && !valid_pin(miso)) || (cs >= 0 && !valid_pin(cs)) || (reset >= 0 && !valid_pin(reset))) return ESP_ERR_INVALID_ARG;
+    /* One selected native factory; reject mismatched setup before allocation. */
+    if (driver != UVM_SELECTED_DISPLAY_SELECTOR) return ESP_ERR_NOT_SUPPORTED;
+    if ((port != 2 && port != 3) || width < 1 || width > 4096 || height < 1 || height > 4096 || mode > 3 || hz == 0 || hz > 40000000 || !valid_pin(sck) || !valid_pin(mosi) || !valid_pin(dc) || (miso >= 0 && !valid_pin(miso)) || (cs >= 0 && !valid_pin(cs)) || (reset >= 0 && !valid_pin(reset))) return ESP_ERR_INVALID_ARG;
     if ((rotation != -1 && !uvm_rotation_valid(rotation)) || mirrors > 3 || color_order > 1 || invert_color > 1) return ESP_ERR_INVALID_ARG;
     if (rotation >= 0) {
         bool swap = rotation == 90 || rotation == 270;
-        uint32_t max_width = swap ? 320 : 240, max_height = swap ? 240 : 320;
-        if (width > max_width || height > max_height || (driver == 1 && (width != max_width || height != max_height))) return ESP_ERR_INVALID_ARG;
+        uint32_t max_width = swap ? UVM_SELECTED_DISPLAY_HEIGHT : UVM_SELECTED_DISPLAY_WIDTH;
+        uint32_t max_height = swap ? UVM_SELECTED_DISPLAY_WIDTH : UVM_SELECTED_DISPLAY_HEIGHT;
+        if (width > max_width || height > max_height || (UVM_SELECTED_DISPLAY_EXACT && (width != max_width || height != max_height))) return ESP_ERR_INVALID_ARG;
     }
     uvm_display_close();
-    bool onboard = driver == 1 && UVM_BOARD_BACKLIGHT_PIN >= 0 && port == 2 &&
-        sck == 12 && mosi == 11 && miso == 13 && cs == 10 && dc == 46 && reset == -1;
+    bool onboard = UVM_BOARD_BACKLIGHT_PIN >= 0 && port == UVM_BOARD_DISPLAY_PORT &&
+        sck == UVM_BOARD_DISPLAY_SCK && mosi == UVM_BOARD_DISPLAY_MOSI && miso == UVM_BOARD_DISPLAY_MISO &&
+        cs == UVM_BOARD_DISPLAY_CS && dc == UVM_BOARD_DISPLAY_DC && reset == UVM_BOARD_DISPLAY_RESET;
     if (onboard) {
         gpio_config_t backlight = { .pin_bit_mask = 1ULL << (UVM_BOARD_BACKLIGHT_PIN & 63), .mode = GPIO_MODE_OUTPUT };
         esp_err_t error = gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 0);
@@ -353,26 +347,18 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
     error = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)host, &io, &panel_io);
     /* The old ILI adapter unconditionally used BGR; keep that only for old
      * packages. New descriptions carry panel-specific color calibration. */
-    bool bgr = rotation < 0 ? driver == 1 : color_order == 1;
+    bool bgr = rotation < 0 ? UVM_SELECTED_DISPLAY_LEGACY_BGR : color_order == 1;
     esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = bgr ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
-    if (error == ESP_OK) {
-        error = ESP_ERR_NOT_SUPPORTED;
-#ifdef UVM_DISPLAY_ILI9341
-        if (driver == 1) error = uvm_new_panel_ili9341(panel_io, &device, &panel);
-#endif
-#ifdef UVM_DISPLAY_ST7789
-        if (driver == 0) error = esp_lcd_new_panel_st7789(panel_io, &device, &panel);
-#endif
-    }
+    if (error == ESP_OK) error = UVM_SELECTED_PANEL_FACTORY(panel_io, &device, &panel);
     if (error == ESP_OK) error = esp_lcd_panel_reset(panel);
     if (error == ESP_OK) error = esp_lcd_panel_init(panel);
     if (error == ESP_OK && rotation >= 0) {
-        uint8_t axes = uvm_orientation_madctl(rotation, mirrors, driver == 1);
+        uint8_t axes = uvm_orientation_madctl(rotation, mirrors, UVM_SELECTED_DISPLAY_REVERSE_AXES);
         error = esp_lcd_panel_mirror(panel, (axes & 0x40) != 0, (axes & 0x80) != 0);
         if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, (axes & 0x20) != 0);
         if (error == ESP_OK) error = esp_lcd_panel_invert_color(panel, invert_color != 0);
     } else if (error == ESP_OK) {
-        if (driver == 1) error = esp_lcd_panel_mirror(panel, width <= height, false);
+        if (UVM_SELECTED_DISPLAY_LEGACY_MIRROR_X) error = esp_lcd_panel_mirror(panel, width <= height, false);
         if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, width > height);
     }
     if (error == ESP_OK) error = esp_lcd_panel_disp_on_off(panel, true);
@@ -390,6 +376,32 @@ int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const 
     if (error == ESP_OK && xSemaphoreTake(transfer_done, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
     return error;
 }
+
+
+#ifdef UVM_PROFILE
+/* Diagnostic only: identical path/buffers on baseline and selected-driver builds.
+ * Allocation/setup is outside timing; every flush includes byte swap and DMA completion. */
+int32_t uvm_display_benchmark(uint32_t iterations, uint64_t *metrics) {
+    if (!panel || !metrics || iterations < 1 || iterations > 500) return ESP_ERR_INVALID_ARG;
+    const uint32_t rows = panel_height < 16 ? panel_height : 16;
+    const uint32_t length = panel_width * rows * 2;
+    uint8_t *pixels = heap_caps_malloc(length, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!pixels) return ESP_ERR_NO_MEM;
+    memset(pixels, 0x5a, length);
+    metrics[0] = metrics[1] = metrics[2] = 0;
+    const int64_t started = esp_timer_get_time();
+    int32_t error = ESP_OK;
+    for (uint32_t i = 0; i < iterations; i++) {
+        error = uvm_display_flush(0, 0, panel_width - 1, rows - 1, pixels, length);
+        if (error != ESP_OK) break;
+        metrics[0]++;
+    }
+    metrics[2] = (uint64_t)(esp_timer_get_time() - started);
+    metrics[1] = metrics[0] * panel_width * rows;
+    heap_caps_free(pixels);
+    return error;
+}
+#endif
 
 #endif /* UVM_WITH_GUI */
 

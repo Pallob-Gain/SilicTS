@@ -1,7 +1,23 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
 // Consume verified package metadata, preserving implicit touch in older packages.
 import { firmwareLegacyTouch } from './firmware-boards.mjs';
-import { resolveTarget, usesOnboardDisplay } from '../hardware/catalog.mjs';
+import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { nativeDriver } from '../hardware/drivers.mjs';
+const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
+
+export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
+	return ['display', 'touch'].flatMap(kind => {
+		const id = features[kind + 'Driver'];
+		if (!features.gui || id == null) return [];
+		const selected = nativeDriver(kind, id, { project });
+		const locked = policies.find(policy => policy.kind === kind);
+		if (locked && (locked.id !== selected.driver.id || locked.version !== selected.driver.version || locked.sha256 !== selected.driver.sha256))
+			throw new Error(`Selected ${kind} driver package differs from compiled configuration; rebuild the .uvm package`);
+		return [selected];
+	});
+}
 
 const peripheralComponents = Object.freeze({
 	adc: 'esp_adc',
@@ -31,7 +47,7 @@ export function firmwareFeatures(description) {
 	// Full-brightness startup only uses GPIO. Include PWM for an actual linked
 	// brightness call on the onboard panel, never merely because a board has one.
 	if (hardware?.display && hardware.target && (description.nativeImports ?? []).some(binding => binding.name === 'uvm.display.brightness.set')) {
-		const board = resolveTarget(hardware.target);
+		const board = resolveHardwareBoard(hardware);
 		if (board.defaultDisplay?.backlightPin !== undefined && usesOnboardDisplay(board, hardware.display, hardware.buses ?? [])) peripheralDrivers.add('ledc');
 	}
 	for (const binding of description.nativeImports ?? []) {
@@ -77,7 +93,7 @@ export function validateFirmwareFeatures(features, description) {
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
-export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [] } = {}) {
+export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], project, policies = [] } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
@@ -96,15 +112,15 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		cargoFeatures.push('threading');
 	}
 	if (features.gui) {
-		if (!['st7789', 'ili9341'].includes(features.displayDriver)) throw new Error(`Unsupported ESP32 display driver: ${features.displayDriver}`);
-		if (features.touchDriver !== null && features.touchDriver !== 'ft6336g') throw new Error(`Unsupported ESP32 touch driver: ${features.touchDriver}`);
-		if (features.displayDriver === 'ili9341') sources.push('uvm_panel_ili9341.c');
-		if (features.touchDriver === 'ft6336g') {
-			sources.push('uvm_touch_ft6336.c');
-			defines.push('UVM_TOUCH_FT6336G');
+		for (const { driver, native } of firmwareDriverPackages(features, { project, policies })) {
+			for (const file of native.sources) {
+				const source = path.resolve(driver.baseDirectory, file);
+				sources.push(path.dirname(source) === path.resolve(platformSources) ? path.basename(source) : source);
+			}
+			requires.push(...native.requires);
+			defines.push(...native.defines);
 		}
-		requires.push('esp_lcd');
-		defines.push('UVM_WITH_GUI', `UVM_DISPLAY_${features.displayDriver.toUpperCase()}`, 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
+		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');
 	}
 	if (features.network) {

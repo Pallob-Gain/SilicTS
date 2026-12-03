@@ -1,6 +1,6 @@
 # Hosyond ES3C28P display and touch
 
-This example targets the user-specified **Hosyond ESP32-S3 2.8-inch capacitive display board**, original model **ES3C28P**, with **N16R8 (16 MiB flash / 8 MiB octal PSRAM)**. The original wiring notes remain in [the board definition](../../hardware/boards/hosyond-esp32s3-2.8cap.ts).
+This example targets the user-specified **Hosyond ESP32-S3 2.8-inch capacitive display board**, original model **ES3C28P**, with **N16R8 (16 MiB flash / 8 MiB octal PSRAM)**. Wiring is defined in [the board JSON](../../hardware/boards/hosyond-esp32s3-2.8cap.json); original hardware provenance is preserved in the [hardware guide](../../hardware/README.md#hosyond-source-specification-provenance).
 
 Build from the repository root after [installing the ESP32 toolchain](../../docs/firmware-guide.md):
 

@@ -67,6 +67,26 @@ function decode(buffer) {
 			rotation: u16(), mirrorX: Boolean(u8()), mirrorY: Boolean(u8()), colorOrder: u8() ? 'bgr' : 'rgb', invertColor: Boolean(u8()),
 		});
 	}
+	if (version >= 19) assert.equal(u16(), 0, 'Native widget descriptor count');
+	if (version >= 20) assert.equal(u8(), 0, 'Touch calibration flags');
+	if (version >= 21) assert.equal(u16(), 0, 'Storage drive count');
+	if (version >= 26) {
+		assert.equal(u8(), 1, 'Board policy schema');
+		assert.match(string(), /^[0-9a-f]{64}$/, 'Board configuration identity');
+		const pins = u16(); offset += pins * 4;
+		for (let index = 0; index < 3; index++) { const ports = u8(); offset += ports; }
+		const frequencies = u8(); offset += frequencies * 2;
+		u8(); // Flash capacity.
+		if (u8()) offset += 7; // Optional console UART.
+		u16(); // Backlight pin.
+		const adcPins = u8(); offset += adcPins + 4;
+		for (let drivers = u8(); drivers > 0; drivers--) {
+			string(); string(); assert.match(string(), /^[0-9a-f]{64}$/);
+			u8(); u8();
+			if (u8()) { offset += 6; const sizes = u8(); offset += sizes * 4; }
+			u16(); u32();
+		}
+	}
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
 	return { constants, states, functions, widgets, bindings, events, application, startup };
 }
@@ -163,9 +183,9 @@ export function App() { const count = state(0); return <View><Text>Count: {count
 test('main.ts compiles a display-free startup with logging and scalar state', () => {
 	const binary = compileSource(`import { log, state } from '@uvm/core';
 		const count = state(0); count.value = 2; const first = count.value; log(first);`, { fileName: 'main.ts' });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM2');
-	assert.equal(binary.readUInt16LE(4), 2);
-	assert.equal(binary.readUInt16LE(6), 2);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.readUInt16LE(6), 26);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const output = decode(binary);
 	assert.deepEqual(output.widgets, []);

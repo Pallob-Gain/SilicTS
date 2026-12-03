@@ -1,8 +1,11 @@
-// uVM hardware description. A project license has not yet been selected.
-import type { ChipDefinition } from '@uvm/hardware/definitions';
-
-export default {
-	"id": "desktop",
+{
+	"format": "silicts-chip-v1",
+	"id": "esp32s3",
+	"cpuFrequenciesMHz": [
+		80,
+		160,
+		240
+	],
 	"pins": [
 		{
 			"number": 0,
@@ -320,62 +323,6 @@ export default {
 		},
 		{
 			"number": 21,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 22,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 23,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 24,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 25,
 			"capabilities": [
 				"input",
 				"output",
@@ -709,216 +656,6 @@ export default {
 				"i2c",
 				"uart"
 			]
-		},
-		{
-			"number": 49,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 50,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 51,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 52,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 53,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 54,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 55,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 56,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 57,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 58,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 59,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 60,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 61,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 62,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
-		},
-		{
-			"number": 63,
-			"capabilities": [
-				"input",
-				"output",
-				"pull-up",
-				"pull-down",
-				"open-drain",
-				"interrupt",
-				"spi",
-				"i2c",
-				"uart"
-			]
 		}
 	],
 	"spiPorts": [
@@ -929,11 +666,27 @@ export default {
 		0,
 		1
 	],
-	"peripherals": { "adcPins": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "ledcChannels": 4, "pcntUnits": 4, "mcpwmGroups": 2, "rmtTxChannels": 4 },
+	"peripherals": {
+		"adcPins": [
+			1,
+			2,
+			3,
+			4,
+			5,
+			6,
+			7,
+			8,
+			9,
+			10
+		],
+		"ledcChannels": 4,
+		"pcntUnits": 4,
+		"mcpwmGroups": 2,
+		"rmtTxChannels": 4
+	},
 	"uartPorts": [
 		0,
 		1,
 		2
 	]
-} satisfies ChipDefinition;
-
+}

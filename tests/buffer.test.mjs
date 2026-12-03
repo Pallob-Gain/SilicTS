@@ -30,10 +30,10 @@ function compare(source) {
 	assert.deepEqual(result.logs, expected.stdout.trimEnd().split('\n'));
 }
 
-test('binary memory selects UVM11 while unused Buffer imports and helpers do not', () => {
+test('binary memory compiles while unused Buffer imports and helpers add no runtime work', () => {
 	const binary = compile(`import {Buffer} from '@uvm/buffer';console.log(Buffer.from('uVM').toString());`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMB'); assert.equal(binary.readUInt16LE(4), 11);
-	assert.equal(compile(`import {Buffer} from '@uvm/buffer';function unused(){return Buffer.alloc(8);}console.log('old');`).readUInt16LE(4), 2);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
+	assert.deepEqual(compile(`import {Buffer} from '@uvm/buffer';function unused(){return Buffer.alloc(8);}console.log('old');`), compile(`console.log('old');`));
 });
 
 test('ArrayBuffer views share storage while typed-array slices and constructors copy', () => compare(`
