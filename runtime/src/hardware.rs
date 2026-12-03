@@ -138,7 +138,7 @@ fn optional_pin(value: usize) -> Option<usize> {
 }
 
 impl Hardware {
-    pub(super) fn read(
+    pub(super) fn read<const CHECK_HARDWARE: bool>(
         reader: &mut Reader<'_>,
         strings: &mut usize,
         widgets: usize,
@@ -252,7 +252,7 @@ impl Hardware {
                 orientation: None,
             });
         }
-        if version < 26 {
+        if CHECK_HARDWARE && version < 26 {
             hardware.validate(widgets, functions)?;
         }
         Ok(hardware)

@@ -439,6 +439,50 @@ pub fn emit_registration_with_registries(
     registry_module: Option<&Path>,
     async_registry_module: Option<&Path>,
 ) -> Result<String, String> {
+    emit_registration_impl(
+        program,
+        package_path,
+        registry_module,
+        async_registry_module,
+        None,
+    )
+}
+
+/// Emit a fixed MCU registration whose static hardware was checked on the host.
+///
+/// This emits text, not a proof that `program` and `package_path` match. A trusted
+/// executable build must derive the unmodified program and full-byte identity
+/// from the same snapshot loaded by the normal checked package reader, and link
+/// that snapshot with its matching native object. The CLI's --fixed-firmware
+/// path performs this validation. CRC32 detects accidental changes; it does not
+/// authenticate untrusted input or permit bypassing the checked host loader.
+pub fn emit_fixed_registration_with_registries(
+    program: &Program,
+    package_path: &Path,
+    registry_module: Option<&Path>,
+    async_registry_module: Option<&Path>,
+    expected_length: usize,
+    expected_crc32: u32,
+) -> Result<String, String> {
+    if !(16..=uvm_runtime::MAX_PACKAGE_BYTES).contains(&expected_length) {
+        return Err("fixed firmware package length must be 16 bytes..8 MiB".into());
+    }
+    emit_registration_impl(
+        program,
+        package_path,
+        registry_module,
+        async_registry_module,
+        Some((expected_length, expected_crc32)),
+    )
+}
+
+fn emit_registration_impl(
+    program: &Program,
+    package_path: &Path,
+    registry_module: Option<&Path>,
+    async_registry_module: Option<&Path>,
+    fixed_identity: Option<(usize, u32)>,
+) -> Result<String, String> {
     program.validate()?;
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     let kernels = scalar::kernels(program);
@@ -463,12 +507,29 @@ pub fn emit_registration_with_registries(
         }
     }
     out.push_str("}\npub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
-    let loader = match (registry_module.is_some(), async_registry_module.is_some()) {
-        (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
-        (false, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), &[], native_async_bindings::BINDINGS)?",
-        (true, false) => "Package::from_reader_with_registry(std::io::Cursor::new(bytes), native_bindings::BINDINGS)?",
-        (false, false) => "Package::from_reader(std::io::Cursor::new(bytes))?",
+    let loader = if let Some((length, checksum)) = fixed_identity {
+        let registry = if registry_module.is_some() {
+            "native_bindings::BINDINGS"
+        } else {
+            "&[]"
+        };
+        let async_registry = if async_registry_module.is_some() {
+            "native_async_bindings::BINDINGS"
+        } else {
+            "&[]"
+        };
+        format!("unsafe {{ Package::from_fixed_aot_bytes_with_registries(bytes, {length}usize, {checksum}u32, {registry}, {async_registry}) }}?")
+    } else {
+        match (registry_module.is_some(), async_registry_module.is_some()) {
+            (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
+            (false, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), &[], native_async_bindings::BINDINGS)?",
+            (true, false) => "Package::from_reader_with_registry(std::io::Cursor::new(bytes), native_bindings::BINDINGS)?",
+            (false, false) => "Package::from_reader(std::io::Cursor::new(bytes))?",
+        }.into()
     };
+    if fixed_identity.is_some() {
+        out.push_str("    // SAFETY: the trusted firmware builder fully validated the same immutable\n    // package snapshot before emitting native code. The full-byte identity\n    // below guards include_bytes! input replacement; it is not authentication.\n    // Only static hardware validation moves to the host. Bounds, runtime\n    // operation checks and native ABI validation remain active.\n");
+    }
     writeln!(out, "    if uvm_runtime::aot::ABI_VERSION != {} {{ return Err(\"AOT runtime ABI mismatch\".into()); }}\n    let bytes: &'static [u8] = include_bytes!({package_path:?});\n    let package = {loader};\n    let functions: Vec<NativeFunction> = vec![", program.abi_version).unwrap();
     for id in 0..program.functions.len() {
         writeln!(out, "        uvm_aot_fn_{id},").unwrap();

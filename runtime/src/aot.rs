@@ -2,8 +2,13 @@
 //! Versioned, opaque ABI shared by the LLVM backend and the portable runtime.
 //!
 //! Compiled code is trusted executable code, not a sandbox boundary. The package
-//! verifier still runs before native attachment. Neither Rust value layouts nor
-//! pointers to application-managed objects cross this interface.
+//! verifier still runs before native attachment. Fixed MCU builds may perform
+//! general static hardware validation on the host for the same immutable bytes
+//! loaded through Package's unsafe fixed-AOT entry point; length/whole-file CRC
+//! guard accidental changes, not authenticity. Bytecode, native ABI/identity and
+//! live-operation checks remain enabled. Safe loaders retain full validation.
+//! Neither Rust value layouts nor pointers to application-managed objects cross
+//! this interface.
 
 use super::{execution::Machine, Package};
 

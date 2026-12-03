@@ -39,8 +39,18 @@ Target/chip/revision, actual buses, GPIOs, UARTs, display, touch, and storage re
 
 ## Validation and execution
 
-The compiler validates board configuration and installed driver packages, then freezes the required limits and driver identities. Rust independently checks the bounded policy, supported platform limits, used driver geometry/transport, pin ownership, controllers, console settings, and storage bounds before execution. New boards and controllers using these contracts do not require additions to board-name or driver-name whitelists.
+The compiler validates board configuration and installed driver packages, then freezes the required limits and driver identities. The normal Rust loader independently checks the bounded policy, supported platform limits, used driver geometry/transport, pin ownership, controllers, and storage bounds. Firmware build tools also check console and native-library resource claims. New boards and controllers using these contracts do not require additions to board-name or driver-name whitelists.
 
 The digest identifies a build configuration; it is not a signature and does not grant trust to self-declared hardware capabilities. Package CRC and compiled-program identity checks remain required. Firmware construction verifies the selected native driver's content identity against installed sources. The generated firmware manifest retains the verified hardware description for upload and artifact verification.
+
+### Fixed AOT firmware validation boundary
+
+The fixed MCU build moves general static hardware validation to the development computer. The AOT CLI's `--fixed-firmware` registration path reads one bounded, owned byte snapshot, calculates its length and whole-file CRC32, and fully validates that same snapshot with the normal Rust loader before lowering native code. It does not reopen the file to calculate identity after validation. Console/native claims and selected driver sources are checked by the firmware builder before linking.
+
+Generated registration embeds that package with `include_bytes!` and calls the unsafe `Package::from_fixed_aot_bytes_with_registries` loader. Its safety contract requires the immutable bytes and registries to come from that trusted, fully checked build and match the linked native program. The loader rejects a different length or CRC32; this CRC covers the header as well as the payload. It detects accidental replacement or corruption and is not authentication or permission to accept arbitrary unvalidated packages. The public text emitter alone does not establish this provenance.
+
+Only repeated general hardware-policy checks are omitted from this MCU loading path, allowing their code to be removed by the linker. Bounded decoding, package format and payload checksum checks, bytecode verification, native ABI/program identity, lazy asset integrity and live operation/resource safety remain enabled. Allocation limits, bounds checks, cancellation/watchdog checkpoints and cleanup are unchanged. This optimization does not change the package encoding or AOT ABI.
+
+Safe public loaders, desktop simulation, ordinary host registration and `--mode vm` firmware continue full on-load hardware validation, including older packages. Fixed AOT firmware can still use an older package when it has passed the full host checks; it is not a general loader for new runtime-supplied packages.
 
 Parsing occurs at load/mount, outside operation and rendering loops. The format adds no JSON parser, runtime package discovery, or per-transfer driver selection. Native source and dependencies are selected by the build tooling. See the [board and driver guide](../board-and-driver-guide.md).

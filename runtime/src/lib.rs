@@ -605,7 +605,7 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_source(
+        Self::from_source::<true>(
             &mut std::io::Cursor::new(bytes),
             false,
             registry,
@@ -632,12 +632,46 @@ impl Package {
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
         let mut source: Box<dyn PackageRead> = Box::new(source);
-        let mut package = Self::from_source(source.as_mut(), true, registry, async_registry)?;
+        let mut package = Self::from_source::<true>(source.as_mut(), true, registry, async_registry)?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
 
-    fn from_source(
+    /// Load the immutable package linked with one fixed, host-validated AOT image.
+    ///
+    /// General board/resource policy validation is performed by the trusted build
+    /// instead of being linked into this loader. Bounded decoding, bytecode checks,
+    /// lazy asset checks and live-operation validation remain enabled.
+    ///
+    /// # Safety
+    /// The caller must derive these exact bytes and their native registration from
+    /// a package fully accepted by the ordinary checked loader and firmware build
+    /// validation. The bytes and registry must remain immutable and match the
+    /// linked native code and selected board/drivers. `expected_length` and
+    /// `expected_crc32` must be emitted by that trusted build from the complete
+    /// package bytes, including the header; the guard detects corruption or build
+    /// mixups but is not authentication or proof of hardware validity. Never use
+    /// this entry point for downloaded packages or application-supplied data.
+    pub unsafe fn from_fixed_aot_bytes_with_registries(
+        bytes: &'static [u8],
+        expected_length: usize,
+        expected_crc32: u32,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+    ) -> Result<Self> {
+        if bytes.len() != expected_length
+            || bytes.len() > MAX_PACKAGE_BYTES
+            || crc32(bytes) != expected_crc32
+        {
+            return Err("fixed AOT package identity mismatch".into());
+        }
+        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
+        let mut package = Self::from_source::<false>(source.as_mut(), true, registry, async_registry)?;
+        package.assets.package_source = Some(std::cell::RefCell::new(source));
+        Ok(package)
+    }
+
+    fn from_source<const CHECK_HARDWARE: bool>(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
@@ -902,7 +936,7 @@ impl Package {
             if startup >= functions.len() {
                 return Err("invalid startup function".into());
             }
-            let hardware = Hardware::read(
+            let hardware = Hardware::read::<CHECK_HARDWARE>(
                 &mut reader,
                 &mut decoded_strings,
                 widget_count,
@@ -1105,7 +1139,7 @@ impl Package {
                 .as_mut()
                 .ok_or("peripherals require hardware metadata")?;
             peripherals::read(&mut reader, description, version)?;
-            if version < 26 {
+            if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
             let mut callbacks = std::collections::BTreeSet::new();
@@ -1225,7 +1259,7 @@ impl Package {
                 .as_mut()
                 .ok_or("touch metadata requires hardware metadata")?;
             description.read_touch(&mut reader, &mut decoded_strings)?;
-            if version < 26 {
+            if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
@@ -1234,7 +1268,7 @@ impl Package {
                 .as_mut()
                 .ok_or("display orientation requires hardware metadata")?;
             description.read_display_orientation(&mut reader)?;
-            if version < 26 {
+            if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
@@ -1279,14 +1313,16 @@ impl Package {
                 .as_mut()
                 .ok_or("touch orientation requires hardware metadata")?;
             description.read_touch_orientation(&mut reader, version >= 26)?;
-            if version < 26 {
+            if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
         if version >= 21 {
             let description = hardware.as_mut().ok_or("storage requires hardware metadata")?;
             description.drives = storage_config::read(&mut reader, &mut decoded_strings)?;
-            if version < 26 { description.validate(widgets.len(), functions.len())?; }
+            if CHECK_HARDWARE && version < 26 {
+                description.validate(widgets.len(), functions.len())?;
+            }
         } else if native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.name.starts_with("silicts.fs."))) {
             return Err("filesystem imports require UVM21 storage metadata".into());
         }
@@ -1298,7 +1334,9 @@ impl Package {
                 &mut reader,
                 &mut decoded_strings,
             )?);
-            description.validate(widgets.len(), functions.len())?;
+            if CHECK_HARDWARE {
+                description.validate(widgets.len(), functions.len())?;
+            }
         }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
@@ -3651,6 +3689,9 @@ mod tests_v9;
 
 #[cfg(test)]
 mod tests_aot;
+
+#[cfg(test)]
+mod tests_fixed_aot;
 
 #[cfg(test)]
 mod tests_platform;

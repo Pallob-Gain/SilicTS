@@ -24,7 +24,7 @@ built-in: 499800, 499798, 499802, 499798, 499802, 499798, 499802, 499798, 499802
 external: 499819, 499818, 499822, 499818, 499822, 499818, 499822, 499818, 499822
 ```
 
-Package discovery, JSON parsing, input hashing and native dependency selection happen on the build host. The generated adapter calls the selected native factory, and pixel transfer/DMA handling retains the existing native implementation. Binary policy validation happens at package load, outside drawing and peripheral operation loops. The policy is excluded from recurring runtime/UI snapshots.
+Package discovery, JSON parsing, input hashing and native dependency selection happen on the build host. The generated adapter calls the selected native factory, and pixel transfer/DMA handling retains the existing native implementation. In this initial migration measurement, binary policy validation happened at package load, outside drawing and peripheral operation loops. The fixed AOT optimization below moves that static validation to the build host. The policy is excluded from recurring runtime/UI snapshots.
 
 ## Extensibility and artifact checks
 
@@ -43,7 +43,7 @@ The GTK4/LVGL simulator smoke test passed at 320 × 240, including GTK signals a
 | Firmware application image | 2,107,472 bytes | 2,125,904 bytes | +18,432 bytes (+0.87%) |
 | `.uvm` package | 9,956 bytes | 10,462 bytes | +506 bytes |
 
-These sizes exclude profiling instrumentation. The migration adds binary policy data and general validation while retaining older package support. It preserves the measured transfer performance; it does not reduce this application's firmware size.
+These sizes exclude profiling instrumentation. The initial migration added binary policy data and general validation while retaining older package support. The following fixed AOT optimization removes the general validator from the MCU image.
 
 A separate headless `examples/primitives/main.ts` firmware was built for the same display-equipped board and verified without flashing. Its application image was 911,776 bytes. Artifact and symbol checks confirmed GUI/LVGL, display/touch drivers, networking, filesystem, threading, and optional peripheral drivers were omitted. Board defaults alone do not enable their subsystems. Shared platform GPIO support remains linked.
 
@@ -52,6 +52,25 @@ A separate headless `examples/primitives/main.ts` firmware was built for the sam
 `npm test` completed type-checking, workspace build/Rust tests, and 762 JavaScript tests including the LLVM O0/O2 comparisons without skipped cases. That run reported 757 passes and five outdated expectations about package headers, appended sections, or driver-limit diagnostics. Those expectations were corrected; rerunning all affected files passed 51/51 cases plus 9/9 system cases. The final board/driver package suites passed 22/22, including hash round trips, source changes, and source-independent verification. The complete long-running suite was not repeated after these focused corrections.
 
 Separate firmware artifact checks passed for the final widgets build, the external board/driver build, and the headless build. The simulator smoke test and physical-device checks above provide additional coverage; they do not establish performance for untested hardware or drivers.
+
+## Fixed AOT: validate static hardware during the build
+
+The follow-up optimization uses the same packages, clocks, selected drivers and non-profiling build settings. The compiler and firmware builder still reject invalid configuration; the Rust AOT tool fully validates one package snapshot before generating native code. Its generated fixed loader checks the embedded bytes against the build's length and whole-file CRC32, retains bounded decoding and live operation checks, and omits repeated general hardware validation. Safe loaders, the simulator and explicit VM firmware retain full validation. See the [firmware guide](firmware-guide.md#fixed-aot-configuration-validation) for the trust boundary.
+
+| Application image | Before optimization | Fixed AOT | Reduction |
+| --- | ---: | ---: | ---: |
+| Widgets | 2,125,904 bytes | 2,102,096 bytes | 23,808 bytes (1.12%) |
+| Headless primitives | 911,776 bytes | 887,648 bytes | 24,128 bytes (2.65%) |
+
+The widgets image is also 5,376 bytes smaller than the pre-migration baseline. Its `.uvm` remains 10,462 bytes; the savings come from linked code and diagnostics, not removing application data.
+
+ELF inspection and artifact verification confirmed that both fixed AOT images omit `Hardware::validate`, board/driver policy validators, and static peripheral/storage configuration validators. The previous `Hardware::validate` function alone occupied 8,352 bytes. Decoder code and the dynamic RMT argument checker remain present. A separately built `--mode vm` headless image retained general hardware validation. The headless AOT image still omits GUI/display/touch, networking, filesystem, application threads and optional peripheral drivers; it was not flashed.
+
+The normal optimized widgets image was uploaded to COM46. Nine logical tab changes, two button callbacks and reset passed on the physical firmware, and function timing was confirmed disabled. This checks application behavior through the console input path; it does not measure physical finger latency.
+
+A separate profiling build repeated the same 100-strip native transfer test with one warm-up and nine samples. Its median was **499,813 µs**, compared with **499,800 µs** before this optimization: a 0.0026% difference, with no meaningful transfer regression observed. Samples were `499808, 499813, 499813, 499813, 499813, 499813, 499813, 499813, 499813` µs. Normal firmware was restored afterward and the same control/reset checks passed again. Profiling images are not used in the size table.
+
+Focused validation passed five runtime fixed-loader regressions, four AOT registration regressions, eleven existing lowering tests and seventeen firmware-plan/symbol/configuration checks. These cover identity mismatches, host rejection of invalid hardware, unchanged LLVM output, legacy compatibility, retained decoder/bytecode checks and lazy asset reads.
 
 ## Repeat the transfer measurement
 

@@ -1,9 +1,10 @@
 // uVM AOT compiler command line. Project license not yet selected.
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use uvm_aot::{
-    emit_host_with_registries, emit_llvm, emit_registration_with_registries, ir::Program,
+    emit_fixed_registration_with_registries, emit_host_with_registries, emit_llvm,
+    emit_registration_with_registries, ir::Program,
 };
 use uvm_runtime::{Package, MAX_PACKAGE_BYTES};
 mod registry;
@@ -20,6 +21,7 @@ struct Options {
     async_native_registry: Option<PathBuf>,
     async_native_module: Option<PathBuf>,
     describe: bool,
+    fixed_firmware: bool,
 }
 
 fn default_triple() -> Result<&'static str, String> {
@@ -51,7 +53,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable embedded package.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -80,10 +82,18 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_registry = None;
     let mut async_native_module = None;
     let mut describe = false;
+    let mut fixed_firmware = false;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
             describe = true;
+            continue;
+        }
+        if option == "--fixed-firmware" {
+            if fixed_firmware {
+                return Err("duplicate AOT option: --fixed-firmware".into());
+            }
+            fixed_firmware = true;
             continue;
         }
         if ![
@@ -140,6 +150,11 @@ fn parse() -> Result<Option<Options>, String> {
         fs::canonicalize(input).map_err(|error| format!("cannot resolve package: {error}"))?;
     if llvm.is_none() && !describe {
         return Err("--emit-llvm or --describe is required".into());
+    }
+    if fixed_firmware && (registration.is_none() || host.is_some()) {
+        return Err(
+            "--fixed-firmware requires --emit-registration and excludes --emit-host".into(),
+        );
     }
     let llvm = llvm.map(absolute).transpose()?;
     let host = host.map(absolute).transpose()?;
@@ -223,6 +238,7 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_registry,
         async_native_module,
         describe,
+        fixed_firmware,
         triple: match triple {
             Some(triple) => triple,
             None => default_triple()?.into(),
@@ -297,8 +313,26 @@ fn run() -> Result<(), String> {
     }
     let bindings = registry::load(options.native_registry.as_deref())?;
     let async_bindings = registry::load_async(options.async_native_registry.as_deref())?;
-    let package =
-        Package::from_reader_with_registries(BufReader::new(file), bindings, async_bindings)?;
+    let (package, fixed_identity) = if options.fixed_firmware {
+        // Identity and full verification must use the same bounded snapshot.
+        // Reopening the source after validation would admit a changed board.
+        let mut bytes = Vec::new();
+        file.take(MAX_PACKAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot snapshot package: {error}"))?;
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err("package exceeds 8 MiB".into());
+        }
+        let identity = (bytes.len(), whole_package_crc32(&bytes));
+        let package =
+            Package::from_reader_with_registries(Cursor::new(bytes), bindings, async_bindings)?;
+        (package, Some(identity))
+    } else {
+        (
+            Package::from_reader_with_registries(BufReader::new(file), bindings, async_bindings)?,
+            None,
+        )
+    };
     if options.describe {
         println!("{}", package.description_json());
     }
@@ -327,15 +361,24 @@ fn run() -> Result<(), String> {
         write_output(path, &text)?;
     }
     if let Some(path) = &options.registration {
-        write_output(
-            path,
-            &emit_registration_with_registries(
+        let registration = if let Some((length, checksum)) = fixed_identity {
+            emit_fixed_registration_with_registries(
                 &program,
                 &options.input,
                 options.native_module.as_deref(),
                 options.async_native_module.as_deref(),
-            )?,
-        )?;
+                length,
+                checksum,
+            )?
+        } else {
+            emit_registration_with_registries(
+                &program,
+                &options.input,
+                options.native_module.as_deref(),
+                options.async_native_module.as_deref(),
+            )?
+        };
+        write_output(path, &registration)?;
     }
     if !options.describe {
         println!(
@@ -347,6 +390,17 @@ fn run() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn whole_package_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
 }
 
 fn main() {

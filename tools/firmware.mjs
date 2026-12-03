@@ -21,6 +21,7 @@ import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } f
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { preparePthreadCompatibility } from './firmware-pthread.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
+import { firmwarePackageValidation } from './firmware-package-policy.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -210,7 +211,7 @@ export async function buildFirmware(options) {
 	const app=join(directory,'application.rs'),ir=join(directory,'application.ll'),object=join(directory,'application.o');
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware']:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
@@ -260,6 +261,7 @@ export async function buildFirmware(options) {
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	if(description.application?.boardPolicy)manifest.hardware=description.application;
 	manifest.driverPackages=selectedDrivers.map(({driver})=>driverSnapshot(driver));
+	manifest.packageValidation=firmwarePackageValidation(mode,binary);
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
 	manifest.profiling=Boolean(options.profile);

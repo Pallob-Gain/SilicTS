@@ -35,6 +35,39 @@ node tools/silicts.mjs build examples/firmware/main.tsx --target uvm-esp32s3-ref
 node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --setup
 ```
 
+### Fixed AOT configuration validation
+
+The default AOT firmware build validates static board and driver configuration on
+the development computer. The firmware builder checks selected native sources,
+console settings and native-library resource claims. Its Rust AOT tool fully
+validates one bounded, owned package snapshot with the normal loader before
+emitting native code. It computes the embedded length and whole-file CRC32 from
+that same snapshot, rather than reopening the source after validation.
+
+Generated registration uses an unsafe loader restricted to this immutable,
+host-validated embedded package and its matching registries/native program. The
+MCU compares the byte length and full-file CRC32, including the header, before
+loading. This guards against accidental corruption or replacing the package
+between generation and linking; it is not authentication and cannot establish
+trust for arbitrary input. The builder selects the internal AOT tool's
+`--fixed-firmware` registration mode automatically; no extra firmware option is
+needed.
+
+The repeated general board/hardware validators, including legacy board rules,
+can then be omitted from the linked MCU image. Bounded package parsing, format
+and checksum checks, bytecode verification, native ABI/program identity, lazy
+asset checks and live operation safety remain active. Runtime bounds/allocation
+limits, cancellation/watchdog checkpoints and cleanup are unchanged. Native
+application instructions and selected driver calls are unchanged; this is a
+loading/code-size optimization, not a different execution mode.
+
+The simulator, safe public package loaders, ordinary host registration and
+`--mode vm` firmware retain full on-load validation, including older packages.
+Older packages can also be built as fixed AOT firmware after passing the full
+host checks. Rebuild firmware when changing its package, board or native drivers;
+the fixed loader is not an API for loading a new package at runtime. See the
+[validation contract](spec/package-v26.md#fixed-aot-firmware-validation-boundary).
+
 ### Console destination
 
 Console routing is selected when **building firmware**, not when compiling the
