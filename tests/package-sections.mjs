@@ -52,8 +52,29 @@ export function packageSections(bytes) {
 		}
 		sections.driveEnd = offset;
 	}
-	if (version >= 26) sections.boardPolicy = offset;
-	else assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
+	if (version >= 26) {
+		sections.boardPolicy = offset;
+		offset++; string(); const pins = u16(); offset += pins * 4;
+		for (let i = 0; i < 3; i++) { const count = u8(); offset += count; }
+		const clocks = u8(); offset += clocks * 2; offset++;
+		if (u8()) offset += 7;
+		offset += 2; const adc = u8(); offset += adc + 4;
+		for (let drivers = u8(); drivers > 0; drivers--) {
+			string(); string(); string(); offset += 2;
+			if (u8()) { offset += 6; const sizes = u8(); offset += sizes * 4; }
+			offset += 6;
+		}
+	}
+	if (version >= 27) {
+		sections.fonts = offset;
+		for (let count = u16(); count > 0; count--) {
+			offset++; const length = u32(); offset += 4;
+			if (u8()) string(); else offset += length;
+		}
+		table('fontFamilies', 4); sections.defaultFontFamily = offset; offset += 2;
+		table('fontRefs', 4);
+	}
+	assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
 	assert.ok(offset <= bytes.length, 'Section offsets must stay inside the package');
 	return sections;
 }

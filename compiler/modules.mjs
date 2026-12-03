@@ -20,6 +20,7 @@ export function canonicalSdkModule(name) {
 export class SourceGraph {
 	apiSymbols = new Map();
 	assetImports = new Map();
+	fontImports = new Map();
 	functions = new Set();
 	classes = new Set();
 	namespaces = new Set();
@@ -99,13 +100,14 @@ export class SourceGraph {
 		const clause = statement.importClause;
 		if (clause?.isTypeOnly || (clause?.namedBindings && ts.isNamedImports(clause.namedBindings) &&
 			clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every(item => item.isTypeOnly))) return;
-		if (ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.png')) {
+		if (ts.isStringLiteral(statement.moduleSpecifier) && /\.(png|ttf)$/.test(statement.moduleSpecifier.text)) {
 			const module = statement.moduleSpecifier.text;
+			const font = module.endsWith('.ttf');
 			if ((!module.startsWith('./') && !module.startsWith('../')) || !clause?.name || clause.isTypeOnly || clause.namedBindings || statement.attributes)
-				this.fail(statement, 'PNG assets require a relative default import, such as import logo from "./logo.png"');
+				this.fail(statement, `${font ? 'TTF fonts' : 'PNG assets'} require a relative default import, such as import ${font ? 'font from "./font.ttf"' : 'logo from "./logo.png"'}`);
 			// Keep the local binding: wildcard ambient modules share one aliased
 			// default-export symbol across otherwise distinct PNG imports.
-			this.assetImports.set(this.checker.getSymbolAtLocation(clause.name), {
+			(font ? this.fontImports : this.assetImports).set(this.checker.getSymbolAtLocation(clause.name), {
 				file: path.resolve(path.dirname(statement.getSourceFile().fileName), module), node: statement,
 			});
 			return;

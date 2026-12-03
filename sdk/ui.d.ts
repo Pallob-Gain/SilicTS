@@ -18,6 +18,10 @@ declare module '@uvm/ui' {
 	export function state(value: null): State<null>;
 	/** Use an explicit native type, for example state<u32>(0), to retain its width. */
 	export function state<T extends number>(value: T): State<T>;
+	/** Opaque compile-time TrueType asset supplied by a relative .ttf import. */
+	export interface FontSource { readonly __silictsFontSource: unique symbol }
+	/** One face serves both weights; a distinct bold face falls back to normal. */
+	export type FontFamily = FontSource | { normal: FontSource; bold?: FontSource };
 	export interface Style {
 		flex?: number;
 		flexDirection?: 'row' | 'column';
@@ -25,8 +29,10 @@ declare module '@uvm/ui' {
 		justifyContent?: 'flex-start' | 'center' | 'flex-end';
 		backgroundColor?: string;
 		color?: string;
-		/** Application font size in logical display pixels, independent of desktop DPI. */
+		/** Font size in logical display pixels, 0..256 (0 renders as 1), independent of desktop DPI. */
 		fontSize?: number;
+		/** Static imported face/family, inherited by descendant text and controls. */
+		fontFamily?: FontFamily;
 		padding?: number;
 		gap?: number;
 		width?: number;
@@ -71,5 +77,10 @@ declare module '@uvm/ui' {
 
 declare module '*.png' {
 	const source: import('@uvm/ui').ImageSource;
+	export default source;
+}
+
+declare module '*.ttf' {
+	const source: import('@uvm/ui').FontSource;
 	export default source;
 }

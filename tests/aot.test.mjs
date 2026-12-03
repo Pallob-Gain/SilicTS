@@ -75,7 +75,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
 				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
 			});
-			assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });

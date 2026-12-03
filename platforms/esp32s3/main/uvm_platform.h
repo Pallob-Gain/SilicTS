@@ -27,6 +27,8 @@ int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const 
 void uvm_display_close(void);
 int32_t uvm_display_set_brightness(double percent);
 int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length);
+int32_t uvm_asset_map(uint32_t offset, uint32_t length, const uint8_t **bytes, uint32_t *handle);
+void uvm_asset_unmap(uint32_t handle);
 int32_t uvm_console_read(uint8_t *bytes, uint32_t length);
 void uvm_scheduler_yield(void);
 double uvm_wall_time_ms(void);

@@ -158,6 +158,7 @@ impl Simulator {
             &session.assets,
             options.asset_cache_mib as usize * 1024 * 1024,
         )?;
+        session.install_fonts(&mut renderer)?;
         renderer.sync(&session.snapshot)?;
         let descriptors = application["uarts"].as_array().cloned().unwrap_or_default();
         let mut rows = BTreeMap::new();

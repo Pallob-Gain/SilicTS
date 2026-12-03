@@ -1,5 +1,7 @@
 # Images, web resources, storage, and memory
 
+Fonts also follow `--assets embedded|external`, including the default display fonts. Import a `.ttf` into `style.fontFamily`; see the [font asset guide](font-assets-guide.md) for inheritance, native flash mapping and supported formats. New bootstrap GUI packages use UVM27, superseding the older feature-version examples below.
+
 Web resources use a separate byte-preserving path from display images. Build with `--public-dir DIR` to package CSS, original PNG/SVG files, static HTML, or other regular files under routes relative to that directory. `--assets embedded|external` applies to both paths. Display PNG imports still become RGBA8 pixels; files in the public directory retain their original bytes.
 
 ```sh
@@ -115,11 +117,11 @@ The initial asset type is non-interlaced static PNG, decoded during compilation 
 
 Source files must be regular files no larger than 8 MiB. Preflight checks the PNG signature, chunks/CRCs, dimensions, supported header values, palette/transparency layout, and bounded decompressed size before decoding. Sample data is normalized to RGBA8 without applying gamma or color-profile transformations. Transparent palette/color inputs are supported; this is not a color-management implementation.
 
-Interlaced PNG, animated PNG, SVG, JPEG, fonts, audio, arbitrary raw source assets, URLs, and application filesystem APIs are unsupported. Convert unsupported source formats to a supported static PNG before importing them. No separate Icon component, icon-font loader, animation, or tint API is provided; a small PNG uses the same Image widget.
+Interlaced PNG, animated PNG, SVG, JPEG, audio, arbitrary raw image imports and URL image sources are unsupported. Convert unsupported image formats to a supported static PNG before importing them. No separate Icon component, animation or tint API is provided; a small PNG uses the same Image widget. TrueType imports use the separate [font asset API](font-assets-guide.md), and application files use [the filesystem API](filesystem-guide.md).
 
 The package allows at most 128 assets and dimensions from 1 through 1024 on each axis. Embedded pixels have a 4 MiB aggregate limit; external catalogs may describe up to 64 MiB. Each image uses exactly `width × height × 4` bytes, regardless of how small its compressed source PNG was. A 320×240 image therefore occupies 307,200 pixel bytes. Image/widget metadata and application code use additional space. These storage limits are separate from the resident cache limit.
 
-UVM5–UVM8 package files may be at most 8 MiB, while the header and pre-asset application prefix retain a 1 MiB limit. UVM1–UVM4 retain their 1 MiB file limit. External image bytes are outside the package-file limit. Asset pixels remain RGBA8 in storage; the renderer can flush RGB565 to a physical display. Asset compression and zero-copy flash mapping remain future work.
+UVM5–UVM8 package files may be at most 8 MiB, while the header and pre-asset application prefix retain a 1 MiB limit. UVM1–UVM4 retain their 1 MiB file limit. External image bytes are outside the package-file limit. Asset pixels remain RGBA8 in storage; the renderer can flush RGB565 to a physical display. Image compression and zero-copy image flash mapping remain future work; packaged fonts already support direct flash-backed access.
 
 Build-time image errors stop compilation. Runtime package validation checks dimensions, byte counts, asset references, and Image restrictions before executing startup. Each image read checks exact length and checksum before caching. Missing or changed external files report an error when needed, including after cache eviction; metadata inspection can succeed without reading them. Windows and Linux hosts confine external lookup to the generated adjacent directory and reject symlink/reparse-point escapes; other systems require an equivalent provider. CRC detects corruption, not malicious package replacement or authenticity.
 

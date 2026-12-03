@@ -8,6 +8,8 @@ use uvm_aot::{
 };
 use uvm_runtime::{Package, MAX_PACKAGE_BYTES};
 mod registry;
+#[path = "../../platforms/common/asset_files.rs"]
+mod asset_files;
 
 struct Options {
     input: PathBuf,
@@ -22,6 +24,8 @@ struct Options {
     async_native_module: Option<PathBuf>,
     describe: bool,
     fixed_firmware: bool,
+    validate_fonts: bool,
+    asset_root: Option<PathBuf>,
 }
 
 fn default_triple() -> Result<&'static str, String> {
@@ -53,7 +57,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable embedded package.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable embedded package. Every font\npayload is validated in this mode even without --validate-fonts.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -83,10 +87,16 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_module = None;
     let mut describe = false;
     let mut fixed_firmware = false;
+    let mut validate_fonts = false;
+    let mut asset_root = None;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
             describe = true;
+            continue;
+        }
+        if option == "--validate-fonts" && !validate_fonts {
+            validate_fonts = true;
             continue;
         }
         if option == "--fixed-firmware" {
@@ -106,6 +116,7 @@ fn parse() -> Result<Option<Options>, String> {
             "--native-module",
             "--async-native-registry",
             "--async-native-module",
+            "--asset-root",
         ]
         .contains(&option)
         {
@@ -118,6 +129,7 @@ fn parse() -> Result<Option<Options>, String> {
             return Err(format!("missing value for {option}"));
         }
         match option {
+            "--asset-root" if asset_root.is_none() => asset_root = Some(PathBuf::from(value)),
             "--emit-llvm" if llvm.is_none() => llvm = Some(PathBuf::from(value)),
             "--emit-host" if host.is_none() => host = Some(PathBuf::from(value)),
             "--host-module" if host_module.is_none() => host_module = Some(PathBuf::from(value)),
@@ -155,6 +167,9 @@ fn parse() -> Result<Option<Options>, String> {
         return Err(
             "--fixed-firmware requires --emit-registration and excludes --emit-host".into(),
         );
+    }
+    if asset_root.is_some() && !validate_fonts && !fixed_firmware {
+        return Err("--asset-root requires --validate-fonts or --fixed-firmware".into());
     }
     let llvm = llvm.map(absolute).transpose()?;
     let host = host.map(absolute).transpose()?;
@@ -239,6 +254,8 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_module,
         describe,
         fixed_firmware,
+        validate_fonts,
+        asset_root,
         triple: match triple {
             Some(triple) => triple,
             None => default_triple()?.into(),
@@ -313,7 +330,7 @@ fn run() -> Result<(), String> {
     }
     let bindings = registry::load(options.native_registry.as_deref())?;
     let async_bindings = registry::load_async(options.async_native_registry.as_deref())?;
-    let (package, fixed_identity) = if options.fixed_firmware {
+    let (mut package, fixed_identity) = if options.fixed_firmware {
         // Identity and full verification must use the same bounded snapshot.
         // Reopening the source after validation would admit a changed board.
         let mut bytes = Vec::new();
@@ -333,6 +350,15 @@ fn run() -> Result<(), String> {
             None,
         )
     };
+    if options.validate_fonts || options.fixed_firmware {
+        let asset_package = options.asset_root.as_ref()
+            .map(|root| root.join("application.uvm"))
+            .unwrap_or_else(|| options.input.clone());
+        package.set_asset_source(Box::new(asset_files::AssetFiles::new(&asset_package)?));
+        for font in package.font_descriptors() {
+            package.load_font(font.id)?;
+        }
+    }
     if options.describe {
         println!("{}", package.description_json());
     }

@@ -74,11 +74,17 @@ export async function packFirmwareAssets(input,assets,directory,flashLayout='ref
 	const chunks=[],entries=[];let size=0;
 	const source=await realpath(dirname(input));
 	for(const asset of assets.filter(asset=>asset.storage==='external')) {
-		if(!/^assets\/[a-f0-9]{64}\.(?:rgba8|bin)$/.test(asset.path))throw new Error('Invalid external asset path');
+		if(!/^assets\/[a-f0-9]{64}\.(?:rgba8|bin|ttf)$/.test(asset.path))throw new Error('Invalid external asset path');
 		const file=join(source,asset.path),info=await lstat(file),actual=await realpath(file);
 		if(!info.isFile()||info.isSymbolicLink()||!actual.startsWith(source+sep)||info.size!==asset.byteLength||info.size>4*1024*1024)throw new Error(`Invalid firmware asset ${asset.path}`);
 		const bytes=await readFile(file);if(crc32(bytes)!==(asset.crc32??asset.checksum))throw new Error(`Asset checksum mismatch: ${asset.path}`);
 		if(entries.some(([path])=>path===asset.path))continue;
+		if(asset.path.endsWith('.ttf')) {
+			// Validate exactly the bytes going into assets.bin, not a second read
+			// of an application file that could change between pack and AOT.
+			const snapshot=join(directory,'font-validation',asset.path);
+			await mkdir(dirname(snapshot),{recursive:true});await writeFile(snapshot,bytes);
+		}
 		const pad=(4-size%4)%4;if(pad){chunks.push(Buffer.alloc(pad,0xff));size+=pad;}
 		if(size+bytes.length>layout.assetsBytes)throw new Error(`External assets exceed the ${layout.name} flash asset partition`);
 		entries.push([asset.path,size,bytes.length]);chunks.push(bytes);size+=bytes.length;
@@ -145,7 +151,16 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n${pthreadCompatibility}`);
 	const lvgl=join(root,'.cache/vendor/lvgl');
 	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources];
-	if(gui)sources.push(join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')));
+	if(gui) {
+		const cacheBytes=Number(process.env.UVM_TTF_CACHE_BYTES??8192);
+		if(!Number.isInteger(cacheBytes)||cacheBytes<0||cacheBytes>65536)throw new Error('UVM_TTF_CACHE_BYTES must be an integer within 0..65536');
+		component.defines.push(`UVM_TTF_CACHE_BYTES=${cacheBytes}`);
+		const tinyTtf=join(main,'tiny-ttf');
+		run(tools.python,[join(root,'platforms/lvgl/prepare_tiny_ttf.py'),lvgl,tinyTtf],{env:tools.env});
+		sources.push(join(root,'platforms/lvgl/native/uvm_lvgl.c'),
+			...(await files(join(lvgl,'src'))).filter(file=>file!==join(lvgl,'src/libs/tiny_ttf/lv_tiny_ttf.c')),
+			join(tinyTtf,'lv_tiny_ttf.c'));
+	}
 	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
 	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
@@ -192,6 +207,9 @@ export async function buildFirmware(options) {
 	const selectedDisplay=selectedDrivers.find(item=>item.driver.kind==='display');
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
 	const {cargoFeatures}=firmwareComponents(features,{project:projectRoot,policies:driverPolicies});
+	// Old packages have no font table. Only that compatibility path embeds the
+	// renderer's pinned builtins; new GUI packages supply their selected faces.
+	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');
 	if(options.profile)cargoFeatures.push('profiling');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
@@ -207,11 +225,18 @@ export async function buildFirmware(options) {
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
 	validateFirmwareHardware(description,native,consoleMode);
 	const usbDfu=buildOptions.usbDfuOnBoot?await ensureUsbDfu({setup:options.setup,python:tools.python,environment:tools.env}):null;
-	const assetData=await packFirmwareAssets(input,[...(description.assets??[]),...(description.resources??[])],directory,layout.name);
+	const assetData=await packFirmwareAssets(input,[...(description.assets??[]),...(description.resources??[]),...(description.fonts??[])],directory,layout.name);
+	// Check font structure with the same native-parser profile used by the
+	// simulator. CRC alone is only integrity, not a font safety check.
+	const fontRoot=join(directory,'font-validation');
+	if(description.fonts?.length) {
+		await mkdir(fontRoot,{recursive:true});
+		run(emitter,[packaged,'--describe','--validate-fonts','--asset-root',fontRoot,'--native-registry',native.registryTsv],{capture:true});
+	}
 	const app=join(directory,'application.rs'),ir=join(directory,'application.ll'),object=join(directory,'application.o');
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware']:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware',...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
@@ -268,6 +293,9 @@ export async function buildFirmware(options) {
 	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
 	manifest.guiWidgets=guiWidgets;
+	manifest.fonts=description.fonts??[];
+	manifest.fontValidation=mode==='aot'?'build-time':'load-time';
+	manifest.fontCacheBytesPerInstance=features.gui?Number(process.env.UVM_TTF_CACHE_BYTES??8192):0;
 	manifest.storage=storage;
 	if(threadStacks)manifest.threadStacks=threadStacks;
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies}).requires;

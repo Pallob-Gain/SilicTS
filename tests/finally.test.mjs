@@ -175,7 +175,7 @@ test('finally composes with assets, typed bindings and buffer identity in one ba
 		catch(error){console.log(error===buffer);count.value++;}});
 		function Screen(){return <View><Progress value={count.value}/><Image source={image}/><Text>{count.value}</Text></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
 	const result = execute(binary, ['serial 1 00ff', 'serial 1 010203', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	for (const [index, value, bytes, logs] of [[1, 3, '00ff', ['cleanup 00ff']], [2, 8, '010203', ['cleanup 010203', 'true']]]) {

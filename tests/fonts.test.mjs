@@ -1,0 +1,149 @@
+// SilicTS typed TrueType asset producer regressions. Project license not selected.
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { dirname, join, resolve, toNamespacedPath } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { crc32 } from '../compiler/bytecode.mjs';
+import { FontAssets, MAX_FONT_BYTES, preflightTrueType } from '../compiler/fonts.mjs';
+import { packageSections } from './package-sections.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), output = join(root, 'out');
+const directory = process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(root, '.cache/vendor/lvgl');
+const regular = readFileSync(join(directory, 'fonts/DejaVuSans.ttf'));
+const bold = readFileSync(join(directory, 'fonts/Montserrat-Bold.ttf'));
+let temporary;
+before(() => {
+	mkdirSync(output, { recursive: true }); temporary = mkdtempSync(join(output, 'font-producer-'));
+	writeFileSync(join(temporary, 'regular.ttf'), regular); writeFileSync(join(temporary, 'copy.ttf'), regular); writeFileSync(join(temporary, 'bold.ttf'), bold);
+});
+after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output); rmSync(temporary, { recursive: true, force: true }); } });
+
+function compile(style = '', { body = '<Text>Readable</Text>', prefix = '', imports = '', ...options } = {}) {
+	return compileSourceArtifact(`import {View,Text,Button,render} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display'; import regular from './regular.ttf'; import bold from './bold.ttf'; ${imports}
+		${prefix} const display=createDisplay({driver:'virtual',width:320,height:240});
+		function Screen(){return <View ${style ? `style={{${style}}}` : ''}>${body}</View>;} render(Screen,{display});`,
+	{ fileName: join(temporary, 'main.tsx'), ...options });
+}
+function fonts(bytes) {
+	let offset = packageSections(bytes).fonts;
+	const u8 = () => bytes.readUInt8(offset++);
+	const u16 = () => { const n = bytes.readUInt16LE(offset); offset += 2; return n; };
+	const u32 = () => { const n = bytes.readUInt32LE(offset); offset += 4; return n; };
+	const string = () => { const length = u32(), value = bytes.toString('utf8', offset, offset + length); offset += length; return value; };
+	const faces = Array.from({ length: u16() }, () => {
+		const format = u8(), byteLength = u32(), crc32 = u32(), storage = u8();
+		if (storage) return { format, byteLength, crc32, storage, path: string() };
+		const data = bytes.subarray(offset, offset + byteLength); offset += byteLength;
+		return { format, byteLength, crc32, storage, data };
+	});
+	const families = Array.from({ length: u16() }, () => ({ normal: u16(), bold: u16() }));
+	const defaultFamily = u16(), refs = Array.from({ length: u16() }, () => ({ widget: u16(), family: u16() }));
+	assert.equal(offset, bytes.length);
+	return { faces, families, defaultFamily, refs };
+}
+
+test('GUI27 carries current default faces while headless26 and legacy1 stay compatible', () => {
+	const result = compile();
+	assert.equal(result.binary.subarray(0, 4).toString(), 'UVMR');
+	assert.equal(result.binary.readUInt16LE(4), 27); assert.equal(result.binary.readUInt16LE(6), 27);
+	const metadata = fonts(result.binary);
+	assert.deepEqual(metadata.faces.map(face => face.data), [regular, bold]);
+	assert.deepEqual(metadata.families, [{ normal: 0, bold: 1 }]);
+	assert.equal(metadata.defaultFamily, 0); assert.deepEqual(metadata.refs, []); assert.deepEqual(result.assets, []);
+	const headless = compileSourceArtifact(`import unused from './missing.ttf'; console.log('No display');`, { fileName: join(temporary, 'main.ts'), assets: 'external' });
+	assert.equal(headless.binary.subarray(0, 4).toString(), 'UVMQ'); assert.deepEqual(headless.assets, []);
+	const legacy = compileSourceArtifact(`import {View,Text} from '@silicts/ui';export function App(){return <View><Text>Legacy</Text></View>;}`);
+	assert.equal(legacy.binary.subarray(0, 4).toString(), 'UVM1');
+});
+
+test('root custom single-face family excludes default bold and is inherited without repeated references', () => {
+	const result = compile('fontFamily:regular', { body: '<View><Text style={{fontWeight:"bold"}}>Same face</Text></View>' });
+	const metadata = fonts(result.binary);
+	assert.equal(metadata.faces.length, 1); assert.deepEqual(metadata.faces[0].data, regular);
+	assert.deepEqual(metadata.families, [{ normal: 0, bold: 0 }]);
+	assert.deepEqual(metadata.refs, [{ widget: 0, family: 0 }]);
+	assert.equal(metadata.defaultFamily, 0);
+	assert.equal(result.binary.includes(Buffer.from('fontFamily')), false, 'Font references remain outside opaque style JSON');
+});
+
+test('default font loading accepts Rust-canonical Windows extended paths', { skip: process.platform !== 'win32' }, () => {
+	const old = process.env.UVM_LVGL_SOURCE;
+	try {
+		process.env.UVM_LVGL_SOURCE = toNamespacedPath(directory);
+		assert.deepEqual(fonts(compile().binary).faces.map(face => face.data), [regular, bold]);
+	} finally {
+		if (old === undefined) delete process.env.UVM_LVGL_SOURCE;
+		else process.env.UVM_LVGL_SOURCE = old;
+	}
+});
+
+test('explicit normal/bold mappings, imported aliases and content deduplication stay static', () => {
+	const result = compile('fontFamily:family', {
+		prefix: 'const family={normal:regular,bold};', imports: `import copy from './copy.ttf';`,
+		body: '<Text style={{fontFamily:copy}}>Single</Text><Button style={{fontFamily:{normal:regular,bold}}}>Pair</Button>',
+	});
+	const metadata = fonts(result.binary);
+	assert.equal(metadata.faces.length, 2);
+	assert.deepEqual(metadata.families, [{ normal: 0, bold: 1 }, { normal: 0, bold: 0 }]);
+	assert.deepEqual(metadata.refs, [{ widget: 0, family: 0 }, { widget: 1, family: 1 }, { widget: 2, family: 0 }]);
+	assert.deepEqual(fonts(compile('fontFamily:{normal:regular}').binary).families, [{ normal: 0, bold: 0 }]);
+});
+
+test('external font sidecars contain original bounded bytes and full checksums', () => {
+	const result = compile('fontFamily:{normal:regular,bold}', { assets: 'external' });
+	const metadata = fonts(result.binary);
+	assert.equal(result.assets.length, 2); assert.ok(result.binary.length < regular.length);
+	for (const [index, face] of metadata.faces.entries()) {
+		assert.equal(face.format, 0); assert.equal(face.storage, 1); assert.match(face.path, /^assets\/[0-9a-f]{64}\.ttf$/);
+		assert.equal(face.path, result.assets[index].path); assert.equal(face.byteLength, result.assets[index].data.length);
+		assert.equal(face.crc32, crc32(result.assets[index].data));
+	}
+	assert.deepEqual(compile('fontFamily:{normal:regular,bold}', { assets: 'external' }), result);
+});
+
+test('native controls accept inherited or explicit font families', () => {
+	const result = compile('fontFamily:regular', { imports: `import {TextInput,Dropdown} from '@silicts/widgets';`,
+		body: '<TextInput value={"text"} style={{fontFamily:bold}}/><Dropdown selected={0} options={["First"]}/>' });
+	assert.deepEqual(fonts(result.binary).refs, [{ widget: 0, family: 0 }, { widget: 1, family: 1 }]);
+});
+
+test('font values cannot be forged, read dynamically, or imported through unsupported forms', () => {
+	for (const style of ['fontFamily:"regular.ttf"', 'fontFamily:{normal:"regular.ttf"}', 'fontFamily:{bold:regular}'])
+		assert.throws(() => compile(style), /FontFamily|FontSource|normal/);
+	assert.throws(() => compile('fontFamily:fake', { prefix: 'const fake={} as import("@silicts/ui").FontSource;' }), /fontFamily requires/);
+	assert.throws(() => compile('fontFamily:missing', { imports: `import missing from './missing.ttf';` }), /Cannot compile font/);
+	assert.throws(() => compile('fontFamily:named', { imports: `import {default as named} from './regular.ttf';` }), /relative default import/);
+	assert.throws(() => compile('fontFamily:absolute', { imports: `import absolute from 'external.ttf';` }), /relative default import/);
+	assert.throws(() => compile('fontFamily:regular', { prefix: 'console.log(regular);' }), /Unsupported|Unknown|runtime|value|scalar/i);
+	assert.throws(() => compile('fontFamily:family', { prefix: 'const family={normal:regular};console.log(family);' }), /Unsupported|Unknown|runtime|value|scalar/i);
+	assert.throws(() => compileSourceArtifact(`import {View} from '@silicts/ui';import regular from './regular.ttf';export function App(){return <View style={{fontFamily:regular}}/>;}`, { fileName: join(temporary, 'app.tsx') }), /main.ts bootstrap/);
+	assert.throws(() => compile('fontFamily:regular,fontSize:257'), /fontSize.*256/);
+	assert.doesNotThrow(() => compile('fontFamily:regular,fontSize:256'));
+});
+
+test('font preflight rejects unsupported containers, truncated tables and oversized sources', () => {
+	for (const bytes of [Buffer.from('wOFFnot-a-font'), Buffer.alloc(MAX_FONT_BYTES + 1), Buffer.from(regular.subarray(0, 100))])
+		assert.throws(() => preflightTrueType(bytes), /Unsupported font|table/);
+	const malformed = Buffer.from(regular); malformed.writeUInt32BE(malformed.length, 20);
+	assert.throws(() => preflightTrueType(malformed), /bounds/);
+	const file = join(temporary, 'huge.ttf'); writeFileSync(file, Buffer.alloc(MAX_FONT_BYTES + 1));
+	assert.throws(() => new FontAssets().add(file), /4 MiB/);
+});
+
+test('external font aggregate is bounded independently of content deduplication', () => {
+	const assets = new FontAssets('external');
+	const padded = Buffer.alloc(MAX_FONT_BYTES); regular.copy(padded);
+	for (let i = 0; i < 16; i++) {
+		padded[padded.length - 1] = i;
+		const file = join(temporary, `padded-${i}.ttf`); writeFileSync(file, padded);
+		assets.add(file);
+	}
+	const duplicate = join(temporary, 'duplicate.ttf'); writeFileSync(duplicate, padded);
+	assert.equal(assets.add(duplicate), 15);
+	padded[padded.length - 1] = 16;
+	const overflow = join(temporary, 'overflow.ttf'); writeFileSync(overflow, padded);
+	assert.throws(() => assets.add(overflow), /64 MiB/);
+});

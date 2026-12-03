@@ -48,6 +48,13 @@ mod threading_host;
 use hardware::Hardware;
 pub use system::ExecutionControl;
 mod assets;
+mod fonts;
+mod font_validation;
+pub use font_validation::validate_true_type as validate_font;
+pub use fonts::{
+    valid_font_path, FontBytes, FontDescriptor, FontFamily, FontStorage, ValidatedFont,
+    MAX_FONTS, MAX_FONT_BYTES,
+};
 mod resources;
 use assets::Assets;
 pub use assets::{
@@ -515,11 +522,17 @@ impl Package {
             } else {
                 output.push_str("null");
             }
+            if let Some(family) = self.assets.fonts.references.get(id).copied().flatten() {
+                let _ = write!(output, ",\"fontFamily\":{family}");
+            }
             output.push('}');
         }
         output.push(']');
         output.push_str(",\"assets\":");
         self.assets.json(&mut output);
+        if self.assets.fonts.default_family.is_some() {
+            self.assets.fonts.metadata_json(&mut output);
+        }
         if !self.assets.resources.is_empty() {
             output.push_str(",\"resources\":");
             self.assets.resources_json(&mut output);
@@ -554,6 +567,36 @@ impl Package {
     /// Metadata is always available without loading pixels or executing code.
     pub fn asset_descriptors(&self) -> Vec<AssetDescriptor> {
         self.assets.descriptors()
+    }
+
+    pub fn font_descriptors(&self) -> Vec<FontDescriptor> {
+        self.assets.fonts.descriptors()
+    }
+    pub fn font_families(&self) -> &[FontFamily] {
+        &self.assets.fonts.families
+    }
+    pub fn default_font_family(&self) -> Option<usize> {
+        self.assets.fonts.default_family
+    }
+    pub fn load_font(&self, id: usize) -> Result<ValidatedFont> {
+        self.assets.load_font(id)
+    }
+    /// Load one build-validated font without linking the general TrueType validator.
+    /// Size/CRC checks and immutable byte ownership remain enforced.
+    ///
+    /// # Safety
+    /// This package must come from `from_fixed_aot_bytes_with_registries` and every
+    /// font's exact bytes must already have passed `load_font` in the trusted build.
+    /// External asset providers must resolve only that build's frozen, validated
+    /// font payloads, retained immutably for the returned owner's lifetime. CRC32
+    /// detects accidental corruption; it does not authenticate untrusted fonts.
+    /// Never use this path for downloaded or application-supplied font data.
+    pub unsafe fn load_fixed_font(&self, id: usize) -> Result<ValidatedFont> {
+        // SAFETY: forwarded exact-byte validation and ownership contract.
+        unsafe { self.assets.load_fixed_font(id) }
+    }
+    pub fn read_font(&self, id: usize) -> Result<Vec<u8>> {
+        Ok(self.load_font(id)?.as_ref().to_vec())
     }
 
     pub fn set_asset_source(&mut self, source: Box<dyn ExternalAssetSource>) {
@@ -667,6 +710,8 @@ impl Package {
         }
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
         let mut package = Self::from_source::<false>(source.as_mut(), true, registry, async_registry)?;
+        package.assets.static_package_bytes = Some(bytes);
+        package.assets.fixed_aot = true;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
@@ -721,6 +766,7 @@ impl Package {
             b"UVMO" => 24,
             b"UVMP" => 25,
             b"UVMQ" => 26,
+            b"UVMR" => 27,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1337,6 +1383,9 @@ impl Package {
             if CHECK_HARDWARE {
                 description.validate(widgets.len(), functions.len())?;
             }
+        }
+        if version >= 27 {
+            assets.fonts = fonts::Fonts::read(&mut reader, widgets.len())?;
         }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
@@ -2242,6 +2291,28 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn font_descriptors(&self) -> Vec<FontDescriptor> {
+        self.package.font_descriptors()
+    }
+    pub fn font_families(&self) -> &[FontFamily] {
+        self.package.font_families()
+    }
+    pub fn default_font_family(&self) -> Option<usize> {
+        self.package.default_font_family()
+    }
+    pub fn load_font(&self, id: usize) -> Result<ValidatedFont> {
+        self.package.load_font(id)
+    }
+    /// # Safety
+    /// Requires the exact trusted, immutable font payload contract documented by
+    /// `Package::load_fixed_font`; safe/VM packages cannot use this entry point.
+    pub unsafe fn load_fixed_font(&self, id: usize) -> Result<ValidatedFont> {
+        // SAFETY: caller supplies Package::load_fixed_font's build provenance.
+        unsafe { self.package.load_fixed_font(id) }
+    }
+    pub fn read_font(&self, id: usize) -> Result<Vec<u8>> {
+        self.package.read_font(id)
+    }
     pub fn asset_descriptors(&self) -> Vec<AssetDescriptor> {
         self.package.asset_descriptors()
     }
@@ -3101,6 +3172,9 @@ impl Runtime {
             json_string(&mut output, &widget.text);
             output.push_str(",\"style\":");
             json_string(&mut output, &widget.style);
+            if let Some(family) = self.package.assets.fonts.references.get(id).copied().flatten() {
+                let _ = write!(output, ",\"fontFamily\":{family}");
+            }
             if let Some(visible) = widget.visible {
                 let _ = write!(output, ",\"visible\":{visible}");
             }
@@ -3275,6 +3349,9 @@ impl Runtime {
         self.native.peripherals.json(&mut output);
         output.push_str(",\"assets\":");
         self.package.assets.json(&mut output);
+        if self.package.assets.fonts.default_family.is_some() {
+            self.package.assets.fonts.metadata_json(&mut output);
+        }
         output.push('}');
         Ok(output)
     }

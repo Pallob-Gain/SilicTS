@@ -32,15 +32,15 @@ typedef struct {
     char *options;
 } widget_slot;
 typedef struct { uint32_t id, kind; int32_t number; char *text; } input_event;
-typedef struct { int32_t size, bold; lv_font_t *font, *fallback; } font_slot;
+typedef struct { int32_t size; uint32_t face, fallback_face; lv_font_t *font, *fallback; } font_slot;
 struct uvm_lvgl {
     lv_display_t *display;
     uint8_t *draw_buffer;
     uint32_t width, height, bpp, count, font_count;
     widget_slot *widgets;
     font_slot fonts[UVM_MAX_FONTS];
-    const uint8_t *regular, *bold;
-    size_t regular_size, bold_size;
+    const uvm_lvgl_font_data *font_data;
+    size_t font_data_count;
     uvm_lvgl_flush_fn flush;
     void *user;
     lv_indev_t *pointer;
@@ -81,32 +81,35 @@ static void flush_pixels(lv_display_t *display, const lv_area_t *area, uint8_t *
     ctx->flush(ctx->user, area->x1, area->y1, area->x2, area->y2, pixels, length);
     lv_display_flush_ready(display);
 }
-static const lv_font_t *font(uvm_lvgl *ctx, int32_t size, int32_t bold) {
+static const lv_font_t *font(uvm_lvgl *ctx, int32_t size, uint32_t face, uint32_t fallback) {
     if(size < 1) size=1;
+    if(size>256 || face>=ctx->font_data_count || fallback>=ctx->font_data_count) return NULL;
     for(uint32_t i=0;i<ctx->font_count;i++)
-        if(ctx->fonts[i].size==size && ctx->fonts[i].bold==bold) return ctx->fonts[i].font;
+        if(ctx->fonts[i].size==size && ctx->fonts[i].face==face && ctx->fonts[i].fallback_face==fallback) return ctx->fonts[i].font;
     if(ctx->font_count == UVM_MAX_FONTS) return NULL;
     font_slot *slot=&ctx->fonts[ctx->font_count];
-    slot->font=lv_tiny_ttf_create_data_ex(bold?ctx->bold:ctx->regular,
-        bold?ctx->bold_size:ctx->regular_size,size,LV_FONT_KERNING_NORMAL,0);
+    slot->font=lv_tiny_ttf_create_data_ex(ctx->font_data[face].data,
+        ctx->font_data[face].length,size,LV_FONT_KERNING_NORMAL,0);
     if(!slot->font) return NULL;
-    if(bold) {
-        slot->fallback=lv_tiny_ttf_create_data_ex(ctx->regular,ctx->regular_size,size,LV_FONT_KERNING_NORMAL,0);
+    if(face!=fallback) {
+        slot->fallback=lv_tiny_ttf_create_data_ex(ctx->font_data[fallback].data,ctx->font_data[fallback].length,size,LV_FONT_KERNING_NORMAL,0);
         if(!slot->fallback) { lv_tiny_ttf_destroy(slot->font); slot->font=NULL; return NULL; }
         slot->font->fallback=slot->fallback;
     }
-    slot->size=size; slot->bold=bold; ctx->font_count++;
+    /* Tiny native symbol fallback keeps keyboard actions visible in subset fonts. */
+    if(slot->fallback) slot->fallback->fallback=LV_FONT_DEFAULT;
+    else slot->font->fallback=LV_FONT_DEFAULT;
+    slot->size=size; slot->face=face; slot->fallback_face=fallback; ctx->font_count++;
     return slot->font;
 }
 uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
-    uvm_lvgl_flush_fn flush,void *user,const uint8_t *regular,size_t regular_size,
-    const uint8_t *bold,size_t bold_size,uvm_lvgl_tick_fn tick) {
-    if(!width || width>4096 || !height || height>4096 || format>1 || !flush || !regular || !bold || !tick) return NULL;
+    uvm_lvgl_flush_fn flush,void *user,const uvm_lvgl_font_data *fonts,size_t font_count,uvm_lvgl_tick_fn tick) {
+    if(!width || width>4096 || !height || height>4096 || format>1 || !flush || !fonts || !font_count || font_count>64 || !tick) return NULL;
     if(!initialized) { lv_init(); lv_tick_set_cb(tick); initialized=1; }
     uvm_lvgl *ctx=calloc(1,sizeof(*ctx));
     if(!ctx) return NULL;
     ctx->width=width; ctx->height=height; ctx->bpp=format?2:4; ctx->flush=flush; ctx->user=user;
-    ctx->regular=regular; ctx->regular_size=regular_size; ctx->bold=bold; ctx->bold_size=bold_size;
+    ctx->font_data=fonts; ctx->font_data_count=font_count;
     size_t draw_size=(size_t)width*(height<32?height:32)*ctx->bpp;
     ctx->draw_buffer=malloc(draw_size);
     if(!ctx->draw_buffer) { free(ctx); return NULL; }
@@ -181,8 +184,8 @@ int uvm_lvgl_begin(uvm_lvgl *ctx,uint32_t count) {
     lv_display_set_default(ctx->display);
     return 1;
 }
-int uvm_lvgl_measure(uvm_lvgl *ctx,const char *text,int32_t size,int32_t bold,int32_t *width,int32_t *height) {
-    const lv_font_t *face=font(ctx,size,bold);
+int uvm_lvgl_measure(uvm_lvgl *ctx,const char *text,int32_t size,uint32_t face_id,uint32_t fallback,int32_t *width,int32_t *height) {
+    const lv_font_t *face=font(ctx,size,face_id,fallback);
     if(!face) return 0;
     lv_point_t result;
     lv_text_get_size(&result,text,face,0,0,LV_COORD_MAX,LV_TEXT_FLAG_EXPAND);
@@ -283,7 +286,7 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         ctx->updating--;
     }
     if(v->kind==1 || v->kind==2 || v->kind==5) {
-        const lv_font_t *face=font(ctx,v->kind==5?v->height*24/100:v->font_size,v->bold);
+        const lv_font_t *face=font(ctx,v->kind==5?(v->height*24/100>256?256:v->height*24/100):v->font_size,v->font_face,v->font_fallback);
         if(!face) return 0;
         lv_label_set_text(slot->child,v->text?v->text:"");
         lv_obj_set_style_text_font(slot->child,face,0);

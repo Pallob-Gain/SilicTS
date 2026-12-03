@@ -14,6 +14,11 @@ pub const MAX_ASSETS: usize = 128;
 /// implementations must confine reads to their intended asset storage.
 pub trait ExternalAssetSource {
     fn open(&self, path: &str) -> Result<Box<dyn Read>>;
+    /// Optional immutable memory mapping. The returned owner must keep its bytes
+    /// alive independently of this source until the font renderer releases it.
+    fn map(&self, _path: &str) -> Result<Option<crate::FontBytes>> {
+        Ok(None)
+    }
     /// Seek-capable providers override this to avoid scanning preceding bytes.
     fn open_at(&self, path: &str, offset: u64) -> Result<Box<dyn Read>> {
         let mut source = self.open(path)?;
@@ -67,6 +72,9 @@ pub(super) struct ImageRef {
 
 #[derive(Default)]
 pub(super) struct Assets {
+    pub fonts: super::fonts::Fonts,
+    pub static_package_bytes: Option<&'static [u8]>,
+    pub fixed_aot: bool,
     pub resources: Vec<super::resources::Resource>,
     pub items: Vec<Asset>,
     pub images: Vec<Option<ImageRef>>,
@@ -83,6 +91,7 @@ impl fmt::Debug for Assets {
             .field("images", &self.images)
             .field("locations", &self.locations)
             .field("resources", &self.resources)
+            .field("fonts", &self.fonts)
             .finish_non_exhaustive()
     }
 }

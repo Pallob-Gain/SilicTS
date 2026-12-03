@@ -6,6 +6,9 @@ edition = "2024"
 publish = false
 
 [features]
+default = ["builtin-fonts"]
+builtin-fonts = []
+profiling = []
 external-native = []
 
 [dependencies]

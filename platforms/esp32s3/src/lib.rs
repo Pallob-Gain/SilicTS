@@ -151,6 +151,10 @@ extern "C" {
     #[cfg(feature = "gui")]
     fn uvm_display_set_brightness(percent: f64) -> i32;
     fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
+    #[cfg(feature = "gui")]
+    fn uvm_asset_map(offset: u32, len: u32, bytes: *mut *const u8, handle: *mut u32) -> i32;
+    #[cfg(feature = "gui")]
+    fn uvm_asset_unmap(handle: u32);
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
     fn uvm_wall_time_ms() -> f64;
@@ -782,7 +786,39 @@ impl PlatformHardware for Hardware {
         device.generation = device.generation.wrapping_add(1);
     }
 }
-struct FlashAssets;
+#[derive(Default)]
+struct FlashAssets {
+    #[cfg(feature = "gui")]
+    mapping: RefCell<std::rc::Weak<FlashMapping>>,
+}
+#[cfg(feature = "gui")]
+struct FlashMapping {
+    bytes: std::ptr::NonNull<u8>,
+    length: usize,
+    handle: u32,
+}
+#[cfg(feature = "gui")]
+impl Drop for FlashMapping {
+    fn drop(&mut self) {
+        unsafe { uvm_asset_unmap(self.handle) };
+    }
+}
+#[cfg(feature = "gui")]
+struct FlashFont {
+    mapping: Rc<FlashMapping>,
+    offset: usize,
+    length: usize,
+}
+#[cfg(feature = "gui")]
+impl AsRef<[u8]> for FlashFont {
+    fn as_ref(&self) -> &[u8] {
+        // The partition is immutable, and every font and overlapping renderer
+        // generation shares the original mapping's ownership.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.mapping.bytes.as_ptr(), self.mapping.length) };
+        &bytes[self.offset..self.offset + self.length]
+    }
+}
 struct FlashReader {
     offset: u32,
     remaining: usize,
@@ -803,6 +839,53 @@ impl Read for FlashReader {
     }
 }
 impl ExternalAssetSource for FlashAssets {
+    #[cfg(feature = "gui")]
+    fn map(&self, path: &str) -> Result<Option<uvm_runtime::FontBytes>, String> {
+        let (_, offset, length) = ASSETS
+            .iter()
+            .find(|(name, _, _)| *name == path)
+            .ok_or("Font is absent from firmware flash manifest")?;
+        let mut cached = self.mapping.borrow_mut();
+        let mapping = if let Some(mapping) = cached.upgrade() {
+            mapping
+        } else {
+            // IDF does not retain the original mapping for duplicate/enclosed
+            // mmap calls. Map the used asset range once and share its owner,
+            // including while reset constructs a replacement renderer.
+            let end = ASSETS.iter().try_fold(0u32, |end, (_, start, size)| {
+                start
+                    .checked_add(u32::try_from(*size).map_err(|_| "Asset size overflow")?)
+                    .map(|next| end.max(next))
+                    .ok_or("Asset range overflow")
+            })?;
+            let mut bytes = std::ptr::null();
+            let mut handle = 0;
+            checked(
+                unsafe { uvm_asset_map(0, end, &mut bytes, &mut handle) },
+                "Font flash mapping",
+            )?;
+            let Some(bytes) = std::ptr::NonNull::new(bytes.cast_mut()) else {
+                unsafe { uvm_asset_unmap(handle) };
+                return Err("Font mapping returned a null pointer".into());
+            };
+            let mapping = Rc::new(FlashMapping {
+                bytes,
+                length: end as usize,
+                handle,
+            });
+            *cached = Rc::downgrade(&mapping);
+            mapping
+        };
+        // This slice owns an immutable, address-stable mapping until all native
+        // users release it. No file reads or mapping lookups occur per glyph.
+        Ok(Some(unsafe {
+            uvm_runtime::FontBytes::from_mapping(FlashFont {
+                mapping,
+                offset: *offset as usize,
+                length: *length,
+            })
+        }))
+    }
     fn open(&self, path: &str) -> Result<Box<dyn Read>, String> {
         self.open_at(path, 0)
     }
@@ -878,6 +961,33 @@ fn refresh(
     };
     if renderer.as_ref().is_none_or(|(old, _)| *old != generation) {
         let mut next = Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
+        if let Some(default) = runtime.default_font_family() {
+            let fonts = runtime
+                .font_descriptors()
+                .iter()
+                .map(|font| {
+                    // Fixed AOT generation validated the exact packaged bytes
+                    // and frozen font sidecars on the host. The loader retains
+                    // size/CRC checks and immutable ownership on the device.
+                    #[cfg(uvm_aot)]
+                    let owner = unsafe { runtime.load_fixed_font(font.id) };
+                    #[cfg(not(uvm_aot))]
+                    let owner = runtime.load_font(font.id);
+                    owner.map(|owner| Box::new(owner) as Box<dyn AsRef<[u8]>>)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let families = runtime
+                .font_families()
+                .iter()
+                .map(|family| uvm_lvgl::FontFamily {
+                    normal: family.normal,
+                    bold: family.bold,
+                })
+                .collect();
+            // Every owner came from the runtime's exact native-parser-profile
+            // validator. LVGL retains them until its native context is gone.
+            unsafe { next.install_fonts(fonts, families, default)? };
+        }
         next.set_pixel_format(PixelFormat::Rgb565);
         *renderer = Some((generation, next));
     }
@@ -919,6 +1029,22 @@ fn command(
     line: &str,
 ) {
     #[cfg(all(feature = "gui", feature = "profiling"))]
+    if let Some(count) = line.strip_prefix("text-benchmark ") {
+        let Some((_, renderer)) = renderer.as_ref() else {
+            return;
+        };
+        let result = count
+            .trim()
+            .parse::<u32>()
+            .map_err(|error| error.to_string())
+            .and_then(|iterations| renderer.benchmark_text(iterations));
+        match result {
+            Ok(metrics) => println!("console.info: Text benchmark: iterations={} cold_us={} redraw_us={} update_us={} flushed_bytes={}", metrics.iterations, metrics.cold_us, metrics.redraw_us, metrics.update_us, metrics.flushed_bytes),
+            Err(error) => println!("console.error: Text benchmark failed: {error}"),
+        }
+        return;
+    }
+    #[cfg(all(feature = "gui", feature = "profiling"))]
     if let Some(count) = line.strip_prefix("display-benchmark ") {
         let Ok(iterations) = count.trim().parse::<u32>() else {
             println!("console.error: display-benchmark expects 1..500 transfers");
@@ -946,7 +1072,9 @@ fn command(
         let memory = runtime.memory_statistics();
         let profile = runtime.profile_snapshot();
         let mut physical = [0u32; 5];
-        unsafe { uvm_memory_profile(physical.as_mut_ptr()); }
+        unsafe {
+            uvm_memory_profile(physical.as_mut_ptr());
+        }
         println!("console.info: Memory: managed={} binary={} tracked={} collections={} deferred={} reclaimed={} scratch_peak={}",
             memory.managed_bytes, memory.binary_bytes, memory.tracked_nodes,
             memory.collections_completed, memory.collections_deferred,
@@ -967,9 +1095,14 @@ fn command(
         }
         println!("console.info: Profile: inclusive active elapsed time (includes synchronous waits/preemption); await idle excluded; inlined helpers charged to caller; max_managed_depth={}", profile.max_call_depth);
         for function in profile.functions {
-            println!("console.info: Function {} {} calls={} segments={} active_us={}",
-                function.function, function.name, function.calls, function.segments,
-                function.active_ns / 1000);
+            println!(
+                "console.info: Function {} {} calls={} segments={} active_us={}",
+                function.function,
+                function.name,
+                function.calls,
+                function.segments,
+                function.active_ns / 1000
+            );
         }
         return;
     }
@@ -1041,7 +1174,7 @@ fn run() -> Result<(), String> {
     };
     #[cfg(not(uvm_aot))]
     let (mut package, compiled) = (application::package()?, None);
-    package.set_asset_source(Box::new(FlashAssets));
+    package.set_asset_source(Box::new(FlashAssets::default()));
     let device = Rc::new(RefCell::new(Device::default()));
     let console = Rc::new(RefCell::new(Console::default()));
     let control = ExecutionControl::default();

@@ -410,6 +410,23 @@ int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length) {
     if (!asset_partition || offset > asset_partition->size || length > asset_partition->size - offset) return ESP_ERR_INVALID_SIZE;
     return esp_partition_read(asset_partition, offset, bytes, length);
 }
+#ifdef UVM_WITH_GUI
+/* Keep immutable font data flash-backed for its entire LVGL lifetime. The
+ * asset partition is never written by the running application. */
+int32_t uvm_asset_map(uint32_t offset, uint32_t length, const uint8_t **bytes, uint32_t *handle) {
+    if (!bytes || !handle || !length) return ESP_ERR_INVALID_ARG;
+    if (!asset_partition) asset_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "uvm_assets");
+    if (!asset_partition || offset > asset_partition->size || length > asset_partition->size - offset) return ESP_ERR_INVALID_SIZE;
+    const void *mapped = NULL;
+    esp_partition_mmap_handle_t mapping;
+    esp_err_t error = esp_partition_mmap(asset_partition, offset, length, ESP_PARTITION_MMAP_DATA, &mapped, &mapping);
+    if (error != ESP_OK) return error;
+    *bytes = mapped;
+    *handle = mapping;
+    return ESP_OK;
+}
+void uvm_asset_unmap(uint32_t handle) { esp_partition_munmap(handle); }
+#endif
 void uvm_delay(uint32_t milliseconds) { vTaskDelay(pdMS_TO_TICKS(milliseconds)); }
 /* A bare taskYIELD() can immediately reschedule this task ahead of idle work.
  * Blocking for one complete tick allows lower-priority tasks to make progress.

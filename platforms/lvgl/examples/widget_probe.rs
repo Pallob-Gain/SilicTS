@@ -98,6 +98,26 @@ fn main() -> Result<(), String> {
     let mut vm = Runtime::new(p, 0)?;
     let s: Value = serde_json::from_str(&vm.snapshot_json()?).map_err(|e| e.to_string())?;
     let mut r = Renderer::from_snapshot_with_cache_budget(&s, 4 * 1024 * 1024)?;
+    if let Some(default) = vm.default_font_family() {
+        let fonts = vm
+            .font_descriptors()
+            .iter()
+            .map(|f| {
+                vm.load_font(f.id)
+                    .map(|font| Box::new(font) as Box<dyn AsRef<[u8]>>)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let families = vm
+            .font_families()
+            .iter()
+            .map(|f| uvm_lvgl::FontFamily {
+                normal: f.normal,
+                bold: f.bold,
+            })
+            .collect();
+        // Runtime validation establishes the supported TTF profile and stable ownership.
+        unsafe { r.install_fonts(fonts, families, default)? };
+    }
     r.sync(&s)?;
     frame(&mut r, &vm, Some(&out.join("profile.bmp")))?;
     for (x, name) in [

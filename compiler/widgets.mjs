@@ -26,7 +26,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 		const value = unwrapValue(attribute.initializer && ts.isJsxExpression(attribute.initializer) ? attribute.initializer.expression : attribute.initializer);
 		if (name === 'style') {
 			if (!value) compiler.fail(attribute, 'style requires a static object');
-			const supplied = JSON.parse(compiler.style(value, 0));
+			const supplied = JSON.parse(compiler.style(value, 0, id));
 			const keys = definition.container ? CONTAINER_STYLE_KEYS : WIDGET_STYLE_KEYS;
 			for (const key of Object.keys(supplied)) if (!keys.includes(key)) compiler.fail(value, `${api.name} does not support style property ${key}`);
 			style = { ...style, ...supplied };

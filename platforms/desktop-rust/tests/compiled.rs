@@ -83,7 +83,7 @@ impl Fixture {
                 ` },
             });
             for (const asset of artifact.assets) {
-                if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin)$/.test(asset.path))
+                if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin|ttf)$/.test(asset.path))
                     throw new Error('Invalid generated asset path');
                 const file = path.join(path.dirname(output), asset.path);
                 fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -154,6 +154,7 @@ fn hosyond_slider_drags_update_brightness_without_clipping_controls() {
     let fixture = Fixture::compile("examples/display/main.ts", "hosyond-esp32s3-2.8cap");
     let mut session = fixture.session();
     let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
     paint(&mut renderer, &session, (320, 240));
     for widget in session.snapshot["widgets"].as_array().unwrap() {
         let id = widget["id"].as_u64().unwrap() as usize;
@@ -282,6 +283,7 @@ fn counter_and_gpio_execute_inside_native_session() {
     let fixture = Fixture::compile("examples/counter/main.ts", "uvm-esp32s3-reference");
     let mut session = fixture.session();
     let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
     let button = button_hit(&session, &mut renderer, "Increase");
     let position = renderer.hit_rect(button).unwrap().center();
     assert_eq!(renderer.hit_test(-1.0, -1.0), None);
@@ -324,6 +326,7 @@ fn counter_and_gpio_execute_inside_native_session() {
     let fixture = Fixture::compile("examples/peripherals/main.tsx", "uvm-esp32s3-reference");
     let mut session = fixture.session();
     let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
     session.command("gpio 6 0").unwrap();
     click(&mut session, &mut renderer, "Read input and drive LED");
     assert_eq!(state(&session, "output"), false);
@@ -341,6 +344,7 @@ fn native_session_keeps_console_panic_and_reset_behavior() {
     let fixture = Fixture::compile("examples/exceptions/main.tsx", "desktop");
     let mut session = fixture.session();
     let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
     click(&mut session, &mut renderer, "Catch an error");
     assert!(
         session
@@ -413,6 +417,7 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
         assert_eq!(session.snapshot["application"]["display"]["width"], size.0);
         assert_eq!(session.snapshot["application"]["display"]["height"], size.1);
         let mut renderer = Renderer::new(&session.assets).unwrap();
+        session.install_fonts(&mut renderer).unwrap();
         let assets = session.assets.clone();
         let initial = session.snapshot["states"].clone();
         assert_smart_hub_page(&mut renderer, &session, size, 0);
@@ -574,6 +579,7 @@ fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnos
         .map(|asset| asset["byteLength"].as_u64().unwrap() as usize)
         .sum();
     let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
     assert_eq!(renderer.texture_count(), 0);
     assert_eq!(renderer.resident_bytes(), 0);
     renderer.sync(&session.snapshot).unwrap();

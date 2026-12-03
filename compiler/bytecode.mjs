@@ -88,6 +88,38 @@ function writeBoardPolicy(writer, policy) {
 	writer.parts.push(bytes);
 }
 
+function writeFonts(writer, fonts, widgetCount) {
+	if (!fonts || !Array.isArray(fonts.faces) || !fonts.faces.length || fonts.faces.length > 64 ||
+		!Array.isArray(fonts.families) || !fonts.families.length || fonts.families.length > 64 ||
+		!Number.isInteger(fonts.defaultFamily) || fonts.defaultFamily < 0 || fonts.defaultFamily >= fonts.families.length ||
+		!Array.isArray(fonts.refs) || fonts.refs.length > 4096)
+		throw new Error('UVM27 GUI requires a bounded font table and valid default family');
+	writer.u16(fonts.faces.length);
+	let totalBytes = 0;
+	for (const face of fonts.faces) {
+		if (face.format !== 0 || !Buffer.isBuffer(face.data) || face.data.length < 12 || face.data.length > 4 * 1048576 || face.crc32 !== crc32(face.data) ||
+			(face.path !== undefined && !/^assets\/[0-9a-f]{64}\.ttf$/.test(face.path)))
+			throw new Error('Invalid compiled TrueType font asset');
+		if (face.data.length > 64 * 1048576 - totalBytes) throw new Error('Total font assets exceed 64 MiB');
+		totalBytes += face.data.length;
+		writer.u8(face.format); writer.u32(face.data.length); writer.u32(face.crc32); writer.u8(face.path === undefined ? 0 : 1);
+		if (face.path === undefined) writer.parts.push(face.data);
+		else writer.string(face.path);
+	}
+	writer.u16(fonts.families.length);
+	for (const family of fonts.families) {
+		if (![family.normal, family.bold].every(face => Number.isInteger(face) && face >= 0 && face < fonts.faces.length)) throw new Error('Font family references an invalid face');
+		writer.u16(family.normal); writer.u16(family.bold);
+	}
+	writer.u16(fonts.defaultFamily); writer.u16(fonts.refs.length);
+	const widgets = new Set();
+	for (const ref of fonts.refs) {
+		if (!Number.isInteger(ref.widget) || ref.widget < 0 || ref.widget >= widgetCount || widgets.has(ref.widget) ||
+			!Number.isInteger(ref.family) || ref.family < 0 || ref.family >= fonts.families.length) throw new Error('Invalid or duplicate widget font family reference');
+		widgets.add(ref.widget); writer.u16(ref.widget); writer.u16(ref.family);
+	}
+}
+
 export function encodePackage(program) {
 	const writer = new Writer();
 	writer.u16(program.constants.length);
@@ -126,7 +158,7 @@ export function encodePackage(program) {
 	const touchFlags = Number(touchOrientation?.mirrorX === true)
 		| (Number(touchOrientation?.mirrorY === true) << 1)
 		| (Number(touchOrientation?.swapXY === true) << 2);
-	const version = Math.max(program.minimumVersion ?? 1, program.application?.boardPolicy ? 26 : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
+	const version = Math.max(program.minimumVersion ?? 1, program.application?.boardPolicy ? (program.widgets.length ? 27 : 26) : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
 		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	if (version >= 2) {
 		const { target, chip, revision, buses, gpios, display } = program.application;
@@ -301,11 +333,12 @@ export function encodePackage(program) {
 		}
 	}
 	if (version >= 26) writeBoardPolicy(writer, program.application?.boardPolicy);
+	if (version >= 27) writeFonts(writer, program.fonts, program.widgets.length);
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

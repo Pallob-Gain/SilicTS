@@ -56,7 +56,7 @@ test('display mirror options override board defaults per axis without changing t
 		['mirrorXY:true,mirrorX:false,mirrorY:false', [false, false]],
 	]) {
 		const binary = compile(source(options));
-		assert.equal(binary.readUInt16LE(4), 26, 'Mirror options use the frozen board policy');
+		assert.equal(binary.readUInt16LE(4), 27, 'Mirror options use the frozen board policy');
 		const metadata = inspect(binary)[0].application;
 		assert.deepEqual([metadata.display.mirrorX, metadata.display.mirrorY], expected, options);
 		assert.equal(metadata.display.rotation, 90);
@@ -100,16 +100,16 @@ test('display mirror options require booleans even when another option would ove
 test('optional touch calibration roundtrips independently of LCD calibration and preserves default packages', () => {
 	const source = orientation => `const touch=createTouch(${orientation});const display=createDisplay({touch});render(App,{display});`;
 	const original = compile(source('{}'));
-	assert.equal(original.readUInt16LE(4), 26);
+	assert.equal(original.readUInt16LE(4), 27);
 	for (const options of ['{orientation:{}}', '{orientation:{swapXY:false,mirrorX:false,mirrorY:false}}'])
 		assert.deepEqual(compile(source(options)), original, 'Identity calibration preserves the existing package');
 	assert.equal(inspect(original)[0].application.touch.orientation, undefined);
 	for (let flags = 1; flags < 8; flags++) {
 		const orientation = { mirrorX: Boolean(flags & 1), mirrorY: Boolean(flags & 2), swapXY: Boolean(flags & 4) };
 		const binary = compile(source(`{orientation:${JSON.stringify(orientation)}}`));
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-		assert.equal(binary.readUInt16LE(4), 26);
-		assert.equal(binary.readUInt16LE(6), 26);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+		assert.equal(binary.readUInt16LE(4), 27);
+		assert.equal(binary.readUInt16LE(6), 27);
 		assert.equal(binary[packageSections(binary).touchFlags], flags);
 		const application = inspect(binary)[0].application;
 		assert.deepEqual(application.touch.orientation, orientation);
@@ -155,7 +155,7 @@ function compileDisplayQueries(options = '{touch}', target = hosyond, scope = '@
 test('imported display metadata queries are constants in helpers, bindings, styles and callbacks', () => {
 	for (const [target, chip, rotation] of [[hosyond, 'esp32s3', 90], [reference, 'esp32s3', 90], ['desktop', 'desktop', 0]]) {
 		const binary = compileDisplayQueries('{touch}', target);
-		assert.equal(binary.readUInt16LE(4), 26, 'Metadata getters add no package version requirement');
+		assert.equal(binary.readUInt16LE(4), 27, 'Metadata getters add no package version requirement');
 		assert.deepEqual(binary, compileDisplayQueries('{touch}', target, '@uvm'));
 		const metadata = inspect(binary)[0];
 		assert.deepEqual(metadata.nativeImports, [], 'Metadata getters require no runtime native binding');
@@ -342,8 +342,8 @@ test('Hosyond calibration stays with onboard display wiring', () => {
 
 test('board-selected display and touch compile to explicit frozen hardware', () => {
 	const binary = compile(defaults);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.readUInt16LE(4), 27);
 	const hardware = inspect(binary)[0].application;
 	assert.equal(hardware.display.driver, 'ili9341');
 	assert.deepEqual(hardware.touch, { driver: 'ft6336g', connection: { kind: 'i2c', bus: 1, address: 56, reset: 18, interrupt: 17 } });

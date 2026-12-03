@@ -46,9 +46,9 @@ static void show_keyboard(widget_slot *slot) {
         ctx->keyboard=lv_keyboard_create(lv_display_get_layer_top(ctx->display));
         if(!ctx->keyboard) return;
         lv_obj_add_event_cb(ctx->keyboard,keyboard_event,LV_EVENT_ALL,ctx);
-        lv_obj_set_style_text_font(ctx->keyboard,LV_FONT_DEFAULT,LV_PART_ITEMS);
     }
     if(lv_keyboard_get_textarea(ctx->keyboard)!=slot->obj) hide_keyboard(ctx);
+    lv_obj_set_style_text_font(ctx->keyboard,lv_obj_get_style_text_font(slot->obj,LV_PART_MAIN),LV_PART_ITEMS);
     lv_keyboard_set_textarea(ctx->keyboard,slot->obj);
     lv_obj_set_size(ctx->keyboard,ctx->width,ctx->height/2);
     lv_obj_align(ctx->keyboard,LV_ALIGN_BOTTOM_MID,0,0);
@@ -284,7 +284,7 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
     if(v->hidden) lv_obj_add_flag(obj,LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(obj,LV_OBJ_FLAG_HIDDEN);
     /* A tab's position and size are owned by lv_tabview's content layout. */
     if(v->kind!=16) { lv_obj_set_pos(obj,v->x,v->y); lv_obj_set_size(obj,v->width,v->height); }
-    const lv_font_t *face=font(ctx,v->font_size,v->bold);
+    const lv_font_t *face=font(ctx,v->font_size,v->font_face,v->font_fallback);
     if(!face) { ctx->updating--; return 0; }
     lv_obj_set_style_text_font(obj,face,0);
     colors(obj,v->foreground,0,1);

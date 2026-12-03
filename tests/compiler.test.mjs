@@ -87,6 +87,16 @@ function decode(buffer) {
 			u16(); u32();
 		}
 	}
+	if (version >= 27) {
+		for (let count = u16(); count > 0; count--) {
+			assert.equal(u8(), 0, 'TrueType font format');
+			const length = u32(); u32();
+			if (u8()) string(); else offset += length;
+		}
+		const families = u16(); offset += families * 4;
+		assert.ok(u16() < families, 'Default font family');
+		const refs = u16(); offset += refs * 4;
+	}
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
 	return { constants, states, functions, widgets, bindings, events, application, startup };
 }

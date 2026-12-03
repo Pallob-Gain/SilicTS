@@ -198,6 +198,45 @@ impl Session {
                 .read_asset(id)
         }
     }
+    /// Bind verified immutable fonts on the GUI owner thread before scene sync.
+    pub fn install_fonts(&self, renderer: &mut uvm_lvgl::Renderer) -> Result<(), String> {
+        let (families, default, count) = if let Some(package) = &self.asset_package {
+            (
+                package.font_families(),
+                package.default_font_family(),
+                package.font_descriptors().len(),
+            )
+        } else {
+            let runtime = self.runtime.as_ref().ok_or("Runtime session ended")?;
+            (
+                runtime.font_families(),
+                runtime.default_font_family(),
+                runtime.font_descriptors().len(),
+            )
+        };
+        let Some(default) = default else {
+            return Ok(());
+        };
+        let families = families
+            .iter()
+            .map(|f| uvm_lvgl::FontFamily {
+                normal: f.normal,
+                bold: f.bold,
+            })
+            .collect();
+        let mut fonts: Vec<Box<dyn AsRef<[u8]>>> = Vec::with_capacity(count);
+        for id in 0..count {
+            let font = if let Some(package) = &self.asset_package {
+                package.load_font(id)?
+            } else {
+                self.runtime.as_ref().unwrap().load_font(id)?
+            };
+            fonts.push(Box::new(font));
+        }
+        // Runtime validation establishes TinyTTF's supported bounded table profile.
+        // ValidatedFont owns immutable address-stable storage throughout native use.
+        unsafe { renderer.install_fonts(fonts, families, default) }
+    }
     pub fn clear_logs(&mut self) {
         self.logs.clear();
         self.log_chars = 0;

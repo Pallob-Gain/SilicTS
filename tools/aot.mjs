@@ -107,7 +107,7 @@ async function copyAssets(packageDirectory, outputDirectory, assets) {
 		if (dirname(await realpath(directory)) !== await realpath(dirname(directory))) throw new Error(`Asset directory escapes its package: ${directory}`);
 	}
 	for (const asset of external) {
-		if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin)$/.test(asset.path) || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > 4 * 1024 * 1024)
+		if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin|ttf)$/.test(asset.path) || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > 4 * 1024 * 1024)
 			throw new Error('Invalid external asset descriptor');
 		const file = join(packageDirectory, asset.path);
 		if (dirname(await realpath(file)) !== await realpath(source)) throw new Error(`Asset escapes its package: ${file}`);
@@ -234,12 +234,12 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		// Validate the linked registry and executable identity without running application startup.
 		const linkedDescription = JSON.parse(run(executable, ['--inspect']));
 		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
-		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? [])]);
+		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
 			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
 			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
 			nativeLibraries: native?.libraries ?? [],
-			externalAssets: [...(description.assets ?? []), ...(description.resources ?? [])].filter(asset => asset.storage === 'external').map(asset => asset.path),
+			externalAssets: [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])].filter(asset => asset.storage === 'external').map(asset => asset.path),
 			buildMs: { lowering: emitted - start, codegen: compiled - emitted, linking: linked - compiled } };
 		// Stage all artifacts before publication. Each file is replaced atomically;
 		// the optional IR/manifest/executable set is not a filesystem transaction.

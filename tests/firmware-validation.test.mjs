@@ -79,18 +79,19 @@ test('WebSocket overlay admits HTTP upgrades without enabling TLS or affecting p
 	assert.doesNotMatch(websocket,/^CONFIG_(?:MBEDTLS|ESP_HTTPS)/m);
 });
 
-test('firmware packs image and raw web resources into one verified aligned flash manifest',async()=>{
+test('firmware packs image, web and font resources into one verified aligned flash manifest',async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','firmware-resources-'));
 	try {
 		const assets=join(directory,'assets'),output=join(directory,'device');await mkdir(assets);await mkdir(output);
-		const image=Buffer.from([1,2,3]),web=Buffer.from('body { color: red; }');
-		const imagePath=`assets/${'a'.repeat(64)}.rgba8`,webPath=`assets/${'b'.repeat(64)}.bin`;
-		await writeFile(join(directory,imagePath),image);await writeFile(join(directory,webPath),web);
+		const image=Buffer.from([1,2,3]),web=Buffer.from('body { color: red; }'),font=Buffer.from([0,1,0,0]);
+		const imagePath=`assets/${'a'.repeat(64)}.rgba8`,webPath=`assets/${'b'.repeat(64)}.bin`,fontPath=`assets/${'c'.repeat(64)}.ttf`;
+		await writeFile(join(directory,imagePath),image);await writeFile(join(directory,webPath),web);await writeFile(join(directory,fontPath),font);
 		const descriptors=[{storage:'external',path:imagePath,byteLength:image.length,crc32:crc32(image)},
-			{storage:'external',path:webPath,byteLength:web.length,checksum:crc32(web)}];
+			{storage:'external',path:webPath,byteLength:web.length,checksum:crc32(web)},
+			{storage:'external',path:fontPath,byteLength:font.length,checksum:crc32(font)}];
 		const packed=await packFirmwareAssets(join(directory,'app.uvm'),[...descriptors,descriptors[1]],output);
-		assert.deepEqual(packed.entries,[[imagePath,0,image.length],[webPath,4,web.length]]);
-		assert.deepEqual(await readFile(join(output,'assets.bin')),Buffer.concat([image,Buffer.from([255]),web]));
+		assert.deepEqual(packed.entries,[[imagePath,0,image.length],[webPath,4,web.length],[fontPath,24,font.length]]);
+		assert.deepEqual(await readFile(join(output,'assets.bin')),Buffer.concat([image,Buffer.from([255]),web,font]));
 		assert.match(await readFile(join(output,'assets.rs'),'utf8'),/\.bin",4,20/);
 		await writeFile(join(directory,webPath),Buffer.alloc(web.length));
 		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),descriptors,output),/checksum/);

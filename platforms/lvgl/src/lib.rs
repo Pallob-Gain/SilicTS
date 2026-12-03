@@ -3,8 +3,17 @@
 #[cfg(test)]
 mod control_tests;
 mod controls;
+#[cfg(test)]
+mod font_tests;
+mod fonts;
 mod native;
+pub use fonts::FontFamily;
+use std::rc::Rc;
+#[cfg(feature = "profiling")]
+mod profiling;
 pub use native::{Area, PixelFormat};
+#[cfg(feature = "profiling")]
+pub use profiling::TextBenchmark;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,6 +198,7 @@ struct Node {
     fit: String,
     children: Vec<usize>,
     font_size: f64,
+    font_family: usize,
     bold: bool,
     color: Color,
     background: Color,
@@ -263,6 +273,9 @@ fn parse_style(text: &str) -> Result<Value, String> {
             "flex" | "fontSize" | "padding" | "gap" | "width" | "height" | "borderRadius"
             | "borderWidth" => {
                 let n = value.as_f64().ok_or("Style dimension must be numeric")?;
+                if key == "fontSize" && n > 256.0 {
+                    return Err("Font size must be within 0..256".into());
+                }
                 if !n.is_finite() || !(0.0..=4096.0).contains(&n) {
                     return Err("Style dimension must be within 0..4096".into());
                 }
@@ -342,6 +355,7 @@ fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, Strin
 }
 
 pub struct Renderer {
+    fonts: Rc<fonts::FontSet>,
     assets: BTreeMap<usize, Asset>,
     nodes: Vec<Node>,
     textures: BTreeMap<usize, CachedImage>,
@@ -376,6 +390,28 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
+    /// Install immutable, validated TrueType faces before syncing the package scene.
+    /// The owners stay alive until every native font descriptor has been destroyed.
+    ///
+    /// # Safety
+    /// Each blob must have passed the SilicTS runtime strict supported TrueType
+    /// profile validator (for example `Runtime::load_font` returning ValidatedFont).
+    /// CRC checks alone do not validate fonts. Bytes and their addresses must remain
+    /// immutable for the owner's lifetime; AsRef must always return the same slice.
+    /// The native rasterizer performs unchecked reads within these validated tables.
+    pub unsafe fn install_fonts(
+        &mut self,
+        blobs: Vec<Box<dyn AsRef<[u8]>>>,
+        families: Vec<FontFamily>,
+        default: usize,
+    ) -> Result<(), String> {
+        let fonts = Rc::new(fonts::FontSet::new(blobs, families, default)?);
+        self.clear();
+        drop(self.display.take());
+        self.fonts = fonts;
+        Ok(())
+    }
+
     pub fn new(assets: &Value) -> Result<Self, String> {
         Self::with_cache_budget(assets, DEFAULT_CACHE_BYTES)
     }
@@ -404,6 +440,7 @@ impl Renderer {
             return Err("Image cache must be nonzero and at most 64 MiB".into());
         }
         Ok(Self {
+            fonts: Rc::new(fonts::FontSet::legacy()),
             assets,
             nodes: Vec::new(),
             textures: BTreeMap::new(),
@@ -751,6 +788,7 @@ impl Renderer {
     }
 
     pub fn sync(&mut self, snapshot: &Value) -> Result<(), String> {
+        self.fonts.check_snapshot(snapshot)?;
         let records = snapshot["widgets"]
             .as_array()
             .ok_or("Snapshot widgets must be an array")?;
@@ -897,6 +935,16 @@ impl Renderer {
                 .unwrap_or(foreground);
             let font_size =
                 number(&style, "fontSize", ancestor.map_or(16.0, |n| n.font_size)).max(1.0);
+            let font_family = record
+                .get("fontFamily")
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|id| usize::try_from(id).ok())
+                        .filter(|id| *id < self.fonts.families.len())
+                        .ok_or("Invalid widget font family")
+                })
+                .transpose()?
+                .unwrap_or_else(|| ancestor.map_or(self.fonts.default, |n| n.font_family));
             let bold = word(
                 &style,
                 "fontWeight",
@@ -951,6 +999,7 @@ impl Renderer {
                 fit,
                 children: Vec::new(),
                 font_size,
+                font_family,
                 bold,
                 color: foreground,
                 background,
@@ -1072,11 +1121,11 @@ impl Renderer {
                 "Gauge" => Point::splat(120.0),
                 "TabView" => Point::new(320.0, 240.0),
                 _ => {
-                    self.display
-                        .as_ref()
-                        .unwrap()
-                        .measure(&node.text, node.font_size, node.bold)?
-                        + Point::splat(pad * 2.0)
+                    self.display.as_ref().unwrap().measure(
+                        &node.text,
+                        node.font_size,
+                        self.fonts.faces(node.font_family, node.bold),
+                    )? + Point::splat(pad * 2.0)
                 }
             };
             size.x = number(&node.style, "width", size.x).max(1.0);
@@ -1409,7 +1458,12 @@ impl Renderer {
             .as_ref()
             .is_none_or(|display| display.width != width || display.height != height)
         {
-            self.display = Some(native::Display::new(width, height, self.format)?);
+            self.display = Some(native::Display::new(
+                width,
+                height,
+                self.format,
+                self.fonts.clone(),
+            )?);
             self.applied_geometry.clear();
             self.applied_enabled = None;
         }
@@ -1515,7 +1569,8 @@ impl Renderer {
                 background: background.argb(),
                 border: node.border.argb(),
                 font_size: node.font_size.round() as i32,
-                bold: i32::from(node.bold),
+                font_face: self.fonts.faces(node.font_family, node.bold).0,
+                font_fallback: self.fonts.faces(node.font_family, node.bold).1,
                 align: match word(&node.style, "textAlign", "center") {
                     "left" => 1,
                     "right" => 2,

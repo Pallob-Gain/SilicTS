@@ -47,7 +47,7 @@ build writes a package-hashed .uvm.map.json sidecar; firmware retains TS line me
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
---assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.
+--assets embedded is the default; external writes image and font sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.
 Legacy direct App.tsx compilation remains available without --target.
 run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
@@ -258,7 +258,7 @@ async function publishArtifact(output, artifact) {
 		const metadata = await lstat(assetDirectory);
 		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(`Asset output must be a directory, not a link: ${assetDirectory}`);
 		for (const asset of artifact.assets) {
-			if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin)$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
+			if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin|ttf)$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
 				throw new Error("Compiler returned an invalid external asset");
 			const file = join(directory, asset.path);
 			if (await existingAsset(file, asset.data)) continue;

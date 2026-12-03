@@ -22,6 +22,7 @@ import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { validateDriverSnapshots } from '../hardware/drivers.mjs';
 import { validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols } from './firmware-package-policy.mjs';
+import { validateFirmwareFontValidation, validateFirmwareFontValidatorSymbols, validateFirmwareFontCacheBytes } from './firmware-font-policy.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -66,18 +67,21 @@ export async function verifyFirmware(directory,tools) {
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	const packageValidation=manifest.packageValidation===undefined?undefined:validateFirmwarePackageValidation(manifest.packageValidation,manifest.mode,packageBytes);
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
-	let description,features,guiWidgets,driverSnapshots;
-	if(packageValidation!==undefined||manifest.features!==undefined||manifest.externalAssetBytes||manifest.storage!==undefined||Object.hasOwn(manifest,'guiWidgets')) {
+	let description,features,guiWidgets,driverSnapshots,fontValidation;
+	if(packageBytes.subarray(0,4).equals(Buffer.from('UVMR'))||packageValidation!==undefined||manifest.fontValidation!==undefined||manifest.fonts!==undefined||manifest.features!==undefined||manifest.externalAssetBytes||manifest.storage!==undefined||Object.hasOwn(manifest,'guiWidgets')) {
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe','--native-registry',join(directory,'native/native-registry.tsv')],process.env));
 		if(manifest.hardware!==undefined)check(JSON.stringify(manifest.hardware)===JSON.stringify(description.application),'Frozen hardware configuration disagrees with the verified package');
+		if(manifest.fonts!==undefined)check(JSON.stringify(manifest.fonts)===JSON.stringify(description.fonts??[]),'Firmware font manifest disagrees with the verified package');
+		fontValidation=validateFirmwareFontValidation(manifest,description);
 		if(description.application?.boardPolicy)driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
 		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
 		if(Object.hasOwn(manifest,'guiWidgets'))guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:manifest.nativeLibraries});
 		if(features?.filesystem)validateFirmwareHardware(description,{},manifest.console?.transport??'uart');
 		check(JSON.stringify(manifest.storage??[])===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
 	}
+	const fontCacheBytesPerInstance=validateFirmwareFontCacheBytes(manifest.fontCacheBytesPerInstance,features);
 	let externalBytes=0;const externalAssets=[];
 	if(features&&resolvedConfig)validateFirmwareProtocolConfig(resolvedConfig,features);
 	if(features&&resolvedConfig)validateFirmwareFilesystemConfig(resolvedConfig,features);
@@ -88,7 +92,7 @@ export async function verifyFirmware(directory,tools) {
 		check(merged.subarray(layout.assetsOffset,layout.assetsOffset+assets.length).equals(assets),'Merged resource partition differs from assets.bin');
 		let offset=0;
 		const paths=new Set();
-		for(const asset of [...(description.assets??[]),...(description.resources??[])].filter(asset=>asset.storage==='external')) {
+		for(const asset of [...(description.assets??[]),...(description.resources??[]),...(description.fonts??[])].filter(asset=>asset.storage==='external')) {
 			if(paths.has(asset.path))continue;paths.add(asset.path);
 			offset+=(4-offset%4)%4;
 			const bytes=assets.subarray(offset,offset+asset.byteLength);
@@ -101,6 +105,7 @@ export async function verifyFirmware(directory,tools) {
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
 	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
+	const fontValidators=fontValidation?validateFirmwareFontValidatorSymbols(symbols,fontValidation):undefined;
 	const threadingLinked=symbols.includes(' T uvm_thread_prepare');
 	if(Object.hasOwn(manifest.features??{},'threading')) {
 		check(threadingLinked===features.threading,'Linked application threading disagrees with package features');
@@ -145,7 +150,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,packageValidation,hardwareValidators,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,packageValidation,hardwareValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

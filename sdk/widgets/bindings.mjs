@@ -4,7 +4,7 @@ const text = (value, max = 256) => typeof value === 'string' && value.isWellForm
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 const range = value => check(Number.isFinite(value.minimum) && Number.isFinite(value.maximum) && value.minimum >= -1e9 && value.maximum <= 1e9 && value.minimum < value.maximum, 'minimum and maximum must be finite and increasing within -1e9..1e9');
 const def = (kind, defaults, properties, binding, extra = {}) => Object.freeze({ kind, defaults, properties, binding, ...extra });
-export const WIDGET_STYLE_KEYS = Object.freeze(['width', 'height', 'flex', 'fontSize', 'fontWeight', 'color']);
+export const WIDGET_STYLE_KEYS = Object.freeze(['width', 'height', 'flex', 'fontSize', 'fontWeight', 'fontFamily', 'color']);
 export const CONTAINER_STYLE_KEYS = Object.freeze([...WIDGET_STYLE_KEYS, 'flexDirection', 'alignItems', 'justifyContent', 'padding', 'gap', 'backgroundColor']);
 export const WIDGET_DEFINITIONS = Object.freeze({
 	TextInput: def(6, { placeholder: '', maxLength: 256, password: false, keyboard: true }, ['placeholder', 'maxLength', 'password', 'keyboard'], { name: 'value', id: 5, type: 'string' }, {

@@ -52,12 +52,13 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.deepEqual(embeddedArtifact.assets, []);
 	validateSourceMap(embeddedArtifact.sourceMap, embedded);
 	assert.deepEqual(compileFileArtifact(file), embeddedArtifact);
-	assert.equal(embedded.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(embedded.toString('ascii', 0, 4), 'UVMR');
 	const artifact = compileFileArtifact(file, { assets: 'external' });
 	validateSourceMap(artifact.sourceMap, artifact.binary);
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(artifact.binary.readUInt16LE(4), 26); assert.equal(artifact.binary.readUInt16LE(6), 26);
-	assert.equal(artifact.assets.length, 1);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(artifact.binary.readUInt16LE(4), 27); assert.equal(artifact.binary.readUInt16LE(6), 27);
+	assert.equal(artifact.assets.length, 3);
+	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
 	const path = `assets/${createHash('sha256').update(dimensions).update(pixels).digest('hex')}.rgba8`;
 	assert.deepEqual(artifact.assets[0], { width: 2, height: 1, data: pixels, path, crc32: crc32(pixels) });
@@ -86,7 +87,7 @@ test('external asset identity includes dimensions and deduplicates pixels indepe
 	png(join(dir, 'duplicate.png')); png(join(dir, 'tall.png'), 1, 2);
 	const artifact = compileSourceArtifact(source('<Image source={logo}/><Image source={copy}/><Image source={tall}/>',
 		`import copy from './duplicate.png';import tall from './tall.png';`), { fileName: file, assets: 'external' });
-	assert.equal(artifact.assets.length, 2);
+	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.rgba8')).length, 2);
 	assert.notEqual(artifact.assets[0].path, artifact.assets[1].path);
 	assert.deepEqual(artifact.assets[0].data, artifact.assets[1].data);
 });
@@ -117,13 +118,13 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	writeFileSync(join(dirname(sidecar), 'unrelated.keep'), 'another package');
 	const second = build(); assert.equal(second.status, 0, second.stderr);
 	assert.equal(statSync(sidecar).mtimeMs, mtime);
-	assert.deepEqual(readdirSync(dirname(sidecar)).sort(), [expected.assets[0].path.slice(7), 'unrelated.keep'].sort());
+	assert.deepEqual(readdirSync(dirname(sidecar)).sort(), [...expected.assets.map(asset => asset.path.slice(7)), 'unrelated.keep'].sort());
 	assert.deepEqual(readdirSync(dirname(packageFile)).sort(), ['app.uvm', 'app.uvm.map.json', 'assets']);
 	const other = cli(['build', file, '--assets', 'external', '-o', join(dirname(packageFile), 'other.uvm')]);
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMR');
 	validateSourceMap(JSON.parse(readFileSync(`${packageFile}.map.json`, 'utf8')), readFileSync(packageFile));
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });

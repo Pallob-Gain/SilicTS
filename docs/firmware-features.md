@@ -7,7 +7,7 @@ features by itself. No additional command-line switches are needed.
 | Package uses | Firmware includes |
 | --- | --- |
 | No application display and no networking bindings | Runtime, console, system services and selected peripherals; no LVGL or SilicTS networking adapter |
-| A display created for the application | LVGL renderer/fonts, selected controls, the selected panel driver and ESP-IDF LCD support |
+| A display created for the application | LVGL renderer, selected font assets and controls, the selected panel driver and ESP-IDF LCD support |
 | Physical touch attached to the display | Selected touch adapter and its Rust setup/polling/cleanup; display-only builds omit them |
 | Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
 | TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
@@ -37,7 +37,11 @@ controls are enabled only when needed, with dependencies such as Calendar's
 dropdown/buttonmatrix and TextInput's optional keyboard. Generated
 `project/main/uvm_lvgl_widgets.h` and matching renderer guards control compilation.
 The simulator keeps all supported controls. Basic arc/bar/button/image/label/slider
-support and both complete font files remain included in GUI firmware for now.
+support remains shared. New UVM27 GUI packages select font assets through inherited
+`style.fontFamily`; only referenced faces are packaged, and `--assets external`
+stores them in the asset partition. The existing regular/bold defaults are selected
+when no root custom family is supplied. Legacy builtin font arrays are omitted from
+new firmware; the small native symbol fallback remains. See [font assets](font-assets-guide.md).
 
 When a GUI app imports native libraries, the builder conservatively keeps all
 supported LVGL controls: current native recipes do not describe their internal

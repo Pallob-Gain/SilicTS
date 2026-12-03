@@ -23,6 +23,7 @@ import { publicResources } from './resources.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
+import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries } from './libraries.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, PURE_CLASSES, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
@@ -31,7 +32,7 @@ const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
 const styleKeys = new Set(['flex', 'flexDirection', 'alignItems', 'justifyContent',
 	'backgroundColor', 'color', 'fontSize', 'padding', 'gap', 'width', 'height',
-	'borderRadius', 'borderWidth', 'borderColor', 'fontWeight', 'textAlign']);
+	'borderRadius', 'borderWidth', 'borderColor', 'fontWeight', 'fontFamily', 'textAlign']);
 const richStyleKeys = new Set(['borderRadius', 'borderWidth', 'borderColor', 'fontWeight', 'textAlign']);
 
 export function compileFile(fileName, options = {}) {
@@ -108,7 +109,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
-	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources] : [], sourceMap:compiler.sourceMap.finish(compiler,binary) };
+	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary) };
 }
 
 class Compiler {
@@ -266,6 +267,8 @@ class Compiler {
 		for (const statement of this.sourceFile.statements) {
 			if (ts.isImportDeclaration(statement)) {
 				const clause = statement.importClause;
+				if (ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.ttf'))
+					this.fail(statement, 'Font assets require a main.ts bootstrap entry; legacy direct App.tsx uses UVM1');
 				if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.some(item => (item.propertyName ?? item.name).text === 'Progress'))
 					this.requireRichWidgets(statement);
 				if ((ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.png')) ||
@@ -374,7 +377,7 @@ class Compiler {
 				this.fail(attribute, 'Widget attributes require an expression in braces');
 			const value = unwrap(attribute.initializer.expression);
 			if (name === 'style') {
-				const style = this.style(value, kind);
+				const style = this.style(value, kind, id);
 				if (kind >= 3) leafStyle = JSON.parse(style);
 				else widget.style = this.constant(style, value);
 			} else if (kind === 3 && name === 'source') {
@@ -448,9 +451,10 @@ class Compiler {
 			}
 		}
 	}
-	style(node, kind) {
+	style(node, kind, widget) {
 		if (!ts.isObjectLiteralExpression(node)) this.fail(node, 'Style must be a static object literal');
 		const style = Object.create(null);
+		const keys = new Set();
 		for (const property of node.properties) {
 			if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)))
 				this.fail(property, 'Style supports literal properties only');
@@ -467,13 +471,22 @@ class Compiler {
 			}
 			if (kind !== 0 && ['gap', 'flexDirection', 'alignItems', 'justifyContent'].includes(key))
 				this.fail(property, `${key} is only supported on View containers`);
-			if (Object.hasOwn(style, key)) this.fail(property, `Duplicate style property ${key}`);
+			if (keys.has(key)) this.fail(property, `Duplicate style property ${key}`);
+			keys.add(key);
 			const value = this.staticValue ? this.staticValue(property.initializer) : this.literal(property.initializer);
+			if (key === 'fontFamily') {
+				if (!this.fontAssets || widget === undefined) this.fail(property, 'Font assets require a main.ts bootstrap entry');
+				try { this.fontAssets.refs.push({ widget, family: this.fontAssets.family(value) }); }
+				catch (error) { this.fail(property, `Cannot compile font: ${error.message}`); }
+				continue;
+			}
 			if (kind >= 3 && ['width', 'height'].includes(key) && (!Number.isInteger(value) || value < 1 || value > 1024))
 				this.fail(property, `${['Image', 'Progress', 'Slider'][kind - 3]} dimensions must be integer logical pixels from 1 to 1024`);
 			if (['borderRadius', 'borderWidth'].includes(key) && (!Number.isInteger(value) || value < 0 || value > (key === 'borderRadius' ? 128 : 16)))
 				this.fail(property, `${key} must be an integer from 0 to ${key === 'borderRadius' ? 128 : 16}`);
 			if (key === 'fontWeight' && !['normal', 'bold'].includes(value)) this.fail(property, 'fontWeight supports normal or bold');
+			if (this.fontAssets && key === 'fontSize' && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 256))
+				this.fail(property, 'fontSize must be finite logical pixels from 0 to 256');
 			if (key === 'textAlign' && !['left', 'center', 'right'].includes(value)) this.fail(property, 'textAlign supports left, center or right');
 			if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value > 4096))
 				this.fail(property, 'Style dimensions must be finite and nonnegative, up to 4096');
@@ -502,6 +515,7 @@ class BootstrapCompiler extends Compiler {
 		super(sourceFile, checker, program);
 		this.imageAssets = new ImageAssets(assets);
 		this.assets = this.imageAssets.assets;
+		this.fontAssets = new FontAssets(assets);
 		this.target = target;
 		try { this.profile = resolveTarget(target); }
 		catch (error) { this.fail(sourceFile, error.message); }
@@ -614,6 +628,7 @@ class BootstrapCompiler extends Compiler {
 		try {
 			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
+			this.fonts = this.fontAssets.finish(this.widgets);
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		return encodePackage(this);
 	}
@@ -705,7 +720,9 @@ class BootstrapCompiler extends Compiler {
 				else this.staticValues.set(symbol, value);
 				// Capture analysis runs before resources are resolved. Keep any cell
 				// it already allocated initialized for ordinary function closures.
-				if (startup.localSymbol(symbol)?.cell) startup.variable(declaration, true);
+				// Font assets/families are compile-time style configuration. A
+				// component reference must not materialize them in a runtime cell.
+				if (startup.localSymbol(symbol)?.cell && !value?.[fontSourceBrand] && !value?.normal?.[fontSourceBrand]) startup.variable(declaration, true);
 			} else {
 				this.startupLocals.add(this.resolveSymbol(declaration.name));
 				startup.variable(declaration, !!(statement.declarationList.flags & ts.NodeFlags.Const));
@@ -808,7 +825,7 @@ class BootstrapCompiler extends Compiler {
 			node.arguments.length === 1 && this.staticShape(node.arguments[0], seen);
 		if (ts.isIdentifier(node)) {
 			const api = this.api(node), symbol = this.resolveSymbol(node);
-			if (this.graph.assetImports.has(this.checker.getSymbolAtLocation(node))) return true;
+			if (this.graph.assetImports.has(this.checker.getSymbolAtLocation(node)) || this.graph.fontImports.has(this.checker.getSymbolAtLocation(node))) return true;
 			if ((api?.module === '@uvm/target' && api.name === 'target') || this.handles.has(symbol) || this.staticValues.has(symbol)) return true;
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration || seen.has(symbol)) return false;
@@ -838,6 +855,8 @@ class BootstrapCompiler extends Compiler {
 			if (this.asyncLanguage?.global(node, 'undefined')) return undefined;
 			const image = this.graph.assetImports.get(this.checker.getSymbolAtLocation(node));
 			if (image) return { [assetBrand]: image };
+			const font = this.graph.fontImports.get(this.checker.getSymbolAtLocation(node));
+			if (font) return { [fontSourceBrand]: font };
 			const api = this.api(node);
 			if (api?.module === '@uvm/target' && api.name === 'target') return this.profile;
 			const symbol = this.resolveSymbol(node);

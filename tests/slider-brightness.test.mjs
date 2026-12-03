@@ -36,8 +36,8 @@ const controls = `<Slider value={brightness.value} onChange={value=>{setBrightne
 
 test('Slider delivers numeric changes and brightness tracks state through reset', () => {
 	const binary = compile(controls);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.readUInt16LE(4), 27);
 	assert.deepEqual(compile(controls, undefined, '@uvm'), binary);
 	const { status, stderr, replies } = execute(binary, ['change 1 25', 'change 1 0', 'change 1 100', 'reset']);
 	assert.equal(status, 0, stderr);

@@ -14,12 +14,6 @@ static CLOCK: OnceLock<Instant> = OnceLock::new();
 unsafe extern "C" fn monotonic_tick() -> u32 {
     CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
-static REGULAR: &[u8] = include_bytes!(concat!(env!("UVM_LVGL_SOURCE"), "/fonts/DejaVuSans.ttf"));
-static BOLD: &[u8] = include_bytes!(concat!(
-    env!("UVM_LVGL_SOURCE"),
-    "/fonts/Montserrat-Bold.ttf"
-));
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     Bgra8888,
@@ -83,7 +77,8 @@ pub(crate) struct Widget {
     pub background: u32,
     pub border: u32,
     pub font_size: i32,
-    pub bold: i32,
+    pub font_face: u32,
+    pub font_fallback: u32,
     pub align: i32,
     pub padding: i32,
     pub radius: i32,
@@ -103,10 +98,8 @@ unsafe extern "C" {
         format: u32,
         flush: Flush,
         user: *mut c_void,
-        regular: *const u8,
-        regular_size: usize,
-        bold: *const u8,
-        bold_size: usize,
+        fonts: *const super::fonts::FontData,
+        font_count: usize,
         tick: unsafe extern "C" fn() -> u32,
     ) -> *mut c_void;
     fn uvm_lvgl_destroy(ctx: *mut c_void);
@@ -117,7 +110,8 @@ unsafe extern "C" {
         ctx: *mut c_void,
         text: *const c_char,
         size: i32,
-        bold: i32,
+        face: u32,
+        fallback: u32,
         width: *mut i32,
         height: *mut i32,
     ) -> i32;
@@ -179,6 +173,7 @@ pub(crate) struct Display {
     handle: NonNull<c_void>,
     pub width: u32,
     pub height: u32,
+    _fonts: Rc<super::fonts::FontSet>,
     _main_thread: PhantomData<Rc<()>>,
 }
 impl Display {
@@ -313,7 +308,15 @@ impl Display {
             )
         })
     }
-    pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self, String> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        fonts: Rc<super::fonts::FontSet>,
+    ) -> Result<Self, String> {
+        if fonts.data.is_empty() {
+            return Err("No validated font assets installed".into());
+        }
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         let handle = unsafe {
             uvm_lvgl_create(
@@ -322,10 +325,8 @@ impl Display {
                 if format == PixelFormat::Rgb565 { 1 } else { 0 },
                 discard,
                 std::ptr::null_mut(),
-                REGULAR.as_ptr(),
-                REGULAR.len(),
-                BOLD.as_ptr(),
-                BOLD.len(),
+                fonts.data.as_ptr(),
+                fonts.data.len(),
                 monotonic_tick,
             )
         };
@@ -333,6 +334,7 @@ impl Display {
             handle: NonNull::new(handle).ok_or("Cannot allocate LVGL display")?,
             width,
             height,
+            _fonts: fonts,
             _main_thread: PhantomData,
         })
     }
@@ -348,7 +350,12 @@ impl Display {
             uvm_lvgl_clear_images(self.handle.as_ptr());
         }
     }
-    pub fn measure(&self, text: &str, size: f64, bold: bool) -> Result<super::Point, String> {
+    pub fn measure(
+        &self,
+        text: &str,
+        size: f64,
+        faces: (u32, u32),
+    ) -> Result<super::Point, String> {
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         let (mut width, mut height) = (0, 0);
         let text = string(text);
@@ -357,13 +364,14 @@ impl Display {
                 self.handle.as_ptr(),
                 text.as_ptr(),
                 size.round() as i32,
-                i32::from(bold),
+                faces.0,
+                faces.1,
                 &mut width,
                 &mut height,
             )
         } == 0
         {
-            return Err("LVGL font budget exceeded (64 size/weight combinations)".into());
+            return Err("LVGL font budget exceeded (64 size/face/fallback combinations)".into());
         }
         Ok(super::Point::new(f64::from(width), f64::from(height)))
     }

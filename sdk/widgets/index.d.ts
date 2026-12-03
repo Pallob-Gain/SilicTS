@@ -2,7 +2,7 @@
 declare module '@silicts/widgets' {
 	import type { Style } from '@silicts/ui';
 	/** Native leaf controls use LVGL theme shapes; color selects text/accent. */
-	export type WidgetStyle = Pick<Style, 'width' | 'height' | 'flex' | 'fontSize' | 'fontWeight' | 'color'>;
+	export type WidgetStyle = Pick<Style, 'width' | 'height' | 'flex' | 'fontSize' | 'fontWeight' | 'fontFamily' | 'color'>;
 	export type ContainerStyle = Omit<Style, 'borderRadius' | 'borderWidth' | 'borderColor' | 'textAlign'>;
 	export interface WidgetProps { style?: WidgetStyle; enabled?: boolean }
 	/** Controlled text; keyboard="auto" opens the native keyboard on focus. */

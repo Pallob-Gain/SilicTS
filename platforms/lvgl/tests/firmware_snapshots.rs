@@ -97,6 +97,26 @@ impl ExternalAssetSource for FileAssets {
     }
 }
 
+fn install_fonts(renderer: &mut Renderer, runtime: &Runtime) {
+    if let Some(default) = runtime.default_font_family() {
+        let fonts = runtime
+            .font_descriptors()
+            .iter()
+            .map(|f| Box::new(runtime.load_font(f.id).unwrap()) as Box<dyn AsRef<[u8]>>)
+            .collect();
+        let families = runtime
+            .font_families()
+            .iter()
+            .map(|f| uvm_lvgl::FontFamily {
+                normal: f.normal,
+                bold: f.bold,
+            })
+            .collect();
+        // Runtime validates the complete supported TTF profile and owns stable bytes.
+        unsafe { renderer.install_fonts(fonts, families, default).unwrap() };
+    }
+}
+
 fn rgb565_frame(renderer: &mut Renderer, runtime: &Runtime) -> Vec<u8> {
     let mut pixels = Vec::new();
     renderer
@@ -144,16 +164,18 @@ fn firmware_render(storage: &str) {
     assert!(initial["assets"][0].get("data").is_none());
     // This is the original firmware mistake: the array has no protocol envelope.
     assert!(Renderer::with_cache_budget(&initial["assets"], 1024 * 1024).is_err());
-    let before = reads.get();
     let mut renderer = Renderer::from_snapshot_with_cache_budget(&initial, 1024 * 1024).unwrap();
+    install_fonts(&mut renderer, &runtime);
+    let before = reads.get();
+    let font_opens = opens.get();
     renderer.set_pixel_format(PixelFormat::Rgb565);
     renderer.sync(&initial).unwrap();
     assert_eq!(renderer.resident_bytes(), 0);
     assert_eq!(reads.get(), before);
-    assert_eq!(opens.get(), 0);
+    assert_eq!(opens.get(), font_opens);
     let first_frame = rgb565_frame(&mut renderer, &runtime);
     assert_eq!(renderer.resident_bytes(), 2304);
-    assert_eq!(opens.get(), usize::from(storage == "external"));
+    assert_eq!(opens.get(), font_opens + usize::from(storage == "external"));
     if storage == "external" {
         assert_eq!(reads.get(), before);
     } else {
@@ -176,18 +198,23 @@ fn firmware_render(storage: &str) {
         "The compiled callback must change rendered pixels"
     );
     assert_eq!(reads.get(), read_after_frame);
-    assert_eq!(opens.get(), usize::from(storage == "external"));
+    assert_eq!(opens.get(), font_opens + usize::from(storage == "external"));
     renderer.clear();
     assert_eq!(renderer.resident_bytes(), 0);
     runtime.command("reset");
     let reset = snapshot(&runtime);
-    let before_reset = reads.get();
     let mut remounted = Renderer::from_snapshot_with_cache_budget(&reset, 1024 * 1024).unwrap();
+    install_fonts(&mut remounted, &runtime);
+    let before_reset = reads.get();
+    let reset_opens = opens.get();
     remounted.set_pixel_format(PixelFormat::Rgb565);
     remounted.sync(&reset).unwrap();
     assert_eq!(reads.get(), before_reset);
     assert_eq!(rgb565_frame(&mut remounted, &runtime), first_frame);
-    assert_eq!(opens.get(), 2 * usize::from(storage == "external"));
+    assert_eq!(
+        opens.get(),
+        reset_opens + usize::from(storage == "external")
+    );
 }
 
 #[test]
@@ -208,6 +235,7 @@ fn firmware_snapshot_without_assets_initializes_and_renders() {
     let snapshot = snapshot(&runtime);
     assert_eq!(snapshot["assets"].as_array().unwrap().len(), 0);
     let mut renderer = Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024).unwrap();
+    install_fonts(&mut renderer, &runtime);
     renderer.set_pixel_format(PixelFormat::Rgb565);
     renderer.sync(&snapshot).unwrap();
     rgb565_frame(&mut renderer, &runtime);

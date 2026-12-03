@@ -152,7 +152,9 @@ These builds contain different programs and some predate the filesystem mileston
 
 ## Original audit findings and remaining opportunities
 
-| Area | Current evidence | Required change |
+The following table records the original binary audit. Font selection is now implemented through [UVM27 font assets](font-assets-guide.md): new GUI firmware packages referenced faces and omits legacy builtin arrays. External fonts reduce the application image but retain their storage cost in the asset partition; smaller selected faces reduce total flash usage. Automatic glyph subsetting remains unimplemented.
+
+| Area | Original evidence | Required change |
 | --- | --- | --- |
 | Display driver | An ILI9341 application also links `esp_lcd_new_panel_st7789`. Its object contributes 2,001 bytes of mapped flash sections in the Widgets build. | Compile the selected panel adapter and factory branch only. |
 | Touch driver | GUI selection adds FT6336G source, bridge, polling and cleanup regardless of whether touch is selected. | Make touch an independent capability derived from the effective display/touch configuration. |

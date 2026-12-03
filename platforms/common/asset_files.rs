@@ -82,7 +82,7 @@ fn opened_path(file: &File) -> Result<PathBuf, String> {
 impl AssetFiles {
     fn open_file(&self, path: &str) -> Result<File, String> {
         if !((path.len() == 77 && path.ends_with(".rgba8"))
-            || (path.len() == 75 && path.ends_with(".bin")))
+            || (path.len() == 75 && (path.ends_with(".bin") || path.ends_with(".ttf"))))
             || !path.starts_with("assets/")
             || !path.as_bytes()[7..71]
                 .iter()

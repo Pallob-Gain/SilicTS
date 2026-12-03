@@ -205,7 +205,7 @@ test('onData composes with retained widgets, Progress, PNG assets and exception 
 			<Progress value={count.value}/><Image source={icon}/><Text>{count.value}</Text>
 			<Button onClick={()=>count.value++}>Increment</Button></View></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
 	const result = execute(binary, ['serial 1 0020ff', 'click 5', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].widgets[2].value, 3); assert.equal(result.replies[1].widgets[4].text, '3');

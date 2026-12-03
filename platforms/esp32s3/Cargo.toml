@@ -11,12 +11,13 @@ crate-type = ["staticlib"]
 [features]
 default = []
 gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
+legacy-fonts = ["uvm-lvgl/builtin-fonts"]
 threading = ["uvm-runtime/threading"]
-profiling = ["uvm-runtime/profiling"]
+profiling = ["uvm-runtime/profiling", "uvm-lvgl?/profiling"]
 
 [dependencies]
 uvm-runtime = { path = "../../runtime", default-features = false }
-uvm-lvgl = { path = "../lvgl", features = ["external-native"], optional = true }
+uvm-lvgl = { path = "../lvgl", default-features = false, features = ["external-native"], optional = true }
 serde_json = "1"
 
 [workspace]
