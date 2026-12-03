@@ -49,7 +49,7 @@ A separate headless `examples/primitives/main.ts` firmware was built for the sam
 
 ## Software validation
 
-`npm test` completed type-checking, workspace build/Rust tests, and 762 JavaScript tests including the LLVM O0/O2 comparisons without skipped cases. That run reported 757 passes and five outdated expectations about package headers, appended sections, or driver-limit diagnostics. Those expectations were corrected; rerunning all affected files passed 51/51 cases plus 9/9 system cases. The final board/driver package suites passed 22/22, including hash round trips, source changes, and source-independent verification. The complete long-running suite was not repeated after these focused corrections.
+The initial migration's `npm test` completed type-checking, workspace build/Rust tests, and 762 JavaScript tests including the LLVM O0/O2 comparisons without skipped cases. That run reported 757 passes and five outdated expectations about package headers, appended sections, or driver-limit diagnostics. Those expectations were corrected; rerunning all affected files passed 51/51 cases plus 9/9 system cases. The final board/driver package suites passed 22/22, including hash round trips, source changes, and source-independent verification. That milestone used focused reruns after corrections; the subsequent complete rerun is recorded below.
 
 Separate firmware artifact checks passed for the final widgets build, the external board/driver build, and the headless build. The simulator smoke test and physical-device checks above provide additional coverage; they do not establish performance for untested hardware or drivers.
 
@@ -71,6 +71,38 @@ The normal optimized widgets image was uploaded to COM46. Nine logical tab chang
 A separate profiling build repeated the same 100-strip native transfer test with one warm-up and nine samples. Its median was **499,813 µs**, compared with **499,800 µs** before this optimization: a 0.0026% difference, with no meaningful transfer regression observed. Samples were `499808, 499813, 499813, 499813, 499813, 499813, 499813, 499813, 499813` µs. Normal firmware was restored afterward and the same control/reset checks passed again. Profiling images are not used in the size table.
 
 Focused validation passed five runtime fixed-loader regressions, four AOT registration regressions, eleven existing lowering tests and seventeen firmware-plan/symbol/configuration checks. These cover identity mismatches, host rejection of invalid hardware, unchanged LLVM output, legacy compatibility, retained decoder/bytecode checks and lazy asset reads.
+
+## Calendar parser: remove an unused general scanner
+
+The native calendar bridge was the only caller of C `sscanf` in this widgets firmware. Its dates already have the fixed `YYYY-MM-DD` contract. Replacing general scanning with a bounded parser removed `sscanf`, `__ssvfscanf_r`, `__ssvfiscanf_r` and `_strtod_l` from the final ELF. The replacement checks configured year bounds, month lengths and Gregorian leap years, stops at an early NUL, and leaves the displayed date unchanged on invalid input.
+
+| Widgets application image | Bytes |
+| --- | ---: |
+| After build-time hardware validation | 2,102,096 |
+| After bounded calendar parsing | 2,075,936 |
+| Additional reduction | 26,160 |
+| Combined reduction from the migrated image | 49,968 (2.35%) |
+
+The new native rendering regression covers 23 malformed/short/invalid-date inputs and four valid changes; all 37 renderer tests passed. COM46 checks passed nine tab changes, four valid calendar date updates, two button callbacks and reset. The repeated transfer benchmark median was **499,780 µs** (1,024,451 pixels/s), compared with **499,800 µs** before both optimizations. That difference is measurement noise; no transfer slowdown was observed. This does not claim a measured whole-UI speedup. Fonts, rasterizer selection and display driver transfer logic were unchanged. Final normal firmware was restored and the control checks reconfirmed profiling was disabled.
+
+The complete optimization validation run passed `npm test`: TypeScript checking, workspace build/Rust tests, and **769/769 JavaScript tests**, with zero failures, cancellations or skips, including LLVM comparisons. The final calendar change additionally passed the 37-test renderer suite after its native source update. Artifact verification passed for normal widgets, profiling widgets, headless AOT and headless VM images.
+
+## Further MCU overhead audit
+
+Inspection of the optimized widgets ELF identified these follow-up opportunities. Symbol sizes are candidate code/data, not promised net savings after replacement and linking.
+
+| Area still linked | Evidence | Next step and limits |
+| --- | ---: | --- |
+| Bytecode/register-flow/reactive-purity verification | 6,702 bytes of verifier functions | Move the repeated proof to the trusted fixed build; retain checked general loaders and live operand/ABI checks. This improves startup, not arithmetic throughput. |
+| Exception handler preparation and its dedicated sorting code | 6,048 bytes | Emit prepared handler lookup tables into firmware. Async rejection and catch/finally need these tables; deleting preparation alone would break execution. |
+| Executable fingerprint computation | 1,509 bytes | Avoid rescanning verified instructions only when fixed package/native identity is established by the build. |
+| Unused LVGL destination blend formats | 9,585 bytes in six I1/L8/AL88 color/image functions | Select firmware destination formats while retaining RGB565, alpha/glyph handling and the current XRGB8888 internal layers. Requires rendering regressions. |
+| Embedded regular and bold fonts | 865,852 bytes, about 41% of the widgets image | Offer explicit glyph/font selection or pre-rasterization with a dynamic-text fallback. Silent subsetting would break supported text. |
+| Repeated glyph rasterization | TTF fonts are created with zero glyph-cache capacity | Measure a bounded cache against scrolling/text latency and RAM use. This may improve rendering speed; it is not free memory. |
+
+`aot_ir()` is already absent from the MCU ELF: firmware does not clone the host's entire intermediate representation. The general package decoder remains because constants, imports, assets, widget metadata and hardware descriptions are still needed. A larger future fixed-runtime descriptor could keep function counts and exception tables directly in flash and omit decoded bytecode storage. That requires native/interpreter comparisons for async rejection, nested finalizers, budgets, cancellation, reset and threads.
+
+Do not globally enable newlib nano formatting merely to save space: the installed ESP-IDF configuration documents missing 64-bit/C99 formatting support, and existing networking diagnostics use 64-bit values. Remove individual unnecessary callers instead.
 
 ## Repeat the transfer measurement
 

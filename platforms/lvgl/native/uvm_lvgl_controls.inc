@@ -70,6 +70,32 @@ static void show_keyboard(widget_slot *slot) {
     }
 }
 #endif
+#if LV_USE_CALENDAR
+/* Dates already pass runtime validation. Keep the native boundary bounded too,
+ * without pulling general scanf/float parsing into calendar-only firmware. */
+static int calendar_date(const char *text,int32_t minimum,int32_t maximum,lv_calendar_date_t *date) {
+    if(!text || minimum>maximum) return 0;
+    unsigned parts[3]={0,0,0},part=0;
+    for(unsigned i=0;i<10;i++) {
+        unsigned char ch=(unsigned char)text[i];
+        if(i==4 || i==7) {
+            if(ch!='-') return 0;
+            part++;
+        } else {
+            /* An early NUL fails here before any later byte is read. */
+            if(ch<'0' || ch>'9') return 0;
+            parts[part]=parts[part]*10+(ch-'0');
+        }
+    }
+    unsigned year=parts[0],month=parts[1],day=parts[2];
+    if(text[10]!='\0' || (int32_t)year<minimum || (int32_t)year>maximum || month<1 || month>12) return 0;
+    static const uint8_t days[12]={31,28,31,30,31,30,31,31,30,31,30,31};
+    unsigned limit=days[month-1]+(month==2 && year%4==0 && (year%100!=0 || year%400==0));
+    if(day<1 || day>limit) return 0;
+    date->year=(uint16_t)year; date->month=(uint8_t)month; date->day=(uint8_t)day;
+    return 1;
+}
+#endif
 static void control_event(lv_event_t *event) {
     widget_slot *slot=lv_event_get_user_data(event);
     uvm_lvgl *ctx=slot->owner;
@@ -309,12 +335,12 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
 #endif
 #if LV_USE_CALENDAR
         case 11: {
-            unsigned year=0,month=0,day=0;
-            if(c->string_value && sscanf(c->string_value,"%u-%u-%u",&year,&month,&day)==3 &&
-                (slot->date.year!=year || slot->date.month!=month || slot->date.day!=day)) {
-                slot->date.year=(uint16_t)year; slot->date.month=(uint8_t)month; slot->date.day=(uint8_t)day;
-                lv_calendar_set_today_date(obj,year,month,day);
-                lv_calendar_set_showed_date(obj,year,month);
+            lv_calendar_date_t date;
+            if(calendar_date(c->string_value,c->minimum,c->maximum,&date) &&
+                (slot->date.year!=date.year || slot->date.month!=date.month || slot->date.day!=date.day)) {
+                slot->date=date;
+                lv_calendar_set_today_date(obj,date.year,date.month,date.day);
+                lv_calendar_set_showed_date(obj,date.year,date.month);
                 lv_calendar_set_highlighted_dates(obj,&slot->date,1);
             }
             break;

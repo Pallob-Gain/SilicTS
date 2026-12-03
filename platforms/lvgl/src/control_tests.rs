@@ -734,6 +734,74 @@ fn native_calendar_selects_an_iso_date_by_touch() {
 }
 
 #[test]
+fn native_calendar_updates_dates_and_rejects_malformed_native_values() {
+    let (mut r, mut snapshot) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "Calendar",
+            json!({"width":280,"height":220}),
+            json!({"minYear":1900,"maxYear":2100}),
+            json!("2000-02-29"),
+        ),
+    ]);
+    let leap_day = frame(&mut r);
+    // Exercise the C boundary directly through existing rendering, rather than
+    // letting snapshot validation reject malformed inputs before they reach it.
+    let invalid = [
+        "",
+        "2",
+        "2000",
+        "2000-",
+        "2000-02",
+        "2000-02-",
+        "2000-02-2",
+        "2000-02-290",
+        "2000-02-29 ",
+        "2000/02/29",
+        "2000-2-029",
+        "+000-02-29",
+        "2000-0x-29",
+        "2000-00-01",
+        "2000-13-01",
+        "2000-02-00",
+        "2000-02-30",
+        "2000-04-31",
+        "1900-02-29",
+        "2100-02-29",
+        "2023-02-29",
+        "1899-12-31",
+        "2101-01-01",
+    ];
+    for date in invalid {
+        r.nodes[1].control_value = json!(date);
+        r.dirty_nodes[1] = true;
+        assert_eq!(
+            frame(&mut r),
+            leap_day,
+            "invalid date changed calendar: {date}"
+        );
+        assert!(r.poll_native_event().is_none());
+    }
+    let mut previous = leap_day;
+    for date in ["1900-02-28", "2100-02-28", "2024-02-29", "2000-02-29"] {
+        snapshot["widgets"][1]["value"] = json!(date);
+        r.sync(&snapshot).unwrap();
+        let current = frame(&mut r);
+        assert_ne!(
+            current, previous,
+            "valid date did not update calendar: {date}"
+        );
+        assert!(
+            r.poll_native_event().is_none(),
+            "programmatic date update echoed an input"
+        );
+        previous = current;
+    }
+}
+
+#[test]
 fn fractional_chart_and_gauge_ranges_use_normalized_native_coordinates() {
     let (mut r, mut s) = renderer(vec![
         root(),
