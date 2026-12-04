@@ -2,7 +2,7 @@
 
 declare module '@uvm/target' {
 	/** Resolved statically from the selected build target. Pin aliases are checked by the compiler. */
-	export const target: { readonly id: string; readonly chip: string; readonly pins: Readonly<Record<string, number>>; readonly drives?: Readonly<Record<string, import('@uvm/hardware/definitions').DriveDefinition>> };
+	export const target: { readonly id: string; readonly chip: string; readonly pins: Readonly<Record<string, number>>; readonly drives?: Readonly<Record<string, import('@uvm/hardware/definitions').DriveDefinition>>; readonly defaultAudio?: import('@uvm/hardware/definitions').AudioDefinition };
 }
 
 declare module '@uvm/hardware/definitions' {
@@ -16,6 +16,14 @@ declare module '@uvm/hardware/definitions' {
 		{ type: 'sdcard'; filesystem: 'fatfs'; connection: {
 			kind: 'spi'; port: 2 | 3; frequencyHz: number; pins: { sck: number; mosi: number; miso: number; cs: number };
 		} };
+	/** Build-time I2S codec wiring; linked audio calls select the native driver. */
+	export interface AudioDefinition {
+		driver: string;
+		control: { kind: 'i2c'; port: number; pins: { sda: number; scl: number }; address: number; frequencyHz: number };
+		bus: { kind: 'i2s'; port: number; pins: { mclk?: number; bclk: number; ws: number; dataOut?: number; dataIn?: number } };
+		speaker?: { channels: 1; amplifier?: { enablePin: number; activeLevel: 0 | 1 } };
+		microphone?: { kind: 'analog'; model?: string; channels: 1 };
+	}
 	export interface ChipDefinition {
 		format?: 'silicts-chip-v1';
 		id: string;
@@ -23,8 +31,15 @@ declare module '@uvm/hardware/definitions' {
 		pins: readonly { number: number; capabilities: readonly string[] }[];
 		spiPorts: readonly number[];
 		i2cPorts: readonly number[];
+		i2sPorts?: readonly number[];
 		uartPorts: readonly number[];
 		peripherals?: { adcPins: readonly number[]; ledcChannels: number; pcntUnits: number; mcpwmGroups: number; rmtTxChannels: number };
+	}
+	/** Build-time compatibility name; paths resolve relative to the target definition. */
+	export interface BoardAliasDefinition {
+		format: 'silicts-board-alias-v1';
+		id: string;
+		target: string;
 	}
 	export interface BoardDefinition {
 		format?: 'silicts-board-v1';
@@ -40,6 +55,8 @@ declare module '@uvm/hardware/definitions' {
 		pins: Readonly<Record<string, number>>;
 		/** Passive storage descriptions; linked filesystem calls activate these resources. */
 		drives?: Readonly<Record<string, DriveDefinition>>;
+		/** Audio wiring; unused declarations add no audio code or resources. */
+		defaultAudio?: AudioDefinition;
 		firmware?: { flashSizeMiB: 8 | 16; consoleUart: { port: 0; tx: number; rx: number; baudRate: number } };
 		defaultDisplay?: {
 			/** Final logical viewport dimensions at the default rotation. */

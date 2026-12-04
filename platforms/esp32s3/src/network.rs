@@ -1,18 +1,17 @@
 // SilicTS ESP networking owner-thread bridge. Project license not yet selected.
+use crate::native_transport::{decode_handle, Argument, Arguments};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use uvm_runtime::native_async::{
-    CompletionSender, NativeHandle, OperationId, Outcome, OwnedValue, Request, SendErrorKind,
-    StartError,
+    CompletionSender, OperationId, Outcome, OwnedValue, Request, SendErrorKind, StartError,
 };
 
 extern "C" {
     fn uvm_network_submit(
         token: u64,
         operation: *const u8,
-        arguments: *const u8,
-        bytes: *const u8,
-        length: u32,
+        arguments: *const Argument,
+        count: u32,
     ) -> i32;
     fn uvm_network_cancel(token: u64);
     fn uvm_network_acknowledge(token: u64);
@@ -44,41 +43,7 @@ impl Network {
                 "ESP networking request capacity reached".into(),
             ));
         }
-        let mut arguments = Vec::new();
-        let mut buffer = Vec::new();
-        for value in request.arguments {
-            arguments.push(match value {
-                OwnedValue::Null => serde_json::Value::Null,
-                OwnedValue::Number(value) => serde_json::json!(value),
-                OwnedValue::Boolean(value) => serde_json::json!(value),
-                OwnedValue::String(value) => {
-                    // cJSON exposes NUL-terminated values. Reject embedded NUL
-                    // before serialization rather than silently truncating a
-                    // hostname, identity or other native text argument.
-                    if value.contains('\0') {
-                        return Err(StartError::Rejected(
-                            "Native network text cannot contain NUL; use a Buffer for binary data"
-                                .into(),
-                        ));
-                    }
-                    serde_json::json!(value)
-                }
-                OwnedValue::Buffer(value) => {
-                    if value.len() > 4096 {
-                        return Err(StartError::Rejected(
-                            "Network chunks are limited to 4096 bytes".into(),
-                        ));
-                    }
-                    buffer = value;
-                    serde_json::Value::Null
-                }
-                OwnedValue::Handle(value) => serde_json::json!({
-                    "kind": value.kind, "id": value.id, "generation": value.generation,
-                }),
-            });
-        }
-        let arguments = CString::new(serde_json::to_string(&arguments).unwrap())
-            .map_err(|_| StartError::Rejected("Invalid network argument".into()))?;
+        let arguments = Arguments::new(&request.arguments, 16384, 16384)?;
         let operation = CString::new(request.operation)
             .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
@@ -90,9 +55,8 @@ impl Network {
             uvm_network_submit(
                 token,
                 operation.as_ptr().cast(),
-                arguments.as_ptr().cast(),
-                buffer.as_ptr(),
-                buffer.len() as u32,
+                arguments.as_ptr(),
+                arguments.len(),
             )
         };
         if status != 0 {
@@ -143,6 +107,9 @@ impl Network {
     }
 
     pub fn poll(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         for _ in 0..self.retry.len() {
             let (token, sender, outcome) = self.retry.pop_front().unwrap();
             self.deliver(token, sender, outcome)?;
@@ -182,21 +149,10 @@ impl Network {
                 2 => Outcome::Resolved(OwnedValue::String(text()?)),
                 3 => Outcome::Resolved(OwnedValue::Buffer(bytes.to_vec())),
                 4 => {
-                    let value: serde_json::Value = serde_json::from_slice(bytes)
-                        .map_err(|_| "Invalid ESP network handle result")?;
-                    let handle = NativeHandle {
-                        kind: value["kind"]
-                            .as_u64()
-                            .filter(|v| (1..=8).contains(v))
-                            .ok_or("Invalid network handle kind")?
-                            as u8,
-                        id: value["id"]
-                            .as_u64()
-                            .ok_or("Invalid network handle identity")?,
-                        generation: value["generation"]
-                            .as_u64()
-                            .ok_or("Invalid network handle generation")?,
-                    };
+                    let handle = decode_handle(bytes)?;
+                    if !(1..=8).contains(&handle.kind) {
+                        return Err("Invalid network handle kind".into());
+                    }
                     Outcome::Resolved(OwnedValue::Handle(handle))
                 }
                 5 => Outcome::Rejected(if bytes.is_empty() {

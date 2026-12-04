@@ -39,6 +39,7 @@ void uvm_lvgl_set_flush(uvm_lvgl *, uvm_lvgl_flush_fn, void *);
 void uvm_lvgl_clear(uvm_lvgl *);
 void uvm_lvgl_clear_images(uvm_lvgl *);
 int uvm_lvgl_begin(uvm_lvgl *, uint32_t count);
+int uvm_lvgl_ensure_font(uvm_lvgl *, int32_t size, uint32_t face, uint32_t fallback);
 int uvm_lvgl_measure(uvm_lvgl *, const char *, int32_t size, uint32_t face, uint32_t fallback, int32_t *width, int32_t *height);
 int uvm_lvgl_upsert(uvm_lvgl *, const uvm_lvgl_widget *);
 /* Update a retained image source without changing layout/style. NULL detaches. */

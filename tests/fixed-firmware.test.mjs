@@ -1,7 +1,7 @@
 // SilicTS fixed firmware build identity and link regression tests. No license selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwarePackageValidation, validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols } from '../tools/firmware-package-policy.mjs';
+import { firmwarePackageValidation, validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols, validateFirmwareExecutionValidatorSymbols, validateFirmwareRuntimeExecution } from '../tools/firmware-package-policy.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 
 test('fixed AOT plans cover the complete embedded input and cannot be applied to VM mode', () => {
@@ -40,4 +40,42 @@ test('fixed AOT links omit arbitrary hardware validators while retaining operati
 		'42001000 T uvm_display_open',
 		'         U uvm_runtime::peripherals::validate',
 	].join('\n'), plan), []);
+});
+
+test('execution plans preserve legacy firmware but reject weakened current metadata', () => {
+	const bytes = Buffer.alloc(32, 29), plan = firmwarePackageValidation('aot', bytes);
+	assert.equal(plan.version, 2);
+	assert.equal(plan.execution, 'build-time');
+	assert.equal(plan.executionMetadata, 'precomputed-sparse-v1');
+	for (const changed of [{ execution: 'load-time' }, { executionMetadata: 'decoded' }, { version: 3 }])
+		assert.throws(() => validateFirmwarePackageValidation({ ...plan, ...changed }, 'aot', bytes), /validation plan/);
+	const legacy = { version: 1, hardware: plan.hardware, packageBytes: plan.packageBytes, packageCrc32: plan.packageCrc32 };
+	assert.deepEqual(validateFirmwarePackageValidation(legacy, 'aot', bytes), legacy);
+	assert.throws(() => validateFirmwarePackageValidation(legacy, 'vm', bytes), /validation plan/);
+	assert.throws(() => validateFirmwarePackageValidation({ ...legacy, execution: 'build-time' }, 'aot', bytes), /validation plan/);
+	const vm = firmwarePackageValidation('vm', bytes);
+	assert.equal(vm.execution, 'load-time');
+	assert.equal(vm.executionMetadata, 'decoded');
+});
+
+test('fixed execution links omit general proof work without rejecting live guards', () => {
+	for (const name of ['prepare_handlers', 'verify_function_full', 'verify_binding_calls', 'aot::fingerprint']) {
+		const symbols = `42001000 t uvm_runtime::${name}\n`;
+		assert.throws(() => validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'build-time' }), /retained build-time execution validators/);
+		assert.deepEqual(validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'load-time' }), [`uvm_runtime::${name}`]);
+	}
+	assert.deepEqual(validateFirmwareExecutionValidatorSymbols([
+		'42001000 t uvm_runtime::Package::from_fixed_aot_execution_with_registries',
+		'42001000 t uvm_runtime::aot::CompiledProgram::validate',
+		'42001000 t uvm_runtime::prepare_handlers_live_check',
+		'         U uvm_runtime::verify_function_full',
+	].join('\n'), { execution: 'build-time' }), []);
+});
+
+test('native-only firmware omits interpreter dispatch while VM firmware retains it', () => {
+	const interpreter = '42000000 t uvm_runtime::execution::Machine::interpret\n';
+	assert.throws(() => validateFirmwareRuntimeExecution('native-only', 'aot', interpreter), /interpreter dispatch/);
+	assert.equal(validateFirmwareRuntimeExecution('interpreter', 'vm', interpreter), 'interpreter');
+	assert.equal(validateFirmwareRuntimeExecution('native-only', 'aot', '42000000 T uvm_aot_fn_0'), 'native-only');
+	assert.throws(() => validateFirmwareRuntimeExecution('native-only', 'vm', ''), /execution policy/);
 });

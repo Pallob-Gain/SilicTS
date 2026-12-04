@@ -267,3 +267,358 @@ Match those results with `firmware.json`, `application.uvm`, generated
 `project/main/CMakeLists.txt`, `build/project_description.json`, and resolved
 sdkconfig. The initial audit was read-only; the follow-up measurements rebuild
 firmware. None of these size experiments formats storage.
+
+## Runtime overhead follow-up (2026-12-03)
+
+This pass follows the broader performance/size proposal, starting with typed host
+communication and compact native execution metadata. The compilation architecture
+is unchanged: TypeScript/TSX produces `.uvm`; the simulator interprets it, while
+LLVM emits native firmware. Changes are uncommitted for the project owner to review.
+
+Implemented changes:
+
+- Ordinary MCU log, failure, asset-index and retained-widget updates use borrowed
+  typed views instead of encoding and parsing full diagnostic snapshots. Static
+  scene metadata is validated once per mount; changed values remain validated,
+  and native focus, scrolling and input state remain retained. Explicit `snapshot`
+  commands and the simulator JSON protocol remain available.
+- Network/filesystem requests use bounded C-compatible argument descriptors and
+  one native-owned copy. Handles keep exact 64-bit identities in a fixed binary
+  completion record. Worker ownership, payload limits, backpressure and cancellation
+  remain enforced. Application JSON and the SDK's explicit JSON configuration
+  strings retain their existing formats.
+- Fixed AOT builds borrow packed instructions and precomputed sparse exception
+  tables from immutable flash. The builder performs bytecode/purity proof and
+  exception preparation once. The MCU retains independent package length/CRC,
+  compiled identity/ABI checks and live bounds, budgets, cancellation and cleanup.
+  See [AOT ABI v5](spec/aot-abi-v5.md) for the trusted loader contract.
+- `fixed-aot` removes the interpreter dispatch only from ESP-IDF AOT firmware.
+  Scalar guard fallback remains native compiled code. Simulator and VM firmware
+  retain interpreted execution and ordinary package validation.
+- Owned call arguments move into callee registers instead of cloning their owned
+  strings at the call boundary. Existing argument/capture/receiver semantics and
+  ownership checks remain enforced.
+- The direct TCP SDK adapter is linked only when a compiled TCP import needs it;
+  HTTP and WebSocket still retain their own required TCP/IP transport.
+- Headless builds without native-library, Arduino or driver packages omit C++
+  exceptions/RTTI. Existing native integrations conservatively retain both until
+  they can declare narrower requirements. TypeScript catch/finally uses its own
+  runtime and remains available in either configuration.
+
+The firmware manifest records package validation, runtime execution, C++ runtime
+and selected-network policies. Verification checks resolved Kconfig and rejects
+retained static proof functions, interpreter dispatch and unused direct-TCP code
+where the new policy requires omission. Older firmware manifests remain supported.
+
+### Measurement method
+
+The ignored `out/performance-milestone/before/` directory preserves original
+firmware, package, asset and link-map snapshots. Rebuilds use the identical package
+bytes, 240 MHz CPU, info logging, USB console and LLVM `-O2` on Hosyond COM46.
+Firmware application bytes and external asset bytes are counted separately; moving
+fonts to another flash partition is not counted as a flash reduction. Ordinary
+networking measurements have function profiling disabled.
+
+Focused transport tests measured 14 allocations/482 bytes for the old C JSON
+argument envelope versus one allocation/104 bytes for the typed representation on
+the 64-bit host. These figures exclude the removed Rust JSON allocations and are
+not MCU timings. An actual Xtensa GCC/Rust compile checks matching 32-bit ABI
+layout, including 8-byte alignment of 64-bit handle fields.
+
+Serial command timing includes USB and explicit diagnostic snapshot overhead;
+the isolated text benchmark excludes SPI and creates a second scene beside the
+live application. Neither is a physical touch-to-photon or FPS measurement. Heap
+placement must be considered when comparing the second scene.
+
+### Measured firmware size
+
+| Application image | Before (bytes) | After (bytes) | Reduction |
+| --- | ---: | ---: | ---: |
+| Widgets, profiling disabled | 1,222,064 | 1,108,896 | 113,168 bytes / 9.26% |
+| Widgets, profiling enabled | 1,235,264 | 1,121,584 | 113,680 bytes / 9.20% |
+| Wi-Fi server, profiling disabled | 3,503,824 | 3,404,272 | 99,552 bytes / 2.84% |
+| Board headless, AOT | 887,648 | 762,096 | 125,552 bytes / 14.14% |
+| Board headless, VM | 889,488 | 847,680 | 41,808 bytes / 4.70% |
+
+The Widgets comparison uses identical `.uvm` bytes (SHA-256
+`11f984af6eb2f5d4cafee5d484c7f75e8b58cdb1198ca8fb5b987695e3771b86`). Its
+976,956-byte external asset image remains unchanged and is additional to the
+application sizes above. These are application-image sizes, not total flash usage.
+
+### Live Widgets control measurements
+
+The same script exercised each action ten times on the original and final optimized
+profiling firmware. Every action's two snapshots checked all application states
+and the corresponding control values. Tests covered button17, text23, dropdown27,
+calendar29, slider33, switches36/39, tab1 selections 1/2/0, retained values across
+tabs, and reset. All checks passed without a reported firmware error.
+
+The first response measures command submission to the first snapshot byte, after
+application callback and retained native-widget update. A second snapshot is sent
+only after the first is received; its response provides a main-loop barrier after
+the preceding display presentation/flush. The full barrier includes two diagnostic
+snapshot transfers of approximately 120 ms each. It must not be reported as pure
+render time or physical input latency.
+
+| Action | First response before → after (ms) | Presentation barrier before → after (ms) |
+| --- | ---: | ---: |
+| Button | 107.0 → 34.1 | 364.0 → 291.3 |
+| Text input | 117.7 → 48.0 | 377.4 → 306.5 |
+| Dropdown | 101.3 → 31.0 | 352.5 → 282.1 |
+| Calendar | 110.4 → 39.8 | 361.9 → 291.4 |
+| Slider | 105.6 → 35.2 | 356.9 → 286.4 |
+| Switches | 101.5 → 30.4–30.9 | 352.0–352.3 → 281.2–282.5 |
+| Tab selections | 146.6–148.8 → 75.7–76.8 | 503.6–508.4 → 430.8–433.9 |
+| Reset | 1,350.9 → 1,364.1 | 1,784.3 → 1,795.2 |
+| Snapshot-only control | 6.3 → 6.5 | 256.9 → 257.3 |
+
+Control first responses improved approximately **48–70%**, and complete barriers
+improved **14–20%**. Reset's complete barrier increased **0.6%** (10.9 ms). The
+snapshot-only control was essentially unchanged. These results support faster live
+application updates; they do not establish higher FPS or faster physical touch
+sampling.
+
+The reproducible script, serial traces and results are saved under ignored
+`out/performance-milestone/widget-controls.py`,
+`before/widgets-controls.json`, `after/widgets-controls.json`, and
+`widgets-device-comparison.json`.
+
+### GUI memory tradeoff and isolated raster regression
+
+After ten reset/control cycles, the physical memory reports were:
+
+| Metric | Before (bytes) | After (bytes) |
+| --- | ---: | ---: |
+| Free internal RAM | 149,959 | 126,107 |
+| Minimum free internal RAM observed | 64,307 | 27,875 |
+| Free PSRAM | 8,110,628 | 8,171,268 |
+
+The optimized run uses **23,852 more internal-RAM bytes** and **60,640 fewer PSRAM
+bytes** at this boundary. Its observed internal-RAM minimum is also materially
+lower. This is a memory-placement/headroom tradeoff, not an unqualified RAM
+reduction. Repeated control/reset correctness passed, but this test is not a
+long-duration memory-stability or maximum-load test.
+
+The separate text benchmark did regress:
+
+| Isolated text measurement | Before (µs) | Final after (µs) | Change |
+| --- | ---: | ---: | ---: |
+| Cold scene/frame | 198,311 | 227,151 | +14.5% |
+| Three redraws | 145,683 | 157,071 | +7.8% |
+| Three text updates/redraws | 181,902 | 194,027 | +6.7% |
+
+Both measured 1,075,200 flushed bytes. The final run used one warmup and three
+samples; the original saved run used one warmup and five samples. Results are in
+`before/widgets-text.json` and `after/widgets-final-text.json`.
+
+This benchmark constructs a second native scene beside the mounted application
+and does not exercise the typed host-update path directly. The old host retained
+a temporary parsed snapshot during native scene creation; the new path frees its
+mount metadata before native creation, changing allocation order. More live
+application allocations in internal RAM can leave less fast memory for a second
+scene. CPU/cache/allocator configuration matches, and both binaries contain the
+bitmap-cache implementation. **Heap placement is a plausible explanation, not a
+proven cause**: allocation locations were not instrumented. The measured isolated
+regression remains recorded alongside the live-control improvement.
+
+### Final network comparison
+
+The before/final-build HTTP comparison collected five sequential requests per route
+on the same station-mode device, with connection reuse after the first request.
+All responses were HTTP 200. Median measurements include Wi-Fi/client transport:
+
+| Route | Time to first byte before → after (ms) | Total before → after (ms) |
+| --- | ---: | ---: |
+| `/api/status` | 393.5 → 355.1 | 436.1 → 402.0 |
+| `/` (SSR) | 434.7 → 404.4 | 3,512.9 → 3,216.1 |
+| `/styles.css` | 486.1 → 427.1 | 543.7 → 482.4 |
+
+The final samples show lower medians, but SSR still takes approximately 3.22 s;
+this pass does not resolve all server/rendering overhead. The five-request sample
+is too small to characterize tail latency or throughput. Evidence is saved as
+`before/network-web.json` and `after/network-final-web.json`. An earlier after-run
+is retained as `after/network-web.json`; it also showed lower medians and is not
+the final-build measurement in the table.
+
+The network physical-memory checkpoints were:
+
+| Metric | Before (bytes) | Final after (bytes) |
+| --- | ---: | ---: |
+| Free internal RAM | 69,539 | 82,539 |
+| Largest free internal block | 34,816 | 47,104 |
+| Minimum free internal RAM observed | 45,351 | 59,203 |
+| Free PSRAM | 7,748,112 | 8,199,884 |
+| Minimum free main-task stack observed | 42,708 | 43,028 |
+
+At these checkpoints, the network application has 13,000 more free internal-RAM
+bytes and 451,772 more free PSRAM bytes. These are observed workload boundaries,
+not peak-load guarantees or a long-duration leak test. The final report is
+`after/network-final-memory.json`.
+
+### Validation status
+
+The ten-repetition profiling-firmware control/state/reset comparison, final
+isolated text rerun, and final-build HTTP/memory measurements are complete. The
+normal Widgets firmware built from the latest source also passed two full
+control/state/reset cycles (`after/widgets-normal-controls.json`). A controlled
+real-thread device run passed reboot and two resets, producing the expected
+producer count, consumer sum, shared signal/protected value and worker-local async
+completion each time (`after/thread-device.json`).
+
+The final WebSocket device test passed 37 command acknowledgements, five periodic
+pushes and five reconnects, restoring the original LED state. A concurrent serial
+capture recorded no socket-error warnings, runtime errors or watchdog faults.
+See `after/network-final-ws.json` and `after/network-final-serial.json`. The board
+is left running normal, profiling-disabled Wi-Fi-server firmware; COM46 is released.
+
+The final Rust workspace tests pass. Required-LLVM async regressions were rerun
+after the owned-argument change and pass at O0/O2. All 17 focused firmware policy
+and stack-analysis tests pass. Artifact verification passes for headless AOT and
+VM, normal and profiling Widgets, threads and networking. AOT images omit the
+interpreter/static execution proof symbols; VM retains them. See
+`after/firmware-verification-final.json` and `comparison-final.json`.
+
+The full `npm test` run with `UVM_REQUIRE_LLVM=1` passed: TypeScript checking,
+workspace build/tests and all **804 Node tests**, with zero failures or skips.
+The post-change `cargo test --workspace` and focused async/policy reruns also
+passed. Logs are retained as `full-test.log`, `workspace-final-test.log`,
+`async-final-test.log` and `policy-final-test.log` under the measurement directory.
+`git diff --check` passes. No changes were committed.
+
+Physical TLS, UDP and storage were not benchmarked in this pass; host/native
+transport tests do not establish their MCU throughput or long-duration behavior.
+The remaining proposal areas below are follow-up work, not completed optimizations.
+
+### Remaining proposal areas
+
+- Broader function specialization/inlining requires path-dependent instruction
+  charging, call-depth and exception proofs. Existing proven scalar leaf kernels
+  remain enabled; unrestricted inlining is not an interchangeable optimization.
+- Immutable string sharing and fixed object layouts need quota, collection,
+  Unicode, worker-transfer and native-boundary measurements. Existing records and
+  arrays already share reference-counted storage; a blanket representation change
+  is not included in this pass.
+- Deadline/notification-driven waits could reduce async latency, but must prevent
+  lost wakeups and preserve timer/microtask ordering, UART/touch service and real
+  RTOS blocking for the idle watchdog. Simply deleting sleep calls is unsafe.
+- The toolchains use different compiler families/versions for Rust, LLVM AOT and
+  ESP-IDF C. Cross-language LTO is not a single compatible switch. Rust-only ThinLTO
+  remains a separate controlled size/speed/stack experiment.
+- Wi-Fi versus HTTP component selection, client-only TLS versus HTTPS, and
+  transitive FATFS SD dependencies can be split further. Direct TCP pruning is a
+  bounded first step, not a claim that all network/storage dependencies are minimal.
+
+## GUI performance follow-up (2026-12-03)
+
+This follow-up resolves the isolated text-raster regression recorded above while
+retaining the faster typed GUI updates. The earlier measurements remain historical
+evidence; the results below supersede their GUI timings and image sizes.
+
+Retained renderer styles now use compact typed fields instead of JSON property
+lookups. Mount-time validation, fractional geometry, absent-versus-zero dimensions,
+color inheritance and native control state are preserved. Explicitly sized text
+avoids discarded intrinsic measurement, while font resolution remains eager so
+font ownership and limits are unchanged. The pinned tinyTTF translation unit uses
+O3 without fast-math, avoids a repeated glyph lookup and uses float floor/ceil for
+already-float operands. No additional cache, dummy reservation or allocator-policy
+change was introduced; bitmap caches remain 8,192 bytes per instance.
+
+### Controlled performance comparison
+
+The original and candidate use the identical frozen `.uvm` SHA-256 recorded above,
+240 MHz CPU, O2 application AOT and identical external assets. These builds retain
+the original frozen display/touch driver sources, isolating the GUI changes from
+the concurrent audio/shared-I2C work. The benchmark workload itself is unchanged.
+
+| Isolated text measurement | Original (µs) | Candidate (µs) | Improvement |
+| --- | ---: | ---: | ---: |
+| Cold scene/frame | 198,311 | 187,103 | 5.65% |
+| Three redraws | 145,683 | 119,929 | 17.68% |
+| Three text updates/redraws | 181,902 | 165,307 | 9.12% |
+
+Both runs flush 1,075,200 bytes. These are medians after one warmup: five original
+samples and seven candidate samples. This second-scene CPU/layout/raster benchmark
+excludes SPI transfer and physical touch latency; it does not establish every
+application's performance.
+
+The same ten-cycle control script verified state and native widget values after
+button, text, dropdown, calendar, slider, switch, tab and reset actions. All checks
+passed. The timing includes USB, diagnostic JSON snapshots and scheduler overhead,
+using the same first-response and presentation-barrier definitions as above.
+
+| Action | First response original → candidate (ms) | Presentation barrier original → candidate (ms) |
+| --- | ---: | ---: |
+| Button | 107.0 → 24.8 | 364.0 → 284.4 |
+| Text input | 117.7 → 34.9 | 377.4 → 298.6 |
+| Dropdown | 101.3 → 21.3 | 352.5 → 277.8 |
+| Calendar | 110.4 → 29.7 | 361.9 → 284.7 |
+| Slider | 105.6 → 25.8 | 356.9 → 281.3 |
+| Switches | 101.5 → 22.0 | 352.0–352.3 → 277.3–278.8 |
+| Tab selections | 146.6–148.8 → 51.4–52.4 | 503.6–508.4 → 407.2–414.1 |
+| Reset | 1,350.9 → 1,265.2 | 1,784.3 → 1,692.3 |
+| Snapshot-only control | 6.3 → 7.0 | 256.9 → 262.9 |
+
+Control first responses improve approximately 64–79%; their complete barriers
+improve 18–22%. Reset also improves. The diagnostic-only barrier increases 6.0 ms
+(2.3%); this is not a rendering operation. These measurements are not FPS or
+physical touch-to-photon measurements.
+
+### Space and memory placement
+
+| Application image | Original (bytes) | Candidate (bytes) | Reduction |
+| --- | ---: | ---: | ---: |
+| Widgets, profiling disabled | 1,222,064 | 1,119,568 | 102,496 / 8.39% |
+| Widgets, profiling enabled | 1,235,264 | 1,132,208 | 103,056 / 8.34% |
+
+External assets remain 976,956 bytes and are additional to those application-image
+sizes. The speed-oriented font code costs approximately 10 KiB versus the earlier
+optimized candidate, while the complete images remain smaller than the original.
+
+| After ten control/reset cycles | Original (bytes) | Candidate (bytes) |
+| --- | ---: | ---: |
+| Free internal RAM | 149,959 | 126,107 |
+| Largest free internal block | 63,488 | 63,488 |
+| Minimum free internal RAM observed | 64,307 | 27,875 |
+| Free PSRAM | 8,110,628 | 8,207,480 |
+| Minimum free main-task stack observed | 49,608 | 48,768 |
+
+Compact retained styles recover **36,212 bytes** versus the previous candidate.
+Compared with the original, total free internal RAM plus PSRAM improves **73,000
+bytes**, but **23,852 fewer internal-RAM bytes** remain free and the observed
+internal-RAM minimum remains lower. PSRAM improves by 96,852 bytes. This is still a
+material placement/headroom tradeoff, not an internal-RAM improvement. Temporary
+allocation diagnostics confirmed second-scene font descriptors in PSRAM; the exact
+allocation responsibility for the internal-RAM difference is not fully established.
+Those diagnostics are removed. Ten successful cycles do not establish long-duration
+memory stability or peak-load headroom.
+
+### Verification and artifacts
+
+All **51 focused LVGL tests** pass, including font ownership/limits, native controls,
+focus/scroll preservation, fractional/zero geometry, and inherited/default colors.
+Exact framebuffer comparisons cover font families, sizes 8–256, missing/accented
+glyphs and oversized-glyph fallback. Isolated Xtensa object inspection confirms
+float rounding no longer introduces the former double-conversion helpers. The
+normal image omits profiling and unused audio, network, filesystem and threading
+features; forbidden audio/codec/profiling ELF symbols were absent.
+
+Evidence is under ignored `out/performance-milestone/`: original
+`before/widgets-text.json` and `before/widgets-controls.json`; candidate
+`gui-raster/compact-style-text.json`, `compact-style-controls.json`,
+`compact-style-controls.serial.log`, `final-comparison.json`,
+`typed-style-tests.log`, and `normal-omission.json`. The candidate frozen-package
+artifacts are `out/widgets-device` (normal) and `out/widgets-fonts-cache-profile`.
+
+The separate final-source integration build includes the shared-I2C lifecycle
+changes and canonical ES3C28P board. `out/widgets-current-device` is 1,119,776 bytes
+plus the same 976,956 external-asset bytes. Its verifier confirms only the selected
+ILI9341/FT6336G drivers, with audio, network, filesystem, threading and profiling
+omitted. Two complete button/text/dropdown/calendar/slider/switch/tab/reset cycles
+passed on COM46 without faults or watchdog errors. Final free internal RAM was
+129,779 bytes and free PSRAM 8,207,460 bytes; these two-cycle readings are not the
+controlled ten-cycle comparison above. This normal image is left installed with
+the Profile screen reset and profiling disabled. Evidence is
+`out/widgets-current-verification.json` and `out/widgets-current-controls.json`.
+It is not the frozen artifact used for the isolated timings. The full-suite
+results in the prior section belong to that earlier milestone.
+No changes were committed.

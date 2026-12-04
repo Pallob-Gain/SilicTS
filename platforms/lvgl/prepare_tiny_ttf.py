@@ -31,8 +31,14 @@ def prepare(source, output):
     if code.count(old) != 1:
         raise ValueError("Unexpected pinned TinyTTF uncached glyph path")
     code = code.replace(old, "            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;")
+    # The successful descriptor helper already resolved this exact codepoint.
+    old = "            uint32_t g1 = stbtt_FindGlyphIndex(&dsc->info, (int)unicode_letter);\n            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;"
+    if code.count(old) != 1:
+        raise ValueError("Unexpected pinned TinyTTF repeated glyph lookup")
+    code = code.replace(old, "            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;\n            uint32_t g1 = search_key.glyph_dsc.gid.index;")
     define = "#ifndef UVM_TTF_CACHE_BYTES\n#define UVM_TTF_CACHE_BYTES 8192\n#endif\n#if UVM_TTF_CACHE_BYTES < 0 || UVM_TTF_CACHE_BYTES > 65536\n#error Invalid TinyTTF bitmap cache budget\n#endif\n"
-    code = define + code
+    optimization = (pathlib.Path(__file__).resolve().parent / "native/tiny_ttf_optimization.h").as_posix()
+    code = '#include "' + optimization + '"\n' + define + code
     code = code.replace("typedef struct lv_tiny_ttf_cache_data_t {", "typedef struct lv_tiny_ttf_cache_data_t {\n#if UVM_TTF_CACHE_BYTES > 0\n    lv_cache_slot_size_t slot;\n#endif")
     start = code.index("static const void * ttf_get_glyph_bitmap_cb(lv_font_glyph_dsc_t * g_dsc, lv_draw_buf_t * draw_buf)\n{")
     end = code.index("static lv_font_t * lv_tiny_ttf_create(const char * path", start)

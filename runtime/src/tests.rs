@@ -17,6 +17,9 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         registers,
         handler_at: vec![None; code.len()],
         handlers: Vec::new(),
+        instruction_count: code.len(),
+        fixed_code: &[],
+        fixed: None,
         code,
     }
 }
@@ -36,6 +39,7 @@ fn root() -> Widget {
 
 pub(super) fn fixture() -> Package {
     Package {
+        identity: aot::Identity::Checked(aot::fingerprint),
         #[cfg(not(target_os = "espidf"))]
         filesystem_source: None,
         startup: None,

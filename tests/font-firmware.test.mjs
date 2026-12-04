@@ -87,7 +87,7 @@ test('fixed AOT validates the same font bytes packed in flash even after origina
 	await writeFile(join(f.directory, font.path), changed);
 	const accepted = emit(f.packaged, f.device, 'snapshot-valid', snapshotRoot);
 	assert.equal(accepted.status, 0, accepted.stderr);
-	assert.match(await readFile(accepted.registration, 'utf8'), /from_fixed_aot_bytes_with_registries/);
+	assert.match(await readFile(accepted.registration, 'utf8'), /from_fixed_aot_execution_with_registries/);
 	assert.deepEqual(await readFile(join(snapshotRoot, font.path)), regular);
 	rejected(emit(f.packaged, f.device, 'changed-original', f.directory), /font.*checksum/i);
 });

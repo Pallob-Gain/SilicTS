@@ -6,7 +6,9 @@ import { createHash, randomUUID } from 'node:crypto';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const builtin = path.join(root, 'hardware/drivers');
-const kinds = ['display', 'touch'];
+const kinds = ['display', 'touch', 'audio'];
+const interfaces = { display: 'esp-lcd-spi-rgb565-v1', touch: 'i2c-touch-v1', audio: 'i2s-codec-v1' };
+const transports = { display: 'spi', touch: 'i2c', audio: 'i2s' };
 const idPattern = /^[a-z][a-z0-9.-]{0,95}$/;
 const symbolPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -37,12 +39,12 @@ function loadManifest(kind, file) {
 	const base = path.dirname(file), manifest = json(file);
 	if (Object.hasOwn(manifest, 'sha256') || manifest.format !== 'silicts-driver-v1' || manifest.kind !== kind || !idPattern.test(manifest.id)
 		|| !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(manifest.version)) throw new Error(`Invalid ${kind} driver manifest: ${file}`);
-	if (!['spi', 'i2c', 'virtual', 'none'].includes(manifest.transport)) throw new Error('Invalid driver transport');
+	if (!['spi', 'i2c', 'virtual', 'none', 'i2s'].includes(manifest.transport)) throw new Error('Invalid driver transport');
 	const geometry = manifest.geometry;
 	if (geometry !== undefined && (!geometry || ![geometry.nativeWidth, geometry.nativeHeight].every(n => Number.isInteger(n) && n >= 1 && n <= 4096)
 		|| typeof geometry.exact !== 'boolean' || !Array.isArray(geometry.rotations) || !geometry.rotations.length
 		|| new Set(geometry.rotations).size !== geometry.rotations.length || geometry.rotations.some(n => ![0, 90, 180, 270].includes(n)))) throw new Error('Invalid driver geometry');
-	if (!Number.isInteger(manifest.maxFrequencyHz) || manifest.maxFrequencyHz < 0 || manifest.maxFrequencyHz > 80000000) throw new Error('Invalid driver maximum frequency');
+	if (!Number.isInteger(manifest.maxFrequencyHz) || manifest.maxFrequencyHz < (kind === 'audio' ? 1 : 0) || manifest.maxFrequencyHz > (kind === 'audio' ? 1000000 : 80000000)) throw new Error('Invalid driver maximum frequency');
 	if (geometry) {
 		if (Object.keys(geometry).some(key => !['nativeWidth', 'nativeHeight', 'exact', 'rotations', 'sizes'].includes(key))) throw new Error('Invalid driver geometry field');
 		// The binary policy encodes rotations as a bit mask, so preserve its canonical order.
@@ -61,8 +63,8 @@ function loadManifest(kind, file) {
 	const files = new Map(), includeDirectories = [], declaredHeaders = [];
 	for (const [platform, native] of Object.entries(manifest.platforms)) {
 		if (!idPattern.test(platform) || !native || typeof native !== 'object') throw new Error('Invalid driver platform');
-		if (native.interface !== (kind === 'display' ? 'esp-lcd-spi-rgb565-v1' : 'i2c-touch-v1')) throw new Error(`Unsupported driver native interface: ${native.interface}`);
-		if (manifest.transport !== (kind === 'display' ? 'spi' : 'i2c')) throw new Error('Driver interface and transport disagree');
+		if (native.interface !== interfaces[kind]) throw new Error(`Unsupported driver native interface: ${native.interface}`);
+		if (manifest.transport !== transports[kind]) throw new Error('Driver interface and transport disagree');
 		for (const key of ['sources', 'includeDirectories', 'headers', 'requires', 'defines', 'files']) native[key] ??= [];
 		for (const value of strings(native.sources, 'sources')) files.set(value, checkedFile(base, value, boundary));
 		for (const value of strings(native.files, 'files')) files.set(value, checkedFile(base, value, boundary));
@@ -72,6 +74,8 @@ function loadManifest(kind, file) {
 		strings(native.defines, 'definitions', /^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_]+)?$/);
 		strings(native.symbols ??= [], 'symbols', symbolPattern);
 		if (kind === 'display' && (!symbolPattern.test(native.factory) || !geometry)) throw new Error('Display driver requires a native factory and geometry');
+		if (native.requiredSignals !== undefined && (kind !== 'audio' || !Array.isArray(native.requiredSignals) || native.requiredSignals.length > 5 || new Set(native.requiredSignals).size !== native.requiredSignals.length || native.requiredSignals.some(value => !['mclk', 'bclk', 'ws', 'dataOut', 'dataIn'].includes(value)))) throw new Error('Invalid audio driver signal requirements');
+		if (kind === 'audio' && !symbolPattern.test(native.factory)) throw new Error('Audio driver requires a native factory');
 		if (native.selector !== undefined && (!Number.isInteger(native.selector) || native.selector < 0 || native.selector > 65535)) throw new Error('Invalid driver selector');
 		for (const key of ['reverseAxes', 'legacyMirrorX', 'legacyBgr', 'profiling']) if (native[key] !== undefined && typeof native[key] !== 'boolean') throw new Error(`Invalid driver ${key}`);
 	}
@@ -142,7 +146,7 @@ export function driverSnapshot(driver) {
 		manifest, files: structuredClone(driver.fileHashes) };
 }
 export function validateDriverSnapshots(snapshots, policies) {
-	if (!Array.isArray(snapshots) || !Array.isArray(policies) || snapshots.length !== policies.length || snapshots.length > 2)
+	if (!Array.isArray(snapshots) || !Array.isArray(policies) || snapshots.length !== policies.length || snapshots.length > 3)
 		throw new Error('Frozen native driver selection disagrees with the compiled policy');
 	const seen = new Set();
 	for (const snapshot of snapshots) {
@@ -161,8 +165,8 @@ export function validateDriverSnapshots(snapshots, policies) {
 			|| (manifest.address ?? null) !== policy.address || manifest.maxFrequencyHz !== policy.maxFrequencyHz)
 			throw new Error('Frozen native driver constraints disagree with the compiled policy');
 		const native = manifest.platforms?.esp32s3;
-		if (!native || native.interface !== (snapshot.kind === 'display' ? 'esp-lcd-spi-rgb565-v1' : 'i2c-touch-v1')
-			|| (snapshot.kind === 'display' && !symbolPattern.test(native.factory))) throw new Error('Invalid frozen native driver interface');
+		if (!native || native.interface !== interfaces[snapshot.kind]
+			|| (snapshot.kind !== 'touch' && !symbolPattern.test(native.factory))) throw new Error('Invalid frozen native driver interface');
 	}
 	return snapshots;
 }

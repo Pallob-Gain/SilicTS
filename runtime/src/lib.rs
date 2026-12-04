@@ -11,6 +11,7 @@ mod async_state;
 mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
 mod collections;
+pub mod host_view;
 mod values;
 mod widgets;
 pub use values::valid_value_operation;
@@ -22,6 +23,7 @@ pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
         _ => false,
     }
 }
+pub mod audio;
 mod date;
 mod execution;
 pub mod filesystem;
@@ -48,12 +50,12 @@ mod threading_host;
 use hardware::Hardware;
 pub use system::ExecutionControl;
 mod assets;
-mod fonts;
 mod font_validation;
+mod fonts;
 pub use font_validation::validate_true_type as validate_font;
 pub use fonts::{
-    valid_font_path, FontBytes, FontDescriptor, FontFamily, FontStorage, ValidatedFont,
-    MAX_FONTS, MAX_FONT_BYTES,
+    valid_font_path, FontBytes, FontDescriptor, FontFamily, FontStorage, ValidatedFont, MAX_FONTS,
+    MAX_FONT_BYTES,
 };
 mod resources;
 use assets::Assets;
@@ -271,7 +273,7 @@ struct Instruction {
     c: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Handler {
     start: usize,
     end: usize,
@@ -290,8 +292,59 @@ struct Function {
     name: String,
     registers: usize,
     code: Vec<Instruction>,
+    // Fixed AOT borrows packed bytecode for occasional metadata inspection;
+    // native checkpoints use this count directly without decoding instructions.
+    instruction_count: usize,
+    fixed_code: &'static [u8],
+    fixed: Option<&'static aot::FixedFunction>,
     handlers: Vec<Handler>,
     handler_at: Vec<Option<usize>>,
+}
+
+impl Function {
+    fn instruction(&self, pc: usize) -> Instruction {
+        if self.fixed.is_none() {
+            return self.code[pc];
+        }
+        let bytes = &self.fixed_code[pc * 8..pc * 8 + 8];
+        Instruction {
+            opcode: bytes[0],
+            a: bytes[1] as usize,
+            b: u16::from_le_bytes([bytes[2], bytes[3]]) as usize,
+            c: u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+        }
+    }
+
+    fn handler_count(&self) -> usize {
+        self.fixed
+            .map_or(self.handlers.len(), |metadata| metadata.handlers.len())
+    }
+
+    fn handler(&self, index: usize) -> Handler {
+        match self.fixed {
+            None => self.handlers[index],
+            Some(metadata) => {
+                let handler = metadata.handlers[index];
+                Handler {
+                    start: handler.start,
+                    end: handler.end,
+                    catch_pc: handler.catch_pc,
+                    register: handler.register,
+                }
+            }
+        }
+    }
+
+    fn handler_index(&self, pc: usize) -> Option<usize> {
+        match self.fixed {
+            None => self.handler_at[pc],
+            Some(metadata) => metadata.handler_at(pc),
+        }
+    }
+
+    fn exception_handler(&self, pc: usize) -> Option<Handler> {
+        self.handler_index(pc).map(|id| self.handler(id))
+    }
 }
 
 #[derive(Debug)]
@@ -361,6 +414,7 @@ struct Binding {
 /// bytecode cannot be constructed through the public execution API.
 #[derive(Debug)]
 pub struct Package {
+    identity: aot::Identity,
     #[cfg(not(target_os = "espidf"))]
     filesystem_source: Option<std::path::PathBuf>,
     constants: Vec<Value>,
@@ -413,6 +467,23 @@ impl Reader<'_> {
         }
         let mut bytes = vec![0; count];
         self.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn fixed_bytes(&mut self, count: usize, package: &'static [u8]) -> Result<&'static [u8]> {
+        let end = self.position.checked_add(count).ok_or("length overflow")?;
+        if end > self.limit {
+            return Err(self.boundary_error.into());
+        }
+        // Body reader positions exclude the 16-byte package header.
+        let bytes = package
+            .get(self.position + 16..end + 16)
+            .ok_or(self.boundary_error)?;
+        self.source
+            .seek(SeekFrom::Start((end + 16) as u64))
+            .map_err(|error| format!("cannot seek fixed package: {error}"))?;
+        self.position = end;
+        crc32_update(&mut self.checksum, bytes);
         Ok(bytes)
     }
 
@@ -585,7 +656,7 @@ impl Package {
     /// Size/CRC checks and immutable byte ownership remain enforced.
     ///
     /// # Safety
-    /// This package must come from `from_fixed_aot_bytes_with_registries` and every
+    /// This package must come from an unsafe fixed-AOT loader and every
     /// font's exact bytes must already have passed `load_font` in the trusted build.
     /// External asset providers must resolve only that build's frozen, validated
     /// font payloads, retained immutably for the returned owner's lifetime. CRC32
@@ -675,7 +746,8 @@ impl Package {
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
         let mut source: Box<dyn PackageRead> = Box::new(source);
-        let mut package = Self::from_source::<true>(source.as_mut(), true, registry, async_registry)?;
+        let mut package =
+            Self::from_source::<true>(source.as_mut(), true, registry, async_registry)?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
@@ -709,7 +781,55 @@ impl Package {
             return Err("fixed AOT package identity mismatch".into());
         }
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
-        let mut package = Self::from_source::<false>(source.as_mut(), true, registry, async_registry)?;
+        let mut package =
+            Self::from_source::<false>(source.as_mut(), true, registry, async_registry)?;
+        package.assets.static_package_bytes = Some(bytes);
+        package.assets.fixed_aot = true;
+        package.assets.package_source = Some(std::cell::RefCell::new(source));
+        Ok(package)
+    }
+
+    /// Load one immutable, fully host-verified native program without decoding
+    /// its bytecode or rebuilding verifier/exception-analysis tables on the MCU.
+    ///
+    /// # Safety
+    /// The ordinary checked loader must have accepted these exact bytes with the
+    /// same registries before the trusted build emitted `execution` and native
+    /// code. Every descriptor field, including the fingerprint and innermost
+    /// exception segments, must come from that unmodified verified snapshot.
+    /// `expected_length` and `expected_crc32` are independently emitted from the
+    /// complete snapshot, including its header. All bytes, tables, registries and
+    /// selected native functions must remain immutable and belong to that build.
+    /// Identity guards detect corruption/mixups, not malicious inputs or proof.
+    /// Never use this loader for downloaded or application-controlled packages.
+    /// Only execution through the matching compiled registration is permitted.
+    pub unsafe fn from_fixed_aot_execution_with_registries(
+        bytes: &'static [u8],
+        expected_length: usize,
+        expected_crc32: u32,
+        execution: &'static aot::FixedExecution,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+    ) -> Result<Self> {
+        if bytes.len() != expected_length
+            || bytes.len() > MAX_PACKAGE_BYTES
+            || crc32(bytes) != expected_crc32
+        {
+            return Err("fixed AOT package identity mismatch".into());
+        }
+        if execution.version != aot::FIXED_EXECUTION_VERSION
+            || execution.abi_version != aot::ABI_VERSION
+        {
+            return Err("fixed AOT execution metadata version mismatch".into());
+        }
+        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
+        let mut package = Self::from_execution_source::<false, false>(
+            source.as_mut(),
+            true,
+            registry,
+            async_registry,
+            Some((bytes, execution)),
+        )?;
         package.assets.static_package_bytes = Some(bytes);
         package.assets.fixed_aot = true;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
@@ -721,6 +841,22 @@ impl Package {
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
+    ) -> Result<Self> {
+        Self::from_execution_source::<CHECK_HARDWARE, true>(
+            source,
+            indexed_pixels,
+            registry,
+            async_registry,
+            None,
+        )
+    }
+
+    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool>(
+        source: &mut dyn PackageRead,
+        indexed_pixels: bool,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+        fixed: Option<(&'static [u8], &'static aot::FixedExecution)>,
     ) -> Result<Self> {
         let file_length = source
             .seek(SeekFrom::End(0))
@@ -767,6 +903,7 @@ impl Package {
             b"UVMP" => 25,
             b"UVMQ" => 26,
             b"UVMR" => 27,
+            b"UVMS" => 28,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -851,8 +988,11 @@ impl Package {
             states.push(State { name, initial });
         }
         let function_count = reader.count(4096, "functions")?;
+        if !CHECK_CODE && fixed.unwrap().1.functions.len() != function_count {
+            return Err("fixed AOT function count mismatch".into());
+        }
         let mut functions = Vec::new();
-        for _ in 0..function_count {
+        for id in 0..function_count {
             let name = constant_string(&constants, reader.u16()?)?;
             add_string_storage(&mut decoded_strings, name.len())?;
             let registers = reader.u16()?;
@@ -867,15 +1007,27 @@ impl Package {
             if count > (reader.limit - reader.position) / 8 {
                 return Err("truncated function instructions".into());
             }
-            let mut code = Vec::with_capacity(count);
-            for _ in 0..count {
-                code.push(Instruction {
-                    opcode: reader.u8()?,
-                    a: reader.u8()? as usize,
-                    b: reader.u16()?,
-                    c: reader.u32()?,
-                });
-            }
+            let (code, fixed_code, metadata) = if CHECK_CODE {
+                let mut code = Vec::with_capacity(count);
+                for _ in 0..count {
+                    code.push(Instruction {
+                        opcode: reader.u8()?,
+                        a: reader.u8()? as usize,
+                        b: reader.u16()?,
+                        c: reader.u32()?,
+                    });
+                }
+                (code, &[][..], None)
+            } else {
+                let (bytes, execution) = fixed.unwrap();
+                let metadata = &execution.functions[id];
+                metadata.validate(count, registers)?;
+                (
+                    Vec::new(),
+                    reader.fixed_bytes(count * 8, bytes)?,
+                    Some(metadata),
+                )
+            };
             let function = Function {
                 arity: 0,
                 captures: 0,
@@ -886,8 +1038,15 @@ impl Package {
                 name,
                 registers,
                 code,
+                instruction_count: count,
+                fixed_code,
+                fixed: metadata,
                 handlers: Vec::new(),
-                handler_at: vec![None; count],
+                handler_at: if CHECK_CODE {
+                    vec![None; count]
+                } else {
+                    Vec::new()
+                },
             };
             functions.push(function);
         }
@@ -948,7 +1107,9 @@ impl Package {
                 return Err("invalid or duplicate text binding".into());
             }
             let function_record = functions.get(function).ok_or("invalid binding function")?;
-            verify_binding(function_record)?;
+            if CHECK_CODE {
+                verify_binding(function_record)?;
+            }
             bound[widget] = true;
             bindings.push(Binding {
                 widget,
@@ -994,17 +1155,61 @@ impl Package {
             (None, None)
         };
         if version >= 4 {
+            let mut seen = if CHECK_CODE {
+                Vec::new()
+            } else {
+                vec![0; function_count]
+            };
             for _ in 0..reader.count(4096, "exception handlers")? {
+                let id = reader.u16()?;
                 let function = functions
-                    .get_mut(reader.u16()?)
+                    .get_mut(id)
                     .ok_or("invalid exception handler function")?;
-                function.handlers.push(Handler {
+                let handler = Handler {
                     start: reader.u32()?,
                     end: reader.u32()?,
                     catch_pc: reader.u32()?,
                     register: reader.u16()?,
-                });
+                };
+                if CHECK_CODE {
+                    function.handlers.push(handler);
+                } else {
+                    let expected = function
+                        .fixed
+                        .unwrap()
+                        .handlers
+                        .get(seen[id])
+                        .ok_or("fixed AOT exception handler count mismatch")?;
+                    if (
+                        handler.start,
+                        handler.end,
+                        handler.catch_pc,
+                        handler.register,
+                    ) != (
+                        expected.start,
+                        expected.end,
+                        expected.catch_pc,
+                        expected.register,
+                    ) {
+                        return Err("fixed AOT exception handler mismatch".into());
+                    }
+                    seen[id] += 1;
+                }
             }
+            if !CHECK_CODE
+                && functions
+                    .iter()
+                    .zip(&seen)
+                    .any(|(function, seen)| function.handler_count() != *seen)
+            {
+                return Err("fixed AOT exception handler count mismatch".into());
+            }
+        } else if !CHECK_CODE
+            && functions
+                .iter()
+                .any(|function| function.handler_count() != 0)
+        {
+            return Err("fixed AOT legacy package contains exception metadata".into());
         }
         // Only pixel records may extend beyond the original executable budget.
         reader.limit = length;
@@ -1049,12 +1254,16 @@ impl Package {
                     8 if version >= 19 && record.kind == 12 => Property::GaugeValue,
                     _ => return Err("invalid property binding kind or target".into()),
                 };
-                verify_binding_for(
-                    functions
-                        .get(function)
-                        .ok_or("invalid property binding function")?,
-                    property,
-                )?;
+                if CHECK_CODE {
+                    verify_binding_for(
+                        functions
+                            .get(function)
+                            .ok_or("invalid property binding function")?,
+                        property,
+                    )?;
+                } else if function >= functions.len() {
+                    return Err("invalid property binding function".into());
+                }
                 bound[widget] = true;
                 bindings.push(Binding {
                     widget,
@@ -1380,12 +1589,38 @@ impl Package {
                 &mut reader,
                 &mut decoded_strings,
             )?);
-            if CHECK_HARDWARE {
+            if version < 28
+                && description
+                    .board_policy
+                    .as_ref()
+                    .is_some_and(|p| p.version >= 2)
+            {
+                return Err("audio board policy requires UVM28".into());
+            }
+            if CHECK_HARDWARE && version < 28 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
         if version >= 27 {
-            assets.fonts = fonts::Fonts::read(&mut reader, widgets.len())?;
+            assets.fonts = fonts::Fonts::read(&mut reader, widgets.len(), version >= 28)?;
+        }
+        let uses_audio = native_imports.iter().any(|import| {
+            matches!(import,
+            native::Import::Async(binding) if binding.name.starts_with("silicts.audio."))
+        });
+        if version >= 28 {
+            let description = hardware
+                .as_mut()
+                .ok_or("audio requires hardware metadata")?;
+            description.audio = audio::Config::read(&mut reader, &mut decoded_strings)?;
+            if description.audio.is_some() != uses_audio {
+                return Err("audio metadata must match selected native imports".into());
+            }
+            if CHECK_HARDWARE {
+                description.validate(widgets.len(), functions.len())?;
+            }
+        } else if uses_audio {
+            return Err("audio imports require UVM28 audio metadata".into());
         }
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
@@ -1416,68 +1651,80 @@ impl Package {
         if version < 18 && native_imports.contains(&native::Import::DisplayBrightness) {
             return Err("display brightness imports require UVM18".into());
         }
-        for (id, function) in functions.iter_mut().enumerate() {
-            if function
-                .code
-                .iter()
-                .any(|instruction| instruction.opcode == 29)
-                && !on_data
-                    .as_ref()
-                    .is_some_and(|callbacks| callbacks.contains(&Some(id)))
-            {
-                return Err("SERIAL_DATA is only valid in a registered onData function".into());
+        if CHECK_CODE {
+            for (id, function) in functions.iter_mut().enumerate() {
+                if function
+                    .code
+                    .iter()
+                    .any(|instruction| instruction.opcode == 29)
+                    && !on_data
+                        .as_ref()
+                        .is_some_and(|callbacks| callbacks.contains(&Some(id)))
+                {
+                    return Err("SERIAL_DATA is only valid in a registered onData function".into());
+                }
+                prepare_handlers(function)?;
+                verify_function_full(
+                    function,
+                    constants.len(),
+                    states.len(),
+                    hardware.as_ref(),
+                    version,
+                    callables
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(0),
+                    callables.as_deref().unwrap_or(&[]),
+                    &native_imports,
+                )?;
             }
-            prepare_handlers(function)?;
-            verify_function_full(
-                function,
-                constants.len(),
-                states.len(),
-                hardware.as_ref(),
-                version,
-                callables
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .get(id)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(0),
-                callables.as_deref().unwrap_or(&[]),
-                &native_imports,
-            )?;
-        }
-        if version >= 9 {
-            verify_binding_calls(&functions, &bindings)?;
+            if version >= 9 {
+                verify_binding_calls(&functions, &bindings)?;
+            }
         }
         for binding in &bindings {
             if functions[binding.function].is_async {
                 return Err("reactive bindings cannot be async".into());
             }
         }
-        for function in &functions {
-            for instruction in &function.code {
-                match instruction.opcode {
-                    33 if functions[instruction.b].is_async
-                        || functions[instruction.b].captures != 0 =>
-                    {
-                        return Err(
-                            "ordinary CALL requires a synchronous function without captures".into(),
-                        )
+        if CHECK_CODE {
+            for function in &functions {
+                for instruction in &function.code {
+                    match instruction.opcode {
+                        33 if functions[instruction.b].is_async
+                            || functions[instruction.b].captures != 0 =>
+                        {
+                            return Err(
+                                "ordinary CALL requires a synchronous function without captures"
+                                    .into(),
+                            )
+                        }
+                        41 if !functions[instruction.b].is_async
+                            || functions[instruction.b].captures != 0 =>
+                        {
+                            return Err(
+                                "ASYNC_CALL requires an async function without captures".into()
+                            )
+                        }
+                        36 if arguments(instruction.c, function.registers).unwrap().len()
+                            != functions[instruction.b].captures =>
+                        {
+                            return Err("closure capture count mismatch".into())
+                        }
+                        _ => {}
                     }
-                    41 if !functions[instruction.b].is_async
-                        || functions[instruction.b].captures != 0 =>
-                    {
-                        return Err("ASYNC_CALL requires an async function without captures".into())
-                    }
-                    36 if arguments(instruction.c, function.registers).unwrap().len()
-                        != functions[instruction.b].captures =>
-                    {
-                        return Err("closure capture count mismatch".into())
-                    }
-                    _ => {}
                 }
             }
         }
         Ok(Self {
+            identity: if CHECK_CODE {
+                aot::Identity::Checked(aot::fingerprint)
+            } else {
+                aot::Identity::Fixed(fixed.unwrap().1.fingerprint)
+            },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
             constants,
@@ -2057,6 +2304,8 @@ struct NativeState {
     network: network::Service,
     #[cfg(not(target_os = "espidf"))]
     filesystem: filesystem::Service,
+    #[cfg(not(target_os = "espidf"))]
+    audio: audio::Service,
     buffers: buffers::Registry,
     values: values::Registry,
     io: io::State,
@@ -2136,7 +2385,9 @@ impl NativeState {
     fn network_storage_bytes(&self) -> usize {
         #[cfg(not(target_os = "espidf"))]
         {
-            self.network.storage_bytes() + self.filesystem.storage_bytes()
+            self.network.storage_bytes()
+                + self.filesystem.storage_bytes()
+                + self.audio.storage_bytes()
         }
         #[cfg(target_os = "espidf")]
         {
@@ -2396,6 +2647,12 @@ impl Runtime {
         platform: Option<platform::SharedHardware>,
         control: ExecutionControl,
     ) -> Result<Self> {
+        if (cfg!(all(target_os = "espidf", feature = "fixed-aot"))
+            || matches!(package.identity, aot::Identity::Fixed(_)))
+            && compiled.is_none()
+        {
+            return Err("fixed AOT execution requires matching native registration".into());
+        }
         let mut runtime = Self {
             package,
             compiled,
@@ -2454,6 +2711,8 @@ impl Runtime {
         self.native.network.poll();
         #[cfg(not(target_os = "espidf"))]
         self.native.filesystem.poll();
+        #[cfg(not(target_os = "espidf"))]
+        self.native.audio.poll();
         let provider_result = self
             .native
             .platform
@@ -2604,6 +2863,8 @@ impl Runtime {
         self.native.network.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.native.filesystem.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        self.native.audio.shutdown();
         self.native.release_managed_values();
         self.states.clear();
         self.widgets.clear();
@@ -2676,6 +2937,8 @@ impl Runtime {
             self.native
                 .filesystem
                 .configure(self.package.filesystem_source.clone(), &hardware.drives);
+            #[cfg(not(target_os = "espidf"))]
+            self.native.audio.configure(hardware.audio.as_ref());
             self.native.display_brightness = hardware.display.as_ref().map(|_| 100.0);
             self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
             self.native.gpio_modes = hardware
@@ -3172,7 +3435,15 @@ impl Runtime {
             json_string(&mut output, &widget.text);
             output.push_str(",\"style\":");
             json_string(&mut output, &widget.style);
-            if let Some(family) = self.package.assets.fonts.references.get(id).copied().flatten() {
+            if let Some(family) = self
+                .package
+                .assets
+                .fonts
+                .references
+                .get(id)
+                .copied()
+                .flatten()
+            {
                 let _ = write!(output, ",\"fontFamily\":{family}");
             }
             if let Some(visible) = widget.visible {
@@ -3358,6 +3629,21 @@ impl Runtime {
 
     /// None means quit. All other inputs produce exactly one JSON reply.
     pub fn command(&mut self, command: &str) -> Option<String> {
+        use host_view::CommandResult;
+        Some(match self.command_without_snapshot(command) {
+            Ok(CommandResult::Quit) => return None,
+            Ok(CommandResult::Reply(reply)) => reply,
+            Ok(CommandResult::Updated) => self
+                .snapshot_json()
+                .unwrap_or_else(|error| error_json(&error)),
+            Err(error) => error_json(&error),
+        })
+    }
+
+    /// Execute on the owner without encoding a full snapshot. Static diagnostic
+    /// asset queries retain their explicit replies; `snapshot` yields Updated.
+    pub fn command_without_snapshot(&mut self, command: &str) -> Result<host_view::CommandResult> {
+        use host_view::CommandResult;
         self.poll_system();
         self.poll_encoders();
         if command
@@ -3379,13 +3665,11 @@ impl Runtime {
                     .and_then(|(port, address)| self.bus_input(1, port, address, hex)),
                 _ => Err("invalid bus simulation command".into()),
             };
-            return Some(match result.and_then(|_| self.snapshot_json()) {
-                Ok(snapshot) => snapshot,
-                Err(error) => error_json(&error),
-            });
+            result?;
+            return Ok(CommandResult::Updated);
         }
         if command.trim() == "assets" {
-            return Some(self.package.assets_json());
+            return Ok(CommandResult::Reply(self.package.assets_json()));
         }
         if let Some(id) = command
             .trim()
@@ -3396,14 +3680,14 @@ impl Runtime {
             let parsed = (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
                 .then(|| id.parse::<usize>().ok())
                 .flatten();
-            return Some(match parsed {
+            return Ok(CommandResult::Reply(match parsed {
                 Some(id) => self
                     .package
                     .assets
                     .data_json(Some(id))
                     .unwrap_or_else(|error| error_json(&error)),
                 None => error_json("invalid asset ID"),
-            });
+            }));
         }
         self.clear_command();
         if let Some(payload) = command
@@ -3422,11 +3706,8 @@ impl Runtime {
                     let id = id.parse::<usize>().map_err(|_| "invalid widget ID")?;
                     self.input(id, json.trim())
                 });
-            return Some(
-                result
-                    .and_then(|_| self.snapshot_json())
-                    .unwrap_or_else(|error| error_json(&error)),
-            );
+            result?;
+            return Ok(CommandResult::Updated);
         }
         let mut parts = command.split_whitespace();
         let verb = parts.next().unwrap_or("");
@@ -3436,7 +3717,7 @@ impl Runtime {
             Err("invalid command".into())
         } else {
             match (verb, first, extra) {
-                ("quit", None, None) => return None,
+                ("quit", None, None) => return Ok(CommandResult::Quit),
                 ("snapshot", None, None) => Ok(()),
                 ("reset", None, None) => {
                     self.reset();
@@ -3504,10 +3785,8 @@ impl Runtime {
                 _ => Err("invalid command".into()),
             }
         };
-        Some(match result.and_then(|_| self.snapshot_json()) {
-            Ok(snapshot) => snapshot,
-            Err(error) => error_json(&error),
-        })
+        result?;
+        Ok(CommandResult::Updated)
     }
 }
 
@@ -3540,6 +3819,8 @@ impl Drop for NativeState {
         self.network.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.filesystem.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        self.audio.shutdown();
         self.release_managed_values();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.

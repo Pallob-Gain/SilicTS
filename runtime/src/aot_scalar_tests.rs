@@ -13,18 +13,28 @@ fn with_compiled_machine(
     compiled: Option<&CompiledProgram>,
     test: impl FnOnce(&mut Machine<'_>),
 ) {
-    let assets = Assets::default();
     let mut functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
     if let Some(kernel) = compiled.and_then(|compiled| compiled.scalar_kernels[0]) {
         functions[0].arity = kernel.parameters.len();
     }
+    with_function_machine(&functions, registers, budget, compiled, test)
+}
+
+fn with_function_machine(
+    functions: &[crate::Function],
+    registers: Vec<Option<Value>>,
+    budget: u64,
+    compiled: Option<&CompiledProgram>,
+    test: impl FnOnce(&mut Machine<'_>),
+) {
+    let assets = Assets::default();
     let mut metrics = Metrics::default();
     let mut native = NativeState::default();
     let mut live_strings = 0;
     let register_strings = registers.iter().flatten().map(Value::string_bytes).sum();
     let mut machine = Machine {
         assets: &assets,
-        functions: &functions,
+        functions,
         imports: &[],
         constants: &[],
         states: &mut [],
@@ -689,5 +699,94 @@ fn guarded_scalar_array_store_keeps_exact_quota_failure_and_gc_invalidation() {
         machine.imports = &[native::Import::ClockMicroseconds];
         assert_eq!(machine.perform::<35>(3, 0, 0), OK);
         assert!(machine.retained_storage.is_none());
+    });
+}
+
+#[test]
+fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
+    let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+    target.arity = 1;
+    target.modern_values = true;
+    for asynchronous in [false, true] {
+        with_function_machine(&[target.clone()], vec![None], 0, None, |machine| {
+            let text = "owned call argument".repeat(128);
+            let original = text.as_ptr();
+            let result = machine
+                .call_values(0, vec![Value::String(text)], asynchronous)
+                .unwrap();
+            if let Value::String(text) = result {
+                assert!(!asynchronous);
+                assert_eq!(
+                    text.as_ptr(),
+                    original,
+                    "callee must own the original String allocation"
+                );
+            } else if let Value::Promise(promise) = result {
+                assert!(asynchronous);
+                let promise = promise.borrow();
+                let async_state::Settlement::Fulfilled(Value::String(text)) = &promise.state else {
+                    panic!("expected fulfilled string");
+                };
+                assert_eq!(
+                    text.as_ptr(),
+                    original,
+                    "async completion must retain the transferred allocation"
+                );
+            } else {
+                panic!("expected String or Promise");
+            }
+            assert_eq!(machine.native.asynchronous.depth, 0);
+            assert_eq!(machine.register_strings, 0);
+        });
+    }
+    with_function_machine(&[target], vec![None], 0, None, |machine| {
+        *machine.live_strings = MAX_STRING_STORAGE_BYTES - 2;
+        assert!(
+            matches!(machine.call_values(0, vec![Value::String("long".into())], false),
+            Err(ExecutionError::Trap(message)) if message == "live string storage exceeds 4 MiB")
+        );
+        assert_eq!(machine.native.asynchronous.depth, 0);
+    });
+}
+
+#[test]
+fn owned_call_arguments_and_unused_extras_remain_gc_roots_during_callee() {
+    // A native fixture forces collection while the owned parameters and unused
+    // argument are the only external roots of their respective cycles.
+    unsafe extern "C" fn collect_in_callee(ctx: *mut Context) -> i32 {
+        let machine = &mut *ctx.cast::<Machine<'_>>();
+        let collection = machine.native.collect_cycles();
+        assert!(!collection.deferred);
+        assert_eq!(collection.reclaimed_nodes, 0);
+        machine.return_value(0)
+    }
+    let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+    target.arity = 1;
+    target.modern_values = true;
+    let compiled = unsafe { CompiledProgram::new(0, vec![collect_in_callee]) };
+    with_function_machine(&[target], vec![None], 0, Some(&compiled), |machine| {
+        let used = machine.native.values.new_array(Vec::new(), 0).unwrap();
+        let extra = machine.native.values.new_array(Vec::new(), 0).unwrap();
+        let weak = |value: &Value| {
+            let Value::Array(array) = value else {
+                unreachable!()
+            };
+            array.borrow_mut().items.push(Some(value.clone()));
+            Rc::downgrade(array)
+        };
+        let used_weak = weak(&used);
+        let extra_weak = weak(&extra);
+        machine.native.values.gc_requested.set(true);
+        let result = machine.call_values(0, vec![used, extra], false).unwrap();
+        let stats = machine.native.collect_cycles();
+        assert_eq!(
+            stats.reclaimed_nodes, 1,
+            "unused extra becomes unreachable after call returns"
+        );
+        assert!(extra_weak.upgrade().is_none());
+        assert!(used_weak.upgrade().is_some());
+        drop(result);
+        assert_eq!(machine.native.collect_cycles().reclaimed_nodes, 1);
+        assert!(used_weak.upgrade().is_none());
     });
 }

@@ -17,6 +17,7 @@
 #include "esp_vfs_fat.h"
 #include "esp_timer.h"
 #include "cJSON.h"
+#include "uvm_native_transport.h"
 #ifdef UVM_FS_SDSPI
 #include "driver/spi_master.h"
 #include "driver/sdspi_host.h"
@@ -35,7 +36,8 @@ typedef struct { const char *name,*partition; unsigned kind,port,width,frequency
 typedef struct { bool mounted,spi_owned,poisoned; wl_handle_t wl; sdmmc_card_t *card; } fs_drive_t;
 typedef struct { int fd,drive; uint64_t id; bool used,readable,writable,append; char path[258]; } fs_file_t;
 typedef struct {
-    uint64_t token; char *operation; cJSON *arguments; uint8_t *input; size_t input_length;
+    /* input aliases the owned arguments allocation until worker cleanup. */
+    uint64_t token; char *operation; uvm_native_arguments *arguments; uint8_t *input; size_t input_length;
     bool busy,done,delivered,cancelled,acknowledged; int kind; double number;
     uint8_t *output;size_t output_length;uint64_t created_file;int created_mount;
 } fs_job_t;
@@ -58,9 +60,9 @@ static void result(fs_job_t *j,int kind,const void *bytes,size_t length) {
 }
 static void fail(fs_job_t *j,const char *code,const char *message) {char text[192];snprintf(text,sizeof(text),"%s: %s",code,message);result(j,5,text,strlen(text));}
 static void fail_errno(fs_job_t *j,const char *operation){fail(j,error_code(errno),operation);}
-static cJSON *argument(fs_job_t *j,int index){return cJSON_GetArrayItem(j->arguments,index);}
-static const char *text(fs_job_t *j,int index){cJSON *v=argument(j,index);return cJSON_IsString(v)?v->valuestring:NULL;}
-static double number(fs_job_t *j,int index){cJSON *v=argument(j,index);return cJSON_IsNumber(v)?v->valuedouble:NAN;}
+static const uvm_native_argument *argument(fs_job_t *j,int index){return uvm_native_arg(j->arguments,index);}
+static const char *text(fs_job_t *j,int index){return uvm_native_text(argument(j,index));}
+static double number(fs_job_t *j,int index){return uvm_native_number(argument(j,index));}
 static bool integer(double value,double minimum,double maximum){return isfinite(value)&&floor(value)==value&&value>=minimum&&value<=maximum;}
 static void json_result(fs_job_t *j,int kind,cJSON *value){if(!value){fail(j,"ENOMEM","filesystem JSON allocation failed");return;}char *s=cJSON_PrintUnformatted(value);cJSON_Delete(value);if(!s){fail(j,"ENOMEM","filesystem JSON allocation failed");return;}result(j,kind,s,strlen(s));free(s);}
 static int drive_index(const char *name){if(!name)return -1;for(int n=0;n<UVM_FS_DRIVE_COUNT;n++)if(!strcmp(name,uvm_fs_config[n].name))return n;return -1;}
@@ -148,9 +150,9 @@ static void mount_drive(fs_job_t *j,int n) {
     drives[n].mounted=true;j->created_mount=n;
 }
 static fs_file_t *file_handle(fs_job_t *j) {
-    cJSON *v=argument(j,0),*kind=cJSON_GetObjectItemCaseSensitive(v,"kind"),*id=cJSON_GetObjectItemCaseSensitive(v,"id"),*gen=cJSON_GetObjectItemCaseSensitive(v,"generation");
-    if(!cJSON_IsObject(v)||!cJSON_IsNumber(kind)||kind->valuedouble!=17||!cJSON_IsNumber(id)||!integer(id->valuedouble,1,9007199254740991.0)||!cJSON_IsNumber(gen)||gen->valuedouble!=(double)generation){fail(j,"EBADF","stale or invalid filesystem handle");return NULL;}
-    for(int n=0;n<FS_FILES;n++)if(files[n].used&&files[n].id==(uint64_t)id->valuedouble)return &files[n];
+    const uvm_native_handle *value=uvm_native_handle_arg(argument(j,0));
+    if(!value || value->kind!=17 || !value->id || value->id>9007199254740991ULL || value->generation!=generation){fail(j,"EBADF","stale or invalid filesystem handle");return NULL;}
+    for(int n=0;n<FS_FILES;n++)if(files[n].used&&files[n].id==value->id)return &files[n];
     fail(j,"EBADF","filesystem handle is closed");return NULL;
 }
 static bool file_flags(const char *s,int *flags,bool *readable,bool *writable,bool *append) {
@@ -176,7 +178,7 @@ static void open_file(fs_job_t *j) {
     if(next_file>=9007199254740991ULL){close(fd);fail(j,"EMFILE","filesystem identity exhausted");return;}
     *file=(fs_file_t){.fd=fd,.drive=drive,.id=next_file++,.used=true,.readable=readable,.writable=writable,.append=append};j->created_file=file->id;
     strcpy(file->path,name);
-    cJSON *v=cJSON_CreateObject();if(v&&(!cJSON_AddNumberToObject(v,"kind",17)||!cJSON_AddNumberToObject(v,"id",file->id)||!cJSON_AddNumberToObject(v,"generation",generation))){cJSON_Delete(v);v=NULL;}json_result(j,4,v);
+    uint8_t descriptor[UVM_NATIVE_HANDLE_BYTES];uvm_native_encode_handle(descriptor,17,file->id,generation);result(j,4,descriptor,sizeof(descriptor));
 }
 static void file_io(fs_job_t *j,bool writing) {
     fs_file_t *f=file_handle(j);if(!f)return;
@@ -261,7 +263,7 @@ static void execute(fs_job_t *j) {
         if(status!=0)fail_errno(j,"filesystem mutation failed");
     }
 }
-static void free_job(fs_job_t *j){cJSON_Delete(j->arguments);free(j->operation);free(j->input);free(j->output);free(j);}
+static void free_job(fs_job_t *j){free(j->arguments);free(j->operation);free(j->output);free(j);}
 static void rollback(fs_job_t *j){
     if(j->created_file)for(int n=0;n<FS_FILES;n++)if(files[n].used&&files[n].id==j->created_file){close(files[n].fd);files[n].used=false;}
     if(j->created_mount>=0){
@@ -287,13 +289,13 @@ static void worker_loop(void *unused) {
         else ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
     }
 }
-int uvm_filesystem_submit(uint64_t token,const uint8_t *operation,const uint8_t *arguments,const uint8_t *bytes,uint32_t length) {
-    if(!operation||!arguments||strncmp((const char*)operation,"silicts.fs.",11)||strlen((const char*)operation)>40||strlen((const char*)arguments)>8192||length>FS_CHUNK)return -1;
+int uvm_filesystem_submit(uint64_t token,const uint8_t *operation,const uvm_native_argument *arguments,uint32_t count) {
+    if(!operation||strncmp((const char*)operation,"silicts.fs.",11)||strlen((const char*)operation)>40)return -1;
     if(!worker&&xTaskCreate(worker_loop,"silicts-fs",6144,NULL,5,&worker)!=pdPASS)return -1;
     fs_job_t *j=calloc(1,sizeof(*j));if(!j)return -1;j->token=token;j->created_mount=-1;
-    j->operation=strdup((const char*)operation);j->arguments=cJSON_Parse((const char*)arguments);
-    if(length){j->input=malloc(length);if(j->input)memcpy(j->input,bytes,length);}j->input_length=length;
-    if(!j->operation||!cJSON_IsArray(j->arguments)||(length&&!j->input)){free_job(j);return -1;}
+    j->operation=strdup((const char*)operation);
+    j->arguments=uvm_native_copy_arguments(arguments,count,256,8192,malloc,&j->input,&j->input_length);
+    if(!j->operation||!j->arguments){free_job(j);return -1;}
     bool stored=false;portENTER_CRITICAL(&fs_mux);if(!stopping)for(int n=0;n<FS_JOBS;n++)if(!jobs[n]){jobs[n]=j;stored=true;break;}portEXIT_CRITICAL(&fs_mux);
     if(!stored)free_job(j);else xTaskNotifyGive(worker);return stored?0:-1;
 }

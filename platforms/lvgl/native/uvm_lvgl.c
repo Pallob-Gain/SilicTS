@@ -184,6 +184,9 @@ int uvm_lvgl_begin(uvm_lvgl *ctx,uint32_t count) {
     lv_display_set_default(ctx->display);
     return 1;
 }
+int uvm_lvgl_ensure_font(uvm_lvgl *ctx,int32_t size,uint32_t face_id,uint32_t fallback) {
+    return font(ctx,size,face_id,fallback)!=NULL;
+}
 int uvm_lvgl_measure(uvm_lvgl *ctx,const char *text,int32_t size,uint32_t face_id,uint32_t fallback,int32_t *width,int32_t *height) {
     const lv_font_t *face=font(ctx,size,face_id,fallback);
     if(!face) return 0;

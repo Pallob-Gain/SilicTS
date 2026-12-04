@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { validateAudio } from './audio.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const origins = new WeakMap();
@@ -83,6 +84,7 @@ export function validateChip(chip) {
 			pin.capabilities.some(capability => !PIN_CAPABILITIES.includes(capability))) throw new Error('Invalid chip pin capabilities');
 	}
 	for (const key of ['spiPorts', 'i2cPorts', 'uartPorts']) numbers(chip[key], 0, 15, 16, key);
+	if (chip.i2sPorts !== undefined) numbers(chip.i2sPorts, 0, 15, 16, 'i2sPorts');
 	if (chip.cpuFrequenciesMHz) numbers(chip.cpuFrequenciesMHz, 1, 1000, 16, 'CPU frequencies');
 	if (chip.peripherals) {
 		object(chip.peripherals, 'Chip peripherals');
@@ -116,6 +118,7 @@ export function validateBoard(board, chip) {
 			if (uart.tx === uart.rx) throw new Error('Console UART TX and RX must differ');
 		}
 	}
+	validateAudio(board, chip);
 	return board;
 }
 
@@ -143,11 +146,26 @@ export function loadChip(name, options) {
 	origins.set(chip, { file, directory: path.dirname(file) });
 	return freezeDescription(chip);
 }
+function boardDescription(file, options, seen = new Set()) {
+	const identity = fs.realpathSync(file);
+	if (seen.has(identity) || seen.size >= 8) throw new Error('Cyclic or excessively nested board alias');
+	seen.add(identity);
+	const board = readDescription(file);
+	if (board.format !== 'silicts-board-alias-v1') return { board, file };
+	if (!identifier.test(board.id) || typeof board.target !== 'string' || !board.target.length ||
+		Object.keys(board).some(key => !['format', 'id', 'target'].includes(key))) throw new Error('Invalid board alias');
+	const selected = locate('boards', board.target, { ...options, baseDir: path.dirname(file) });
+	const resolved = boardDescription(selected, options, seen);
+	// Keep the alias's package identity for existing commands and legacy packages.
+	// Relative chip/driver paths continue to belong to the canonical definition.
+	return { board: { ...resolved.board, id: board.id }, file: resolved.file };
+}
 export function loadBoard(name = 'desktop', options = {}) {
-	const file = locate('boards', name, options), board = readDescription(file);
+	const selectionFile = locate('boards', name, options);
+	const { board, file } = boardDescription(selectionFile, options);
 	const chip = loadChip(board.chipDefinition ?? board.chip, { ...options, baseDir: path.dirname(file) });
 	validateBoard(board, chip);
-	origins.set(board, { file, directory: path.dirname(file), chip });
+	origins.set(board, { file, selectionFile, directory: path.dirname(file), chip });
 	return freezeDescription(board);
 }
 export function boardOrigin(board) { return origins.get(board); }

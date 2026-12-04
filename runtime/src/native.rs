@@ -376,6 +376,7 @@ pub(super) fn read_imports(
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
+                .chain(super::audio::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry
                 .iter()
@@ -403,6 +404,7 @@ pub(super) fn read_imports(
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
+                .chain(super::audio::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry[..index]
                 .iter()
@@ -459,6 +461,7 @@ pub(super) fn read_imports(
                     .iter()
                     .chain(super::network::BINDINGS.iter())
                     .chain(super::filesystem::BINDINGS.iter())
+                    .chain(super::audio::BINDINGS.iter())
                     .find(|binding| binding.name == name && usize::from(binding.version) == version)
                 {
                     Some(binding) => Import::Async(binding),

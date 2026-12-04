@@ -129,6 +129,7 @@ pub struct Hardware {
     pub peripherals: Vec<super::peripherals::Peripheral>,
     pub interrupts: Vec<super::peripherals::GpioInterrupt>,
     pub drives: Vec<DriveConfig>,
+    pub audio: Option<crate::audio::Config>,
     /// UVM26 frozen board/driver metadata, parsed only during package loading.
     pub board_policy: Option<crate::board_policy::BoardPolicy>,
 }
@@ -242,6 +243,7 @@ impl Hardware {
             peripherals: Vec::new(),
             interrupts: Vec::new(),
             drives: Vec::new(),
+            audio: None,
             board_policy: None,
         };
         if version < 16 && hardware.uses_onboard_display() {
@@ -820,6 +822,10 @@ impl Hardware {
         }
         super::peripherals::configuration_json(self, output);
         crate::storage_config::json(&self.drives, output);
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(audio) = &self.audio {
+            audio.json(output);
+        }
         // Host build inspection needs this metadata. Do not link its serializer
         // into MCU firmware or include it in ordinary rendering snapshots.
         #[cfg(not(target_os = "espidf"))]
@@ -848,6 +854,7 @@ mod tests {
     fn hosyond() -> Hardware {
         Hardware {
             drives: Vec::new(),
+            audio: None,
             board_policy: None,
             touch: Some(Touch {
                 driver: "ft6336g".into(),

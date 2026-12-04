@@ -106,6 +106,7 @@ test('ESP network workers grow on blocked I/O and allocation failures leave reco
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_network_memory.h"
+#include "uvm_native_transport.h"
 static unsigned calls, stops;
 static size_t allocated, budget;
 static bool active[UVM_NETWORK_MAX_WORKERS];
@@ -358,5 +359,30 @@ int main(void) {
 	} finally {
 		assert.equal(dirname(directory), output);
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+
+test('ESP TCP adapter and dispatch disappear together when direct TCP is not linked', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 30000,
+}, () => {
+	assert.ok(!missing, missing);
+	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+	const start = source.indexOf('#ifdef UVM_WITH_TCP');
+	const end = source.indexOf('static const char *status_text', start);
+	const adapter = source.slice(start, end);
+	const dispatch = source.slice(source.indexOf('static void step(job_t *j)'), source.indexOf('static void clear_job('));
+	assert.ok(start > 0 && end > start && adapter.includes('tcp_operation') && dispatch.includes('tcp_operation'));
+	for (const enabled of [false, true]) {
+		// Exercise the real preprocessor branches without ESP-only header types.
+		const result = spawnSync(clang, ['-E', '-P', '-x', 'c', ...(enabled ? ['-DUVM_WITH_TCP=1'] : []), '-'], {
+			input: adapter + dispatch, windowsHide: true, encoding: 'utf8', timeout: 10000,
+		});
+		assert.equal(result.status, 0, result.stderr);
+		for (const name of ['tcp_listen', 'tcp_connect', 'tcp_operation']) assert.equal(result.stdout.includes(name), enabled);
+		assert.equal(result.stdout.includes('TCP read size must be 1..4096'), enabled);
+		assert.ok(result.stdout.includes('http_operation'));
+		assert.ok(result.stdout.includes('start_wifi'));
 	}
 });

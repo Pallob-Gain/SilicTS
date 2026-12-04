@@ -32,6 +32,7 @@ test('ESP filesystem rejects namespace aliases and preserves explicit-position f
 #include <math.h>
 #include <errno.h>
 #include "cJSON.h"
+#include "uvm_native_transport.h"
 typedef int wl_handle_t;
 typedef struct {} sdmmc_card_t;
 typedef long long fs_test_offset;
@@ -64,9 +65,13 @@ static esp_err_t esp_vfs_fat_spiflash_mount_rw_wl(const char *base,const char *l
 static esp_err_t esp_vfs_fat_spiflash_unmount_rw_wl(const char *base,wl_handle_t wl){assert(!strcmp(base,"/storage")&&wl==1);unmounts++;return unmount_fail?ESP_FAIL:ESP_OK;}
 static const char *esp_err_to_name(esp_err_t error){(void)error;return "injected mount error";}
 ` + validation + mounting + handle + '#define malloc injected_malloc\n' + io + '\n#undef malloc\n' + cleanup + String.raw`
-static void release(fs_job_t *j){cJSON_Delete(j->arguments);free(j->output);memset(j,0,sizeof(*j));}
+static void release(fs_job_t *j){free(j->arguments);free(j->output);memset(j,0,sizeof(*j));}
 static void expect_path(const char *value,bool success,const char *error){fs_job_t j={0};char out[258];int drive=-1;assert(path(&j,value,out,&drive)==success);if(success){assert(drive==0&&!strcmp(value,out));}else assert(j.kind==5&&j.output_length>=strlen(error)&&!memcmp(j.output,error,strlen(error)));release(&j);}
-static fs_job_t operation(int count,int position){char args[160];snprintf(args,sizeof(args),"[{\"kind\":17,\"id\":1,\"generation\":4},%d,%d]",count,position);fs_job_t j={0};j.arguments=cJSON_Parse(args);return j;}
+static fs_job_t operation(int count,int position){
+    uvm_native_argument values[3]={{.tag=UVM_NATIVE_HANDLE,.value.handle={.kind=17,.id=1,.generation=4}},
+        {.tag=UVM_NATIVE_NUMBER,.value.number=count},{.tag=UVM_NATIVE_NUMBER,.value.number=position}};
+    fs_job_t j={0};j.arguments=uvm_native_copy_arguments(values,3,256,8192,malloc,&j.input,&j.input_length);assert(j.arguments);return j;
+}
 int main(void){
     drives[0].mounted=true;
     expect_path("/storage",true,"");expect_path("/storage/folder/file.txt",true,"");
@@ -104,7 +109,7 @@ int main(void){
 }
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'filesystem.exe' : 'filesystem');
-		const build = spawnSync(clang, ['-std=c11', '-I', json, '-I', directory, join(directory, 'harness.c'), join(json, 'cJSON.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+		const build = spawnSync(clang, ['-std=c11', '-I', json, '-I', directory, '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'harness.c'), join(json, 'cJSON.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined); assert.equal(build.status, 0, build.stdout + build.stderr);
 		const run = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
 		assert.equal(run.error, undefined); assert.equal(run.status, 0, run.stdout + run.stderr);

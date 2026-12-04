@@ -172,6 +172,7 @@ mod size_tests {
                 receives_this: false,
                 rest_index: None,
                 modern_values: true,
+                handlers: Vec::new(),
                 blocks: vec![
                     ir::Block {
                         pc: 0,
@@ -476,6 +477,82 @@ pub fn emit_fixed_registration_with_registries(
     )
 }
 
+/// Emit original exception records plus maximal protected PC segments. Native
+/// synchronous throws branch directly to their compiled catch blocks; only an
+/// asynchronous rejection consults this sparse flash table.
+fn emit_fixed_execution(out: &mut String, program: &Program) -> Result<(), String> {
+    out.push_str("static FIXED_EXECUTION: uvm_runtime::aot::FixedExecution = uvm_runtime::aot::FixedExecution {\n");
+    writeln!(
+        out,
+        "    version: {}, abi_version: {}, fingerprint: {}u64, functions: &[",
+        uvm_runtime::aot::FIXED_EXECUTION_VERSION,
+        program.abi_version,
+        program.fingerprint
+    )
+    .unwrap();
+    let mut total_handlers = 0usize;
+    for function in &program.functions {
+        total_handlers += function.handlers.len();
+        if total_handlers > 4096 {
+            return Err("fixed AOT program exceeds 4096 handlers".into());
+        }
+        for handler in &function.handlers {
+            if handler.start >= handler.end
+                || handler.end > function.blocks.len()
+                || handler.catch_pc >= function.blocks.len()
+                || handler.register >= function.registers
+                || (handler.start..handler.end).contains(&handler.catch_pc)
+            {
+                return Err("invalid fixed AOT exception handler".into());
+            }
+        }
+        writeln!(
+            out,
+            "        uvm_runtime::aot::FixedFunction {{ instructions: {}, handlers: &[",
+            function.blocks.len()
+        )
+        .unwrap();
+        for handler in &function.handlers {
+            writeln!(out, "            uvm_runtime::aot::Handler {{ start: {}, end: {}, catch_pc: {}, register: {} }},",
+                handler.start, handler.end, handler.catch_pc, handler.register).unwrap();
+        }
+        out.push_str("        ], catches: &[\n");
+        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        for block in &function.blocks {
+            let Some(catch) = block.catch else { continue };
+            let id = function
+                .handlers
+                .iter()
+                .enumerate()
+                .filter(|(_, handler)| handler.start <= block.pc && block.pc < handler.end)
+                .min_by_key(|(_, handler)| handler.end - handler.start)
+                .map(|(id, _)| id)
+                .ok_or("fixed AOT catch has no verified handler")?;
+            let handler = &function.handlers[id];
+            if handler.catch_pc != catch.block || handler.register != catch.register {
+                return Err("fixed AOT catch disagrees with verified handler".into());
+            }
+            if let Some(last) = segments
+                .last_mut()
+                .filter(|last| last.1 == block.pc && last.2 == id)
+            {
+                last.1 += 1;
+            } else {
+                segments.push((block.pc, block.pc + 1, id));
+            }
+        }
+        if segments.len() > function.handlers.len().saturating_mul(2) {
+            return Err("fixed AOT exception segments exceed the nesting bound".into());
+        }
+        for (start, end, handler) in segments {
+            writeln!(out, "            uvm_runtime::aot::FixedCatch {{ start: {start}, end: {end}, handler: {handler} }},").unwrap();
+        }
+        out.push_str("        ] },\n");
+    }
+    out.push_str("    ],\n};\n");
+    Ok(())
+}
+
 fn emit_registration_impl(
     program: &Program,
     package_path: &Path,
@@ -506,7 +583,11 @@ fn emit_registration_impl(
             writeln!(out, "    fn uvm_aot_scalar_adapter_{id}(arguments: *const RawScalar, result: *mut RawScalar) -> i32;").unwrap();
         }
     }
-    out.push_str("}\npub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
+    out.push_str("}\n");
+    if fixed_identity.is_some() {
+        emit_fixed_execution(&mut out, program)?;
+    }
+    out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
     let loader = if let Some((length, checksum)) = fixed_identity {
         let registry = if registry_module.is_some() {
             "native_bindings::BINDINGS"
@@ -518,7 +599,7 @@ fn emit_registration_impl(
         } else {
             "&[]"
         };
-        format!("unsafe {{ Package::from_fixed_aot_bytes_with_registries(bytes, {length}usize, {checksum}u32, {registry}, {async_registry}) }}?")
+        format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, {length}usize, {checksum}u32, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")
     } else {
         match (registry_module.is_some(), async_registry_module.is_some()) {
             (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
@@ -528,7 +609,7 @@ fn emit_registration_impl(
         }.into()
     };
     if fixed_identity.is_some() {
-        out.push_str("    // SAFETY: the trusted firmware builder fully validated the same immutable\n    // package snapshot before emitting native code. The full-byte identity\n    // below guards include_bytes! input replacement; it is not authentication.\n    // Only static hardware validation moves to the host. Bounds, runtime\n    // operation checks and native ABI validation remain active.\n");
+        out.push_str("    // SAFETY: the trusted firmware builder fully validated the same immutable\n    // package snapshot before emitting native code. The full-byte identity\n    // below guards include_bytes! input replacement; it is not authentication.\n    // Static hardware and bytecode proofs run on the host; exception tables\n    // and executable identity are emitted above from that same verified IR.\n    // Bounded parsing, live operation checks and native ABI checks remain active.\n");
     }
     writeln!(out, "    if uvm_runtime::aot::ABI_VERSION != {} {{ return Err(\"AOT runtime ABI mismatch\".into()); }}\n    let bytes: &'static [u8] = include_bytes!({package_path:?});\n    let package = {loader};\n    let functions: Vec<NativeFunction> = vec![", program.abi_version).unwrap();
     for id in 0..program.functions.len() {

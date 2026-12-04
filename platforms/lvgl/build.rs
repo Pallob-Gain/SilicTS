@@ -71,8 +71,24 @@ fn tiny_ttf_overlay(source: &Path, output: &Path) -> PathBuf {
         old,
         "            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;",
     );
+    // The successful descriptor helper already resolved this exact codepoint.
+    let old = "            uint32_t g1 = stbtt_FindGlyphIndex(&dsc->info, (int)unicode_letter);\n            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;";
+    assert_eq!(
+        code.matches(old).count(),
+        1,
+        "Unexpected pinned TinyTTF repeated glyph lookup"
+    );
+    code = code.replace(old, "            if(!tiny_ttf_glyph_cache_create_cb(&search_key, dsc)) return false;\n            uint32_t g1 = search_key.glyph_dsc.gid.index;");
     let define = "#ifndef UVM_TTF_CACHE_BYTES\n#define UVM_TTF_CACHE_BYTES 8192\n#endif\n#if UVM_TTF_CACHE_BYTES < 0 || UVM_TTF_CACHE_BYTES > 65536\n#error Invalid TinyTTF bitmap cache budget\n#endif\n";
-    code = format!("{define}{code}");
+    let optimization = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("native/tiny_ttf_optimization.h")
+        .canonicalize()
+        .unwrap()
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let optimization = optimization.strip_prefix("//?/").unwrap_or(&optimization);
+    code = format!("#include \"{optimization}\"\n{define}{code}");
     code=code.replace("typedef struct lv_tiny_ttf_cache_data_t {","typedef struct lv_tiny_ttf_cache_data_t {\n#if UVM_TTF_CACHE_BYTES > 0\n    lv_cache_slot_size_t slot;\n#endif");
     let start=code.find("static const void * ttf_get_glyph_bitmap_cb(lv_font_glyph_dsc_t * g_dsc, lv_draw_buf_t * draw_buf)\n{").unwrap();
     let end = start

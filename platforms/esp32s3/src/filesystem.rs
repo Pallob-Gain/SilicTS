@@ -1,18 +1,17 @@
 // SilicTS owned filesystem requests and owner-thread completion delivery.
 // Project license not selected. The C worker never receives managed VM values.
+use crate::native_transport::{decode_handle, Argument, Arguments};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use uvm_runtime::native_async::{
-    CompletionSender, NativeHandle, OperationId, Outcome, OwnedValue, Request, SendErrorKind,
-    StartError,
+    CompletionSender, OperationId, Outcome, OwnedValue, Request, SendErrorKind, StartError,
 };
 extern "C" {
     fn uvm_filesystem_submit(
         token: u64,
         operation: *const u8,
-        arguments: *const u8,
-        bytes: *const u8,
-        length: u32,
+        arguments: *const Argument,
+        count: u32,
     ) -> i32;
     fn uvm_filesystem_cancel(token: u64);
     fn uvm_filesystem_acknowledge(token: u64);
@@ -47,29 +46,11 @@ impl Filesystem {
                 "EBUSY: filesystem request capacity reached".into(),
             ));
         }
-        let mut arguments = Vec::new();
-        let mut buffer = Vec::new();
-        for value in request.arguments {
-            arguments.push(match value {
-                OwnedValue::Null => serde_json::Value::Null,
-                OwnedValue::Number(value) => serde_json::json!(value),
-                OwnedValue::Boolean(value) => serde_json::json!(value),
-                OwnedValue::String(value) => {
-                    if value.len() > 256 {
-                        return Err(StartError::Rejected("EINVAL: filesystem text exceeds 256 bytes".into()));
-                    }
-                    if value.contains('\0') { return Err(StartError::Rejected("EINVAL: filesystem text cannot contain NUL".into())); }
-                    serde_json::json!(value)
-                }
-                OwnedValue::Buffer(value) => {
-                    if value.len() > 4096 { return Err(StartError::Rejected("EINVAL: filesystem chunks are limited to 4096 bytes".into())); }
-                    buffer = value; serde_json::Value::Null
-                }
-                OwnedValue::Handle(value) => serde_json::json!({"kind":value.kind,"id":value.id,"generation":value.generation}),
-            });
-        }
-        let arguments = CString::new(serde_json::to_string(&arguments).unwrap())
-            .map_err(|_| StartError::Rejected("EINVAL: filesystem argument".into()))?;
+        let arguments =
+            Arguments::new(&request.arguments, 256, 8192).map_err(|error| match error {
+                StartError::Rejected(message) => StartError::Rejected(format!("EINVAL: {message}")),
+                error => error,
+            })?;
         let operation = CString::new(request.operation)
             .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
@@ -81,9 +62,8 @@ impl Filesystem {
             uvm_filesystem_submit(
                 token,
                 operation.as_ptr().cast(),
-                arguments.as_ptr().cast(),
-                buffer.as_ptr(),
-                buffer.len() as u32,
+                arguments.as_ptr(),
+                arguments.len(),
             )
         } != 0
         {
@@ -172,20 +152,11 @@ impl Filesystem {
                 2 => Outcome::Resolved(OwnedValue::String(text()?)),
                 3 => Outcome::Resolved(OwnedValue::Buffer(data.to_vec())),
                 4 => {
-                    let v: serde_json::Value = serde_json::from_slice(data)
-                        .map_err(|_| "Invalid filesystem handle result")?;
-                    if v["kind"].as_u64() != Some(17) {
+                    let handle = decode_handle(data)?;
+                    if handle.kind != 17 {
                         return Err("Invalid filesystem handle kind".into());
                     }
-                    Outcome::Resolved(OwnedValue::Handle(NativeHandle {
-                        kind: 17,
-                        id: v["id"]
-                            .as_u64()
-                            .ok_or("Invalid filesystem handle identity")?,
-                        generation: v["generation"]
-                            .as_u64()
-                            .ok_or("Invalid filesystem generation")?,
-                    }))
+                    Outcome::Resolved(OwnedValue::Handle(handle))
                 }
                 5 => Outcome::Rejected(if data.is_empty() {
                     "ENOMEM: filesystem completion allocation failed".into()

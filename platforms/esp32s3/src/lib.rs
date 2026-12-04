@@ -1,6 +1,5 @@
 // uVM physical ESP32-S3 host. Project license not yet selected.
 // The application is verified bytecode or genuine LLVM functions; no source evaluation.
-use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -20,6 +19,10 @@ use uvm_runtime::{
 };
 #[cfg(uvm_filesystem)]
 mod filesystem;
+#[cfg(uvm_audio)]
+mod audio;
+#[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
+mod native_transport;
 #[cfg(uvm_network)]
 mod network;
 mod application {
@@ -180,6 +183,8 @@ struct Device {
     network: network::Network,
     #[cfg(uvm_filesystem)]
     filesystem: filesystem::Filesystem,
+    #[cfg(uvm_audio)]
+    audio: audio::Audio,
     gpios: Vec<u16>,
     buses: Vec<Bus>,
     ports: Vec<u8>,
@@ -274,33 +279,41 @@ impl Hardware {
     }
 }
 impl PlatformHardware for Hardware {
-    #[cfg(any(uvm_network, uvm_filesystem))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
     fn native_async_start(
         &mut self,
         request: uvm_runtime::native_async::Request,
         completion: uvm_runtime::native_async::CompletionSender,
     ) -> Result<(), uvm_runtime::native_async::StartError> {
+        #[cfg(uvm_audio)]
+        if request.operation.starts_with("silicts.audio.") {
+            return self.0.borrow_mut().audio.start(request, completion);
+        }
         #[cfg(uvm_filesystem)]
         if request.operation.starts_with("silicts.fs.") {
             return self.0.borrow_mut().filesystem.start(request, completion);
         }
         #[cfg(uvm_network)]
-        if !request.operation.starts_with("silicts.fs.") {
+        if !request.operation.starts_with("silicts.fs.") && !request.operation.starts_with("silicts.audio.") {
             return self.0.borrow_mut().network.start(request, completion);
         }
         Err(uvm_runtime::native_async::StartError::Rejected(
             "ENOTSUP: native provider is not linked".into(),
         ))
     }
-    #[cfg(any(uvm_network, uvm_filesystem))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
     fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
+        #[cfg(uvm_audio)]
+        self.0.borrow_mut().audio.cancel(id);
         #[cfg(uvm_filesystem)]
         self.0.borrow_mut().filesystem.cancel(id);
         #[cfg(uvm_network)]
         self.0.borrow_mut().network.cancel(id);
     }
-    #[cfg(any(uvm_network, uvm_filesystem))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
     fn native_async_poll(&mut self) -> Result<(), String> {
+        #[cfg(uvm_audio)]
+        self.0.borrow_mut().audio.poll()?;
         #[cfg(uvm_filesystem)]
         self.0.borrow_mut().filesystem.poll()?;
         #[cfg(uvm_network)]
@@ -319,6 +332,8 @@ impl PlatformHardware for Hardware {
         if !self.0.borrow().filesystem.ready() {
             return Err("Filesystem cleanup is still pending".into());
         }
+        #[cfg(uvm_audio)]
+        if !self.0.borrow().audio.ready() { return Err("Audio cleanup is still pending".into()); }
         let board = unsafe { std::ffi::CStr::from_ptr(uvm_board_id()) }
             .to_str()
             .map_err(|_| "Invalid firmware board identity")?;
@@ -758,6 +773,11 @@ impl PlatformHardware for Hardware {
                 uvm_display_close();
             }
         }
+        #[cfg(uvm_audio)]
+        if !device.audio.shutdown() {
+            eprintln!("console.error: Audio cleanup pending; retaining shared buses");
+            return;
+        }
         #[cfg(uvm_filesystem)]
         device.filesystem.shutdown();
         unsafe {
@@ -906,51 +926,54 @@ impl ExternalAssetSource for FlashAssets {
         }))
     }
 }
-fn output(snapshot: &Value) {
-    if let Some(logs) = snapshot["logs"].as_array() {
-        for (index, message) in logs.iter().enumerate() {
-            println!(
-                "console.{}: {}",
-                snapshot["logLevels"][index].as_str().unwrap_or("log"),
-                message.as_str().unwrap_or("")
-            );
-        }
+fn output(runtime: &Runtime) {
+    for log in runtime.host_logs() {
+        println!("console.{}: {}", log.level, log.message);
     }
-    if snapshot["type"] == "error" {
-        println!("console.error: {}", snapshot["message"]);
-    }
-    if snapshot["faulted"] == true {
-        let failure = &snapshot["failure"];
+    if let Some(failure) = runtime.host_failure() {
         println!(
             "console.error: {}: {} ({} in {}, pc {})",
-            failure["name"].as_str().unwrap_or("SystemPanic"),
-            failure["message"].as_str().unwrap_or("Application failed"),
-            failure["phase"].as_str().unwrap_or("unknown phase"),
-            failure["function"].as_str().unwrap_or("unknown function"),
-            failure["pc"]
+            failure.name, failure.message, failure.phase, failure.function, failure.pc
         );
     }
 }
 #[cfg(not(feature = "gui"))]
 fn refresh(
-    _runtime: &Runtime,
+    runtime: &Runtime,
     _device: &Rc<RefCell<Device>>,
     _renderer: &mut Option<(u64, Renderer)>,
-    snapshot: &str,
 ) -> Result<(), String> {
-    let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
-    output(&snapshot);
+    output(runtime);
     Ok(())
+}
+#[cfg(feature = "gui")]
+fn widget_state(
+    widget: uvm_runtime::host_view::WidgetView<'_>,
+) -> uvm_lvgl::host_view::WidgetState<'_> {
+    use uvm_lvgl::host_view::{WidgetState, WidgetValue as RenderValue};
+    use uvm_runtime::host_view::WidgetValue;
+    WidgetState {
+        id: widget.id,
+        text: widget.text,
+        visible: widget.visible,
+        enabled: widget.enabled,
+        clickable: widget.clickable,
+        value: match widget.value {
+            WidgetValue::None => RenderValue::None,
+            WidgetValue::Bool(value) => RenderValue::Bool(value),
+            WidgetValue::Number(value) => RenderValue::Number(value),
+            WidgetValue::Text(value) => RenderValue::Text(value),
+            WidgetValue::Chart(value) => RenderValue::Chart(value),
+        },
+    }
 }
 #[cfg(feature = "gui")]
 fn refresh(
     runtime: &Runtime,
     device: &Rc<RefCell<Device>>,
     renderer: &mut Option<(u64, Renderer)>,
-    snapshot: &str,
 ) -> Result<(), String> {
-    let snapshot: Value = serde_json::from_str(snapshot).map_err(|e| e.to_string())?;
-    output(&snapshot);
+    output(runtime);
     let (display, generation) = {
         let device = device.borrow();
         (device.display, device.generation)
@@ -960,7 +983,18 @@ fn refresh(
         return Ok(());
     };
     if renderer.as_ref().is_none_or(|(old, _)| *old != generation) {
-        let mut next = Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
+        let mut next = Renderer::with_asset_descriptors(
+            runtime.asset_descriptors().into_iter().map(|asset| {
+                uvm_lvgl::host_view::AssetDescriptor {
+                    id: asset.id,
+                    width: asset.width,
+                    height: asset.height,
+                    byte_length: asset.byte_length,
+                    external: matches!(asset.storage, uvm_runtime::AssetStorage::External { .. }),
+                }
+            }),
+            1024 * 1024,
+        )?;
         if let Some(default) = runtime.default_font_family() {
             let fonts = runtime
                 .font_descriptors()
@@ -989,10 +1023,28 @@ fn refresh(
             unsafe { next.install_fonts(fonts, families, default)? };
         }
         next.set_pixel_format(PixelFormat::Rgb565);
+        next.mount_widgets(runtime.host_widgets().map(|widget| {
+            uvm_lvgl::host_view::WidgetDescriptor {
+                state: widget_state(widget),
+                parent: widget.parent,
+                kind: widget.kind,
+                style: widget.style,
+                config: widget.config,
+                variant: widget.variant,
+                font_family: widget.font_family,
+                asset: widget.asset,
+                fit: widget.fit,
+            }
+        }))?;
         *renderer = Some((generation, next));
+    } else {
+        renderer
+            .as_mut()
+            .unwrap()
+            .1
+            .sync_widget_values(runtime.host_widgets().map(widget_state))?;
     }
     let (_, renderer) = renderer.as_mut().unwrap();
-    renderer.sync(&snapshot)?;
     if runtime.is_faulted() {
         renderer.cancel_pointer();
     }
@@ -1154,16 +1206,35 @@ fn command(
         println!("console.error: supported commands: reset, dispose, snapshot, profile, profile reset, click ID, change ID VALUE, input ID JSON, touch X Y, reboot");
         return;
     }
-    if let Some(snapshot) = runtime.command(line) {
-        if line == "snapshot" {
+    if line == "snapshot" {
+        if let Some(snapshot) = runtime.command(line) {
             println!("{snapshot}");
-            return;
         }
-        if let Err(error) = refresh(runtime, device, renderer, &snapshot) {
-            println!("console.error: Renderer failure: {error}");
-            runtime.command("dispose");
-            *renderer = None;
+        return;
+    }
+    use uvm_runtime::host_view::CommandResult;
+    match runtime.command_without_snapshot(line) {
+        Ok(CommandResult::Updated) => {
+            if let Err(error) = refresh(runtime, device, renderer) {
+                println!("console.error: Renderer failure: {error}");
+                let _ = runtime.command_without_snapshot("dispose");
+                *renderer = None;
+            }
         }
+        Err(error) => {
+            // Keep the console error's existing JSON string escaping. This small
+            // explicit error is not a serialized application snapshot.
+            println!("console.error: {}", serde_json::to_string(&error).unwrap());
+            #[cfg(feature = "gui")]
+            if device.borrow().display.is_some() {
+                // Preserve the existing error-reply refresh/disposal behavior.
+                println!("console.error: Renderer failure: Snapshot widgets must be an array");
+                let _ = runtime.command_without_snapshot("dispose");
+                *renderer = None;
+            }
+        }
+        Ok(CommandResult::Reply(reply)) => println!("{reply}"),
+        Ok(CommandResult::Quit) => {}
     }
 }
 fn run() -> Result<(), String> {
@@ -1190,10 +1261,9 @@ fn run() -> Result<(), String> {
         control.clone(),
     )?;
     let mut renderer = None;
-    let snapshot = runtime.snapshot_json()?;
-    if let Err(error) = refresh(&runtime, &device, &mut renderer, &snapshot) {
+    if let Err(error) = refresh(&runtime, &device, &mut renderer) {
         println!("console.error: Renderer failure: {error}");
-        runtime.command("dispose");
+        let _ = runtime.command_without_snapshot("dispose");
         renderer = None;
     }
     let mut bytes = [0u8; 256];
@@ -1206,7 +1276,7 @@ fn run() -> Result<(), String> {
             if let Some((_, scene)) = renderer.as_mut() {
                 if let Err(error) = scene.prepare() {
                     println!("console.error: Renderer failure: {error}");
-                    runtime.command("dispose");
+                    let _ = runtime.command_without_snapshot("dispose");
                     renderer = None;
                 }
             }
@@ -1232,7 +1302,7 @@ fn run() -> Result<(), String> {
                     }
                     -1 => {
                         println!("console.error: Touch controller read failed; reset required");
-                        runtime.command("dispose");
+                        let _ = runtime.command_without_snapshot("dispose");
                         renderer = None;
                     }
                     _ => {}
@@ -1258,17 +1328,16 @@ fn run() -> Result<(), String> {
             }
         }
         if runtime.poll_events() {
-            let snapshot = runtime.snapshot_json()?;
-            if let Err(error) = refresh(&runtime, &device, &mut renderer, &snapshot) {
+            if let Err(error) = refresh(&runtime, &device, &mut renderer) {
                 println!("console.error: Renderer failure: {error}");
-                runtime.command("dispose");
+                let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;
             }
         }
         let transmitted = drain_tx(&mut device.borrow_mut());
         if let Err(error) = transmitted {
             println!("console.error: {error}");
-            runtime.command("dispose");
+            let _ = runtime.command_without_snapshot("dispose");
             renderer = None;
         }
         let ports = device.borrow().ports.clone();
@@ -1280,7 +1349,7 @@ fn run() -> Result<(), String> {
                 unsafe { uvm_uart_read(port.into(), bytes.as_mut_ptr(), bytes.len() as u32) };
             if received < 0 {
                 println!("console.error: UART{port} receiver failed; reset required");
-                runtime.command("dispose");
+                let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;
                 break;
             }
@@ -1303,7 +1372,7 @@ fn run() -> Result<(), String> {
         if let Some((_, scene)) = renderer.as_mut() {
             if let Err(error) = present(&runtime, scene) {
                 println!("console.error: Renderer failure: {error}");
-                runtime.command("dispose");
+                let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;
             }
         }

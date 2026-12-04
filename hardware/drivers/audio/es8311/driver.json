@@ -1,0 +1,56 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "es8311",
+	"kind": "audio",
+	"transport": "i2s",
+	"maxFrequencyHz": 400000,
+	"address": 24,
+	"defaults": {
+		"address": 24
+	},
+	"vendor": {
+		"name": "espressif/esp_codec_dev",
+		"version": "1.3.6",
+		"sha256": "9e050b97ac875444488b915474bdf79a586e82b73607c6d2050a52a0620a0f0f",
+		"url": "https://components.espressif.com/api/downloads/?object_id=19dc4e14-2c10-4e6b-a349-ca74be9ec86e&object_type=component",
+		"license": "Apache-2.0"
+	},
+	"platforms": {
+		"esp32s3": {
+			"interface": "i2s-codec-v1",
+			"factory": "uvm_audio_es8311_driver",
+			"sources": [
+				"../../../../platforms/esp32s3/main/uvm_audio_es8311.c"
+			],
+			"files": [
+				"../../../../platforms/esp32s3/main/uvm_audio_driver.h",
+				"../../../../platforms/esp32s3/main/uvm_i2c.h"
+			],
+			"includeDirectories": [
+				"../../../../platforms/esp32s3/main"
+			],
+			"headers": [
+				"uvm_audio_driver.h"
+			],
+			"requires": [
+				"esp_driver_i2s",
+				"esp_driver_i2c",
+				"esp_driver_gpio"
+			],
+			"defines": [
+				"UVM_AUDIO_ES8311"
+			],
+			"symbols": [
+				"uvm_audio_es8311_driver"
+			],
+			"cxxRuntime": {
+				"exceptions": false,
+				"rtti": false
+			},
+			"requiredSignals": [
+				"mclk"
+			]
+		}
+	}
+}

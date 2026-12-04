@@ -13,6 +13,7 @@ features by itself. No additional command-line switches are needed.
 | TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
 | WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
 | Linked `@silicts/fs` operations | Filesystem worker and FATFS; flash/SDMMC/SD SPI backends selected from board drive metadata, independently of GUI and networking |
+| Linked `@silicts/audio` operations | Audio worker, the selected I2S codec adapter and its pinned native dependencies; no GUI, filesystem or networking implied |
 | Linked `@silicts/thread` native operations | Explicit worker runtime, synchronization and ESP32 pthread/FreeRTOS bridge; no GUI, networking or filesystem implied |
 | Installed native libraries | Only the linked libraries' generated wrappers, sources, and recipe dependencies |
 | `--usb-dfu-on-boot enable` | USB DFU/TinyUSB support, independently of display or networking |
@@ -67,6 +68,8 @@ drive automatically. The generated partition table can describe a writable flash
 volume, but normal firmware uploads contain no storage image. See the
 [filesystem guide](filesystem-guide.md) for paths, limits and provisioning.
 
+Audio follows the same reachability rule. `defaultAudio` on a board alone adds no audio worker, codec or I2S dependency. The initial ES8311 adapter uses native DMA chunks and hardware volume; its explicit C-only declaration also keeps C++ exceptions/RTTI disabled in audio-only builds. The build verifies the selected driver fingerprint and output ELF symbols. See [audio](audio-guide.md).
+
 Unused thread imports do not select threading. Linked thread operations enable
 the shared thread engine, even if the application only uses one primitive.
 Worker stacks use internal RAM and are calculated from target stack-frame data
@@ -76,7 +79,7 @@ and bounded runtime reserves. `thread-stacks.json` records the calculation and
 
 ## Inspect the build
 
-The build prints whether GUI and networking are enabled. The generated
+The build prints whether GUI, networking, filesystem and audio are enabled. The generated
 `firmware.json` records, for example:
 
 ```json

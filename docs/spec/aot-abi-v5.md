@@ -46,8 +46,65 @@ The runtime retains a conservative upper bound for owner-local container, binary
 
 An indexed array store can retain the bound only when the array slot already exists in its charged length and the new value is a primitive scalar, Boolean, null or undefined. Filling a hole preserves its presence semantics but adds no storage beyond the existing slot. Resizing and any managed/string payload use the ordinary checked path. Canonical numeric array reads and existence checks avoid an intermediate numeric-key string when that preserves the existing key spelling. These runtime optimizations apply equally to interpreter and native execution; they do not fuse callbacks or remove any original instruction charges.
 
+Generic owned argument vectors transfer their used values into the callee registers instead of cloning them again. This removes an extra String allocation/copy and managed-reference increment at that boundary; borrowed caller registers are still copied when required. Unused argument values remain rooted until the original call scope ends, and suspended async frames/completions retain their transferred values. Register string accounting, aggregate quotas, scalar fast paths and execution-owner isolation are unchanged.
+
 Ordinary arrays still use managed values, checked indexing, reference counting, property dispatch and allocation quotas. Scalar callback specialization removes one source of overhead; it does not turn `Array.map` into a packed C++ array loop. Use the device benchmark and optional function profiling to measure the remaining cost.
 
 ## Verification
 
 `tests/native-calls.test.mjs` compares interpreter and LLVM snapshots, instruction counts, outputs and failures at O0 and O2, including exact u64 and f32 behavior, guard misses, sparse/mutating maps, captures, receiver callbacks, exceptions, every explicit-budget boundary, and call-depth failures. The emitted IR assertions check that proven direct calls use native scalar kernels without managed operation helpers. `examples/native-calls` provides device benchmarks; host results alone do not establish firmware performance.
+
+
+## Fixed execution descriptor version 1
+
+Fixed MCU AOT builds still ship the exact `.uvm` snapshot used by the trusted
+builder. The normal checked loader validates that snapshot before LLVM and the
+registration are generated. `--fixed-firmware` also emits immutable execution
+metadata: the executable fingerprint, function instruction counts, original
+exception records, and maximal nonoverlapping segments identifying the innermost
+handler. Handler-free functions have empty exception tables. This descriptor has
+its own version 1 and does not change AOT ABI 5 or any `.uvm` format.
+
+The generated registration calls the narrowly unsafe
+`Package::from_fixed_aot_execution_with_registries`. Its independently emitted
+complete-file length and CRC32 must match before parsing, and the descriptor ABI,
+version, counts, handler record equality and table bounds remain checked. The
+unsafe contract requires the exact unmodified, fully checked snapshot and matching
+native code, registries and descriptor. CRC32/fingerprints detect accidental
+changes; they do not authenticate inputs or establish the proof themselves. Safe
+loaders, simulator and VM firmware continue to validate arbitrary packages fully.
+The older fixed hardware-only loader also retains its previous bytecode checks.
+
+The new loader borrows packed instructions from the immutable package instead of
+allocating decoded instruction vectors. Original exception records and sparse
+lookup segments remain in flash; the per-instruction heap handler map and handler
+preparation pass are omitted. Workers share the same static backing. Normalized
+function metadata, managed values and live application state remain owner-local.
+The full executable fingerprint scanner is reachable through checked loaders;
+fixed native attachment uses the build-time fingerprint. Inspection may decode an
+owned IR on demand, but this is outside firmware execution.
+
+Native instruction/checkpoint bounds use the saved instruction count directly.
+Synchronous exceptions keep their generated native catch branches. Only rejected
+`await` continuations binary-search the sparse exception segments; no lookup is
+added to successful instructions or redraws. Scalar adapter validation may read
+its one terminating packed opcode. Explicit budgets, bounded checkpoints,
+cancellation, watchdog observation, call-depth limits, quotas, live native checks,
+exception/finally behavior and cleanup are unchanged. A fixed-execution package
+cannot be mounted without its matching compiled registration.
+
+`runtime/src/tests_fixed_aot.rs` checks inspection/asset parity, shared immutable
+backing, exact budgets, nested async rejection and finally cleanup, cancellation,
+reset/disposal, malformed segment bounds, and mismatch rejection.
+`aot/tests/fixed_firmware.rs` checks unchanged LLVM output, independent complete-file
+identity, host validation and sparse registration generation.
+
+
+Fixed ESP-IDF firmware also enables the runtime's `fixed-aot` Cargo feature.
+Only the conjunction of that feature and `target_os = "espidf"` excludes the
+interpreter dispatch body and rejects mounts without native registration. A
+remaining internal attempt to fall back returns a fatal diagnostic; it cannot
+execute bytecode or pull every opcode helper into the firmware link. Native
+scalar guard misses still select the generic **compiled** function. This feature
+does not remove safe package validation. VM firmware leaves it disabled, and
+host/simulator builds retain interpreter behavior even if it is requested.

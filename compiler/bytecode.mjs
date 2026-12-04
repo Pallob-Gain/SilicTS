@@ -41,7 +41,7 @@ class Writer {
 // SilicTS board policy is parsed once at mount. Keep JSON/schema processing in
 // the build tools; the MCU consumes this bounded binary hardware description.
 function writeBoardPolicy(writer, policy) {
-	if (!policy || policy.version !== 1) throw new Error('UVM26 requires board policy version 1');
+	if (!policy || ![1, 2].includes(policy.version)) throw new Error('Unsupported board policy version');
 	const out = new Writer();
 	const vector = (values, emit, maximum = 255) => {
 		if (!Array.isArray(values) || values.length > maximum) throw new Error('Board policy vector exceeds its limit');
@@ -64,7 +64,7 @@ function writeBoardPolicy(writer, policy) {
 	for (const key of ['ledcChannels', 'pcntUnits', 'mcpwmGroups', 'rmtTxChannels']) out.u8(policy.peripherals[key]);
 	vector(policy.drivers, driver => {
 		out.string(driver.id); out.string(driver.version); out.string(driver.sha256);
-		const kind = ['display', 'touch'].indexOf(driver.kind), transport = ['virtual', 'spi', 'i2c', 'none'].indexOf(driver.transport);
+		const kind = ['display', 'touch', 'audio'].indexOf(driver.kind), transport = ['virtual', 'spi', 'i2c', 'none', 'i2s'].indexOf(driver.transport);
 		if (kind < 0 || transport < 0) throw new Error('Invalid board policy driver kind or transport');
 		out.u8(kind); out.u8(transport); out.u8(driver.geometry ? 1 : 0);
 		if (driver.geometry) {
@@ -82,7 +82,8 @@ function writeBoardPolicy(writer, policy) {
 			}, 16);
 		}
 		out.u16(driver.address ?? 65535); out.u32(driver.maxFrequencyHz);
-	}, 2);
+	}, policy.version === 2 ? 3 : 2);
+	if (policy.version === 2) vector(policy.i2sPorts, value => out.u8(value), 16);
 	const bytes = out.finish();
 	if (bytes.length > 65536) throw new Error('Board policy exceeds 64 KiB');
 	writer.parts.push(bytes);
@@ -158,7 +159,7 @@ export function encodePackage(program) {
 	const touchFlags = Number(touchOrientation?.mirrorX === true)
 		| (Number(touchOrientation?.mirrorY === true) << 1)
 		| (Number(touchOrientation?.swapXY === true) << 2);
-	const version = Math.max(program.minimumVersion ?? 1, program.application?.boardPolicy ? (program.widgets.length ? 27 : 26) : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
+	const version = Math.max(program.minimumVersion ?? 1, program.application?.audio ? 28 : 1, program.application?.boardPolicy ? (program.widgets.length ? 27 : 26) : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
 		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	if (version >= 2) {
 		const { target, chip, revision, buses, gpios, display } = program.application;
@@ -333,12 +334,26 @@ export function encodePackage(program) {
 		}
 	}
 	if (version >= 26) writeBoardPolicy(writer, program.application?.boardPolicy);
-	if (version >= 27) writeFonts(writer, program.fonts, program.widgets.length);
+	if (version >= 28 && !program.widgets.length) writer.u16(0);
+	else if (version >= 27) writeFonts(writer, program.fonts, program.widgets.length);
+	if (version >= 28) {
+		const audio = program.application?.audio;
+		writer.u8(audio ? 1 : 0);
+		if (audio) {
+			writer.string(audio.driver);
+			for (const key of ['port', 'sda', 'scl', 'address']) writer.u8(audio.control[key]);
+			writer.u32(audio.control.frequencyHz); writer.u8(audio.i2s.port);
+			writer.u16(audio.i2s.mclk ?? 65535); writer.u8(audio.i2s.bclk); writer.u8(audio.i2s.ws);
+			writer.u16(audio.i2s.dataOut ?? 65535); writer.u16(audio.i2s.dataIn ?? 65535);
+			writer.u16(audio.amplifier?.pin ?? 65535); writer.u8(audio.amplifier?.activeLevel ?? 0);
+			writer.u8(audio.speakerChannels); writer.u8(audio.microphoneChannels);
+		}
+	}
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

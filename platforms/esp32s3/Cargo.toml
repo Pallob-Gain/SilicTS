@@ -10,6 +10,7 @@ crate-type = ["staticlib"]
 
 [features]
 default = []
+fixed-aot = ["uvm-runtime/fixed-aot"]
 gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
 legacy-fonts = ["uvm-lvgl/builtin-fonts"]
 threading = ["uvm-runtime/threading"]

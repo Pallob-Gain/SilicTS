@@ -54,7 +54,7 @@ export function packageSections(bytes) {
 	}
 	if (version >= 26) {
 		sections.boardPolicy = offset;
-		offset++; string(); const pins = u16(); offset += pins * 4;
+		const policyVersion = u8(); string(); const pins = u16(); offset += pins * 4;
 		for (let i = 0; i < 3; i++) { const count = u8(); offset += count; }
 		const clocks = u8(); offset += clocks * 2; offset++;
 		if (u8()) offset += 7;
@@ -64,15 +64,23 @@ export function packageSections(bytes) {
 			if (u8()) { offset += 6; const sizes = u8(); offset += sizes * 4; }
 			offset += 6;
 		}
+		if (policyVersion >= 2) { const count = u8(); offset += count; }
 	}
 	if (version >= 27) {
 		sections.fonts = offset;
-		for (let count = u16(); count > 0; count--) {
+		const fontCount = u16();
+		for (let count = fontCount; count > 0; count--) {
 			offset++; const length = u32(); offset += 4;
 			if (u8()) string(); else offset += length;
 		}
-		table('fontFamilies', 4); sections.defaultFontFamily = offset; offset += 2;
-		table('fontRefs', 4);
+		if (fontCount || version < 28) {
+			table('fontFamilies', 4); sections.defaultFontFamily = offset; offset += 2;
+			table('fontRefs', 4);
+		}
+	}
+	if (version >= 28) {
+		sections.audio = offset;
+		if (u8()) { string(); offset += 22; }
 	}
 	assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
 	assert.ok(offset <= bytes.length, 'Section offsets must stay inside the package');

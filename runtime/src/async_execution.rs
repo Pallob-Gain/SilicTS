@@ -142,7 +142,7 @@ impl Machine<'_> {
     fn call_values(
         &mut self,
         function: usize,
-        values: Vec<Value>,
+        mut values: Vec<Value>,
         force_async: bool,
     ) -> std::result::Result<Value, ExecutionError> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
@@ -163,11 +163,19 @@ impl Machine<'_> {
         };
         let mut registers = vec![None; target.registers];
         for i in 0..target.arity {
-            registers[i] = Some(values.get(i).cloned().unwrap_or(if target.modern_values {
-                Value::Undefined
-            } else {
-                Value::Null
-            }));
+            // This argument vector is already owned. Transfer each used value
+            // into the child frame without another String copy/Rc increment.
+            // Unused extras remain rooted here until the call's original end.
+            registers[i] = Some(
+                values
+                    .get_mut(i)
+                    .map(|value| std::mem::replace(value, Value::Undefined))
+                    .unwrap_or(if target.modern_values {
+                        Value::Undefined
+                    } else {
+                        Value::Null
+                    }),
+            );
         }
         let strings = registers.iter().flatten().map(Value::string_bytes).sum();
         self.native.asynchronous.depth += 1;
@@ -691,9 +699,8 @@ pub(super) fn poll(
                 }
                 async_state::Settlement::Rejected(value) => {
                     if let Some(handler) =
-                        package.functions[task.function].handler_at[task.await_pc]
+                        package.functions[task.function].exception_handler(task.await_pc)
                     {
-                        let handler = &package.functions[task.function].handlers[handler];
                         task.registers[handler.register] = Some(value);
                         task.pc = handler.catch_pc;
                     } else {

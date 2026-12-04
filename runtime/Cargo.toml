@@ -10,6 +10,9 @@ default = ["native-widgets", "threading"]
 native-widgets = ["dep:serde_json"]
 threading = []
 profiling = []
+# Fixed ESP-IDF native images omit interpreter opcode dispatch. Host/simulator
+# behavior is unchanged; ordinary VM firmware leaves this feature disabled.
+fixed-aot = []
 
 [dependencies]
 serde_json = { version = "1", optional = true }

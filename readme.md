@@ -110,6 +110,10 @@ button and slider input at 240×320 or 320×240; gestures and multi-touch remain
 [display and touch guide](docs/display-touch-guide.md) for explicit wiring,
 compatibility, and the [Hosyond example](examples/display/README.md).
 
+## ES3C28P microphone and speaker
+
+The canonical LCDWIKI board target is `ES3C28P`; the previous `hosyond-esp32s3-2.8cap` ID remains an alias. Its selected ES8311 package supports buffered mono I2S recording/playback through `@silicts/audio`. Run `npm run build:audio`, then `npm run upload:audio` for the COM46 USB example. Unused audio stays out of firmware dependencies. See the [audio API and board wiring](docs/audio-guide.md).
+
 ## Native widgets demo
 
 Run `npm run sim:widgets` for the [Widgets demo](examples/widgets/README.md), a TSX

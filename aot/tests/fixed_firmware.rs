@@ -143,10 +143,10 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     );
     let checked = fs::read_to_string(fixture.directory.join("checked.rs")).unwrap();
     assert!(checked.contains("Package::from_reader("));
-    assert!(!checked.contains("from_fixed_aot_bytes"));
+    assert!(!checked.contains("from_fixed_aot_execution"));
     let fixed = fs::read_to_string(fixture.directory.join("fixed.rs")).unwrap();
     assert!(fixed.contains(&format!(
-        "from_fixed_aot_bytes_with_registries(bytes, {}usize, {}u32, &[], &[])",
+        "from_fixed_aot_execution_with_registries(bytes, {}usize, {}u32, &FIXED_EXECUTION, &[], &[])",
         bytes.len(),
         crc32(&bytes)
     )));
@@ -239,4 +239,88 @@ fn fixed_text_emitter_keeps_registry_arguments_and_checks_ir_and_length() {
         crc32(&bytes)
     )
     .is_err());
+}
+
+#[test]
+fn fixed_registration_emits_sparse_innermost_exception_ranges() {
+    use uvm_runtime::aot::{self, Handler, Instruction};
+    let mut function = Package::from_bytes(&package(None))
+        .unwrap()
+        .aot_ir()
+        .functions
+        .remove(0);
+    function.registers = 3;
+    function.code = vec![
+        Instruction {
+            opcode: 16,
+            a: 0,
+            b: 0,
+            c: 0
+        };
+        20
+    ];
+    function.handlers = vec![
+        Handler {
+            start: 2,
+            end: 10,
+            catch_pc: 12,
+            register: 0,
+        },
+        Handler {
+            start: 4,
+            end: 7,
+            catch_pc: 9,
+            register: 1,
+        },
+        Handler {
+            start: 14,
+            end: 18,
+            catch_pc: 19,
+            register: 2,
+        },
+    ];
+    function.handler_at = (0..20)
+        .map(|pc| match pc {
+            4..=6 => Some(1),
+            2..=9 => Some(0),
+            14..=17 => Some(2),
+            _ => None,
+        })
+        .collect();
+    let program = Program::lower(aot::Program {
+        abi_version: aot::ABI_VERSION,
+        fingerprint: 123,
+        constants: vec![aot::Constant::Null],
+        functions: vec![function],
+    })
+    .unwrap();
+    let text = emit_fixed_registration_with_registries(
+        &program,
+        std::path::Path::new("fixture.uvm"),
+        None,
+        None,
+        1000,
+        1234,
+    )
+    .unwrap();
+    for segment in [
+        "start: 2, end: 4, handler: 0",
+        "start: 4, end: 7, handler: 1",
+        "start: 7, end: 10, handler: 0",
+        "start: 14, end: 18, handler: 2",
+    ] {
+        assert!(text.contains(segment), "missing {segment}");
+    }
+    assert_eq!(text.matches("FixedCatch {").count(), 4);
+    let empty = Program::from_package(&Package::from_bytes(&package(None)).unwrap()).unwrap();
+    let text = emit_fixed_registration_with_registries(
+        &empty,
+        std::path::Path::new("empty.uvm"),
+        None,
+        None,
+        1000,
+        1234,
+    )
+    .unwrap();
+    assert_eq!(text.matches("FixedCatch {").count(), 0);
 }

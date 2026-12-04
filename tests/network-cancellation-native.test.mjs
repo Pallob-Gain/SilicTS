@@ -29,6 +29,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_network_request.h"
+#include "uvm_native_transport.h"
 #define RESOURCES 4
 #define HTTP_SERVER 3
 #define RESOURCE_HTTP_REQUEST 4
@@ -44,9 +45,8 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #define portENTER_CRITICAL(value) ((void)0)
 #define portEXIT_CRITICAL(value) ((void)0)
 struct timeval { long tv_sec,tv_usec; };
-typedef struct { double valuedouble; } cJSON;
 typedef int httpd_req_t;
-typedef struct { uint64_t token,created; const char *operation; cJSON *args; unsigned char *input,*output; size_t input_len; int phase,state; int64_t deadline; double number; bool failed,done; } job_t;
+typedef struct { uint64_t token,created; const char *operation; uvm_native_arguments *args; unsigned char *input,*output; size_t input_len; int phase,state; int64_t deadline; double number; bool failed,done; } job_t;
 typedef struct { int kind; uint64_t id,parent,ws_writer; uvm_http_owner owner; } resource_t;
 static resource_t resources[RESOURCES];
 static unsigned workers_active,workers_blocked,interrupts,releases,writes,freed_buffers;
@@ -56,10 +56,7 @@ static const unsigned char *retry_buffer;
 static size_t retry_length;
 static void tracked_free(void *bytes){if(bytes&&bytes==tracked_buffer){freed_buffers++;tracked_buffer=NULL;}free(bytes);}
 #define free tracked_free
-static const cJSON *arg(job_t *job,int index){(void)index;return job->args;}
-static const cJSON *cJSON_GetObjectItemCaseSensitive(const cJSON *value,const char *name){assert(!strcmp(name,"id"));return value;}
-static bool cJSON_IsNumber(const cJSON *value){return value!=NULL;}
-static void cJSON_Delete(cJSON *value){(void)value;}
+static const uvm_native_argument *arg(job_t *job,int index){return uvm_native_arg(job->args,index);}
 static resource_t *by_id(uint64_t id){for(unsigned i=0;i<RESOURCES;i++)if(resources[i].kind&&resources[i].id==id)return &resources[i];return NULL;}
 static void interrupt_request(void *request){assert(request);interrupts++;}
 static void complete_request(void *request){assert(request);}
@@ -103,12 +100,16 @@ static void io_operation(job_t *j,resource_t *r,const char *op){
     bool reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
 ` + io + String.raw`
 }
-static job_t make_job(uint64_t token,const char *operation,cJSON *id){
-    tracked_buffer=malloc(3);assert(tracked_buffer);memcpy(tracked_buffer,"abc",3);
-    return (job_t){.token=token,.operation=operation,.args=id,.input=tracked_buffer,.input_len=3};
+static job_t make_job(uint64_t token,const char *operation,const uvm_native_handle *id){
+    uvm_native_argument values[2]={{0},{.tag=UVM_NATIVE_BUFFER,.length=3,.value.bytes=(const uint8_t *)"abc"}};
+    if(id){values[0].tag=UVM_NATIVE_HANDLE;values[0].value.handle=*id;}
+    job_t job={.token=token,.operation=operation};
+    job.args=uvm_native_copy_arguments(values,2,16384,16384,malloc,&job.input,&job.input_len);
+    assert(job.args);tracked_buffer=(unsigned char *)job.args;
+    return job;
 }
 int main(void){
-    int session; cJSON id={.valuedouble=1};
+    int session; uvm_native_handle id={.id=1,.kind=WS_SOCKET,.generation=1};
     resources[0]=(resource_t){.kind=WS_SOCKET,.id=1,.owner={.request=&session}};
     job_t write=make_job(10,"silicts.ws.write",&id);
     io_operation(&write,&resources[0],"write");
@@ -134,7 +135,7 @@ int main(void){
     assert(!listen.token&&freed_buffers==2&&!resources[0].kind&&!resources[1].kind);
     // A cancelled TLS close must release the session, not leave tls_closing
     // blocking all later I/O on an otherwise owned live handle.
-    resources[0]=(resource_t){.kind=TLS_SOCKET,.id=4};id.valuedouble=4;
+    resources[0]=(resource_t){.kind=TLS_SOCKET,.id=4};id.id=4;id.kind=TLS_SOCKET;
     job_t closing=make_job(12,"silicts.tls.close",&id);cancel_poll(&closing);
     assert(!closing.token&&freed_buffers==3&&!resources[0].kind);
     assert(releases==4&&!workers_blocked);

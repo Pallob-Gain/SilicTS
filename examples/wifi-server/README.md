@@ -1,12 +1,12 @@
-﻿# ESP32-S3 Wi-Fi web server
+# ESP32-S3 Wi-Fi web server
 
-This example renders the initial HTML on the ESP32, then uses a small browser script to read status through WebSocket messages and set GPIO through a JSON API without reloading the page. Status uses HTTP when the WebSocket is disconnected. `app.jsx` compiles through `.uvm` and LLVM AOT along with the server and SDK modules. `public/dashboard.js` runs in the browser and updates the existing DOM; it requires no framework. Without JavaScript, the ordinary GPIO form still works through a POST and redirect.
+This example renders the initial HTML on the ESP32, then uses a small browser script to receive pushed WebSocket status and send acknowledged GPIO commands without reloading the page. Status uses HTTP when the WebSocket is disconnected. `app.jsx` compiles through `.uvm` and LLVM AOT along with the server and SDK modules. `public/dashboard.js` runs in the browser and updates the existing DOM; it requires no framework. Without JavaScript, the ordinary GPIO form still works through a POST and redirect.
 
 | File | Purpose |
 | --- | --- |
 | [main.ts](main.ts) | Wi-Fi startup, GPIO setup, and server startup |
 | [routes.ts](routes.ts) | Middleware, request handlers, and current device data |
-| [live.ts](live.ts) | WebSocket status requests with Origin/Host checks and connection cleanup |
+| [live.ts](live.ts) | Serialized WebSocket pushes/acknowledgements with Origin/Host checks and connection cleanup |
 | [app.jsx](app.jsx) | HTML document and dashboard layout |
 | [components/metric.jsx](components/metric.jsx) | Reusable HTML component |
 | [config.example.ts](config.example.ts) | Template for ignored local `config.ts` AP/station settings |
@@ -21,7 +21,7 @@ From the repository root, install dependencies/toolchains as described in the [m
 npm run sim:wifi-server
 ```
 
-Open **http://127.0.0.1:8080/**. Desktop Wi-Fi is explicitly simulated; HTTP and WebSockets use real host sockets. The LED is a simulated GPIO output. Clicking its button sends an explicit desired state to `/api/led`, then updates the lamp and button after the device confirms it. Status refreshes send `status` over `/ws` when connected, or use `/api/status` while disconnected; neither action downloads the whole page again. Turn JavaScript off to try the original form-and-redirect fallback. Ctrl+C stops the host.
+Open **http://127.0.0.1:8080/**. Desktop Wi-Fi is explicitly simulated; HTTP and WebSockets use real host sockets. The LED is a simulated GPIO output. Clicking its button sends an explicit desired state and command ID over `/ws`, then updates the lamp and button after the matching acknowledgement. A disconnected channel uses `/api/led` instead. Initial and periodic status arrive over WebSocket; manual refresh sends `status`, or uses `/api/status` while disconnected. None of these actions downloads the whole page again. Turn JavaScript off to try the original form-and-redirect fallback. Ctrl+C stops the host.
 
 The script builds for `desktop`, packages the public files externally, and runs the Rust headless host. The headless protocol prints application console output in its snapshots. A port-in-use error means another process already owns 8080; stop that process or change the desktop port in `main.ts`.
 
@@ -33,7 +33,7 @@ Create `config.ts` from the template if it does not exist, then edit its `settin
 if (!(Test-Path examples/wifi-server/config.ts)) { Copy-Item examples/wifi-server/config.example.ts examples/wifi-server/config.ts }
 ```
 
-The template selects `mode: 'station'` with placeholder router credentials. Replace them with your router's SSID/password. `config.ts` is ignored by Git; compiled credentials are still present in firmware. Station startup waits up to 15 seconds and prints the address assigned by the router. For a hotspot instead, select `mode: 'ap'` and choose its SSID/password; join that network and open the printed address, normally `http://192.168.4.1/`. The example serves port 80 on the device.
+The template selects `mode: 'station'` with placeholder router credentials. Replace them with your router's SSID/password. `config.ts` is ignored by Git; compiled credentials are still present in firmware. Station startup waits up to 15 seconds, retrying failed association attempts with a short capped backoff inside that limit, and prints the address assigned by the router. For a hotspot instead, select `mode: 'ap'` and choose its SSID/password; join that network and open the printed address, normally `http://192.168.4.1/`. The example serves port 80 on the device.
 
 The checked-in `config.d.ts` supplies editor types when local settings are absent;
 it contains no executable defaults. Builds still need `config.ts`. Automated
@@ -77,9 +77,11 @@ Use `--assets embedded` for a single package containing the same original bytes.
 
 The initial page includes `<script src="/dashboard.js" defer></script>`. The script starts with the GPIO state already rendered in HTML, then keeps a small browser state object and updates text, CSS classes, and accessibility attributes. There is no React runtime, component hydration, or second rendering engine on the ESP32.
 
-Only one status or GPIO request runs at a time. During a request, the LED control is disabled; its confirmed value remains visible until a valid response arrives. Status polls wait five seconds after the previous request finishes, pause while the page is hidden, and back off to at most 60 seconds after failures. Each request has a 15-second browser timeout. A failed LED command is **not automatically retried**: the next request reads status to reconcile a response that may have been lost. The refresh link also requests current status when JavaScript is active.
+Only one browser status or GPIO command runs at a time. During a command, the LED control is disabled; a pushed status can update the confirmed state, but only the matching command acknowledgement finishes that command. A lost acknowledgement is **not automatically replayed**. HTTP fallback polls wait five seconds after the previous request finishes, pause while hidden, and back off to at most 60 seconds after failures. Each browser request has a 15-second timeout.
 
-The browser opens `/ws` and reuses it for status requests once connected. The route checks the browser Origin against the request Host and accepts only the text message `status`, with a 256-byte message limit. It returns the same JSON fields as `/api/status`. There is no unsolicited push stream: the browser still controls the polling cadence. An unopened or disconnected channel uses HTTP; a failed in-flight status request is reported, then a later poll reconnects or uses HTTP. Hidden pages and page teardown close the channel. GPIO writes always use the idempotent HTTP endpoint below.
+The browser opens `/ws`. The route checks Origin against Host, sends an initial `{type: "status", ...}` snapshot, and schedules another five seconds after each periodic send completes. A text `status` request also returns a snapshot. LED commands use `{type: "led", id, led}` with a positive safe-integer ID and Boolean desired state; the reply is `{type: "ack", id, ...}` with the current status. Commands are limited to 256 bytes and reject unknown fields, malformed JSON and invalid values without changing GPIO.
+
+The server serializes periodic snapshots and command acknowledgements, awaiting each command response before reading the next command. A self-scheduled push cannot pile up during a slow send; each send has a five-second deadline. Disconnect cleanup clears the push timer and releases the transport. The browser closes a channel that has not supplied a valid snapshot for 15 seconds, then reconnects with HTTP fallback. Hidden pages and page teardown close the channel. HTTP GPIO writes remain available through the idempotent endpoint below.
 
 ```js
 // Browser request: setting the same value twice does not toggle it twice.
@@ -99,7 +101,7 @@ The command must contain exactly one Boolean `led` property, use `application/js
 | GET `/` | Render current GPIO state, uptime, network address, request count |
 | POST `/led` | Accept `action=toggle` URL-encoded form, change output, redirect |
 | GET `/api/status` | Return current state as JSON |
-| GET `/ws` with WebSocket upgrade | Origin/Host-checked status channel: send `status`, receive JSON |
+| GET `/ws` with WebSocket upgrade | Origin/Host-checked pushed status, manual `status`, and acknowledged LED commands |
 | POST `/api/led` | Validate `{"led":boolean}`, set GPIO, return confirmed state without redirect |
 | GET `/styles.css`, `/mark.svg`, `/dashboard.js` | Stream packaged original bytes |
 | HEAD for a GET route | Send response headers without body bytes |
@@ -123,3 +125,11 @@ npm run bench:web -- --url http://DEVICE_IP/ --samples 5 --output out/web-timing
 ```
 
 The report separates API, initial SSR document and static-file timings. The [SSR producer benchmark](../../docs/ssr-guide.md#measuring-the-producer) excludes network and flash costs; desktop producer timings are not device latency measurements.
+
+## Socket diagnostics
+
+Expected short WebSocket receive waits (`EAGAIN` / errno 11) are retried quietly by the ESP32 plaintext adapter. They mean no bytes are available yet. A local shutdown also suppresses the resulting `ENOTCONN` cleanup warning; the same error on a live connection remains visible. Actual transport failures still produce diagnostics: errno 104 (`ECONNRESET`) means the peer reset the connection. A refresh, browser teardown or lost connection can disconnect a peer; repeated failures while the page remains open should be investigated rather than hidden by lowering the global log level. A pending WebSocket writer gets the next turn after an active receive finishes, so idle reads cannot starve status pushes or acknowledgements. HTTPS retains its own TLS receive callback and retry semantics.
+
+## Wi-Fi association timeouts
+
+`Association refused temporarily` means the router deferred association. ESP-IDF handles its advertised comeback delay; if that attempt then fails, SilicTS retries within the original startup deadline. This happens before the HTTP/WebSocket server starts. The password-length/authmode warning is informational and does not establish a bad password. If retries still time out, inspect the reported disconnect reason and router logs; the ESP32 cannot force a router to accept it. The example keeps its 15-second limit; `wifi.connect({ ..., timeoutMs: 30000 })` allows a longer startup window if your network requires it (maximum 60000 ms).

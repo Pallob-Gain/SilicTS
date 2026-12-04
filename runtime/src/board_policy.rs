@@ -61,6 +61,8 @@ pub struct DriverPolicy {
 }
 #[derive(Clone, Debug)]
 pub struct BoardPolicy {
+    pub version: u8,
+    pub i2s_ports: Vec<u8>,
     pub sha256: String,
     pub pins: Vec<PinPolicy>,
     pub spi_ports: Vec<u8>,
@@ -128,7 +130,8 @@ fn unique<T: PartialEq>(values: &[T]) -> bool {
 impl BoardPolicy {
     pub(crate) fn read(reader: &mut Reader<'_>, strings: &mut usize) -> Result<Self> {
         let start = reader.position;
-        if reader.u8()? != 1 {
+        let version = reader.u8()?;
+        if !matches!(version, 1 | 2) {
             return Err("unsupported board policy version".into());
         }
         let sha256 = short_text(reader, strings, 64)?;
@@ -169,7 +172,7 @@ impl BoardPolicy {
         let mcpwm_groups = reader.u8()?;
         let rmt_tx_channels = reader.u8()?;
         let count = reader.u8()? as usize;
-        if count > 2 {
+        if count > if version == 2 { 3 } else { 2 } {
             return Err("too many selected driver policies".into());
         }
         let mut drivers = Vec::new();
@@ -209,10 +212,17 @@ impl BoardPolicy {
                 max_frequency_hz: reader.u32()?,
             });
         }
+        let i2s_ports = if version >= 2 {
+            bytes(reader, 16)?
+        } else {
+            Vec::new()
+        };
         if reader.position - start > MAX_POLICY_BYTES {
             return Err("board policy exceeds 64 KiB".into());
         }
         Ok(Self {
+            version,
+            i2s_ports,
             sha256,
             pins,
             spi_ports,
@@ -254,6 +264,9 @@ impl BoardPolicy {
             "esp32s3" => false,
             _ => return Err("unsupported native platform for board policy".into()),
         };
+        if !matches!(self.version, 1 | 2) || (self.version == 1 && !self.i2s_ports.is_empty()) {
+            return Err("unsupported board policy version or I2S controller set".into());
+        }
         if !identifier(&hardware.target, 128)
             || !identifier(&hardware.revision, 32)
             || !digest(&self.sha256)
@@ -286,6 +299,9 @@ impl BoardPolicy {
         if !ports(&self.spi_ports, &[2, 3])
             || !ports(&self.i2c_ports, &[0, 1])
             || !ports(&self.uart_ports, &[0, 1, 2])
+            || self.i2s_ports.len() > 16
+            || self.i2s_ports.iter().any(|port| *port > 15)
+            || !unique(&self.i2s_ports)
         {
             return Err("board policy exceeds platform controller capabilities".into());
         }
@@ -331,12 +347,12 @@ impl BoardPolicy {
             self.pin(console.rx, UART | INPUT)?;
         }
         let mut kinds = BTreeSet::new();
-        if self.drivers.len() > 2 {
+        if self.drivers.len() > if self.version == 2 { 3 } else { 2 } {
             return Err("too many selected drivers".into());
         }
         for driver in &self.drivers {
-            if driver.kind > 1
-                || driver.transport > 3
+            if driver.kind > if self.version == 2 { 2 } else { 1 }
+                || driver.transport > if self.version == 2 { 4 } else { 3 }
                 || !kinds.insert(driver.kind)
                 || !identifier(&driver.id, 128)
                 || !identifier(&driver.version, 32)
@@ -344,8 +360,9 @@ impl BoardPolicy {
             {
                 return Err("invalid selected driver policy".into());
             }
-            if (driver.kind == 0 && driver.transport == 3)
-                || (driver.kind == 1 && driver.transport == 1)
+            if (driver.kind == 0 && !matches!(driver.transport, 0 | 1 | 2))
+                || (driver.kind == 1 && !matches!(driver.transport, 0 | 2 | 3))
+                || (driver.kind == 2 && (driver.transport != 4 || driver.geometry.is_some()))
                 || (driver.transport == 0 && !desktop)
             {
                 return Err("unsupported driver transport for platform".into());
@@ -371,13 +388,13 @@ impl BoardPolicy {
                 }
             }
             if let Some(address) = driver.address {
-                if driver.transport != 2 || !(0x08..=0x77).contains(&address) {
+                if !matches!(driver.transport, 2 | 4) || !(0x08..=0x77).contains(&address) {
                     return Err("invalid selected driver address".into());
                 }
             }
             let ceiling = match driver.transport {
                 1 => 80_000_000,
-                2 => 1_000_000,
+                2 | 4 => 1_000_000,
                 _ => 0,
             };
             if driver.max_frequency_hz > ceiling || (ceiling > 0 && driver.max_frequency_hz == 0) {
@@ -494,6 +511,7 @@ impl BoardPolicy {
         }
         if hardware.display.is_some() != self.driver(0).is_some()
             || hardware.touch.is_some() != self.driver(1).is_some()
+            || hardware.audio.is_some() != self.driver(2).is_some()
         {
             return Err("selected driver policy does not match application resources".into());
         }
@@ -605,6 +623,75 @@ impl BoardPolicy {
                 _ => return Err("touch driver and connection are incompatible".into()),
             }
         }
+        if let Some(audio) = &hardware.audio {
+            let driver = self
+                .driver(2)
+                .ok_or("audio requires selected driver policy")?;
+            if self.version < 2
+                || audio.driver != driver.id
+                || driver.transport != 4
+                || !self.i2s_ports.contains(&audio.i2s_port)
+                || !self.i2c_ports.contains(&audio.control_port)
+                || !(0x08..=0x77).contains(&audio.address)
+                || driver
+                    .address
+                    .is_some_and(|address| address != audio.address)
+                || audio.control_hz == 0
+                || audio.control_hz > driver.max_frequency_hz
+                || audio.amplifier_active_level > 1
+                || (audio.amplifier_pin.is_none() && audio.amplifier_active_level != 0)
+                || audio.speaker_channels > 1
+                || audio.mic_channels > 1
+                || (audio.speaker_channels == 0 && audio.mic_channels == 0)
+                || audio.data_out.is_some() != (audio.speaker_channels != 0)
+                || audio.data_in.is_some() != (audio.mic_channels != 0)
+                || (audio.amplifier_pin.is_some() && audio.speaker_channels == 0)
+            {
+                return Err(
+                    "invalid audio driver, controller, format, or control configuration".into(),
+                );
+            }
+            if let Some((index, bus)) = hardware
+                .buses
+                .iter()
+                .enumerate()
+                .find(|(_, bus)| bus.kind == 1 && bus.port == audio.control_port)
+            {
+                if (bus.pin_a, bus.pin_b) != (audio.sda, audio.scl) {
+                    return Err("audio and I2C controller wiring do not match".into());
+                }
+                let display_conflict = hardware.display.as_ref().is_some_and(|d| matches!(
+                    d.connection, Connection::I2c { bus, address, .. } if bus == index && address == audio.address));
+                let touch_conflict = hardware.touch.as_ref().is_some_and(|t| matches!(
+                    t.connection, TouchConnection::I2c { bus, address, .. } if bus == index && address == audio.address));
+                if display_conflict || touch_conflict {
+                    return Err("audio I2C address is assigned to another resource".into());
+                }
+            } else {
+                if !ports.insert((1, audio.control_port)) {
+                    return Err("duplicate audio control bus".into());
+                }
+                claim(audio.sda, I2C | OUTPUT)?;
+                claim(audio.scl, I2C | OUTPUT)?;
+            }
+            if !ports.insert((3, audio.i2s_port)) {
+                return Err("duplicate I2S controller".into());
+            }
+            if let Some(pin) = audio.mclk {
+                claim(pin, OUTPUT)?;
+            }
+            claim(audio.bclk, OUTPUT)?;
+            claim(audio.ws, OUTPUT)?;
+            if let Some(pin) = audio.data_out {
+                claim(pin, OUTPUT)?;
+            }
+            if let Some(pin) = audio.data_in {
+                claim(pin, INPUT)?;
+            }
+            if let Some(pin) = audio.amplifier_pin {
+                claim(pin, OUTPUT)?;
+            }
+        }
         for drive in &hardware.drives {
             if let Some(connection) = &drive.connection {
                 if connection.kind == "spi" {
@@ -630,7 +717,7 @@ impl BoardPolicy {
     }
     #[cfg(not(target_os = "espidf"))]
     pub(crate) fn json(&self, out: &mut String) {
-        out.push_str("{\"version\":1,\"sha256\":");
+        let _ = write!(out, "{{\"version\":{},\"sha256\":", self.version);
         json_string(out, &self.sha256);
         out.push_str(",\"pins\":[");
         for (i, p) in self.pins.iter().enumerate() {
@@ -700,8 +787,8 @@ impl BoardPolicy {
             let _ = write!(
                 out,
                 ",\"kind\":\"{}\",\"transport\":\"{}\",\"geometry\":",
-                if d.kind == 0 { "display" } else { "touch" },
-                ["virtual", "spi", "i2c", "none"][d.transport as usize]
+                ["display", "touch", "audio"][d.kind as usize],
+                ["virtual", "spi", "i2c", "none", "i2s"][d.transport as usize]
             );
             if let Some(g) = &d.geometry {
                 let _ = write!(
@@ -738,7 +825,11 @@ impl BoardPolicy {
             }
             let _ = write!(out, ",\"maxFrequencyHz\":{}}}", d.max_frequency_hz);
         }
-        out.push_str("]}");
+        out.push(']');
+        if self.version >= 2 {
+            vector(out, "i2sPorts", &self.i2s_ports);
+        }
+        out.push('}');
     }
 }
 impl DriverPolicy {
@@ -783,6 +874,8 @@ mod tests {
 
     fn policy() -> BoardPolicy {
         BoardPolicy {
+            version: 1,
+            i2s_ports: vec![],
             sha256: "a".repeat(64),
             pins: (0..=21)
                 .chain(26..=48)
@@ -831,6 +924,7 @@ mod tests {
             peripherals: vec![],
             interrupts: vec![],
             drives: vec![],
+            audio: None,
             board_policy: Some(policy()),
         }
     }
@@ -1147,7 +1241,7 @@ mod tests {
         oversized[1..5].copy_from_slice(&65536u32.to_le_bytes());
         assert!(read(&oversized).unwrap_err().contains("length"));
         let mut unknown = bytes.clone();
-        unknown[0] = 2;
+        unknown[0] = 3;
         assert!(read(&unknown).unwrap_err().contains("version"));
         let mut count = bytes.clone();
         *count.last_mut().unwrap() = 3;
@@ -1224,6 +1318,110 @@ mod tests {
         assert!(read(&bytes).unwrap_err().contains("geometry sizes"));
     }
 
+    fn with_audio(mut hardware: Hardware) -> Hardware {
+        let policy = hardware.board_policy.as_mut().unwrap();
+        policy.version = 2;
+        policy.i2s_ports = vec![0, 1];
+        policy.drivers.push(DriverPolicy {
+            id: "external-maker/audio".into(),
+            version: "1.0.0".into(),
+            sha256: "d".repeat(64),
+            kind: 2,
+            transport: 4,
+            geometry: None,
+            address: Some(0x18),
+            max_frequency_hz: 400_000,
+        });
+        hardware.audio = Some(crate::audio::test_config());
+        hardware
+    }
+    #[test]
+    fn audio_policy_shares_the_control_bus_but_rejects_address_and_pin_collisions() {
+        let audio_only = with_audio(hardware());
+        audio_only.validate(0, 0).unwrap();
+        let mut h = with_audio(screen());
+        h.validate(1, 0).unwrap();
+        h.audio.as_mut().unwrap().sda = 14;
+        assert!(h.validate(1, 0).unwrap_err().contains("wiring"));
+        let mut h = with_audio(screen());
+        h.audio.as_mut().unwrap().address = 0x38;
+        h.board_policy.as_mut().unwrap().drivers[2].address = Some(0x38);
+        assert!(h.validate(1, 0).unwrap_err().contains("address"));
+        let mut h = with_audio(screen());
+        h.audio.as_mut().unwrap().bclk = 16;
+        assert!(h.validate(1, 0).unwrap_err().contains("multiple resources"));
+        let mut h = with_audio(hardware());
+        h.gpios.push(Gpio {
+            pin: 7,
+            direction: 1,
+            initial: false,
+            pull: 0,
+        });
+        assert!(h.validate(0, 0).unwrap_err().contains("multiple resources"));
+    }
+    #[test]
+    fn audio_policy_checks_controller_limits_formats_and_selected_driver_metadata() {
+        for corrupt in 0..10 {
+            let mut h = with_audio(hardware());
+            match corrupt {
+                0 => h.audio.as_mut().unwrap().i2s_port = 2,
+                1 => h.audio.as_mut().unwrap().control_hz = 400_001,
+                2 => h.audio.as_mut().unwrap().data_in = None,
+                3 => h.audio.as_mut().unwrap().mic_channels = 2,
+                4 => h.audio.as_mut().unwrap().amplifier_active_level = 2,
+                5 => h.audio.as_mut().unwrap().driver = "forged".into(),
+                6 => h.board_policy.as_mut().unwrap().version = 1,
+                7 => h.board_policy.as_mut().unwrap().drivers[0].transport = 2,
+                8 => h.board_policy.as_mut().unwrap().drivers[0].address = Some(7),
+                _ => h.audio.as_mut().unwrap().data_in = Some(19),
+            }
+            assert!(
+                h.validate(0, 0).is_err(),
+                "accepted invalid audio case {corrupt}"
+            );
+        }
+        let mut variable_address = with_audio(hardware());
+        variable_address.board_policy.as_mut().unwrap().drivers[0].address = None;
+        variable_address.audio.as_mut().unwrap().address = 0x19;
+        variable_address.validate(0, 0).unwrap();
+        let mut h = with_audio(hardware());
+        h.audio = None;
+        assert!(h.validate(0, 0).unwrap_err().contains("selected driver"));
+        let mut out = String::new();
+        with_audio(hardware()).json_with_policy(&mut out, None, true);
+        assert!(out.contains("\"version\":2"));
+        assert!(out.contains("\"i2sPorts\":[0,1]"));
+        assert!(out.contains("\"kind\":\"audio\",\"transport\":\"i2s\""));
+    }
+    #[test]
+    fn binary_v2_policy_keeps_v1_encoding_and_appends_bounded_i2s_ports() {
+        let v1 = encoded_policy();
+        assert_eq!(read(&v1).unwrap().version, 1);
+        let mut v2 = v1;
+        v2[0] = 2;
+        v2.extend_from_slice(&[2, 0, 1]);
+        assert_eq!(read(&v2).unwrap().i2s_ports, vec![0, 1]);
+        for length in v2.len() - 3..v2.len() {
+            assert!(read(&v2[..length]).is_err());
+        }
+        let count = v2.len() - 3;
+        v2[count] = 17;
+        assert!(read(&v2).is_err());
+        let mut generic = encoded_policy();
+        generic[0] = 2;
+        generic.push(16);
+        generic.extend(0..16);
+        let decoded = read(&generic).unwrap();
+        assert_eq!(decoded.i2s_ports, (0..16).collect::<Vec<_>>());
+        let mut h = with_audio(hardware());
+        h.board_policy.as_mut().unwrap().i2s_ports = decoded.i2s_ports;
+        h.audio.as_mut().unwrap().i2s_port = 15;
+        // The package format is platform-neutral. The firmware builder and
+        // native driver enforce the selected platform's physical controllers.
+        h.validate(0, 0).unwrap();
+        h.board_policy.as_mut().unwrap().i2s_ports.push(16);
+        assert!(h.validate(0, 0).is_err());
+    }
     #[test]
     fn rendering_snapshots_omit_build_policy_but_inspection_includes_it() {
         let h = screen();

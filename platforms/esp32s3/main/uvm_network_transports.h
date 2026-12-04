@@ -215,8 +215,8 @@ static void ws_operation(job_t *j,const char *op) {
     bool upgrade=!strcmp(op,"upgrade"),reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
     resource_t *r=handle(j,upgrade?RESOURCE_HTTP_REQUEST:WS_SOCKET);if(!r)return;
     if(!strcmp(op,"close")){if(r->owner.busy){uvm_http_interrupt(&r->owner,interrupt_request);return;}release(r);void_result(j);return;}
-    if(r->owner.busy)return;
     if(upgrade) {
+        if(r->owner.busy)return;
         if(r->response_started||r->body_left){fail(j,"WebSocket upgrade requires an unused body-free request");return;}
         cJSON *metadata=cJSON_Parse(r->metadata);const cJSON *headers=cJSON_GetObjectItemCaseSensitive(metadata,"headers"),*method=cJSON_GetObjectItemCaseSensitive(metadata,"method");
         char wire[512];int count=uvm_ws_handshake(cJSON_IsString(method)?method->valuestring:"",r->http11,headers,r->body_left,text_arg(j,1),wire,sizeof(wire));
@@ -229,9 +229,14 @@ static void ws_operation(job_t *j,const char *op) {
     if(!reading&&!writing){fail(j,"Unknown WebSocket operation");return;}
     if(j->phase==0){deadline(j,2,0);if(j->phase==-1)return;j->phase=1;}
     if(expired(j)){if(writing)release_request(r,true);fail(j,"WebSocket I/O timed out");return;}
-    /* HTTPS forwards the mbedTLS WANT_READ/WRITE contract unchanged. Retrying
-     * a pending write must use the same owned job buffer and length. */
+    /* Reserve a pending writer before checking the current I/O owner. An idle
+     * read holds that owner for up to 50 ms; repeatedly reacquiring it could
+     * otherwise starve a server push until its deadline. The existing reader
+     * may finish, but its next poll yields to the reserved writer.
+     * HTTPS retains one owner and the same write buffer on WANT_READ/WRITE. */
     if(writing){if(r->ws_writer&&r->ws_writer!=j->token)return;r->ws_writer=j->token;}
+    else if(r->ws_writer)return;
+    if(r->owner.busy)return;
     double limit=reading?number_arg(j,1):0;
     if(reading&&!integer(limit,1,CHUNK)){fail(j,"WebSocket read size must be 1..4096");return;}
     uint8_t *bytes=reading?payload_allocate((size_t)limit):NULL;if(reading&&!bytes){fail(j,"WebSocket read allocation failed");return;}

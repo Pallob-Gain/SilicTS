@@ -2,11 +2,11 @@
 //! Versioned, opaque ABI shared by the LLVM backend and the portable runtime.
 //!
 //! Compiled code is trusted executable code, not a sandbox boundary. The package
-//! verifier still runs before native attachment. Fixed MCU builds may perform
-//! general static hardware validation on the host for the same immutable bytes
-//! loaded through Package's unsafe fixed-AOT entry point; length/whole-file CRC
-//! guard accidental changes, not authenticity. Bytecode, native ABI/identity and
-//! live-operation checks remain enabled. Safe loaders retain full validation.
+//! verifier runs on the trusted build host before fixed native generation. The
+//! unsafe fixed-execution loader may borrow code and precomputed exception tables
+//! for that exact immutable snapshot. Length/whole-file CRC guard accidental
+//! changes, not authenticity; native ABI/identity and live-operation checks remain
+//! enabled. Safe loaders retain full on-device validation.
 //! Neither Rust value layouts nor pointers to application-managed objects cross
 //! this interface.
 
@@ -64,7 +64,7 @@ pub struct Instruction {
     pub c: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Handler {
     pub start: usize,
     pub end: usize,
@@ -85,6 +85,99 @@ pub struct Function {
     pub code: Vec<Instruction>,
     pub handlers: Vec<Handler>,
     pub handler_at: Vec<Option<usize>>,
+}
+
+/// Format of trusted build-time execution metadata, independent of the AOT ABI.
+pub const FIXED_EXECUTION_VERSION: u32 = 1;
+
+/// A nonoverlapping range whose innermost exception handler is known at build
+/// time. Empty/unprotected ranges have no entry; handler-free functions use no
+/// exception table at all. These records stay in flash, shared by every worker.
+#[derive(Clone, Copy, Debug)]
+pub struct FixedCatch {
+    pub start: u32,
+    pub end: u32,
+    pub handler: u16,
+}
+
+#[derive(Debug)]
+pub struct FixedFunction {
+    pub instructions: u32,
+    pub handlers: &'static [Handler],
+    pub catches: &'static [FixedCatch],
+}
+
+/// This descriptor is trusted only through Package's unsafe fixed-execution
+/// loader. A descriptor or fingerprint alone never establishes bytecode safety.
+#[derive(Debug)]
+pub struct FixedExecution {
+    pub version: u32,
+    pub abi_version: u32,
+    pub fingerprint: u64,
+    pub functions: &'static [FixedFunction],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Identity {
+    // The checked loader owns this reference, so fixed-only firmware does not
+    // retain the general executable fingerprint scanner through native attach.
+    Checked(fn(&Package) -> u64),
+    Fixed(u64),
+}
+
+impl Identity {
+    pub(crate) fn get(self, package: &Package) -> u64 {
+        match self {
+            Self::Checked(calculate) => calculate(package),
+            Self::Fixed(value) => value,
+        }
+    }
+}
+
+impl FixedFunction {
+    pub(crate) fn validate(&self, instructions: usize, registers: usize) -> Result<(), String> {
+        if self.instructions as usize != instructions
+            || self.handlers.len() > 4096
+            || self.catches.len() > self.handlers.len().saturating_mul(2)
+        {
+            return Err("fixed AOT function metadata mismatch".into());
+        }
+        for handler in self.handlers {
+            if handler.start >= handler.end
+                || handler.end > instructions
+                || handler.catch_pc >= instructions
+                || handler.register >= registers
+                || (handler.start..handler.end).contains(&handler.catch_pc)
+            {
+                return Err("invalid fixed AOT exception handler".into());
+            }
+        }
+        let mut previous_end = 0;
+        for segment in self.catches {
+            let handler = self
+                .handlers
+                .get(segment.handler as usize)
+                .ok_or("invalid fixed AOT exception index")?;
+            if segment.start < previous_end
+                || segment.start >= segment.end
+                || segment.end as usize > instructions
+                || (segment.start as usize) < handler.start
+                || segment.end as usize > handler.end
+            {
+                return Err("invalid fixed AOT exception segment".into());
+            }
+            previous_end = segment.end;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handler_at(&self, pc: usize) -> Option<usize> {
+        let index = self
+            .catches
+            .partition_point(|segment| segment.start as usize <= pc);
+        let segment = self.catches.get(index.checked_sub(1)?)?;
+        (pc < segment.end as usize).then_some(segment.handler as usize)
+    }
 }
 
 /// An owned inspection snapshot. Editing it cannot change a verified package.
@@ -159,7 +252,7 @@ impl CompiledProgram {
     pub(crate) fn validate(&self, package: &Package) -> Result<(), String> {
         if self.functions.len() != package.functions.len()
             || self.scalar_kernels.len() != self.functions.len()
-            || self.fingerprint != fingerprint(package)
+            || self.fingerprint != package.identity.get(package)
         {
             return Err("native code does not match the verified package".into());
         }
@@ -177,13 +270,13 @@ impl CompiledProgram {
                 || !(1..=12).contains(&kernel.result)
                 || count == 0
                 || count > MAX_SCALAR_KERNEL_INSTRUCTIONS
-                || count > function.code.len()
-                || function.code[count - 1].opcode != 16
+                || count > function.instruction_count
+                || function.instruction(count - 1).opcode != 16
                 || function.is_async
                 || function.captures != 0
                 || function.receives_this
                 || function.rest_index.is_some()
-                || !function.handlers.is_empty()
+                || function.handler_count() != 0
             {
                 return Err("invalid native scalar kernel metadata".into());
             }
@@ -199,7 +292,7 @@ impl Package {
     pub fn aot_ir(&self) -> Program {
         Program {
             abi_version: ABI_VERSION,
-            fingerprint: fingerprint(self),
+            fingerprint: self.identity.get(self),
             constants: self
                 .constants
                 .iter()
@@ -228,27 +321,31 @@ impl Package {
                     modern_values: function.modern_values,
                     name: function.name.clone(),
                     registers: function.registers,
-                    code: function
-                        .code
-                        .iter()
-                        .map(|instruction| Instruction {
-                            opcode: instruction.opcode,
-                            a: instruction.a,
-                            b: instruction.b,
-                            c: instruction.c,
+                    code: (0..function.instruction_count)
+                        .map(|pc| {
+                            let instruction = function.instruction(pc);
+                            Instruction {
+                                opcode: instruction.opcode,
+                                a: instruction.a,
+                                b: instruction.b,
+                                c: instruction.c,
+                            }
                         })
                         .collect(),
-                    handlers: function
-                        .handlers
-                        .iter()
-                        .map(|handler| Handler {
-                            start: handler.start,
-                            end: handler.end,
-                            catch_pc: handler.catch_pc,
-                            register: handler.register,
+                    handlers: (0..function.handler_count())
+                        .map(|id| {
+                            let handler = function.handler(id);
+                            Handler {
+                                start: handler.start,
+                                end: handler.end,
+                                catch_pc: handler.catch_pc,
+                                register: handler.register,
+                            }
                         })
                         .collect(),
-                    handler_at: function.handler_at.clone(),
+                    handler_at: (0..function.instruction_count)
+                        .map(|pc| function.handler_index(pc))
+                        .collect(),
                 })
                 .collect(),
         }
@@ -257,7 +354,7 @@ impl Package {
 
 // Stable, architecture-independent identity of executable metadata and literal
 // values. This is an accidental-mismatch guard, not a cryptographic signature.
-fn fingerprint(package: &Package) -> u64 {
+pub(crate) fn fingerprint(package: &Package) -> u64 {
     struct Identity(u64);
     impl Identity {
         fn bytes(&mut self, bytes: &[u8]) {

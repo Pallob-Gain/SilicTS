@@ -8,6 +8,7 @@ fn main() {
         "UVM_FIRMWARE_MODE",
         "UVM_FIRMWARE_NETWORK",
         "UVM_FIRMWARE_FILESYSTEM",
+        "UVM_FIRMWARE_AUDIO",
         "UVM_FIRMWARE_TOUCH_DRIVER",
         "UVM_FIRMWARE_DISPLAY_DRIVER",
         "UVM_FIRMWARE_DISPLAY_SELECTOR",
@@ -27,6 +28,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(uvm_aot)");
     println!("cargo:rustc-check-cfg=cfg(uvm_network)");
     println!("cargo:rustc-check-cfg=cfg(uvm_filesystem)");
+    println!("cargo:rustc-check-cfg=cfg(uvm_audio)");
     println!("cargo:rustc-check-cfg=cfg(uvm_touch)");
     println!("cargo:rustc-check-cfg=cfg(uvm_touch_profile)");
     for key in ["UVM_FIRMWARE_DISPLAY_DRIVER", "UVM_FIRMWARE_TOUCH_DRIVER", "UVM_FIRMWARE_DISPLAY_SELECTOR"] {
@@ -41,6 +43,9 @@ fn main() {
         if env::var("UVM_FIRMWARE_TOUCH_PROFILE").as_deref() == Ok("1") {
             println!("cargo:rustc-cfg=uvm_touch_profile");
         }
+    }
+    if env::var("UVM_FIRMWARE_AUDIO").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=uvm_audio");
     }
     if env::var("UVM_FIRMWARE_FILESYSTEM").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=uvm_filesystem");

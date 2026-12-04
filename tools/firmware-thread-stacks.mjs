@@ -101,11 +101,23 @@ export function archiveStackFrames(input) {
 }
 
 function applicationFunctions(llvm, frames) {
-	const definitions = new Map([...llvm.matchAll(/^define\s+(?:internal\s+)?i32\s+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)\s*\{([\s\S]*?)^\}/gm)]
-		.map(match => [match[1], { id: Number(match[2]), body: match[3] }]));
+	// Source maps and strict floating-point lowering append !dbg/strictfp (and
+	// LLVM attribute groups) between the parameter list and opening brace. They
+	// do not change frame identity; omitting those definitions loses call edges.
+	const definitions = new Map();
+	for (const match of llvm.matchAll(/^define[ \t]+(?:internal[ \t]+)?i32[ \t]+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm)) {
+		if (definitions.has(match[1])) throw new Error(`Duplicate generated application function ${match[1]}`);
+		definitions.set(match[1], { id: Number(match[2]), body: match[3] });
+	}
+	// Fail closed if a future emitter uses a signature this bounded parser does
+	// not understand, rather than silently leaving it out of the stack graph.
+	for (const match of llvm.matchAll(/^define\b[^\n]*@(uvm_aot_fn_\d+(?:_[A-Za-z0-9_]+)?)\(/gm)) {
+		if (!definitions.has(match[1])) throw new Error(`Unsupported generated application definition ${match[1]}`);
+	}
 	const result = [];
-	for (const [name, { id }] of definitions) {
-		if (name !== `uvm_aot_fn_${id}`) continue;
+	const entries = [...definitions].filter(([name, { id }]) => name === `uvm_aot_fn_${id}`)
+		.sort(([, left], [, right]) => left.id - right.id);
+	for (const [name, { id }] of entries) {
 		if (id !== result.length || !frames.has(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
 		const calls = new Set(); let indirect = false;
 		const visit = (symbol, active = new Set()) => {

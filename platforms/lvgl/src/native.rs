@@ -106,6 +106,7 @@ unsafe extern "C" {
     fn uvm_lvgl_clear(ctx: *mut c_void);
     fn uvm_lvgl_clear_images(ctx: *mut c_void);
     fn uvm_lvgl_begin(ctx: *mut c_void, count: u32) -> i32;
+    fn uvm_lvgl_ensure_font(ctx: *mut c_void, size: i32, face: u32, fallback: u32) -> i32;
     fn uvm_lvgl_measure(
         ctx: *mut c_void,
         text: *const c_char,
@@ -349,6 +350,18 @@ impl Display {
         unsafe {
             uvm_lvgl_clear_images(self.handle.as_ptr());
         }
+    }
+    /// Preserve eager native font ownership/limits when intrinsic text dimensions
+    /// are not needed. This avoids a temporary C string and a discarded metric scan.
+    pub fn ensure_font(&self, size: f64, faces: (u32, u32)) -> Result<(), String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe {
+            uvm_lvgl_ensure_font(self.handle.as_ptr(), size.round() as i32, faces.0, faces.1)
+        } == 0
+        {
+            return Err("LVGL font budget exceeded (64 size/face/fallback combinations)".into());
+        }
+        Ok(())
     }
     pub fn measure(
         &self,

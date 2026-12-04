@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { startHost, fetchHttp } from './network-fixtures.mjs';
+import { clientFrame, peer, request, upgradePeer } from './websocket-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const example = join(root, 'examples', 'wifi-server');
@@ -27,6 +28,112 @@ async function fixture(mode) {
 		await writeFile(join(directory, asset.path), asset.data);
 	}
 	return { directory, input };
+}
+
+async function dashboardStatus(connection) {
+	const message = await connection.message();
+	assert.equal(message.opcode, 1, 'Dashboard updates must be text messages');
+	const status = JSON.parse(message.bytes.toString());
+	assert.ok(status.type === 'status' || status.type === 'ack');
+	assert.equal(typeof status.led, 'boolean');
+	assert.equal(typeof status.address, 'string');
+	assert.equal(status.simulated, true);
+	assert.ok(Number.isFinite(status.uptimeUs) && status.uptimeUs >= 0);
+	assert.ok(Number.isSafeInteger(status.requests) && status.requests >= 0);
+	if (status.type === 'ack') assert.ok(Number.isSafeInteger(status.id) && status.id > 0);
+	return status;
+}
+
+async function dashboardClose(connection, code = 1000, initiated = true) {
+	const close = Buffer.alloc(2); close.writeUInt16BE(code);
+	if (initiated) connection.socket.write(clientFrame(8, close));
+	for (let count = 0; count < 8; count++) {
+		const message = await connection.message();
+		if (message.opcode === 8) {
+			assert.equal(message.bytes.readUInt16BE(), code);
+			if (!initiated) connection.socket.write(clientFrame(8, message.bytes));
+			await connection.wait(() => connection.closed);
+			return;
+		}
+		assert.equal(message.opcode, 1, 'Only an already queued snapshot may precede close');
+	}
+	assert.fail('Dashboard did not finish its close handshake');
+}
+
+async function dashboardWebSocket(port) {
+	const options = { path: '/ws', protocol: '', origin: 'http://127.0.0.1:' + port };
+	const rejected = await peer(port);
+	try {
+		assert.ok((await rejected.handshake(request(port, { ...options, origin: 'http://other.test' }))).startsWith('HTTP/1.1 403 '));
+	} finally { rejected.destroy(); }
+	let connection = await upgradePeer(port, options);
+	try {
+		const initial = await dashboardStatus(connection);
+		assert.equal(initial.type, 'status', 'A newly opened browser gets a snapshot without sending a request');
+		assert.equal(initial.led, false);
+		const periodic = await dashboardStatus(connection);
+		assert.equal(periodic.type, 'status', 'A quiet socket gets a heartbeat before the browser stale deadline');
+		assert.ok(periodic.uptimeUs > initial.uptimeUs);
+		// One coalesced burst exposes lost commands, mismatched acknowledgements,
+		// interleaved frames, and accidentally toggling repeated absolute writes.
+		const commands = Array.from({ length: 12 }, (_, index) => ({ type: 'led', id: index + 1, led: index % 3 === 0 }));
+		connection.socket.write(Buffer.concat(commands.map(command => clientFrame(1, JSON.stringify(command)))));
+		for (const command of commands) {
+			let ack;
+			for (let count = 0; count < 8; count++) {
+				ack = await dashboardStatus(connection);
+				if (ack.type === 'ack') break;
+			}
+			assert.equal(ack.type, 'ack');
+			assert.equal(ack.id, command.id, 'Each button command must receive its own ordered acknowledgement');
+			assert.equal(ack.led, command.led);
+		}
+		connection.socket.write(clientFrame(1, 'status'));
+		assert.equal((await dashboardStatus(connection)).type, 'status');
+		assert.equal(JSON.parse((await fetchHttp(port, '/api/status')).body).led, false);
+		await dashboardClose(connection);
+	} finally { connection.destroy(); }
+
+	// These all request an invalid mutation. Every fresh channel must remain
+	// usable after the previous handler has released its read and heartbeat.
+	for (const invalid of ['{', 'null', '[]',
+		'{"type":"led","id":0,"led":true}', '{"type":"led","id":1.5,"led":true}',
+		'{"type":"led","id":9007199254740992,"led":true}',
+		'{"type":"led","id":1,"led":"true"}', '{"type":"led","id":1,"led":true,"extra":1}',
+		'{"type":"other","id":1,"led":true}',
+	]) {
+		connection = await upgradePeer(port, options);
+		try {
+			assert.equal((await dashboardStatus(connection)).type, 'status');
+			connection.socket.write(clientFrame(1, invalid));
+			await dashboardClose(connection, 1008, false);
+			assert.equal(JSON.parse((await fetchHttp(port, '/api/status')).body).led, false, invalid);
+		} finally { connection.destroy(); }
+	}
+	// Repeated abrupt tab departures must not exhaust server slots or leave
+	// recurring push tasks writing into the next connection's socket.
+	for (let cycle = 0; cycle < 6; cycle++) {
+		connection = await upgradePeer(port, options);
+		try {
+			assert.equal((await dashboardStatus(connection)).type, 'status');
+			connection.destroy();
+			await connection.wait(() => connection.closed);
+			assert.equal((await fetchHttp(port, '/api/status')).status, 200);
+		} finally { connection.destroy(); }
+	}
+	connection = await upgradePeer(port, options);
+	try {
+		assert.equal((await dashboardStatus(connection)).type, 'status');
+		connection.socket.write(clientFrame(1, JSON.stringify({ type: 'led', id: 100, led: true })));
+		let ack;
+		for (let count = 0; count < 8; count++) {
+			ack = await dashboardStatus(connection);
+			if (ack.type === 'ack') break;
+		}
+		assert.equal(ack.type, 'ack');
+		assert.equal(ack.id, 100); assert.equal(ack.led, true);
+		await dashboardClose(connection);
+	} finally { connection.destroy(); }
 }
 
 async function dashboard(host) {
@@ -74,9 +181,10 @@ async function dashboard(host) {
 	assert.equal((await ledCommand(' '.repeat(129))).status, 413);
 	assert.equal((await fetchHttp(port, '/api/led', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{"led":true}' })).status, 415);
 	assert.equal(JSON.parse((await fetchHttp(port, '/api/status')).body).led, false, 'invalid commands must not change GPIO');
+	await dashboardWebSocket(port);
 }
 
-test('Wi-Fi dashboard renders per request, controls GPIO, and streams embedded/external raw resources', { timeout: 120000 }, async () => {
+test('Wi-Fi dashboard renders, streams assets, and keeps WebSocket status and repeated GPIO commands synchronized', { timeout: 120000 }, async () => {
 	for (const mode of ['embedded', 'external']) {
 		const { input } = await fixture(mode);
 		const host = startHost(runtime, [input], root);

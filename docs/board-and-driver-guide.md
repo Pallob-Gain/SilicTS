@@ -10,7 +10,7 @@ Start with a board using the same chip and peripherals. For example, from the re
 
 ```powershell
 New-Item -ItemType Directory -Force boards
-Copy-Item hardware/boards/hosyond-esp32s3-2.8cap.json boards/my-panel-board.json
+Copy-Item hardware/boards/ES3C28P.json boards/my-panel-board.json
 ```
 
 Change `id` to `my-panel-board`, give it a descriptive `name`, and update the physical wiring and memory settings. JSON uses decimal numbers: I2C address `0x38` is `56`. Comments and hexadecimal literals are not valid JSON.
@@ -172,3 +172,15 @@ These interfaces allow additional controllers without compiler branches. A diffe
 For a performance comparison, use identical workloads and build settings before and after a change, inspect linked symbols for omitted drivers, and measure on hardware. Simulator timings do not establish MCU performance. Profiling-only diagnostics should be disabled again for the normal production build.
 
 See the [Hosyond device validation report](board-driver-validation.md) for measured transfer timings, binary-size costs, the external-package test, and commands to repeat the benchmark.
+
+## ES3C28P audio and compatibility names
+
+`ES3C28P` is the canonical LCDWIKI capacitive board ID. The original `hosyond-esp32s3-2.8cap` JSON is now a data-only alias:
+
+```json
+{ "format": "silicts-board-alias-v1", "id": "hosyond-esp32s3-2.8cap", "target": "./ES3C28P.json" }
+```
+
+Aliases resolve relative to their file, retain the requested alias identity, and keep relative chip/driver paths anchored to the actual board definition. Cycles and excessive nesting fail at build time. Copy the canonical JSON when creating a new physical board.
+
+The board's `defaultAudio` declares an I2C-controlled I2S codec, MCU clock/data directions and speaker-amplifier polarity. Linked `@silicts/audio` calls activate it; unused audio descriptions claim no pins or firmware dependencies. Audio driver packages use kind `audio`, transport `i2s`, native interface `i2s-codec-v1` and a statically selected factory. See the [audio guide](audio-guide.md) for the verified ES8311 wiring and executable API. Adding another board using an existing codec needs no compiler board-name branch; a new codec implementation requires a compatible native adapter package.

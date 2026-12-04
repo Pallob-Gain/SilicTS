@@ -2,6 +2,7 @@
 
 import { validatePeripherals } from './peripherals.mjs';
 import { resolveDrives } from './storage.mjs';
+import { resolveAudio } from './audio.mjs';
 import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayOrientation } from './gui-defaults.mjs';
 import { descriptionCatalog, loadBoard, chipForBoard, boardOrigin } from './board-packages.mjs';
 import { resolveDriver } from './drivers.mjs';
@@ -23,8 +24,8 @@ function integer(value, min, max, label) {
 }
 
 /** Validate normalized compiler descriptors and produce the application record. */
-export function validateHardwareConfig({ target = 'desktop', chip: chipId, revision, boardPolicy, buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch, drives, hardwareRequirements = [] }) {
-	const hardware = { target, chip: chipId, revision, boardPolicy, display, touch, buses, drives };
+export function validateHardwareConfig({ target = 'desktop', chip: chipId, revision, boardPolicy, buses = [], gpios = [], uarts = [], peripherals = [], display = null, touch, drives, audio, hardwareRequirements = [] }) {
+	const hardware = { target, chip: chipId, revision, boardPolicy, display, touch, buses, drives, audio };
 	const board = boardPolicy ? resolveHardwareBoard(hardware) : target && typeof target === 'object' ? target : resolveTarget(target);
 	if (drives !== undefined && !Array.isArray(drives)) throw new Error('Storage metadata must be an array');
 	const chip = boardPolicy ? resolveHardwareChip(hardware) : chipForBoard(board);
@@ -179,10 +180,12 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 				...(touch.orientation ? { orientation: touch.orientation } : {}) };
 		} else throw new Error(`Unsupported touch driver ${touch.driver}`);
 	}
+	const selectedAudio = hardwareRequirements.includes('audio') || audio ? resolveAudio(board, chip, { pin, ports, buses, display, touch, driverLookup, selected }, audio) : null;
 	const storage = hardwareRequirements.includes('drives') || drives?.length ? resolveDrives(board, chip, { pin, ports }, drives) : [];
 	const result = { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display,
 		...(boardPolicy ? { boardPolicy } : {}),
 		...(storage.length ? { drives: storage } : {}),
+		...(selectedAudio ? { audio: selectedAudio } : {}),
 		...(touch !== undefined ? { touch } : {}), ...(uarts.length ? { uarts } : {}), ...(peripherals.length ? { peripherals } : {}) };
 	selectedDrivers.set(result, selected);
 	return result;

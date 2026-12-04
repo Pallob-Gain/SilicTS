@@ -92,6 +92,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	for(const uart of validated.uarts??[]){pins.add(uart.pins.tx);pins.add(uart.pins.rx);}
 	for(const bus of validated.buses)for(const pin of Object.values(bus.pins))if(pin!==null)pins.add(pin);
 	for(const drive of validated.drives??[])for(const pin of Object.values(drive.connection?.pins??{}))if(pin!==null)pins.add(pin);
+	if(validated.audio){const a=validated.audio;if(![0,1].includes(a.i2s.port))throw new Error('ESP32-S3 audio requires I2S controller 0 or 1');for(const key of ['sda','scl'])pins.add(a.control[key]);for(const key of ['mclk','bclk','ws','dataOut','dataIn'])if(a.i2s[key]!=null)pins.add(a.i2s[key]);if(a.amplifier)pins.add(a.amplifier.pin);}
 	if(validated.display)for(const name of ['cs','dc','reset']){const pin=validated.display.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(validated.touch)for(const name of ['reset','interrupt']){const pin=validated.touch.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(console.transport==='uart') {

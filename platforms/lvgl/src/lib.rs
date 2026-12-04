@@ -6,6 +6,7 @@ mod controls;
 #[cfg(test)]
 mod font_tests;
 mod fonts;
+pub mod host_view;
 mod native;
 pub use fonts::FontFamily;
 use std::rc::Rc;
@@ -180,13 +181,72 @@ struct CachedImage {
     last_used: u64,
 }
 
+// Validated styles are retained as native fields, not JSON trees. Keep optional
+// dimensions distinct from explicit zero so flex stretching and intrinsic sizes
+// retain their existing semantics; all arithmetic stays f64, including fractions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alignment {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Style {
+    width: Option<f64>,
+    height: Option<f64>,
+    flex: f64,
+    padding: f64,
+    gap: f64,
+    border_radius: f64,
+    border_width: f64,
+    row: bool,
+    align_items: Alignment,
+    justify_content: Alignment,
+    text_align: u8,
+    explicit_color: bool,
+    explicit_background: bool,
+}
+impl Style {
+    // Called only after parse_style and the kind-specific checks have succeeded.
+    fn from_validated(value: &Value) -> Self {
+        fn alignment(value: &Value, key: &str) -> Alignment {
+            match word(value, key, "flex-start") {
+                "center" => Alignment::Center,
+                "flex-end" => Alignment::End,
+                "stretch" => Alignment::Stretch,
+                _ => Alignment::Start,
+            }
+        }
+        Self {
+            width: value.get("width").and_then(Value::as_f64),
+            height: value.get("height").and_then(Value::as_f64),
+            flex: number(value, "flex", 0.0),
+            padding: number(value, "padding", 0.0),
+            gap: number(value, "gap", 0.0),
+            border_radius: number(value, "borderRadius", 0.0),
+            border_width: number(value, "borderWidth", 0.0),
+            row: word(value, "flexDirection", "column") == "row",
+            align_items: alignment(value, "alignItems"),
+            justify_content: alignment(value, "justifyContent"),
+            text_align: match word(value, "textAlign", "center") {
+                "left" => 1,
+                "right" => 2,
+                _ => 0,
+            },
+            explicit_color: value.get("color").is_some(),
+            explicit_background: value.get("backgroundColor").is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Node {
     id: usize,
     parent: Option<usize>,
     kind: String,
     text: String,
-    style: Value,
+    style: Style,
     visible: bool,
     interactive: bool,
     value: f64,
@@ -987,7 +1047,7 @@ impl Renderer {
                 parent,
                 kind,
                 text,
-                style,
+                style: Style::from_validated(&style),
                 visible,
                 interactive,
                 value,
@@ -1060,24 +1120,25 @@ impl Renderer {
     fn sizes(&self) -> Result<Vec<Point>, String> {
         let mut sizes = vec![Point::ZERO; self.nodes.len()];
         for node in self.nodes.iter().rev() {
-            let pad = number(&node.style, "padding", 0.0)
-                .max(number(&node.style, "borderWidth", 0.0))
+            let pad = node
+                .style
+                .padding
+                .max(node.style.border_width)
                 .max(if node.kind == "View" {
-                    number(&node.style, "borderRadius", 0.0)
+                    node.style.border_radius
                 } else {
                     0.0
                 });
             let mut size = match node.kind.as_str() {
                 "View" | "ScrollView" | "Tab" => {
-                    let row = word(&node.style, "flexDirection", "column") == "row";
+                    let row = node.style.row;
                     let children: Vec<_> = node
                         .children
                         .iter()
                         .copied()
                         .filter(|id| self.nodes[*id].visible)
                         .collect();
-                    let gap =
-                        number(&node.style, "gap", 0.0) * children.len().saturating_sub(1) as f64;
+                    let gap = node.style.gap * children.len().saturating_sub(1) as f64;
                     let mut size = Point::ZERO;
                     for child in children {
                         if row {
@@ -1097,10 +1158,7 @@ impl Renderer {
                 }
                 "Image" => {
                     let source = &self.assets[&node.asset.unwrap()];
-                    match (
-                        node.style.get("width").and_then(Value::as_f64),
-                        node.style.get("height").and_then(Value::as_f64),
-                    ) {
+                    match (node.style.width, node.style.height) {
                         (Some(w), None) => {
                             Point::new(w, w * source.size[1] as f64 / source.size[0] as f64)
                         }
@@ -1121,15 +1179,22 @@ impl Renderer {
                 "Gauge" => Point::splat(120.0),
                 "TabView" => Point::new(320.0, 240.0),
                 _ => {
-                    self.display.as_ref().unwrap().measure(
-                        &node.text,
-                        node.font_size,
-                        self.fonts.faces(node.font_family, node.bold),
-                    )? + Point::splat(pad * 2.0)
+                    let display = self.display.as_ref().unwrap();
+                    let faces = self.fonts.faces(node.font_family, node.bold);
+                    if node.style.width.is_some() && node.style.height.is_some() {
+                        // Both dimensions below replace the intrinsic result. Still
+                        // resolve fonts in the original traversal order so hidden
+                        // text observes the same native ownership and font limits.
+                        display.ensure_font(node.font_size, faces)?;
+                        Point::ZERO
+                    } else {
+                        display.measure(&node.text, node.font_size, faces)?
+                            + Point::splat(pad * 2.0)
+                    }
                 }
             };
-            size.x = number(&node.style, "width", size.x).max(1.0);
-            size.y = number(&node.style, "height", size.y).max(1.0);
+            size.x = node.style.width.unwrap_or(size.x).max(1.0);
+            size.y = node.style.height.unwrap_or(size.y).max(1.0);
             sizes[node.id] = size;
         }
         Ok(sizes)
@@ -1144,8 +1209,8 @@ impl Renderer {
         }
         let root = &self.nodes[0];
         let root_size = Point::new(
-            number(&root.style, "width", logical.x),
-            number(&root.style, "height", logical.y),
+            root.style.width.unwrap_or(logical.x),
+            root.style.height.unwrap_or(logical.y),
         );
         self.rects[0] = Some(Rect::from_min_size((logical - root_size) * 0.5, root_size));
         self.clips[0] = Rect::from_min_size(Point::ZERO, logical);
@@ -1171,19 +1236,21 @@ impl Renderer {
             if !controls::container(&node.kind) {
                 continue;
             }
-            let pad = number(&node.style, "padding", 0.0)
-                .max(number(&node.style, "borderWidth", 0.0))
-                .max(number(&node.style, "borderRadius", 0.0));
+            let pad = node
+                .style
+                .padding
+                .max(node.style.border_width)
+                .max(node.style.border_radius);
             let inner = rect.shrink(pad.min(rect.width().min(rect.height()) * 0.5));
-            let row = word(&node.style, "flexDirection", "column") == "row";
-            let align = word(&node.style, "alignItems", "flex-start");
+            let row = node.style.row;
+            let align = node.style.align_items;
             let children: Vec<_> = node
                 .children
                 .iter()
                 .copied()
                 .filter(|child| self.nodes[*child].visible)
                 .collect();
-            let gap = number(&node.style, "gap", 0.0);
+            let gap = node.style.gap;
             let axis = |size: Point| if row { size.x } else { size.y };
             let cross = |size: Point| if row { size.y } else { size.x };
             let used: f64 = children
@@ -1194,19 +1261,19 @@ impl Renderer {
             let extra = (axis(inner.size()) - used).max(0.0);
             let flex: f64 = children
                 .iter()
-                .map(|child| number(&self.nodes[*child].style, "flex", 0.0))
+                .map(|child| self.nodes[*child].style.flex)
                 .sum();
             let mut cursor = if flex > 0.0 {
                 0.0
             } else {
-                match word(&node.style, "justifyContent", "flex-start") {
-                    "center" => extra * 0.5,
-                    "flex-end" => extra,
+                match node.style.justify_content {
+                    Alignment::Center => extra * 0.5,
+                    Alignment::End => extra,
                     _ => 0.0,
                 }
             };
             for child in children {
-                let weight = number(&self.nodes[child].style, "flex", 0.0);
+                let weight = self.nodes[child].style.flex;
                 let mut size = sizes[child];
                 if flex > 0.0 && weight > 0.0 {
                     if row {
@@ -1215,16 +1282,16 @@ impl Renderer {
                         size.y += extra * weight / flex;
                     }
                 }
-                if align == "stretch" || weight > 0.0 {
-                    if row && self.nodes[child].style.get("height").is_none() {
+                if align == Alignment::Stretch || weight > 0.0 {
+                    if row && self.nodes[child].style.height.is_none() {
                         size.y = inner.height();
-                    } else if !row && self.nodes[child].style.get("width").is_none() {
+                    } else if !row && self.nodes[child].style.width.is_none() {
                         size.x = inner.width();
                     }
                 }
                 let offset = match align {
-                    "center" => (cross(inner.size()) - cross(size)) * 0.5,
-                    "flex-end" => cross(inner.size()) - cross(size),
+                    Alignment::Center => (cross(inner.size()) - cross(size)) * 0.5,
+                    Alignment::End => cross(inner.size()) - cross(size),
                     _ => 0.0,
                 };
                 let min = inner.min
@@ -1511,7 +1578,7 @@ impl Renderer {
             // already includes its border. uVM rectangles use absolute pixels.
             let parent_border = node
                 .parent
-                .map_or(0.0, |id| number(&self.nodes[id].style, "borderWidth", 0.0));
+                .map_or(0.0, |id| self.nodes[id].style.border_width);
             let geometry = [
                 (rect.min.x - parent_rect.min.x - parent_border).round() as i32,
                 (rect.min.y - parent_rect.min.y - parent_border).round() as i32,
@@ -1536,14 +1603,16 @@ impl Renderer {
             };
             let (foreground, background) = if matches!(node.kind.as_str(), "Progress" | "Slider") {
                 (
-                    node.style
-                        .get("color")
-                        .map(|value| color(value.as_str().unwrap()).unwrap())
-                        .unwrap_or(Color::rgb(100, 214, 177)),
-                    node.style
-                        .get("backgroundColor")
-                        .map(|value| color(value.as_str().unwrap()).unwrap())
-                        .unwrap_or(Color::rgb(48, 65, 82)),
+                    if node.style.explicit_color {
+                        node.color
+                    } else {
+                        Color::rgb(100, 214, 177)
+                    },
+                    if node.style.explicit_background {
+                        node.background
+                    } else {
+                        Color::rgb(48, 65, 82)
+                    },
                 )
             } else {
                 (node.color, node.background)
@@ -1571,14 +1640,10 @@ impl Renderer {
                 font_size: node.font_size.round() as i32,
                 font_face: self.fonts.faces(node.font_family, node.bold).0,
                 font_fallback: self.fonts.faces(node.font_family, node.bold).1,
-                align: match word(&node.style, "textAlign", "center") {
-                    "left" => 1,
-                    "right" => 2,
-                    _ => 0,
-                },
-                padding: number(&node.style, "padding", 0.0).round() as i32,
-                radius: number(&node.style, "borderRadius", 0.0).round() as i32,
-                border_width: number(&node.style, "borderWidth", 0.0).round() as i32,
+                align: i32::from(node.style.text_align),
+                padding: node.style.padding.round() as i32,
+                radius: node.style.border_radius.round() as i32,
+                border_width: node.style.border_width.round() as i32,
                 value: (node.value * 100.0).round() as i32,
                 fit: match node.fit.as_str() {
                     "cover" => 1,
@@ -1724,11 +1789,9 @@ mod tests {
         assert_eq!(renderer.resident_bytes(), 0);
         assert_eq!(renderer.texture_count(), 0);
         for failure in [Ok(vec![0; 3]), Err("missing external file".into())] {
-            assert!(
-                renderer
-                    .cache_visible(&[0].into(), |_| failure.clone())
-                    .is_err()
-            );
+            assert!(renderer
+                .cache_visible(&[0].into(), |_| failure.clone())
+                .is_err());
             assert_eq!(renderer.resident_bytes(), 0);
         }
         renderer
@@ -1813,11 +1876,9 @@ mod tests {
                 |area, bytes| {
                     assert!(area.height() <= 32);
                     assert_eq!(bytes.len(), area.width() * area.height() * 2);
-                    assert!(
-                        bytes
-                            .chunks_exact(2)
-                            .all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800)
-                    );
+                    assert!(bytes
+                        .chunks_exact(2)
+                        .all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800));
                     pixels += area.width() * area.height();
                     flushes += 1;
                     Ok(())
@@ -1842,11 +1903,9 @@ mod tests {
         let first = frame(&mut renderer, 128, 64, |_| panic!("no images"));
         let center = renderer.hit_rect(1).unwrap().center();
         assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
-        assert!(
-            first
-                .chunks_exact(4)
-                .any(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
-        );
+        assert!(first
+            .chunks_exact(4)
+            .any(|p| p[0] > 180 && p[1] > 180 && p[2] > 180));
         snapshot["widgets"][1]["text"] = json!("Changed");
         renderer.sync(&snapshot).unwrap();
         let second = frame(&mut renderer, 128, 64, |_| panic!("no images"));
@@ -2080,17 +2139,15 @@ mod tests {
             let center = renderer.hit_rect(1).unwrap().center();
             assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
         }
-        assert!(
-            renderer
-                .render(
-                    100,
-                    100,
-                    true,
-                    |_| panic!("no images"),
-                    |_, _| Err("display offline".into())
-                )
-                .is_err()
-        );
+        assert!(renderer
+            .render(
+                100,
+                100,
+                true,
+                |_| panic!("no images"),
+                |_, _| Err("display offline".into())
+            )
+            .is_err());
         let center = renderer.hit_rect(1).unwrap().center();
         assert_eq!(renderer.hit_test(center.x, center.y), None);
         renderer.clear();
@@ -2234,21 +2291,19 @@ mod tests {
             frame(&mut renderer, 160, 100, |_| panic!("no images"));
             let point = renderer.hit_rect(3).unwrap().center();
             assert_eq!(renderer.hit_test(point.x, point.y), Some(3));
-            assert!(
-                renderer
-                    .render_viewport_transformed(
-                        [200.0, 120.0],
-                        160,
-                        100,
-                        true,
-                        Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
-                        origin,
-                        scale,
-                        |_| panic!("invalid transforms must not load assets"),
-                        |_, _| panic!("invalid transforms must not render"),
-                    )
-                    .is_err()
-            );
+            assert!(renderer
+                .render_viewport_transformed(
+                    [200.0, 120.0],
+                    160,
+                    100,
+                    true,
+                    Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
+                    origin,
+                    scale,
+                    |_| panic!("invalid transforms must not load assets"),
+                    |_, _| panic!("invalid transforms must not render"),
+                )
+                .is_err());
             assert_eq!(renderer.hit_test(point.x, point.y), None);
             assert_eq!(renderer.pointer_down(point.x, point.y), None);
         }
@@ -2261,11 +2316,9 @@ mod tests {
             .sync(&json!({"widgets":[node(0,None,"View",json!({"backgroundColor":"#ff0000"}))]}))
             .unwrap();
         let before = frame(&mut renderer, 8, 8, |_| panic!("no images"));
-        assert!(
-            renderer
-                .sync(&json!({"widgets":[node(0,None,"Text",json!({}))]}))
-                .is_err()
-        );
+        assert!(renderer
+            .sync(&json!({"widgets":[node(0,None,"Text",json!({}))]}))
+            .is_err());
         assert_eq!(before, frame(&mut renderer, 8, 8, |_| panic!("no images")));
         renderer.clear();
         renderer
@@ -2281,6 +2334,71 @@ mod tests {
             0xff0000ff
         );
     }
+    #[test]
+    fn retained_style_preserves_zero_fractional_sizes_stretch_and_inheritance() {
+        let mut renderer = empty();
+        renderer.sync(&json!({"widgets":[
+            node(0,None,"View",json!({"width":200,"height":120,"padding":4,"borderWidth":1,"borderRadius":2,
+                "flexDirection":"row","gap":3.5,"alignItems":"stretch","justifyContent":"center",
+                "color":"#102030","backgroundColor":"#203040","fontSize":17.5,"fontWeight":"bold"})),
+            node(1,Some(0),"View",json!({"width":0,"height":0})),
+            node(2,Some(0),"View",json!({"width":20.5,"height":10.25})),
+            node(3,Some(0),"View",json!({"width":10})),
+            node(4,Some(0),"View",json!({"width":10,"height":0})),
+            node(5,Some(3),"Text",json!({"width":10,"height":10,"fontWeight":"normal","color":"#abcdef","textAlign":"right"}))
+        ]})).unwrap();
+        renderer.update(240, 240, true).unwrap();
+        for (id, x, width, height) in [
+            (1, 94.0, 1.0, 1.0),
+            (2, 98.5, 20.5, 10.25),
+            (3, 122.5, 10.0, 112.0),
+            (4, 136.0, 10.0, 1.0),
+        ] {
+            assert_eq!(
+                renderer.rects[id],
+                Some(Rect::from_min_size(
+                    Point::new(x, 64.0),
+                    Point::new(width, height)
+                ))
+            );
+        }
+        assert_eq!(renderer.nodes[1].font_size, 17.5);
+        assert!(renderer.nodes[1].bold);
+        assert_eq!(renderer.nodes[1].color, Color::rgb(16, 32, 48));
+        assert_eq!(renderer.nodes[5].font_size, 17.5);
+        assert!(!renderer.nodes[5].bold);
+        assert_eq!(renderer.nodes[5].color, Color::rgb(171, 205, 239));
+        assert_eq!(renderer.nodes[5].style.text_align, 2);
+    }
+
+    #[test]
+    fn progress_style_defaults_remain_independent_of_inherited_colors() {
+        let mut scene = json!({"widgets":[
+            node(0,None,"View",json!({"color":"#ff0000","backgroundColor":"#0000ff"})),
+            {"id":1,"parent":0,"kind":"Progress","text":"","value":42,"style":r#"{"width":80,"height":12}"#},
+            {"id":2,"parent":0,"kind":"Slider","text":"","value":60,"style":r#"{"width":80,"height":24}"#}
+        ]});
+        let mut renderer = empty();
+        renderer.sync(&scene).unwrap();
+        let implicit = frame(&mut renderer, 100, 60, |_| panic!("no images"));
+        scene["widgets"][1]["style"] =
+            json!(r##"{"width":80,"height":12,"color":"#64d6b1","backgroundColor":"#304152"}"##);
+        scene["widgets"][2]["style"] =
+            json!(r##"{"width":80,"height":24,"color":"#64d6b1","backgroundColor":"#304152"}"##);
+        renderer.sync(&scene).unwrap();
+        assert_eq!(
+            frame(&mut renderer, 100, 60, |_| panic!("no images")),
+            implicit
+        );
+        scene["widgets"][1]["style"] =
+            json!(r##"{"width":80,"height":12,"color":"#ff0000","backgroundColor":"#0000ff"}"##);
+        renderer.sync(&scene).unwrap();
+        assert_ne!(
+            frame(&mut renderer, 100, 60, |_| panic!("no images")),
+            implicit
+        );
+    }
+
     #[test]
     fn native_child_geometry_matches_layout_inside_borders() {
         let mut renderer = empty();

@@ -1,7 +1,7 @@
 // SilicTS firmware capability selection. Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -37,7 +37,7 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
 	const features = firmwareFeatures({ application: { target: 'hosyond-esp32s3-2.8cap', display: null }, nativeImports: [] });
-	assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: false, networkApis: [], filesystem: false, filesystemDrivers: [], peripheralDrivers: [], threading: false });
+	assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: false, networkApis: [], filesystem: false, filesystemDrivers: [], peripheralDrivers: [], threading: false, audio: false, audioDriver: null });
 	const component = firmwareComponents(features);
 	assert.equal(component.sources.some(name => /panel|touch|network/.test(name)), false);
 	assert.equal(component.requires.some(name => /esp_lcd|esp_wifi|esp_http_server|lwip/.test(name)), false);
@@ -100,9 +100,11 @@ test('only legacy packages with complete onboard display wiring inherit board to
 test('linked network bindings select the network group independently of GUI', () => {
 	for (const name of ['wifi', 'net', 'tcp', 'http', 'udp', 'tls', 'ws']) {
 		const features = firmwareFeatures({ nativeImports: [{ name: `silicts.${name}.operation` }] });
-		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [], peripheralDrivers: [], threading: false });
+		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [], peripheralDrivers: [], threading: false, audio: false, audioDriver: null });
 		const component = firmwareComponents(features);
 		assert.ok(component.sources.includes('uvm_network.c'));
+		assert.deepEqual(firmwareNetworkSelection(features), { version: 1, tcp: name === 'tcp' });
+		assert.equal(component.defines.includes('UVM_WITH_TCP'), name === 'tcp');
 		assert.ok(component.requires.includes('esp_http_server'));
 		assert.equal(component.requires.includes('esp_lcd'), false);
 	}
@@ -165,7 +167,7 @@ test('manifest feature reports cannot disable dependencies required by the packa
 test('legacy feature manifests remain valid while incomplete driver declarations are rejected', () => {
 	const description = { application: { display: { driver: 'st7789' }, touch: null } };
 	const expected = firmwareFeatures(description);
-	const { threading, peripheralDrivers, ...seven } = expected;
+	const { audio, audioDriver, threading, peripheralDrivers, ...seven } = expected;
 	const { displayDriver, touchDriver, ...five } = seven;
 	const { filesystem, filesystemDrivers, ...three } = five;
 	assert.deepEqual(validateFirmwareFeatures(seven, description), expected);
@@ -176,7 +178,25 @@ test('legacy feature manifests remain valid while incomplete driver declarations
 		assert.throws(() => validateFirmwareFeatures(partial, description), /disagree/);
 	}
 	const fsDescription = { ...description, nativeImports: [{ name: 'silicts.fs.readFile' }] };
-	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, peripheralDrivers: unusedPeripherals, threading: unusedThreads, ...oldFilesystem } = firmwareFeatures(fsDescription);
+	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, peripheralDrivers: unusedPeripherals, threading: unusedThreads, audio: unusedAudio, audioDriver: unusedAudioDriver, ...oldFilesystem } = firmwareFeatures(fsDescription);
 	assert.deepEqual(validateFirmwareFeatures(oldFilesystem, fsDescription), firmwareFeatures(fsDescription));
 	assert.throws(() => validateFirmwareFeatures(three, fsDescription), /disagree/);
+});
+
+
+test('direct TCP selection follows imports without removing HTTP socket support', () => {
+	const feature = names => firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) });
+	for (const names of [[], ['wifi'], ['wifi', 'http', 'ws'], ['udp'], ['tls']]) {
+		const selected = feature(names), component = firmwareComponents(selected);
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 1, tcp: false });
+		assert.equal(component.defines.includes('UVM_WITH_TCP'), false);
+		if (names.length) assert.ok(component.requires.includes('lwip'));
+	}
+	for (const names of [['tcp'], ['wifi', 'tcp'], ['wifi', 'http', 'ws', 'tcp']]) {
+		const selected = feature(names), component = firmwareComponents(selected);
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 1, tcp: true });
+		assert.ok(component.defines.includes('UVM_WITH_TCP'));
+		assert.ok(component.requires.includes('lwip'));
+		assert.ok(component.requires.includes('esp_http_server'));
+	}
 });

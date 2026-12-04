@@ -46,6 +46,25 @@ static const esp_partition_t *asset_partition;
 static bool generic_spi_owned[2];
 static int generic_spi_pins[2][3] = {{-1,-1,-1},{-1,-1,-1}};
 static i2c_master_bus_handle_t generic_i2c[2];
+/* Audio opens asynchronously while touch uses the same physical I2C bus.
+ * IDF serializes transactions, but bus/device lifecycle needs our own lock. */
+static SemaphoreHandle_t i2c_registry_mutex;
+static portMUX_TYPE i2c_registry_init_mux=portMUX_INITIALIZER_UNLOCKED;
+static bool i2c_registry_lock(void) {
+    portENTER_CRITICAL(&i2c_registry_init_mux);
+    SemaphoreHandle_t lock=i2c_registry_mutex;
+    portEXIT_CRITICAL(&i2c_registry_init_mux);
+    if(!lock){
+        SemaphoreHandle_t candidate=xSemaphoreCreateMutex();if(!candidate)return false;
+        portENTER_CRITICAL(&i2c_registry_init_mux);
+        if(!i2c_registry_mutex){i2c_registry_mutex=candidate;candidate=NULL;}
+        lock=i2c_registry_mutex;
+        portEXIT_CRITICAL(&i2c_registry_init_mux);
+        if(candidate)vSemaphoreDelete(candidate);
+    }
+    return xSemaphoreTake(lock,portMAX_DELAY)==pdTRUE;
+}
+static void i2c_registry_unlock(void){xSemaphoreGive(i2c_registry_mutex);}
 static int generic_i2c_pins[2][2] = {{-1,-1},{-1,-1}};
 
 double uvm_wall_time_ms(void) {
@@ -226,7 +245,7 @@ int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso,
     return removed == ESP_OK ? bus_transaction_result(error) : removed;
 }
 
-esp_err_t uvm_i2c_device_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, i2c_master_dev_handle_t *device) {
+static esp_err_t i2c_device_open_locked(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, i2c_master_dev_handle_t *device) {
     if (!device) return ESP_ERR_INVALID_ARG;
     *device = NULL;
     if (port > 1 || !valid_pin(sda) || !valid_pin(scl) || sda == scl || hz < 1 || hz > 1000000 || address < 0x08 || address > 0x77) return ESP_ERR_INVALID_ARG;
@@ -242,6 +261,19 @@ esp_err_t uvm_i2c_device_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_
     return i2c_master_bus_add_device(generic_i2c[port], &config, device);
 }
 
+esp_err_t uvm_i2c_device_open(uint32_t port,uint32_t sda,uint32_t scl,uint32_t hz,uint32_t address,i2c_master_dev_handle_t *device) {
+    if(!device)return ESP_ERR_INVALID_ARG;
+    *device=NULL;
+    if(!i2c_registry_lock())return ESP_ERR_NO_MEM;
+    esp_err_t error=i2c_device_open_locked(port,sda,scl,hz,address,device);
+    i2c_registry_unlock();return error;
+}
+esp_err_t uvm_i2c_device_close(i2c_master_dev_handle_t device) {
+    if(!device)return ESP_ERR_INVALID_ARG;
+    if(!i2c_registry_lock())return ESP_ERR_NO_MEM;
+    esp_err_t error=i2c_master_bus_rm_device(device);i2c_registry_unlock();return error;
+}
+
 int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length) {
     if (tx_length > 4096 || rx_length > 4096 || (tx_length && !tx) || (rx_length && !rx) || (!tx_length && !rx_length)) return ESP_ERR_INVALID_ARG;
     i2c_master_dev_handle_t device = NULL;
@@ -250,13 +282,18 @@ int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
     if (tx_length && rx_length) error = i2c_master_transmit_receive(device, tx, tx_length, rx, rx_length, 1000);
     else if (tx_length) error = i2c_master_transmit(device, tx, tx_length, 1000);
     else error = i2c_master_receive(device, rx, rx_length, 1000);
-    esp_err_t removed = i2c_master_bus_rm_device(device);
+    esp_err_t removed = uvm_i2c_device_close(device);
     return removed == ESP_OK ? bus_transaction_result(error) : removed;
 }
 
 void uvm_buses_close(void) {
+    if(!i2c_registry_lock())return;
     for (unsigned i=0; i<2; i++) {
-        if (generic_i2c[i]) { i2c_del_master_bus(generic_i2c[i]); generic_i2c[i] = NULL; }
+        if (generic_i2c[i]) {
+            /* Failed device teardown retains its bus and pins until retry. */
+            if(i2c_del_master_bus(generic_i2c[i])!=ESP_OK)continue;
+            generic_i2c[i] = NULL;
+        }
         if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : SPI3_HOST); generic_spi_owned[i] = false; }
         for (unsigned j=0; j<2; j++) {
             if (generic_i2c_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_i2c_pins[i][j]);
@@ -267,6 +304,7 @@ void uvm_buses_close(void) {
             generic_spi_pins[i][j] = -1;
         }
     }
+    i2c_registry_unlock();
 }
 
 #ifdef UVM_WITH_GUI

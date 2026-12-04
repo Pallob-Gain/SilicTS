@@ -26,6 +26,7 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	const directory = mkdtempSync(join(root, 'out', 'dns-native-test-'));
 	writeFileSync(join(directory, 'test.c'), String.raw`
 #define _CRT_SECURE_NO_WARNINGS
+#define UVM_WITH_TCP 1 /* This fixture intentionally exercises the direct TCP SDK. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

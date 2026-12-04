@@ -13,7 +13,7 @@ macro_rules! checked {
     };
 }
 
-unsafe extern "C" fn counter_binding(ctx: *mut Context) -> i32 {
+pub(super) unsafe extern "C" fn counter_binding(ctx: *mut Context) -> i32 {
     checked!(uvm_aot_tick(ctx, 0, 0));
     checked!(uvm_aot_load_state(ctx, 0, 0, 0));
     checked!(uvm_aot_tick(ctx, 0, 1));
@@ -24,7 +24,7 @@ unsafe extern "C" fn counter_binding(ctx: *mut Context) -> i32 {
     uvm_aot_return(ctx, 2)
 }
 
-unsafe extern "C" fn counter_click(ctx: *mut Context) -> i32 {
+pub(super) unsafe extern "C" fn counter_click(ctx: *mut Context) -> i32 {
     checked!(uvm_aot_tick(ctx, 1, 0));
     checked!(uvm_aot_load_state(ctx, 0, 0, 0));
     checked!(uvm_aot_tick(ctx, 1, 1));
@@ -67,7 +67,7 @@ fn native_counter_preserves_reactivity_budgets_and_disposal_reset() {
     }
 }
 
-fn exception_package() -> Package {
+pub(super) fn exception_package() -> Package {
     let mut package = serial_package();
     package.constants.extend([
         Value::String("problem".into()),
@@ -99,12 +99,12 @@ fn exception_package() -> Package {
     package
 }
 
-unsafe extern "C" fn throws(ctx: *mut Context) -> i32 {
+pub(super) unsafe extern "C" fn throws(ctx: *mut Context) -> i32 {
     checked!(uvm_aot_tick(ctx, 1, 0));
     uvm_aot_throw(ctx, 0)
 }
 
-unsafe extern "C" fn catches(ctx: *mut Context) -> i32 {
+pub(super) unsafe extern "C" fn catches(ctx: *mut Context) -> i32 {
     checked!(uvm_aot_tick(ctx, 0, 0));
     checked!(uvm_aot_const(ctx, 0, 8, 0));
     checked!(uvm_aot_tick(ctx, 0, 1));

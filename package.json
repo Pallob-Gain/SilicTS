@@ -38,6 +38,11 @@
 
 		"build:assets": "npm run silicts:build -- examples/assets/main.tsx --target desktop  -o out/assets.uvm",
 
+		"build:audio:package": "npm run silicts:build -- examples/audio/main.ts --target ES3C28P -o out/audio.uvm",
+		"build:audio": "npm run build:audio:package && npm run silicts:firmware -- out/audio.uvm -o out/audio-device --console usb",
+		"sim:audio": "npm run build:audio:package && npm run silicts:run -- out/audio.uvm --headless",
+		"upload:audio": "npm run upload:binary -- --directory out/audio-device --port COM46",
+
 		"build:buffer:package": "npm run silicts:build -- examples/buffer/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm",
 		"build:buffer": "npm run build:buffer:package && npm run silicts:firmware -- out/buffer.uvm -o out/buffer-device",
 		"sim:buffer": "npm run build:buffer:package && npm run silicts:run -- out/buffer.uvm --gui",
@@ -62,7 +67,7 @@
 		"build:firmware": "npm run silicts:build -- examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/firmware.uvm && npm run silicts:firmware -- out/firmware.uvm -o out/firmware-device",
 		"upload:firmware": "npm run upload:binary -- --directory out/firmware-device --port COM45",
 
-		"build:filesystem:package": "npm run silicts:build -- examples/filesystem/main.ts --target hosyond-esp32s3-2.8cap -o out/filesystem.uvm",
+		"build:filesystem:package": "npm run silicts:build -- examples/filesystem/main.ts --target ES3C28P -o out/filesystem.uvm",
 		"build:filesystem": "npm run build:filesystem:package && npm run silicts:firmware -- out/filesystem.uvm -o out/filesystem-device --console usb",
 		"sim:filesystem": "npm run silicts:build -- examples/filesystem/main.ts --target desktop -o out/filesystem-desktop.uvm && npm run silicts:run -- out/filesystem-desktop.uvm --headless",
 		"upload:filesystem": "npm run upload:binary -- --directory out/filesystem-device --port COM46",
@@ -80,7 +85,7 @@
 		"build:headless": "npm run silicts:build -- examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm",
 
 		"bind:nlib": "npm run silicts:bind -- examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target esp32s3",
-		"build:nlib:package": "npm run bind:nlib && npm run silicts:build -- examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm",
+		"build:nlib:package": "npm run bind:nlib && npm run silicts:build -- examples/native-library/main.ts --target ES3C28P -o out/native-library.uvm",
 		"build:nlib": "npm run build:nlib:package && npm run silicts:firmware -- out/native-library.uvm -o out/native-library-device --console usb",
 		"upload:nlib": "npm run upload:binary -- --directory out/native-library-device --port COM46",
 		"sim:nlib": "npm run build:nlib:package && npm run silicts:run -- out/native-library.uvm --gui",
@@ -97,33 +102,33 @@
 
 		"build:peripherals": "npm run silicts:build -- examples/peripherals/main.tsx --target uvm-esp32s3-reference -o out/peripherals.uvm",
 
-		"build:primitives:package": "npm run silicts:build -- examples/primitives/main.ts --target hosyond-esp32s3-2.8cap -o out/primitives.uvm",
+		"build:primitives:package": "npm run silicts:build -- examples/primitives/main.ts --target ES3C28P -o out/primitives.uvm",
 		"build:primitives": "npm run build:primitives:package && npm run silicts:firmware -- out/primitives.uvm -o out/primitives-device --console usb",
 		"sim:primitives": "npm run build:primitives:package && npm run silicts:run -- out/primitives.uvm --headless",
 		"upload:primitives": "npm run upload:binary -- --directory out/primitives-device --port COM46",
 		"test:primitives": "cargo build -p uvm-runtime && node --test tests/primitives.test.mjs",
 
-		"build:packed-memory:package": "npm run silicts:build -- examples/packed-memory/main.ts --target hosyond-esp32s3-2.8cap -o out/packed-memory.uvm",
+		"build:packed-memory:package": "npm run silicts:build -- examples/packed-memory/main.ts --target ES3C28P -o out/packed-memory.uvm",
 		"build:packed-memory": "npm run build:packed-memory:package && npm run silicts:firmware -- out/packed-memory.uvm -o out/packed-memory-device --console usb",
 		"sim:packed-memory": "npm run build:packed-memory:package && npm run silicts:run -- out/packed-memory.uvm --headless",
 		"upload:packed-memory": "npm run upload:binary -- --directory out/packed-memory-device --port COM46",
 
 		"bind:native-numbers": "npm run silicts:bind -- examples/native-numbers/library.h --name native-numbers --source examples/native-numbers/library.cpp --target esp32s3 --target host",
-		"build:native-numbers:package": "npm run bind:native-numbers && npm run silicts:build -- examples/native-numbers/main.ts --target hosyond-esp32s3-2.8cap -o out/native-numbers.uvm",
+		"build:native-numbers:package": "npm run bind:native-numbers && npm run silicts:build -- examples/native-numbers/main.ts --target ES3C28P -o out/native-numbers.uvm",
 		"build:native-numbers": "npm run build:native-numbers:package && npm run silicts:firmware -- out/native-numbers.uvm -o out/native-numbers-device --console usb",
 		"upload:native-numbers": "npm run upload:binary -- --directory out/native-numbers-device --port COM46",
 
-		"build:native-calls:package": "npm run silicts:build -- examples/native-calls/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm",
+		"build:native-calls:package": "npm run silicts:build -- examples/native-calls/main.ts --target ES3C28P -o out/native-calls.uvm",
 		"build:native-calls": "npm run build:native-calls:package && npm run silicts:firmware -- out/native-calls.uvm -o out/native-calls-device --console usb",
 		"upload:native-calls": "npm run upload:binary -- --directory out/native-calls-device --port COM46",
 
-		"build:memory-stability:package": "npm run silicts:build -- examples/memory-stability/main.ts --target hosyond-esp32s3-2.8cap -o out/memory-stability.uvm",
+		"build:memory-stability:package": "npm run silicts:build -- examples/memory-stability/main.ts --target ES3C28P -o out/memory-stability.uvm",
 		"build:memory-stability": "npm run build:memory-stability:package && npm run silicts:firmware -- out/memory-stability.uvm -o out/memory-stability-device --console usb",
 		"upload:memory-stability": "npm run upload:binary -- --directory out/memory-stability-device --port COM46",
 
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
-		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm",
+		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target ES3C28P --assets external -o out/smart-hub.uvm",
 		"build:smart-hub": "npm run build:smart-hub:package && npm run silicts:firmware -- out/smart-hub.uvm -o out/smart-hub-device --console usb",
 		"sim:smart-hub": "npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --gui",
 		"upload:smart-hub": "npm run upload:binary -- --directory out/smart-hub-device --port COM46",
@@ -133,7 +138,7 @@
 		"sim:collections": "npm run build:collections:package && npm run silicts:run -- out/collections.uvm --gui",
 		"upload:collections": "npm run upload:binary -- --directory out/collections-device --port COM46",
 
-		"build:thread:package": "npm run silicts:build -- examples/thread/main.ts --target hosyond-esp32s3-2.8cap -o out/thread.uvm",
+		"build:thread:package": "npm run silicts:build -- examples/thread/main.ts --target ES3C28P -o out/thread.uvm",
 		"build:thread": "npm run build:thread:package && npm run silicts:firmware -- out/thread.uvm -o out/thread-device --console usb",
 		"sim:thread": "npm run silicts:build -- examples/thread/main.ts --target desktop -o out/thread-desktop.uvm && npm run silicts:run -- out/thread-desktop.uvm --headless",
 		"upload:thread": "npm run upload:binary -- --directory out/thread-device --port COM46",
@@ -144,12 +149,12 @@
 		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",
 		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM46",
 
-		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm",
+		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target ES3C28P -o out/display.uvm",
 		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",
 		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 
-		"build:widgets:package": "npm run silicts:build -- examples/widgets/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm",
+		"build:widgets:package": "npm run silicts:build -- examples/widgets/main.ts --target ES3C28P --assets external -o out/widgets.uvm",
 		"build:widgets": "npm run build:widgets:package && npm run silicts:firmware -- out/widgets.uvm -o out/widgets-device --console usb",
 		"sim:widgets": "npm run build:widgets:package && npm run silicts:run -- out/widgets.uvm --gui",
 		"upload:widgets": "npm run upload:binary -- --directory out/widgets-device --port COM46",
@@ -159,11 +164,11 @@
 		"build:wifi-server:desktop": "npm run silicts:build -- examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm",
 		"sim:wifi-server": "npm run build:wifi-server:desktop && npm run silicts:run -- out/wifi-server-desktop.uvm --headless",
 		"upload:wifi-server": "npm run upload:binary -- --directory out/wifi-server-device --port COM46",
-		"build:wifi-server:hosyond:package": "npm run silicts:build -- examples/wifi-server/main.ts --target hosyond-esp32s3-2.8cap --public-dir examples/wifi-server/public --assets external -o out/wifi-server-hosyond.uvm",
+		"build:wifi-server:hosyond:package": "npm run silicts:build -- examples/wifi-server/main.ts --target ES3C28P --public-dir examples/wifi-server/public --assets external -o out/wifi-server-hosyond.uvm",
 		"build:wifi-server:hosyond": "npm run build:wifi-server:hosyond:package && npm run silicts:firmware -- out/wifi-server-hosyond.uvm -o out/wifi-server-hosyond-device --console usb",
 		"upload:wifi-server:hosyond": "npm run upload:binary -- --directory out/wifi-server-hosyond-device --port COM46",
 
-		"build:udp:package": "npm run silicts:build -- examples/udp/main.ts --target hosyond-esp32s3-2.8cap -o out/udp.uvm",
+		"build:udp:package": "npm run silicts:build -- examples/udp/main.ts --target ES3C28P -o out/udp.uvm",
 		"build:udp": "npm run build:udp:package && npm run silicts:firmware -- out/udp.uvm -o out/udp-device --console usb",
 		"sim:udp": "npm run silicts:build -- examples/udp/main.ts --target desktop -o out/udp-desktop.uvm && npm run silicts:run -- out/udp-desktop.uvm --headless",
 		"upload:udp": "npm run upload:binary -- --directory out/udp-device --port COM46",

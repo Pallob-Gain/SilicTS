@@ -93,6 +93,9 @@ pub struct Function {
     pub rest_index: Option<usize>,
     pub modern_values: bool,
     pub blocks: Vec<Block>,
+    /// Original verified handlers; fixed firmware emits these as shared flash
+    /// metadata, with a sparse map derived from each block's proven catch edge.
+    pub handlers: Vec<aot::Handler>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +209,7 @@ impl Program {
                 receives_this: function.receives_this,
                 rest_index: function.rest_index,
                 modern_values: function.modern_values,
+                handlers: function.handlers.clone(),
                 blocks,
             });
         }

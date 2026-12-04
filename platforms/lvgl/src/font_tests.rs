@@ -180,3 +180,74 @@ fn packaged_font_cache_pixels_and_oversized_glyph_fallback() {
         );
     }
 }
+
+#[test]
+fn fixed_text_dimensions_preserve_layout_and_partial_intrinsic_sizes() {
+    let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+    install(&mut renderer, &Rc::new(Cell::new(0)));
+    let mut scene = json!({"widgets":[
+        {"id":0,"parent":null,"kind":"View","text":"","style":r#"{"gap":2}"#},
+        {"id":1,"parent":0,"kind":"Text","text":"AV 42","style":r#"{"width":80.5,"height":22.5,"fontSize":16,"padding":4}"#},
+        {"id":2,"parent":0,"kind":"Button","text":"Button","style":r#"{"width":0,"height":0,"fontSize":14,"padding":3,"borderWidth":2}"#},
+        {"id":3,"parent":0,"kind":"Text","text":"Width only","style":r#"{"width":90,"fontSize":16,"padding":2}"#},
+        {"id":4,"parent":0,"kind":"Button","text":"Height only","style":r#"{"height":30,"fontSize":16,"padding":3}"#},
+        {"id":5,"parent":0,"kind":"Text","text":"Intrinsic","style":r#"{"fontSize":16,"padding":1}"#}
+    ]});
+    renderer.sync(&scene).unwrap();
+    renderer.update(240, 240, true).unwrap();
+    let sizes = renderer.sizes().unwrap();
+    assert_eq!(sizes[1], Point::new(80.5, 22.5));
+    assert_eq!(sizes[2], Point::splat(1.0));
+    let display = renderer.display.as_ref().unwrap();
+    let faces = renderer.fonts.faces(0, false);
+    assert_eq!(
+        sizes[3],
+        Point::new(
+            90.0,
+            display.measure("Width only", 16.0, faces).unwrap().y + 4.0
+        )
+    );
+    assert_eq!(
+        sizes[4],
+        Point::new(
+            display.measure("Height only", 16.0, faces).unwrap().x + 6.0,
+            30.0
+        )
+    );
+    assert_eq!(
+        sizes[5],
+        display.measure("Intrinsic", 16.0, faces).unwrap() + Point::splat(2.0)
+    );
+    let rect = renderer.rects[1];
+    let first = frame(&mut renderer);
+    scene["widgets"][1]["text"] = json!("Different text");
+    renderer.sync(&scene).unwrap();
+    let second = frame(&mut renderer);
+    assert_eq!(renderer.rects[1], rect);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn fixed_hidden_text_preserves_eager_native_font_limit() {
+    for count in [64, 65] {
+        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+        install(&mut renderer, &Rc::new(Cell::new(0)));
+        let mut widgets = vec![
+            json!({"id":0,"parent":null,"kind":"View","text":"","style":"{}"}),
+            json!({"id":1,"parent":0,"kind":"View","text":"","style":"{}","visible":false}),
+        ];
+        for size in 1..=count {
+            widgets.push(json!({"id":size+1,"parent":1,"kind":"Text","text":"Hidden",
+                "style":json!({"width":10,"height":10,"fontSize":size}).to_string()}));
+        }
+        renderer.sync(&json!({"widgets":widgets})).unwrap();
+        let result = renderer.update(240, 240, true);
+        if count == 64 {
+            result.unwrap();
+        } else {
+            assert!(result
+                .unwrap_err()
+                .contains("64 size/face/fallback combinations"));
+        }
+    }
+}

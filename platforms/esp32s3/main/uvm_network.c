@@ -99,7 +99,8 @@ typedef struct {
     int64_t deadline;
     char operation[40];
     char resolved_host[16];
-    cJSON *args;
+    uvm_native_arguments *args;
+    /* input aliases args; its address stays stable until ack/cancel cleanup. */
     uint8_t *input, *output;
     size_t input_len, output_len;
     double number;
@@ -118,7 +119,12 @@ static httpd_handle_t pending_http_wakeup[HTTP_SERVERS];
 static bool started, net_initialized, wifi_initialized, wifi_running, event_loop_owned;
 static esp_netif_t *wifi_interface;
 static esp_event_handler_instance_t wifi_handler, ip_handler;
-static volatile bool wifi_connected;
+/* Event-task observations and startup retry state are protected by job_mux.
+ * Only the existing network worker calls ESP Wi-Fi APIs. */
+static bool wifi_connected, wifi_starting, wifi_retry_pending;
+static unsigned wifi_attempts;
+static uint8_t wifi_last_reason;
+static int64_t wifi_retry_at;
 static bool wifi_ap;
 static char wifi_ssid[33];
 static uint64_t wifi_owner_token;
@@ -149,9 +155,9 @@ static void unlock(void) { xSemaphoreGive(resources_lock); }
 static bool cancelled(job_t *j) {
     portENTER_CRITICAL(&job_mux); bool value=j->cancelled || resetting; portEXIT_CRITICAL(&job_mux); return value;
 }
-static const cJSON *arg(job_t *j, int n) { return cJSON_GetArrayItem(j->args,n); }
-static const char *text_arg(job_t *j,int n) { const cJSON *v=arg(j,n); return cJSON_IsString(v)?v->valuestring:NULL; }
-static double number_arg(job_t *j,int n) { const cJSON *v=arg(j,n); return cJSON_IsNumber(v)?v->valuedouble:NAN; }
+static const uvm_native_argument *arg(job_t *j, int n) { return uvm_native_arg(j->args,n); }
+static const char *text_arg(job_t *j,int n) { return uvm_native_text(arg(j,n)); }
+static double number_arg(job_t *j,int n) { return uvm_native_number(arg(j,n)); }
 static bool integer(double value,int min,int max) { return isfinite(value) && value>=min && value<=max && floor(value)==value; }
 static void result(job_t *j,int kind,const void *bytes,size_t length) {
     j->result_kind=kind;
@@ -182,11 +188,10 @@ static bool expired(job_t *j) { return j->deadline && now_ms()>=j->deadline; }
 #include "uvm_network_dns.h"
 static resource_t *by_id(uint64_t id) { for(int i=0;i<RESOURCES;i++)if(resources[i].kind && resources[i].id==id)return &resources[i];return NULL; }
 static resource_t *handle(job_t *j,int kind) {
-    const cJSON *v=arg(j,0);
-    const cJSON *id=cJSON_GetObjectItemCaseSensitive(v,"id"),*gen=cJSON_GetObjectItemCaseSensitive(v,"generation"),*tag=cJSON_GetObjectItemCaseSensitive(v,"kind");
-    if(!cJSON_IsNumber(id)||!cJSON_IsNumber(gen)||!cJSON_IsNumber(tag)) { fail(j,"Invalid native network handle");return NULL; }
-    resource_t *r=by_id((uint64_t)id->valuedouble);
-    if(!r || gen->valuedouble!=r->generation || tag->valuedouble!=r->kind || (kind && r->kind!=kind)) { fail(j,"Closed or stale native network handle");return NULL; }
+    const uvm_native_handle *value=uvm_native_handle_arg(arg(j,0));
+    if(!value) { fail(j,"Invalid native network handle");return NULL; }
+    resource_t *r=by_id(value->id);
+    if(!r || value->generation!=r->generation || value->kind!=(uint32_t)r->kind || (kind && r->kind!=kind)) { fail(j,"Closed or stale native network handle");return NULL; }
     return r;
 }
 static resource_t *allocate(int kind) {
@@ -198,13 +203,18 @@ static unsigned count_kind(int kind) { unsigned n=0;for(int i=0;i<RESOURCES;i++)
 static unsigned transport_connections(void);
 static void release(resource_t *r);
 static void handle_result(job_t *j,resource_t *r) {
-    char bytes[128];int n=snprintf(bytes,sizeof(bytes),"{\"kind\":%u,\"id\":%llu,\"generation\":%llu}",(unsigned)r->kind,(unsigned long long)r->id,(unsigned long long)r->generation);
-    j->created=r->id;result(j,RESULT_HANDLE,bytes,n);
+    uint8_t bytes[UVM_NATIVE_HANDLE_BYTES];uvm_native_encode_handle(bytes,(uint8_t)r->kind,r->id,r->generation);
+    j->created=r->id;result(j,RESULT_HANDLE,bytes,sizeof(bytes));
     /* No application handle exists if copying the descriptor failed. Reclaim
      * the resource before exposing the rejection or its capacity would leak. */
     if(j->result_kind==RESULT_ERROR){release(r);j->created=0;}
 }
-static void interrupt_request(void *request) { shutdown(httpd_req_to_sockfd(request),SHUT_RDWR); }
+static void interrupt_request(void *request) {
+#ifdef UVM_WITH_WEBSOCKET
+    uvm_ws_observer_shutdown(request);
+#endif
+    shutdown(httpd_req_to_sockfd(request),SHUT_RDWR);
+}
 static void http_wakeup(void *context) { (void)context; }
 static void retry_http_wakeup(void) {
     for(unsigned index=0;index<HTTP_SERVERS;index++) {
@@ -276,11 +286,12 @@ static void release(resource_t *r) {
 }
 static bool children_busy(resource_t *r) { for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id && resources[i].owner.busy)return true;return false; }
 static cJSON *network_info(void) {
+    portENTER_CRITICAL(&job_mux);bool connected=wifi_connected;portEXIT_CRITICAL(&job_mux);
     cJSON *v=cJSON_CreateObject(); char address[32]="0.0.0.0";
     esp_netif_ip_info_t ip;
     if(wifi_interface && esp_netif_get_ip_info(wifi_interface,&ip)==ESP_OK)snprintf(address,sizeof(address),IPSTR,IP2STR(&ip.ip));
-    cJSON_AddStringToObject(v,"state",wifi_running?(wifi_connected?"connected":"disconnected"):"stopped");
-    cJSON_AddStringToObject(v,"mode",wifi_ap?"ap":"station");cJSON_AddStringToObject(v,"address",address);cJSON_AddBoolToObject(v,"connected",wifi_connected);cJSON_AddStringToObject(v,"ssid",wifi_ssid);cJSON_AddBoolToObject(v,"simulated",false);return v;
+    cJSON_AddStringToObject(v,"state",wifi_running?(connected?"connected":"disconnected"):"stopped");
+    cJSON_AddStringToObject(v,"mode",wifi_ap?"ap":"station");cJSON_AddStringToObject(v,"address",address);cJSON_AddBoolToObject(v,"connected",connected);cJSON_AddStringToObject(v,"ssid",wifi_ssid);cJSON_AddBoolToObject(v,"simulated",false);return v;
 }
 static void push_wifi_event(const char *state) {
     portENTER_CRITICAL(&job_mux);
@@ -289,13 +300,31 @@ static void push_wifi_event(const char *state) {
     portEXIT_CRITICAL(&job_mux);
 }
 static void wifi_event(void *ctx,esp_event_base_t base,int32_t event,void *data) {
-    (void)ctx;(void)data;
-    if(base==IP_EVENT && event==IP_EVENT_STA_GOT_IP){wifi_connected=true;push_wifi_event("connected");}
-    if(base==WIFI_EVENT && event==WIFI_EVENT_STA_DISCONNECTED){wifi_connected=false;push_wifi_event("disconnected");}
-    if(base==WIFI_EVENT && event==WIFI_EVENT_AP_START){wifi_connected=true;push_wifi_event("connected");}
-    if(base==WIFI_EVENT && (event==WIFI_EVENT_AP_STOP || event==WIFI_EVENT_STA_STOP)){wifi_connected=false;push_wifi_event("stopped");}
+    (void)ctx;
+    const char *state=NULL;
+    int64_t now=now_ms();
+    portENTER_CRITICAL(&job_mux);
+    if(base==IP_EVENT && event==IP_EVENT_STA_GOT_IP){
+        wifi_connected=true;wifi_retry_pending=false;state="connected";
+    }
+    if(base==WIFI_EVENT && event==WIFI_EVENT_STA_DISCONNECTED){
+        wifi_connected=false;state="disconnected";
+        wifi_last_reason=data?((const wifi_event_sta_disconnected_t *)data)->reason:0;
+        if(wifi_starting && !wifi_retry_pending) {
+            unsigned shift=wifi_attempts>3?3:(wifi_attempts?wifi_attempts-1:0);
+            wifi_retry_at=now+(250u<<shift);wifi_retry_pending=true;
+        }
+    }
+    if(base==WIFI_EVENT && event==WIFI_EVENT_AP_START){wifi_connected=true;state="connected";}
+    if(base==WIFI_EVENT && (event==WIFI_EVENT_AP_STOP || event==WIFI_EVENT_STA_STOP)){
+        wifi_connected=false;wifi_starting=false;wifi_retry_pending=false;state="stopped";
+    }
+    portEXIT_CRITICAL(&job_mux);
+    if(state)push_wifi_event(state);
 }
 static void stop_wifi(void) {
+    /* Disable queued retries before waiting for an in-flight event callback. */
+    portENTER_CRITICAL(&job_mux);wifi_starting=false;wifi_retry_pending=false;portEXIT_CRITICAL(&job_mux);
     if(wifi_initialized) {
         if(wifi_handler)esp_event_handler_instance_unregister(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_handler);
         if(ip_handler)esp_event_handler_instance_unregister(IP_EVENT,IP_EVENT_STA_GOT_IP,ip_handler);
@@ -304,7 +333,41 @@ static void stop_wifi(void) {
         esp_wifi_deinit();
     }
     if(wifi_interface)esp_netif_destroy_default_wifi(wifi_interface);
-    wifi_interface=NULL;wifi_running=false;wifi_initialized=false;wifi_connected=false;wifi_owner_token=0;
+    wifi_interface=NULL;wifi_running=false;wifi_initialized=false;wifi_owner_token=0;
+    portENTER_CRITICAL(&job_mux);
+    wifi_connected=false;wifi_attempts=0;wifi_last_reason=0;wifi_retry_at=0;
+    portEXIT_CRITICAL(&job_mux);
+}
+static void poll_wifi_start(job_t *j) {
+    if(wifi_owner_token!=j->token){fail(j,"WiFi startup was stopped or superseded");return;}
+    int64_t now=now_ms();bool retry=false,connected,stopped;unsigned attempts,reason;
+    portENTER_CRITICAL(&job_mux);
+    stopped=j->cancelled || resetting;connected=wifi_connected;
+    if(!stopped && connected)wifi_starting=false;
+    if(!stopped && !connected && now<j->deadline && wifi_starting && wifi_retry_pending && now>=wifi_retry_at) {
+        wifi_retry_pending=false;wifi_attempts++;retry=true;
+    }
+    attempts=wifi_attempts;reason=wifi_last_reason;
+    portEXIT_CRITICAL(&job_mux);
+    if(stopped)return; /* The worker's cancellation path owns stop/deinit. */
+    if(connected){json_result(j,network_info());return;}
+    if(now>=j->deadline) {
+        char message[128];
+        snprintf(message,sizeof(message),"WiFi connection timed out after %u attempt(s); last disconnect reason %u",attempts,reason);
+        stop_wifi();fail(j,message);return;
+    }
+    if(retry && !cancelled(j)) {
+        /* An address event may have arrived after the retry was reserved. */
+        portENTER_CRITICAL(&job_mux);
+        bool allowed=wifi_starting && !wifi_connected && !j->cancelled && !resetting;
+        portEXIT_CRITICAL(&job_mux);
+        if(!allowed)return;
+        /* The disconnect event ends IDF's attempt, including its comeback
+         * handling. Never race it with a timer-driven connect while active. */
+        esp_err_t err=esp_wifi_connect();
+        if(err!=ESP_OK){stop_wifi();fail_esp(j,"WiFi reconnect",err);return;}
+        printf("console.info: WiFi startup retry %u (disconnect reason %u)\n",attempts,reason);
+    }
 }
 static int station_power_save(const cJSON *config,bool ap) {
     const cJSON *value=cJSON_GetObjectItemCaseSensitive(config,"powerSave");
@@ -315,12 +378,8 @@ static int station_power_save(const cJSON *config,bool ap) {
     return -1;
 }
 static void start_wifi(job_t *j) {
-    if(j->phase==1) {
-        if(wifi_owner_token!=j->token){fail(j,"WiFi startup was stopped or superseded");return;}
-        if(wifi_connected)json_result(j,network_info());
-        else if(expired(j)){stop_wifi();fail(j,"WiFi connection timed out");}
-        return;
-    }
+    if(cancelled(j))return;
+    if(j->phase==1) {poll_wifi_start(j);return;}
     if(wifi_initialized){fail(j,"WiFi already started; stop it before changing configuration");return;}
     const char *raw=text_arg(j,0);cJSON *cfg=raw?cJSON_Parse(raw):NULL;
     const cJSON *mode=cJSON_GetObjectItemCaseSensitive(cfg,"mode"),*ssid=cJSON_GetObjectItemCaseSensitive(cfg,"ssid"),*password=cJSON_GetObjectItemCaseSensitive(cfg,"password");
@@ -353,6 +412,10 @@ static void start_wifi(job_t *j) {
     }
     memory_diagnostics("after WiFi initialization");
     wifi_initialized=true;wifi_owner_token=j->token;
+    portENTER_CRITICAL(&job_mux);
+    wifi_connected=false;wifi_starting=!wifi_ap;wifi_retry_pending=false;
+    wifi_attempts=wifi_ap?0:1;wifi_last_reason=0;wifi_retry_at=0;
+    portEXIT_CRITICAL(&job_mux);
     err=esp_event_handler_instance_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL,&wifi_handler);
     if(err==ESP_OK)err=esp_event_handler_instance_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL,&ip_handler);
     if(err==ESP_OK)err=esp_wifi_set_storage(WIFI_STORAGE_RAM);
@@ -451,6 +514,8 @@ static void listen_http(job_t *j) {
     r->fd=getsockname(((struct httpd_data *)r->server)->listen_fd,(struct sockaddr *)&address,&address_size)==0?ntohs(address.sin_port):(int)port;
     handle_result(j,r);
 }
+#ifdef UVM_WITH_TCP
+/* Direct TCP SDK operations are independent of HTTP/WS using lwIP sockets. */
 static void tcp_listen(job_t *j) {
     const char *host=text_arg(j,0);double port=number_arg(j,1);struct sockaddr_in address={.sin_family=AF_INET};
     if(!host || !integer(port,0,65535) || inet_pton(AF_INET,host,&address.sin_addr)!=1){fail(j,"TCP listen requires an IPv4 address and port 0..65535");return;}
@@ -518,6 +583,7 @@ static void tcp_operation(job_t *j,const char *op) {
     if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR){fail_errno(j,"TCP I/O");return;}
     if(expired(j))fail(j,"TCP operation timed out");
 }
+#endif /* UVM_WITH_TCP */
 static const char *status_text(int status) {
     switch(status){case 200:return "OK";case 201:return "Created";case 204:return "No Content";case 301:return "Moved Permanently";case 302:return "Found";case 304:return "Not Modified";case 400:return "Bad Request";case 401:return "Unauthorized";case 403:return "Forbidden";case 404:return "Not Found";case 405:return "Method Not Allowed";case 413:return "Content Too Large";case 500:return "Internal Server Error";case 503:return "Service Unavailable";default:return "Response";}
 }
@@ -538,8 +604,8 @@ static esp_err_t send_empty_response(resource_t *r) {
 static void http_operation(job_t *j,const char *op) {
     if(!strcmp(op,"listen")){listen_http(j);return;}
     if(!strcmp(op,"close") && j->phase==1) {
-        const cJSON *id=cJSON_GetObjectItemCaseSensitive(arg(j,0),"id");
-        if(cJSON_IsNumber(id) && !by_id((uint64_t)id->valuedouble)){void_result(j);return;}
+        const uvm_native_handle *value=uvm_native_handle_arg(arg(j,0));
+        if(value && !by_id(value->id)){void_result(j);return;}
     }
     resource_t *r=handle(j,!strcmp(op,"next")?HTTP_SERVER:!strcmp(op,"close")||!strcmp(op,"info")?0:RESOURCE_HTTP_REQUEST);if(!r)return;
     if(r->kind!=HTTP_SERVER && r->kind!=RESOURCE_HTTP_REQUEST){fail(j,"Expected HTTP handle");return;}
@@ -625,7 +691,9 @@ static void step(job_t *j) {
         if(j->phase==0){deadline(j,0,0);if(j->phase!=-1)j->phase=1;}
         if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event){cJSON *info=network_info();cJSON_ReplaceItemInObjectCaseSensitive(info,"state",cJSON_CreateString(event));cJSON_ReplaceItemInObjectCaseSensitive(info,"connected",cJSON_CreateBool(!strcmp(event,"connected")));json_result(j,info);}else if(expired(j))result(j,RESULT_STRING,NULL,0);}
     }
+#ifdef UVM_WITH_TCP
     else if(!strncmp(op,"silicts.tcp.",12))tcp_operation(j,op+12);
+#endif
     else if(!strncmp(op,"silicts.http.",13))http_operation(j,op+13);
 #ifdef UVM_WITH_UDP
     else if(!strncmp(op,"silicts.udp.",12))udp_operation(j,op+12);
@@ -639,7 +707,7 @@ static void step(job_t *j) {
     else fail(j,"Unknown ESP network operation");
     unlock();
 }
-static void clear_job(job_t *j) { cJSON_Delete(j->args);free(j->input);free(j->output);memset(j,0,sizeof(*j)); }
+static void clear_job(job_t *j) { free(j->args);free(j->output);memset(j,0,sizeof(*j)); }
 /* Cancellation must keep retry buffers alive until every unlocked I/O owner
  * has returned. Interrupt first, then let a later worker poll release/free. */
 static bool cancel_resource(uint64_t id) {
@@ -659,8 +727,8 @@ static bool cancel_job_resources(job_t *j) {
     bool ready=cancel_resource(j->created);
     if(!strcmp(j->operation,"silicts.wifi.start") && wifi_owner_token==j->token)stop_wifi();
     if((!strncmp(j->operation,"silicts.http.",13)||!strncmp(j->operation,"silicts.ws.",11)||!strcmp(j->operation,"silicts.tls.write")||!strcmp(j->operation,"silicts.tls.close")) && !j->created) {
-        const cJSON *id=cJSON_GetObjectItemCaseSensitive(arg(j,0),"id");
-        if(cJSON_IsNumber(id))ready=cancel_resource((uint64_t)id->valuedouble)&&ready;
+        const uvm_native_handle *value=uvm_native_handle_arg(arg(j,0));
+        if(value)ready=cancel_resource(value->id)&&ready;
     }
     return ready;
 }
@@ -677,7 +745,7 @@ static void worker(void *argument) {
             abandon_dns(j->token);
             lock();bool ready=cancel_job_resources(j);unlock();
             if(ready) {
-                cJSON_Delete(j->args);free(j->input);free(j->output);
+                free(j->args);free(j->output);
                 portENTER_CRITICAL(&job_mux);memset(j,0,sizeof(*j));workers_active--;portEXIT_CRITICAL(&job_mux);
             } else {
                 portENTER_CRITICAL(&job_mux);j->state=READY;workers_active--;portEXIT_CRITICAL(&job_mux);
@@ -716,21 +784,21 @@ static int initialize(void) {
     }
     started=true;return 0;
 }
-int uvm_network_submit(uint64_t token,const char *operation,const char *arguments,const uint8_t *bytes,uint32_t length) {
-    /* Transport JSON can escape an already-encoded 4 KiB header object. */
-    if(!operation || strlen(operation)>=40 || !arguments || strlen(arguments)>CHUNK*4 || length>CHUNK || initialize())return -1;
-    cJSON *args=cJSON_Parse(arguments);if(!cJSON_IsArray(args)){cJSON_Delete(args);return -1;}
-    uint8_t *copy=length?payload_allocate(length):NULL;if(length&&!copy){cJSON_Delete(args);return -1;}if(length)memcpy(copy,bytes,length);
+int uvm_network_submit(uint64_t token,const char *operation,const uvm_native_argument *arguments,uint32_t count) {
+    if(!operation || strlen(operation)>=40 || initialize())return -1;
+    uint8_t *input=NULL;size_t length=0;
+    uvm_native_arguments *args=uvm_native_copy_arguments(arguments,count,CHUNK*4,CHUNK*4,payload_allocate,&input,&length);
+    if(!args)return -1;
     job_t *j=NULL;portENTER_CRITICAL(&job_mux);
-    if(!resetting)for(int i=0;i<JOBS;i++)if(jobs[i].state==FREE){j=&jobs[i];memset(j,0,sizeof(*j));j->token=token;strcpy(j->operation,operation);j->args=args;j->input=copy;j->input_len=length;j->state=READY;break;}
+    if(!resetting)for(int i=0;i<JOBS;i++)if(jobs[i].state==FREE){j=&jobs[i];memset(j,0,sizeof(*j));j->token=token;strcpy(j->operation,operation);j->args=args;j->input=input;j->input_len=length;j->state=READY;break;}
     portEXIT_CRITICAL(&job_mux);
-    if(!j){cJSON_Delete(args);free(copy);return -1;}grow_workers();return 0;
+    if(!j){free(args);return -1;}grow_workers();return 0;
 }
 void uvm_network_cancel(uint64_t token) { portENTER_CRITICAL(&job_mux);for(int i=0;i<JOBS;i++)if(jobs[i].state && jobs[i].token==token)jobs[i].cancelled=true;portEXIT_CRITICAL(&job_mux); }
 void uvm_network_acknowledge(uint64_t token) {
     job_t *j=NULL;portENTER_CRITICAL(&job_mux);for(int i=0;i<JOBS;i++)if(jobs[i].state==TAKEN && jobs[i].token==token){j=&jobs[i];j->state=RUNNING;break;}portEXIT_CRITICAL(&job_mux);
     if(!j)return;
-    cJSON_Delete(j->args);free(j->input);free(j->output);
+    free(j->args);free(j->output);
     portENTER_CRITICAL(&job_mux);memset(j,0,sizeof(*j));portEXIT_CRITICAL(&job_mux);
 }
 int uvm_network_next(uint64_t *token,int32_t *kind,double *number,uint8_t *bytes,uint32_t capacity,uint32_t *length) {

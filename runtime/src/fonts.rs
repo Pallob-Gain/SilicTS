@@ -114,8 +114,15 @@ pub fn valid_font_path(path: &str) -> bool {
 }
 
 impl Fonts {
-    pub(super) fn read(reader: &mut Reader<'_>, widgets: usize) -> Result<Self> {
+    pub(super) fn read(
+        reader: &mut Reader<'_>,
+        widgets: usize,
+        allow_absent: bool,
+    ) -> Result<Self> {
         let count = reader.count(MAX_FONTS, "font faces")?;
+        if count == 0 && widgets == 0 && allow_absent {
+            return Ok(Self::default());
+        }
         if count == 0 || widgets == 0 {
             return Err("font table requires faces and a GUI".into());
         }
@@ -373,6 +380,7 @@ mod tests {
                 checksum: u32::MAX,
             },
             2,
+            false,
         )?;
         Ok(Assets {
             fonts,

@@ -327,6 +327,7 @@ impl Drop for Worker {
 }
 
 struct Program {
+    identity: super::aot::Identity,
     functions: Vec<Function>,
     imports: Vec<native::Import>,
     constants: Vec<Data>,
@@ -904,6 +905,7 @@ impl Runtime {
         self.native.threading = State {
             group: Some(Arc::new(Group::new())),
             program: Some(Arc::new(Program {
+                identity: self.package.identity,
                 functions: self.package.functions.clone(),
                 imports: self.package.native_imports.clone(),
                 constants,
@@ -1081,6 +1083,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
     let control = worker.control.clone();
     let mut runtime = Runtime {
         package: Package {
+            identity: program.identity,
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
             constants: program.constants.iter().map(Data::value).collect(),

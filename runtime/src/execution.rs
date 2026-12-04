@@ -76,7 +76,8 @@ impl Machine<'_> {
         if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
             return self.trap("native checkpoint exceeds 256 instructions");
         }
-        if function != self.function_id || pc >= self.functions[self.function_id].code.len() {
+        if function != self.function_id || pc >= self.functions[self.function_id].instruction_count
+        {
             return self.trap("instruction pointer out of bounds");
         }
         // This is retrospective accounting: these pure operations have already
@@ -151,7 +152,8 @@ impl Machine<'_> {
         }
         // This checks bounds and code identity, without fetching an instruction
         // or interpreting an opcode on the native execution path.
-        if function != self.function_id || pc >= self.functions[self.function_id].code.len() {
+        if function != self.function_id || pc >= self.functions[self.function_id].instruction_count
+        {
             return self.trap("instruction pointer out of bounds");
         }
         self.metrics.instructions = self.metrics.instructions.saturating_add(1);
@@ -773,6 +775,15 @@ impl Machine<'_> {
         Ok(())
     }
 
+    #[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+    #[inline(always)]
+    fn interpret(&mut self) -> i32 {
+        // Mount rejects missing compiled registration; retain a defensive trap
+        // for internal callers without linking any interpreter opcode dispatch.
+        self.trap("fixed AOT firmware requires native execution")
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
     fn interpret(&mut self) -> i32 {
         let mut pc = self.resume;
         loop {
@@ -862,10 +873,9 @@ impl Machine<'_> {
             };
             if status == THROWN {
                 let function = &self.functions[self.function_id];
-                let Some(handler) = function.handler_at[pc] else {
+                let Some(handler) = function.exception_handler(pc) else {
                     return THROWN;
                 };
-                let handler = &function.handlers[handler];
                 let catch_pc = handler.catch_pc;
                 if self.catch_value(handler.register) != OK {
                     return TRAP;

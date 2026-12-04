@@ -452,6 +452,13 @@ pub(super) fn start(
         {
             native.filesystem.start(request, completion)
         }
+        #[cfg(not(target_os = "espidf"))]
+        None if super::audio::BINDINGS
+            .iter()
+            .any(|item| std::ptr::eq(item, binding)) =>
+        {
+            native.audio.start(request, completion)
+        }
         None => Err(StartError::Rejected(
             "asynchronous native operation is unavailable on this platform".into(),
         )),
@@ -489,6 +496,7 @@ impl Runtime {
         if cancelled {
             self.native.network.cancel(id);
             self.native.filesystem.cancel(id);
+            self.native.audio.cancel(id);
         }
         cancelled
     }
@@ -1525,3 +1533,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, not(target_os = "espidf")))]
+#[path = "audio_queue_tests.rs"]
+mod audio_tests;

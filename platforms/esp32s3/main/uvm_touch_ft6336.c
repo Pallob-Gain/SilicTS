@@ -31,7 +31,7 @@ void uvm_touch_profile_reset(void) {
 #endif
 
 void uvm_touch_close(void) {
-    if (touch) { i2c_master_bus_rm_device(touch); touch = NULL; }
+    if (touch) { if(uvm_i2c_device_close(touch)!=ESP_OK)return; touch = NULL; }
     if (reset_pin >= 0) uvm_gpio_close(reset_pin);
     if (interrupt_pin >= 0) uvm_gpio_close(interrupt_pin);
     reset_pin = interrupt_pin = -1;

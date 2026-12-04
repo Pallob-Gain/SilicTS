@@ -15,13 +15,16 @@ import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
-import { firmwareFeatures, firmwareComponents, firmwareDriverPackages } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareDriverPackages, firmwareNetworkSelection } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { preparePthreadCompatibility } from './firmware-pthread.mjs';
+import { prepareAudioCodec, AUDIO_CODEC_VERSION, AUDIO_CODEC_SHA256 } from './audio-codec.mjs';
+import { firmwareAudioHeader } from './firmware-audio.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { firmwarePackageValidation } from './firmware-package-policy.mjs';
+import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
@@ -110,7 +113,7 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies});
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
@@ -118,6 +121,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	// libraries or execution mode instead of retaining stale Arduino settings.
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
+	const cxx=firmwareCxxPolicy({nativeLibraries:native.libraries,driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino});
+	defaults=mergeFirmwareSdkconfig(defaults,firmwareCxxSdkconfig(cxx));
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
 	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8'));
@@ -138,6 +143,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
 	if(gui)await writeFile(join(main,'uvm_selected_driver.h'),selectedDriverHeader(selectedDrivers.find(item=>item.driver.kind==='display'),board));
 	if(gui)await writeFile(join(main,'uvm_lvgl_widgets.h'),firmwareWidgetHeader(guiWidgets));
+	if(features.audio)await writeFile(join(main,'uvm_audio_config.h'),firmwareAudioHeader(audio,selectedDrivers.find(item=>item.driver.kind==='audio')));
 	if(features.filesystem)await writeFile(join(main,'uvm_fs_config.h'),firmwareStorageHeader(storage));
 	if(features.threading)await writeFile(join(main,'uvm_thread_config.h'),firmwareThreadStackHeader(threadStacks));
 	// Preserve stack records in the analysis objects/archive, not in the final
@@ -150,7 +156,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n${pthreadCompatibility}`);
 	const lvgl=join(root,'.cache/vendor/lvgl');
-	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources];
+	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources,...(audioCodec?.sources??[])];
 	if(gui) {
 		const cacheBytes=Number(process.env.UVM_TTF_CACHE_BYTES??8192);
 		if(!Number.isInteger(cacheBytes)||cacheBytes<0||cacheBytes>65536)throw new Error('UVM_TTF_CACHE_BYTES must be an integer within 0..65536');
@@ -161,7 +167,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 			...(await files(join(lvgl,'src'))).filter(file=>file!==join(lvgl,'src/libs/tiny_ttf/lv_tiny_ttf.c')),
 			join(tinyTtf,'lv_tiny_ttf.c'));
 	}
-	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
+	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
 	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(network)includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
@@ -206,12 +212,23 @@ export async function buildFirmware(options) {
 	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
 	const selectedDisplay=selectedDrivers.find(item=>item.driver.kind==='display');
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
+	const selectedAudio=selectedDrivers.find(item=>item.driver.kind==='audio');
+	let audioCodec;
+	if(selectedAudio?.driver.vendor){
+		const vendor=selectedAudio.driver.vendor;
+		if(vendor.name!=='espressif/esp_codec_dev'||vendor.version!==AUDIO_CODEC_VERSION||vendor.sha256!==AUDIO_CODEC_SHA256)throw new Error('Unsupported selected audio vendor dependency');
+		audioCodec=await prepareAudioCodec({python:tools.python});
+		await mkdir(join(directory,'licenses'),{recursive:true});
+		await copyFile(audioCodec.license,join(directory,'licenses','esp_codec_dev-LICENSE'));
+
+	}
 	const {cargoFeatures}=firmwareComponents(features,{project:projectRoot,policies:driverPolicies});
 	// Old packages have no font table. Only that compatibility path embeds the
 	// renderer's pinned builtins; new GUI packages supply their selected faces.
 	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');
 	if(options.profile)cargoFeatures.push('profiling');
+	if(mode==='aot')cargoFeatures.push('fixed-aot');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
 		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
@@ -246,7 +263,7 @@ export async function buildFirmware(options) {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?resolve(root,process.env.UVM_FIRMWARE_CARGO_TARGET_DIR):join(root,'.cache/esp/target');
-	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading});
+	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_AUDIO:features.audio?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading});
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
@@ -261,7 +278,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -269,6 +286,9 @@ export async function buildFirmware(options) {
 	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
 	validateFirmwareMemoryConfig(resolvedConfig);
+	const cxxDependencies={nativeLibraries:native.libraries,driverPackages:selectedDrivers,arduino:native.needsArduino};
+	const cxxRuntime=firmwareCxxPolicy(cxxDependencies);
+	validateFirmwareCxxConfig(resolvedConfig,cxxRuntime,cxxDependencies);
 	validateFirmwareProtocolConfig(resolvedConfig,features);
 	validateFirmwareFilesystemConfig(resolvedConfig,features);
 	validateFirmwareBuildConfig(resolvedConfig,board,consoleConfig,buildOptions);
@@ -287,11 +307,14 @@ export async function buildFirmware(options) {
 	if(description.application?.boardPolicy)manifest.hardware=description.application;
 	manifest.driverPackages=selectedDrivers.map(({driver})=>driverSnapshot(driver));
 	manifest.packageValidation=firmwarePackageValidation(mode,binary);
+	manifest.cxxRuntime=cxxRuntime;
+	manifest.runtimeExecution=mode==='aot'?'native-only':'interpreter';
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
 	manifest.profiling=Boolean(options.profile);
 	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
+	if(features.network)manifest.networkSelection=firmwareNetworkSelection(features);
 	manifest.guiWidgets=guiWidgets;
 	manifest.fonts=description.fonts??[];
 	manifest.fontValidation=mode==='aot'?'build-time':'load-time';
@@ -304,7 +327,7 @@ export async function buildFirmware(options) {
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
-	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);
+	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; audio ${features.audio?`enabled (${features.audioDriver})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);
 	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}

@@ -379,13 +379,11 @@ fn native_keyboard_focus_and_dismiss_present_rgb565_without_application_events()
 
     // The bottom-right native keyboard key is Done. It hides the keyboard
     // without emitting a text-value callback.
-    assert!(
-        click(
-            &mut renderer,
-            Point::new(keyboard.max.x - 20.0, keyboard.max.y - 15.0)
-        )
-        .is_none()
-    );
+    assert!(click(
+        &mut renderer,
+        Point::new(keyboard.max.x - 20.0, keyboard.max.y - 15.0)
+    )
+    .is_none());
     assert!(renderer.keyboard_rect().is_none());
     assert!(renderer.poll_native_event().is_none());
     let dismissed = rgb565_frame(&mut renderer, |_| panic!("no assets"));
@@ -886,15 +884,266 @@ fn native_disabled_or_read_only_tab_view_cannot_switch_or_emit() {
             ),
         ]);
         let rect = r.native_rect(1).unwrap();
-        assert!(
-            click(
-                &mut r,
-                Point::new(rect.min.x + rect.width() * 0.75, rect.min.y + 22.0)
-            )
-            .is_none()
-        );
+        assert!(click(
+            &mut r,
+            Point::new(rect.min.x + rect.width() * 0.75, rect.min.y + 22.0)
+        )
+        .is_none());
         assert!(r.hit_rect(3).is_some());
         assert!(r.hit_rect(5).is_none());
         assert!(r.poll_native_event().is_none());
     }
+}
+
+// Exercise the MCU update path against the same native focus/scroll/input
+// contracts as the simulator snapshot path.
+fn sync_typed_values(renderer: &mut Renderer, snapshot: &Value) {
+    use crate::host_view::{WidgetState, WidgetValue};
+    renderer
+        .sync_widget_values(
+            snapshot["widgets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|record| {
+                    let value = match &record["value"] {
+                        Value::Null => WidgetValue::None,
+                        Value::Bool(value) => WidgetValue::Bool(*value),
+                        Value::Number(value) => WidgetValue::Number(value.as_f64().unwrap()),
+                        Value::String(value) => WidgetValue::Text(value),
+                        _ => panic!("test helper does not use charts"),
+                    };
+                    WidgetState {
+                        id: record["id"].as_u64().unwrap() as usize,
+                        text: record["text"].as_str().unwrap(),
+                        visible: record.get("visible").and_then(Value::as_bool),
+                        enabled: record
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        clickable: record
+                            .get("clickable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        value,
+                    }
+                }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn typed_unrelated_snapshot_updates_preserve_a_held_native_button() {
+    let mut label = node(
+        3,
+        Some(1),
+        "Text",
+        json!({"height":24,"fontSize":14}),
+        json!({}),
+        Value::Null,
+    );
+    label["text"] = json!("tick 0");
+    let (mut r, mut snapshot) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "ScrollView",
+            json!({"width":304,"height":224,"gap":8}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        button(2, 1, "Tap"),
+        label,
+    ]);
+    for tick in 0..20 {
+        let p = r.native_rect(2).unwrap().center();
+        assert!(r.pointer_down(p.x, p.y).is_none());
+        snapshot["widgets"][3]["text"] = json!(format!("tick {tick}"));
+        sync_typed_values(&mut r, &snapshot);
+        r.prepare().unwrap();
+        frame(&mut r);
+        assert_eq!(
+            r.pointer_up(p.x, p.y),
+            Some(InputEvent::Click(2)),
+            "snapshot {tick} cancelled the press"
+        );
+        assert!(r.poll_native_event().is_none());
+    }
+}
+
+#[test]
+fn typed_native_text_input_uses_touch_keyboard_and_survives_snapshot_updates() {
+    let (mut r, mut s) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "TextInput",
+            json!({"width":240,"height":40}),
+            json!({"placeholder":"Name","maxLength":16,"password":false,"keyboard":true}),
+            json!(""),
+        ),
+    ]);
+    let p = r.native_rect(1).unwrap().center();
+    assert_eq!(click(&mut r, p), None);
+    let keyboard = r
+        .keyboard_rect()
+        .expect("focusing input must show real keyboard");
+    assert_eq!(keyboard.height(), 120.0);
+    let typed = click(
+        &mut r,
+        Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
+    )
+    .expect("keyboard must emit text input");
+    let InputEvent::Native { widget, payload } = typed else {
+        panic!("expected text input")
+    };
+    assert_eq!(widget, 1);
+    let value: Value = serde_json::from_str(&payload).unwrap();
+    assert!(!value.as_str().unwrap().is_empty());
+    s["widgets"][1]["value"] = value;
+    sync_typed_values(&mut r, &s);
+    frame(&mut r);
+    assert!(
+        r.keyboard_rect().is_some(),
+        "sync must retain focused keyboard"
+    );
+    assert!(r.poll_native_event().is_none());
+    let typed = click(
+        &mut r,
+        Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
+    )
+    .unwrap();
+    let InputEvent::Native { payload, .. } = typed else {
+        panic!("expected text input")
+    };
+    assert_eq!(
+        serde_json::from_str::<String>(&payload)
+            .unwrap()
+            .chars()
+            .count(),
+        2
+    );
+    r.clear();
+    assert!(r.keyboard_rect().is_none());
+    assert!(r.poll_native_event().is_none());
+}
+
+#[test]
+fn typed_native_tabs_and_scroll_view_own_child_geometry_and_input() {
+    let (mut r, mut s) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "TabView",
+            json!({"width":304,"height":224}),
+            json!({}),
+            json!(0),
+        ),
+        node(
+            2,
+            Some(1),
+            "Tab",
+            json!({}),
+            json!({"title":"Form"}),
+            Value::Null,
+        ),
+        node(
+            3,
+            Some(2),
+            "ScrollView",
+            json!({"width":304,"height":188,"gap":12}),
+            json!({"direction":"vertical"}),
+            Value::Null,
+        ),
+        node(
+            4,
+            Some(3),
+            "Switch",
+            json!({"height":26,"width":50}),
+            json!({}),
+            json!(false),
+        ),
+        node(
+            5,
+            Some(3),
+            "View",
+            json!({"height":280,"width":280}),
+            json!({}),
+            Value::Null,
+        ),
+        node(
+            6,
+            Some(3),
+            "Checkbox",
+            json!({"height":32,"width":240}),
+            json!({"label":"At bottom"}),
+            json!(false),
+        ),
+        node(
+            7,
+            Some(1),
+            "Tab",
+            json!({}),
+            json!({"title":"Settings"}),
+            Value::Null,
+        ),
+        node(
+            8,
+            Some(7),
+            "Checkbox",
+            json!({"height":32,"width":240}),
+            json!({"label":"Second"}),
+            json!(false),
+        ),
+    ]);
+    assert!(r.hit_rect(4).is_some());
+    assert!(
+        r.hit_rect(8).is_none(),
+        "inactive tab must not be reachable"
+    );
+    assert!(
+        r.hit_rect(6).is_none(),
+        "offscreen scroll contents must be clipped"
+    );
+    let tab = r.native_rect(1).unwrap();
+    assert_eq!(
+        click(
+            &mut r,
+            Point::new(tab.min.x + tab.width() * 0.75, tab.min.y + 18.0)
+        ),
+        event(1, json!(1))
+    );
+    s["widgets"][1]["value"] = json!(1);
+    sync_typed_values(&mut r, &s);
+    frame(&mut r);
+    let p = r
+        .hit_rect(8)
+        .expect("selected tab child must be reachable")
+        .center();
+    assert_eq!(click(&mut r, p), event(8, json!(true)));
+    s["widgets"][1]["value"] = json!(0);
+    sync_typed_values(&mut r, &s);
+    frame(&mut r);
+    let before = r.native_rect(4).unwrap().min.y;
+    r.pointer_down(200.0, 210.0);
+    for y in (60..200).rev().step_by(15) {
+        r.pointer_move(200.0, y as f64);
+    }
+    r.pointer_up(200.0, 60.0);
+    let after = r.native_rect(4).map_or(-1.0, |v| v.min.y);
+    assert!(
+        after < before,
+        "scroll child positions: {before} -> {after}"
+    );
+    let before_update = r.native_rect(5).unwrap();
+    sync_typed_values(&mut r, &s);
+    frame(&mut r);
+    let after_update = r.native_rect(5).unwrap();
+    assert!(
+        after_update.min.y <= before_update.min.y + 2.0,
+        "typed update reset scroll"
+    );
 }

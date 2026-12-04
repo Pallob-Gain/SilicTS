@@ -192,7 +192,7 @@ The editable reference definition is [boards/uvm-esp32s3-reference.json](boards/
 
 ## Hosyond source specification provenance
 
-The original TypeScript definition contained user-supplied specifications and a statement that its wiring had been checked against the manufacturer's circuit schematic. Migration to [JSON](boards/hosyond-esp32s3-2.8cap.json) preserves that wiring; this provenance note is not an additional independent schematic verification.
+The original TypeScript definition contained user-supplied specifications and a statement that its wiring had been checked against the manufacturer's circuit schematic. Migration to [JSON](boards/ES3C28P.json) preserves that wiring; this provenance note is not an additional independent schematic verification.
 
 The supplied specification identifies model ES3C28P, ESP32-S3 N16R8, dual-core Xtensa LX7 at 240 MHz, 16 MB flash, 8 MB octal PSRAM, and 512 KB internal SRAM. The 2.8-inch IPS TFT has native 240×320 geometry, ILI9341V control over four-wire SPI, and RGB565/RGB666 support. The FT6336G sensor supports up to two hardware contacts; the current SilicTS adapter uses one. Native USB, an ES8311 audio codec, FM8002E amplifier, MEMS microphone, four-bit SDIO storage, and 3.7 V battery/charging connections are listed in the supplied hardware notes. Listing hardware does not select those features into firmware.
 
@@ -207,3 +207,5 @@ The supplied specification identifies model ES3C28P, ESP32-S3 N16R8, dual-core X
 | Expansion | GPIO2, GPIO3, GPIO14, GPIO21 |
 
 The display's native mirrorX/RGB/inversion calibration and independent identity touch calibration are retained in the JSON definition. No project license has been selected for these SilicTS descriptions.
+
+The canonical `ES3C28P` profile now includes manufacturer-verified ES8311 I2S speaker/microphone wiring. The older Hosyond ID remains an alias. See [audio setup and sources](../docs/audio-guide.md).

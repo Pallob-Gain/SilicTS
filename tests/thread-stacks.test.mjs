@@ -159,7 +159,38 @@ test('thread implementation is selected only by linked thread imports and verifi
 	assert.ok(components.cargoFeatures.includes('threading'));
 	assert.equal(enabled.gui || enabled.network || enabled.filesystem, false);
 	assert.throws(() => validateFirmwareFeatures({ ...enabled, threading: false }, description), /disagree/);
-	const { threading, ...legacy } = omitted;
+	const { threading, audio, audioDriver, ...legacy } = omitted;
 	assert.deepEqual(validateFirmwareFeatures(legacy, {}), firmwareFeatures({}));
 	assert.throws(() => validateFirmwareFeatures(legacy, description), /disagree/);
+});
+
+
+test('source mappings and strictfp attributes retain all application and helper stack edges', () => {
+	const definitions = [
+		['uvm_aot_fn_0', '%x = call i32 @uvm_aot_fn_0_fast(ptr %ctx)\n ret i32 %x'],
+		['uvm_aot_fn_0_fast', '%x = call i32 @uvm_aot_fn_0_strict(ptr %ctx)\n ret i32 %x'],
+		['uvm_aot_fn_0_strict', '%x = call i32 @uvm_aot_fn_1(ptr %ctx)\n ret i32 %x'],
+		['uvm_aot_fn_1', 'ret i32 0'],
+	];
+	const frames = [['uvm_aot_fn_0', 32], ['uvm_aot_fn_0_fast', 128], ['uvm_aot_fn_0_strict', 64], ['uvm_aot_fn_1', 48]];
+	for (const attributes of ['!dbg !16', 'strictfp', 'strictfp !dbg !55', '#0 !dbg !3']) {
+		const llvm = definitions.map(([name, body]) => `define ${name.endsWith('fast') || name.endsWith('strict') ? 'internal ' : ''}i32 @${name}(ptr %ctx) ${attributes} {\n ${body}\n}\n`).join('');
+		const measured = plan(frames, llvm);
+		assert.equal(measured.functions.length, 2);
+		assert.equal(measured.functions[0].frameBytes, 224, attributes);
+		assert.equal(measured.maximumPathBytes, 272, attributes);
+		assert.throws(() => plan(frames.filter(([name]) => name !== 'uvm_aot_fn_0'), llvm), /Missing.*target stack frame/, attributes);
+		const inlined = plan([['uvm_aot_fn_0', 224], ['uvm_aot_fn_1', 48]], llvm);
+		assert.equal(inlined.maximumPathBytes, 272, 'inlined helper bodies still carry their call edges');
+	}
+});
+
+test('stack graph accepts reordered definitions but rejects gaps, duplicate and unparsed signatures', () => {
+	const zero = 'define i32 @uvm_aot_fn_0(ptr %ctx) !dbg !3 {\n ret i32 0\n}\n';
+	const one = 'define i32 @uvm_aot_fn_1(ptr %ctx) strictfp {\n %r = call i32 @uvm_aot_fn_0(ptr %ctx)\n ret i32 %r\n}\n';
+	const frames = [['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 64]];
+	assert.deepEqual(plan(frames, one + zero), plan(frames, zero + one));
+	assert.throws(() => plan(frames, one), /Missing or unordered/);
+	assert.throws(() => plan(frames, zero + zero), /Duplicate generated application function/);
+	assert.throws(() => plan(frames, zero.replace('define i32', 'define i64')), /Unsupported generated application definition/);
 });

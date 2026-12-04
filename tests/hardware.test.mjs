@@ -64,9 +64,10 @@ test('Hosyond board retains supplied pins and claims its onboard LCD/touch auxil
 	}
 	assert.throws(() => validateHardwareConfig({ target, display, buses: [{ kind: 'i2c', port: 0, pins: { sda: 2, scl: 14 } }] }), /dedicated I2C/);
 	assert.throws(() => validateHardwareConfig({ target, display: { ...display, width: 241 } }), /ILI9341/);
-	for (const pin of [0, 4, 19, 20, 35]) {
+	for (const pin of [0, 19, 20, 35]) {
 		assert.throws(() => validateHardwareConfig({ target, gpios: [{ pin, direction: 'output' }] }), /not exposed|reserved/);
 	}
+	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 4, direction: 'output' }] }).gpios[0].pin, 4, 'Audio pins stay available when no audio binding is linked');
 	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 3, direction: 'output' }] }).gpios[0].pin, 3);
 	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 45, direction: 'output' }] }).gpios[0].pin, 45, 'Headless apps may manage the backlight explicitly');
 });

@@ -9,6 +9,8 @@
 		"moduleResolution": "Bundler",
 		"moduleDetection": "force",
 		"paths": {
+			"@silicts/audio": ["./sdk/audio/index.ts"],
+			"@uvm/audio": ["./sdk/audio/index.ts"],
 			"@silicts/thread": ["./sdk/thread/index.ts"],
 			"@uvm/thread": ["./sdk/thread/index.ts"],
 			"@silicts/fs": ["./sdk/fs/index.ts"],

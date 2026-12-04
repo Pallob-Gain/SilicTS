@@ -16,10 +16,10 @@ export function boardPolicyHash(policy) {
 export function createPolicy(board, hardware, { onboard = false, drivers } = {}) {
 	const chip = chipForBoard(board);
 	const uart = board.firmware?.consoleUart, peripherals = chip.peripherals;
-	const selected = drivers ?? ['display', 'touch'].flatMap(kind => hardware[kind] ?
+	const selected = drivers ?? ['display', 'touch', 'audio'].flatMap(kind => hardware[kind] ?
 		[resolveDriver(kind, hardware[kind].driver, { baseDir: boardOrigin(board)?.directory })] : []);
 	const policy = {
-		version: 1,
+		version: hardware.audio ? 2 : 1,
 		pins: chip.pins.map(pin => ({ number: pin.number,
 			capabilities: pin.capabilities.reduce((mask, item) => mask | (1 << PIN_CAPABILITIES.indexOf(item)), 0),
 			available: board.exposedPins.includes(pin.number) && !Object.hasOwn(board.reservedPins, pin.number) })),
@@ -37,12 +37,13 @@ export function createPolicy(board, hardware, { onboard = false, drivers } = {})
 			} : null, address: driver.address ?? null,
 			maxFrequencyHz: driver.maxFrequencyHz })),
 	};
+	if (hardware.audio) policy.i2sPorts = [...chip.i2sPorts ?? []];
 	policy.sha256 = boardPolicyHash(policy);
 	return policy;
 }
 
 export function validateBoardPolicy(policy) {
-	if (!policy || policy.version !== 1 || !/^[0-9a-f]{64}$/.test(policy.sha256) || boardPolicyHash(policy) !== policy.sha256)
+	if (!policy || ![1, 2].includes(policy.version) || !/^[0-9a-f]{64}$/.test(policy.sha256) || boardPolicyHash(policy) !== policy.sha256)
 		throw new Error('Invalid frozen board policy or SHA-256 mismatch');
 	if (JSON.stringify(policy).length > 65536) throw new Error('Board policy exceeds size limit');
 	const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
@@ -50,7 +51,7 @@ export function validateBoardPolicy(policy) {
 		new Set(policy.pins.map(pin => pin.number)).size !== policy.pins.length ||
 		policy.pins.some(pin => !integer(pin.number, 0, 63) || !integer(pin.capabilities, 1, 1023) || typeof pin.available !== 'boolean'))
 		throw new Error('Invalid frozen board pins');
-	for (const key of ['spiPorts', 'i2cPorts', 'uartPorts', 'cpuFrequenciesMHz']) {
+	for (const key of ['spiPorts', 'i2cPorts', 'uartPorts', 'cpuFrequenciesMHz', ...(policy.version === 2 ? ['i2sPorts'] : [])]) {
 		const values = policy[key], frequency = key === 'cpuFrequenciesMHz';
 		if (!Array.isArray(values) || values.length > 16 || new Set(values).size !== values.length || values.some(item => !integer(item, frequency ? 1 : 0, frequency ? 1000 : 15)))
 			throw new Error(`Invalid board policy ${key}`);
@@ -68,14 +69,15 @@ export function validateBoardPolicy(policy) {
 		new Set(peripherals.adcPins).size !== peripherals.adcPins.length || peripherals.adcPins.some(pin => !policy.pins.some(item => item.number === pin && (item.capabilities & 512))))
 		throw new Error('Invalid board ADC capabilities');
 	for (const key of ['ledcChannels', 'pcntUnits', 'mcpwmGroups', 'rmtTxChannels']) if (!integer(peripherals[key], 0, 64)) throw new Error('Invalid board peripheral capacity');
-	if (!Array.isArray(policy.drivers) || policy.drivers.length > 2 || new Set(policy.drivers.map(driver => driver.kind)).size !== policy.drivers.length)
+	if (!Array.isArray(policy.drivers) || policy.drivers.length > (policy.version === 2 ? 3 : 2) || new Set(policy.drivers.map(driver => driver.kind)).size !== policy.drivers.length)
 		throw new Error('Invalid selected driver policies');
 	for (const driver of policy.drivers) {
-		if (!['display', 'touch'].includes(driver.kind) || !['spi', 'i2c', 'virtual', 'none'].includes(driver.transport) ||
+		if (!(policy.version === 2 ? ['display', 'touch', 'audio'] : ['display', 'touch']).includes(driver.kind) || !(policy.version === 2 ? ['spi', 'i2c', 'virtual', 'none', 'i2s'] : ['spi', 'i2c', 'virtual', 'none']).includes(driver.transport) ||
 			typeof driver.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(driver.id) ||
 			typeof driver.version !== 'string' || driver.version.length > 32 || !/^[0-9a-f]{64}$/.test(driver.sha256) ||
-			!integer(driver.maxFrequencyHz, 0, 80000000) || (driver.address !== null && !integer(driver.address, 8, 0x77)))
+			!integer(driver.maxFrequencyHz, driver.kind === 'audio' ? 1 : 0, driver.kind === 'audio' ? 1000000 : 80000000) || (driver.address !== null && !integer(driver.address, 8, 0x77)))
 			throw new Error('Invalid selected driver policy');
+		if (driver.kind === 'audio' && (driver.transport !== 'i2s' || driver.geometry !== null)) throw new Error('Invalid selected audio driver policy');
 		const geometry = driver.geometry;
 		if (geometry !== null && (!geometry || !integer(geometry.nativeWidth, 1, 4096) || !integer(geometry.nativeHeight, 1, 4096) ||
 			typeof geometry.exact !== 'boolean' || !Array.isArray(geometry.rotations) || !geometry.rotations.length || geometry.rotations.length > 4 ||
@@ -117,5 +119,6 @@ export function resolveHardwareChip(hardware) {
 	return { id: hardware.chip,
 		pins: policy.pins.map(pin => ({ number: pin.number, capabilities: PIN_CAPABILITIES.filter((_, bit) => pin.capabilities & (1 << bit)) })),
 		spiPorts: policy.spiPorts, i2cPorts: policy.i2cPorts, uartPorts: policy.uartPorts,
+		...(policy.version === 2 ? { i2sPorts: policy.i2sPorts } : {}),
 		cpuFrequenciesMHz: policy.cpuFrequenciesMHz, peripherals: policy.peripherals };
 }

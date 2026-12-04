@@ -219,6 +219,16 @@ target/debug/uvm-aot out/application.uvm --emit-llvm out/application.ll --emit-h
 
 `--emit-registration` can emit a reusable firmware/host factory instead. The Rust emitter exposes `emit_host_with_registries` and `emit_registration_with_registries`; the existing single-registry functions remain supported. These low-level options are not yet forwarded by `node tools/silicts.mjs aot` or the standard firmware assembly command. A custom host/build integration supplies the provider and its async registry explicitly.
 
+## ESP native transport
+
+The ESP networking and filesystem providers pass bounded typed descriptors from Rust to C. Argument construction uses a fixed stack array of at most eight descriptors. Submission copies descriptors, NUL-terminated text and one optional binary chunk into a single C-owned allocation; the worker never retains a pointer into Rust's request. Binary chunks remain limited to 4096 bytes, filesystem text to 256 bytes per value, and network text to 16 KiB in total. Embedded NUL in text is rejected; use a Buffer for binary data.
+
+Handles cross this internal boundary as exact kind, identity and generation fields. Completions encode the same fields in a fixed 17-byte record, preserving both 64-bit values without decimal formatting or JSON parsing. The internal layout does not change the `.uvm` package format, trusted import signatures, native-library ABI or SDK APIs. Configuration and metadata that an SDK API explicitly represents as JSON remain JSON.
+
+The C allocation stays alive until completion acknowledgement or cancellation cleanup. A full runtime completion queue retains the owned outcome for retry; cancellation interrupts native I/O and waits for its current owner before freeing its buffer. TLS retries therefore keep the same buffer address. Ordinary application callbacks still resume only on their runtime owner.
+
+The [native transport tests](../tests/native-transport.test.mjs) check C/Rust layouts, deep-copy lifetime, full-width handles, bounded input, allocation failure, completion backpressure and cancellation. Their allocation comparison excludes network I/O and reports host-only timing; firmware and device measurements are separate.
+
 ## Validation and current boundaries
 
 - [Runtime tests](../runtime/src/native_async.rs) exercise cross-thread owned completions, owner-only resumption, cancellation, stale identities, partial-start rejection, panic/reset/drop cleanup, bounded queues, and copied mutable buffer views. They compare interpreter execution with an independent native ABI continuation fixture.

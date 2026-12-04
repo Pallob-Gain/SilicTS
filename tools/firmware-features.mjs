@@ -8,9 +8,9 @@ import { nativeDriver } from '../hardware/drivers.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
-	return ['display', 'touch'].flatMap(kind => {
+	return ['display', 'touch', 'audio'].flatMap(kind => {
 		const id = features[kind + 'Driver'];
-		if (!features.gui || id == null) return [];
+		if (!(kind === 'audio' ? features.audio : features.gui) || id == null) return [];
 		const selected = nativeDriver(kind, id, { project });
 		const locked = policies.find(policy => policy.kind === kind);
 		if (locked && (locked.id !== selected.driver.id || locked.version !== selected.driver.version || locked.sha256 !== selected.driver.sha256))
@@ -56,6 +56,8 @@ export function firmwareFeatures(description) {
 	}
 	return {
 		gui: Boolean(hardware?.display),
+		audio: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.audio.')),
+		audioDriver: hardware?.audio?.driver ?? null,
 		displayDriver: hardware?.display?.driver ?? null,
 		touchDriver: hardware?.display ? (hardware.touch ?? firmwareLegacyTouch(hardware))?.driver ?? null : null,
 		network: required.size > 0,
@@ -74,8 +76,9 @@ export function validateFirmwareFeatures(features, description) {
 	const filesystemKeys = [...legacyKeys, 'filesystem', 'filesystemDrivers'];
 	const driverKeys = [...filesystemKeys, 'displayDriver', 'touchDriver'];
 	const peripheralKeys = [...driverKeys, 'peripheralDrivers'];
+	const threadKeys = [...peripheralKeys, 'threading'];
 	const keys = features && typeof features === 'object' ? Object.keys(features) : [];
-	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : keys.length === 8 ? peripheralKeys : Object.keys(expected);
+	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : keys.length === 8 ? peripheralKeys : keys.length === 9 ? threadKeys : Object.keys(expected);
 	if (!features || typeof features !== 'object' || Array.isArray(features)
 		|| keys.length !== schema.length || schema.some(key => !Object.hasOwn(features, key))
 		|| features.gui !== expected.gui || features.network !== expected.network
@@ -84,10 +87,17 @@ export function validateFirmwareFeatures(features, description) {
 		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)
 		|| (keys.length >= 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))
 		|| (keys.length >= 8 && JSON.stringify(features.peripheralDrivers) !== JSON.stringify(expected.peripheralDrivers))
-		|| (features.threading ?? false) !== expected.threading) {
+		|| (features.threading ?? false) !== expected.threading
+		|| (features.audio ?? false) !== expected.audio || (features.audioDriver ?? null) !== expected.audioDriver) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
+}
+
+// Versioned native network pruning policy; retained separately from the legacy
+// feature schema so previously built firmware manifests remain uploadable.
+export function firmwareNetworkSelection(features) {
+	return { version: 1, tcp: Boolean(features.networkApis?.includes('tcp')) };
 }
 
 // All platform sources/dependencies added to the generated IDF component live
@@ -111,7 +121,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		defines.push('UVM_WITH_THREADING');
 		cargoFeatures.push('threading');
 	}
-	if (features.gui) {
+	if (features.gui || features.audio) {
 		for (const { driver, native } of firmwareDriverPackages(features, { project, policies })) {
 			for (const file of native.sources) {
 				const source = path.resolve(driver.baseDirectory, file);
@@ -120,6 +130,9 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 			requires.push(...native.requires);
 			defines.push(...native.defines);
 		}
+	}
+	if (features.audio) { sources.push('uvm_audio.c'); defines.push('UVM_WITH_AUDIO'); }
+	if (features.gui) {
 		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');
 	}
@@ -127,6 +140,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		sources.push('uvm_network.c', 'uvm_network_http.c', 'uvm_network_request.c');
 		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip', 'json');
 	}
+	if (features.network && firmwareNetworkSelection(features).tcp) defines.push('UVM_WITH_TCP');
 	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
 	if (features.filesystem) {
 		sources.push('uvm_filesystem.c');
