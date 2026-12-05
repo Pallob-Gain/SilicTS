@@ -78,6 +78,13 @@ impl Session {
     /// Open immutable metadata on the UI thread; application code starts only
     /// on its worker. Even an infinite startup cannot block opening the window.
     pub fn load_async(path: &Path, budget: u64) -> Result<Self, String> {
+        Self::load_async_with_audio(path, budget, crate::audio::Settings::silent())
+    }
+    pub fn load_async_with_audio(
+        path: &Path,
+        budget: u64,
+        audio: crate::audio::Settings,
+    ) -> Result<Self, String> {
         let package = load_package(path)?;
         let metadata = package.description_json();
         let description: Value =
@@ -87,7 +94,7 @@ impl Session {
             "assets":description["assets"], "states":[], "widgets":[], "updates":[],
             "gpio":[], "serial":[], "serialTx":[], "logs":[], "logLevels":[],
             "faulted":false, "disposed":false, "failure":null, "metrics":{}});
-        let worker = worker::Worker::start(path.to_owned(), budget, metadata)?;
+        let worker = worker::Worker::start_with_audio(path.to_owned(), budget, metadata, audio)?;
         Ok(Self {
             runtime: None,
             worker: Some(worker),

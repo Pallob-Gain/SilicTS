@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub package: PathBuf,
+    pub audio: crate::audio::Settings,
+    pub list_audio_devices: bool,
     pub budget: u64,
     pub asset_cache_mib: u32,
     pub hardware: Option<String>,
@@ -16,11 +18,13 @@ pub struct Options {
 }
 
 impl Options {
-    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\n";
+    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n      [--audio system|silent] [--audio-input default|input:N|NAME]\n      [--audio-output default|output:N|NAME]\n  uvm-simulator --list-audio-devices\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\nSystem audio uses the OS default endpoints; capture/playback open only when requested.\nSmoke tests always use deterministic silent audio.\n";
 
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
             package: PathBuf::new(),
+            audio: crate::audio::Settings::default(),
+            list_audio_devices: false,
             budget: uvm_runtime::DEFAULT_BUDGET,
             asset_cache_mib: 4,
             hardware: None,
@@ -43,13 +47,51 @@ impl Options {
                 }
                 match argument.as_str() {
                     "--gui" => options.gui = true,
+                    "--list-audio-devices" => options.list_audio_devices = true,
                     "--smoke-test" => options.smoke = true,
-                    "--hardware" | "--display" | "--budget" | "--serial" | "--asset-cache-mib" => {
+                    "--hardware" | "--display" | "--budget" | "--serial" | "--asset-cache-mib"
+                    | "--audio" | "--audio-input" | "--audio-output" => {
                         let value = arguments
                             .next()
                             .filter(|value| !value.starts_with("--"))
                             .ok_or_else(|| format!("Missing value for {argument}"))?;
                         match argument.as_str() {
+                            "--audio" => {
+                                options.audio.enabled = match value.as_str() {
+                                    "system" => true,
+                                    "silent" => false,
+                                    _ => return Err("Audio must be system or silent".into()),
+                                }
+                            }
+                            "--audio-input" | "--audio-output" => {
+                                if value.is_empty()
+                                    || value.len() > 512
+                                    || value.chars().any(|c| c.is_ascii_control())
+                                {
+                                    return Err("Invalid audio device selector".into());
+                                }
+                                let direction = if argument == "--audio-input" {
+                                    "input"
+                                } else {
+                                    "output"
+                                };
+                                if value.starts_with("input:") || value.starts_with("output:") {
+                                    if !value.strip_prefix(&format!("{direction}:")).is_some_and(
+                                        |id| {
+                                            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                                        },
+                                    ) {
+                                        return Err(format!(
+                                            "Audio {direction} selector must use {direction}:N"
+                                        ));
+                                    }
+                                }
+                                if argument == "--audio-input" {
+                                    options.audio.input = Some(value);
+                                } else {
+                                    options.audio.output = Some(value);
+                                }
+                            }
                             "--hardware" => {
                                 if !matches!(value.as_str(), "esp32s3" | "desktop") {
                                     return Err("Hardware must be esp32s3 or desktop".into());
@@ -86,14 +128,25 @@ impl Options {
                     }
                     _ => return Err(format!("Unknown option: {argument}")),
                 }
-            } else if options.package.as_os_str().is_empty() {
+            } else if options.package.as_os_str().is_empty() && !options.list_audio_devices {
                 options.package = PathBuf::from(argument);
             } else {
                 return Err(format!("Unexpected argument: {argument}"));
             }
         }
+        if options.list_audio_devices {
+            if !options.package.as_os_str().is_empty() || seen.len() != 1 {
+                return Err(
+                    "--list-audio-devices does not accept a package or other options".into(),
+                );
+            }
+            return Ok(options);
+        }
         if options.package.as_os_str().is_empty() {
             return Err("A compiled package path is required; use --help for usage".into());
+        }
+        if options.smoke {
+            options.audio.enabled = false;
         }
         validate_serial(&options.serial)?;
         Ok(options)
@@ -185,6 +238,58 @@ mod tests {
     use super::*;
     fn parse(values: &[&str]) -> Result<Options, String> {
         Options::parse(values.iter().map(|value| (*value).to_owned()))
+    }
+    #[test]
+    fn audio_device_listing_does_not_require_a_package() {
+        assert!(parse(&["--list-audio-devices"]).unwrap().list_audio_devices);
+        assert!(parse(&["--list-audio-devices", "--help"]).unwrap().help);
+        for args in [
+            vec!["x.uvm", "--list-audio-devices"],
+            vec!["--list-audio-devices", "x.uvm"],
+            vec!["--list-audio-devices", "--audio", "system"],
+            vec!["--list-audio-devices", "--list-audio-devices"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
+    fn audio_defaults_selectors_and_smoke_mode_are_explicit() {
+        let defaults = parse(&["x.uvm"]).unwrap();
+        assert!(defaults.audio.enabled);
+        assert!(defaults.audio.input.is_none() && defaults.audio.output.is_none());
+        let selected = parse(&[
+            "x.uvm",
+            "--audio-input",
+            "input:2",
+            "--audio-output",
+            "Speakers (USB)",
+        ])
+        .unwrap();
+        assert_eq!(selected.audio.input.as_deref(), Some("input:2"));
+        assert_eq!(selected.audio.output.as_deref(), Some("Speakers (USB)"));
+        assert!(
+            !parse(&["x.uvm", "--audio", "silent"])
+                .unwrap()
+                .audio
+                .enabled
+        );
+        assert!(
+            !parse(&["x.uvm", "--audio", "system", "--smoke-test"])
+                .unwrap()
+                .audio
+                .enabled
+        );
+        for args in [
+            vec!["x.uvm", "--audio", "bad"],
+            vec!["x.uvm", "--audio-input", "output:0"],
+            vec!["x.uvm", "--audio-output", "output:x"],
+            vec!["x.uvm", "--audio-input", "a\nb"],
+            vec!["x.uvm", "--audio-input", ""],
+            vec!["x.uvm", "--audio", "system", "--audio", "silent"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["x.uvm", "--audio-input", &"a".repeat(513)]).is_err());
     }
     #[test]
     fn native_options_are_bounded_and_do_not_select_tcp_implicitly() {

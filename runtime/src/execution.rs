@@ -1131,6 +1131,9 @@ include!("promise_execution.rs");
 #[cfg(test)]
 #[path = "aot_scalar_tests.rs"]
 mod aot_scalar_tests;
+#[cfg(test)]
+#[path = "aot_property_tests.rs"]
+mod aot_property_tests;
 
 #[cfg(test)]
 mod accounting_tests {

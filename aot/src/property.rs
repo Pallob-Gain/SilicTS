@@ -1,0 +1,284 @@
+// SilicTS verified own-data property call specialization. No project license selected.
+use crate::ir::{Function, Operation, Program};
+use std::fmt::Write;
+use uvm_runtime::aot::{Constant, PropertyKernel};
+
+fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+    Operation::Value { opcode, a, b, c }
+}
+
+// Match the entire generated helper, including its accessor fallback. Names and
+// TypeScript interface assertions never establish these execution semantics.
+fn recognize(program: &Program, function: &Function) -> Option<PropertyKernel> {
+    if !function.modern_values
+        || function.is_async
+        || function.captures != 0
+        || function.receives_this
+        || function.rest_index.is_some()
+        || !function.handlers.is_empty()
+        || function.blocks.iter().any(|block| block.catch.is_some())
+    {
+        return None;
+    }
+    let set = match (function.arity, function.registers, function.blocks.len()) {
+        (2, 12, 13) => false,
+        (3, 15, 15) => true,
+        _ => return None,
+    };
+    let Operation::Value {
+        opcode: 0,
+        b: undefined,
+        ..
+    } = function.blocks[3].operation
+    else {
+        return None;
+    };
+    if program.constants.get(undefined) != Some(&Constant::Undefined) {
+        return None;
+    }
+    let expected = if set {
+        vec![
+            value(3, 3, 0, 0),
+            value(3, 4, 1, 0),
+            value(55, 5, 19, (2 << 16) | 3),
+            value(0, 7, undefined, 0),
+            value(9, 6, 5, 7),
+            Operation::Branch {
+                register: 6,
+                when_false: 11,
+            },
+            value(3, 8, 0, 0),
+            value(3, 9, 1, 0),
+            value(3, 10, 2, 0),
+            value(55, 11, 2, (3 << 16) | 8),
+            Operation::Return { register: 11 },
+            value(3, 12, 0, 0),
+            value(3, 13, 2, 0),
+            value(57, 14, 5, (2 << 16) | 12),
+            Operation::Return { register: 2 },
+        ]
+    } else {
+        vec![
+            value(3, 2, 0, 0),
+            value(3, 3, 1, 0),
+            value(55, 4, 18, (2 << 16) | 2),
+            value(0, 6, undefined, 0),
+            value(9, 5, 4, 6),
+            Operation::Branch {
+                register: 5,
+                when_false: 10,
+            },
+            value(3, 7, 0, 0),
+            value(3, 8, 1, 0),
+            value(55, 9, 1, (2 << 16) | 7),
+            Operation::Return { register: 9 },
+            value(3, 10, 0, 0),
+            value(57, 11, 4, (1 << 16) | 10),
+            Operation::Return { register: 11 },
+        ]
+    };
+    if function
+        .blocks
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .any(|(pc, (block, expected))| block.pc != pc || block.operation != expected)
+    {
+        return None;
+    }
+    Some(PropertyKernel {
+        version: 1,
+        operation: if set { 2 } else { 1 },
+        instructions: if set { 11 } else { 10 },
+        operation_pc: if set { 9 } else { 8 },
+        return_pc: if set { 10 } else { 9 },
+        key_copies: 3,
+    })
+}
+
+pub(crate) fn kernels(program: &Program) -> Vec<Option<PropertyKernel>> {
+    program
+        .functions
+        .iter()
+        .map(|function| recognize(program, function))
+        .collect()
+}
+
+/// The caller already charged its CALL instruction and flushed native locals.
+/// A declined guard has no effects. Only the generic path creates a callee frame.
+pub(crate) fn emit_try(
+    out: &mut String,
+    pc: usize,
+    target: usize,
+    destination: usize,
+    arguments: usize,
+    next: &str,
+) {
+    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %{next}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  ret i32 %property_{pc}\nproperty_generic_{pc}:").unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Block;
+
+    fn fixture(set: bool) -> Program {
+        let operations = if set {
+            vec![
+                value(3, 3, 0, 0),
+                value(3, 4, 1, 0),
+                value(55, 5, 19, 131075),
+                value(0, 7, 0, 0),
+                value(9, 6, 5, 7),
+                Operation::Branch {
+                    register: 6,
+                    when_false: 11,
+                },
+                value(3, 8, 0, 0),
+                value(3, 9, 1, 0),
+                value(3, 10, 2, 0),
+                value(55, 11, 2, 196616),
+                Operation::Return { register: 11 },
+                value(3, 12, 0, 0),
+                value(3, 13, 2, 0),
+                value(57, 14, 5, 131084),
+                Operation::Return { register: 2 },
+            ]
+        } else {
+            vec![
+                value(3, 2, 0, 0),
+                value(3, 3, 1, 0),
+                value(55, 4, 18, 131074),
+                value(0, 6, 0, 0),
+                value(9, 5, 4, 6),
+                Operation::Branch {
+                    register: 5,
+                    when_false: 10,
+                },
+                value(3, 7, 0, 0),
+                value(3, 8, 1, 0),
+                value(55, 9, 1, 131079),
+                Operation::Return { register: 9 },
+                value(3, 10, 0, 0),
+                value(57, 11, 4, 65546),
+                Operation::Return { register: 11 },
+            ]
+        };
+        Program {
+            fingerprint: 0,
+            abi_version: uvm_runtime::aot::ABI_VERSION,
+            constants: vec![Constant::Undefined],
+            functions: vec![Function {
+                name: "unrelated_name".into(),
+                registers: if set { 15 } else { 12 },
+                arity: if set { 3 } else { 2 },
+                captures: 0,
+                is_async: false,
+                receives_this: false,
+                rest_index: None,
+                modern_values: true,
+                handlers: Vec::new(),
+                blocks: operations
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pc, operation)| Block {
+                        pc,
+                        operation,
+                        catch: None,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn property_proof_checks_every_instruction_and_never_trusts_name() {
+        for set in [false, true] {
+            let program = fixture(set);
+            let kernel = kernels(&program)[0].expect("canonical helper");
+            assert_eq!(kernel.operation, if set { 2 } else { 1 });
+            assert_eq!(kernel.instructions, if set { 11 } else { 10 });
+            assert_eq!(kernel.key_copies, 3);
+            for pc in 0..program.functions[0].blocks.len() {
+                let mut changed = program.clone();
+                changed.functions[0].name = "__get_property".into();
+                changed.functions[0].blocks[pc].operation = Operation::Return { register: 0 };
+                assert!(kernels(&changed)[0].is_none(), "changed pc {pc}");
+            }
+            for case in 0..9 {
+                let mut changed = program.clone();
+                match case {
+                    0 => changed.functions[0].captures = 1,
+                    1 => changed.functions[0].is_async = true,
+                    2 => changed.functions[0].receives_this = true,
+                    3 => changed.functions[0].rest_index = Some(0),
+                    4 => changed.constants[0] = Constant::Null,
+                    5 => changed.functions[0].modern_values = false,
+                    6 => {
+                        changed.functions[0].blocks[2].catch = Some(crate::ir::CatchTarget {
+                            block: 3,
+                            register: 0,
+                        })
+                    }
+                    7 => changed.functions[0].blocks[3].pc = 0,
+                    _ => changed.functions[0].blocks.push(Block {
+                        pc: 15,
+                        operation: Operation::Return { register: 0 },
+                        catch: None,
+                    }),
+                }
+                assert!(kernels(&changed)[0].is_none(), "changed metadata {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn property_emission_keeps_generic_fallback_and_omits_fast_calls_without_optimization() {
+        let mut program = fixture(false);
+        program.functions.push(Function {
+            name: "caller".into(),
+            registers: 3,
+            arity: 2,
+            captures: 0,
+            is_async: false,
+            receives_this: false,
+            rest_index: None,
+            modern_values: true,
+            handlers: Vec::new(),
+            blocks: vec![
+                Block {
+                    pc: 0,
+                    operation: Operation::Call {
+                        target: 0,
+                        destination: 2,
+                        arguments: 2 << 16,
+                    },
+                    catch: None,
+                },
+                Block {
+                    pc: 1,
+                    operation: Operation::Return { register: 2 },
+                    catch: None,
+                },
+            ],
+        });
+        let optimized = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(optimized.contains("; Verified own-data property kernels: 1"));
+        assert!(optimized.contains("call i32 @uvm_aot_try_property_call"));
+        assert!(optimized.contains("i32 4, label %property_generic_0"));
+        assert!(optimized.contains("call i32 @uvm_aot_prepare_call"));
+        let strict = crate::emit_llvm_inner(
+            &program,
+            "x86_64-pc-windows-msvc",
+            false,
+            crate::MAX_LLVM_BYTES,
+        )
+        .unwrap();
+        assert!(!strict.contains("call i32 @uvm_aot_try_property_call"));
+        let registration =
+            crate::emit_registration(&program, std::path::Path::new("fixture.uvm"), None).unwrap();
+        assert!(registration.contains("(0, PropertyKernel { version: 1, operation: 1, instructions: 10, operation_pc: 8, return_pc: 9, key_copies: 3 })"));
+        assert!(registration.contains("property_kernels: &'static [(u32, PropertyKernel)] = &["));
+        assert!(registration.contains("CompiledProgram::new_with_kernels"));
+    }
+}

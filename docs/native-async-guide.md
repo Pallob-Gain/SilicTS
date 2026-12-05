@@ -30,7 +30,7 @@ The completion channel uses a mutex and is intended for ordinary thread or task 
 
 `Request`, `CompletionSender`, and completion data can cross threads. Managed application `Value`, `Rc`, callback closures, and borrowed VM buffers cannot. String and buffer arguments are copied before the provider starts; a typed view copies only its visible byte range. Application mutations after the call do not alter the submitted request.
 
-An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v5](spec/aot-abi-v5.md).
+An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v6](spec/aot-abi-v6.md).
 
 ## Declaring an SDK operation
 

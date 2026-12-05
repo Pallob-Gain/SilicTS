@@ -1,5 +1,6 @@
 // uVM native desktop host. Project license not yet selected.
 pub mod app;
+pub mod audio;
 pub mod options;
 pub mod renderer;
 pub mod serial;

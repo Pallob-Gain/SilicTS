@@ -74,7 +74,7 @@ fn exported_constants_preserve_numeric_bits_and_own_strings() {
         Value::String("literal".into()),
     ];
     let mut ir = package.aot_ir();
-    assert_eq!(ir.abi_version, 5);
+    assert_eq!(ir.abi_version, crate::aot::ABI_VERSION);
     assert!(matches!(ir.constants[0], Constant::Undefined));
     assert!(matches!(ir.constants[1], Constant::Null));
     assert!(matches!(ir.constants[2], Constant::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));

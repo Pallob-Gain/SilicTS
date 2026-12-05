@@ -586,7 +586,14 @@ pub(super) fn invoke(
         Import::Canvas(op) => return super::canvas::invoke(op, arguments, native),
         #[cfg(feature = "native-widgets")]
         Import::Video(op) => return super::video::invoke(op, arguments, native),
-        Import::AudioIsSimulated => return Ok(Value::Bool(cfg!(not(target_os = "espidf")))),
+        Import::AudioIsSimulated => {
+            #[cfg(not(target_os = "espidf"))]
+            if let Some(provider) = &native.host_provider {
+                let provider = provider.borrow();
+                if provider.handles("silicts.audio.open") { return Ok(Value::Bool(provider.is_simulated())); }
+            }
+            return Ok(Value::Bool(cfg!(not(target_os = "espidf"))));
+        }
         #[cfg(feature = "native-widgets")]
         Import::UiBindEvent => return super::ui_events::bind(arguments, native),
         Import::DisplayBrightness => {

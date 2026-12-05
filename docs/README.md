@@ -78,6 +78,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
+| [AOT native ABI v6](spec/aot-abi-v6.md) | Guarded compact-record field calls, retaining scalar kernels, exact boundaries and strict budgets |
+| [In-memory object layouts](object-layout-guide.md) | Shared field layouts, reference identity, native access, JSON boundaries and current limits |
 | [AOT native ABI v5](spec/aot-abi-v5.md) | Verified scalar calls and callback adapters, retaining exact primitive boundaries, bounded checkpoints and strict budgets |
 | [UVM31 JPEG video](spec/package-v31.md) | Ref-owned native RGB565 surfaces, bounded async JPEG submission and buffer leases |
 | [UVM30 Canvas refs](spec/package-v30.md) | Persistent native bitmap commands, sequence acknowledgement, and captured UI callbacks |

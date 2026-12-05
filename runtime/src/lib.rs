@@ -17,6 +17,7 @@ pub mod host_view;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
+mod object_shapes;
 mod widgets;
 pub use values::valid_value_operation;
 pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
@@ -39,6 +40,8 @@ mod hardware;
 mod io;
 pub mod native;
 pub mod native_async;
+#[cfg(not(target_os = "espidf"))]
+pub mod host_services;
 pub mod network;
 mod peripherals;
 mod primitives;
@@ -2343,6 +2346,8 @@ struct NativeState {
     asynchronous: async_state::Scheduler,
     native_async: native_async::State,
     #[cfg(not(target_os = "espidf"))]
+    host_provider: Option<host_services::Shared>,
+    #[cfg(not(target_os = "espidf"))]
     network: network::Service,
     #[cfg(not(target_os = "espidf"))]
     filesystem: filesystem::Service,
@@ -2448,6 +2453,7 @@ impl NativeState {
             self.network.storage_bytes()
                 + self.filesystem.storage_bytes()
                 + self.audio.storage_bytes()
+                + self.host_provider.as_ref().map_or(0, |p| p.borrow().storage_bytes())
         }
         #[cfg(target_os = "espidf")]
         {
@@ -2588,6 +2594,8 @@ pub struct Runtime {
     package: Package,
     compiled: Option<aot::CompiledProgram>,
     platform: Option<platform::SharedHardware>,
+    #[cfg(not(target_os = "espidf"))]
+    host_provider: Option<host_services::Shared>,
     budget: u64,
     control: ExecutionControl,
     states: Vec<Value>,
@@ -2714,6 +2722,8 @@ impl Runtime {
             return Err("fixed AOT execution requires matching native registration".into());
         }
         let mut runtime = Self {
+            #[cfg(not(target_os = "espidf"))]
+            host_provider: if platform.is_none() { host_services::current() } else { None },
             package,
             compiled,
             platform,
@@ -2773,6 +2783,14 @@ impl Runtime {
         self.native.filesystem.poll();
         #[cfg(not(target_os = "espidf"))]
         self.native.audio.poll();
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(provider) = self.native.host_provider.clone() {
+            let result = provider.borrow_mut().poll();
+            if let Err(error) = result {
+                self.platform_failure(error, "host service");
+                return true;
+            }
+        }
         let provider_result = self
             .native
             .platform
@@ -2925,6 +2943,8 @@ impl Runtime {
         self.native.filesystem.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.native.audio.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(provider) = self.native.host_provider.take() { provider.borrow_mut().shutdown(); }
         #[cfg(feature = "native-widgets")]
         self.native.ui_events.clear();
         self.native.release_managed_values();
@@ -2961,6 +2981,8 @@ impl Runtime {
 
     fn reset(&mut self) {
         self.release();
+        #[cfg(not(target_os = "espidf"))]
+        { self.native.host_provider = self.host_provider.clone(); }
         self.reset_profile();
         self.control.clear_watchdog();
         self.native.system = system::SystemState::with_control(self.control.clone());
@@ -3931,6 +3953,8 @@ impl Drop for NativeState {
         self.filesystem.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.audio.shutdown();
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(provider) = self.host_provider.take() { provider.borrow_mut().shutdown(); }
         self.release_managed_values();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.

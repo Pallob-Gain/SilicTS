@@ -1,0 +1,1 @@
+Synthetic decoder test tones, copied as 16 complete frames from the local codec-probe MP3 and AAC fixtures used for the project audio decoder checks. These contain test-tone audio, not a music recording. The MP3 tag is omitted; AAC uses ADTS framing. Tests verify actual decoded samples, stream-format matching and cancellation.

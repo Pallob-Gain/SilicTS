@@ -109,6 +109,17 @@ checkpoint counters and branches. The larger original loop spills more counters,
 dirty flags and temporary values to the stack. These are plausible costs to
 investigate; timings alone do not assign a precise percentage to each one.
 
+## Record access and construction, 2026-12-05
+
+The later [object-layout measurements](object-layout-guide.md#esp32-s3-measurement-2026-12-05)
+compare identical packages before and after compact records and guarded native
+field calls. On ES3C28P, the measured field-update workload was 4.09 times faster,
+and four-field construction took 19.2% less time. The same section records the
+larger firmware images and matched Music RAM samples; it does not establish C++
+struct parity or an end-to-end Music frame-rate improvement. Use the
+[record benchmark fixture](../tests/fixtures/native-record-benchmark/README.md)
+to reproduce that workload separately from the arithmetic fixtures above.
+
 ## Reproduction and limits
 
 The fixture README gives isolated binding/build/upload commands. Run on the
@@ -121,5 +132,7 @@ Local evidence is retained under ignored `out/`: `native-opt-baseline.log`,
 `loop-native-opt-repeat.log`, `loop-native-sparse-repeat.log`,
 `native-aot-benchmark-sparse-serial.log`, `native-aot-integer-benchmark-sparse-serial.log`, and their firmware
 directories, build logs and upload logs. Generated firmware and toolchains are
-not committed. See [AOT ABI v3](spec/aot-abi-v3.md) for checks, numeric semantics,
-strict-budget fallback and native-object compatibility.
+not committed. The November arithmetic measurements used
+[AOT ABI v3](spec/aot-abi-v3.md). The current
+[AOT ABI v6](spec/aot-abi-v6.md) retains numeric and strict-budget guarantees and
+adds guarded record-slot calls; native objects must match the runtime ABI.

@@ -47,8 +47,8 @@ must include the matching GTK runtime and its dependencies. Follow the official
 [gtk-rs Windows setup](https://gtk-rs.org/gtk4-rs/stable/latest/book/installation_windows.html)
 when installing GTK. These commands do not change persistent environment settings.
 
-On Debian/Ubuntu, install `libgtk-4-dev`, `pkg-config`, and the normal Rust/linker
-toolchain; on Fedora use `gtk4-devel` and `pkgconf-pkg-config`. Verify
+On Debian/Ubuntu, install `libgtk-4-dev`, `libasound2-dev`, `pkg-config`, and the normal Rust/linker
+toolchain; on Fedora use `gtk4-devel`, `alsa-lib-devel`, and `pkgconf-pkg-config`. Verify
 `pkg-config --modversion gtk4` reports at least 4.8. The
 [gtk-rs Linux guide](https://gtk-rs.org/gtk4-rs/stable/latest/book/installation_linux.html)
 covers platform setup. This host does not require libadwaita.
@@ -72,8 +72,8 @@ npm run build:headless
 node tools/silicts.mjs run out/headless.uvm --gui
 ```
 
-Display-free applications without UARTs keep the CLI's startup-and-exit behavior
-unless `--gui` is supplied. UART applications open the GUI to keep their endpoints
+Display-free applications without UARTs or audio keep the CLI's startup-and-exit behavior
+unless `--gui` is supplied. UART and audio applications open the GUI to keep their endpoints
 available. `--headless` prints runtime snapshots and exits; it does not keep a
 serial endpoint open.
 
@@ -245,3 +245,20 @@ finally { Remove-Item Env:\UVM_SIMULATOR_SCREENSHOT }
 The old [Python/Tk host](../desktop/README.md) remains as an archived implementation
 reference. Its Python tests are historical comparisons and are not required for
 normal Rust simulator builds or use.
+
+## System microphone and speaker
+
+The GUI defaults to `--audio system`, using the current OS input and output endpoints. The first microphone read opens capture; the first speaker write opens playback. No OS device is opened for applications that do not use audio. The existing compiled `.uvm` package is unchanged.
+
+```sh
+node tools/silicts.mjs run --list-audio-devices
+node tools/silicts.mjs run out/audio.uvm --audio-input input:0 --audio-output output:0
+node tools/silicts.mjs run out/music.uvm --audio-output "Speakers (USB)"
+node tools/silicts.mjs run out/audio.uvm --audio silent
+# The executable also accepts these flags directly, including listing without a package:
+target/debug/uvm-simulator --list-audio-devices
+```
+
+`default`, displayed directional IDs, and exact device names are accepted. IDs may change when endpoints change; duplicate names require IDs. Selection is currently made at launch. Missing devices and permission failures reach the application as errors. Explicit silent mode and smoke tests retain the deterministic sink/zero-capture model, requiring no sound hardware.
+
+CPAL supplies native input/output callbacks. Symphonia decodes MP3 and AAC-LC ADTS on a bounded native worker; it never runs application code. Queues, conversion, cancellation, playback-tail draining and limitations are described in the [audio guide](../../docs/audio-guide.md#desktop-system-audio). These dependencies live only in this desktop crate; the generic host-service adapter is excluded from ESP-IDF, and no firmware audio driver or builder changes are involved. See [third-party notices](THIRD_PARTY_AUDIO.md).

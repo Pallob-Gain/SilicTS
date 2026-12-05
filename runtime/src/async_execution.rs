@@ -1,5 +1,141 @@
 // uVM shared resumable execution services. Project license not selected.
 impl Machine<'_> {
+    /// Guarded data-only canonical property call. All declining paths retain
+    /// the original callee, including its exact quota/depth/failure locations.
+    pub(super) fn try_property_call(
+        &mut self,
+        function: usize,
+        destination: usize,
+        window: usize,
+    ) -> i32 {
+        const DECLINED: i32 = 4;
+        if !self.fast_enabled() || self.call_depth() as usize >= MAX_CALL_DEPTH {
+            return DECLINED;
+        }
+        let Some(kernel) = self
+            .compiled
+            .and_then(|program| program.property_kernel(function))
+        else {
+            return DECLINED;
+        };
+        let Some(range) = arguments(window, self.registers.len()) else {
+            return DECLINED;
+        };
+        if range.len() != if kernel.operation == 1 { 2 } else { 3 }
+            || destination >= self.registers.len()
+        {
+            return DECLINED;
+        }
+        let first = range.start;
+        let Some(Value::Object(object)) = self.registers[first].as_ref() else {
+            return DECLINED;
+        };
+        let object = object.clone();
+        let Some(Value::String(key)) = self.registers[first + 1].as_ref() else {
+            return DECLINED;
+        };
+        if key.len() > MAX_STRING_BYTES {
+            return DECLINED;
+        }
+        fn scalar(value: &Value) -> bool {
+            matches!(
+                value,
+                Value::Undefined
+                    | Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Primitive(_)
+            )
+        }
+        let next = if kernel.operation == 2 {
+            let Some(value) = self.registers[first + 2]
+                .as_ref()
+                .filter(|value| scalar(value))
+            else {
+                return DECLINED;
+            };
+            Some(value.clone())
+        } else {
+            None
+        };
+        // Keep the original caller roots plus all temporary helper key copies.
+        // A near-limit invocation takes the original path rather than rejecting
+        // from a conservative peak or changing the location of a fatal trap.
+        let peak = (*self.live_strings)
+            .saturating_add(self.register_strings)
+            .saturating_add(self.suspended_strings)
+            .saturating_add(key.len().saturating_mul(kernel.key_copies as usize));
+        let retained = self
+            .native
+            .retained_storage_bound(&mut self.retained_storage);
+        if peak.saturating_add(retained) > MAX_STRING_STORAGE_BYTES {
+            return DECLINED;
+        }
+        let Ok(borrowed) = object.try_borrow() else {
+            return DECLINED;
+        };
+        let Some(slot) = self.native.values.cached_property_slot(
+            &borrowed,
+            key,
+            self.function_id as u32,
+            self.failure_pc as u32,
+        ) else {
+            return DECLINED;
+        };
+        let value = borrowed.properties.get(slot).unwrap().value;
+        if !scalar(value) {
+            return DECLINED;
+        }
+        let result = next.as_ref().unwrap_or(value).clone();
+        drop(borrowed);
+        #[cfg(feature = "profiling")]
+        let profile_started = std::time::Instant::now();
+        // The normal helper's ordinary-value instructions are GC boundaries.
+        // This must precede the write and cannot run while an object is borrowed.
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        #[cfg(feature = "threading")]
+        if self.native.threading.fatal().is_some() {
+            return DECLINED;
+        }
+        if self.native.system.control.failure().is_some() {
+            return DECLINED;
+        }
+        // Completion queues may grow concurrently even though scalar stores do
+        // not grow the owner heap. Recheck their fresh bytes before committing.
+        let retained = self
+            .native
+            .retained_storage_bound(&mut self.retained_storage);
+        if peak.saturating_add(retained) > MAX_STRING_STORAGE_BYTES {
+            return DECLINED;
+        }
+        if let Some(next) = next {
+            *object.borrow_mut().properties.value_mut(slot) = next;
+        }
+        self.metrics.instructions = self
+            .metrics
+            .instructions
+            .saturating_add(u64::from(kernel.instructions));
+        self.failure_function = function;
+        self.failure_pc = kernel.return_pc as usize;
+        #[cfg(feature = "profiling")]
+        self.native
+            .profiler
+            .scalar(function, self.call_depth() as usize + 1, profile_started);
+        #[cfg(feature = "threading")]
+        if let Some(error) = self.native.threading.fatal() {
+            return self.trap(error);
+        }
+        if let Some(error) = self.native.system.control.failure() {
+            return self.trap(error);
+        }
+        match self.assign(destination, result) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     /// Scalar callbacks never allocate a managed callee frame. The adapter only
     /// sees copied scalars; unsuccessful guards leave the ordinary call intact.
     fn try_scalar_call(

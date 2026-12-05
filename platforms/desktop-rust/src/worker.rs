@@ -37,7 +37,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(path: PathBuf, budget: u64, description: String) -> Result<Self, String> {
+    pub fn start_with_audio(
+        path: PathBuf,
+        budget: u64,
+        description: String,
+        audio: crate::audio::Settings,
+    ) -> Result<Self, String> {
         let control = ExecutionControl::default();
         let mailbox = Arc::new((
             Mutex::new(Mailbox {
@@ -53,7 +58,7 @@ impl Worker {
         let shared = mailbox.clone();
         let thread = thread::Builder::new()
             .name("uvm-application".into())
-            .spawn(move || run(path, budget, description, control, shared, send))
+            .spawn(move || run(path, budget, description, control, shared, send, audio))
             .map_err(|error| format!("Cannot start application worker: {error}"))?;
         Ok(Self {
             mailbox,
@@ -209,12 +214,31 @@ fn run(
     control: ExecutionControl,
     shared: Shared,
     send: mpsc::SyncSender<Reply>,
+    audio: crate::audio::Settings,
 ) {
     let mounted = load_package(&path).and_then(|package| {
         if package.description_json() != description {
             return Err("Package metadata changed while opening; reopen the simulator".into());
         }
-        Runtime::new_controlled(package, budget, control)
+        let provider = if audio.enabled {
+            package
+                .hardware()
+                .and_then(|hardware| hardware.audio.clone())
+                .map(|config| {
+                    std::rc::Rc::new(std::cell::RefCell::new(crate::audio::Service::new(
+                        config, audio,
+                    ))) as uvm_runtime::host_services::Shared
+                })
+        } else {
+            None
+        };
+        if let Some(provider) = provider {
+            uvm_runtime::host_services::with_provider(provider, || {
+                Runtime::new_controlled(package, budget, control)
+            })
+        } else {
+            Runtime::new_controlled(package, budget, control)
+        }
     });
     let mut runtime = match mounted {
         Ok(runtime) => runtime,

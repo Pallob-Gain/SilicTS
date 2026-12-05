@@ -134,7 +134,7 @@ pub struct Simulator {
 
 impl Simulator {
     fn new(options: Options) -> Result<Self, String> {
-        let mut session = Session::load_async(&options.package, options.budget)?;
+        let mut session = Session::load_async_with_audio(&options.package, options.budget, options.audio.clone())?;
         let application = session.snapshot["application"].clone();
         let settings_path = settings::path_for(&options.package);
         let saved = match if options.smoke {

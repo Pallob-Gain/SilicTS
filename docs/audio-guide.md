@@ -28,11 +28,11 @@ This example demonstrates API ownership. For microphone monitoring, avoid feedin
 | `read(bytes = 2048, timeoutMs = 1000)` | Return owned mono PCM bytes; request an even count from 2 through 4096. A timeout after partial progress returns that aligned progress. |
 | `write(pcm, timeoutMs = 1000)` | Submit an even-sized Buffer of 2 through 4096 bytes; return the count accepted into I2S DMA. Submission snapshots the bytes before a worker accesses them. |
 | `drain(timeoutMs = 1000)` | Append native silence through one physical DMA-ring capacity and wait until earlier writes have played. Reject on timeout; `close()` can cancel it. |
-| `simulated` | Readonly Boolean: the silence/sink host model returns true; physical ESP32 I2S returns false. |
+| `simulated` | Readonly Boolean: silent/headless mode returns true; system-audio simulation and physical ESP32 I2S return false. |
 | `setVolume(percent)` | Integer 0 through 100; volume is applied by the codec. Zero mutes output. |
 | `close()` | Disable the amplifier, release codec/I2S resources and invalidate the handle. Repeating a successful close is harmless. |
 
-PCM is signed 16-bit little-endian, mono. Supported sample rates are 8000, 16000, 32000, 44100 and 48000 Hz; there is no software format conversion or resampling. Use `readInt16LE`/`writeInt16LE` for samples. Timeouts are integers from 1 through 60000 ms. Await the previous operation before issuing another read, write, drain or volume operation on the same SDK device. `close()` may cancel pending I/O; handle the pending operationÃ¢â‚¬â„¢s rejection. The PCM API does not expose concurrent full-duplex streaming, stereo output, mixing or echo cancellation. Compressed playback uses the separate selected decoder APIs below.
+PCM is signed 16-bit little-endian, mono. Supported sample rates are 8000, 16000, 32000, 44100 and 48000 Hz; the MCU path has no software format conversion or resampling. The desktop system-audio backend converts the selected OS endpoint format as described below. Use `readInt16LE`/`writeInt16LE` for samples. Timeouts are integers from 1 through 60000 ms. Await the previous operation before issuing another read, write, drain or volume operation on the same SDK device. `close()` may cancel pending I/O; handle the pending operationÃ¢â‚¬â„¢s rejection. The PCM API does not expose concurrent full-duplex streaming, stereo output, mixing or echo cancellation. Compressed playback uses the separate selected decoder APIs below.
 
 `write()` reports DMA acceptance, not audible completion. Closing or muting immediately can truncate the queued tail. Keep the device open while streaming and await `drain()` before graceful EOF close or mute. For stop, pause or seek, close immediately to discard the queued tail. Drain obtains the actual ring size from the selected native driver, uses a 256-byte native silence block, and retains bounded 20 ms I/O slices for cancellation; it does not allocate another PCM ring or rely on a guessed delay. Reset/disposal cancel pending operations and close native resources before shared buses are released. Failed cleanup retains ownership rather than freeing a bus still used by the codec.
 
@@ -88,7 +88,7 @@ ESP32-S3 runs the optimized native decoder on its CPU. It has no dedicated MP3/A
 | `info()` | Return a coherent bounded diagnostics snapshot; may be used while a write/finish is pending. |
 | `setVolume(percent)` | Integer 0..100; zero mutes. Can be used while data submission is waiting. |
 | `close()` | Cancel pending work, stop playback and free this stream. Repeating a completed close is harmless. Reset/disposal also close owned streams. |
-| `simulated` | True for the simulator's silent ownership/sink model. No host MP3/AAC decoding or sound output is supplied. |
+| `simulated` | True for silent/headless ownership/sink mode; false for GTK system mode with real host decoding/output and physical ESP32 playback. |
 
 Timeouts are integers from 1 through 60000 ms. A full input queue applies backpressure; write waits up to its deadline and can report partial progress. A timeout does not rewind or discard bytes already accepted. Pause can fill the queue, so stop feeding or expect bounded write timeouts until resumed. `close()` can cancel pending writes/finish; their Promises reject and should be handled. A failed close retains ownership for a retry rather than pretending hardware was released. The native queue preserves data/EOF order while allowing pause, volume and info to pass a waiting data operation.
 
@@ -213,7 +213,33 @@ The pin evidence is the manufacturer's [specification](https://www.lcdwiki.com/r
 
 With no reachable audio calls, the firmware omits the audio worker, codec, I2S driver dependency and audio configuration trailer. A board description alone does not enable them. Audio uses UVM28 with a version-2 frozen board policy; non-audio headless and GUI packages keep their existing versions. JSON discovery, dependency selection and board resource checks run on the build host. MCU transfers use selected native function pointers once per bounded chunk, with no driver-name lookup or per-sample managed calls. PCM crosses the owned native completion boundary in bounded buffers; converting a captured native buffer to a mutable SDK Buffer currently performs a bounded copy.
 
-The simulator uses deferred Promise completions with deterministic silence capture and discarded playback. It does not access the host sound device or emulate real-time acoustic timing. Use physical hardware to assess capture quality, audible output and latency.
+## Desktop system audio
+
+The GTK simulator defaults to the operating system's current input and output devices. The existing `.uvm` audio calls select this backend without recompiling the application. Speaker playback opens on the first write; microphone capture opens on the first read. Opening an SDK audio handle alone does not open either OS endpoint. Only the endpoints allowed by the compiled board audio description are available.
+
+```sh
+node tools/silicts.mjs run --list-audio-devices
+node tools/silicts.mjs run out/audio.uvm --audio system
+node tools/silicts.mjs run out/music.uvm --audio-output output:0
+node tools/silicts.mjs run out/audio.uvm --audio-input input:0 --audio-output "Speakers (USB)"
+node tools/silicts.mjs run out/audio.uvm --audio silent
+```
+
+Selectors accept `default`, the displayed `input:N` / `output:N` identifier, or an exact device name. IDs describe the current enumeration and can change after devices are connected or removed. Duplicate names require an ID. Missing devices and permission failures reject the application operation with a diagnostic; they do not silently substitute another endpoint. Close and reopen after selecting/reconnecting devices. Device selection is currently a launch option, not a live GTK selector.
+
+System mode uses CPAL 0.16.0 for native audio callbacks and Symphonia 0.5.5 for MP3 / AAC-LC ADTS decoding. Both dependencies and the audio backend belong to the desktop simulator crate. A generic owner-local host-service hook routes existing audio bindings; it is excluded from ESP-IDF builds. Package format, SDK, compiler, firmware builder and selected MCU audio drivers are unchanged by this simulator feature. See [desktop audio dependency notices](../platforms/desktop-rust/THIRD_PARTY_AUDIO.md).
+
+PCM remains mono signed 16-bit little-endian at the SDK boundary. The backend supports OS endpoints with float32 or signed/unsigned 16-bit samples, one through eight channels, and 8–192 kHz rates. Playback duplicates mono to the endpoint channels; capture averages them to mono. Linear interpolation converts sample rates. This bounded conversion is intended for application testing, not high-quality mastering or an acoustic echo canceller. A microphone read timeout returns available aligned partial progress when possible.
+
+Playback and capture each have a fixed 32,768-sample mono ring. Compressed input has a separate 64 KiB byte ring and bounded decoder workspace; only actual complete decoded frames become audio. Writes return accepted bytes and apply backpressure when full. Callbacks allocate no storage, never access VM values and use a nonblocking ring lock; a contested output callback produces silence rather than blocking the device thread. When capture fills, the oldest samples are discarded so subsequent reads obtain recent input. Capture samples are held only in memory unless application code explicitly saves them.
+
+`drain()` and encoded `finish()` wait for queue consumption and the CPAL timestamp of the last submitted output sample. `close()`, stop and reset cancel queued work, discard unfinished audio and join the decoder/device worker. Pause preserves pending audio but samples already submitted to the OS can finish playing. Encoded status reports decoded/played source frames and observed starvation; `bufferedBytes` describes the encoded ingress ring, excluding decoder read-ahead and the PCM queue. `levels` are bounded time-domain envelope measurements, not frequency-spectrum analysis. Desktop `stackFree` is zero because no MCU worker stack is being measured.
+
+`--audio silent`, headless execution, direct synchronous `Session::load`, and smoke tests retain deterministic zero-filled capture and discarded playback. In silent mode compressed input is a byte sink, not a decoder, and `simulated` is true. System mode sets audio `simulated` false because device callbacks pace playback; other simulated peripherals keep their existing behavior. Silent mode requires no audio device. Desktop audio timing and quality do not establish MCU I2S performance.
+
+Focused desktop tests cover PCM conversion and endpoint values, capture downmix/resampling, bounded queues, partial reads, live MP3/AAC decoding, malformed input, device selection, graceful drain, cancellation, reset and unchanged-package silent/system routing. A local Windows probe enumerated two output endpoints and one input endpoint, captured 2,048 samples from the OS microphone, measured RMS, and discarded the samples. A separate default-output probe delivered 3,200 synthetic-tone frames and waited through the last scheduled sample. These checks confirm device callback delivery and drain completion, not acoustic quality.
+
+A compiled SDK program also completed playback, drain and microphone capture through selected OS endpoints; its captured samples were discarded. The final combined regression run passed 649 Rust tests and all 919 JavaScript/integration tests, with TypeScript checking and the workspace build. The two optional Rust device probes were run separately from that automatic suite. See [object-layout validation](object-layout-guide.md#regression-validation) for the independent runtime optimization and its MCU measurements.
 
 ## Run the example
 

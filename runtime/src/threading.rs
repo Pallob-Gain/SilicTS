@@ -710,7 +710,7 @@ impl Graph {
                 for p in &object.properties {
                     self.bytes += p.key.len();
                     properties.push(PropertyCopy {
-                        key: p.key.clone(),
+                        key: p.key.to_string(),
                         value: self.add(&p.value, true, seen)?,
                         getter: self.add(&p.getter, true, seen)?,
                         setter: self.add(&p.setter, true, seen)?,
@@ -845,7 +845,7 @@ impl Graph {
                     object.properties = properties
                         .iter()
                         .map(|p| values::Property {
-                            key: p.key.clone(),
+                            key: p.key.to_string(),
                             value: values[p.value].clone(),
                             getter: values[p.getter].clone(),
                             setter: values[p.setter].clone(),
@@ -854,7 +854,7 @@ impl Graph {
                             enumerable: p.enumerable,
                             configurable: p.configurable,
                         })
-                        .collect();
+                        .collect::<Vec<_>>().into();
                     object.prototype = prototype.map(|id| match &values[id] {
                         Value::Object(v) => v.clone(),
                         _ => unreachable!(),
@@ -1101,6 +1101,8 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         },
         compiled: program.compiled.clone(),
         platform: None,
+        #[cfg(not(target_os = "espidf"))]
+        host_provider: None,
         budget: program.budget,
         control: control.clone(),
         states: Vec::new(),

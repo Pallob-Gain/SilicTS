@@ -22,6 +22,15 @@ test("preview options reject invalid values before accessing a package or launch
 		[["--asset-cache-mib", "65"], /Asset cache must/],
 		[["--asset-cache-mib", "1.5"], /Asset cache must/],
 		[["--asset-cache-mib"], /Missing value/],
+		[["--audio", "bad"], /Audio mode must/],
+		[["--audio-input"], /Missing value/],
+		[["--audio-input", "output:0"], /input selector/],
+		[["--audio-output", "input:0"], /output selector/],
+		[["--audio-input", "input:-1"], /input selector/],
+		[["--audio", "system", "--audio", "silent"], /Duplicate option/],
+		[["--headless", "--audio", "system"], /require the graphical simulator/],
+		[["--audio", "silent", "--audio-input", "default"], /selection requires/],
+		[["--list-audio-devices"], /without a package/],
 		[["--headless", "--asset-cache-mib", "4"], /requires the graphical simulator/],
 		[["--headless", "--display", "800x480"], /require the graphical simulator/],
 		[["--headless", "--hardware", "esp32s3"], /require the graphical simulator/],
@@ -99,8 +108,27 @@ test("GUI launch uses the native simulator override and forwards options without
 			{ cwd: root, env: { ...env, UVM_SIMULATOR: native }, encoding: "utf8", timeout: 10000 });
 		assert.equal(automatic.status, 0, automatic.stderr);
 		assert.deepEqual(automatic.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file]);
+		const audio = spawnSync(process.execPath, ['tools/silicts.mjs', 'run', file, '--runtime', runtime, '--simulator', native,
+			'--audio', 'system', '--audio-input', 'input:0', '--audio-output', 'Speakers (USB Audio)'], { cwd: root, env, encoding: 'utf8', timeout: 10000 });
+		assert.equal(audio.status, 0, audio.stderr);
+		assert.deepEqual(audio.stdout.trim().split(/\r?\n/), ['NATIVE_SIMULATOR', file, '--gui', '--audio', 'system', '--audio-input', 'input:0', '--audio-output', 'Speakers (USB Audio)']);
+		const listing = spawnSync(process.execPath, ['tools/silicts.mjs', 'run', '--list-audio-devices', '--simulator', native],
+			{ cwd: root, env: { ...env, UVM_RUNTIME: join(temporary, 'must-not-run') }, encoding: 'utf8', timeout: 10000 });
+		assert.equal(listing.status, 0, listing.stderr);
+		assert.deepEqual(listing.stdout.trim().split(/\r?\n/), ['NATIVE_SIMULATOR', '--list-audio-devices']);
 	} finally {
 		assert.equal(dirname(resolve(temporary)), output);
 		rmSync(temporary, { recursive: true, force: true });
 	}
+});
+
+test('audio device choices are host launch options, never compiler or firmware options', () => {
+	for (const command of ['build', 'inspect']) {
+		const result = spawnSync(process.execPath, ['tools/silicts.mjs', command, 'missing.ts', '--audio', 'system'], { cwd: root, encoding: 'utf8', timeout: 5000 });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /only supported by the simulator run command/);
+	}
+	const result = spawnSync(process.execPath, ['tools/silicts.mjs', 'firmware', 'missing.uvm', '--audio-output', 'default'], { cwd: root, encoding: 'utf8', timeout: 5000 });
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /Unknown firmware option/);
 });

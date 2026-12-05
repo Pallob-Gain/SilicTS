@@ -5,6 +5,7 @@
 mod integer;
 pub mod ir;
 mod primitive;
+mod property;
 mod scalar;
 
 use ir::{CatchTarget, Operation, Program};
@@ -253,6 +254,10 @@ fn emit_llvm_inner(
     out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
+    let property_kernels = property::kernels(program);
+    if optimize && property_kernels.iter().any(Option::is_some) {
+        writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
+    }
     primitive::declarations(&mut out);
     for opcode in 0..=60 {
         if let Some(name) = operation_name(opcode) {
@@ -349,6 +354,9 @@ fn emit_llvm_inner(
                     destination,
                     arguments,
                 } => {
+                    if optimize && property_kernels[target].is_some() {
+                        property::emit_try(&mut out, pc, target, destination, arguments, &next);
+                    }
                     writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                     check_status(
                         &mut out,
@@ -374,7 +382,15 @@ fn emit_llvm_inner(
         // terminator also makes unreachable trailing bytecode well-formed IR.
         out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
         if let Some(analysis) = scalar {
-            scalar::emit(&mut out, program, function, id, &analysis, &kernels);
+            scalar::emit(
+                &mut out,
+                program,
+                function,
+                id,
+                &analysis,
+                &kernels,
+                &property_kernels,
+            );
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
@@ -563,7 +579,8 @@ fn emit_registration_impl(
     program.validate()?;
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     let kernels = scalar::kernels(program);
-    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel}};\n");
+    let property_kernels = property::kernels(program);
+    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel, PropertyKernel}};\n");
     if let Some(registry_module) = registry_module {
         let path = registry_module
             .to_str()
@@ -624,6 +641,12 @@ fn emit_registration_impl(
             out.push_str("        None,\n");
         }
     }
-    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_scalar_kernels({}u64, functions, scalar_kernels) }};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    out.push_str("    ];\n    let property_kernels: &'static [(u32, PropertyKernel)] = &[\n");
+    for (id, kernel) in property_kernels.into_iter().enumerate() {
+        if let Some(kernel) = kernel {
+            writeln!(out, "        ({id}, PropertyKernel {{ version: {}, operation: {}, instructions: {}, operation_pc: {}, return_pc: {}, key_copies: {} }}),", kernel.version, kernel.operation, kernel.instructions, kernel.operation_pc, kernel.return_pc, kernel.key_copies).unwrap();
+        }
+    }
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

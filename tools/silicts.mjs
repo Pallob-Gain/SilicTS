@@ -31,7 +31,9 @@ function help() {
                          [--budget INSTRUCTIONS] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
                          [--hardware esp32s3|desktop] [--display WIDTHxHEIGHT]
                          [--asset-cache-mib 1..64]
+                         [--audio system|silent] [--audio-input DEVICE] [--audio-output DEVICE]
                          [--serial UART1=auto|pty|COM11:COM12|tcp:9001 ...] [--smoke-test]
+  node tools/silicts.mjs run --list-audio-devices [--simulator EXECUTABLE]
 
 build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
@@ -64,6 +66,10 @@ add driver installs a local native driver package with its source identity; driv
 bind --target declares native-library availability.
 --hardware/--display are graphical preview options.
 --asset-cache-mib bounds decoded image pixels retained by the native GUI (default 4 MiB).
+Simulator audio defaults to system devices; --audio silent disables host capture/playback.
+--audio-input/--audio-output select default, input:N/output:N, or an exact device name.
+--list-audio-devices lists current computer endpoints without loading a package.
+Audio selection is simulator-only and does not change .uvm packages or MCU firmware.
 The simulator also provides hardware, display preset, custom size, and Rotate controls.
 --smoke-test runs a hidden native window test and closes automatically; it never selects TCP implicitly.
 UVM_SIMULATOR or --simulator selects a prebuilt native GUI; GTK4 is required, Python is not.
@@ -86,10 +92,20 @@ function parse(argv) {
 	const options = { command, clicks: [], serial: [] };
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i];
-		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir"].includes(arg)) {
+		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir", "--audio", "--audio-input", "--audio-output"].includes(arg)) {
 			const value = rest[++i];
 			if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
-			if (arg === "--click") {
+			if (arg === "--audio" || arg === "--audio-input" || arg === "--audio-output") {
+				const key = { '--audio': 'audio', '--audio-input': 'audioInput', '--audio-output': 'audioOutput' }[arg];
+				if (options[key] !== undefined) throw new Error(`Duplicate option: ${arg}`);
+				if (arg === '--audio' && !['system', 'silent'].includes(value)) throw new Error('Audio mode must be system or silent');
+				if (value.length > 512 || /[\x00-\x1f\x7f]/.test(value)) throw new Error('Invalid audio device selector');
+				if (arg !== '--audio' && /^(input|output):/.test(value)) {
+					const direction = arg === '--audio-input' ? 'input' : 'output';
+					if (!new RegExp(`^${direction}:[0-9]+$`).test(value)) throw new Error(`Audio ${direction} selector must use ${direction}:N`);
+				}
+				options[key] = value;
+			} else if (arg === "--click") {
 				if (!/^\d+$/.test(value) || Number(value) > 4095) throw new Error("Widget ID must be an integer from 0 to 4095");
 				options.clicks.push(Number(value));
 			} else if (arg === "--budget") {
@@ -129,10 +145,23 @@ function parse(argv) {
 		} else if (arg === "--headless") options.headless = true;
 		else if (arg === "--gui") options.gui = true;
 		else if (arg === "--smoke-test") options.smoke = true;
+		else if (arg === "--list-audio-devices") {
+			if (options.listAudioDevices) throw new Error('Duplicate option: --list-audio-devices');
+			options.listAudioDevices = true;
+		}
 		else if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
 		else if (options.input) throw new Error(`Unexpected argument: ${arg}`);
 		else options.input = resolve(arg);
 	}
+	const audioOptions = options.audio !== undefined || options.audioInput !== undefined || options.audioOutput !== undefined;
+	if (options.listAudioDevices) {
+		if (command !== 'run' || options.input || Object.keys(options).some(key => !['command', 'clicks', 'serial', 'listAudioDevices', 'simulator'].includes(key)) || options.clicks.length || options.serial.length)
+			throw new Error('--list-audio-devices accepts only run and optional --simulator, without a package');
+		return options;
+	}
+	if (audioOptions && command !== 'run') throw new Error('Audio options are only supported by the simulator run command');
+	if (audioOptions && options.headless) throw new Error('Audio options require the graphical simulator; --headless uses silent audio');
+	if (options.audio === 'silent' && (options.audioInput !== undefined || options.audioOutput !== undefined)) throw new Error('Audio device selection requires --audio system');
 	if (!options.input) throw new Error(`${command} requires an input path`);
 	if (command === "build" && (options.headless || options.gui || options.smoke || options.clicks.length || options.runtime || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("Simulator options cannot be used with build");
 	if (command !== "build" && options.output) throw new Error("--output is only supported by build");
@@ -331,6 +360,10 @@ async function main() {
 		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} bytes in ${join(dirname(output), "assets")}`);
 		return;
 	}
+	if (options.listAudioDevices) {
+		checkedProcess(simulatorExecutable(options), ['--list-audio-devices'], { stdio: 'inherit' });
+		return;
+	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
 	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB (1 MiB for UVM1–4)");
 	const executable = runtimeExecutable(options);
@@ -344,7 +377,7 @@ async function main() {
 	for (const mapping of options.serial) {
 		if (!uarts.some(uart => uart.port === Number(mapping[4]))) throw new Error(`${mapping.slice(0, 5)} is not declared by this package`);
 	}
-	if (!options.headless && (uarts.length || options.serial.length)) options.gui = true;
+	if (!options.headless && (uarts.length || options.serial.length || description.application?.audio || options.audio !== undefined || options.audioInput !== undefined || options.audioOutput !== undefined)) options.gui = true;
 	const withoutDisplay = description.application && description.application.display === null;
 	if (withoutDisplay && !options.gui && options.assetCacheMiB) throw new Error("--asset-cache-mib requires the graphical simulator; use --gui for a display-free application");
 	if (withoutDisplay && options.display) throw new Error("This application has no display; display preview options do not apply");
@@ -362,6 +395,9 @@ async function main() {
 	if (options.hardware) args.push("--hardware", options.hardware);
 	if (options.display) args.push("--display", options.display);
 	if (options.assetCacheMiB) args.push("--asset-cache-mib", String(options.assetCacheMiB));
+	if (options.audio !== undefined) args.push('--audio', options.audio);
+	if (options.audioInput !== undefined) args.push('--audio-input', options.audioInput);
+	if (options.audioOutput !== undefined) args.push('--audio-output', options.audioOutput);
 	if (options.smoke) args.push("--smoke-test");
 	checkedProcess(simulatorExecutable(options), args, { stdio: "inherit", ...(options.smoke ? { timeout: 30000 } : {}) });
 }

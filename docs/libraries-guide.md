@@ -29,6 +29,7 @@ export function summarize(readings: Reading[], options: { scale?: number } = {})
 }
 ```
 
+- Ordinary records use shared field layouts where eligible; see [in-memory objects](object-layout-guide.md). Interface annotations and ordinary function calls do not serialize objects.
 - Ordinary records and arrays have reference identity. Assignment aliases the same container; explicitly copy for independent storage. Missing properties return `undefined`, distinct from `null` in UVM13.
 - Functions support optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Nested named declarations use lexical-block hoisting and preserve captured lexical initialization checks. Runtime operations must still belong to the supported subset. Type assertions, `satisfies`, and non-null assertions erase; they do not validate values or grant native capabilities.
 - Object rest bindings and destructuring assignments, `do...while`, and ordinary/const enums are supported. See [language compatibility](language-compatibility-guide.md) for evaluation order, iterable limits and enum initialization rules.

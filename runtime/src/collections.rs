@@ -395,8 +395,8 @@ impl values::Registry {
                 let mut order: Vec<usize> = (0..object.properties.len()).collect();
                 order.sort_unstable_by(|left, right| {
                     match (
-                        numeric_key(&object.properties[*left].key),
-                        numeric_key(&object.properties[*right].key),
+                        numeric_key(object.properties.get(*left).unwrap().key),
+                        numeric_key(object.properties.get(*right).unwrap().key),
                     ) {
                         (Some(left), Some(right)) => left.cmp(&right),
                         (Some(_), None) => std::cmp::Ordering::Less,
@@ -406,7 +406,7 @@ impl values::Registry {
                 });
                 order
                     .iter()
-                    .map(|index| object.properties[*index].key.clone())
+                    .map(|index| object.properties.get(*index).unwrap().key.to_string())
                     .collect::<Vec<_>>()
             }
             Value::Array(array) => {

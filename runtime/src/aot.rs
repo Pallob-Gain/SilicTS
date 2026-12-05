@@ -12,7 +12,7 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
@@ -54,6 +54,21 @@ pub struct ScalarKernel {
     pub result: u32,
     pub instructions: u32,
     pub invoke: ScalarFunction,
+}
+
+/// Trusted compiler proof of the complete canonical property helper. The fast
+/// native path accepts only guarded own scalar data slots; all other receivers
+/// and explicit instruction budgets execute the original compiled function.
+/// Fields describe the original data branch and its peak temporary key roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropertyKernel {
+    pub version: u32,
+    /// 1 = read, 2 = assignment.
+    pub operation: u32,
+    pub instructions: u32,
+    pub operation_pc: u32,
+    pub return_pc: u32,
+    pub key_copies: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +221,8 @@ pub struct CompiledProgram {
     pub(crate) fingerprint: u64,
     pub(crate) functions: Vec<NativeFunction>,
     pub(crate) scalar_kernels: Vec<Option<ScalarKernel>>,
+    // Sparse immutable metadata remains in flash and is shared by thread clones.
+    property_kernels: &'static [(u32, PropertyKernel)],
 }
 
 impl CompiledProgram {
@@ -228,6 +245,7 @@ impl CompiledProgram {
         Self {
             fingerprint,
             scalar_kernels: vec![None; functions.len()],
+            property_kernels: &[],
             functions,
         }
     }
@@ -244,14 +262,45 @@ impl CompiledProgram {
     ) -> Self {
         Self {
             fingerprint,
+            property_kernels: &[],
             functions,
             scalar_kernels,
         }
     }
 
+    /// Attach optional scalar and own-data property proofs for the same package.
+    /// # Safety
+    /// The `new_with_scalar_kernels` contract applies. Every property descriptor
+    /// must come from a host proof of the complete canonical accessor-aware
+    /// helper, including its fallback branch. Runtime guards preserve aliases,
+    /// descriptors, quotas, cancellation and original instruction accounting.
+    /// Matching a source name or TypeScript annotation is not a valid proof.
+    pub unsafe fn new_with_kernels(
+        fingerprint: u64,
+        functions: Vec<NativeFunction>,
+        scalar_kernels: Vec<Option<ScalarKernel>>,
+        property_kernels: &'static [(u32, PropertyKernel)],
+    ) -> Self {
+        Self {
+            fingerprint,
+            functions,
+            scalar_kernels,
+            property_kernels,
+        }
+    }
+
+    pub(crate) fn property_kernel(&self, function: usize) -> Option<PropertyKernel> {
+        let function = u32::try_from(function).ok()?;
+        self.property_kernels
+            .binary_search_by_key(&function, |(id, _)| *id)
+            .ok()
+            .map(|index| self.property_kernels[index].1)
+    }
+
     pub(crate) fn validate(&self, package: &Package) -> Result<(), String> {
         if self.functions.len() != package.functions.len()
             || self.scalar_kernels.len() != self.functions.len()
+            || self.property_kernels.len() > self.functions.len()
             || self.fingerprint != package.identity.get(package)
         {
             return Err("native code does not match the verified package".into());
@@ -279,6 +328,43 @@ impl CompiledProgram {
                 || function.handler_count() != 0
             {
                 return Err("invalid native scalar kernel metadata".into());
+            }
+        }
+        // This validates the trusted descriptor envelope, not arbitrary helper
+        // bytecode on the MCU. The unsafe constructor requires the full proof
+        // from the exact immutable package on the build host.
+        let mut previous = None;
+        for &(id, kernel) in self.property_kernels {
+            if previous.is_some_and(|previous| id <= previous) {
+                return Err("invalid native property kernel metadata".into());
+            }
+            previous = Some(id);
+            let function = package
+                .functions
+                .get(id as usize)
+                .ok_or("invalid native property kernel metadata")?;
+            let (arity, registers, instructions, operation_pc, return_pc, total) =
+                match kernel.operation {
+                    1 => (2, 12, 10, 8, 9, 13),
+                    2 => (3, 15, 11, 9, 10, 15),
+                    _ => return Err("invalid native property kernel metadata".into()),
+                };
+            if kernel.version != 1
+                || kernel.key_copies != 3
+                || kernel.instructions != instructions
+                || kernel.operation_pc != operation_pc
+                || kernel.return_pc != return_pc
+                || function.arity != arity
+                || function.registers != registers
+                || function.instruction_count != total
+                || function.is_async
+                || function.captures != 0
+                || function.receives_this
+                || function.rest_index.is_some()
+                || function.handler_count() != 0
+                || !function.modern_values
+            {
+                return Err("invalid native property kernel metadata".into());
             }
         }
         Ok(())
@@ -692,6 +778,127 @@ pub unsafe extern "C" fn uvm_aot_prepare_call(
     window: u32,
 ) -> i32 {
     machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
+}
+
+/// Try a compiler-proven property helper without allocating a managed frame.
+/// Return 4 without effects when receiver/layout/value/budget guards decline;
+/// otherwise return an ordinary native status after accounting the helper body.
+/// # Safety
+/// The callee must have matching trusted PropertyKernel metadata. The caller
+/// has charged CALL, flushed scalar locals and uses verified argument registers.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_property_call(
+    ctx: *mut Context,
+    callee: u32,
+    destination: u32,
+    window: u32,
+) -> i32 {
+    machine(ctx).try_property_call(callee as usize, destination as usize, window as usize)
+}
+
+#[cfg(test)]
+mod property_metadata_tests {
+    use super::*;
+    use crate::tests::{function, instruction};
+
+    const GET: PropertyKernel = PropertyKernel {
+        version: 1,
+        operation: 1,
+        instructions: 10,
+        operation_pc: 8,
+        return_pc: 9,
+        key_copies: 3,
+    };
+    unsafe extern "C" fn unused(_: *mut Context) -> i32 {
+        panic!("metadata tests never execute a native function")
+    }
+
+    #[test]
+    fn sparse_property_registration_validates_ids_shape_and_descriptor_envelope() {
+        let mut package = crate::tests::fixture();
+        let undefined = package.constants.len();
+        package.constants.push(crate::Value::Undefined);
+        let mut helper = function(
+            vec![
+                instruction(3, 2, 0, 0),
+                instruction(3, 3, 1, 0),
+                instruction(55, 4, 18, 131074),
+                instruction(0, 6, undefined, 0),
+                instruction(9, 5, 4, 6),
+                instruction(15, 5, 0, 10),
+                instruction(3, 7, 0, 0),
+                instruction(3, 8, 1, 0),
+                instruction(55, 9, 1, 131079),
+                instruction(16, 9, 0, 0),
+                instruction(3, 10, 0, 0),
+                instruction(57, 11, 4, 65546),
+                instruction(16, 11, 0, 0),
+            ],
+            12,
+        );
+        helper.arity = 2;
+        helper.modern_values = true;
+        package.functions = vec![helper];
+        let compiled = unsafe {
+            CompiledProgram::new_with_kernels(
+                package.aot_ir().fingerprint,
+                vec![unused],
+                vec![None],
+                &[(0, GET)],
+            )
+        };
+        compiled.validate(&package).unwrap();
+        assert_eq!(compiled.property_kernel(0), Some(GET));
+        assert_eq!(compiled.property_kernel(1), None);
+        assert!(std::ptr::eq(
+            compiled.property_kernels.as_ptr(),
+            compiled.clone().property_kernels.as_ptr()
+        ));
+        for field in 0..9 {
+            let mut kernel = GET;
+            match field {
+                0 => kernel.version = 2,
+                1 => kernel.operation = 0,
+                2 => kernel.instructions = 11,
+                3 => kernel.operation_pc = 7,
+                4 => kernel.return_pc = 10,
+                5 => kernel.key_copies = 2,
+                _ => {}
+            }
+            let mut invalid = compiled.clone();
+            invalid.property_kernels = Box::leak(
+                match field {
+                    6 => vec![(1, kernel)],
+                    7 => vec![(0, kernel), (0, kernel)],
+                    8 => vec![(1, kernel), (0, kernel)],
+                    _ => vec![(0, kernel)],
+                }
+                .into_boxed_slice(),
+            );
+            assert!(invalid.validate(&package).is_err(), "field {field}");
+        }
+        let template = package.functions[0].clone();
+        for field in 0..8 {
+            package.functions[0] = template.clone();
+            let function = &mut package.functions[0];
+            match field {
+                0 => function.arity = 1,
+                1 => function.registers = 11,
+                2 => function.instruction_count = 12,
+                3 => function.is_async = true,
+                4 => function.captures = 1,
+                5 => function.receives_this = true,
+                6 => function.rest_index = Some(0),
+                _ => function.modern_values = false,
+            }
+            let mut registration = compiled.clone();
+            registration.fingerprint = package.aot_ir().fingerprint;
+            assert!(
+                registration.validate(&package).is_err(),
+                "function field {field}"
+            );
+        }
+    }
 }
 
 /// Release a callee frame and transfer its return value or exception.

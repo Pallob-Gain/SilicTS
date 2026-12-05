@@ -461,6 +461,10 @@ pub(super) fn start(
         queue: state.queue.clone(),
     };
     let result = match native.platform.as_ref() {
+        #[cfg(not(target_os = "espidf"))]
+        None if native.host_provider.as_ref().is_some_and(|p| p.borrow().handles(binding.name)) => {
+            native.host_provider.as_ref().unwrap().borrow_mut().start(request, completion)
+        }
         Some(platform) => platform
             .borrow_mut()
             .native_async_start(request, completion),
@@ -527,6 +531,7 @@ impl Runtime {
             self.native.network.cancel(id);
             self.native.filesystem.cancel(id);
             self.native.audio.cancel(id);
+            if let Some(provider) = &self.native.host_provider { provider.borrow_mut().cancel(id); }
         }
         cancelled
     }

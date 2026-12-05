@@ -1,6 +1,8 @@
 # AOT ABI v5: bounded scalar calls
 
-SilicTS native objects now require AOT ABI version **5**. Rebuild native objects and generated registration together. The package fingerprint incorporates the AOT ABI version; attaching an older or mismatched function table fails validation. The `.uvm` package format and interpreter execution are unchanged by this ABI revision. Native third-party library ABI v2 is a separate contract.
+Historical contract, superseded by [AOT ABI v6](aot-abi-v6.md). ABI v5 introduced bounded scalar calls; v6 retains them and adds guarded record-slot calls. Current native builds require v6.
+
+ABI v5 native objects require version **5**. Rebuild native objects and generated registration together. The package fingerprint incorporates the AOT ABI version; attaching an older or mismatched function table fails validation. The `.uvm` package format and interpreter execution are unchanged by this ABI revision. Native third-party library ABI v2 is a separate contract.
 
 ABI v5 retains the opaque `Context`, operation helpers, exact primitive bridges, and bounded checkpoints from [v4](aot-abi-v4.md). It adds optional scalar function descriptors alongside the ordinary compiled function table. `CompiledProgram::new` remains available and installs no scalar descriptors; trusted generated registration uses `new_with_scalar_kernels`.
 

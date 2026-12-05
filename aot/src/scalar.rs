@@ -973,6 +973,7 @@ pub(crate) fn emit(
     id: usize,
     analysis: &Analysis,
     kernels: &[Option<Kernel>],
+    property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
 ) {
     writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
     let has_scalar_calls =
@@ -1155,6 +1156,9 @@ pub(crate) fn emit(
                 throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
+                if property_kernels[target].is_some() {
+                    crate::property::emit_try(out, pc, target, destination, arguments, &next);
+                }
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 check_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();

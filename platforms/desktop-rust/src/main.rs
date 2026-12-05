@@ -12,6 +12,10 @@ fn run() -> Result<(), String> {
         println!("{}", uvm_simulator::options::Options::HELP);
         return Ok(());
     }
+    if options.list_audio_devices {
+        print!("{}", uvm_simulator::audio::list_devices()?);
+        return Ok(());
+    }
     // The application preview is painted with Cairo. Use GTK's software
     // compositor by default on Windows as well: the installed GPU backend can
     // stall when rendering a window snapshot. Keep explicit user selections.

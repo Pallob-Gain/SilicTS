@@ -1,4 +1,5 @@
 // SilicTS bounded ordinary values and shared library operations. No project license selected.
+use super::object_shapes::{Properties, PropertyRef, Shapes};
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -42,11 +43,20 @@ impl Property {
 }
 #[derive(Debug, Default)]
 pub(super) struct Object {
-    pub properties: Vec<Property>,
+    pub properties: Properties,
     pub prototype: Option<Rc<RefCell<Object>>>,
     pub constructor: Option<Value>,
     pub private: Vec<(Rc<RefCell<Object>>, Value)>,
 }
+// Retain the pre-shape logical allocation charge independently of physical storage.
+#[allow(dead_code)]
+struct LegacyObjectCharge {
+    properties: Vec<Property>,
+    prototype: Option<Rc<RefCell<Object>>>,
+    constructor: Option<Value>,
+    private: Vec<(Rc<RefCell<Object>>, Value)>,
+}
+const OBJECT_BYTES: usize = std::mem::size_of::<LegacyObjectCharge>();
 #[derive(Debug, Default)]
 pub(super) struct Array {
     pub items: Vec<Option<Value>>,
@@ -54,6 +64,7 @@ pub(super) struct Array {
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) allocations: u64,
+    shapes: Shapes,
     pub(super) gc_requested: std::cell::Cell<bool>,
     // Enabled only during the synchronous built-in JSON parser. Its existing
     // mutation paths charge each proposed growth before changing any container.
@@ -302,7 +313,7 @@ pub(super) struct ExistingDataStore<'a> {
 }
 impl ExistingDataStore<'_> {
     pub(super) fn commit(self) -> Value {
-        self.object.borrow_mut().properties[self.index].value = self.value.clone();
+        *self.object.borrow_mut().properties.value_mut(self.index) = self.value.clone();
         self.value.clone()
     }
 }
@@ -329,7 +340,7 @@ pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingData
         .properties
         .iter()
         .position(|property| property.key == *key)?;
-    let property = &borrowed.properties[index];
+    let property = borrowed.properties.get(index)?;
     if property.accessor
         || !property.writable
         || value.string_bytes() > property.value.string_bytes()
@@ -357,7 +368,7 @@ fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
 fn property<T>(
     value: &Rc<RefCell<Object>>,
     key: &str,
-    read: impl FnOnce(&Property) -> T,
+    read: impl FnOnce(PropertyRef<'_>) -> T,
 ) -> Result<Option<T>> {
     let mut current = Some(value.clone());
     for _ in 0..MAX_PROTOTYPES {
@@ -378,6 +389,16 @@ fn property<T>(
 }
 
 impl Registry {
+    pub(super) fn cached_property_slot(
+        &mut self,
+        object: &Object,
+        key: &str,
+        function: u32,
+        pc: u32,
+    ) -> Option<usize> {
+        self.shapes
+            .cached_slot(&object.properties, key, function, pc)
+    }
     pub fn storage_bytes(&self) -> usize {
         #[cfg(test)]
         self.storage_scans.set(self.storage_scans.get() + 1);
@@ -387,8 +408,8 @@ impl Registry {
             .filter_map(Weak::upgrade)
             .map(|o| {
                 let o = o.borrow();
-                std::mem::size_of::<Object>()
-                    + o.properties.iter().map(Property::bytes).sum::<usize>()
+                OBJECT_BYTES
+                    + o.properties.iter().map(|p| p.bytes()).sum::<usize>()
                     + o.private
                         .iter()
                         .map(|(_, value)| {
@@ -474,9 +495,13 @@ impl Registry {
         prototype: Option<Rc<RefCell<Object>>>,
         other: usize,
     ) -> Result<Value> {
-        self.room(std::mem::size_of::<Object>(), other)?;
+        self.room(OBJECT_BYTES, other)?;
         let o = Rc::new(RefCell::new(Object {
-            properties: Vec::new(),
+            properties: if prototype.is_none() {
+                self.shapes.empty()
+            } else {
+                Properties::default()
+            },
             prototype,
             constructor: None,
             private: Vec::new(),
@@ -532,16 +557,16 @@ impl Registry {
             .properties
             .iter()
             .find(|p| p.key == property.key)
-            .map_or(0, Property::bytes);
+            .map_or(0, |p| p.bytes());
         self.check_growth(property.bytes().saturating_sub(previous), other)?;
         let mut object = object.borrow_mut();
-        if let Some(existing) = object.properties.iter_mut().find(|p| p.key == property.key) {
-            *existing = property;
+        if let Some(index) = object.properties.iter().position(|p| p.key == property.key) {
+            object.properties.replace(index, property);
         } else {
             if object.properties.len() >= MAX_ITEMS {
                 return Err("object exceeds 65536 properties".into());
             }
-            object.properties.push(property);
+            self.shapes.push(&mut object.properties, property);
         }
         Ok(())
     }
@@ -562,7 +587,7 @@ impl Registry {
                     .properties
                     .iter()
                     .find(|p| p.key == key)
-                    .cloned()
+                    .map(PropertyRef::to_owned)
                     .unwrap_or_else(|| Property::data(key, Value::Undefined));
                 p.value = value.clone();
                 self.put(o, p, other)?;
@@ -629,6 +654,7 @@ impl Registry {
         for iterator in iterators {
             iterator.borrow_mut().finish();
         }
+        self.shapes.clear();
         self.objects.clear();
         self.arrays.clear();
         self.tables.clear();
@@ -868,7 +894,9 @@ impl Registry {
                     }
                     current = node.borrow().prototype.clone();
                 }
-                o.borrow_mut().prototype = p;
+                let mut object = o.borrow_mut();
+                object.properties.dictionary();
+                object.prototype = p;
                 args[0].clone()
             }
             23 => {
@@ -1162,7 +1190,7 @@ fn keys(value: &Value) -> Result<Vec<String>> {
             .properties
             .iter()
             .filter(|p| p.enumerable)
-            .map(|p| p.key.clone())
+            .map(|p| p.key.to_string())
             .collect(),
         Value::Array(a) => a
             .borrow()
@@ -2086,6 +2114,113 @@ mod tests {
             assert!(r.operation(129, &[&s(text)], 0).is_err(), "{text}");
         }
     }
+    #[test]
+    fn shaped_records_keep_identity_descriptors_order_and_legacy_quota() {
+        let mut shaped = Registry::default();
+        let mut dictionary = Registry::default();
+        dictionary.shapes.disable();
+        let one = shaped.new_object(None, 0).unwrap();
+        let two = dictionary.new_object(None, 0).unwrap();
+        let alias = one.clone();
+        for name in ["2", "a", "1", "z"] {
+            shaped.set(&one, name.into(), n(1.), 0).unwrap();
+            dictionary.set(&two, name.into(), n(1.), 0).unwrap();
+            assert_eq!(shaped.storage_bytes(), dictionary.storage_bytes());
+        }
+        assert_eq!(
+            shaped.storage_bytes(),
+            OBJECT_BYTES + 4 * (1 + 3 * VALUE_BYTES)
+        );
+        assert_eq!(keys(&one).unwrap(), ["1", "2", "a", "z"]);
+        assert!(object(&one)
+            .unwrap()
+            .borrow()
+            .properties
+            .shape_id()
+            .is_some());
+        let exact = shaped.storage_bytes();
+        assert!(shaped
+            .set(&one, "a".into(), n(2.), MAX_STRING_STORAGE_BYTES - exact)
+            .is_ok());
+        assert!(shaped
+            .set(
+                &one,
+                "a".into(),
+                n(3.),
+                MAX_STRING_STORAGE_BYTES - exact + 1
+            )
+            .is_err());
+        assert_eq!(get(&alias, "a").unwrap(), n(2.));
+        let mut descriptor = Property::data("a".into(), n(4.));
+        descriptor.enumerable = false;
+        shaped.put(object(&one).unwrap(), descriptor, 0).unwrap();
+        assert!(object(&one)
+            .unwrap()
+            .borrow()
+            .properties
+            .shape_id()
+            .is_none());
+        assert_eq!(alias, one);
+        assert_eq!(get(&alias, "a").unwrap(), n(4.));
+        assert_eq!(keys(&one).unwrap(), ["1", "2", "z"]);
+        run(&mut shaped, 25, &[one.clone(), s("2")]);
+        shaped.set(&one, "2".into(), n(5.), 0).unwrap();
+        assert_eq!(keys(&one).unwrap(), ["1", "2", "z"]);
+        assert_eq!(get(&alias, "2").unwrap(), n(5.));
+    }
+    #[test]
+    fn shaped_records_deopt_for_prototypes_and_accessors() {
+        let mut registry = Registry::default();
+        let object = registry.new_object(None, 0).unwrap();
+        registry.set(&object, "value".into(), n(1.), 0).unwrap();
+        let proto = registry.new_object(None, 0).unwrap();
+        registry.set(&proto, "inherited".into(), n(9.), 0).unwrap();
+        run(&mut registry, 22, &[object.clone(), proto]);
+        assert_eq!(get(&object, "inherited").unwrap(), n(9.));
+        let Value::Object(reference) = &object else {
+            unreachable!()
+        };
+        assert!(reference.borrow().properties.shape_id().is_none());
+        run(
+            &mut registry,
+            20,
+            &[
+                object.clone(),
+                s("value"),
+                Value::Undefined,
+                Value::Undefined,
+            ],
+        );
+        assert_eq!(get(&object, "value").unwrap(), Value::Undefined);
+        assert!(registry.set(&object, "value".into(), n(2.), 0).is_err());
+    }
+    #[test]
+    fn shaped_record_construction_uses_real_registry_budget_checks() {
+        let iterations = std::env::var("UVM_SHAPE_REGISTRY_ITERATIONS")
+            .ok()
+            .map(|n| n.parse::<usize>().unwrap())
+            .unwrap_or(10)
+            .clamp(1, 2000);
+        let mut observations = Vec::new();
+        for shaped in [false, true] {
+            let mut registry = Registry::default();
+            if !shaped {
+                registry.shapes.disable();
+            }
+            let live = json_live_heap(&mut registry, 320);
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                let value = JsonParser::new(DECODER_JSON)
+                    .parse(&mut registry, 0)
+                    .unwrap();
+                std::hint::black_box(value);
+            }
+            observations.push((shaped, started.elapsed().as_nanos()));
+            assert_eq!(live.len(), 320);
+        }
+        eprintln!("SHAPE_REGISTRY_BENCH live_nodes=320 iterations={iterations} results(shaped,construction_ns)={observations:?}");
+    }
+
     const DECODER_JSON: &str = r#"{"state":"playing","sampleRate":44100,"channels":2,"encodedBytes":16384,"decodedFrames":4096,"playedFrames":2048,"bufferedBytes":32768,"underruns":0,"stackFree":8192,"levels":[3,17,29,48,63,71,82,99],"error":""}"#;
 
     fn json_live_heap(registry: &mut Registry, count: usize) -> Vec<Value> {
@@ -2523,8 +2658,8 @@ mod tests {
             assert_eq!(result, value);
             assert!(registry.storage_bytes() <= before);
             let borrowed = object.borrow();
-            let descriptor = &borrowed.properties[0];
-            assert_eq!(descriptor.value, value);
+            let descriptor = borrowed.properties.get(0).unwrap();
+            assert_eq!(*descriptor.value, value);
             assert!(descriptor.writable && !descriptor.accessor);
             assert!(!descriptor.enumerable && !descriptor.configurable);
             assert!(Rc::ptr_eq(
