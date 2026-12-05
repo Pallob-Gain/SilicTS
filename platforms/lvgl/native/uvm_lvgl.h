@@ -3,6 +3,7 @@
 #define UVM_LVGL_H
 #include <stddef.h>
 #include <stdint.h>
+#include "uvm_canvas2d.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,9 +42,14 @@ void uvm_lvgl_clear_images(uvm_lvgl *);
 int uvm_lvgl_begin(uvm_lvgl *, uint32_t count);
 int uvm_lvgl_ensure_font(uvm_lvgl *, int32_t size, uint32_t face, uint32_t fallback);
 int uvm_lvgl_measure(uvm_lvgl *, const char *, int32_t size, uint32_t face, uint32_t fallback, int32_t *width, int32_t *height);
+int uvm_lvgl_transfer_canvases(uvm_lvgl *, uvm_lvgl *);
+int uvm_lvgl_canvas_apply(uvm_lvgl *, uint32_t, uint64_t, const uvm_canvas_command *, size_t);
+uint64_t uvm_lvgl_canvas_sequence(uvm_lvgl *, uint32_t);
 int uvm_lvgl_upsert(uvm_lvgl *, const uvm_lvgl_widget *);
 /* Update a retained image source without changing layout/style. NULL detaches. */
 int uvm_lvgl_set_image(uvm_lvgl *, uint32_t id, uint32_t width, uint32_t height, const uint8_t *pixels);
+/* Retain borrowed immutable RGB565 pixels until replacement or context destruction. */
+int uvm_lvgl_set_video(uvm_lvgl *, uint32_t, uint32_t, uint32_t, const uint8_t *);
 void uvm_lvgl_pointer(uvm_lvgl *, int32_t x, int32_t y, int32_t pressed);
 void uvm_lvgl_cancel_pointer(uvm_lvgl *);
 /* Event kinds: 1 click, 2 slider, 3 boolean, 4 number, 5 UTF-8 string. */

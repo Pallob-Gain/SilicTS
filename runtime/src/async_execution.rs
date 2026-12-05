@@ -113,12 +113,18 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        let retained = self
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let mut retained = self
             .native
-            .refresh_retained_storage_bound(&mut self.retained_storage);
-        if *self.live_strings + self.register_strings + self.suspended_strings + retained
-            > MAX_STRING_STORAGE_BYTES
-        {
+            .retained_storage_bound(&mut self.retained_storage);
+        if active + retained > MAX_STRING_STORAGE_BYTES {
+            // A synchronous caller may transfer a conservative bound. Released
+            // roots can make it too high, so refresh before rejecting the frame.
+            retained = self
+                .native
+                .refresh_retained_storage_bound(&mut self.retained_storage);
+        }
+        if active + retained > MAX_STRING_STORAGE_BYTES {
             return self.trap("live string storage exceeds 4 MiB");
         }
         #[cfg(feature = "profiling")]
@@ -153,9 +159,19 @@ impl Machine<'_> {
                 return result;
             }
         }
-        self.retained_storage = None;
         let target = &self.functions[function];
         let asynchronous = force_async || target.is_async;
+        // Ordinary synchronous calls only transfer/clone existing roots. Their
+        // argument strings remain charged in register_strings below, while the
+        // owner heap bound follows the callee's existing mutation guards. Async
+        // completion and rest packing retain their conservative fresh checks.
+        let inherit_bound = !asynchronous && target.rest_index.is_none();
+        let retained_storage = if inherit_bound {
+            self.retained_storage.take()
+        } else {
+            self.retained_storage = None;
+            None
+        };
         let completion = if asynchronous {
             Some(self.native.asynchronous.promise()?)
         } else {
@@ -193,7 +209,7 @@ impl Machine<'_> {
             function_id: function,
             registers,
             register_strings: strings,
-            retained_storage: None,
+            retained_storage,
             suspended: Vec::new(),
             suspended_strings: self.suspended_strings + self.register_strings,
             dependencies: vec![0; self.dependencies.len()],
@@ -214,7 +230,14 @@ impl Machine<'_> {
         }
         let failed_function = child.failure_function;
         let failed_pc = child.failure_pc;
+        let retained_storage = child.retained_storage;
         drop(child);
+        if inherit_bound {
+            // Dropping the child frame can only release roots, leaving an upper
+            // bound valid. A callee allocation/GC may instead return None; carry
+            // that invalidation back even when it throws or traps.
+            self.retained_storage = retained_storage;
+        }
         self.native.asynchronous.depth -= 1;
         if status == TRAP {
             self.failure_function = failed_function;
@@ -289,8 +312,9 @@ impl Machine<'_> {
                         return result;
                     }
                 }
-                self.retained_storage = None;
-                let target = &self.functions[*function];
+                if target.is_async || target.rest_index.is_some() {
+                    self.retained_storage = None;
+                }
                 let mut all = captures.clone();
                 if target.modern_values {
                     if values.len() + captures.len() + usize::from(target.receives_this)
@@ -327,21 +351,25 @@ impl Machine<'_> {
         let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
-            if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59)
-                && *self.live_strings
-                    + self.register_strings
-                    + self.suspended_strings
-                    + if matches!(OPCODE, 40 | 56..=58) {
-                        // Only a guarded pure scalar invocation can retain a
-                        // valid bound here. Generic calls cleared it above.
-                        self.native
-                            .retained_storage_bound(&mut self.retained_storage)
-                    } else {
-                        self.native.retained_storage_bytes()
-                    }
-                    > MAX_STRING_STORAGE_BYTES
-            {
-                return Err("live string storage exceeds 4 MiB".into());
+            if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59) {
+                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let invocation = matches!(OPCODE, 40 | 56..=58);
+                let mut retained = if invocation {
+                    // Synchronous calls return the callee's valid upper bound
+                    // or its invalidation; async/resolver paths leave it dirty.
+                    self.native
+                        .retained_storage_bound(&mut self.retained_storage)
+                } else {
+                    self.native.retained_storage_bytes()
+                };
+                if invocation && active + retained > MAX_STRING_STORAGE_BYTES {
+                    retained = self
+                        .native
+                        .refresh_retained_storage_bound(&mut self.retained_storage);
+                }
+                if active + retained > MAX_STRING_STORAGE_BYTES {
+                    return Err("live string storage exceeds 4 MiB".into());
+                }
             }
             Ok(value)
         });

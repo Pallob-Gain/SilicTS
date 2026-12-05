@@ -60,7 +60,7 @@ test('imported native libraries conservatively retain controls until recipes dec
 	assert.deepEqual(plan.widgets, ['Button', 'Text', 'View']);
 	assert.deepEqual(plan.nativeLibraries, ['another', 'custom-panel']);
 	for (const component of ['textarea', 'switch', 'checkbox', 'dropdown', 'calendar', 'calendar_header_dropdown', 'chart', 'tabview', 'keyboard', 'buttonmatrix']) assert.ok(plan.components.includes(component), component);
-	assert.doesNotMatch(firmwareWidgetHeader(plan), /#define UVM_LVGL_USE_\w+ 0/);
+	assert.doesNotMatch(firmwareWidgetHeader(plan).replace('#define UVM_LVGL_USE_CANVAS2D 0', ''), /#define UVM_LVGL_USE_\w+ 0/);
 	assert.deepEqual(validateFirmwareWidgets(plan, basic, native), plan);
 	assert.throws(() => validateFirmwareWidgets(plan, basic), /disagrees/);
 	assert.throws(() => firmwareWidgets(basic, { nativeLibraries: [null] }), /Invalid native library/);
@@ -143,4 +143,17 @@ test('native bridge and LVGL dependencies compile with each selected control and
 		assert.equal(dirname(resolve(directory)), output);
 		rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
+});
+
+test('Canvas2D selects native vector rasterization only for context mode', () => {
+	const legacy = firmwareWidgets(description([widget('Canvas', { capacity: 16 })]));
+	assert.equal(legacy.canvas2d, undefined);
+	assert.match(firmwareWidgetHeader(legacy), /UVM_LVGL_USE_CANVAS2D 0/);
+	const context = firmwareWidgets(description([widget('Canvas', { mode: '2d', capacity: 256, width: 160, height: 160 })]));
+	assert.equal(context.canvas2d, true);
+	assert.match(firmwareWidgetHeader(context), /UVM_LVGL_USE_CANVAS2D 1/);
+	assert.throws(() => validateFirmwareWidgets({ ...context, canvas2d: undefined }, description([widget('Canvas', { mode: '2d' })])), /disagrees/);
+	assert.throws(() => validateFirmwareWidgetSymbols('', context), /omitted required Canvas2D/);
+	assert.throws(() => validateFirmwareWidgetSymbols('42000000 T tvg_swcanvas_create', legacy), /unused Canvas2D/);
+	assert.doesNotThrow(() => validateFirmwareWidgetSymbols('42000000 T tvg_swcanvas_create', context));
 });

@@ -55,6 +55,11 @@ pub(super) struct Array {
 pub(super) struct Registry {
     pub(super) allocations: u64,
     pub(super) gc_requested: std::cell::Cell<bool>,
+    // Enabled only during the synchronous built-in JSON parser. Its existing
+    // mutation paths charge each proposed growth before changing any container.
+    json_storage_bound: std::cell::Cell<Option<usize>>,
+    #[cfg(test)]
+    storage_scans: std::cell::Cell<usize>,
     pub(super) objects: Vec<Weak<RefCell<Object>>>,
     pub(super) arrays: Vec<Weak<RefCell<Array>>>,
     pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
@@ -287,6 +292,57 @@ pub(super) fn scalar_array_store<'a>(args: &[&'a Value]) -> Option<ScalarArraySt
         value,
     })
 }
+/// A write to one existing own data slot whose direct payload cannot grow.
+/// Descriptor flags and prototype/accessor semantics stay unchanged. The caller
+/// must validate its combined live-storage bound before committing this guard.
+pub(super) struct ExistingDataStore<'a> {
+    object: &'a Rc<RefCell<Object>>,
+    index: usize,
+    value: &'a Value,
+}
+impl ExistingDataStore<'_> {
+    pub(super) fn commit(self) -> Value {
+        self.object.borrow_mut().properties[self.index].value = self.value.clone();
+        self.value.clone()
+    }
+}
+pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingDataStore<'a>> {
+    let [Value::Object(object), Value::String(key), value] = args else {
+        return None;
+    };
+    if key.len() > MAX_STRING_BYTES
+        || !matches!(
+            value,
+            Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Primitive(_)
+                | Value::String(_)
+        )
+        || value.string_bytes() > MAX_STRING_BYTES
+    {
+        return None;
+    }
+    let borrowed = object.try_borrow().ok()?;
+    let index = borrowed
+        .properties
+        .iter()
+        .position(|property| property.key == *key)?;
+    let property = &borrowed.properties[index];
+    if property.accessor
+        || !property.writable
+        || value.string_bytes() > property.value.string_bytes()
+    {
+        return None;
+    }
+    Some(ExistingDataStore {
+        object,
+        index,
+        value,
+    })
+}
+
 fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
     if matches!(value, Value::Undefined) {
         return Ok(default);
@@ -323,6 +379,8 @@ fn property<T>(
 
 impl Registry {
     pub fn storage_bytes(&self) -> usize {
+        #[cfg(test)]
+        self.storage_scans.set(self.storage_scans.get() + 1);
         let objects = self
             .objects
             .iter()
@@ -371,10 +429,23 @@ impl Registry {
                 .sum::<usize>()
     }
     pub(super) fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
-        let total = self
-            .storage_bytes()
-            .saturating_add(other)
-            .saturating_add(additional);
+        let retained = match self.json_storage_bound.get() {
+            Some(bound)
+                if bound.saturating_add(other).saturating_add(additional)
+                    < MAX_STRING_STORAGE_BYTES * 3 / 4 =>
+            {
+                bound
+            }
+            // Duplicate JSON keys can release strings or entire subtrees. The
+            // cached total is only an upper bound: refresh before either the
+            // pressure threshold or quota could change observable behavior.
+            _ => self.storage_bytes(),
+        };
+        let next_bound = retained.saturating_add(additional);
+        let total = next_bound.saturating_add(other);
+        if self.json_storage_bound.get().is_some() {
+            self.json_storage_bound.set(Some(next_bound));
+        }
         // Rewriting existing storage does not add pressure. Keep the quota
         // check below unconditional, including for zero-growth mutations.
         if additional != 0 && total >= MAX_STRING_STORAGE_BYTES * 3 / 4 {
@@ -1622,6 +1693,24 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn parse(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
+        self.space();
+        // Parsing cannot call application code or settle native completions;
+        // `other` is the same fixed quota snapshot used by the uncached parser.
+        // Primitive JSON allocates no containers and needs no registry scan.
+        if !matches!(self.bytes.get(self.pos), Some(b'{' | b'[')) {
+            return self.parse_value(registry, other);
+        }
+        debug_assert!(registry.json_storage_bound.get().is_none());
+        let previous = registry
+            .json_storage_bound
+            .replace(Some(registry.storage_bytes()));
+        let result = self.parse_value(registry, other);
+        // Restore on every Result, including malformed input and quota errors.
+        // No budget survives into another operation or an async checkpoint.
+        registry.json_storage_bound.set(previous);
+        result
+    }
+    fn parse_value(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
         let result = self.value(registry, other, 0)?;
         self.space();
         if self.pos != self.bytes.len() {
@@ -1997,6 +2086,201 @@ mod tests {
             assert!(r.operation(129, &[&s(text)], 0).is_err(), "{text}");
         }
     }
+    const DECODER_JSON: &str = r#"{"state":"playing","sampleRate":44100,"channels":2,"encodedBytes":16384,"decodedFrames":4096,"playedFrames":2048,"bufferedBytes":32768,"underruns":0,"stackFree":8192,"levels":[3,17,29,48,63,71,82,99],"error":""}"#;
+
+    fn json_live_heap(registry: &mut Registry, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                let value = registry.new_object(None, 0).unwrap();
+                registry
+                    .set(&value, "value".into(), n(index as f64), 0)
+                    .unwrap();
+                value
+            })
+            .collect()
+    }
+
+    fn json_observation(text: &str, other: usize, cached: bool) -> (Result<Value>, usize, bool) {
+        let mut registry = Registry::default();
+        let parsed = if cached {
+            JsonParser::new(text).parse(&mut registry, other)
+        } else {
+            // The original parser and exact per-mutation accounting remain
+            // available as an independent oracle for the scoped fast path.
+            JsonParser::new(text).parse_value(&mut registry, other)
+        };
+        assert_eq!(registry.json_storage_bound.get(), None);
+        let storage = registry.storage_bytes();
+        let serialized = parsed.and_then(|value| registry.operation(128, &[&value], 0));
+        (serialized, storage, registry.gc_requested.get())
+    }
+
+    #[test]
+    fn json_budget_matches_exact_accounting_at_quota_and_pressure_boundaries() {
+        let repeated = "x".repeat(300);
+        let duplicate = format!(
+            r#"{{"key":{{"items":["{repeated}",1,2]}},"key":0,"other":{{"items":["{repeated}",3,4]}},"other":null,"last":"{repeated}"}}"#
+        );
+        for text in [
+            "{}",
+            "[]",
+            "{\"a\":1}",
+            "[1,2,3]",
+            "{\"a\":[\"hello\",true,null],\"b\":{\"c\":\"\\ud83d\\ude00\"}}",
+            DECODER_JSON,
+            duplicate.as_str(),
+        ] {
+            // Every byte around these small results is checked, including exact
+            // success at the quota, one-byte failures and subtree replacements.
+            for headroom in 0..=1800 {
+                for boundary in [MAX_STRING_STORAGE_BYTES, MAX_STRING_STORAGE_BYTES * 3 / 4] {
+                    let other = boundary - headroom;
+                    assert_eq!(
+                        json_observation(text, other, true),
+                        json_observation(text, other, false),
+                        "headroom={headroom}, boundary={boundary}, text={text}"
+                    );
+                }
+            }
+        }
+        let exact = json_observation(DECODER_JSON, 0, false).1;
+        assert!(
+            json_observation(DECODER_JSON, MAX_STRING_STORAGE_BYTES - exact, true)
+                .0
+                .is_ok()
+        );
+        assert!(
+            json_observation(DECODER_JSON, MAX_STRING_STORAGE_BYTES - exact + 1, true)
+                .0
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn json_budget_restores_after_malformed_quota_and_container_failures() {
+        let mut registry = Registry::default();
+        for text in [
+            "{\"a\":[1,2,]}",
+            "{\"a\":{\"b\":1},}",
+            "[1] trailing",
+            "{\"a\":\"\\ud800\"}",
+            "[",
+            "{",
+        ] {
+            let error = JsonParser::new(text).parse(&mut registry, 0).unwrap_err();
+            assert_eq!(registry.json_storage_bound.get(), None);
+            assert_eq!(registry.storage_bytes(), 0);
+            assert_eq!(Err::<Value, _>(error), json_observation(text, 0, false).0);
+        }
+        assert!(JsonParser::new(DECODER_JSON)
+            .parse(&mut registry, MAX_STRING_STORAGE_BYTES)
+            .is_err());
+        assert_eq!(registry.json_storage_bound.get(), None);
+        assert_eq!(registry.storage_bytes(), 0);
+
+        let roots = json_live_heap(&mut registry, MAX_CONTAINERS - 1);
+        assert!(JsonParser::new("{\"a\":[]}")
+            .parse(&mut registry, 0)
+            .unwrap_err()
+            .contains("limit exceeded"));
+        assert_eq!(registry.json_storage_bound.get(), None);
+        let value = JsonParser::new("[]").parse(&mut registry, 0).unwrap();
+        assert!(registry
+            .new_object(None, 0)
+            .unwrap_err()
+            .contains("limit exceeded"));
+        drop(value);
+        drop(roots);
+        assert_eq!(registry.storage_bytes(), 0);
+        assert!(registry.new_object(None, MAX_STRING_STORAGE_BYTES).is_err());
+        assert!(JsonParser::new("{}").parse(&mut registry, 0).is_ok());
+    }
+
+    #[test]
+    fn json_budget_uses_each_operations_external_storage_snapshot() {
+        let mut registry = Registry::default();
+        let first = JsonParser::new(DECODER_JSON)
+            .parse(&mut registry, 0)
+            .unwrap();
+        let retained = registry.storage_bytes();
+        // A later operation receives a new snapshot of active/native queue
+        // bytes. Neither a successful parse nor a failed one carries a bound
+        // across that boundary. Within parsing, `other` remains unchanged.
+        assert!(JsonParser::new("[]")
+            .parse(&mut registry, MAX_STRING_STORAGE_BYTES - retained)
+            .is_err());
+        assert_eq!(registry.json_storage_bound.get(), None);
+        assert_eq!(registry.storage_bytes(), retained);
+        drop(first);
+        let array = JsonParser::new("[]")
+            .parse(
+                &mut registry,
+                MAX_STRING_STORAGE_BYTES - std::mem::size_of::<Array>(),
+            )
+            .unwrap();
+        assert!(registry
+            .operation(2, &[&array, &s("0"), &n(1.0)], MAX_STRING_STORAGE_BYTES)
+            .is_err());
+        drop(array);
+        registry.storage_scans.set(0);
+        assert_eq!(
+            JsonParser::new("  true").parse(&mut registry, 0).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(registry.storage_scans.get(), 0);
+    }
+
+    #[test]
+    fn json_budget_music_heap_scans_and_benchmark() {
+        let mut cached = Registry::default();
+        let mut exact = Registry::default();
+        let cached_roots = json_live_heap(&mut cached, 320);
+        let exact_roots = json_live_heap(&mut exact, 320);
+        cached.storage_scans.set(0);
+        exact.storage_scans.set(0);
+        let cached_value = JsonParser::new(DECODER_JSON).parse(&mut cached, 0).unwrap();
+        let exact_value = JsonParser::new(DECODER_JSON)
+            .parse_value(&mut exact, 0)
+            .unwrap();
+        assert_eq!(cached.storage_scans.get(), 1);
+        assert_eq!(exact.storage_scans.get(), 21);
+        assert_eq!(cached.storage_bytes(), exact.storage_bytes());
+        assert_eq!(
+            cached.operation(128, &[&cached_value], 0).unwrap(),
+            exact.operation(128, &[&exact_value], 0).unwrap()
+        );
+        drop(cached_value);
+        drop(exact_value);
+        let iterations = std::env::var("UVM_JSON_BENCH_ITERATIONS")
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(20)
+            .clamp(1, 20000);
+        let mut measurements = Vec::new();
+        for (label, registry, scoped) in
+            [("exact", &mut exact, false), ("scoped", &mut cached, true)]
+        {
+            registry.storage_scans.set(0);
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                let value = if scoped {
+                    JsonParser::new(std::hint::black_box(DECODER_JSON)).parse(registry, 0)
+                } else {
+                    JsonParser::new(std::hint::black_box(DECODER_JSON)).parse_value(registry, 0)
+                }
+                .unwrap();
+                std::hint::black_box(value);
+            }
+            let elapsed = started.elapsed();
+            let scans = registry.storage_scans.get();
+            assert_eq!(scans, iterations * if scoped { 1 } else { 21 });
+            measurements.push((label, elapsed.as_nanos(), scans));
+        }
+        eprintln!("JSON_BENCH live_nodes=320 heap_bytes={} iterations={iterations} measurements={measurements:?}", cached.storage_bytes());
+        assert_eq!(cached_roots.len(), exact_roots.len());
+        assert_eq!(cached.storage_bytes(), exact.storage_bytes());
+    }
+
     #[test]
     fn ordinary_cycles_are_bounded_and_broken_on_disposal() {
         let mut r = Registry::default();
@@ -2200,6 +2484,127 @@ mod tests {
         assert!(registry
             .operation(1, &[&array, &Value::Bool(true)], 0)
             .is_err());
+    }
+
+    #[test]
+    fn existing_data_store_keeps_own_descriptor_flags_and_non_growing_payloads() {
+        let mut registry = Registry::default();
+        let prototype = registry.new_object(None, 0).unwrap();
+        let Value::Object(prototype_object) = &prototype else {
+            unreachable!()
+        };
+        let mut inherited = Property::data("strokeStyle".into(), s("parent"));
+        inherited.writable = false;
+        registry.put(prototype_object, inherited, 0).unwrap();
+        let target = registry
+            .new_object(Some(prototype_object.clone()), 0)
+            .unwrap();
+        let Value::Object(object) = &target else {
+            unreachable!()
+        };
+        let mut own = Property::data("strokeStyle".into(), s("#8673ff"));
+        own.enumerable = false;
+        own.configurable = false;
+        registry.put(object, own, 0).unwrap();
+        for value in [
+            s("#cfc8f0"),
+            s("red"),
+            Value::Null,
+            Value::Bool(true),
+            n(-0.0),
+            Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+            Value::Undefined,
+        ] {
+            let before = registry.storage_bytes();
+            let key = s("strokeStyle");
+            let result = existing_data_store(&[&target, &key, &value])
+                .unwrap()
+                .commit();
+            assert_eq!(result, value);
+            assert!(registry.storage_bytes() <= before);
+            let borrowed = object.borrow();
+            let descriptor = &borrowed.properties[0];
+            assert_eq!(descriptor.value, value);
+            assert!(descriptor.writable && !descriptor.accessor);
+            assert!(!descriptor.enumerable && !descriptor.configurable);
+            assert!(Rc::ptr_eq(
+                borrowed.prototype.as_ref().unwrap(),
+                prototype_object
+            ));
+        }
+        assert_eq!(
+            registry
+                .operation(1, &[&prototype, &s("strokeStyle")], 0)
+                .unwrap(),
+            s("parent")
+        );
+    }
+
+    #[test]
+    fn existing_data_store_declines_growth_accessors_readonly_and_inherited_slots() {
+        let mut registry = Registry::default();
+        let parent = registry.new_object(None, 0).unwrap();
+        let Value::Object(parent_object) = &parent else {
+            unreachable!()
+        };
+        registry
+            .put(parent_object, Property::data("inherited".into(), n(1.0)), 0)
+            .unwrap();
+        let target = registry.new_object(Some(parent_object.clone()), 0).unwrap();
+        let Value::Object(object) = &target else {
+            unreachable!()
+        };
+        registry
+            .put(object, Property::data("data".into(), s("old")), 0)
+            .unwrap();
+        let mut readonly = Property::data("readonly".into(), n(1.0));
+        readonly.writable = false;
+        registry.put(object, readonly, 0).unwrap();
+        let mut accessor = Property::data("accessor".into(), n(1.0));
+        accessor.accessor = true;
+        registry.put(object, accessor, 0).unwrap();
+        for key in [
+            s("missing"),
+            s("inherited"),
+            s("readonly"),
+            s("accessor"),
+            n(0.0),
+        ] {
+            assert!(existing_data_store(&[&target, &key, &n(2.0)]).is_none());
+        }
+        for value in [
+            s("growing"),
+            target.clone(),
+            parent.clone(),
+            Value::Buffer(Rc::from([1u8])),
+        ] {
+            assert!(existing_data_store(&[&target, &s("data"), &value]).is_none());
+        }
+        assert!(existing_data_store(&[&target, &s("data")]).is_none());
+        assert!(existing_data_store(&[&Value::Null, &s("data"), &n(0.0)]).is_none());
+        assert!(registry
+            .operation(2, &[&target, &s("readonly"), &n(2.0)], 0)
+            .unwrap_err()
+            .contains("read-only"));
+        assert!(registry
+            .operation(2, &[&target, &s("accessor"), &n(2.0)], 0)
+            .unwrap_err()
+            .contains("accessor"));
+        registry
+            .operation(2, &[&target, &s("inherited"), &n(2.0)], 0)
+            .unwrap();
+        assert_eq!(
+            registry
+                .operation(1, &[&parent, &s("inherited")], 0)
+                .unwrap(),
+            n(1.0)
+        );
+        assert_eq!(
+            registry
+                .operation(1, &[&target, &s("inherited")], 0)
+                .unwrap(),
+            n(2.0)
+        );
     }
 
     #[test]

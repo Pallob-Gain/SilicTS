@@ -1,6 +1,6 @@
 // uVM in-process desktop session. Project license not yet selected.
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -39,6 +39,8 @@ pub struct Session {
     runtime: Option<Runtime>,
     worker: Option<worker::Worker>,
     asset_package: Option<Package>,
+    snapshot_generation: u64,
+    canvas_acknowledged: BTreeMap<usize, (u64, u64)>,
     pub snapshot: Value,
     pub description: Value,
     pub assets: Value,
@@ -60,6 +62,8 @@ impl Session {
             runtime: Some(runtime),
             worker: None,
             asset_package: None,
+            snapshot_generation: 0,
+            canvas_acknowledged: BTreeMap::new(),
             snapshot: Value::Null,
             description,
             assets,
@@ -88,6 +92,8 @@ impl Session {
             runtime: None,
             worker: Some(worker),
             asset_package: Some(package),
+            snapshot_generation: 0,
+            canvas_acknowledged: BTreeMap::new(),
             snapshot,
             description,
             assets,
@@ -122,7 +128,54 @@ impl Session {
         let value: Value =
             serde_json::from_str(&reply.result?).map_err(|error| error.to_string())?;
         self.accept_reply(value)?;
+        self.snapshot_generation = reply.generation;
         Ok(Some(reply.command))
+    }
+
+    /// Consume only batches successfully applied by LVGL. Sync merely stages
+    /// JSON metadata; call this after a successful native update or paint.
+    pub fn acknowledge_canvases(&mut self, renderer: &uvm_lvgl::Renderer) -> Result<(), String> {
+        let mut applied = Vec::new();
+        if let Some(widgets) = self.snapshot["widgets"].as_array() {
+            for widget in widgets {
+                if widget["kind"] != "Canvas" || widget["config"]["mode"] != "2d" {
+                    continue;
+                }
+                let Some(id) = widget["id"]
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                else {
+                    continue;
+                };
+                let through = renderer.canvas_sequence(id);
+                if through == 0
+                    || self
+                        .canvas_acknowledged
+                        .get(&id)
+                        .is_some_and(|&(generation, previous)| {
+                            generation == self.snapshot_generation && previous >= through
+                        })
+                {
+                    continue;
+                }
+                applied.push((id, through));
+            }
+        }
+        if applied.is_empty() {
+            return Ok(());
+        }
+        if let Some(runtime) = &mut self.runtime {
+            for &(id, through) in &applied {
+                runtime.acknowledge_canvas(id, through)?;
+            }
+        } else if let Some(worker) = &mut self.worker {
+            worker.acknowledge_canvas(self.snapshot_generation, &applied)?;
+        }
+        for (id, through) in applied {
+            self.canvas_acknowledged
+                .insert(id, (self.snapshot_generation, through));
+        }
+        Ok(())
     }
 
     pub fn close(&mut self) {
@@ -139,6 +192,9 @@ impl Session {
             return Err("Invalid or oversized runtime command".into());
         }
         let command = command.trim();
+        if matches!(command, "reset" | "dispose") {
+            self.canvas_acknowledged.clear();
+        }
         if command == "quit" {
             return Err("Close the session instead of issuing quit".into());
         }
@@ -560,6 +616,8 @@ mod tests {
             runtime: Some(runtime),
             worker: None,
             asset_package: None,
+            snapshot_generation: 0,
+            canvas_acknowledged: BTreeMap::new(),
             snapshot: Value::Null,
             description,
             assets,

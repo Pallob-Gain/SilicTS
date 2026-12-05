@@ -1,9 +1,14 @@
 // SilicTS optional outbound verified HTTPS client. Project license not selected.
 import { connect } from '../tls/index';
-import { prepare, execute } from '../http/client-core';
-import type { RequestOptions as HttpOptions, ClientResponse } from '../http/client-core';
-export type { Headers, ClientResponse } from '../http/client-core';
-export interface RequestOptions extends HttpOptions { ca: string; serverName?: string }
+import { prepare } from '../http/client-core';
+import { execute } from '../http/client-response';
+import type { ClientResponse } from '../http/client-response';
+import type { RequestOptions } from './stream';
+export type { Headers, ClientStreamResponse } from '../http/client-core';
+export type { ClientResponse } from '../http/client-response';
+export type { RequestOptions } from './stream';
+// Import /stream directly when collecting helpers are not needed.
+export { requestStream } from './stream';
 export async function request(options: RequestOptions): Promise<ClientResponse> {
 	const prepared = prepare(options, 443), ca = options.ca, serverName = options.serverName ?? prepared.host;
 	if (typeof ca !== 'string' || ca.length === 0 || Buffer.byteLength(ca) > 8192) throw new Error('HTTPS requires bounded explicit PEM trust');

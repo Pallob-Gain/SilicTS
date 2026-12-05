@@ -13,8 +13,8 @@ try {
 		let offset = 0;
 		while (offset < tone.length) offset += await audio.write(tone.subarray(offset));
 	}
-	// write() reports DMA acceptance; let the last queued samples finish before muting.
-	await new Promise<void>(resolve => setTimeout(resolve, 80));
+	// write() reports DMA acceptance; drain waits for queued samples before muting.
+	await audio.drain();
 	await audio.setVolume(0);
 	// Collect PCM first: per-sample diagnostics must not delay I2S reads.
 	const recording = Buffer.alloc(16384);

@@ -1,6 +1,7 @@
 // uVM simulator execution worker. Project license not yet selected.
 // Runtime and its Rc-backed resources are constructed and owned on this thread.
 use super::load_package;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -15,6 +16,7 @@ struct Request {
 
 struct Mailbox {
     pending: Option<Request>,
+    canvas_acks: BTreeMap<usize, (u64, u64)>,
     control: ExecutionControl,
     closed: bool,
 }
@@ -40,6 +42,7 @@ impl Worker {
         let mailbox = Arc::new((
             Mutex::new(Mailbox {
                 pending: None,
+                canvas_acks: BTreeMap::new(),
                 control: control.clone(),
                 closed: false,
             }),
@@ -66,6 +69,39 @@ impl Worker {
         self.busy
     }
 
+    /// Renderer acknowledgements are owner-thread messages, not application
+    /// commands: they neither execute callbacks nor change the busy generation.
+    pub fn acknowledge_canvas(
+        &mut self,
+        generation: u64,
+        values: &[(usize, u64)],
+    ) -> Result<(), String> {
+        if generation != self.generation {
+            return Ok(());
+        }
+        let (lock, ready) = &*self.mailbox;
+        let mut mailbox = lock.lock().map_err(|_| "Application worker lock failed")?;
+        if mailbox.closed {
+            return Ok(());
+        }
+        if values.len() > 4096 || values.iter().any(|(id, _)| *id >= 4096) {
+            return Err("Invalid Canvas acknowledgement table".into());
+        }
+        for &(id, through) in values {
+            let entry = mailbox
+                .canvas_acks
+                .entry(id)
+                .or_insert((generation, through));
+            if entry.0 != generation {
+                *entry = (generation, through);
+            } else {
+                entry.1 = entry.1.max(through);
+            }
+        }
+        ready.notify_one();
+        Ok(())
+    }
+
     pub fn command(&mut self, command: &str) -> Result<(), String> {
         let interrupt = matches!(command, "reset" | "dispose");
         if self.busy && !interrupt {
@@ -77,6 +113,7 @@ impl Worker {
             return Err("Application worker is closed".into());
         }
         if interrupt {
+            mailbox.canvas_acks.clear();
             // The old token remains cancelled forever. A reset's new token is
             // installed only after the worker has unwound the old execution.
             mailbox.control.cancel();
@@ -125,6 +162,7 @@ impl Worker {
             mailbox.control.cancel();
             mailbox.closed = true;
             mailbox.pending = None;
+            mailbox.canvas_acks.clear();
             ready.notify_one();
         }
         if let Some(thread) = self.thread.take() {
@@ -214,7 +252,7 @@ fn run(
         if mailbox.closed {
             break;
         }
-        if mailbox.pending.is_none() {
+        if mailbox.pending.is_none() && mailbox.canvas_acks.is_empty() {
             mailbox = match ready.wait_timeout(mailbox, Duration::from_millis(10)) {
                 Ok((mailbox, _)) => mailbox,
                 Err(_) => break,
@@ -224,7 +262,28 @@ fn run(
             break;
         }
         let request = mailbox.pending.take();
+        let canvas_acks = std::mem::take(&mut mailbox.canvas_acks);
         drop(mailbox);
+        // Apply acknowledgements before subsequent application work can enqueue
+        // another frame. Old generations may never release a reset's new queue.
+        for (id, (ack_generation, through)) in canvas_acks {
+            if ack_generation != generation || runtime.is_faulted() {
+                continue;
+            }
+            if let Err(error) = runtime.acknowledge_canvas(id, through) {
+                if !reply(
+                    &shared,
+                    &send,
+                    Reply {
+                        generation,
+                        command: "canvas-ack".into(),
+                        result: Err(error),
+                    },
+                ) {
+                    return;
+                }
+            }
+        }
         if let Some(request) = request {
             generation = request.generation;
             if request.command == "reset" {
@@ -275,4 +334,56 @@ fn run(
     }
     // Disposal is performed on the owner thread, after active code unwinds.
     let _ = runtime.command("dispose");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn canvas_acknowledgements_coalesce_without_changing_application_commands() {
+        let (_send, replies) = mpsc::channel();
+        let mut worker = Worker {
+            mailbox: Arc::new((
+                Mutex::new(Mailbox {
+                    pending: None,
+                    canvas_acks: BTreeMap::new(),
+                    control: ExecutionControl::default(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            replies,
+            thread: None,
+            generation: 7,
+            busy: true,
+            disconnected: false,
+        };
+        worker
+            .acknowledge_canvas(7, &[(2, 4), (2, 9), (3, 5)])
+            .unwrap();
+        worker.acknowledge_canvas(7, &[(2, 6)]).unwrap();
+        worker.acknowledge_canvas(6, &[(4, 100)]).unwrap();
+        {
+            let mailbox = worker.mailbox.0.lock().unwrap();
+            assert_eq!(mailbox.canvas_acks.get(&2), Some(&(7, 9)));
+            assert_eq!(mailbox.canvas_acks.get(&3), Some(&(7, 5)));
+            assert_eq!(mailbox.canvas_acks.len(), 2);
+            assert!(mailbox.pending.is_none());
+        }
+        assert!(worker.busy);
+        assert_eq!(worker.generation, 7);
+        assert!(worker.acknowledge_canvas(7, &[(4096, 1)]).is_err());
+        worker.command("reset").unwrap();
+        assert_eq!(worker.generation, 8);
+        assert!(worker.mailbox.0.lock().unwrap().canvas_acks.is_empty());
+        worker.acknowledge_canvas(7, &[(2, 100)]).unwrap();
+        assert!(worker.mailbox.0.lock().unwrap().canvas_acks.is_empty());
+        worker.acknowledge_canvas(8, &[(2, 1)]).unwrap();
+        assert_eq!(
+            worker.mailbox.0.lock().unwrap().canvas_acks.get(&2),
+            Some(&(8, 1))
+        );
+        worker.close();
+        assert!(worker.mailbox.0.lock().unwrap().canvas_acks.is_empty());
+    }
 }

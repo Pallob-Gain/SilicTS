@@ -29,5 +29,8 @@ Trusted native signatures, all asynchronous at binding version 1:
 - `silicts.audio.write(Handle, Buffer, Number) -> Number`
 - `silicts.audio.volume(Handle, Number) -> Void`
 - `silicts.audio.close(Handle) -> Void`
+- `silicts.audio.drain(Handle, Number) -> Void`
+
+`silicts.audio.isSimulated() -> Boolean` is a synchronous trusted binding at version 1, also requiring UVM28 and selected audio metadata. It identifies the silent host model without submitting a worker operation. These added binding identities do not change the package layout.
 
 Handles use native kind 18 and retain generation/owner checks. The SDK validates its supported PCM subset, while native providers independently validate live inputs and retain timeout/cancellation/backpressure guards. Native workers own copied input buffers; completions are delivered to the application owner. Safe loaders validate the trailer, frozen controllers/pins and conflicts, including shared I2C address conflicts. Fixed AOT relies on the existing trusted build validation policy for immutable static hardware checks; it retains bounded decoding and live native guards.

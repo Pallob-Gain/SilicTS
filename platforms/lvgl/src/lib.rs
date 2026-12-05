@@ -1,5 +1,6 @@
 // uVM native retained renderer. Project license not yet selected.
 // Application expressions and events execute only in the portable VM.
+pub mod canvas;
 #[cfg(test)]
 mod control_tests;
 mod controls;
@@ -8,13 +9,15 @@ mod font_tests;
 mod fonts;
 pub mod host_view;
 mod native;
+#[cfg(test)]
+mod video_tests;
 pub use fonts::FontFamily;
 use std::rc::Rc;
 #[cfg(feature = "profiling")]
 mod profiling;
 pub use native::{Area, PixelFormat};
 #[cfg(feature = "profiling")]
-pub use profiling::TextBenchmark;
+pub use profiling::{CanvasBenchmark, TextBenchmark};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -251,6 +254,7 @@ struct Node {
     interactive: bool,
     value: f64,
     control_value: Value,
+    canvas_pending: Option<canvas::Batch>,
     config: Value,
     enabled: bool,
     variant: String,
@@ -414,11 +418,23 @@ fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, Strin
     Ok(assets)
 }
 
+// A successful layout is reusable only for the same host mapping and input mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppliedViewport {
+    viewport: [f64; 2],
+    width: u32,
+    height: u32,
+    enabled: bool,
+    physical_clip: Rect,
+    transform: Option<(Point, f64)>,
+}
+
 pub struct Renderer {
     fonts: Rc<fonts::FontSet>,
     assets: BTreeMap<usize, Asset>,
     nodes: Vec<Node>,
     textures: BTreeMap<usize, CachedImage>,
+    video_frame: Option<(usize, u32, u32, Box<dyn AsRef<[u8]>>)>,
     cache_bytes: usize,
     resident_bytes: usize,
     use_clock: u64,
@@ -438,6 +454,9 @@ pub struct Renderer {
     dirty_nodes: Vec<bool>,
     applied_geometry: Vec<Option<[i32; 5]>>,
     applied_enabled: Option<bool>,
+    applied_viewport: Option<AppliedViewport>,
+    #[cfg(test)]
+    layout_passes: usize,
     observed_controls: RefCell<BTreeSet<usize>>,
 }
 
@@ -450,6 +469,34 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
+    /// Install immutable native RGB565 storage without a pixel copy/conversion.
+    /// Safety: AsRef must return one stable immutable allocation until owner drop.
+    pub unsafe fn set_video_frame(
+        &mut self,
+        id: usize,
+        width: u32,
+        height: u32,
+        owner: Box<dyn AsRef<[u8]>>,
+    ) -> Result<(), String> {
+        let node = self
+            .nodes
+            .get(id)
+            .filter(|n| n.kind == "Video")
+            .ok_or("Invalid Video target")?;
+        if node.config["width"].as_u64() != Some(width as u64)
+            || node.config["height"].as_u64() != Some(height as u64)
+            || owner.as_ref().as_ref().len() != width as usize * height as usize * 2
+        {
+            return Err("Video frame dimensions disagree with its surface".into());
+        }
+        let display = self.display.as_ref().ok_or("Video renderer is not ready")?;
+        unsafe {
+            display.video(id, width, height, owner.as_ref().as_ref())?;
+        }
+        self.video_frame = Some((id, width, height, owner));
+        Ok(())
+    }
+
     /// Install immutable, validated TrueType faces before syncing the package scene.
     /// The owners stay alive until every native font descriptor has been destroyed.
     ///
@@ -504,6 +551,7 @@ impl Renderer {
             assets,
             nodes: Vec::new(),
             textures: BTreeMap::new(),
+            video_frame: None,
             cache_bytes,
             resident_bytes: 0,
             use_clock: 0,
@@ -523,6 +571,9 @@ impl Renderer {
             dirty_nodes: Vec::new(),
             applied_geometry: Vec::new(),
             applied_enabled: None,
+            applied_viewport: None,
+            #[cfg(test)]
+            layout_passes: 0,
             observed_controls: RefCell::new(BTreeSet::new()),
         })
     }
@@ -531,10 +582,12 @@ impl Renderer {
         if let Some(display) = &self.display {
             display.clear();
         }
+        self.video_frame = None;
         self.nodes.clear();
         self.dirty_nodes.clear();
         self.applied_geometry.clear();
         self.applied_enabled = None;
+        self.applied_viewport = None;
         self.observed_controls.get_mut().clear();
         self.rects.clear();
         self.hit_rects.clear();
@@ -1045,12 +1098,20 @@ impl Renderer {
             nodes.push(Node {
                 id,
                 parent,
-                kind,
+                kind: kind.clone(),
                 text,
                 style: Style::from_validated(&style),
                 visible,
                 interactive,
                 value,
+                canvas_pending: if kind == "Canvas"
+                    && config["mode"] == "2d"
+                    && !control_value.is_null()
+                {
+                    Some(canvas::Batch::parse(&control_value)?)
+                } else {
+                    None
+                },
                 control_value,
                 config,
                 enabled,
@@ -1102,6 +1163,8 @@ impl Renderer {
         self.observed_controls.get_mut().clear();
         self.native_input = nodes.iter().any(|n| controls::kind(&n.kind).is_some());
         self.nodes = nodes;
+        // Snapshot sync may replace styles, structure or native input policy.
+        self.applied_viewport = None;
         if self.pointer.is_some_and(|capture| {
             !self.is_visible(capture.widget) || !self.nodes[capture.widget].interactive
         }) {
@@ -1177,6 +1240,7 @@ impl Renderer {
                 "Calendar" => Point::new(260.0, 240.0),
                 "Chart" => Point::new(240.0, 160.0),
                 "Gauge" => Point::splat(120.0),
+                "Canvas" => Point::splat(160.0),
                 "TabView" => Point::new(320.0, 240.0),
                 _ => {
                     let display = self.display.as_ref().unwrap();
@@ -1201,6 +1265,10 @@ impl Renderer {
     }
 
     fn layout(&mut self, logical: Point, sizes: &[Point]) {
+        #[cfg(test)]
+        {
+            self.layout_passes += 1;
+        }
         self.rects.fill(None);
         self.hit_rects.fill(None);
         self.input_rects.fill(None);
@@ -1311,6 +1379,7 @@ impl Renderer {
     pub fn set_pixel_format(&mut self, format: PixelFormat) {
         if self.format != format {
             self.display = None;
+            self.applied_viewport = None;
             self.format = format;
         }
     }
@@ -1428,6 +1497,37 @@ impl Renderer {
         )
     }
 
+    /// Apply pending Canvas commands and native controls without framebuffer
+    /// presentation, preserving the host's physical input mapping.
+    pub fn update_viewport_transformed(
+        &mut self,
+        viewport: [f64; 2],
+        width: u32,
+        height: u32,
+        enabled: bool,
+        physical_clip: Rect,
+        origin: Point,
+        scale: f64,
+    ) -> Result<(), String> {
+        self.update_viewport(
+            viewport,
+            width,
+            height,
+            enabled,
+            physical_clip,
+            Some((origin, scale)),
+        )
+    }
+
+    /// Native contexts can consume commands while the host window is hidden.
+    pub fn has_pending_canvas(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            node.canvas_pending
+                .as_ref()
+                .is_some_and(|batch| !batch.commands.is_empty())
+        })
+    }
+
     /// Service LVGL timers on the display owner thread, independently of input.
     /// Returns the next LVGL timer delay in milliseconds. This never flushes.
     pub fn prepare(&mut self) -> Result<u32, String> {
@@ -1488,6 +1588,19 @@ impl Renderer {
         Ok(())
     }
 
+    fn apply_canvas_batches(&mut self) -> Result<(), String> {
+        for node in &mut self.nodes {
+            if let Some(batch) = node.canvas_pending.as_ref() {
+                self.display
+                    .as_ref()
+                    .unwrap()
+                    .canvas_apply(node.id, batch.view())?;
+                node.canvas_pending = None;
+            }
+        }
+        Ok(())
+    }
+
     fn update_viewport(
         &mut self,
         viewport: [f64; 2],
@@ -1497,14 +1610,16 @@ impl Renderer {
         physical_clip: Rect,
         transform: Option<(Point, f64)>,
     ) -> Result<(), String> {
+        let previous_viewport = self.applied_viewport.take();
+        let previous_input = self.input_enabled;
         self.input_enabled = false;
-        self.hit_rects.fill(None);
         if !(1..=4096).contains(&width)
             || !(1..=4096).contains(&height)
             || viewport
                 .iter()
                 .any(|value| !value.is_finite() || *value < 0.0)
         {
+            self.hit_rects.fill(None);
             return Err("Invalid renderer viewport or logical display dimensions".into());
         }
         if transform.is_some_and(|(origin, scale)| {
@@ -1515,22 +1630,45 @@ impl Renderer {
                 || !(origin.x + f64::from(width) * scale).is_finite()
                 || !(origin.y + f64::from(height) * scale).is_finite()
         }) {
+            self.hit_rects.fill(None);
             return Err("Invalid renderer viewport transform".into());
         }
         if viewport[0] == 0.0 || viewport[1] == 0.0 {
+            self.hit_rects.fill(None);
             return Ok(());
         }
-        if self
+        let next_viewport = AppliedViewport {
+            viewport,
+            width,
+            height,
+            enabled,
+            physical_clip,
+            transform,
+        };
+        if previous_viewport == Some(next_viewport)
+            && previous_input == enabled
+            && self.display.is_some()
+            && !self.dirty_nodes.iter().any(|dirty| *dirty)
+        {
+            // Audio/network completions often leave every widget unchanged.
+            // Canvas commands are independent of geometry; native Video frames,
+            // scrolling and focus still invalidate/present through LVGL itself.
+            self.apply_canvas_batches()?;
+            self.input_enabled = enabled;
+            self.applied_viewport = Some(next_viewport);
+            return Ok(());
+        }
+        self.hit_rects.fill(None);
+        let new_display = self
             .display
             .as_ref()
-            .is_none_or(|display| display.width != width || display.height != height)
-        {
-            self.display = Some(native::Display::new(
-                width,
-                height,
-                self.format,
-                self.fonts.clone(),
-            )?);
+            .is_none_or(|display| display.width != width || display.height != height);
+        if new_display {
+            let replacement = native::Display::new(width, height, self.format, self.fonts.clone())?;
+            if let Some(previous) = &self.display {
+                replacement.transfer_canvases_from(previous)?;
+            }
+            self.display = Some(replacement);
             self.applied_geometry.clear();
             self.applied_enabled = None;
         }
@@ -1658,10 +1796,25 @@ impl Renderer {
             })?;
             self.applied_geometry[node.id] = Some(geometry);
         }
+        self.apply_canvas_batches()?;
         self.dirty_nodes.fill(false);
         self.applied_enabled = Some(enabled);
         self.display.as_ref().unwrap().update_layout()?;
+        // Resolve widget geometry before LVGL computes the image's scale.
+        if new_display {
+            if let Some((id, width, height, owner)) = &self.video_frame {
+                unsafe {
+                    self.display.as_ref().unwrap().video(
+                        *id,
+                        *width,
+                        *height,
+                        owner.as_ref().as_ref(),
+                    )?;
+                }
+            }
+        }
         self.input_enabled = enabled;
+        self.applied_viewport = Some(next_viewport);
         if let Some(capture) = &mut self.pointer {
             if let Some(rect) = self.input_rects.get(capture.widget).copied().flatten() {
                 capture.rect = rect;
@@ -1789,9 +1942,11 @@ mod tests {
         assert_eq!(renderer.resident_bytes(), 0);
         assert_eq!(renderer.texture_count(), 0);
         for failure in [Ok(vec![0; 3]), Err("missing external file".into())] {
-            assert!(renderer
-                .cache_visible(&[0].into(), |_| failure.clone())
-                .is_err());
+            assert!(
+                renderer
+                    .cache_visible(&[0].into(), |_| failure.clone())
+                    .is_err()
+            );
             assert_eq!(renderer.resident_bytes(), 0);
         }
         renderer
@@ -1876,9 +2031,11 @@ mod tests {
                 |area, bytes| {
                     assert!(area.height() <= 32);
                     assert_eq!(bytes.len(), area.width() * area.height() * 2);
-                    assert!(bytes
-                        .chunks_exact(2)
-                        .all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800));
+                    assert!(
+                        bytes
+                            .chunks_exact(2)
+                            .all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800)
+                    );
                     pixels += area.width() * area.height();
                     flushes += 1;
                     Ok(())
@@ -1903,9 +2060,11 @@ mod tests {
         let first = frame(&mut renderer, 128, 64, |_| panic!("no images"));
         let center = renderer.hit_rect(1).unwrap().center();
         assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
-        assert!(first
-            .chunks_exact(4)
-            .any(|p| p[0] > 180 && p[1] > 180 && p[2] > 180));
+        assert!(
+            first
+                .chunks_exact(4)
+                .any(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
+        );
         snapshot["widgets"][1]["text"] = json!("Changed");
         renderer.sync(&snapshot).unwrap();
         let second = frame(&mut renderer, 128, 64, |_| panic!("no images"));
@@ -2139,15 +2298,17 @@ mod tests {
             let center = renderer.hit_rect(1).unwrap().center();
             assert_eq!(renderer.hit_test(center.x, center.y), Some(1));
         }
-        assert!(renderer
-            .render(
-                100,
-                100,
-                true,
-                |_| panic!("no images"),
-                |_, _| Err("display offline".into())
-            )
-            .is_err());
+        assert!(
+            renderer
+                .render(
+                    100,
+                    100,
+                    true,
+                    |_| panic!("no images"),
+                    |_, _| Err("display offline".into())
+                )
+                .is_err()
+        );
         let center = renderer.hit_rect(1).unwrap().center();
         assert_eq!(renderer.hit_test(center.x, center.y), None);
         renderer.clear();
@@ -2291,19 +2452,21 @@ mod tests {
             frame(&mut renderer, 160, 100, |_| panic!("no images"));
             let point = renderer.hit_rect(3).unwrap().center();
             assert_eq!(renderer.hit_test(point.x, point.y), Some(3));
-            assert!(renderer
-                .render_viewport_transformed(
-                    [200.0, 120.0],
-                    160,
-                    100,
-                    true,
-                    Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
-                    origin,
-                    scale,
-                    |_| panic!("invalid transforms must not load assets"),
-                    |_, _| panic!("invalid transforms must not render"),
-                )
-                .is_err());
+            assert!(
+                renderer
+                    .render_viewport_transformed(
+                        [200.0, 120.0],
+                        160,
+                        100,
+                        true,
+                        Rect::from_min_size(Point::ZERO, Point::new(200.0, 120.0)),
+                        origin,
+                        scale,
+                        |_| panic!("invalid transforms must not load assets"),
+                        |_, _| panic!("invalid transforms must not render"),
+                    )
+                    .is_err()
+            );
             assert_eq!(renderer.hit_test(point.x, point.y), None);
             assert_eq!(renderer.pointer_down(point.x, point.y), None);
         }
@@ -2316,9 +2479,11 @@ mod tests {
             .sync(&json!({"widgets":[node(0,None,"View",json!({"backgroundColor":"#ff0000"}))]}))
             .unwrap();
         let before = frame(&mut renderer, 8, 8, |_| panic!("no images"));
-        assert!(renderer
-            .sync(&json!({"widgets":[node(0,None,"Text",json!({}))]}))
-            .is_err());
+        assert!(
+            renderer
+                .sync(&json!({"widgets":[node(0,None,"Text",json!({}))]}))
+                .is_err()
+        );
         assert_eq!(before, frame(&mut renderer, 8, 8, |_| panic!("no images")));
         renderer.clear();
         renderer

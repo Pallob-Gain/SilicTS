@@ -248,21 +248,26 @@ fn audio_trusted_bindings_cannot_be_shadowed_or_used_without_frozen_config() {
             .unwrap_err()
             .contains("descriptor")
     );
-    let mut native = NativeState::default();
-    let values = [
-        Value::Number(16000.0),
-        Value::Number(1.0),
-        Value::Number(50.0),
-    ];
-    // Built-in dispatch uses the host service but preserves Promise rejection.
-    let result = start(
-        &audio::BINDINGS[0],
-        &values.iter().collect::<Vec<_>>(),
-        &mut native,
-    )
-    .unwrap();
-    assert!(matches!(result, Value::Promise(_)));
-    assert!(!native.native_async.pending());
+    // Resolve the operation by identity, not registry order. Every public open
+    // path must reject missing frozen hardware through its Promise, including
+    // the independently selected compressed codecs.
+    for (name, values) in [
+        (
+            "silicts.audio.open",
+            vec![Value::Number(16000.0), Value::Number(1.0), Value::Number(50.0)],
+        ),
+        ("silicts.audio.mp3.open", vec![Value::Number(50.0)]),
+        ("silicts.audio.aac.open", vec![Value::Number(50.0)]),
+    ] {
+        let mut native = NativeState::default();
+        let binding = audio::BINDINGS
+            .iter()
+            .find(|binding| binding.name == name)
+            .unwrap();
+        let result = start(binding, &values.iter().collect::<Vec<_>>(), &mut native).unwrap();
+        assert!(matches!(result, Value::Promise(_)), "{name}");
+        assert!(!native.native_async.pending(), "{name}");
+    }
 }
 
 #[test]
@@ -316,6 +321,13 @@ fn audio_close_cancels_only_unfinished_transfers_for_the_same_capability() {
         ],
     )
     .unwrap();
+    let drain = submit(
+        &mut service,
+        &mut state,
+        "silicts.audio.drain",
+        vec![token(&handle), number(1000)],
+    )
+    .unwrap();
     let close = submit(
         &mut service,
         &mut state,
@@ -324,7 +336,7 @@ fn audio_close_cancels_only_unfinished_transfers_for_the_same_capability() {
     )
     .unwrap();
     service.poll();
-    for id in [read, write] {
+    for id in [read, write, drain] {
         assert!(
             matches!(take_completed(&mut state, id), Outcome::Rejected(message) if message.starts_with("ECANCELED:"))
         );
@@ -395,6 +407,10 @@ fn audio_simulator_rejects_operations_for_missing_endpoints() {
     for (operation, arguments) in [
         ("silicts.audio.volume", vec![token(&microphone), number(25)]),
         (
+            "silicts.audio.drain",
+            vec![token(&microphone), number(1000)],
+        ),
+        (
             "silicts.audio.write",
             vec![
                 token(&microphone),
@@ -459,5 +475,75 @@ fn audio_simulator_rejects_operations_for_missing_endpoints() {
             vec![speaker]
         ),
         Outcome::Resolved(OwnedValue::Null)
+    );
+}
+
+#[test]
+fn audio_drain_is_deferred_bounded_and_preserves_completed_results() {
+    let mut state = State::default();
+    let mut service = Service::default();
+    service.configure(Some(&audio::test_config()));
+    let handle = open(&mut service, &mut state);
+    assert_eq!(
+        outcome(
+            &mut service,
+            &mut state,
+            "silicts.audio.drain",
+            vec![token(&handle), number(1000)]
+        ),
+        Outcome::Resolved(OwnedValue::Null)
+    );
+    for timeout in [0, 60001] {
+        assert!(
+            matches!(outcome(&mut service, &mut state, "silicts.audio.drain",
+            vec![token(&handle), number(timeout)]), Outcome::Rejected(message) if message.starts_with("EINVAL:"))
+        );
+    }
+    state
+        .queue
+        .lock()
+        .unwrap()
+        .completions
+        .resize_with(MAX_QUEUED_COMPLETIONS, || {
+            (
+                OperationId {
+                    mount: 0,
+                    sequence: 0,
+                },
+                Outcome::Resolved(OwnedValue::Null),
+            )
+        });
+    let drain = submit(
+        &mut service,
+        &mut state,
+        "silicts.audio.drain",
+        vec![token(&handle), number(1000)],
+    )
+    .unwrap();
+    service.poll();
+    assert_eq!(
+        state.queue.lock().unwrap().completions.len(),
+        MAX_QUEUED_COMPLETIONS
+    );
+    let close = submit(
+        &mut service,
+        &mut state,
+        "silicts.audio.close",
+        vec![token(&handle)],
+    )
+    .unwrap();
+    state.queue.lock().unwrap().completions.clear();
+    service.poll();
+    assert_eq!(
+        take_completed(&mut state, drain),
+        Outcome::Resolved(OwnedValue::Null)
+    );
+    assert_eq!(
+        take_completed(&mut state, close),
+        Outcome::Resolved(OwnedValue::Null)
+    );
+    assert!(
+        matches!(outcome(&mut service, &mut state, "silicts.audio.drain",
+        vec![handle,number(1000)]), Outcome::Rejected(message) if message.starts_with("EBADF:"))
     );
 }

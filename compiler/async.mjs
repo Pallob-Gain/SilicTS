@@ -152,6 +152,8 @@ export class AsyncLanguage {
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		if(lexicalClass){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
+			const prop = compiler.components?.prop(item, fn.componentContext);
+			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
 				const valueSymbol=this.valueSymbol(item),symbol = valueSymbol??compiler.resolveSymbol(item);
 				const target=valueSymbol?compiler.graph.functionDeclaration(item):symbol?.valueDeclaration;

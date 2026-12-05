@@ -92,6 +92,31 @@ static bool valid_pin(uint32_t pin) {
 }
 const char *uvm_board_id(void) { return UVM_BOARD_ID; }
 
+/* Shared GPIO ISR service: lifecycle calls are serialized by the execution
+ * owner. No allocation or lock is needed in this bookkeeping, and no ISR uses
+ * it. Function/data section GC removes it when no component acquires a lease. */
+static uint32_t gpio_isr_service_leases;
+static bool gpio_isr_service_owned;
+
+int32_t uvm_gpio_isr_service_acquire(void) {
+    if (gpio_isr_service_leases == UINT32_MAX) return ESP_ERR_INVALID_STATE;
+    if (gpio_isr_service_leases) {
+        ++gpio_isr_service_leases;
+        return ESP_OK;
+    }
+    esp_err_t error = gpio_install_isr_service(0);
+    if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) return error;
+    gpio_isr_service_owned = error == ESP_OK;
+    gpio_isr_service_leases = 1;
+    return ESP_OK;
+}
+
+void uvm_gpio_isr_service_release(void) {
+    if (!gpio_isr_service_leases || --gpio_isr_service_leases) return;
+    if (gpio_isr_service_owned) gpio_uninstall_isr_service();
+    gpio_isr_service_owned = false;
+}
+
 enum { UVM_GPIO_INPUT, UVM_GPIO_INPUT_PULLUP, UVM_GPIO_INPUT_PULLDOWN,
        UVM_GPIO_OUTPUT, UVM_GPIO_OUTPUT_OPEN_DRAIN };
 static uint64_t gpio_owned;

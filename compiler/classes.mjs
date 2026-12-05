@@ -534,7 +534,10 @@ export class ClassLanguage {
 		const expression = unwrapValue(node.expression);
 		if (expression.kind === ts.SyntaxKind.SuperKeyword) return this.superCall(fn, this.argsArray(fn, node.arguments, node), node);
 		const ref = this.reference(fn, expression);
-		if (ref) return fn.callValues(OP.INVOKE_METHOD_ARRAY, ref.get(), [ref.object, this.argsArray(fn, node.arguments, node)], node);
+		// Ordinary method calls already have a fixed register argument window.
+		// Only spread calls need a managed array; preserve receiver/callee evaluation
+		// before argument evaluation through the shared invocation lowering.
+		if (ref) return this.lib.invoke(fn, ref.get(), node.arguments, node, ref.object);
 	}
 	objectMember(fn, object, member) {
 		if (!member.body) fn.fail(member, 'Object member requires an implementation');

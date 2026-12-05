@@ -1,7 +1,7 @@
 // SilicTS firmware capability selection. Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -199,4 +199,25 @@ test('direct TCP selection follows imports without removing HTTP socket support'
 		assert.ok(component.requires.includes('lwip'));
 		assert.ok(component.requires.includes('esp_http_server'));
 	}
+});
+
+test('touch-only diagnostics select only supported driver sources without global profiling', () => {
+	const features = firmwareFeatures({ application: { target: 'hosyond-esp32s3-2.8cap', display: { driver: 'ili9341', width: 320, height: 240 }, touch: { driver: 'ft6336g' } } });
+	const selected = firmwareDriverPackages(features).find(item => item.driver.kind === 'touch');
+	assert.ok(selected?.native.profiling);
+	const originalHash = selected.driver.sha256;
+	for (const UVM_TOUCH_PROFILE of [undefined, '', '0']) {
+		assert.deepEqual(firmwareTouchProfileSources(selected, { UVM_TOUCH_PROFILE }), []);
+		assert.deepEqual(firmwareTouchProfileSources(undefined, { UVM_TOUCH_PROFILE }), []);
+	}
+	const sources = firmwareTouchProfileSources(selected, { UVM_TOUCH_PROFILE: '1' });
+	assert.equal(sources.length, 1);
+	assert.match(sources[0], /[\\/]uvm_touch_ft6336\.c$/);
+	assert.equal(selected.driver.sha256, originalHash, 'diagnostics must not rewrite the locked driver');
+	assert.equal(firmwareComponents(features).defines.includes('UVM_PROFILE'), false);
+	assert.equal(firmwareComponents(features).cargoFeatures.includes('profiling'), false);
+	for (const UVM_TOUCH_PROFILE of ['true', 'yes', '2', 1, null])
+		assert.throws(() => firmwareTouchProfileSources(selected, { UVM_TOUCH_PROFILE }), /must be 0 or 1/);
+	for (const driver of [undefined, { native: { profiling: false, sources: ['touch.c'] } }, { native: { profiling: true, sources: [] } }])
+		assert.throws(() => firmwareTouchProfileSources(driver, { UVM_TOUCH_PROFILE: '1' }), /selected touch driver with profiling support/);
 });

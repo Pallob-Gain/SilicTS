@@ -46,12 +46,28 @@ export class BindingRegistry {
 			}
 			for (const descriptor of binding.methods ?? []) {
 				const found = member(descriptor);
-				if (found.type) {
+				if (found.type && !descriptor.receiverProperty) {
 					const kind = binding.parameters[0], existing = this.nativeTypes.get(found.type);
 					if (!kind || (existing && existing !== kind)) throw new Error('Conflicting native handle type declaration');
 					this.nativeTypes.set(found.type, kind);
 				}
-				if (found.member) this.nativeMethods.set(found.member, binding);
+				if (Object.hasOwn(descriptor, 'receiverProperty') || Object.hasOwn(descriptor, 'projection') || Object.hasOwn(descriptor, 'argumentCount')) {
+					const { receiverProperty, argumentCount, projection } = descriptor;
+					const validConstant = entry => entry !== null && typeof entry === 'object' && !Array.isArray(entry) &&
+						Object.keys(entry).length === 1 && Object.hasOwn(entry, 'constant') &&
+						typeof entry.constant === 'number' && Number.isFinite(entry.constant);
+					if (typeof receiverProperty !== 'string' || !receiverProperty ||
+						!Number.isInteger(argumentCount) || argumentCount < 0 || argumentCount > 31 ||
+						!Array.isArray(binding.parameters) || binding.parameters.length < 1 || binding.parameters.length > 32 ||
+						!Array.isArray(projection) || projection.length !== binding.parameters.length ||
+						projection.filter(entry => entry === 'receiver').length !== 1 ||
+						Array.from(projection).some((entry, index) => entry === 'receiver'
+							? !(binding.handles ?? []).some(handle => handle.kind === binding.parameters[index])
+							: binding.parameters[index] !== 'number' || !(typeof entry === 'number'
+								? Number.isInteger(entry) && entry >= 0 && entry < argumentCount : validConstant(entry))))
+						throw new Error('Invalid native method projection');
+				}
+				if (found.member) this.nativeMethods.set(found.member, descriptor.receiverProperty ? { ...binding, ...descriptor } : binding);
 			}
 		}
 		for (const binding of resources) {

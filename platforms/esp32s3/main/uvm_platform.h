@@ -12,6 +12,12 @@ int32_t uvm_gpio_set_mode(uint32_t pin, uint32_t mode, uint32_t initial);
 int32_t uvm_gpio_read(uint32_t pin);
 int32_t uvm_gpio_write(uint32_t pin, uint32_t value);
 void uvm_gpio_close(uint32_t pin);
+/* Shared GPIO ISR service leases. Call only on the execution owner, never an
+ * ISR/worker. Acquire once per component lifecycle; remove its handlers and
+ * stop its worker before releasing. ESP_OK/IDF error; a pre-existing external
+ * service is borrowed and never uninstalled by these helpers. */
+int32_t uvm_gpio_isr_service_acquire(void);
+void uvm_gpio_isr_service_release(void);
 int32_t uvm_uart_open(uint32_t port, uint32_t tx, uint32_t rx, uint32_t baud, uint32_t bits, uint32_t parity, uint32_t stop);
 int32_t uvm_uart_read(uint32_t port, uint8_t *bytes, uint32_t length);
 int32_t uvm_uart_write_some(uint32_t port, const uint8_t *bytes, uint32_t length);

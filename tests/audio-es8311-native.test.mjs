@@ -8,7 +8,7 @@ import { findClang } from '../tools/aot.mjs';
 const root=resolve('.'),codec=join(root,'.cache/audio-codec/esp_codec_dev-1.3.6-9e050b97ac87');
 let clang,missing;try{clang=findClang();}catch(e){missing=e.message;}
 if(!existsSync(join(codec,'device/include/es8311_codec.h')))missing='Pinned ES8311 headers are not cached';
-test('ES8311 retains failed cleanup ownership and selects only wired I2S directions',{skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false},()=>{
+test('ES8311 preserves cleanup ownership, lazily captures and selects wired I2S directions',{skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false},()=>{
  assert.ok(!missing,missing);const out=join(root,'out');mkdirSync(out,{recursive:true});const dir=mkdtempSync(join(out,'audio-es8311-'));
  try{
   mkdirSync(join(dir,'driver'));mkdirSync(join(dir,'freertos'));
@@ -37,6 +37,7 @@ int i2c_master_transmit(i2c_master_dev_handle_t,const void*,size_t,int);
 #include <stdbool.h>
 #include "esp_err.h"
 typedef struct channel *i2s_chan_handle_t;
+typedef struct{size_t total_dma_buf_size;}i2s_chan_info_t;
 typedef struct{int id,dma_desc_num,dma_frame_num;bool auto_clear;}i2s_chan_config_t;
 typedef struct{struct{int rate,mclk_multiple;}clk_cfg;struct{int bits,mode,slot_mask;}slot_cfg;struct{int mclk,bclk,ws,dout,din;}gpio_cfg;}i2s_std_config_t;
 #define I2S_ROLE_MASTER 1
@@ -50,6 +51,7 @@ typedef struct{struct{int rate,mclk_multiple;}clk_cfg;struct{int bits,mode,slot_
 int i2s_new_channel(const i2s_chan_config_t*,i2s_chan_handle_t*,i2s_chan_handle_t*);
 int i2s_channel_init_std_mode(i2s_chan_handle_t,const i2s_std_config_t*);
 int i2s_channel_enable(i2s_chan_handle_t);
+int i2s_channel_get_info(i2s_chan_handle_t,i2s_chan_info_t*);
 int i2s_channel_disable(i2s_chan_handle_t);
 int i2s_del_channel(i2s_chan_handle_t);
 int i2s_channel_read(i2s_chan_handle_t,void*,size_t,size_t*,uint32_t);
@@ -58,7 +60,7 @@ int i2s_channel_write(i2s_chan_handle_t,const void*,size_t,size_t*,uint32_t);
   writeFileSync(join(dir,'test.c'),String.raw`
 #include <assert.h>
 #include "uvm_audio_es8311.c"
-struct channel{bool enabled;};
+struct channel{bool initialized,enabled;};
 static unsigned channels,i2c_devices,amp_configs,amp_level,clock_inits,codec_mode;
 static bool requested_tx,requested_rx,io_fail,close_fail;
 static unsigned fail_init;
@@ -69,9 +71,10 @@ int uvm_i2c_device_open(uint32_t port,uint32_t sda,uint32_t scl,uint32_t hz,uint
 int uvm_i2c_device_close(i2c_master_dev_handle_t d){assert(d&&i2c_devices);i2c_devices--;return ESP_OK;}
 int i2c_master_transmit_receive(i2c_master_dev_handle_t d,const void *reg,size_t reg_size,void *data,size_t size,int timeout){assert(d&&reg&&reg_size==1&&size==1&&timeout==100);memset(data,0,size);return io_fail?ESP_FAIL:ESP_OK;}
 int i2c_master_transmit(i2c_master_dev_handle_t d,const void *data,size_t size,int timeout){assert(d&&data&&size==2&&timeout==100);return io_fail?ESP_FAIL:ESP_OK;}
-int i2s_new_channel(const i2s_chan_config_t*c,i2s_chan_handle_t*tx,i2s_chan_handle_t*rx){assert(c->id==0&&c->dma_desc_num==4&&c->dma_frame_num==256&&c->auto_clear);requested_tx=tx!=NULL;requested_rx=rx!=NULL;if(tx){*tx=calloc(1,sizeof(**tx));channels++;}if(rx){*rx=calloc(1,sizeof(**rx));channels++;}return ESP_OK;}
-int i2s_channel_init_std_mode(i2s_chan_handle_t h,const i2s_std_config_t*c){assert(h&&c->clk_cfg.mclk_multiple==256&&c->slot_cfg.bits==16&&c->slot_cfg.mode==1&&c->slot_cfg.slot_mask==1);clock_inits++;return fail_init&&clock_inits==fail_init?ESP_FAIL:ESP_OK;}
-int i2s_channel_enable(i2s_chan_handle_t h){assert(h&&!h->enabled);h->enabled=true;return ESP_OK;}
+int i2s_new_channel(const i2s_chan_config_t*c,i2s_chan_handle_t*tx,i2s_chan_handle_t*rx){assert(c->id==0&&c->dma_desc_num==4&&c->dma_frame_num==1024&&c->auto_clear);requested_tx=tx!=NULL;requested_rx=rx!=NULL;if(tx){*tx=calloc(1,sizeof(**tx));channels++;}if(rx){*rx=calloc(1,sizeof(**rx));channels++;}return ESP_OK;}
+int i2s_channel_init_std_mode(i2s_chan_handle_t h,const i2s_std_config_t*c){assert(h&&c->clk_cfg.mclk_multiple==256&&c->slot_cfg.bits==16&&c->slot_cfg.mode==1&&c->slot_cfg.slot_mask==1);assert(!h->initialized);clock_inits++;if(fail_init&&clock_inits==fail_init)return ESP_FAIL;h->initialized=true;return ESP_OK;}
+int i2s_channel_enable(i2s_chan_handle_t h){assert(h&&h->initialized&&!h->enabled);h->enabled=true;return ESP_OK;}
+int i2s_channel_get_info(i2s_chan_handle_t h,i2s_chan_info_t*info){assert(h&&h->enabled);info->total_dma_buf_size=8192;return ESP_OK;}
 int i2s_channel_disable(i2s_chan_handle_t h){assert(h&&h->enabled);h->enabled=false;return ESP_OK;}
 int i2s_del_channel(i2s_chan_handle_t h){assert(h&&!h->enabled&&channels);free(h);channels--;return ESP_OK;}
 int i2s_channel_read(i2s_chan_handle_t h,void*d,size_t n,size_t*actual,uint32_t timeout){(void)timeout;assert(h&&h->enabled);memset(d,0x42,n);*actual=n;return ESP_OK;}
@@ -87,12 +90,28 @@ int main(void){
  uvm_audio_config c={.port=0,.control_port=0,.control_hz=400000,.address=24,.mclk=4,.bclk=5,.ws=7,.data_out=8,.data_in=6,.sda=16,.scl=15,.amplifier_pin=1,.amplifier_active_low=true};
  const uvm_audio_driver*d=uvm_audio_es8311_driver();uvm_audio_device*owner=NULL;uint8_t bytes[2]={0};size_t count=0;
  c.mclk=-1;assert(d->open(&c,16000,1,20,&owner)==ESP_ERR_INVALID_ARG&&!owner&&!channels&&!i2c_devices);c.mclk=4;
- fail_init=2;assert(d->open(&c,16000,1,20,&owner)==ESP_FAIL&&!owner&&!channels&&!i2c_devices&&amp_level==1);fail_init=0;
+ fail_init=1;assert(d->open(&c,16000,1,20,&owner)==ESP_FAIL&&!owner&&!channels&&!i2c_devices&&amp_level==1);fail_init=0;
  assert(d->open(&c,16000,1,20,&owner)==ESP_OK&&owner&&requested_tx&&requested_rx&&channels==2&&amp_level==0&&codec_mode==ESP_CODEC_DEV_WORK_MODE_BOTH);
+ assert(!d->playback_capacity(owner,&count)&&count==8192);
+ // Speaker-only use reserves the duplex port but allocates only TX DMA.
+ assert(owner->tx->initialized&&owner->tx->enabled&&!owner->rx->initialized&&!owner->rx->enabled);
+ unsigned init_before=clock_inits;fail_init=clock_inits+1;
+ assert(d->read(owner,bytes,2,&count,20)==ESP_FAIL&&count==0&&!owner->rx->initialized);
+ // A failed first microphone allocation leaves speaker playback usable.
+ assert(!d->write(owner,bytes,2,&count,20)&&count==2&&owner->tx->enabled);
+ fail_init=0;assert(!d->read(owner,bytes,2,&count,20)&&count==2&&owner->rx->enabled);
+ assert(clock_inits==init_before+2);init_before=clock_inits;
+ assert(!d->read(owner,bytes,2,&count,20)&&clock_inits==init_before);
  io_fail=true;close_fail=true;assert(d->close(&owner)==ESP_FAIL&&owner&&channels==2&&i2c_devices==1&&amp_level==1);
+ assert(d->playback_capacity(owner,&count)==ESP_ERR_INVALID_STATE);
  assert(d->read(owner,bytes,2,&count,20)==ESP_ERR_INVALID_STATE);io_fail=false;close_fail=false;
  assert(d->close(&owner)==ESP_OK&&!owner&&!channels&&!i2c_devices&&amp_level==1);
+ // Closing a playback-only use must release the uninitialized reserved RX.
+ init_before=clock_inits;assert(!d->open(&c,16000,1,20,&owner)&&!owner->rx->initialized);
+ assert(!d->write(owner,bytes,2,&count,20));assert(!d->close(&owner)&&!owner&&!channels&&!i2c_devices);
+ assert(clock_inits==init_before+1);
  c.data_out=-1;unsigned before=amp_configs;assert(!d->open(&c,16000,1,20,&owner)&&!requested_tx&&requested_rx&&codec_mode==ESP_CODEC_DEV_WORK_MODE_ADC&&amp_configs==before);
+ assert(d->playback_capacity(owner,&count)==ESP_ERR_NOT_SUPPORTED);
  assert(d->volume(owner,20)==ESP_ERR_NOT_SUPPORTED&&d->write(owner,bytes,2,&count,20)==ESP_ERR_NOT_SUPPORTED);
  assert(!d->read(owner,bytes,2,&count,20)&&count==2);assert(!d->close(&owner)&&!owner&&!channels&&!i2c_devices);
  c.data_out=8;c.data_in=-1;assert(!d->open(&c,16000,1,20,&owner)&&requested_tx&&!requested_rx&&codec_mode==ESP_CODEC_DEV_WORK_MODE_DAC);

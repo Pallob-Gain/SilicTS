@@ -58,12 +58,16 @@ test('destructuring preserves exact primitive values and rejects implicit number
 });
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 test('LLVM executes the compatibility fixtures at O0 and O2',{
-	skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false,timeout:600000,
-},async()=>{
+	// This bounds the whole batch of native compile/link runs. The executable
+	// execution deadline in execute() remains independent and unchanged.
+	skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false,timeout:1200000,
+},async context=>{
 	assert.ok(clang,missing);let first=true;
 	for(const opt of ['0','2'])for(const fixture of languageCases) {
-		const source=fixture.source+`\nconsole.log('done');`,expected=oracle(source),app=compile(source,fixture.files);
-		const native=await buildAot({input:app.input,output:join(directory,`${app.name}.exe`),clang,opt},{build:first,quiet:true});first=false;
-		assert.deepEqual((await execute(native.output,[])).logs,expected,`${fixture.name} at O${opt}`);
+		await context.test(`${fixture.name} at O${opt}`,async()=>{
+			const source=fixture.source+`\nconsole.log('done');`,expected=oracle(source),app=compile(source,fixture.files);
+			const native=await buildAot({input:app.input,output:join(directory,`${app.name}.exe`),clang,opt},{build:first,quiet:true});first=false;
+			assert.deepEqual((await execute(native.output,[])).logs,expected,`${fixture.name} at O${opt}`);
+		});
 	}
 });

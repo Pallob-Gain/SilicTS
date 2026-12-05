@@ -11,10 +11,14 @@ export interface AudioOptions {
 export interface AudioDevice {
 	readonly sampleRate: number;
 	readonly channels: number;
+	/** True only for the simulator silence/sink model; hardware I2S provides its own pacing. */
+	readonly simulated: boolean;
 	/** Capture an even number of bytes, 2..4096. May return a shorter aligned chunk. */
 	read(bytes?: number, timeoutMs?: number): Promise<Buffer>;
 	/** Queue one even-sized PCM chunk, 2..4096 bytes. Returns bytes accepted by I2S. */
 	write(pcm: Buffer, timeoutMs?: number): Promise<number>;
+	/** Wait until earlier writes have played, using bounded native DMA draining. */
+	drain(timeoutMs?: number): Promise<void>;
 	setVolume(percent: number): Promise<void>;
 	/** Cancel pending I/O and release resources. Repeating a completed close is harmless. */
 	close(): Promise<void>;

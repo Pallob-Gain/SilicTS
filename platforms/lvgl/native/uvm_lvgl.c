@@ -12,6 +12,7 @@
 #define UVM_MAX_FONTS 64
 #define UVM_EVENT_COUNT 32
 #define UVM_EVENT_BYTES 32768
+#include "uvm_canvas2d.inc"
 typedef struct {
     lv_obj_t *obj, *child, *blocker;
     lv_image_dsc_t image;
@@ -30,6 +31,11 @@ typedef struct {
     int32_t image_fit, image_target_width, image_target_height;
     int image_geometry_dirty, tab_selection_pending;
     char *options;
+    /* Canvas kind 17: owned copy of bounded drawing commands (point_count ints). */
+    int32_t *commands;
+#if UVM_LVGL_USE_CANVAS2D
+    canvas2d *canvas;
+#endif
 } widget_slot;
 typedef struct { uint32_t id, kind; int32_t number; char *text; } input_event;
 typedef struct { int32_t size; uint32_t face, fallback_face; lv_font_t *font, *fallback; } font_slot;
@@ -139,8 +145,12 @@ uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
 void uvm_lvgl_clear_images(uvm_lvgl *ctx) {
     for(uint32_t i=0;i<ctx->count;i++) {
         widget_slot *slot=&ctx->widgets[i];
-        if(slot->kind==3 && slot->child) lv_image_set_src(slot->child,NULL);
-        memset(&slot->image,0,sizeof(slot->image));
+        /* Asset-cache refresh must not invalidate separately owned Video frames. */
+        if(slot->kind==3) {
+            if(slot->child) lv_image_set_src(slot->child,NULL);
+            lv_image_cache_drop(&slot->image);
+            memset(&slot->image,0,sizeof(slot->image));
+        }
     }
 }
 void uvm_lvgl_set_flush(uvm_lvgl *ctx,uvm_lvgl_flush_fn flush,void *user) {
@@ -154,7 +164,12 @@ void uvm_lvgl_clear(uvm_lvgl *ctx) {
     if(ctx->keyboard) { lv_obj_delete(ctx->keyboard); ctx->keyboard=NULL; }
     ctx->keyboard_scroll=NULL;
     lv_obj_clean(lv_display_get_screen_active(ctx->display));
-    for(uint32_t i=0;i<ctx->count;i++) free(ctx->widgets[i].options);
+    for(uint32_t i=0;i<ctx->count;i++) { free(ctx->widgets[i].options); free(ctx->widgets[i].commands);
+        lv_image_cache_drop(&ctx->widgets[i].image);
+#if UVM_LVGL_USE_CANVAS2D
+        c2_destroy(ctx->widgets[i].canvas);
+#endif
+    }
     free(ctx->widgets); ctx->widgets=NULL; ctx->count=0;
     for(uint32_t i=0;i<ctx->font_count;i++) {
         lv_tiny_ttf_destroy(ctx->fonts[i].font);
@@ -206,7 +221,7 @@ static void colors(lv_obj_t *obj,uint32_t color,lv_style_selector_t part,int tex
 #include "uvm_lvgl_controls.inc"
 int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     lv_display_set_default(ctx->display);
-    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>16) return 0;
+    if(v->id>=ctx->count || v->parent>=(int32_t)v->id || v->kind>18) return 0;
     widget_slot *slot=&ctx->widgets[v->id];
     lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
     if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
@@ -399,4 +414,50 @@ void uvm_lvgl_present(uvm_lvgl *ctx) {
     /* Preserve a new invalidation raised during drawing for the next frame. */
     ctx->dirty=0;
     lv_display_refr_timer(lv_display_get_refr_timer(ctx->display));
+}
+
+int uvm_lvgl_canvas_apply(uvm_lvgl *ctx,uint32_t id,uint64_t first,const uvm_canvas_command *commands,size_t count) {
+#if UVM_LVGL_USE_CANVAS2D
+    if(!ctx||id>=ctx->count||!ctx->widgets[id].canvas||(!commands&&count))return 0;
+    canvas2d *c=ctx->widgets[id].canvas;uint64_t before=c->sequence;
+    if(!c2_apply(c,first,commands,count))return 0;
+    if(c->sequence!=before)lv_obj_invalidate(ctx->widgets[id].obj);
+    return 1;
+#else
+    (void)ctx;(void)id;(void)first;(void)commands;(void)count;return 0;
+#endif
+}
+uint64_t uvm_lvgl_canvas_sequence(uvm_lvgl *ctx,uint32_t id) {
+#if UVM_LVGL_USE_CANVAS2D
+    return ctx&&id<ctx->count&&ctx->widgets[id].canvas?ctx->widgets[id].canvas->sequence:0;
+#else
+    (void)ctx;(void)id;return 0;
+#endif
+}
+
+/* Resolution-only host changes retain persistent bitmap/path/style ownership. */
+int uvm_lvgl_transfer_canvases(uvm_lvgl *source,uvm_lvgl *target) {
+#if UVM_LVGL_USE_CANVAS2D
+    if(!source||!target||source==target||target->count)return 0;
+    int found=0;for(uint32_t i=0;i<source->count;i++)if(source->widgets[i].canvas)found=1;
+    if(!found)return 1;
+    if(!uvm_lvgl_begin(target,source->count))return 0;
+    for(uint32_t i=0;i<source->count;i++) {target->widgets[i].canvas=source->widgets[i].canvas;source->widgets[i].canvas=NULL;}
+#else
+    (void)source;(void)target;
+#endif
+    return 1;
+}
+
+int uvm_lvgl_set_video(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,const uint8_t *pixels) {
+    if(!ctx||id>=ctx->count||!pixels||!width||!height||width>640||height>480||width*height>153600)return 0;
+    widget_slot *slot=&ctx->widgets[id];if(slot->kind!=18||!slot->obj)return 0;
+    lv_display_set_default(ctx->display);
+    lv_image_cache_drop(&slot->image);
+    memset(&slot->image,0,sizeof(slot->image));
+    slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
+    slot->image.header.cf=LV_COLOR_FORMAT_RGB565;
+    slot->image.header.w=width;slot->image.header.h=height;slot->image.header.stride=width*2;
+    slot->image.data_size=width*height*2;slot->image.data=pixels;
+    lv_image_set_src(slot->obj,&slot->image);lv_obj_invalidate(slot->obj);return 1;
 }

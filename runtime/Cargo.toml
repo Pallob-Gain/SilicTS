@@ -6,8 +6,9 @@ description = "Experimental uVM bytecode interpreter and desktop protocol host"
 publish = false
 
 [features]
-default = ["native-widgets", "threading"]
+default = ["native-widgets", "threading", "canvas2d"]
 native-widgets = ["dep:serde_json"]
+canvas2d = ["native-widgets"]
 threading = []
 profiling = []
 # Fixed ESP-IDF native images omit interpreter opcode dispatch. Host/simulator

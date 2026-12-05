@@ -410,6 +410,57 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
 }
 
 #[test]
+fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
+    assert!(widgets::parse(16, r#"{"capacity":0}"#.into())
+        .unwrap_err()
+        .contains("capacity"));
+    assert!(widgets::parse(16, r#"{"capacity":65}"#.into())
+        .unwrap_err()
+        .contains("capacity"));
+    assert!(widgets::parse(16, r#"{"capacity":4,"extra":1}"#.into()).is_err());
+    let canvas = widgets::parse(16, r#"{"capacity":2}"#.into()).unwrap();
+    let numbers = |numbers: Vec<f64>| {
+        Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
+            items: numbers
+                .into_iter()
+                .map(|v| Some(Value::Number(v)))
+                .collect(),
+        })))
+    };
+    let rows = |rows: Vec<Vec<f64>>| {
+        Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
+            items: rows.into_iter().map(|row| Some(numbers(row))).collect(),
+        })))
+    };
+    let line = vec![1.0, 4.0, 4.0, 90.0, 90.0, 0.0, 65535.0, 2.0];
+    assert!(canvas.value(16, &rows(vec![line.clone()])).is_ok());
+    assert!(canvas.value(16, &rows(vec![line.clone(), line.clone()])).is_ok());
+    // Capacity, row width, opcode, geometry, color, and width bounds.
+    assert!(canvas
+        .value(16, &rows(vec![line.clone(); 3]))
+        .unwrap_err()
+        .contains("capacity"));
+    assert!(canvas.value(16, &rows(vec![vec![1.0; 7]])).is_err());
+    assert!(canvas
+        .value(16, &rows(vec![vec![4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]))
+        .unwrap_err()
+        .contains("opcode"));
+    assert!(canvas
+        .value(16, &rows(vec![vec![1.0, 5000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]))
+        .unwrap_err()
+        .contains("geometry"));
+    assert!(canvas
+        .value(16, &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16777216.0, 0.0]]))
+        .unwrap_err()
+        .contains("color"));
+    assert!(canvas
+        .value(16, &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 257.0]]))
+        .unwrap_err()
+        .contains("width"));
+    assert!(canvas.value(16, &numbers(vec![f64::NAN])).is_err());
+}
+
+#[test]
 fn gauge_and_scroll_view_are_native_read_only_and_structural_controls() {
     let mut p = package(12, Value::Number(42.0));
     p.events[1] = None;

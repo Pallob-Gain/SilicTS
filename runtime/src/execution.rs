@@ -375,18 +375,43 @@ impl Machine<'_> {
                 }
             }
         }
+        // Clock reads return a scalar and cannot add owner-managed payload.
+        // External completion/network/thread bytes are still checked separately
+        // by retained_storage_bound, including arrivals during a platform read.
+        let fixed_native_storage = OPCODE == 35
+            && matches!(self.imports.get(b), Some(native::Import::ClockMicroseconds));
+        // Canvas commands append into capacity charged and reserved at acquire.
+        // They cannot grow the command/save-stack allocations; mounted only reads
+        // a capability. Other native imports remain conservatively dirty.
+        #[cfg(feature = "canvas2d")]
+        let fixed_native_storage = fixed_native_storage || (OPCODE == 35
+            && matches!(
+                self.imports.get(b),
+                Some(native::Import::Canvas(
+                    canvas::Operation::Command | canvas::Operation::Mounted | canvas::Operation::StrokeLines
+                ))
+            ));
+        // Video lookup/marker scanning only borrow existing bytes and return
+        // scalars. Acquisition/submission still invalidate the retained bound.
+        #[cfg(feature = "native-widgets")]
+        let fixed_native_storage = fixed_native_storage || (OPCODE == 35
+            && matches!(self.imports.get(b), Some(native::Import::Video(
+                video::Operation::FindMarker | video::Operation::Mounted))));
         // This is shared by the interpreter and every AOT opcode helper. Only
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
         if (35..=59).contains(&OPCODE)
-            // Invocation guards decide whether an exact scalar leaf can keep
-            // this bound. Every generic callable/resolver invalidates it before
-            // allocating a frame or mutating the managed heap.
+            && !fixed_native_storage
+            // Reading a captured cell only clones existing roots. A returned
+            // string is still charged by assign; cell writes remain dirty.
+            && OPCODE != 38
+            // Synchronous invocation transfers the bound through the callee's
+            // mutation guards; async/rest/resolver paths invalidate it before
+            // allocating scheduler or rest storage.
             && !matches!(OPCODE, 40 | 56..=58)
-            && !(OPCODE == 54 && !buffers::Registry::needs_storage_budget(b)
-                // The value handler can prove some existing-slot scalar stores
-                // cannot grow storage. It invalidates all other growing ops.
-                || OPCODE == 55)
+            // Buffer/value handlers classify argument-dependent aliases and
+            // existing-slot stores, invalidating all other growing operations.
+            && !matches!(OPCODE, 54 | 55)
         {
             self.retained_storage = None;
         }
@@ -424,7 +449,11 @@ impl Machine<'_> {
             *slot = register(&self.registers, id)?;
         }
         let args = &slots[..count];
-        let other_bytes = if buffers::Registry::needs_storage_budget(operation) {
+        let needs_storage_budget = buffers::Registry::needs_storage_budget(operation, args);
+        if needs_storage_budget {
+            self.retained_storage = None;
+        }
+        let other_bytes = if needs_storage_budget {
             *self.live_strings
                 + self.register_strings
                 + self.suspended_strings
@@ -463,7 +492,9 @@ impl Machine<'_> {
         }
         let args = &slots[..count];
         if operation == 2 {
-            if let Some(store) = values::scalar_array_store(args) {
+            let array_store = values::scalar_array_store(args);
+            let object_store = values::existing_data_store(args);
+            if array_store.is_some() || object_store.is_some() {
                 let active = *self.live_strings + self.register_strings + self.suspended_strings;
                 let mut retained = self
                     .native
@@ -474,7 +505,13 @@ impl Machine<'_> {
                         .refresh_retained_storage_bound(&mut self.retained_storage);
                 }
                 if active + retained <= MAX_STRING_STORAGE_BYTES {
-                    let value = store.commit();
+                    let value = if let Some(store) = array_store {
+                        store.commit()
+                    } else {
+                        object_store.unwrap().commit()
+                    };
+                    // A copied string result still goes through assign's active
+                    // register quota check, even when retained bytes did not grow.
                     return self.assign(destination, value);
                 }
                 // Preserve the generic mutation's exact quota accounting and
@@ -742,15 +779,26 @@ impl Machine<'_> {
             35 => {
                 let range =
                     arguments(c, function.registers).ok_or("invalid native call arguments")?;
-                let arguments = range
-                    .map(|id| register(&registers, id))
-                    .collect::<Result<Vec<_>>>()?;
-                Some(native::invoke(
-                    *imports.get(b).ok_or("invalid native import")?,
-                    &arguments,
-                    native,
-                    self.assets,
-                )?)
+                let count = range.len();
+                let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
+                for (slot, id) in slots.iter_mut().zip(range) {
+                    *slot = register(&registers, id)?;
+                }
+                let import = *imports.get(b).ok_or("invalid native import")?;
+                if import == native::Import::ResourceReadOwned {
+                    let bytes = native::read_resource(&slots[..count], self.assets)?;
+                    // Native reads own at most one bounded chunk while pending
+                    // adoption. Include every other retained owner/worker payload
+                    // before transferring it into the tracked mutable registry.
+                    let other = *live_strings
+                        + register_strings
+                        + suspended_strings
+                        + native.retained_storage_bytes()
+                            .saturating_sub(native.buffers.storage_bytes());
+                    Some(native.buffers.adopt_bytes(bytes, other)?)
+                } else {
+                    Some(native::invoke(import, &slots[..count], native, self.assets)?)
+                }
             }
             60 => {
                 let kind = (c & 255) as u8;
@@ -1124,6 +1172,316 @@ mod accounting_tests {
             .collect()
     }
 
+    fn with_accounting_machine(
+        native: &mut NativeState,
+        imports: &[native::Import],
+        test: impl FnOnce(&mut Machine<'_>),
+    ) {
+        let assets = Assets::default();
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16)];
+        let mut metrics = Metrics::default();
+        let mut live_strings = 0;
+        let mut machine = Machine {
+            assets: &assets,
+            functions: &functions,
+            imports,
+            constants: &[],
+            states: &mut [],
+            changed: &mut [],
+            budget: 0,
+            metrics: &mut metrics,
+            live_strings: &mut live_strings,
+            native,
+            function_id: 0,
+            registers: vec![None; 16],
+            register_strings: 0,
+            retained_storage: None,
+            suspended: Vec::new(),
+            suspended_strings: 0,
+            dependencies: Vec::new(),
+            returned: None,
+            error: None,
+            failure_function: 0,
+            failure_pc: 0,
+            resume: 0,
+            base_depth: 0,
+            compiled: None,
+            completion: None,
+        };
+        test(&mut machine);
+    }
+
+    #[test]
+    fn cached_accounting_keeps_cell_reads_but_invalidates_cell_writes() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let cell = native.asynchronous.cell(Value::Number(17.0)).unwrap();
+            with_accounting_machine(&mut native, &[], |machine| {
+                machine.assign(0, cell).unwrap();
+                machine.assign(1, Value::String("handle".into())).unwrap();
+                let cached = machine.retained_storage;
+                assert!(cached.is_some());
+                let status = if aot {
+                    // Exercise the same exported entry used by emitted LLVM.
+                    unsafe {
+                        crate::aot::uvm_aot_cell_get((machine as *mut Machine<'_>).cast(), 2, 0, 0)
+                    }
+                } else {
+                    machine.perform::<38>(2, 0, 0)
+                };
+                assert_eq!(status, OK);
+                assert_eq!(machine.registers[2], Some(Value::Number(17.0)));
+                assert_eq!(machine.retained_storage, cached);
+                // A write may retain a new payload and must never keep the bound.
+                assert_eq!(machine.perform::<39>(0, 1, 0), OK);
+                assert!(machine.retained_storage.is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn cached_accounting_cell_reads_still_charge_copied_strings() {
+        let mut native = NativeState::default();
+        let _roots = almost_full(&mut native, 6000);
+        let cell = native
+            .asynchronous
+            .cell(Value::String("x".repeat(4000)))
+            .unwrap();
+        with_accounting_machine(&mut native, &[], |machine| {
+            machine.assign(0, cell).unwrap();
+            machine.assign(1, Value::String("warm".into())).unwrap();
+            assert!(machine.retained_storage.is_some());
+            // The cell's existing string fits; retaining a register copy does not.
+            assert_eq!(machine.perform::<38>(2, 0, 0), TRAP);
+            assert!(
+                matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
+            );
+            assert!(machine.registers[2].is_none());
+        });
+    }
+
+    #[test]
+    fn cached_accounting_keeps_clock_reads_and_still_rejects_payload_growth() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let _roots = almost_full(&mut native, 10000);
+            // Process pressure requested by fixture setup before priming the
+            // cache; a real collection must still invalidate the cached bound.
+            native.collect_cycles_if_needed();
+            with_accounting_machine(&mut native, &[native::Import::ClockMicroseconds], |machine| {
+                machine.assign(14, Value::String("warm".into())).unwrap();
+                let cached = machine.retained_storage;
+                assert_eq!(cached, Some(machine.native.owner_retained_storage_bytes()));
+                for _ in 0..16 {
+                    let status = if aot {
+                        unsafe {
+                            crate::aot::uvm_aot_native_call(
+                                (machine as *mut Machine<'_>).cast(), 15, 0, 0,
+                            )
+                        }
+                    } else {
+                        machine.perform::<35>(15, 0, 0)
+                    };
+                    assert_eq!(status, OK);
+                    assert!(matches!(machine.registers[15], Some(Value::Number(value)) if value.is_finite() && value >= 0.0));
+                    assert_eq!(machine.retained_storage, cached);
+                    assert_eq!(Some(machine.native.owner_retained_storage_bytes()), cached);
+                }
+                // A later allocation must invalidate the bound despite all
+                // preceding clock reads having preserved it.
+                machine.assign(1, Value::Number(9000.0)).unwrap();
+                assert_eq!(machine.perform::<54>(2, 0, (1 << 16) | 1), OK);
+                assert!(machine.retained_storage.is_none());
+                assert_eq!(machine.perform::<35>(15, 0, 0), OK);
+                assert!(machine.assign(3, Value::String("x".repeat(2000))).unwrap_err().contains("4 MiB"));
+                assert!(machine.registers[3].is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn cached_accounting_buffer_from_alias_preserves_bound_but_copies_invalidate() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let backing = native.buffers.operation(0, &[&Value::Number(4096.0)], 0).unwrap();
+            with_accounting_machine(&mut native, &[], |machine| {
+                let invoke = |machine: &mut Machine<'_>| {
+                    if aot {
+                        unsafe {
+                            crate::aot::uvm_aot_buffer_op(
+                                (machine as *mut Machine<'_>).cast(), 3, 16, 3 << 16,
+                            )
+                        }
+                    } else {
+                        machine.perform::<54>(3, 16, 3 << 16)
+                    }
+                };
+                machine.assign(0, backing.clone()).unwrap();
+                machine.assign(1, Value::Number(8.0)).unwrap();
+                machine.assign(2, Value::Number(32.0)).unwrap();
+                machine.assign(14, Value::String("warm".into())).unwrap();
+                let cached = machine.retained_storage;
+                assert_eq!(invoke(machine), OK);
+                assert_eq!(machine.retained_storage, cached);
+                let alias = machine.registers[3].clone().unwrap();
+                let (Value::ArrayBuffer(owner), Value::ByteView(view)) = (&backing, &alias) else { unreachable!() };
+                assert!(std::rc::Rc::ptr_eq(owner, &view.backing));
+                assert_eq!(view.offset, 8);
+                assert_eq!(view.length, 32);
+                assert_eq!(machine.native.buffers.storage_bytes(), 4096);
+                // Buffer.from(Buffer) is a copy, even when its input aliases.
+                machine.assign(0, alias).unwrap();
+                machine.assign(1, Value::Null).unwrap();
+                machine.assign(2, Value::Null).unwrap();
+                assert_eq!(invoke(machine), OK);
+                assert!(machine.retained_storage.is_none());
+                assert_eq!(machine.native.buffers.storage_bytes(), 4096 + 32);
+                let Value::ByteView(copy) = machine.registers[3].as_ref().unwrap() else { unreachable!() };
+                assert!(!std::rc::Rc::ptr_eq(owner, &copy.backing));
+                // String overloads must also retain the full budget path.
+                machine.assign(0, Value::String("copied".into())).unwrap();
+                assert!(machine.retained_storage.is_some());
+                assert_eq!(invoke(machine), OK);
+                assert!(machine.retained_storage.is_none());
+                assert_eq!(buffers::bytes(machine.registers[3].as_ref().unwrap()).unwrap().as_ref(), b"copied");
+            });
+        }
+    }
+
+    #[test]
+    fn cached_accounting_buffer_from_alias_keeps_bounds_and_copy_quotas() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let roots = almost_full(&mut native, 2048);
+            native.collect_cycles_if_needed();
+            with_accounting_machine(&mut native, &[], |machine| {
+                let invoke = |machine: &mut Machine<'_>| {
+                    if aot {
+                        unsafe {
+                            crate::aot::uvm_aot_buffer_op(
+                                (machine as *mut Machine<'_>).cast(), 3, 16, 3 << 16,
+                            )
+                        }
+                    } else {
+                        machine.perform::<54>(3, 16, 3 << 16)
+                    }
+                };
+                machine.assign(0, roots[0].clone()).unwrap();
+                machine.assign(1, Value::Number(0.0)).unwrap();
+                machine.assign(2, Value::Number(4096.0)).unwrap();
+                machine.assign(14, Value::String("warm".into())).unwrap();
+                let cached = machine.retained_storage;
+                assert_eq!(invoke(machine), OK, "an alias needs no extra backing quota");
+                assert_eq!(machine.retained_storage, cached);
+                let alias = machine.registers[3].clone().unwrap();
+                machine.assign(1, Value::Number((buffers::MAX_BUFFER_BYTES + 1) as f64)).unwrap();
+                assert_eq!(invoke(machine), TRAP);
+                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("offset")));
+                machine.error = None;
+                machine.assign(0, alias).unwrap();
+                machine.assign(1, Value::Null).unwrap();
+                machine.assign(2, Value::Null).unwrap();
+                assert_eq!(invoke(machine), TRAP, "copying the alias exceeds available backing quota");
+                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
+                machine.error = None;
+                machine.assign(0, Value::String("x".repeat(1500))).unwrap();
+                assert_eq!(invoke(machine), TRAP, "string encoding must retain scratch/allocation checks");
+                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
+                assert_eq!(machine.native.buffers.storage_bytes(), MAX_STRING_STORAGE_BYTES - 2048);
+            });
+        }
+    }
+
+    #[cfg(feature = "canvas2d")]
+    #[test]
+    fn cached_accounting_keeps_preallocated_canvas_commands_and_mounted_reads() {
+        use canvas::Operation;
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            native.canvas = canvas::State::configure(&[Widget {
+                kind: 16,
+                parent: None,
+                text: String::new(),
+                style: "{}".into(),
+                visible: None,
+                progress: None,
+                enabled: true,
+                control: Some(
+                    widgets::parse(
+                        16,
+                        r#"{"mode":"2d","width":32,"height":32,"capacity":4}"#.into(),
+                    )
+                    .unwrap(),
+                ),
+            }]);
+            let imports = [
+                native::Import::Canvas(Operation::Acquire),
+                native::Import::Canvas(Operation::Command),
+                native::Import::Canvas(Operation::Mounted),
+                native::Import::SchedulerYield,
+            ];
+            with_accounting_machine(&mut native, &imports, |machine| {
+                machine.assign(0, Value::Number(0.0)).unwrap();
+                machine.assign(14, Value::String("warm".into())).unwrap();
+                let before = machine.native.canvas.storage_bytes();
+                let before_bound = machine.retained_storage.unwrap();
+                assert_eq!(machine.perform::<35>(0, 0, 1 << 16), OK);
+                // The returned handle is charged by assign(), refreshing the
+                // invalidated bound after the native allocations have completed.
+                assert_eq!(
+                    machine.retained_storage,
+                    Some(machine.native.owner_retained_storage_bytes())
+                );
+                assert!(machine.retained_storage.unwrap() > before_bound);
+                let allocated = machine.native.canvas.storage_bytes();
+                assert!(allocated >= before + 4 * std::mem::size_of::<canvas::Command>());
+                machine.assign(14, Value::String("handle".into())).unwrap();
+                let cached = machine.retained_storage;
+                assert!(cached.is_some());
+                for register in 1..12 {
+                    machine.assign(register, Value::Number(0.0)).unwrap();
+                }
+                for opcode in [0.0, 14.0, 15.0, 10.0] {
+                    machine.assign(1, Value::Number(opcode)).unwrap();
+                    let status = if aot {
+                        unsafe {
+                            crate::aot::uvm_aot_native_call(
+                                (machine as *mut Machine<'_>).cast(),
+                                15,
+                                1,
+                                12 << 16,
+                            )
+                        }
+                    } else {
+                        machine.perform::<35>(15, 1, 12 << 16)
+                    };
+                    assert_eq!(status, OK);
+                    assert_eq!(machine.retained_storage, cached);
+                    assert_eq!(
+                        machine.native.canvas.storage_bytes(),
+                        allocated,
+                        "queued commands and saved states must fit acquired capacity"
+                    );
+                }
+                assert_eq!(machine.perform::<35>(15, 2, 1 << 16), OK);
+                assert_eq!(machine.registers[15], Some(Value::Bool(true)));
+                assert_eq!(machine.retained_storage, cached);
+                machine.native.canvas.publish(|_| {});
+                assert_eq!(machine.native.canvas.view(0).commands.len(), 4);
+                assert_eq!(machine.perform::<35>(15, 1, 12 << 16), TRAP);
+                assert!(
+                    matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("capacity"))
+                );
+                assert_eq!(machine.native.canvas.storage_bytes(), allocated);
+                assert_eq!(machine.native.canvas.view(0).commands.len(), 4);
+                machine.error = None;
+                // Native imports outside the narrow allowlist stay conservative.
+                assert_eq!(machine.perform::<35>(15, 3, 0), OK);
+                assert!(machine.retained_storage.is_none());
+            });
+        }
+    }
+
     #[test]
     fn cached_accounting_invalidates_after_buffer_growth() {
         let mut native = NativeState::default();
@@ -1179,6 +1537,92 @@ mod accounting_tests {
         assert!(
             matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB"))
         );
+    }
+
+    #[test]
+    fn cached_accounting_keeps_existing_object_data_stores_and_rechecks_growth() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let object = native.values.new_object(None, 0).unwrap();
+            native
+                .values
+                .operation(
+                    2,
+                    &[
+                        &object,
+                        &Value::String("color".into()),
+                        &Value::String("#8673ff".into()),
+                    ],
+                    0,
+                )
+                .unwrap();
+            with_accounting_machine(&mut native, &[], |machine| {
+                machine.assign(0, object.clone()).unwrap();
+                machine.assign(1, Value::String("color".into())).unwrap();
+                machine.assign(2, Value::String("#cfc8f0".into())).unwrap();
+                let cached = machine.retained_storage.unwrap();
+                let status = if aot {
+                    unsafe {
+                        crate::aot::uvm_aot_value_op(
+                            (machine as *mut Machine<'_>).cast(),
+                            3,
+                            2,
+                            3 << 16,
+                        )
+                    }
+                } else {
+                    machine.perform::<55>(3, 2, 3 << 16)
+                };
+                assert_eq!(status, OK);
+                assert_eq!(machine.retained_storage, Some(cached));
+                assert_eq!(machine.registers[3], Some(Value::String("#cfc8f0".into())));
+                let longer = Value::String("rgba(1,2,3,0.5)".into());
+                machine.assign(2, longer.clone()).unwrap();
+                assert_eq!(machine.perform::<55>(3, 2, 3 << 16), OK);
+                assert!(machine.retained_storage.unwrap() > cached);
+                assert_eq!(
+                    machine.retained_storage,
+                    Some(machine.native.owner_retained_storage_bytes())
+                );
+                assert_eq!(
+                    machine
+                        .native
+                        .values
+                        .operation(1, &[&object, &Value::String("color".into())], 0)
+                        .unwrap(),
+                    longer
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn cached_accounting_non_growing_object_store_still_checks_returned_string_quota() {
+        let mut native = NativeState::default();
+        let _roots = almost_full(&mut native, 2600);
+        let object = native.values.new_object(None, 0).unwrap();
+        native
+            .values
+            .operation(
+                2,
+                &[
+                    &object,
+                    &Value::String("value".into()),
+                    &Value::String("x".repeat(1000)),
+                ],
+                0,
+            )
+            .unwrap();
+        with_accounting_machine(&mut native, &[], |machine| {
+            machine.assign(0, object).unwrap();
+            machine.assign(1, Value::String("value".into())).unwrap();
+            machine.assign(2, Value::String("y".repeat(1000))).unwrap();
+            assert_eq!(machine.perform::<55>(3, 2, 3 << 16), TRAP);
+            assert!(
+                matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
+            );
+            assert!(machine.registers[3].is_none());
+        });
     }
 
     #[test]

@@ -126,6 +126,12 @@
 		"build:memory-stability": "npm run build:memory-stability:package && npm run silicts:firmware -- out/memory-stability.uvm -o out/memory-stability-device --console usb",
 		"upload:memory-stability": "npm run upload:binary -- --directory out/memory-stability-device --port COM46",
 
+		"build:music:package": "npm run silicts:build -- examples/music/main.tsx --target ES3C28P --assets external --public-dir examples/music/public -o out/music.uvm",
+		"music:relay": "node examples/music/relay.mjs",
+		"build:music": "npm run build:music:package && npm run silicts:firmware -- out/music.uvm -o out/music-device --console usb",
+		"sim:music": "npm run build:music:package && npm run silicts:run -- out/music.uvm --gui",
+		"upload:music": "npm run upload:binary -- --directory out/music-device --port COM46",
+
 		"build:serial": "npm run silicts:build -- examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
 		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/main.ts --target ES3C28P --assets external -o out/smart-hub.uvm",
@@ -153,6 +159,10 @@
 		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",
 		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
+
+		"build:video:package": "npm run silicts:build -- examples/video/main.tsx --target ES3C28P --public-dir examples/video/public --assets external -o out/video.uvm",
+		"build:video": "npm run build:video:package && npm run silicts:firmware -- out/video.uvm -o out/video-device --console usb",
+		"upload:video": "npm run upload:binary -- --directory out/video-device --port COM46",
 
 		"build:widgets:package": "npm run silicts:build -- examples/widgets/main.ts --target ES3C28P --assets external -o out/widgets.uvm",
 		"build:widgets": "npm run build:widgets:package && npm run silicts:firmware -- out/widgets.uvm -o out/widgets-device --console usb",

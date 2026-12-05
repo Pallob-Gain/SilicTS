@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { parseUpload, prepareFlashSegments, buildFlashArgs, validateConnectedBoard } from '../tools/upload-firmware.mjs';
-import { firmwareFlashLayout, validateFirmwarePartitionLayout } from '../tools/firmware-layout.mjs';
+import { firmwareFlashLayout, validateFirmwarePartitionLayout, selectFirmwareFlashLayout, validateFirmwareFlashSelection } from '../tools/firmware-layout.mjs';
 
 function partitionTable(layoutName) {
 	const layout=firmwareFlashLayout(layoutName),bytes=Buffer.alloc(128);
@@ -19,7 +19,7 @@ function partitionTable(layoutName) {
 }
 
 test('reference layouts reject unknown identities and mismatched or overlapping partition tables',()=>{
-	for(const name of ['reference-3m','network-4m'])assert.doesNotThrow(()=>validateFirmwarePartitionLayout(partitionTable(name),name));
+	for(const name of ['reference-3m','network-4m','media-6m'])assert.doesNotThrow(()=>validateFirmwarePartitionLayout(partitionTable(name),name));
 	for(const name of ['unknown','__proto__',null,{}])assert.throws(()=>firmwareFlashLayout(name),/Unknown/);
 	assert.throws(()=>validateFirmwarePartitionLayout(partitionTable('reference-3m'),'network-4m'),/disagrees/);
 	const overlapping=partitionTable('network-4m');overlapping.writeUInt32LE(0x310000,100);
@@ -111,4 +111,44 @@ test('upload verifies individual flash segments and preserves unlisted NVS regio
 		await writeFile(manifestFile, JSON.stringify(manifest));
 		await assert.rejects(prepareFlashSegments(directory), /escapes/);
 	} finally { assert.equal(dirname(resolve(directory)), parent); await rm(directory, { recursive: true, force: true }); }
+});
+
+
+test('GUI media partition selection preserves the fixed 8 MiB storage boundary',()=>{
+	const mp3={codecs:['mp3']},jpeg={jpeg:true};
+	assert.equal(selectFirmwareFlashLayout({gui:false,network:false},{audioDecoders:mp3}).name,'reference-3m');
+	assert.equal(selectFirmwareFlashLayout({gui:true,network:true}).name,'network-4m');
+	assert.equal(selectFirmwareFlashLayout({gui:true,network:false}).name,'reference-3m');
+	assert.equal(selectFirmwareFlashLayout({gui:true,network:false},{videoDecoder:jpeg}).name,'reference-3m');
+	assert.equal(selectFirmwareFlashLayout({gui:true,network:true},{videoDecoder:jpeg}).name,'network-4m');
+	for(const selections of [{audioDecoders:mp3},{audioDecoders:mp3,videoDecoder:jpeg}])for(const network of [false,true]) {
+		const layout=selectFirmwareFlashLayout({gui:true,network},selections);
+		assert.equal(layout.name,'media-6m');
+		assert.equal(layout.applicationOffset+layout.applicationBytes,layout.assetsOffset);
+		assert.equal(layout.assetsOffset+layout.assetsBytes,0x800000);
+		assert.doesNotThrow(()=>validateFirmwareFlashSelection(layout.name,{gui:true,network},selections));
+		assert.throws(()=>validateFirmwareFlashSelection(network?'network-4m':'reference-3m',{gui:true,network},selections),/disagrees/);
+	}
+	assert.throws(()=>validateFirmwareFlashSelection('media-6m',{gui:false,network:false}),/disagrees/);
+});
+
+test('media upload accepts selected 6 MiB image and never flashes a filesystem partition',async()=>{
+	const parent=resolve('out');await mkdir(parent,{recursive:true});const directory=await mkdtemp(join(parent,'upload-media-test-'));
+	try {
+		// Storage is checked by the same partition validator for all layouts.
+		const records=[[0,'boot.bin',Buffer.from([1,2,3,4])],[0x8000,'partitions.bin',partitionTable('media-6m')],
+			[0x10000,'app.bin',Buffer.alloc(0x469cb0,7)],[0x610000,'assets.bin',Buffer.alloc(1905768,9)]];
+		const merged=Buffer.alloc(0x610000+1905768,255);
+		for(const [offset,name,bytes] of records){bytes.copy(merged,offset);await writeFile(join(directory,name),bytes);}
+		const manifest={format:'uvm-firmware-v1',target:'ES3C28P',flashLayout:'media-6m',externalAssetBytes:1905768,
+			flashFiles:records.map(([offset,file])=>({offset:`0x${offset.toString(16)}`,file}))};
+		await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));await writeFile(join(directory,'firmware-merged.bin'),merged);
+		const segments=await prepareFlashSegments(directory);
+		assert.deepEqual(segments.map(s=>s.offset),[0,0x8000,0x10000,0x610000]);
+		assert.ok(segments.every(s=>s.offset+s.bytes<=0x800000));
+		manifest.flashFiles[3].offset='0x800000';await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));
+		await assert.rejects(prepareFlashSegments(directory),/reference flash offset/);
+		manifest.flashFiles[3].offset='0x610000';await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));
+		await writeFile(join(directory,'app.bin'),Buffer.alloc(0x600001));await assert.rejects(prepareFlashSegments(directory),/file size/);
+	}finally{assert.equal(dirname(directory),parent);await rm(directory,{recursive:true,force:true});}
 });

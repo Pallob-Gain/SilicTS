@@ -209,3 +209,23 @@ and optionally `--server-name`; certificate verification remains enabled.
 Compare measurements on the same board/network and distinguish first connection
 cost from reused connections. The pure-render benchmark in the [SSR guide](ssr-guide.md)
 isolates rendering from transport latency.
+
+
+## Outbound media streams
+
+For bounded HTTP/HTTPS body streaming without text/JSON collectors, import
+`requestStream` from `@silicts/http/stream` or `@silicts/https/stream`.
+These entrypoints share validated framing with the full `/client` APIs but never
+import the collecting response class or its JSON parser. Use `/client`'s `request`
+when `text()` or `json()` is needed. Importing `requestStream` through `/client`
+remains compatible, but selecting that module still initializes its collector.
+
+`response.readStream(maxBytes = 4096, timeoutMs = 10000)` starts a fresh bounded
+deadline for each body read, including chunk framing and trailers. It returns an
+empty Buffer at normal EOF. Ordinary `read()` retains the original request's
+total deadline. Reads must be awaited sequentially; `close()` can cancel a pending
+read. The stream retains a 2 GiB total-body limit; reconnect long-running sources
+when necessary. HTTPS requires explicit CA trust, hostname verification and a
+valid trusted clock, exactly as the full client does. See the
+[native audio guide](audio-guide.md#files-and-httphttps-sources) for a media source
+example and supported decoder formats.

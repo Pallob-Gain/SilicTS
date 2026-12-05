@@ -21,7 +21,9 @@ use uvm_runtime::{
 mod filesystem;
 #[cfg(uvm_audio)]
 mod audio;
-#[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
+#[cfg(uvm_video)]
+mod video;
+#[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
 mod native_transport;
 #[cfg(uvm_network)]
 mod network;
@@ -30,7 +32,7 @@ mod application {
 }
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-#[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
+#[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
 #[repr(C)]
 #[derive(Default)]
 struct TouchProfile {
@@ -46,10 +48,12 @@ struct TouchProfile {
 extern "C" {
     #[cfg(all(feature = "gui", feature = "profiling"))]
     fn uvm_display_benchmark(iterations: u32, metrics: *mut u64) -> i32;
-    #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
+    #[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
     fn uvm_touch_profile_read(profile: *mut TouchProfile);
-    #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
+    #[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
     fn uvm_touch_profile_reset();
+    #[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
+    fn uvm_touch_worker_stack_free() -> u32;
     fn uvm_board_id() -> *const std::ffi::c_char;
     #[cfg(all(feature = "gui", uvm_touch))]
     fn uvm_touch_poll(x: *mut u32, y: *mut u32) -> i32;
@@ -158,6 +162,8 @@ extern "C" {
     fn uvm_asset_map(offset: u32, len: u32, bytes: *mut *const u8, handle: *mut u32) -> i32;
     #[cfg(feature = "gui")]
     fn uvm_asset_unmap(handle: u32);
+    #[cfg(uvm_audio)]
+    fn uvm_audio_prepare() -> i32;
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
     fn uvm_wall_time_ms() -> f64;
@@ -176,15 +182,42 @@ fn checked(code: i32, operation: &str) -> Result<(), String> {
         Err(format!("{operation}: ESP-IDF error {code:#x}"))
     }
 }
+#[cfg(feature = "touch-profiling")]
+#[derive(Default)]
+struct OwnerPhase {
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+}
+#[cfg(feature = "touch-profiling")]
+impl OwnerPhase {
+    fn record(&mut self, started: u64) {
+        let elapsed = (unsafe { uvm_monotonic_us() } as u64).saturating_sub(started);
+        self.count = self.count.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(elapsed);
+        self.max_us = self.max_us.max(elapsed);
+    }
+}
+#[cfg(feature = "touch-profiling")]
+#[derive(Default)]
+struct OwnerProfile {
+    poll_events: OwnerPhase,
+    refresh: OwnerPhase,
+    present: OwnerPhase,
+}
 const TX_LIMIT: usize = 65536;
 #[derive(Default)]
 struct Device {
+    #[cfg(feature = "touch-profiling")]
+    owner_profile: OwnerProfile,
     #[cfg(uvm_network)]
     network: network::Network,
     #[cfg(uvm_filesystem)]
     filesystem: filesystem::Filesystem,
     #[cfg(uvm_audio)]
     audio: audio::Audio,
+    #[cfg(uvm_video)]
+    video: video::Video,
     gpios: Vec<u16>,
     buses: Vec<Bus>,
     ports: Vec<u8>,
@@ -279,12 +312,14 @@ impl Hardware {
     }
 }
 impl PlatformHardware for Hardware {
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
     fn native_async_start(
         &mut self,
         request: uvm_runtime::native_async::Request,
         completion: uvm_runtime::native_async::CompletionSender,
     ) -> Result<(), uvm_runtime::native_async::StartError> {
+        #[cfg(uvm_video)]
+        if request.operation.starts_with("silicts.video.") {return self.0.borrow_mut().video.start(request,completion);}
         #[cfg(uvm_audio)]
         if request.operation.starts_with("silicts.audio.") {
             return self.0.borrow_mut().audio.start(request, completion);
@@ -294,26 +329,30 @@ impl PlatformHardware for Hardware {
             return self.0.borrow_mut().filesystem.start(request, completion);
         }
         #[cfg(uvm_network)]
-        if !request.operation.starts_with("silicts.fs.") && !request.operation.starts_with("silicts.audio.") {
+        if !request.operation.starts_with("silicts.fs.") && !request.operation.starts_with("silicts.audio.") && !request.operation.starts_with("silicts.video.") {
             return self.0.borrow_mut().network.start(request, completion);
         }
         Err(uvm_runtime::native_async::StartError::Rejected(
             "ENOTSUP: native provider is not linked".into(),
         ))
     }
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
     fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
         #[cfg(uvm_audio)]
         self.0.borrow_mut().audio.cancel(id);
+        #[cfg(uvm_video)]
+        self.0.borrow_mut().video.cancel(id);
         #[cfg(uvm_filesystem)]
         self.0.borrow_mut().filesystem.cancel(id);
         #[cfg(uvm_network)]
         self.0.borrow_mut().network.cancel(id);
     }
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio))]
+    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
     fn native_async_poll(&mut self) -> Result<(), String> {
         #[cfg(uvm_audio)]
         self.0.borrow_mut().audio.poll()?;
+        #[cfg(uvm_video)]
+        self.0.borrow_mut().video.poll()?;
         #[cfg(uvm_filesystem)]
         self.0.borrow_mut().filesystem.poll()?;
         #[cfg(uvm_network)]
@@ -328,6 +367,8 @@ impl PlatformHardware for Hardware {
     }
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
+        #[cfg(uvm_video)]
+        if !self.0.borrow().video.ready(){return Err("Video cleanup is still pending".into());}
         #[cfg(uvm_filesystem)]
         if !self.0.borrow().filesystem.ready() {
             return Err("Filesystem cleanup is still pending".into());
@@ -778,6 +819,8 @@ impl PlatformHardware for Hardware {
             eprintln!("console.error: Audio cleanup pending; retaining shared buses");
             return;
         }
+        #[cfg(uvm_video)]
+        device.video.shutdown();
         #[cfg(uvm_filesystem)]
         device.filesystem.shutdown();
         unsafe {
@@ -939,7 +982,7 @@ fn output(runtime: &Runtime) {
 }
 #[cfg(not(feature = "gui"))]
 fn refresh(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     _device: &Rc<RefCell<Device>>,
     _renderer: &mut Option<(u64, Renderer)>,
 ) -> Result<(), String> {
@@ -947,9 +990,10 @@ fn refresh(
     Ok(())
 }
 #[cfg(feature = "gui")]
-fn widget_state(
-    widget: uvm_runtime::host_view::WidgetView<'_>,
-) -> uvm_lvgl::host_view::WidgetState<'_> {
+fn widget_state<'a>(
+    widget: uvm_runtime::host_view::WidgetView<'a>,
+    canvas: &'a [(usize, u64, Vec<uvm_lvgl::canvas::Command>)],
+) -> uvm_lvgl::host_view::WidgetState<'a> {
     use uvm_lvgl::host_view::{WidgetState, WidgetValue as RenderValue};
     use uvm_runtime::host_view::WidgetValue;
     WidgetState {
@@ -964,12 +1008,30 @@ fn widget_state(
             WidgetValue::Number(value) => RenderValue::Number(value),
             WidgetValue::Text(value) => RenderValue::Text(value),
             WidgetValue::Chart(value) => RenderValue::Chart(value),
+            WidgetValue::Canvas(_) => {
+                let (_, first_sequence, commands) = canvas.iter().find(|(id, _, _)| *id == widget.id).expect("Collected Canvas batch");
+                RenderValue::Canvas(uvm_lvgl::canvas::View { first_sequence: *first_sequence, commands })
+            },
         },
     }
 }
 #[cfg(feature = "gui")]
+#[inline(always)]
 fn refresh(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+) -> Result<(), String> {
+    #[cfg(feature = "touch-profiling")]
+    let started = unsafe { uvm_monotonic_us() } as u64;
+    let result = refresh_widgets(runtime, device, renderer);
+    #[cfg(feature = "touch-profiling")]
+    device.borrow_mut().owner_profile.refresh.record(started);
+    result
+}
+#[cfg(feature = "gui")]
+fn refresh_widgets(
+    runtime: &mut Runtime,
     device: &Rc<RefCell<Device>>,
     renderer: &mut Option<(u64, Renderer)>,
 ) -> Result<(), String> {
@@ -982,6 +1044,15 @@ fn refresh(
         *renderer = None;
         return Ok(());
     };
+    // Copy only bounded pending native records, never JSON or managed values.
+    // The renderer owns them across layout; acknowledge after successful rasterization.
+    let canvas: Vec<_> = runtime.host_widgets().filter_map(|widget| {
+        if let uvm_runtime::host_view::WidgetValue::Canvas(view) = widget.value {
+            Some((widget.id, view.first_sequence, view.commands.iter().map(|command|
+                uvm_lvgl::canvas::Command { opcode: command.opcode, flags: command.flags,
+                    args: command.args, color: command.color }).collect::<Vec<_>>()))
+        } else { None }
+    }).collect();
     if renderer.as_ref().is_none_or(|(old, _)| *old != generation) {
         let mut next = Renderer::with_asset_descriptors(
             runtime.asset_descriptors().into_iter().map(|asset| {
@@ -1025,7 +1096,7 @@ fn refresh(
         next.set_pixel_format(PixelFormat::Rgb565);
         next.mount_widgets(runtime.host_widgets().map(|widget| {
             uvm_lvgl::host_view::WidgetDescriptor {
-                state: widget_state(widget),
+                state: widget_state(widget, &canvas),
                 parent: widget.parent,
                 kind: widget.kind,
                 style: widget.style,
@@ -1042,7 +1113,7 @@ fn refresh(
             .as_mut()
             .unwrap()
             .1
-            .sync_widget_values(runtime.host_widgets().map(widget_state))?;
+            .sync_widget_values(runtime.host_widgets().map(|widget| widget_state(widget, &canvas)))?;
     }
     let (_, renderer) = renderer.as_mut().unwrap();
     if runtime.is_faulted() {
@@ -1050,11 +1121,18 @@ fn refresh(
     }
     // Apply application changes without presenting between callbacks. LVGL
     // retains focus/scroll state and decides which regions need repainting.
-    renderer.update(width, height, !runtime.is_faulted())
+    renderer.update(width, height, !runtime.is_faulted())?;
+    for (id, _, _) in &canvas {
+        let through = renderer.canvas_sequence(*id);
+        if through > 0 { runtime.acknowledge_canvas(*id, through)?; }
+    }
+    Ok(())
 }
 #[cfg(feature = "gui")]
-fn present(runtime: &Runtime, renderer: &mut Renderer) -> Result<(), String> {
-    renderer.present(
+fn present(runtime: &Runtime, renderer: &mut Renderer, _device: &Rc<RefCell<Device>>) -> Result<(), String> {
+    #[cfg(feature = "touch-profiling")]
+    let started = unsafe { uvm_monotonic_us() } as u64;
+    let result = renderer.present(
         |id| runtime.read_asset(id),
         |area, pixels| {
             checked(
@@ -1071,7 +1149,10 @@ fn present(runtime: &Runtime, renderer: &mut Renderer) -> Result<(), String> {
                 "Display flush",
             )
         },
-    )
+    );
+    #[cfg(feature = "touch-profiling")]
+    _device.borrow_mut().owner_profile.present.record(started);
+    result
 }
 fn command(
     runtime: &mut Runtime,
@@ -1080,6 +1161,17 @@ fn command(
     renderer: &mut Option<(u64, Renderer)>,
     line: &str,
 ) {
+    #[cfg(all(feature = "canvas2d", feature = "profiling"))]
+    if let Some(count) = line.strip_prefix("canvas-benchmark ") {
+        let Some((_, renderer)) = renderer.as_ref() else { return; };
+        let result = count.trim().parse::<u32>().map_err(|error| error.to_string())
+            .and_then(|iterations| renderer.benchmark_canvas(iterations));
+        match result {
+            Ok(metrics) => println!("console.info: Canvas benchmark (CPU, excludes physical SPI): {:?}", metrics),
+            Err(error) => println!("console.error: Canvas benchmark failed: {error}"),
+        }
+        return;
+    }
     #[cfg(all(feature = "gui", feature = "profiling"))]
     if let Some(count) = line.strip_prefix("text-benchmark ") {
         let Some((_, renderer)) = renderer.as_ref() else {
@@ -1113,7 +1205,9 @@ fn command(
     }
     if line == "profile reset" {
         runtime.reset_profile();
-        #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
+        #[cfg(feature = "touch-profiling")]
+        { device.borrow_mut().owner_profile = OwnerProfile::default(); }
+        #[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
         unsafe {
             uvm_touch_profile_reset();
         }
@@ -1133,13 +1227,27 @@ fn command(
             memory.reclaimed_nodes, memory.peak_scratch_bytes);
         println!("console.info: Physical memory bytes: internal_free={} largest={} minimum={} psram_free={} main_stack_min_free={}",
             physical[0], physical[1], physical[2], physical[3], physical[4]);
-        #[cfg(all(feature = "gui", uvm_touch_profile, feature = "profiling"))]
+        #[cfg(all(feature = "gui", uvm_touch_profile, any(feature = "profiling", feature = "touch-profiling")))]
         {
             let mut touch = TouchProfile::default();
             unsafe { uvm_touch_profile_read(&mut touch) };
             println!("console.info: Touch samples={} down={} move={} up={} errors={} max_gap_us={} max_read_us={}",
                 touch.samples, touch.down, touch.movement, touch.up, touch.errors,
                 touch.max_gap_us, touch.max_read_us);
+            println!("console.info: Touch worker minimum_free_stack_bytes={}",
+                unsafe { uvm_touch_worker_stack_free() });
+        }
+        #[cfg(feature = "touch-profiling")]
+        {
+            let owner = device.borrow();
+            for (phase, timing) in [
+                ("poll_events", &owner.owner_profile.poll_events),
+                ("refresh", &owner.owner_profile.refresh),
+                ("present", &owner.owner_profile.present),
+            ] {
+                println!("console.info: Owner phase={} count={} total_us={} max_us={}",
+                    phase, timing.count, timing.total_us, timing.max_us);
+            }
         }
         if !profile.enabled {
             println!("console.info: Function timing disabled; rebuild firmware with --profile");
@@ -1224,20 +1332,27 @@ fn command(
         Err(error) => {
             // Keep the console error's existing JSON string escaping. This small
             // explicit error is not a serialized application snapshot.
+            // Rejected commands and input events (for example a tap resolving
+            // to a hidden, disabled, or stale widget) are a documented,
+            // recoverable outcome. Log them like the desktop simulator does
+            // and keep the application running; fatal VM failures already
+            // surface through faulted snapshots and host failure reporting.
             println!("console.error: {}", serde_json::to_string(&error).unwrap());
-            #[cfg(feature = "gui")]
-            if device.borrow().display.is_some() {
-                // Preserve the existing error-reply refresh/disposal behavior.
-                println!("console.error: Renderer failure: Snapshot widgets must be an array");
-                let _ = runtime.command_without_snapshot("dispose");
-                *renderer = None;
-            }
         }
         Ok(CommandResult::Reply(reply)) => println!("{reply}"),
         Ok(CommandResult::Quit) => {}
     }
 }
 fn run() -> Result<(), String> {
+    #[cfg(uvm_video)]
+    video::prepare()?;
+    // Selected compressed audio needs an internal task stack. Reserve it before
+    // GUI/network allocations can fragment the DMA-capable internal heap.
+    // PCM-only firmware returns immediately and allocates nothing here.
+    #[cfg(uvm_audio)]
+    if unsafe { uvm_audio_prepare() } != 0 {
+        return Err("Unable to reserve native audio decoder task stack".into());
+    }
     #[cfg(uvm_aot)]
     let (mut package, compiled) = {
         let (p, c) = application::compiled_package()?;
@@ -1261,7 +1376,7 @@ fn run() -> Result<(), String> {
         control.clone(),
     )?;
     let mut renderer = None;
-    if let Err(error) = refresh(&runtime, &device, &mut renderer) {
+    if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
         println!("console.error: Renderer failure: {error}");
         let _ = runtime.command_without_snapshot("dispose");
         renderer = None;
@@ -1282,30 +1397,35 @@ fn run() -> Result<(), String> {
             }
             #[cfg(uvm_touch)]
             {
-                let (mut x, mut y) = (0u32, 0u32);
-                match unsafe { uvm_touch_poll(&mut x, &mut y) } {
-                    phase @ 1..=3 => {
-                        let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
-                            1 => renderer.pointer_down(x.into(), y.into()),
-                            2 => renderer.pointer_move(x.into(), y.into()),
-                            _ => renderer.pointer_up(x.into(), y.into()),
-                        });
-                        if let Some(event) = event {
-                            command(
-                                &mut runtime,
-                                &control,
-                                &device,
-                                &mut renderer,
-                                &event.command(),
-                            );
+                // Acquisition runs in the selected native driver. Drain a bounded
+                // event batch so short down/up pairs survive a busy owner turn.
+                for _ in 0..16 {
+                    let (mut x, mut y) = (0u32, 0u32);
+                    match unsafe { uvm_touch_poll(&mut x, &mut y) } {
+                        phase @ 1..=3 => {
+                            let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
+                                1 => renderer.pointer_down(x.into(), y.into()),
+                                2 => renderer.pointer_move(x.into(), y.into()),
+                                _ => renderer.pointer_up(x.into(), y.into()),
+                            });
+                            if let Some(event) = event {
+                                command(
+                                    &mut runtime,
+                                    &control,
+                                    &device,
+                                    &mut renderer,
+                                    &event.command(),
+                                );
+                            }
                         }
+                        -1 => {
+                            println!("console.error: Touch acquisition or queue failed; reset required");
+                            let _ = runtime.command_without_snapshot("dispose");
+                            renderer = None;
+                            break;
+                        }
+                        _ => break,
                     }
-                    -1 => {
-                        println!("console.error: Touch controller read failed; reset required");
-                        let _ = runtime.command_without_snapshot("dispose");
-                        renderer = None;
-                    }
-                    _ => {}
                 }
             }
             // Timers and pointer input may both enqueue native control
@@ -1327,8 +1447,13 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        if runtime.poll_events() {
-            if let Err(error) = refresh(&runtime, &device, &mut renderer) {
+        #[cfg(feature = "touch-profiling")]
+        let poll_started = unsafe { uvm_monotonic_us() } as u64;
+        let polled = runtime.poll_events();
+        #[cfg(feature = "touch-profiling")]
+        device.borrow_mut().owner_profile.poll_events.record(poll_started);
+        if polled {
+            if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
                 println!("console.error: Renderer failure: {error}");
                 let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;
@@ -1370,7 +1495,9 @@ fn run() -> Result<(), String> {
         }
         #[cfg(feature = "gui")]
         if let Some((_, scene)) = renderer.as_mut() {
-            if let Err(error) = present(&runtime, scene) {
+            #[cfg(uvm_video)]
+            device.borrow_mut().video.present(scene)?;
+            if let Err(error) = present(&runtime, scene, &device) {
                 println!("console.error: Renderer failure: {error}");
                 let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;

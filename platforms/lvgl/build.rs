@@ -168,6 +168,32 @@ fn main() {
         .flag_if_supported("-std=c11")
         .flag_if_supported("/std:c11")
         .compile("uvm_lvgl");
+    let mut vector = cc::Build::new();
+    vector
+        .cpp(true)
+        .warnings(false)
+        .include(&source)
+        .include(root.join("native"))
+        .define("LV_CONF_INCLUDE_SIMPLE", None)
+        .define("LV_KCONFIG_IGNORE", None)
+        .define("TVG_STATIC", None)
+        .flag_if_supported("-std=c++14");
+    let policy = root.join("native/thorvg_config.h");
+    if vector.get_compiler().is_like_msvc() {
+        vector.flag(format!("/FI{}", policy.display()));
+    } else {
+        vector.flag("-include").flag(policy.display().to_string());
+    }
+    for entry in fs::read_dir(source.join("src/libs/thorvg"))
+        .unwrap()
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "cpp") {
+            vector.file(path);
+        }
+    }
+    vector.compile("uvm_canvas_vector");
     if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
         println!("cargo:rustc-link-lib=m");
     }

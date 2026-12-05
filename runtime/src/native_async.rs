@@ -257,6 +257,32 @@ fn rejection(message: String) -> Value {
     }))
 }
 impl State {
+    /// Owner-local synchronous capabilities share the same reset identity as
+    /// asynchronous handles without entering the worker/completion bridge.
+    #[cfg(feature = "native-widgets")]
+    pub(super) fn capability(&self, token: NativeHandle) -> super::Result<Value> {
+        if self.mount == 0 {
+            return Err("native capability identity exhausted".into());
+        }
+        Ok(Value::NativeHandle(Rc::new(ManagedHandle {
+            mount: self.mount,
+            token,
+        })))
+    }
+    #[cfg(feature = "native-widgets")]
+    pub(super) fn checked_capability(
+        &self,
+        value: &Value,
+        kind: u8,
+    ) -> super::Result<NativeHandle> {
+        let Value::NativeHandle(handle) = value else {
+            return Err("native operation requires an opaque capability".into());
+        };
+        if self.mount == 0 || handle.mount != self.mount || handle.token.kind != kind {
+            return Err("native capability is stale or belongs to another application".into());
+        }
+        Ok(handle.token)
+    }
     pub(super) fn pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -451,6 +477,10 @@ pub(super) fn start(
             .any(|item| std::ptr::eq(item, binding)) =>
         {
             native.filesystem.start(request, completion)
+        }
+        #[cfg(not(target_os = "espidf"))]
+        None if super::video::BINDINGS.iter().any(|b| b.name == request.operation) => {
+            completion.complete(Outcome::Rejected("ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider".into())).map_err(|_| StartError::Trap("Video completion queue unavailable".into()))
         }
         #[cfg(not(target_os = "espidf"))]
         None if super::audio::BINDINGS

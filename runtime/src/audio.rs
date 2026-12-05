@@ -1,5 +1,5 @@
 // SilicTS bounded PCM audio contracts. Project license not selected.
-use crate::native::Type::{Buffer, Handle, Number, Void};
+use crate::native::Type::{Boolean, Buffer, Handle, Number, String as Text, Void};
 use crate::native_async::Binding;
 use crate::{add_string_storage, Reader, Result};
 
@@ -13,11 +13,18 @@ macro_rules! binding {
     };
 }
 pub static BINDINGS: &[Binding] = &[
+    binding!("silicts.audio.mp3.open", [Number], Handle),
+    binding!("silicts.audio.aac.open", [Number], Handle),
+    binding!("silicts.audio.encoded.write", [Handle, Buffer, Number], Number),
+    binding!("silicts.audio.encoded.finish", [Handle, Number], Void),
+    binding!("silicts.audio.encoded.info", [Handle], Text),
+    binding!("silicts.audio.encoded.pause", [Handle, Boolean], Void),
     binding!("silicts.audio.open", [Number, Number, Number], Handle),
     binding!("silicts.audio.read", [Handle, Number, Number], Buffer),
     binding!("silicts.audio.write", [Handle, Buffer, Number], Number),
     binding!("silicts.audio.volume", [Handle, Number], Void),
     binding!("silicts.audio.close", [Handle], Void),
+    binding!("silicts.audio.drain", [Handle, Number], Void),
 ];
 
 /// Frozen physical wiring. Driver selection and validation happen during build.

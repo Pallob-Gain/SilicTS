@@ -5,6 +5,8 @@ import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mj
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
+import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
+import { validateVideoDecoderSelection } from './firmware-video.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
@@ -17,6 +19,17 @@ export function firmwareDriverPackages(features, { project, policies = [] } = {}
 			throw new Error(`Selected ${kind} driver package differs from compiled configuration; rebuild the .uvm package`);
 		return [selected];
 	});
+}
+
+// Reuse the driver's existing profiling ABI only on its own C sources. This
+// leaves function instrumentation and unrelated native sources disabled.
+export function firmwareTouchProfileSources(selectedTouch, environment = process.env) {
+	const value = environment.UVM_TOUCH_PROFILE;
+	if (![undefined, '', '0', '1'].includes(value)) throw new Error('UVM_TOUCH_PROFILE must be 0 or 1');
+	if (value !== '1') return [];
+	if (!selectedTouch?.native.profiling || !selectedTouch.native.sources.length)
+		throw new Error('UVM_TOUCH_PROFILE requires a selected touch driver with profiling support');
+	return selectedTouch.native.sources.map(file => path.resolve(selectedTouch.driver.baseDirectory, file));
 }
 
 const peripheralComponents = Object.freeze({
@@ -103,7 +116,7 @@ export function firmwareNetworkSelection(features) {
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
-export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], project, policies = [] } = {}) {
+export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
@@ -132,6 +145,19 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		}
 	}
 	if (features.audio) { sources.push('uvm_audio.c'); defines.push('UVM_WITH_AUDIO'); }
+	if (audioDecoders) {
+		const { codecs } = validateAudioDecoderSelection(audioDecoders);
+		if (codecs.length && !features.audio) throw new Error('Audio decoders require selected audio hardware');
+		if (codecs.length) {
+			sources.push('uvm_audio_decode.c');
+			defines.push('UVM_AUDIO_DECODE=1', ...codecs.map(codec => `UVM_AUDIO_${codec.toUpperCase()}=1`));
+		}
+	}
+	if (videoDecoder && validateVideoDecoderSelection(videoDecoder).jpeg) {
+		if (!features.gui) throw new Error('Native JPEG presentation requires a display');
+		sources.push('uvm_video.c');
+		defines.push('UVM_WITH_VIDEO=1');
+	}
 	if (features.gui) {
 		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');

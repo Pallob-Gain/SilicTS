@@ -23,6 +23,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
+| [Canvas drawing through refs](canvas-guide.md) | Persistent native Canvas2D, lifecycle, bounds, and supported drawing methods |
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Display and touch setup](display-touch-guide.md) | Display rotation, attached touch, board defaults, explicit FT6336G wiring, and package/source compatibility |
@@ -55,7 +56,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Native binding walkthrough](native-binding-walkthrough.md) | Bind and run the C++ example; generated files, LLVM linking, ABI call flow, and import troubleshooting |
 | [Native-library ABI v1](spec/native-library-abi-v1.md) | Trusted registry, borrowed arguments, copied results, errors and per-mount disposal |
 | [Native-library ABI v2](spec/native-library-abi-v2.md) | Exact-width C/C++ integers and floating bits with compatible legacy bindings |
-| [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
+| [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800Ã—480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
 | [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
 | [Async, timers, and clocks](async-guide.md) | Async/await, Promise executors, captured variables, timer cancellation, Date, and monotonic microseconds |
@@ -65,6 +66,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Quadrature encoders](encoder-guide.md) | Signed PCNT position, synchronized RMT A/B generation, explicit simulator loopback and selected firmware drivers |
 | [UVM22 encoder resources](spec/package-v22.md) | Two-pin resource metadata, shared PCNT/RMT capacity and compatible native operations |
 | [Buffers and binary data](buffer-guide.md) | ArrayBuffer storage, typed arrays, DataView, Buffer text/packet operations, sharing, copying, UART/native access, and bounds |
+| [Native JPEG and MJPEG](video-guide.md) | Ref-owned video surfaces, native ESP32-S3 software decoding, bounded streaming and frame ownership |
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
@@ -77,6 +79,9 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [AOT native ABI v5](spec/aot-abi-v5.md) | Verified scalar calls and callback adapters, retaining exact primitive boundaries, bounded checkpoints and strict budgets |
+| [UVM31 JPEG video](spec/package-v31.md) | Ref-owned native RGB565 surfaces, bounded async JPEG submission and buffer leases |
+| [UVM30 Canvas refs](spec/package-v30.md) | Persistent native bitmap commands, sequence acknowledgement, and captured UI callbacks |
+| [UVM29 Canvas control](spec/package-v29.md) | Bounded native drawing-command widget, container composition and value limits |
 | [UVM24 native numeric values](spec/package-v24.md) | Exact numeric constants, typed arithmetic instructions, validation and backward compatibility |
 | [UVM25 packed numeric memory](spec/package-v25.md) | Packed views and exact primitive byte read/write operations |
 | [Native asynchronous operations](native-async-guide.md) | Trusted async imports, owned completions, Promise settlement, cancellation, limits, and provider integration |
@@ -85,7 +90,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Outbound HTTP and HTTPS](http-client-guide.md) | Separate client entry points, bounded requests, streamed responses, verified TLS, deadlines and cleanup |
 | [WebSockets, UDP and TLS](network-protocols-guide.md) | Bounded WebSocket servers, IPv4 datagrams, verified TLS streams, HTTPS/WSS, certificate/time setup and network measurements |
 | [Server-side HTML rendering](ssr-guide.md) | Marked JSX/TSX, request data, escaped streaming HTML, components, lazy lists, and raw resource integration |
-| [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1–M5 scope, remaining protocol extensions, and the separate application-thread design |
+| [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1â€“M5 scope, remaining protocol extensions, and the separate application-thread design |
 | [UVM17 display orientation](spec/package-v17.md) | Rotation, panel calibration, logical geometry, display-owned touch attachment, and older-package compatibility |
 | [UVM18 sliders and brightness](spec/package-v18.md) | Numeric slider callbacks, pointer dragging, display backlight control, and simulator brightness |
 | [UVM16 display and touch](spec/package-v16.md) | Explicit touch metadata, independent resource ownership, and compatibility with implicit touch in older packages |

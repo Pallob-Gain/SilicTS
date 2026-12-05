@@ -3,7 +3,7 @@
 // a rendered snapshot: inactive tabs and hidden controls must remain available.
 const baseComponents = ['arc', 'bar', 'button', 'image', 'label', 'slider'];
 const optionalComponents = ['buttonmatrix', 'calendar', 'calendar_header_dropdown', 'chart', 'checkbox', 'dropdown', 'keyboard', 'switch', 'tabview', 'textarea'];
-const kinds = new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'TextInput', 'Switch', 'Checkbox', 'Dropdown', 'Calendar', 'Chart', 'Gauge', 'ScrollView', 'TabView', 'Tab']);
+const kinds = new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'TextInput', 'Switch', 'Checkbox', 'Dropdown', 'Calendar', 'Chart', 'Gauge', 'ScrollView', 'TabView', 'Tab', 'Canvas', 'Video']);
 const controls = { TextInput: 'textarea', Switch: 'switch', Checkbox: 'checkbox', Dropdown: 'dropdown', Calendar: 'calendar', Chart: 'chart', TabView: 'tabview', Tab: 'tabview' };
 const dependencies = {
 	calendar: ['buttonmatrix', 'calendar_header_dropdown'],
@@ -23,6 +23,7 @@ export function firmwareWidgets(description, { nativeLibraries = [] } = {}) {
 		throw new Error('GUI firmware requires the complete verified package widget inventory; rebuild the AOT metadata tool');
 	}
 	const widgets = new Set(), components = new Set(baseComponents);
+	let canvas2d = false;
 	function requireComponent(component) {
 		if (components.has(component)) return;
 		components.add(component);
@@ -31,6 +32,7 @@ export function firmwareWidgets(description, { nativeLibraries = [] } = {}) {
 	for (const widget of description.widgets) {
 		if (!kinds.has(widget?.kind)) throw new Error(`Unsupported verified widget kind: ${widget?.kind}`);
 		widgets.add(widget.kind);
+		if (widget.kind === 'Canvas' && widget.config?.mode === '2d') canvas2d = true;
 		if (controls[widget.kind]) requireComponent(controls[widget.kind]);
 		if (widget.kind === 'TextInput') {
 			if (typeof widget.config?.keyboard !== 'boolean') throw new Error('Verified TextInput metadata must declare its keyboard setting');
@@ -42,6 +44,7 @@ export function firmwareWidgets(description, { nativeLibraries = [] } = {}) {
 	// Installed but unreachable libraries are absent from nativeLibraries.
 	if (nativeLibraries.length) for (const component of optionalComponents) requireComponent(component);
 	return { version: 1, widgets: [...widgets].sort(), components: [...components].sort(),
+		...(canvas2d ? { canvas2d: true } : {}),
 		...(nativeLibraries.length ? { nativeLibraries: [...new Set(nativeLibraries)].sort() } : {}) };
 }
 
@@ -53,12 +56,14 @@ export function validateFirmwareWidgets(plan, description, options) {
 
 export function firmwareWidgetHeader(plan) {
 	const known = new Set([...baseComponents, ...optionalComponents]);
+	if (plan?.canvas2d !== undefined && plan.canvas2d !== true) throw new Error('Invalid Canvas2D firmware selection');
 	if (plan?.version !== 1 || !Array.isArray(plan.components) || plan.components.some(component => !known.has(component))
 		|| baseComponents.some(component => !plan.components.includes(component))) {
 		throw new Error('Invalid firmware LVGL selection');
 	}
 	const lines = ['/* Generated from the complete verified package widget inventory. */', '#ifndef UVM_LVGL_WIDGETS_H', '#define UVM_LVGL_WIDGETS_H'];
 	for (const component of optionalComponents) lines.push(`#define UVM_LVGL_USE_${component.toUpperCase()} ${Number(plan.components.includes(component))}`);
+	lines.push(`#define UVM_LVGL_USE_CANVAS2D ${Number(plan.canvas2d === true)}`);
 	lines.push('#endif', '');
 	return lines.join('\n');
 }
@@ -83,5 +88,8 @@ export function validateFirmwareWidgetSymbols(symbols, plan, { nativeLibraries =
 		if (expected && !present) throw new Error(`Firmware omitted required LVGL constructor: ${constructor}`);
 		if (!expected && present && nativeLibraries.length === 0) throw new Error(`Firmware linked unused LVGL constructor: ${constructor}`);
 	}
+	const hasVector = /\b[TtWw]\s+tvg_swcanvas_create\s*$/m.test(symbols);
+	if (plan?.canvas2d && !hasVector) throw new Error('Firmware omitted required Canvas2D native rasterizer');
+	if (!plan?.canvas2d && hasVector && nativeLibraries.length === 0) throw new Error('Firmware linked unused Canvas2D native rasterizer');
 	return { selected, linked, nativeLibrariesMayAddWidgets: nativeLibraries.length > 0 };
 }

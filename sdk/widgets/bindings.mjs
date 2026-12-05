@@ -7,6 +7,9 @@ const def = (kind, defaults, properties, binding, extra = {}) => Object.freeze({
 export const WIDGET_STYLE_KEYS = Object.freeze(['width', 'height', 'flex', 'fontSize', 'fontWeight', 'fontFamily', 'color']);
 export const CONTAINER_STYLE_KEYS = Object.freeze([...WIDGET_STYLE_KEYS, 'flexDirection', 'alignItems', 'justifyContent', 'padding', 'gap', 'backgroundColor']);
 export const WIDGET_DEFINITIONS = Object.freeze({
+ Video: def(17, {}, ['width', 'height'], null, { reference: 'video', size: { width: 320, height: 240 }, configure(value) {
+  check(integer(value.width, 1, 640) && integer(value.height, 1, 480) && value.width * value.height <= 153600, 'Video viewport must be at most 640x480 and 153600 pixels');
+ } }),
 	TextInput: def(6, { placeholder: '', maxLength: 256, password: false, keyboard: true }, ['placeholder', 'maxLength', 'password', 'keyboard'], { name: 'value', id: 5, type: 'string' }, {
 		event: 'string', enabled: true, size: { width: 180, height: 36 },
 		configure(value) {
@@ -32,6 +35,19 @@ export const WIDGET_DEFINITIONS = Object.freeze({
 			check(Array.isArray(series.points) && integer(series.points.length, 1, 256) && series.points.every(point => Number.isFinite(point) && point >= value.minimum && point <= value.maximum), 'Chart series require 1..256 finite points within the chart range');
 		}
 		check(value.series.every(series => series.points.length === value.series[0].points.length), 'Chart series must have equal point counts');
+	}, dataCheck(config, rows) {
+		check(rows.length === config.series.length && rows.every((columns, index) => columns === config.series[index].points.length), 'Chart data must match the configured series and point counts');
+	} }),
+	Canvas: def(16, { capacity: 32 }, ['capacity', 'width', 'height'], { name: 'data', id: 7, type: 'chart', optional: true }, { reference: true, container: true, size: { width: 160, height: 160 }, configure(value) {
+		if (value.mode === '2d') {
+			check(integer(value.capacity, 1, 1024), 'Canvas context capacity must be 1..1024 commands');
+			check(integer(value.width, 1, 1024) && integer(value.height, 1, 1024) && value.width * value.height <= 524288, 'Canvas bitmap must be 1..1024 pixels per axis and at most 524288 pixels');
+			return;
+		}
+		check(value.width === undefined && value.height === undefined, 'Canvas bitmap dimensions require a ref');
+		check(integer(value.capacity, 1, 64), 'Canvas capacity must be 1..64 command rows');
+	}, dataCheck(config, rows) {
+		check(integer(rows.length, 1, config.capacity) && rows.every(columns => columns === 8), 'Canvas data requires 1..capacity rows of exactly 8 numbers');
 	} }),
 	Gauge: def(12, { minimum: 0, maximum: 100, label: '' }, ['minimum', 'maximum', 'label'], { name: 'value', id: 8, type: 'number' }, { size: { width: 128, height: 128 }, configure(value) { range(value); check(text(value.label, 128), 'Gauge label exceeds 128 UTF-8 bytes'); } }),
 	ScrollView: def(13, { direction: 'vertical' }, ['direction'], null, { container: true, configure: value => check(['vertical', 'horizontal', 'both'].includes(value.direction), 'ScrollView direction must be vertical, horizontal or both') }),

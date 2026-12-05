@@ -27,12 +27,15 @@ Routes start with `/`, contain 2–256 ASCII bytes, and consist of nonempty path
 
 File/flash package loading indexes embedded byte offsets and checks package/resource CRCs with bounded scratch space. It does not retain complete embedded resource bodies in RAM. The compatibility `Package::from_bytes` loader can retain embedded bytes, as it already does for images; file/flash and generated AOT paths use the indexed reader.
 
-The trusted synchronous native imports are version 1:
+The trusted synchronous native imports use the existing versioned registry:
 
-| Name | Arguments | Result |
-| --- | --- | --- |
-| `uvm.resource.info` | Route string | JSON descriptor string, or `"null"` |
-| `uvm.resource.read` | Resource ID, byte offset, maximum length | Owned buffer, at most 4096 bytes |
+| Name | Native version | Arguments | Result |
+| --- | --- | --- | --- |
+| `uvm.resource.info` | 1 | Route string | JSON descriptor string, or `"null"` |
+| `uvm.resource.read` | 1 | Resource ID, byte offset, maximum length | Legacy immutable native bytes, at most 4096 bytes |
+| `uvm.resource.read` | 2 | Resource ID, byte offset, maximum length | Owned mutable `Buffer`, at most 4096 bytes |
+
+Native read version 2 transfers its allocated byte vector directly into the managed Buffer registry, avoiding the former immutable-buffer conversion and SDK `Buffer.from` copy. The SDK selects version 2; version 1 remains supported for existing packages. Each read owns independent bytes; subarrays share that read's backing, and mutations never modify the packaged resource. Ordinary buffer, view and combined live-payload limits still apply. The package table/layout is unchanged.
 
 These imports require UVM15. SDK `@silicts/resources.info()` parses metadata into `ResourceInfo | null`; `read()` validates integer arguments and defaults to 4096 bytes. Reads at end-of-file return an empty buffer. Invalid IDs/ranges, unavailable sources and integrity failures retain the fatal native-trap policy. Metadata lookup does not open resource files.
 

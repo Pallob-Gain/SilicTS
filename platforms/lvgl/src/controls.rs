@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::ffi::CString;
 
 pub(super) fn container(kind: &str) -> bool {
-    matches!(kind, "View" | "ScrollView" | "TabView" | "Tab")
+    matches!(kind, "View" | "ScrollView" | "TabView" | "Tab" | "Canvas")
 }
 pub(super) fn kind(kind: &str) -> Option<u32> {
     Some(match kind {
@@ -18,6 +18,8 @@ pub(super) fn kind(kind: &str) -> Option<u32> {
         "ScrollView" => 14,
         "TabView" => 15,
         "Tab" => 16,
+        "Canvas" => 17,
+        "Video" => 18,
         _ => return None,
     })
 }
@@ -93,6 +95,47 @@ pub(super) fn validate(kind: &str, config: &Value, value: &Value) -> Result<(), 
                 && n >= config["minimum"].as_f64().unwrap_or(0.0)
                 && n <= config["maximum"].as_f64().unwrap_or(100.0)
         }),
+        "Canvas" if config["mode"] == "2d" => {
+            let valid = config["capacity"]
+                .as_u64()
+                .is_some_and(|n| (1..=1024).contains(&n))
+                && config["width"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=1024).contains(&n))
+                && config["height"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=1024).contains(&n));
+            valid && (value.is_null() || super::canvas::Batch::parse(value).is_ok())
+        }
+        "Canvas" => {
+            let capacity = config["capacity"].as_u64().unwrap_or(32);
+            (1..=64).contains(&capacity)
+                && (value.is_null()
+                    || value.as_array().is_some_and(|rows| {
+                        rows.len() <= capacity as usize
+                            && rows.iter().all(|row| {
+                                row.as_array().is_some_and(|command| {
+                                    command.len() == 8
+                                        && command
+                                            .iter()
+                                            .all(|n| n.as_f64().is_some_and(f64::is_finite))
+                                        && command[0].as_f64().is_some_and(|n| {
+                                            n.fract() == 0.0 && (0.0..=3.0).contains(&n)
+                                        })
+                                        && command[1..6]
+                                            .iter()
+                                            .all(|n| n.as_f64().is_some_and(|n| n.abs() <= 4096.0))
+                                        && command[6].as_f64().is_some_and(|n| {
+                                            n.fract() == 0.0 && (0.0..=16777215.0).contains(&n)
+                                        })
+                                        && command[7].as_f64().is_some_and(|n| {
+                                            n.fract() == 0.0 && (0.0..=256.0).contains(&n)
+                                        })
+                                })
+                            })
+                    }))
+        }
+        "Video" => { let w=config["width"].as_u64().unwrap_or(0);let h=config["height"].as_u64().unwrap_or(0); w>0&&w<=640&&h>0&&h<=480&&w*h<=153600&&value.is_null() },
         "TabView" => value.as_u64().is_some_and(|v| v < 4096),
         "ScrollView" | "Tab" => true,
         _ => false,
@@ -225,6 +268,22 @@ impl Data {
                 .collect();
             result.raw.series_count = rows.len() as u32;
             result.raw.point_count = count as u32;
+        }
+        if node.kind == "Canvas" && config["mode"] == "2d" {
+            result.raw.variant = 2;
+            result.raw.minimum = integer(&config["width"], 160);
+            result.raw.maximum = integer(&config["height"], 160);
+        }
+        if node.kind == "Canvas" && config["mode"] != "2d" {
+            // Raw bounded drawing commands: rows of 8 integers, not normalized.
+            if let Some(rows) = node.control_value.as_array() {
+                for row in rows {
+                    let row = row.as_array().unwrap();
+                    result.points.extend(row.iter().map(|n| integer(n, 0)));
+                }
+                result.raw.series_count = rows.len() as u32;
+                result.raw.point_count = 8;
+            }
         }
         result.raw.string_value = result.value.as_ptr();
         result.raw.placeholder = result.placeholder.as_ptr();

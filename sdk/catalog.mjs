@@ -9,11 +9,13 @@ import * as ssr from './ssr/bindings.mjs';
 import * as resources from './resources/bindings.mjs';
 import * as fs from './fs/bindings.mjs';
 import * as audio from './audio/bindings.mjs';
+import * as canvas from './canvas/bindings.mjs';
+import * as video from './video/bindings.mjs';
 import * as thread from './thread/bindings.mjs';
 
 // Each SDK module contributes its own declarations and build configuration.
 // The compiler consumes these tables without a handwritten API-name switch.
-const modules = [hardware, display, touch, system, json, net, ssr, resources, fs, audio, thread];
+const modules = [hardware, display, touch, system, json, net, ssr, resources, fs, audio, canvas, video, thread];
 const collect = key => Object.freeze(modules.flatMap(module => module[key] ?? []));
 // Public SilicTS imports and legacy uVM imports share exact source declarations.
 // Binding identity stays tied to those trusted declarations, never to alias text.

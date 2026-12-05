@@ -116,6 +116,15 @@ unsafe extern "C" {
         width: *mut i32,
         height: *mut i32,
     ) -> i32;
+    fn uvm_lvgl_transfer_canvases(source: *mut c_void, target: *mut c_void) -> i32;
+    fn uvm_lvgl_canvas_apply(
+        ctx: *mut c_void,
+        id: u32,
+        first: u64,
+        commands: *const super::canvas::Command,
+        count: usize,
+    ) -> i32;
+    fn uvm_lvgl_canvas_sequence(ctx: *mut c_void, id: u32) -> u64;
     fn uvm_lvgl_upsert(ctx: *mut c_void, widget: *const Widget) -> i32;
     fn uvm_lvgl_set_flush(ctx: *mut c_void, flush: Flush, user: *mut c_void);
     fn uvm_lvgl_render(ctx: *mut c_void);
@@ -140,6 +149,7 @@ unsafe extern "C" {
         text: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn uvm_lvgl_set_video(ctx:*mut c_void,id:u32,width:u32,height:u32,pixels:*const u8)->i32;
     fn uvm_lvgl_rect(
         ctx: *mut c_void,
         id: u32,
@@ -178,6 +188,42 @@ pub(crate) struct Display {
     _main_thread: PhantomData<Rc<()>>,
 }
 impl Display {
+    pub unsafe fn video(&self,id:usize,width:u32,height:u32,pixels:&[u8])->Result<(),String>{
+        let _guard=LVGL.lock().map_err(|_|"LVGL lock poisoned")?;
+        if unsafe { uvm_lvgl_set_video(self.handle.as_ptr(),id as u32,width,height,pixels.as_ptr()) }==0 { return Err("Video surface is not mounted".into()); } Ok(())
+    }
+
+    pub fn transfer_canvases_from(&self, source: &Self) -> Result<(), String> {
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe { uvm_lvgl_transfer_canvases(source.handle.as_ptr(), self.handle.as_ptr()) } == 0
+        {
+            return Err("Cannot preserve Canvas contexts across display resize".into());
+        }
+        Ok(())
+    }
+
+    pub fn canvas_apply(&self, id: usize, batch: super::canvas::View<'_>) -> Result<(), String> {
+        batch.validate()?;
+        let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
+        if unsafe {
+            uvm_lvgl_canvas_apply(
+                self.handle.as_ptr(),
+                id as u32,
+                batch.first_sequence,
+                batch.commands.as_ptr(),
+                batch.commands.len(),
+            )
+        } == 0
+        {
+            return Err("Canvas command validation, sequence, or native allocation failed".into());
+        }
+        Ok(())
+    }
+    pub fn canvas_sequence(&self, id: usize) -> u64 {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe { uvm_lvgl_canvas_sequence(self.handle.as_ptr(), id as u32) }
+    }
+
     pub fn prepare(&self) -> Result<u32, String> {
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         Ok(unsafe { uvm_lvgl_prepare(self.handle.as_ptr()) })

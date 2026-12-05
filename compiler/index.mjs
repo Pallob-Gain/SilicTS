@@ -16,7 +16,8 @@ import { ControlFlowLanguage } from './control-flow.mjs';
 import { EnumLanguage } from './enums.mjs';
 import { SourceMapCollector } from './source-map.mjs';
 import { ComponentTemplates } from './components.mjs';
-import { nativeWidget } from './widgets.mjs';
+import { nativeWidget, attachCanvasReferences } from './widgets.mjs';
+import { capturedWidgetEvent } from './ui-events.mjs';
 import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
 import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
 import { publicResources } from './resources.mjs';
@@ -189,20 +190,32 @@ class Compiler {
 		const fn = new FunctionCompiler(this, `${property === 0 ? 'visible' : 'value'}_${widget}`, true);
 		let result;
 		if (type === 'chart') {
+			let peak = 0;
 			const array = (value, depth) => {
 				value = unwrap(value);
-				if (!ts.isArrayLiteralExpression(value) || value.elements.length < 1 || value.elements.length > (depth === 0 ? 8 : 256))
-					this.fail(value, 'Chart data requires 1..8 literal arrays of 1..256 pure numeric expressions');
+				// Chart series (1..8) and Canvas command lists (1..64) share this
+				// lowering; exact per-kind shapes are enforced by the widget
+				// definition's dataCheck and runtime value validation.
+				if (!ts.isArrayLiteralExpression(value) || value.elements.length < 1 || value.elements.length > (depth === 0 ? 64 : 256))
+					this.fail(value, 'Chart data requires 1..64 literal arrays of 1..256 pure numeric expressions');
 				const register = fn.callValues(OP.VALUE_OP, VALUE.ARRAY, [], value);
 				for (const element of value.elements) {
 					if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) this.fail(element, 'Chart data does not support spreads or holes');
 					if (depth === 1) fn.assertType(element, 'number');
+					// Registers used to build and push one element are dead once it
+					// is appended; recycling them keeps large bounded command lists
+					// inside the 256-register frame limit. The frame still reserves
+					// the high-water mark so every emitted index stays in range.
+					const checkpoint = fn.registers;
 					const child = depth === 0 ? array(element, 1) : fn.expression(element);
 					fn.callValues(OP.VALUE_OP, VALUE.PUSH, [register, child], element);
+					peak = Math.max(peak, fn.registers);
+					fn.registers = checkpoint;
 				}
 				return register;
 			};
 			result = array(node, 0);
+			fn.registers = Math.max(fn.registers, peak);
 		} else { fn.assertType(node, type); result = fn.expression(node); }
 		fn.emit(OP.RETURN, result); fn.finish(false);
 		this.propertyBindings.push({ widget, property, fn: fn.id });
@@ -213,6 +226,7 @@ class Compiler {
 		if (!ts.isArrowFunction(value) || value.parameters.length !== arity || value.typeParameters?.length ||
 			value.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.AsyncKeyword || !this.asyncLanguage))
 			this.fail(value, `${name} requires an arrow function with ${arity} parameter(s); async callbacks require a main.ts/tsx entry`);
+		if (capturedWidgetEvent(this, value, id, arity)) return;
 		const fn = new FunctionCompiler(this, `${arity ? 'change' : 'click'}_${id}`, false);
 		fn.async = value.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 		if (fn.async) this.asyncLanguage.use(fn, value);
@@ -954,6 +968,7 @@ class BootstrapCompiler extends Compiler {
 		if (!declaration || !this.graph.functions.has(declaration)) this.fail(component, 'render requires a local named component function');
 		this.renderedComponent = declaration;
 		this.component(declaration);
+		attachCanvasReferences(this);
 	}
 	staticRead(node) {
 		if (ts.isIdentifier(node) && this.startupLocals.has(this.resolveSymbol(node)))
@@ -1107,6 +1122,22 @@ class BootstrapCompiler extends Compiler {
 		const expression = unwrap(node.expression);
 		const query = this.configurationMethod(node);
 		if (query) return fn.loadConstant(this.configurationValue(query, node), node);
+        // Exact SDK member declarations may project a managed wrapper's private
+        // capability straight into a native call, avoiding dispatch/boxing frames.
+        const projected = ts.isPropertyAccessExpression(expression) && this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name));
+        if (projected?.receiverProperty) {
+            if (fn.pure) this.fail(node, 'Reactive bindings cannot call effectful native methods');
+            if (node.questionDotToken || expression.questionDotToken || node.arguments.some(ts.isSpreadElement)) this.fail(node, 'Projected native methods require direct calls');
+            this.libraryLanguage.checkArguments(node);
+            if (node.arguments.length !== projected.argumentCount) this.fail(node, 'Native method argument count does not match its binding');
+            const receiver = fn.expression(expression.expression);
+            // Descriptor-owned capability fields are plain data. The raw read rejects
+            // accessor substitutions rather than invoking user code on a native fast path.
+            const handle = this.libraryLanguage.op(fn, VALUE.GET, [receiver, fn.loadConstant(projected.receiverProperty, node)], node);
+            const args = node.arguments.map(argument => { fn.assertType(argument, 'number'); return fn.expression(argument); });
+            const values = projected.projection.map(value => value === 'receiver' ? handle : typeof value === 'number' ? args[value] : fn.loadConstant(value.constant, node));
+            return fn.callValues(OP.NATIVE_CALL, this.nativeImport(projected, node), values, node);
+        }
 		const classCall = this.classes?.call(fn,node);
 		if (classCall !== undefined) return classCall;
 		const collectionCall = this.collectionLanguage?.call(fn,node);
@@ -1260,6 +1291,7 @@ class FunctionCompiler {
 		if (stateId !== undefined) { const result = this.register(node); this.emit(OP.LOAD_STATE, result, stateId); return result; }
 		const prop = this.compiler.components?.prop(node, this.componentContext);
 		if (prop?.kind === 'scalar') return this.loadConstant(prop.value, node);
+		if (prop?.kind === 'ref') return this.expression(prop.node);
 		if (prop) this.fail(node, 'Read a State component prop through its .value property');
 		const classReference=this.compiler.classes?.reference?.(this,node);
 		if(classReference) return classReference.get();

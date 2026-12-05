@@ -69,9 +69,13 @@ static void vTaskDelay(unsigned ticks) { clock_us += ticks*1000; }
 static int64_t esp_timer_get_time(void) { return clock_us; }
 `;
 
-for (const profile of [false, true]) test(`FT6336G shares I2C, bounds reads, transforms coordinates and releases partial resources${profile ? ' with profiling' : ''}`, options, () => {
+for (const profile of [false, true]) test(`FT6336G interrupts acquire independently, preserve transitions and release partial resources${profile ? ' with profiling' : ''}`, options, () => {
 	const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
-	const registry = platform.slice(platform.indexOf('esp_err_t uvm_i2c_device_open('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
+	// The bus registry now carries its own cross-task lifecycle lock; include
+	// those helpers (stubbed FreeRTOS primitives below) ahead of the API slice.
+	const lock = platform.slice(platform.indexOf('/* Audio opens asynchronously'), platform.indexOf('static int generic_i2c_pins'));
+	assert.match(lock, /i2c_registry_lock/);
+	const registry = lock + platform.slice(platform.indexOf('static esp_err_t i2c_device_open_locked('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
 	const header = readFileSync(join(root, 'platforms/esp32s3/main/uvm_touch_ft6336.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
@@ -84,6 +88,72 @@ typedef int i2c_port_num_t;
 typedef int gpio_num_t;
 typedef void *i2c_master_bus_handle_t;
 typedef void *i2c_master_dev_handle_t;
+typedef void *SemaphoreHandle_t;
+typedef void *TaskHandle_t;
+typedef unsigned TickType_t;
+typedef int BaseType_t;
+#define IRAM_ATTR
+#define pdPASS 1
+#define pdTRUE 1
+#define pdFALSE 0
+#define GPIO_INTR_NEGEDGE 2
+#define portENTER_CRITICAL_ISR(m) (void)(m)
+#define portEXIT_CRITICAL_ISR(m) (void)(m)
+#define portYIELD_FROM_ISR() do { yields++; } while(0)
+static unsigned task_live, binary_live, notifications, isr_notifications, yields, service_refs;
+static unsigned remove_order, worker_stop_order, device_close_order, operation_order;
+static unsigned last_wait;
+static void (*task_entry)(void *);
+static void (*isr_handler)(void *);
+static void *isr_argument;
+static int binary_storage, binary_token, mode_value;
+static bool interrupt_enabled;
+static SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+    if(step()!=ESP_OK)return NULL;binary_live++;binary_token=0;return &binary_storage;
+}
+static int xTaskCreate(void (*entry)(void*),const char *name,unsigned bytes,void *arg,unsigned priority,TaskHandle_t *out) {
+    assert(bytes==4096&&priority==4&&!arg&&binary_live&&task_live==0);
+    if(step()!=ESP_OK)return 0;task_entry=entry;*out=(void*)1;task_live++;return pdPASS;
+}
+static unsigned ulTaskNotifyTake(int clear,unsigned wait) {
+    assert(clear==pdTRUE);last_wait=wait;unsigned count=notifications;notifications=0;return count;
+}
+static void xTaskNotifyGive(TaskHandle_t task) { assert(task&&task_live);notifications++; }
+static unsigned uxTaskGetStackHighWaterMark(TaskHandle_t task) {
+    assert(task&&task_live);return 2345;
+}
+static void vTaskNotifyGiveFromISR(TaskHandle_t task,BaseType_t *wake) {
+    assert(task&&task_live);notifications++;isr_notifications++;*wake=pdTRUE;
+}
+static void vTaskDelete(TaskHandle_t task) {
+    assert(!task&&task_live);task_live--;worker_stop_order=++operation_order;
+}
+static int32_t uvm_gpio_isr_service_acquire(void) {int e=step();if(!e)service_refs++;return e;}
+static void uvm_gpio_isr_service_release(void) {assert(service_refs&&!isr_handler&&!task_live);service_refs--;}
+static int gpio_set_intr_type(int pin,int kind) {assert(pin==17&&kind==GPIO_INTR_NEGEDGE);return step();}
+static int gpio_isr_handler_add(int pin,void (*handler)(void*),void *arg) {
+    assert(pin==17&&handler&&service_refs);int e=step();if(!e){isr_handler=handler;isr_argument=arg;interrupt_enabled=true;}return e;
+}
+static int gpio_intr_disable(int pin) {assert(pin==17);interrupt_enabled=false;return ESP_OK;}
+static int gpio_isr_handler_remove(int pin) {
+    assert(pin==17&&!interrupt_enabled&&isr_handler);isr_handler=NULL;remove_order=++operation_order;return ESP_OK;
+}
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(m) (void)(m)
+#define portEXIT_CRITICAL(m) (void)(m)
+#define portMAX_DELAY 0xffffffffu
+static int registry_mutex_storage;
+static SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &registry_mutex_storage; }
+static int xSemaphoreTake(SemaphoreHandle_t s,unsigned timeout) {
+    assert(s);if(s==&binary_storage){
+        assert(timeout==portMAX_DELAY&&task_live);
+        /* Execute the worker shutdown rendezvous before allowing device close. */
+        task_entry(NULL);assert(binary_token&&!task_live);binary_token=0;
+    }return 1;
+}
+static void xSemaphoreGive(SemaphoreHandle_t s) { assert(s);if(s==&binary_storage)binary_token=1; }
+static void vSemaphoreDelete(SemaphoreHandle_t s) { assert(s);if(s==&binary_storage){assert(!task_live&&binary_live);binary_live--;} }
 typedef struct { int i2c_port,sda_io_num,scl_io_num,clk_source,glitch_ignore_cnt;struct { bool enable_internal_pullup; } flags; } i2c_master_bus_config_t;
 typedef struct { int dev_addr_length,device_address,scl_speed_hz; } i2c_device_config_t;
 static unsigned bus_live,device_live,reads,bus_creations;
@@ -113,86 +183,108 @@ static int i2c_master_bus_add_device(void *b,const i2c_device_config_t *c,void *
     assert(b&&c->scl_speed_hz>0&&c->scl_speed_hz<=400000);
     int e=step();if(!e){*out=(void*)(uintptr_t)(c->device_address+1);device_live++;}return e;
 }
-static int i2c_master_bus_rm_device(void *d) { assert(d&&device_live);device_live--;return ESP_OK; }
+static int i2c_master_bus_rm_device(void *d) {
+    assert(d&&device_live);if((uintptr_t)d==0x39){assert(!task_live&&!isr_handler);device_close_order=++operation_order;}
+    device_live--;return ESP_OK;
+}
 static int i2c_del_master_bus(void *b) { assert(b&&bus_live&&!device_live);bus_live--;return ESP_OK; }
 static int i2c_master_transmit(void *d,const uint8_t *p,size_t n,int timeout) {
-    if((uintptr_t)d==0x39)assert(n==2&&p[0]==0xA4&&p[1]==0&&timeout==20);
+    if((uintptr_t)d==0x39){assert(n==2&&p[0]==0xA4&&p[1]<=1&&timeout==20);mode_value=p[1];}
     else assert(d&&n&&timeout==1000);return step();
 }
 static int i2c_master_transmit_receive(void *d,const uint8_t *tx,size_t tn,uint8_t *rx,size_t rn,int timeout) {
-    assert(d&&tn==1&&tx[0]==2&&rn==5&&timeout==20);reads++;
+    assert(d&&tn==1&&tx[0]==2&&rn==5&&timeout==20&&task_live);reads++;
     int e=step();clock_us+=read_duration_us;if(!e)memcpy(rx,frame,5);return e;
 }
 static int i2c_master_receive(void *d,uint8_t *rx,size_t n,int timeout) { assert(d&&n&&timeout==1000);return step(); }
 ` + registry, String.raw`
 #define open_touch(w,h) uvm_touch_open(0,16,15,400000,0x38,18,17,w,h,-1,0)
-static void press_at(unsigned px,unsigned py,unsigned expected_x,unsigned expected_y) {
-    uint32_t x=0,y=0;
-    int expected_release=pressed?3:0;
-    frame[0]=0;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==expected_release);
-    frame[0]=1;frame[1]=px>>8;frame[2]=px;frame[3]=py>>8;frame[4]=py;
-    clock_us+=20000;
-    assert(uvm_touch_poll(&x,&y)==1&&x==expected_x&&y==expected_y);
+static void sensor(unsigned count,unsigned event,unsigned px,unsigned py) {
+    frame[0]=count;frame[1]=(event<<6)|(px>>8);frame[2]=px;frame[3]=py>>8;frame[4]=py;
+    clock_us+=20000;acquire_sample();
+}
+static void press_at(unsigned px,unsigned py,unsigned ex,unsigned ey) {
+    uint32_t x=0,y=0;int release=pressed?3:0;
+    sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==release);
+    sensor(1,0,px,py);assert(uvm_touch_poll(&x,&y)==1&&x==ex&&y==ey);
+}
+static void assert_closed(void) {
+    assert(!touch&&!device_live&&!owned_pins&&!task_live&&!binary_live&&!service_refs&&!isr_handler);
+    assert(reset_pin==-1&&interrupt_pin==-1&&!irq_worker&&!worker&&!worker_done);
+    assert(!display_rotation&&!touch_calibration&&!pressed&&!event_count&&!failed);
 }
 int main(void) {
-    for(unsigned failure=1;failure<=7;failure++){
+    for(unsigned failure=1;failure<=12;failure++) {
         steps=0;fail_at=failure;resets=0;
-        assert(uvm_touch_open(0,16,15,400000,0x38,18,17,320,240,270,7)==ESP_FAIL);
-        assert(!device_live&&!owned_pins&&reset_pin==-1&&interrupt_pin==-1);
-        assert(!touch_calibration&&!display_rotation&&!pressed);
-        unsigned old=resets;uvm_touch_close();assert(resets==old);
-        uvm_buses_close();assert(!bus_live&&!device_live);
+        int result=open_touch(240,320);assert(result==ESP_FAIL||result==ESP_ERR_NO_MEM);
+        assert_closed();unsigned old=resets;uvm_touch_close();assert(resets==old);
+        uvm_buses_close();assert(!bus_live);
     }
-    steps=0;fail_at=0;bus_creations=0;assert(open_touch(240,320)==ESP_OK);
-    assert(bus_live==1&&device_live==1&&bus_creations==1);
+    steps=0;fail_at=0;bus_creations=0;
+    assert(open_touch(240,320)==ESP_OK&&mode_value==1&&service_refs==1&&task_live==1);
+    assert(acquisition_wait()==portMAX_DELAY); /* Interrupt-idle never polls I2C. */
+    unsigned before=reads, notified=isr_notifications;
+    isr_handler(isr_argument);assert(reads==before&&isr_notifications==notified+1&&yields);
+    uint32_t x=77,y=88;
+    for(unsigned i=0;i<100;i++)assert(uvm_touch_poll(&x,&y)==0);
+    assert(reads==before&&x==77&&y==88); /* Owner dequeue performs no I2C. */
     uint8_t write=5;
     assert(uvm_i2c_transfer(0,16,15,100000,0x50,&write,1,NULL,0)==0);
     assert(device_live==1&&bus_live==1&&bus_creations==1);
     assert(uvm_i2c_transfer(0,16,14,100000,0x50,&write,1,NULL,0)==ESP_ERR_INVALID_STATE);
-    fail_at=steps+2;
-    assert(uvm_i2c_transfer(0,16,15,100000,0x50,&write,1,NULL,0)==1);
-    assert(device_live==1&&bus_live==1);fail_at=0;
-    uint32_t x=0,y=0;frame[0]=1;frame[2]=42;frame[4]=99;
+    /* A quick tap is fully captured before the busy owner sees either event. */
+    sensor(1,0,42,99);assert(acquisition_wait()==20);
+    sensor(0,0,0,0);assert(acquisition_wait()==portMAX_DELAY);
     assert(uvm_touch_poll(&x,&y)==1&&x==42&&y==99);
-    unsigned count=reads;assert(uvm_touch_poll(&x,&y)==0&&reads==count);
-    clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[2]=52;frame[4]=109;clock_us+=20000;
-    assert(uvm_touch_poll(&x,&y)==2&&x==52&&y==109);
-    clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[0]=0;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==3&&x==52&&y==109);
-    clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[0]=3;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[0]=1;frame[2]=250;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[2]=42;frame[4]=99;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==1);
-    frame[1]=0x40;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==3&&x==42&&y==99);
-    clock_us+=20000;assert(uvm_touch_poll(&x,&y)==0);
-    frame[1]=0;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==1);
-    fail_at=steps+1;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==-1);
-    uvm_touch_close();assert(bus_live==1&&!device_live&&!owned_pins);assert(uvm_touch_poll(&x,&y)==0);
-    fail_at=0;assert(open_touch(320,240)==ESP_OK);assert(bus_creations==1);
-    assert(uvm_touch_poll(&x,&y)==1&&x==99&&y==197);
-    uvm_touch_close();assert(bus_live==1&&!device_live&&!owned_pins);
+    assert(uvm_touch_poll(&x,&y)==3&&x==42&&y==99);assert(uvm_touch_poll(&x,&y)==0);
+    /* Thousands of motion samples coalesce without overwriting down/up. */
+    sensor(1,0,10,20);
+    for(unsigned i=0;i<2000;i++)sensor(1,2,20+i%100,30+i%200);
+    sensor(0,0,0,0);assert(event_count==3&&!failed);
+    assert(uvm_touch_poll(&x,&y)==1&&x==10&&y==20);
+    assert(uvm_touch_poll(&x,&y)==2&&x==119&&y==229);
+    assert(uvm_touch_poll(&x,&y)==3&&x==119&&y==229);
+    /* Consecutive independent short taps retain ordering. */
+    for(unsigned i=0;i<8;i++){sensor(1,0,10+i,50);sensor(0,0,0,0);}
+    for(unsigned i=0;i<8;i++){
+        assert(uvm_touch_poll(&x,&y)==1&&x==10+i);
+        assert(uvm_touch_poll(&x,&y)==3&&x==10+i);
+    }
+    /* Full transition queue cannot silently manufacture a stuck pointer. */
+    for(unsigned i=0;i<8;i++){sensor(1,0,10,50);sensor(0,0,0,0);}
+    sensor(1,0,20,60);assert(failed&&uvm_touch_poll(&x,&y)==-1);
+    assert(acquisition_wait()==portMAX_DELAY);
+    uvm_touch_close();assert_closed();assert(remove_order<worker_stop_order&&worker_stop_order<device_close_order);
+    assert(open_touch(240,320)==ESP_OK);
+    /* Make space by discarding motion, retaining every down/up. */
+    sensor(1,0,10,20);sensor(1,2,11,21);sensor(0,0,0,0);
+    for(unsigned i=0;i<6;i++){sensor(1,0,20+i,30);sensor(0,0,0,0);}
+    sensor(1,0,60,70);assert(event_count==16);sensor(0,0,0,0);
+    assert(event_count==16&&!failed);
+    for(unsigned i=0;i<8;i++){assert(uvm_touch_poll(&x,&y)==1);assert(uvm_touch_poll(&x,&y)==3);}
+    sensor(3,0,20,30);assert(uvm_touch_poll(&x,&y)==0);
+    sensor(1,3,20,30);assert(uvm_touch_poll(&x,&y)==0);
+    sensor(1,0,240,30);assert(uvm_touch_poll(&x,&y)==0);
+    sensor(1,0,42,99);assert(uvm_touch_poll(&x,&y)==1);
+    sensor(1,1,0,0);assert(uvm_touch_poll(&x,&y)==3&&x==42&&y==99);
+    fail_at=steps+1;sensor(1,0,40,60);fail_at=0;assert(failed&&uvm_touch_poll(&x,&y)==-1);
+    uvm_touch_close();assert_closed();uvm_buses_close();assert(!bus_live);
+    /* No interrupt wiring selects mode0 and worker-based20ms fallback. */
     assert(uvm_touch_open(0,16,15,100000,0x38,-1,-1,240,320,-1,0)==ESP_OK);
-    assert(!owned_pins&&device_live==1);uvm_touch_close();
-    uvm_buses_close();assert(!bus_live&&!device_live);
+    assert(mode_value==0&&!isr_handler&&!service_refs&&acquisition_wait()==20);
+    sensor(1,0,50,60);assert(uvm_touch_poll(&x,&y)==1&&x==50&&y==60);
+    sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3);
+    uvm_touch_close();uvm_buses_close();assert_closed();
     assert(open_touch(241,320)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,16,15,400001,0x38,-1,-1,240,320,0,0)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,16,15,400000,0x39,-1,-1,240,320,0,0)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,16,15,400000,0x38,16,17,240,320,0,0)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,90,0)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,45,0)==ESP_ERR_INVALID_ARG);
-    unsigned old_steps=steps;
     assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,8)==ESP_ERR_INVALID_ARG);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,UINT32_MAX)==ESP_ERR_INVALID_ARG);
-    assert(steps==old_steps&&!touch_calibration&&!display_rotation);
-    assert(!bus_live&&!device_live&&!owned_pins);
-    void *other=NULL;assert(uvm_i2c_device_open(0,16,15,100000,0x50,&other)==ESP_OK);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
-    assert(bus_live==1&&device_live==2);uvm_touch_close();
-    assert(bus_live==1&&device_live==1);i2c_master_bus_rm_device(other);
-    uvm_buses_close();assert(!bus_live&&!device_live);
+    assert_closed();
+    /* All calibrations and rotations still map literal asymmetric coordinates. */
     const unsigned rotations[4]={0,90,180,270};
-    /* Literal asymmetric coordinates catch incorrect swap/mirror ordering. */
     const unsigned expected[4][4][2]={
         {{42,99},{99,197},{197,220},{220,42}},
         {{197,99},{99,42},{42,220},{220,197}},
@@ -212,84 +304,55 @@ int main(void) {
         press_at(flags&4?99:42,flags&4?42:99,expected[flags&3][i][0],expected[flags&3][i][1]);
         for(unsigned j=0;j<4;j++) {
             unsigned mapped=j^(flags&3);
-            press_at(corners[j][flags&4?1:0],corners[j][flags&4?0:1],
-                rotated_corners[i][mapped][0],rotated_corners[i][mapped][1]);
+            press_at(corners[j][flags&4?1:0],corners[j][flags&4?0:1],rotated_corners[i][mapped][0],rotated_corners[i][mapped][1]);
         }
         unsigned raw_w=flags&4?320:240,raw_h=flags&4?240:320;
-        frame[1]=raw_w>>8;frame[2]=raw_w;frame[3]=0;frame[4]=0;clock_us+=20000;
-        assert(uvm_touch_poll(&x,&y)==0);
-        frame[1]=0;frame[2]=0;frame[3]=raw_h>>8;frame[4]=raw_h;clock_us+=20000;
-        assert(uvm_touch_poll(&x,&y)==0);
-        x=1234;y=5678;
-        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,raw_w,0,&x,&y));
-        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,0,raw_h,&x,&y));
-        assert(!uvm_touch_orientation_point(rotations[i],flags,240,320,UINT32_MAX,UINT32_MAX,&x,&y));
-        assert(x==1234&&y==5678);
-        /* A rejected sample must preserve the last valid release coordinates. */
-        frame[0]=0;clock_us+=20000;
-        assert(uvm_touch_poll(&x,&y)==3);
+        sensor(1,0,raw_w,0);assert(uvm_touch_poll(&x,&y)==0);
+        sensor(1,0,0,raw_h);assert(uvm_touch_poll(&x,&y)==0);
+        sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3);
         assert(x==rotated_corners[i][3^(flags&3)][0]&&y==rotated_corners[i][3^(flags&3)][1]);
-        uvm_touch_close();uvm_buses_close();
-        assert(!touch_calibration&&!display_rotation&&!pressed&&!next_poll);
+        uvm_touch_close();uvm_buses_close();assert_closed();
     }
-    x=1234;y=5678;
-    assert(!uvm_touch_orientation_point(0,8,240,320,0,0,&x,&y));
-    assert(!uvm_touch_orientation_point(0,UINT32_MAX,240,320,0,0,&x,&y));
-    assert(!uvm_touch_orientation_point(45,0,240,320,0,0,&x,&y));
-    assert(!uvm_touch_orientation_point(0,0,0,320,0,0,&x,&y));
-    assert(!uvm_touch_orientation_point(0,4,240,0,0,0,&x,&y));
-    assert(!uvm_touch_orientation_point(0,0,240,320,0,0,NULL,&y));
-    assert(!uvm_touch_orientation_point(0,0,240,320,0,0,&x,NULL));
-    assert(x==1234&&y==5678);
-    /* Regression from the physical Hosyond report: a row at logical Y=150
-       must not activate at its mirrored Y=89. LCD mirrorX is not a sensor
-       calibration. Check both horizontal halves independently. */
     assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,320,240,90,0)==ESP_OK);
-    press_at(89,84,84,150);
-    press_at(89,236,236,150);
-    press_at(150,84,84,89);
-    press_at(150,236,236,89);
-    /* Drag in landscape follows the same corrected sensor frame. */
-    frame[1]=0;frame[2]=89;frame[3]=0;frame[4]=120;clock_us+=20000;
-    assert(uvm_touch_poll(&x,&y)==2&&x==120&&y==150);
-    frame[4]=200;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==2&&x==200&&y==150);
-    frame[0]=0;clock_us+=20000;assert(uvm_touch_poll(&x,&y)==3&&x==200&&y==150);
-    uvm_touch_close();uvm_buses_close();assert(!bus_live&&!device_live&&!owned_pins);
+    press_at(89,84,84,150);press_at(89,236,236,150);
+    press_at(150,84,84,89);press_at(150,236,236,89);
+    sensor(1,2,89,120);assert(uvm_touch_poll(&x,&y)==2&&x==120&&y==150);
+    sensor(1,2,89,200);assert(uvm_touch_poll(&x,&y)==2&&x==200&&y==150);
+    sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3&&x==200&&y==150);
+    uvm_touch_close();uvm_buses_close();assert_closed();
 #ifdef UVM_PROFILE
-    /* Count only actual sensor reads; reset must leave contact and throttle state alone. */
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
-    uvm_touch_profile_t stats;
-    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.max_gap_us);
-    read_duration_us=125;frame[0]=1;frame[1]=0;frame[2]=42;frame[3]=0;frame[4]=99;
-    assert(uvm_touch_poll(&x,&y)==1);
-    unsigned sampled=reads;assert(uvm_touch_poll(&x,&y)==0&&reads==sampled);
-    clock_us+=20000;frame[2]=43;assert(uvm_touch_poll(&x,&y)==2);
-    clock_us+=75000;assert(uvm_touch_poll(&x,&y)==0);
-    clock_us+=20000;frame[0]=0;assert(uvm_touch_poll(&x,&y)==3);
-    clock_us+=20000;fail_at=steps+1;assert(uvm_touch_poll(&x,&y)==-1);fail_at=0;
+    assert(uvm_touch_worker_stack_free()==0);
+    assert(open_touch(240,320)==ESP_OK);uvm_touch_profile_t stats;
+    assert(uvm_touch_worker_stack_free()==2345);
+    uvm_touch_profile_read(&stats);assert(!stats.samples);
+    read_duration_us=125;
+    sensor(0,0,0,0);clock_us+=10000000; /* Intentional interrupt-idle is excluded. */
+    sensor(1,0,42,99);assert(uvm_touch_poll(&x,&y)==1);
+    clock_us+=55000;sensor(1,2,43,99);assert(uvm_touch_poll(&x,&y)==2);
+    sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3);
     uvm_touch_profile_read(&stats);
-    assert(stats.samples==5&&stats.down==1&&stats.move==1&&stats.up==1&&stats.errors==1);
+    assert(stats.samples==4&&stats.down==1&&stats.move==1&&stats.up==1&&!stats.errors);
     assert(stats.max_gap_us==75125&&stats.max_read_us==125);
-    /* Failures remain inspectable after the device is closed. */
+    sensor(1,0,42,99);unsigned sampled=reads;uvm_touch_profile_reset();
+    assert(uvm_touch_worker_stack_free()==2345);
+    assert(pressed&&event_count==1&&acquisition_wait()==20);
+    assert(uvm_touch_poll(&x,&y)==1&&reads==sampled);
+    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.down&&!stats.max_gap_us);
+    sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3);
+    uvm_touch_profile_read(&stats);assert(stats.samples==1&&stats.up==1&&!stats.max_gap_us);
+    fail_at=steps+1;sensor(0,0,0,0);fail_at=0;assert(uvm_touch_poll(&x,&y)==-1);
     uvm_touch_close();uvm_touch_profile_read(&stats);assert(stats.errors==1);
-    assert(uvm_touch_open(0,16,15,400000,0x38,-1,-1,240,320,0,0)==ESP_OK);
-    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.errors);
-    frame[0]=1;assert(uvm_touch_poll(&x,&y)==1);
-    int64_t due=next_poll;sampled=reads;uvm_touch_profile_reset();
-    assert(pressed&&next_poll==due);
-    assert(uvm_touch_poll(&x,&y)==0&&reads==sampled);
-    uvm_touch_profile_read(&stats);assert(!stats.samples&&!stats.down&&!stats.move&&!stats.up&&!stats.errors&&!stats.max_gap_us&&!stats.max_read_us);
-    frame[0]=0;clock_us+=30000;assert(uvm_touch_poll(&x,&y)==3);
-    uvm_touch_profile_read(&stats);assert(stats.samples==1&&stats.up==1&&!stats.max_gap_us&&stats.max_read_us==125);
-    uvm_touch_close();uvm_buses_close();
+    assert(uvm_touch_worker_stack_free()==0);
+    uvm_buses_close();assert_closed();
 #endif
     return 0;
 }
 `, source => source, expanded => {
-		assert.equal(expanded.includes('uvm_touch_profile_t'), profile, 'touch counter storage must be compiled out by default');
-		assert.equal(expanded.includes('uvm_touch_profile_read'), profile, 'touch counter APIs must be compiled out by default');
-		assert.equal(expanded.includes('last_read_started'), profile, 'extra timing state must be compiled out by default');
-	});
+        assert.equal(expanded.includes('uvm_touch_profile_t'), profile, 'touch counter storage must be compiled out by default');
+        assert.equal(expanded.includes('uvm_touch_profile_read'), profile, 'touch counter APIs must be compiled out by default');
+        assert.equal(expanded.includes('last_read_started'), profile, 'extra timing state must be compiled out by default');
+        assert.equal(expanded.includes('uvm_touch_worker_stack_free'), profile, 'stack scanning API must be compiled out by default');
+    });
 });
 
 test('backlight lazily shares PWM ownership, preserves exact endpoints and releases failed setup', options, () => {

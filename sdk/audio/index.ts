@@ -5,19 +5,22 @@ export type { AudioOptions, AudioDevice } from './types';
 function volume(percent: number): void {
 	if ((!Number.isFinite(percent) || percent % 1 !== 0) || percent < 0 || percent > 100) throw new Error('Audio volume must be within 0..100');
 }
-function chunk(bytes: number, timeoutMs: number): void {
-	if ((!Number.isFinite(bytes) || bytes % 1 !== 0) || bytes < 2 || bytes > 4096 || bytes % 2 !== 0) throw new Error('PCM chunks require an even byte count within 2..4096');
+function timeout(timeoutMs: number): void {
 	if ((!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Audio timeout must be within 1..60000 ms');
 }
+function chunk(bytes: number, timeoutMs: number): void {
+	if ((!Number.isFinite(bytes) || bytes % 1 !== 0) || bytes < 2 || bytes > 4096 || bytes % 2 !== 0) throw new Error('PCM chunks require an even byte count within 2..4096');
+	timeout(timeoutMs);
+}
 // Materialize methods only for reachable open() calls, avoiding eager linkage.
-let construct: ((handle: NativeAudioHandle, rate: number) => AudioDevice) | undefined;
-function constructor(): (handle: NativeAudioHandle, rate: number) => AudioDevice {
+let construct: ((handle: NativeAudioHandle, rate: number, simulated: boolean) => AudioDevice) | undefined;
+function constructor(): (handle: NativeAudioHandle, rate: number, simulated: boolean) => AudioDevice {
 	class Device implements AudioDevice {
 		readonly channels = 1;
 		private closed = false;
 		private closing = false;
 		private busy = false;
-		constructor(private handle: NativeAudioHandle, readonly sampleRate: number) {}
+		constructor(private handle: NativeAudioHandle, readonly sampleRate: number, readonly simulated: boolean) {}
 		private begin(): void {
 			if (this.closed || this.closing) throw new Error('Audio device is closed or closing');
 			if (this.busy) throw new Error('Await the previous audio operation');
@@ -34,6 +37,11 @@ function constructor(): (handle: NativeAudioHandle, rate: number) => AudioDevice
 			try { return await native.audioWrite(this.handle, pcm, timeoutMs); }
 			finally { this.busy = false; }
 		}
+		async drain(timeoutMs = 1000): Promise<void> {
+			timeout(timeoutMs); this.begin();
+			try { await native.audioDrain(this.handle, timeoutMs); }
+			finally { this.busy = false; }
+		}
 		async setVolume(percent: number): Promise<void> {
 			volume(percent); this.begin();
 			try { await native.audioVolume(this.handle, percent); }
@@ -47,7 +55,7 @@ function constructor(): (handle: NativeAudioHandle, rate: number) => AudioDevice
 			finally { this.closing = false; }
 		}
 	}
-	return (handle: NativeAudioHandle, rate: number) => new Device(handle, rate);
+	return (handle: NativeAudioHandle, rate: number, simulated: boolean) => new Device(handle, rate, simulated);
 }
 /** Open the build-selected board codec. One device owns its I2S controller. */
 export async function open(options: AudioOptions = {}): Promise<AudioDevice> {
@@ -56,5 +64,5 @@ export async function open(options: AudioOptions = {}): Promise<AudioDevice> {
 	if (channels !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
 	volume(percent);
 	if (construct === undefined) construct = constructor();
-	return construct(await native.audioOpen(rate, channels, percent), rate);
+	return construct(await native.audioOpen(rate, channels, percent), rate, native.isSimulated());
 }

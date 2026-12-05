@@ -213,6 +213,60 @@ static void set_input(widget_slot *slot,const uvm_lvgl_widget *v) {
     }
 #endif
 }
+/* Canvas (kind 17): execute the bounded, pre-validated drawing command list
+ * natively during this object's main draw phase. Rows are 8 int32 values:
+ * [op, a, b, c, d, e, color, width]; op 0 skip, 1 line, 2 rect, 3 arc. */
+static void canvas_draw(lv_event_t *event) {
+    widget_slot *slot=lv_event_get_user_data(event);
+#if UVM_LVGL_USE_CANVAS2D
+    if(slot->canvas) {
+        lv_layer_t *layer=lv_event_get_layer(event);lv_area_t area;lv_obj_get_coords(slot->obj,&area);
+        lv_draw_image_dsc_t d;lv_draw_image_dsc_init(&d);d.src=&slot->canvas->image;
+        d.scale_x=(uint32_t)lv_area_get_width(&area)*256/slot->canvas->width;
+        d.scale_y=(uint32_t)lv_area_get_height(&area)*256/slot->canvas->height;
+        d.pivot.x=d.pivot.y=0;lv_draw_image(layer,&d,&area);return;
+    }
+#endif
+    if(!slot->commands || !slot->point_count) return;
+    lv_layer_t *layer=lv_event_get_layer(event);
+    lv_area_t area; lv_obj_get_coords(slot->obj,&area);
+    for(uint32_t i=0;i+8<=slot->point_count;i+=8) {
+        const int32_t *c=slot->commands+i;
+        lv_color_t color=lv_color_hex((uint32_t)c[6]&0xffffff);
+        int32_t width=c[7]>0?c[7]:1;
+        switch(c[0]) {
+            case 1: {
+                lv_draw_line_dsc_t line; lv_draw_line_dsc_init(&line);
+                line.color=color; line.width=width; line.opa=LV_OPA_COVER;
+                line.round_start=1; line.round_end=1;
+                line.p1.x=(lv_value_precise_t)(area.x1+c[1]); line.p1.y=(lv_value_precise_t)(area.y1+c[2]);
+                line.p2.x=(lv_value_precise_t)(area.x1+c[3]); line.p2.y=(lv_value_precise_t)(area.y1+c[4]);
+                lv_draw_line(layer,&line);
+                break;
+            }
+            case 2: {
+                if(c[3]<=0 || c[4]<=0) break;
+                lv_draw_rect_dsc_t rect; lv_draw_rect_dsc_init(&rect);
+                rect.bg_color=color; rect.bg_opa=LV_OPA_COVER; rect.border_width=0;
+                rect.radius=c[5]>0?c[5]:0;
+                lv_area_t box={area.x1+c[1],area.y1+c[2],area.x1+c[1]+c[3]-1,area.y1+c[2]+c[4]-1};
+                lv_draw_rect(layer,&rect,&box);
+                break;
+            }
+            case 3: {
+                if(c[3]<=0) break;
+                lv_draw_arc_dsc_t arc; lv_draw_arc_dsc_init(&arc);
+                arc.color=color; arc.width=width; arc.opa=LV_OPA_COVER;
+                arc.center.x=area.x1+c[1]; arc.center.y=area.y1+c[2];
+                arc.radius=(uint16_t)c[3];
+                arc.start_angle=(lv_value_precise_t)c[4]; arc.end_angle=(lv_value_precise_t)c[5];
+                lv_draw_arc(layer,&arc);
+                break;
+            }
+            default: break;
+        }
+    }
+}
 static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const uvm_lvgl_widget *v) {
     const uvm_lvgl_control *c=v->control;
     if(!c) return 0;
@@ -244,6 +298,18 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             case 15: slot->obj=lv_tabview_create(parent); break;
             case 16: slot->obj=lv_tabview_add_tab(parent,c->label?c->label:""); break;
 #endif
+            case 18:
+                slot->obj=lv_image_create(parent);
+                if(slot->obj) { lv_obj_remove_style_all(slot->obj);lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);lv_image_set_antialias(slot->obj,0);lv_image_set_inner_align(slot->obj,LV_IMAGE_ALIGN_STRETCH); }
+                break;
+            case 17:
+                slot->obj=lv_obj_create(parent);
+                if(slot->obj) {
+                    lv_obj_remove_style_all(slot->obj);
+                    lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+                    lv_obj_add_event_cb(slot->obj,canvas_draw,LV_EVENT_DRAW_MAIN,slot);
+                }
+                break;
         }
         if(!slot->obj) { ctx->updating--; return 0; }
 #if LV_USE_TABVIEW
@@ -384,6 +450,30 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
                 lv_tabview_set_active(obj,(uint32_t)c->selected,LV_ANIM_OFF);
             break;
 #endif
+        case 17: {
+            if(c->variant==2) {
+#if UVM_LVGL_USE_CANVAS2D
+                if(!slot->canvas)slot->canvas=c2_create(c->minimum>0?(uint32_t)c->minimum:(uint32_t)v->width,c->maximum>0?(uint32_t)c->maximum:(uint32_t)v->height);
+                if(!slot->canvas){ctx->updating--;return 0;}
+                break;
+#else
+                ctx->updating--;return 0;
+#endif
+            }
+            size_t count=(size_t)c->series_count*c->point_count;
+            if(count>512){ctx->updating--;return 0;}
+            if(slot->point_count!=(uint32_t)count ||
+               (count && memcmp(slot->commands,c->points,count*sizeof(int32_t)))) {
+                int32_t *copy=count?malloc(count*sizeof(int32_t)):NULL;
+                if(count && !copy){ctx->updating--;return 0;}
+                if(count) memcpy(copy,c->points,count*sizeof(int32_t));
+                free(slot->commands);
+                slot->commands=copy;
+                slot->point_count=(uint32_t)count;
+                lv_obj_invalidate(obj);
+            }
+            break;
+        }
         default: break;
     }
     ctx->updating--;

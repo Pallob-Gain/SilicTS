@@ -10,6 +10,7 @@ pub struct Renderer {
     surface: Option<cairo::ImageSurface>,
     pub zoom: Zoom,
     device_scale: f64,
+    last_viewport: Option<[f64; 2]>,
 }
 
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl Renderer {
             surface: None,
             zoom: Zoom::Native,
             device_scale: 1.0,
+            last_viewport: None,
         })
     }
     pub fn set_device_scale(&mut self, scale: f64) {
@@ -145,6 +147,33 @@ impl Renderer {
         self.scene.clear();
         self.surface = None;
     }
+    /// Apply incremental Canvas commands even when GTK has no paint callback
+    /// (for example a minimized window). No framebuffer flush or application
+    /// callback occurs here; keep the last bezel/zoom mapping for input.
+    pub fn apply_staged_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if !self.scene.has_pending_canvas() {
+            return Ok(());
+        }
+        let viewport = self
+            .last_viewport
+            .unwrap_or([f64::from(width), f64::from(height)]);
+        let layout = self.zoom.layout(viewport, width, height, self.device_scale);
+        self.scene.update_viewport_transformed(
+            viewport,
+            width,
+            height,
+            enabled,
+            Rect::from_min_size(Point::ZERO, Point::new(viewport[0], viewport[1])),
+            layout.panel.min,
+            layout.scale,
+        )
+    }
+
     pub fn paint(
         &mut self,
         context: &cairo::Context,
@@ -155,6 +184,9 @@ impl Renderer {
         brightness: f64,
         load: impl FnMut(usize) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
+        if viewport.iter().all(|n| n.is_finite() && *n > 0.0) {
+            self.last_viewport = Some(viewport);
+        }
         if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
             return Err("Invalid logical display dimensions".into());
         }

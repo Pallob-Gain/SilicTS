@@ -272,13 +272,50 @@ I2C transfers; touch owns its device and optional reset/interrupt pins, while th
 bus owns SDA/SCL and the controller. Touch setup cannot silently borrow an unrelated
 GPIO or change another peripheral's configuration.
 
+### Native interrupt-driven touch
+
 The physical FT6336G adapter supports 240×320 portrait or 320×240 landscape
-display geometry. It polls on the runtime owner task and tracks the first contact.
-Buttons activate once per press; movement drives Slider controls. Multi-touch
-and application gesture APIs are not implemented. Setup failure releases resources; read failures follow the platform
-failure/cleanup path. Reset and disposal release the touch driver independently
-of the display's panel and backlight cleanup. Physical alignment and electrical
-behavior still require testing on the chosen board.
+and tracks the first contact. When an interrupt pin is supplied, it selects
+triggered reporting (`G_MODE`/`0xA4 = 1`) and a falling-edge GPIO interrupt. The
+ISR only notifies a native acquisition task; it never performs I2C, allocates,
+or invokes LVGL/TypeScript. The task reads and transforms sensor coordinates
+independently of application callbacks and drawing on the runtime owner.
+
+Interrupt-idle operation sleeps without periodic I2C reads. One initialization
+read catches a contact already present when interrupts are enabled. During an
+active contact, a 20 ms safety check catches release/movement if a report IRQ
+is missed or coalesced. If the board has **no interrupt pin**, the same worker
+uses a 20 ms polling fallback. This fallback is explicit in the wiring and is
+not the default for the ES3C28P's GPIO17 interrupt connection.
+
+The driver uses one priority-4 native task with a 4 KiB stack and a fixed
+16-event queue (192 bytes), plus its task/semaphore bookkeeping. Consecutive
+movement samples coalesce; observed down/up transitions remain ordered, so a
+short tap captured while the owner is busy survives until delivery. The owner
+consumes at most 16 queued phases per turn without any I2C or blocking wait.
+This is an internal hardware service, not an application `Thread` or a change
+to async execution. It is selected only when the FT6336G driver is used.
+
+No bounded queue can preserve unlimited input while application execution is
+blocked. If the queue cannot retain a down/up transition, or an I2C read fails,
+the existing input failure path disposes the renderer instead of leaving a
+stuck pointer or inventing a click. Reset is required after that fault. Reset,
+disposal and partial initialization failures detach the ISR, acknowledge worker
+shutdown, and then release the I2C device and pins. Touch and GPIO callbacks
+share reference-counted ownership of the GPIO ISR service; releasing one cannot
+uninstall the service while the other still uses it.
+
+Multi-touch and application gesture APIs are not implemented. Native capture
+reduces dependence on owner-loop timing, but visual response and callbacks
+still wait for that owner. Physical alignment, report delivery and perceived
+latency must be checked on the chosen board; console-injected clicks bypass
+the sensor. See [touch diagnostics](debugging-and-profiling.md#physical-touch-sampling).
+
+The acquisition policy follows the FocalTech [FT6336G datasheet](https://www.lcdwiki.com/res/MSP2833_MSP2834/D-FT6336G-DataSheet-V1.0.pdf)
+data-ready interface, ST's [FT6X06 interrupt-mode setup](https://github.com/STMicroelectronics/stm32-ft6x06/blob/main/ft6x06.c),
+and Espressif's [FT6336U falling-edge configuration](https://github.com/espressif/esp-iot-solution/blob/master/components/display/lcd_touch/esp_lcd_touch_ft6336u/esp_lcd_touch_ft6336u.c).
+The active-contact release check is a SilicTS robustness measure, not a claim
+that the controller guarantees every physical transition is buffered internally.
 
 ## Brightness slider
 

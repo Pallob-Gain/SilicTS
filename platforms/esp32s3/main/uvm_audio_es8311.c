@@ -18,7 +18,7 @@ struct uvm_audio_device {
     i2s_chan_handle_t tx, rx;
     uvm_audio_config config;
     esp_err_t control_error;
-    bool tx_enabled, rx_enabled, amplifier_owned, codec_enabled, closing;
+    bool tx_enabled, rx_initialized, rx_enabled, amplifier_owned, codec_enabled, closing;
     uint32_t rate;
 };
 static bool control_open(const audio_codec_ctrl_if_t *ctrl) {
@@ -83,9 +83,35 @@ static esp_err_t audio_close(uvm_audio_device **owner) {
     if(d->amplifier_owned)gpio_reset_pin((gpio_num_t)d->config.amplifier_pin);
     free(d);*owner=NULL;return ESP_OK;
 }
+static i2s_std_config_t audio_bus_config(const uvm_audio_device *d) {
+    const uvm_audio_config *config=&d->config;
+    i2s_std_config_t bus={
+        .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(d->rate),
+        .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO),
+        .gpio_cfg={.mclk=config->mclk,.bclk=config->bclk,.ws=config->ws,.dout=config->data_out,.din=config->data_in},
+    };
+    bus.clk_cfg.mclk_multiple=I2S_MCLK_MULTIPLE_256;
+    bus.slot_cfg.slot_mask=I2S_STD_SLOT_LEFT;
+    return bus;
+}
+static esp_err_t audio_start_capture(uvm_audio_device *d) {
+    if(!d->rx || d->closing)return ESP_ERR_INVALID_STATE;
+    if(!d->rx_initialized){
+        i2s_std_config_t bus=audio_bus_config(d);
+        esp_err_t error=i2s_channel_init_std_mode(d->rx,&bus);
+        if(error!=ESP_OK)return error;
+        d->rx_initialized=true;
+    }
+    if(!d->rx_enabled){
+        esp_err_t error=i2s_channel_enable(d->rx);
+        if(error!=ESP_OK)return error;
+        d->rx_enabled=true;
+    }
+    return ESP_OK;
+}
 static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_t channels,uint32_t volume,uvm_audio_device **owner) {
     if(!config || !owner || *owner || config->mclk<0 || (config->data_out<0 && config->data_in<0) || channels!=1 || volume>100 ||
-       (rate!=8000 && rate!=16000 && rate!=32000 && rate!=44100 && rate!=48000))return ESP_ERR_INVALID_ARG;
+       (rate!=8000 && rate!=11025 && rate!=12000 && rate!=16000 && rate!=22050 && rate!=24000 && rate!=32000 && rate!=44100 && rate!=48000))return ESP_ERR_INVALID_ARG;
     uvm_audio_device *d=calloc(1,sizeof(*d));if(!d)return ESP_ERR_NO_MEM;
     *owner=d;d->config=*config;d->rate=rate;
     esp_err_t error=ESP_OK;
@@ -101,19 +127,21 @@ static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_
     if(error!=ESP_OK)goto failed;
     d->control=(audio_codec_ctrl_if_t){.is_open=control_open,.read_reg=control_read,.write_reg=control_write};
     i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(config->port,I2S_ROLE_MASTER);
-    channel.dma_desc_num=4;channel.dma_frame_num=256;channel.auto_clear=true;
+    /* Roughly 256 ms of buffered mono 16-bit PCM at 16 kHz (8192 bytes per
+     * direction). The runtime owner thread shares rendering, touch polling and
+     * PCM submission; this depth absorbs a full SPI display flush between
+     * chunk submissions. Each 2048-byte descriptor divides the 4096-byte PCM
+     * chunk limit exactly, avoiding partial DMA descriptors at chunk boundaries. */
+    channel.dma_desc_num=4;channel.dma_frame_num=1024;channel.auto_clear=true;
     error=i2s_new_channel(&channel,config->data_out>=0?&d->tx:NULL,config->data_in>=0?&d->rx:NULL);if(error!=ESP_OK)goto failed;
-    i2s_std_config_t bus={
-        .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(rate),
-        .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO),
-        .gpio_cfg={.mclk=config->mclk,.bclk=config->bclk,.ws=config->ws,.dout=config->data_out,.din=config->data_in},
-    };
-    bus.clk_cfg.mclk_multiple=I2S_MCLK_MULTIPLE_256;
-    bus.slot_cfg.slot_mask=I2S_STD_SLOT_LEFT;
+    i2s_std_config_t bus=audio_bus_config(d);
     if(d->tx){error=i2s_channel_init_std_mode(d->tx,&bus);if(error!=ESP_OK)goto failed;}
-    if(d->rx){error=i2s_channel_init_std_mode(d->rx,&bus);if(error!=ESP_OK)goto failed;}
     if(d->tx){error=i2s_channel_enable(d->tx);if(error!=ESP_OK)goto failed;d->tx_enabled=true;}
-    if(d->rx){error=i2s_channel_enable(d->rx);if(error!=ESP_OK)goto failed;d->rx_enabled=true;}
+    /* Reserve the paired RX channel now, but allocate its 8192-byte DMA ring
+     * only when capture is requested. Speaker-only PCM on a duplex board must
+     * not consume microphone DMA memory. RX uses the already-running TX clock;
+     * initialization does not stop/reconfigure the TX DMA channel. */
+    if(d->rx && !d->tx){error=audio_start_capture(d);if(error!=ESP_OK)goto failed;}
     es8311_codec_cfg_t codec={.ctrl_if=&d->control,.codec_mode=(d->tx?ESP_CODEC_DEV_WORK_MODE_DAC:0)|(d->rx?ESP_CODEC_DEV_WORK_MODE_ADC:0),
         .pa_pin=-1,.master_mode=false,.use_mclk=true,.digital_mic=false,.no_dac_ref=true,.mclk_div=256,
         .hw_gain={.pa_voltage=5.0f,.codec_dac_voltage=3.3f}};
@@ -138,7 +166,9 @@ failed:
 static esp_err_t audio_read(uvm_audio_device *d,void *bytes,size_t length,size_t *actual,uint32_t timeout) {
     if(!d || !bytes || !actual || length>4096 || (length&1))return ESP_ERR_INVALID_ARG;
     if(d->config.data_in<0)return ESP_ERR_NOT_SUPPORTED;
-    if(!d->rx_enabled || d->closing)return ESP_ERR_INVALID_STATE;
+    *actual=0;
+    esp_err_t error=audio_start_capture(d);
+    if(error!=ESP_OK)return error;
     return i2s_channel_read(d->rx,bytes,length,actual,timeout);
 }
 static esp_err_t audio_write(uvm_audio_device *d,const void *bytes,size_t length,size_t *actual,uint32_t timeout) {
@@ -147,7 +177,16 @@ static esp_err_t audio_write(uvm_audio_device *d,const void *bytes,size_t length
     if(!d->tx_enabled || d->closing)return ESP_ERR_INVALID_STATE;
     return i2s_channel_write(d->tx,bytes,length,actual,timeout);
 }
+static esp_err_t audio_playback_capacity(uvm_audio_device *d,size_t *bytes) {
+    if(!d || !bytes)return ESP_ERR_INVALID_ARG;
+    if(d->config.data_out<0)return ESP_ERR_NOT_SUPPORTED;
+    if(!d->tx_enabled || d->closing)return ESP_ERR_INVALID_STATE;
+    i2s_chan_info_t info;
+    esp_err_t error=i2s_channel_get_info(d->tx,&info);
+    if(error==ESP_OK)*bytes=info.total_dma_buf_size;
+    return error;
+}
 const uvm_audio_driver *uvm_audio_es8311_driver(void) {
-    static const uvm_audio_driver driver={audio_open,audio_read,audio_write,audio_volume,audio_close};
+    static const uvm_audio_driver driver={audio_open,audio_read,audio_write,audio_volume,audio_close,audio_playback_capacity};
     return &driver;
 }

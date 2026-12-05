@@ -1,7 +1,5 @@
 // SilicTS bounded outbound HTTP/1.x framing. Project license not selected.
 import { timer } from '../system/index';
-import { tryParse } from '../json/index';
-import type { JsonValue } from '../json/index';
 import { headerName } from './encoding';
 
 export interface Headers { [name: string]: string }
@@ -106,6 +104,7 @@ class Reader {
 	private bytes = Buffer.alloc(0);
 	private offset = 0;
 	constructor(private socket: Transport, private deadline: number) {}
+	setDeadline(deadline: number): void { this.deadline = deadline; }
 	private async fill(): Promise<boolean> {
 		remaining(this.deadline);
 		if (this.offset < this.bytes.length) return true;
@@ -210,10 +209,10 @@ function chunkLength(line: string): number {
 	return length;
 }
 
-export class ClientResponse {
+export class ClientStreamResponse {
 	private done = false;
 	private closed = false;
-	private busy = false;
+	protected busy = false;
 	private chunkLeft = 0;
 	private chunkEnd = false;
 	private total = 0;
@@ -228,6 +227,20 @@ export class ClientResponse {
 		try { return await this.readBody(maxBytes); }
 		catch (error) { try { await this.close(); } catch (_) {} throw error; }
 		finally { this.busy = false; }
+	}
+	/** Live media: a fresh deadline for this body read only (including chunk framing).
+	 * Ordinary read/text retain the original total request deadline. */
+	async readStream(maxBytes = 4096, timeoutMs = 10000): Promise<Buffer> {
+		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 1 || maxBytes > 4096) throw new Error('HTTP read size must be 1..4096');
+		if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 1 || timeoutMs > 60000) throw new Error('HTTP streaming timeout must be 1..60000 ms');
+		if (this.busy) throw new Error('Await the previous HTTP response read');
+		this.busy = true;
+		const original = this.deadline;
+		this.deadline = timer.getMicroseconds() + timeoutMs * 1000;
+		this.reader.setDeadline(this.deadline);
+		try { return await this.readBody(maxBytes); }
+		catch (error) { try { await this.close(); } catch (_) {} throw error; }
+		finally { this.deadline = original; this.reader.setDeadline(original); this.busy = false; }
 	}
 	private async finish(): Promise<Buffer> {
 		this.done = true; await this.close(); return Buffer.alloc(0);
@@ -258,7 +271,7 @@ export class ClientResponse {
 		if (this.mode === 'length') this.left -= length;
 		if (this.mode === 'chunked') { this.chunkLeft -= length; if (this.chunkLeft === 0) this.chunkEnd = true; }
 	}
-	private async readBody(maxBytes: number): Promise<Buffer> {
+	protected async readBody(maxBytes: number): Promise<Buffer> {
 		if (this.done) return Buffer.alloc(0);
 		if (this.closed) throw new Error('HTTP response is closed');
 		remaining(this.deadline);
@@ -276,30 +289,6 @@ export class ClientResponse {
 		this.consume(bytes.length);
 		remaining(this.deadline);
 		return bytes;
-	}
-	/** Collect at most 16 KiB of UTF-8 body data; streaming callers should use read. */
-	async text(maxBytes = 16384): Promise<string> {
-		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 0 || maxBytes > 16384) throw new Error('HTTP text limit must be 0..16384 bytes');
-		if (this.busy) throw new Error('Await the previous HTTP response read');
-		this.busy = true;
-		try {
-			const output = Buffer.alloc(maxBytes); let length = 0;
-			while (true) {
-				const chunk = await this.readBody(Math.min(4096, maxBytes - length + 1));
-				if (chunk.length === 0) break;
-				if (length + chunk.length > maxBytes) throw new Error('HTTP body exceeds text limit');
-				chunk.copy(output, length); length += chunk.length;
-			}
-			const bytes = output.subarray(0, length), text = bytes.toString();
-			if (!Buffer.from(text).equals(bytes)) throw new Error('HTTP body is not UTF-8');
-			return text;
-		} catch (error) { try { await this.close(); } catch (_) {} throw error; }
-		finally { this.busy = false; }
-	}
-	async json(): Promise<JsonValue> {
-		const result = tryParse(await this.text());
-		if (!result.ok) throw new Error('Invalid HTTP JSON: ' + result.error);
-		return result.value;
 	}
 	async close(): Promise<void> {
 		if (!this.closed) { this.closed = true; await this.socket.close(); }
@@ -340,19 +329,20 @@ function framing(head: ResponseHead, method: string): { mode: string; length: nu
 	const mode = method === 'HEAD' || status === 204 || status === 304 ? 'none' : transfer !== undefined ? 'chunked' : contentLength !== undefined ? 'length' : 'eof';
 	return { mode, length };
 }
-async function response(socket: Transport, request: PreparedRequest): Promise<ClientResponse> {
+interface OpenResponse { socket: Transport; head: ResponseHead; body: {mode: string; length: number}; reader: Reader }
+async function response(socket: Transport, request: PreparedRequest): Promise<OpenResponse> {
 	const reader = new Reader(socket, request.deadline);
 	for (let interim = 0; interim <= 4; interim++) {
 		const head = await readHead(reader), body = framing(head, request.method);
 		remaining(request.deadline);
 		if (body.mode === 'interim') continue;
-		return new ClientResponse(head.status, head.statusText, head.headers, socket, reader, request.deadline, body.mode, body.length);
+		return { socket, head, body, reader };
 	}
 	throw new Error('Too many informational HTTP responses');
 }
 
 /** Shared HTTP framing; transport adapters keep plaintext and TLS dependencies separate. */
-export async function execute(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<ClientResponse> {
+export async function openResponse(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<OpenResponse> {
 	let socket: Transport | null = null;
 	try {
 		socket = await connect(request.host, request.port, remaining(request.deadline));
@@ -360,4 +350,9 @@ export async function execute(request: PreparedRequest, connect: (host: string, 
 		for (let offset = 0; offset < request.body.length; offset += 4096) await socket.write(request.body.subarray(offset, offset + 4096), remaining(request.deadline));
 		return await response(socket, request);
 	} catch (error) { if (socket !== null) { try { await socket.close(); } catch (_) {} } throw error; }
+}
+
+export async function executeStream(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<ClientStreamResponse> {
+	const opened = await openResponse(request, connect);
+	return new ClientStreamResponse(opened.head.status, opened.head.statusText, opened.head.headers, opened.socket, opened.reader, request.deadline, opened.body.mode, opened.body.length);
 }

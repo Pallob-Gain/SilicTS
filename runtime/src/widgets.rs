@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 pub(super) const MAX_CONFIG_BYTES: usize = 8192;
 pub(super) const MAX_CONFIG_STORAGE: usize = 128 * 1024;
-pub(super) const NAMES: [&str; 16] = [
+pub(super) const NAMES: [&str; 18] = [
     "View",
     "Text",
     "Button",
@@ -21,6 +21,8 @@ pub(super) const NAMES: [&str; 16] = [
     "ScrollView",
     "TabView",
     "Tab",
+    "Canvas",
+    "Video",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +33,9 @@ pub(super) enum Data {
     Number(f64),
     Text(String),
     Chart(Vec<Vec<f64>>),
+    /// Incremental context commands live in NativeState, not reactive values.
+    #[cfg_attr(not(feature = "canvas2d"), allow(dead_code))]
+    Canvas,
 }
 impl Data {
     pub fn bytes(&self) -> usize {
@@ -42,7 +47,7 @@ impl Data {
     }
     pub fn json(&self, out: &mut String) {
         match self {
-            Self::None => out.push_str("null"),
+            Self::None | Self::Canvas => out.push_str("null"),
             Self::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
             Self::Number(v) => {
                 let _ = write!(out, "{v}");
@@ -82,7 +87,7 @@ pub(super) fn interactive(kind: u8) -> bool {
     matches!(kind, 2 | 5..=10 | 14)
 }
 pub(super) fn container(kind: u8) -> bool {
-    matches!(kind, 0 | 13..=15)
+    matches!(kind, 0 | 13..=16)
 }
 pub(super) fn property(kind: u8) -> Option<Property> {
     match kind {
@@ -90,7 +95,7 @@ pub(super) fn property(kind: u8) -> Option<Property> {
         7 | 8 => Some(Property::Checked),
         9 | 14 => Some(Property::Selected),
         10 => Some(Property::Date),
-        11 => Some(Property::ChartData),
+        11 | 16 => Some(Property::ChartData),
         12 => Some(Property::GaugeValue),
         _ => None,
     }
@@ -282,6 +287,54 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
                 return Err("Tab title must not be empty".into());
             }
         }
+        16 => {
+            let map = object(&json, &["capacity", "mode", "width", "height"])?;
+            let context = match map.get("mode").and_then(Json::as_str) {
+                Some("2d") => true,
+                None if !map.contains_key("mode") => false,
+                _ => return Err("invalid Canvas mode".into()),
+            };
+            if context {
+                if !cfg!(feature = "canvas2d") {
+                    return Err("Canvas 2d support is disabled in this runtime".into());
+                }
+                control.minimum = number(map, "width")?;
+                control.maximum = number(map, "height")?;
+                if [control.minimum, control.maximum]
+                    .iter()
+                    .any(|n| n.fract() != 0.0 || !(1.0..=1024.0).contains(n))
+                    || control.minimum * control.maximum > 524288.0
+                {
+                    return Err(
+                        "Canvas 2d bitmap must be 1..1024 per axis and at most 524288 pixels"
+                            .into(),
+                    );
+                }
+            } else if map.contains_key("width") || map.contains_key("height") {
+                return Err("Canvas bitmap dimensions require 2d mode".into());
+            }
+            let capacity = number(map, "capacity")?;
+            let max = if context {
+                super::canvas::MAX_COMMANDS as f64
+            } else {
+                64.0
+            };
+            if capacity.fract() != 0.0 || !(1.0..=max).contains(&capacity) {
+                return Err(format!("Canvas capacity must be 1..{max} commands"));
+            }
+            control.count = capacity as usize;
+            control.data = if context {
+                Data::Canvas
+            } else {
+                Data::Chart(Vec::new())
+            };
+        }
+        17 => {
+            let map = object(&json, &["width", "height"])?;
+            control.minimum = number(map,"width")?;
+            control.maximum = number(map,"height")?;
+            if control.minimum.fract()!=0.0 || control.maximum.fract()!=0.0 || !(1.0..=640.0).contains(&control.minimum) || !(1.0..=480.0).contains(&control.maximum) || control.minimum*control.maximum>153600.0 { return Err("Invalid Video dimensions".into()); }
+        }
         _ => return Err("native widget descriptor targets an invalid widget".into()),
     }
     control.config = config;
@@ -294,6 +347,16 @@ pub(super) fn parse(_kind: u8, _config: String) -> Result<Control> {
 }
 
 pub(super) fn validate_tree(widgets: &mut [Widget]) -> Result<()> {
+    if widgets.iter().filter(|w|w.kind==17).count()>1 { return Err("At most one Video surface is supported".into()); }
+    let canvas_pixels: f64 = widgets
+        .iter()
+        .filter_map(|widget| widget.control.as_ref())
+        .filter(|control| matches!(control.data, Data::Canvas))
+        .map(|control| control.minimum * control.maximum)
+        .sum();
+    if canvas_pixels > 1048576.0 {
+        return Err("Canvas 2d bitmap storage exceeds 4 MiB".into());
+    }
     for id in 0..widgets.len() {
         if widgets[id].kind < 6 {
             continue;
@@ -327,6 +390,9 @@ pub(super) fn validate_tree(widgets: &mut [Widget]) -> Result<()> {
 
 impl Control {
     pub fn value(&self, kind: u8, value: &Value) -> Result<Data> {
+        if matches!(self.data, Data::Canvas) {
+            return Err("Canvas 2d context cannot have a reactive data binding".into());
+        }
         if let Value::Primitive(value) = value {
             return self.value(kind, &Value::Number(value.lossless_number()?));
         }
@@ -399,6 +465,50 @@ impl Control {
                 if value.is_finite() && *value >= self.minimum && *value <= self.maximum =>
             {
                 Ok(Data::Number(*value))
+            }
+            (16, Value::Array(rows)) => {
+                let rows = rows.borrow();
+                if rows.items.is_empty() || rows.items.len() > self.count {
+                    return Err("Canvas data must contain 1..capacity command rows".into());
+                }
+                let mut data = Vec::new();
+                for row in &rows.items {
+                    let Some(Value::Array(row)) = row else {
+                        return Err("Canvas commands must be numeric arrays".into());
+                    };
+                    let row = row.borrow();
+                    if row.items.len() != 8 {
+                        return Err("Canvas commands require exactly 8 numbers".into());
+                    }
+                    let mut command = Vec::new();
+                    for item in &row.items {
+                        match item {
+                            Some(value) if super::primitives::is_numeric(value) => {
+                                let value = value.number()?;
+                                if !value.is_finite() {
+                                    return Err("Canvas command values must be finite".into());
+                                }
+                                command.push(value);
+                            }
+                            _ => return Err("Canvas command values must be finite".into()),
+                        }
+                    }
+                    // [op, a, b, c, d, e, color, width]: op 0 skip, 1 line, 2 rect, 3 arc.
+                    if command[0].fract() != 0.0 || !(0.0..=3.0).contains(&command[0]) {
+                        return Err("Canvas opcode must be an integer 0..3".into());
+                    }
+                    if command[1..6].iter().any(|value| value.abs() > 4096.0) {
+                        return Err("Canvas geometry must be within -4096..4096".into());
+                    }
+                    if command[6].fract() != 0.0 || !(0.0..=16_777_215.0).contains(&command[6]) {
+                        return Err("Canvas color must be an integer 0..0xFFFFFF".into());
+                    }
+                    if command[7].fract() != 0.0 || !(0.0..=256.0).contains(&command[7]) {
+                        return Err("Canvas width must be an integer 0..256".into());
+                    }
+                    data.push(command);
+                }
+                Ok(Data::Chart(data))
             }
             _ => Err(format!("invalid {} value", NAMES[kind as usize])),
         }

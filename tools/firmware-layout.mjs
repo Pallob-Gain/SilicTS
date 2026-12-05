@@ -2,11 +2,23 @@
 import { validateFirmwareStorage } from './firmware-storage.mjs';
 const layouts = Object.freeze({
 	'reference-3m': Object.freeze({ name: 'reference-3m', applicationOffset: 0x10000, applicationBytes: 0x300000, assetsOffset: 0x310000, assetsBytes: 0x4f0000 }),
+	// Application/assets share the first 8 MiB; persistent storage never moves.
+	'media-6m': Object.freeze({ name: 'media-6m', applicationOffset: 0x10000, applicationBytes: 0x600000, assetsOffset: 0x610000, assetsBytes: 0x1f0000 }),
 	'network-4m': Object.freeze({ name: 'network-4m', applicationOffset: 0x10000, applicationBytes: 0x400000, assetsOffset: 0x410000, assetsBytes: 0x3f0000 }),
 });
 export function firmwareFlashLayout(name = 'reference-3m') {
 	if (typeof name !== 'string' || !Object.hasOwn(layouts, name)) throw new Error(`Unknown reference firmware flash layout: ${name}`);
 	return layouts[name];
+}
+
+export function selectFirmwareFlashLayout(features, { audioDecoders } = {}) {
+	const media = features.gui && Boolean(audioDecoders?.codecs?.length);
+	return firmwareFlashLayout(media ? 'media-6m' : features.network ? 'network-4m' : 'reference-3m');
+}
+export function validateFirmwareFlashSelection(name, features, selections = {}) {
+	const actual = firmwareFlashLayout(name), expected = selectFirmwareFlashLayout(features, selections);
+	if (actual.name !== expected.name) throw new Error('Flash layout disagrees with package networking/media features');
+	return actual;
 }
 
 export function validateFirmwarePartitionLayout(bytes, name, storage = [], flashBytes = 8 * 1024 * 1024) {

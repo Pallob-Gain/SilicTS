@@ -11,12 +11,15 @@
 #include "uvm_audio.h"
 #include "uvm_audio_driver.h"
 #include "uvm_audio_config.h"
+#if UVM_AUDIO_DECODE
+#include "uvm_audio_decode.h"
+#endif
 #define AUDIO_JOBS 8
 #define AUDIO_CHUNK 4096
 #define AUDIO_HANDLE 18
 #define AUDIO_IO_SLICE_MS 20
 
-typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE } audio_operation;
+typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE } audio_operation;
 typedef struct {
     uint64_t token, created_handle;
     audio_operation operation;
@@ -25,6 +28,11 @@ typedef struct {
     size_t input_length, output_length;
     bool busy, done, delivered, cancelled, acknowledged, abort_io;
     int kind;
+#if UVM_AUDIO_DECODE
+    bool started,deferred;
+    int64_t deadline,retry_at;
+    size_t progress;
+#endif
     double number;
     char error[160];
 } audio_job;
@@ -34,6 +42,15 @@ static TaskHandle_t worker;
 static bool stopping, cleanup_failed;
 static uint64_t generation=1, next_handle=1, handle;
 static uvm_audio_device *device;
+#if UVM_AUDIO_DECODE
+static uvm_audio_decoder *decoder;
+#endif
+static bool device_opened(void){
+#if UVM_AUDIO_DECODE
+    if(decoder)return true;
+#endif
+    return device!=NULL;
+}
 static const uvm_audio_driver *driver;
 static bool integer(double n,double lo,double hi){return isfinite(n)&&floor(n)==n&&n>=lo&&n<=hi;}
 static double number(audio_job *j,int index){return uvm_native_number(uvm_native_arg(j->arguments,index));}
@@ -50,13 +67,16 @@ static bool cancelled(audio_job *j){
 }
 static bool valid_handle(audio_job *j){
     const uvm_native_handle *h=uvm_native_handle_arg(uvm_native_arg(j->arguments,0));
-    if(!h || h->kind!=AUDIO_HANDLE || h->generation!=generation || !h->id || h->id!=handle || !device){
+    if(!h || h->kind!=AUDIO_HANDLE || h->generation!=generation || !h->id || h->id!=handle || !device_opened()){
         fail(j,"EBADF","audio handle is closed or belongs to an earlier mount");return false;
     }
     return true;
 }
 static void transfer(audio_job *j,bool writing){
     if(!valid_handle(j))return;
+#if UVM_AUDIO_DECODE
+    if(decoder){fail(j,"EINVAL","PCM operation used with a compressed audio handle");return;}
+#endif
     double count=writing?(double)j->input_length:number(j,1),timeout=number(j,2);
     if(!integer(count,writing?0:2,AUDIO_CHUNK)||((size_t)count&1)||!integer(timeout,0,60000) ||
        (writing && (!uvm_native_arg(j->arguments,1)||uvm_native_arg(j->arguments,1)->tag!=UVM_NATIVE_BUFFER))){
@@ -84,13 +104,105 @@ static void transfer(audio_job *j,bool writing){
     if(!done && wanted){fail(j,"ETIMEDOUT","audio transfer timed out without progress");return;}
     if(writing){j->kind=1;j->number=(double)done;}else{j->kind=3;j->output_length=done;}
 }
+static void drain(audio_job *j){
+    if(!valid_handle(j))return;
+#if UVM_AUDIO_DECODE
+    if(decoder){fail(j,"EINVAL","Use encoded.finish for compressed audio");return;}
+#endif
+    double timeout=number(j,1);
+    if(!integer(timeout,1,60000)){fail(j,"EINVAL","audio drain timeout must be 1..60000 ms");return;}
+    if(!driver->playback_capacity){fail(j,"ENOTSUP","audio driver does not support playback drain");return;}
+    size_t remaining=0;
+    esp_err_t status=driver->playback_capacity(device,&remaining);
+    if(status!=ESP_OK){fail_driver(j,status,"audio drain failed");return;}
+    if(!remaining || remaining>65536 || (remaining&1)){fail(j,"EIO","invalid playback DMA capacity");return;}
+    /* Appending one complete physical ring of silence waits for every earlier
+     * PCM descriptor to retire. No guessed playback delay or VM-sized buffer. */
+    const uint8_t silence[256]={0};
+    int64_t deadline=esp_timer_get_time()+(int64_t)timeout*1000;
+    while(remaining){
+        if(cancelled(j)){fail(j,"ECANCELED","audio drain was cancelled");return;}
+        int64_t left=deadline-esp_timer_get_time();
+        if(left<=0){fail(j,"ETIMEDOUT","audio drain timed out");return;}
+        uint32_t wait=(uint32_t)((left+999)/1000);
+        if(wait>AUDIO_IO_SLICE_MS)wait=AUDIO_IO_SLICE_MS;
+        size_t wanted=remaining<sizeof(silence)?remaining:sizeof(silence),actual=0;
+        status=driver->write(device,silence,wanted,&actual,wait);
+        if(actual>wanted || (actual&1)){fail(j,"EIO","invalid PCM drain count from driver");return;}
+        if(status!=ESP_OK && status!=ESP_ERR_TIMEOUT){fail_driver(j,status,"audio drain failed");return;}
+        remaining-=actual;
+        if(!actual)vTaskDelay(1);
+    }
+    if(cancelled(j))fail(j,"ECANCELED","audio drain was cancelled");
+}
+static esp_err_t close_device(void){
+#if UVM_AUDIO_DECODE
+    if(decoder)return uvm_audio_decode_close(&decoder);
+#endif
+    return device?driver->close(&device):ESP_OK;
+}
+#if UVM_AUDIO_DECODE
+static bool decoder_cancel(void *context){return cancelled((audio_job *)context);}
+static void encoded_operation(audio_job *j){
+    if(!valid_handle(j))return;
+    if(!decoder){fail(j,"EINVAL","Compressed operation used with a PCM handle");return;}
+    esp_err_t status=ESP_OK;
+    if(j->operation==AUDIO_ENCODED_INFO){
+        j->output=malloc(768);if(!j->output){fail(j,"ENOMEM","Audio info allocation failed");return;}
+        status=uvm_audio_decode_info(decoder,(char *)j->output,768);
+        if(status==ESP_OK){j->kind=2;j->output_length=strlen((char *)j->output);}
+    }else if(j->operation==AUDIO_ENCODED_PAUSE){
+        const uvm_native_argument *argument=uvm_native_arg(j->arguments,1);
+        if(!argument || argument->tag!=UVM_NATIVE_BOOLEAN){fail(j,"EINVAL","Audio pause requires a boolean");return;}
+        status=uvm_audio_decode_pause(decoder,argument->value.boolean,decoder_cancel,j);
+    }else{
+        bool writing=j->operation==AUDIO_ENCODED_WRITE;
+        double timeout=number(j,writing?2:1);
+        if(!integer(timeout,writing?0:1,60000) || (writing && (!uvm_native_arg(j->arguments,1) || uvm_native_arg(j->arguments,1)->tag!=UVM_NATIVE_BUFFER || j->input_length>AUDIO_CHUNK))){
+            fail(j,"EINVAL","Encoded audio needs at most 4096 bytes and timeout 0..60000 ms");return;
+        }
+        if(!j->started){j->started=true;j->deadline=esp_timer_get_time()+(int64_t)timeout*1000;}
+        if(writing){
+            size_t actual=0;
+            status=uvm_audio_decode_write(decoder,j->input+j->progress,j->input_length-j->progress,&actual,0,decoder_cancel,j);
+            j->progress+=actual;
+            if(status==ESP_OK && j->progress<j->input_length)status=ESP_ERR_TIMEOUT;
+        }else status=uvm_audio_decode_finish(decoder,0,decoder_cancel,j);
+        if(status==ESP_ERR_TIMEOUT && esp_timer_get_time()<j->deadline){
+            /* Retry later, allowing pause/info/close to pass a full producer
+             * ring or an EOF drain. Never block the control worker on playback. */
+            j->deferred=true;j->retry_at=esp_timer_get_time()+1000;return;
+        }
+        if(writing && (status==ESP_OK || (status==ESP_ERR_TIMEOUT && j->progress))){j->kind=1;j->number=(double)j->progress;status=ESP_OK;}
+    }
+    if(cancelled(j))fail(j,"ECANCELED","Compressed audio operation was cancelled");
+    else if(status!=ESP_OK)fail_driver(j,status,"Compressed audio operation failed");
+}
+#endif
 static void execute(audio_job *j){
+#if UVM_AUDIO_DECODE
+    j->deferred=false;
+#endif
     if(cancelled(j)){fail(j,"ECANCELED","audio operation was cancelled");return;}
+#if UVM_AUDIO_DECODE
+    if(j->operation==AUDIO_MP3_OPEN || j->operation==AUDIO_AAC_OPEN){
+        double volume=number(j,0);
+        if(!integer(volume,0,100)){fail(j,"EINVAL","Volume must be an integer in 0..100");return;}
+        if(device_opened()){fail(j,"EBUSY","Audio device is already open");return;}
+        if(next_handle==UINT64_MAX){fail(j,"EOVERFLOW","Audio handle identity exhausted");return;}
+        esp_err_t status=uvm_audio_decode_open(j->operation==AUDIO_MP3_OPEN?UVM_AUDIO_FORMAT_MP3:UVM_AUDIO_FORMAT_AAC,driver,&uvm_audio_board,(unsigned)volume,&decoder);
+        if(status!=ESP_OK){fail_driver(j,status,"Compressed audio open failed");return;}
+        handle=next_handle++;j->created_handle=handle;j->output=malloc(UVM_NATIVE_HANDLE_BYTES);
+        if(!j->output){fail(j,"ENOMEM","Audio handle allocation failed");return;}
+        uvm_native_encode_handle(j->output,AUDIO_HANDLE,handle,generation);j->output_length=UVM_NATIVE_HANDLE_BYTES;j->kind=4;return;
+    }
+    if(j->operation>=AUDIO_ENCODED_WRITE){encoded_operation(j);return;}
+#endif
     if(j->operation==AUDIO_OPEN){
         double rate=number(j,0),channels=number(j,1),volume=number(j,2);
         if(!integer(rate,8000,48000)||(rate!=8000&&rate!=16000&&rate!=32000&&rate!=44100&&rate!=48000)||
            channels!=1||!integer(volume,0,100)){fail(j,"EINVAL","audio supports mono S16LE at 8000,16000,32000,44100,48000 Hz and volume 0..100");return;}
-        if(device){fail(j,"EBUSY","audio device is already open");return;}
+        if(device_opened()){fail(j,"EBUSY","audio device is already open");return;}
         if(next_handle==UINT64_MAX){fail(j,"EOVERFLOW","audio handle identity exhausted");return;}
         esp_err_t status=driver->open(&uvm_audio_board,(uint32_t)rate,1,(uint32_t)volume,&device);
         if(status!=ESP_OK){fail_driver(j,status,"audio open failed");return;}
@@ -99,22 +211,27 @@ static void execute(audio_job *j){
         if(!j->output){fail(j,"ENOMEM","audio handle allocation failed");return;}
         uvm_native_encode_handle(j->output,AUDIO_HANDLE,handle,generation);j->output_length=UVM_NATIVE_HANDLE_BYTES;j->kind=4;
     } else if(j->operation==AUDIO_READ || j->operation==AUDIO_WRITE)transfer(j,j->operation==AUDIO_WRITE);
+    else if(j->operation==AUDIO_DRAIN)drain(j);
     else if(valid_handle(j)){
         esp_err_t status;
-        if(j->operation==AUDIO_CLOSE){status=driver->close(&device);if(status==ESP_OK)handle=0;}
-        else{double volume=number(j,1);if(!integer(volume,0,100)){fail(j,"EINVAL","volume must be an integer in 0..100");return;}status=driver->volume(device,(uint32_t)volume);}
+        if(j->operation==AUDIO_CLOSE){status=close_device();if(status==ESP_OK)handle=0;}
+        else{double volume=number(j,1);if(!integer(volume,0,100)){fail(j,"EINVAL","volume must be an integer in 0..100");return;}
+#if UVM_AUDIO_DECODE
+            if(decoder)status=uvm_audio_decode_volume(decoder,(uint32_t)volume,decoder_cancel,j);else
+#endif
+            status=driver->volume(device,(uint32_t)volume);}
         if(status!=ESP_OK)fail_driver(j,status,j->operation==AUDIO_CLOSE?"audio close failed":"audio volume failed");
     }
 }
 static void free_job(audio_job *j){free(j->arguments);free(j->output);free(j);}
 static void rollback(audio_job *j){
     if(j->created_handle && j->created_handle==handle){
-        if(driver->close(&device)==ESP_OK)handle=0;
+        if(close_device()==ESP_OK)handle=0;
         else {portENTER_CRITICAL(&audio_mux);cleanup_failed=true;portEXIT_CRITICAL(&audio_mux);}
     }
 }
 static bool cleanup(void){
-    if(device && driver->close(&device)!=ESP_OK)return false;
+    if(device_opened() && close_device()!=ESP_OK)return false;
     handle=0;if(generation==UINT64_MAX)return false;generation++;return true;
 }
 /* Worker-only step is separated so tests can drive queue ownership without OS
@@ -130,24 +247,58 @@ static bool worker_step(void){
     }
     audio_job *next=NULL;
     portENTER_CRITICAL(&audio_mux);
-    for(int n=0;n<AUDIO_JOBS;n++){audio_job *j=jobs[n];if(j&&!j->done&&!j->cancelled&&!j->acknowledged&&(!next||j->token<next->token))next=j;}
+    for(int n=0;n<AUDIO_JOBS;n++){audio_job *j=jobs[n];
+#if UVM_AUDIO_DECODE
+        if(j&&j->retry_at>esp_timer_get_time())continue;
+        if(j&&(j->operation==AUDIO_ENCODED_WRITE||j->operation==AUDIO_ENCODED_FINISH)){
+            bool prior=false;for(int k=0;k<AUDIO_JOBS;k++){audio_job *p=jobs[k];
+                if(p&&p->token<j->token&&!p->done&&!p->cancelled&&!p->acknowledged&&(p->operation==AUDIO_ENCODED_WRITE||p->operation==AUDIO_ENCODED_FINISH)){prior=true;break;}
+            }
+            if(prior)continue;
+        }
+#endif
+        if(j&&!j->done&&!j->cancelled&&!j->acknowledged&&(!next||j->token<next->token))next=j;
+    }
     if(next)next->busy=true;
     portEXIT_CRITICAL(&audio_mux);
     if(next){execute(next);if(next->kind==5){rollback(next);next->created_handle=0;}
-        portENTER_CRITICAL(&audio_mux);next->busy=false;next->done=true;portEXIT_CRITICAL(&audio_mux);active=true;}
+        portENTER_CRITICAL(&audio_mux);next->busy=false;
+#if UVM_AUDIO_DECODE
+        next->done=!next->deferred;
+#else
+        next->done=true;
+#endif
+        portEXIT_CRITICAL(&audio_mux);active=true;}
     portENTER_CRITICAL(&audio_mux);bool stop=stopping,empty=true;for(int n=0;n<AUDIO_JOBS;n++)if(jobs[n])empty=false;portEXIT_CRITICAL(&audio_mux);
     if(stop&&empty){bool complete=cleanup();portENTER_CRITICAL(&audio_mux);stopping=!complete;cleanup_failed=!complete;portEXIT_CRITICAL(&audio_mux);}
     return active;
 }
 static void worker_loop(void *unused){
     (void)unused;
-    for(;;){if(worker_step())taskYIELD();else ulTaskNotifyTake(pdTRUE,portMAX_DELAY);}
+    for(;;){if(worker_step())taskYIELD();else{
+        uint32_t wait=portMAX_DELAY;
+#if UVM_AUDIO_DECODE
+        portENTER_CRITICAL(&audio_mux);for(int n=0;n<AUDIO_JOBS;n++)if(jobs[n]&&jobs[n]->deferred)wait=1;portEXIT_CRITICAL(&audio_mux);
+#endif
+        ulTaskNotifyTake(pdTRUE,wait);
+    }}
 }
 static bool parse_operation(const uint8_t *name,audio_operation *operation,uint32_t *count){
     if(!name)return false;
-    const char *names[]={"silicts.audio.open","silicts.audio.read","silicts.audio.write","silicts.audio.volume","silicts.audio.close"};
-    const uint32_t counts[]={3,3,3,2,1};
-    for(int n=0;n<5;n++)if(!strcmp((const char *)name,names[n])){*operation=(audio_operation)n;*count=counts[n];return true;}
+    const char *names[]={"silicts.audio.open","silicts.audio.read","silicts.audio.write","silicts.audio.volume","silicts.audio.close","silicts.audio.drain"};
+    const uint32_t counts[]={3,3,3,2,1,2};
+    for(int n=0;n<6;n++)if(!strcmp((const char *)name,names[n])){*operation=(audio_operation)n;*count=counts[n];return true;}
+#if UVM_AUDIO_MP3
+    if(!strcmp((const char *)name,"silicts.audio.mp3.open")){*operation=AUDIO_MP3_OPEN;*count=1;return true;}
+#endif
+#if UVM_AUDIO_AAC
+    if(!strcmp((const char *)name,"silicts.audio.aac.open")){*operation=AUDIO_AAC_OPEN;*count=1;return true;}
+#endif
+#if UVM_AUDIO_DECODE
+    const char *encoded_names[]={"silicts.audio.encoded.write","silicts.audio.encoded.finish","silicts.audio.encoded.info","silicts.audio.encoded.pause"};
+    const uint32_t encoded_counts[]={3,2,1,2};
+    for(int n=0;n<4;n++)if(!strcmp((const char *)name,encoded_names[n])){*operation=(audio_operation)(AUDIO_ENCODED_WRITE+n);*count=encoded_counts[n];return true;}
+#endif
     return false;
 }
 int uvm_audio_submit(uint64_t token,const uint8_t *name,const uvm_native_argument *arguments,uint32_t count){
@@ -166,7 +317,7 @@ int uvm_audio_submit(uint64_t token,const uint8_t *name,const uvm_native_argumen
         if(stored&&operation==AUDIO_CLOSE){
             const uvm_native_handle *closing=uvm_native_handle_arg(uvm_native_arg(j->arguments,0));
             if(closing)for(int n=0;n<AUDIO_JOBS;n++){
-                audio_job *other=jobs[n];if(!other||(other->operation!=AUDIO_READ&&other->operation!=AUDIO_WRITE))continue;
+                audio_job *other=jobs[n];if(!other||(other->operation!=AUDIO_READ&&other->operation!=AUDIO_WRITE&&other->operation!=AUDIO_DRAIN&&other->operation!=AUDIO_ENCODED_WRITE&&other->operation!=AUDIO_ENCODED_FINISH))continue;
                 const uvm_native_handle *h=uvm_native_handle_arg(uvm_native_arg(other->arguments,0));
                 if(h&&h->kind==closing->kind&&h->id==closing->id&&h->generation==closing->generation)other->abort_io=true;
             }
@@ -212,4 +363,14 @@ int uvm_audio_shutdown(void){
     xTaskNotifyGive(worker);int64_t until=esp_timer_get_time()+5000000;
     while(!uvm_audio_ready()&&esp_timer_get_time()<until)vTaskDelay(pdMS_TO_TICKS(5));
     return uvm_audio_ready()?0:-1;
+}
+
+/* Called before GUI/Wi-Fi setup so the selected decoder stack is reserved while
+ * internal memory is contiguous. PCM-only firmware has no extra worker. */
+int uvm_audio_prepare(void){
+#if UVM_AUDIO_DECODE
+    return uvm_audio_decode_prepare();
+#else
+    return 0;
+#endif
 }

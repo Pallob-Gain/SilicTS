@@ -690,15 +690,16 @@ fn guarded_scalar_array_store_keeps_exact_quota_failure_and_gc_invalidation() {
         assert!(machine.retained_storage.is_none());
         assert_eq!(machine.native.retained_storage_bytes(), bound);
 
-        // Async and native boundaries remain dirty even when the previous
-        // managed call preserved its upper bound.
+        // Async boundaries remain dirty even when the previous managed call
+        // preserved its upper bound.
         machine.retained_storage = Some(bound);
         assert_eq!(machine.perform::<44>(3, 2, 0), OK);
         assert!(machine.retained_storage.is_none());
+        // The scalar clock read cannot grow owner-managed retained payload.
         machine.retained_storage = Some(bound);
         machine.imports = &[native::Import::ClockMicroseconds];
         assert_eq!(machine.perform::<35>(3, 0, 0), OK);
-        assert!(machine.retained_storage.is_none());
+        assert_eq!(machine.retained_storage, Some(bound));
     });
 }
 
@@ -788,5 +789,270 @@ fn owned_call_arguments_and_unused_extras_remain_gc_roots_during_callee() {
         drop(result);
         assert_eq!(machine.native.collect_cycles().reclaimed_nodes, 1);
         assert!(used_weak.upgrade().is_none());
+    });
+}
+
+#[test]
+fn synchronous_receiver_calls_preserve_bounds_with_captures_returns_and_throws() {
+    unsafe extern "C" fn store_return(ctx: *mut Context) -> i32 {
+        let status = uvm_aot_value_op(ctx, 4, 2, (3 << 16) | 1);
+        if status != OK {
+            return status;
+        }
+        uvm_aot_return(ctx, 4)
+    }
+    unsafe extern "C" fn store_throw(ctx: *mut Context) -> i32 {
+        let status = uvm_aot_value_op(ctx, 4, 2, (3 << 16) | 1);
+        if status != OK {
+            return status;
+        }
+        uvm_aot_throw(ctx, 4)
+    }
+    for native in [false, true] {
+        for throws in [false, true] {
+            let mut target = function(
+                vec![
+                    instruction(55, 4, 2, (3 << 16) | 1),
+                    instruction(if throws { 27 } else { 16 }, 4, 0, 0),
+                ],
+                5,
+            );
+            target.arity = 4;
+            target.captures = 1;
+            target.receives_this = true;
+            target.modern_values = true;
+            let compiled = unsafe {
+                CompiledProgram::new(0, vec![if throws { store_throw } else { store_return }])
+            };
+            with_function_machine(
+                &[target],
+                vec![None; 5],
+                0,
+                native.then_some(&compiled),
+                |machine| {
+                    let object = machine.native.values.new_object(None, 0).unwrap();
+                    let key = Value::String("color".into());
+                    machine
+                        .native
+                        .values
+                        .operation(2, &[&object, &key, &Value::String("#8673ff".into())], 0)
+                        .unwrap();
+                    let callable = machine
+                        .native
+                        .asynchronous
+                        .callable(async_state::Callable::Function {
+                            function: 0,
+                            captures: vec![Value::String("captured".into())],
+                        })
+                        .unwrap();
+                    machine.assign(0, callable).unwrap();
+                    machine.assign(1, object.clone()).unwrap();
+                    machine.assign(2, key.clone()).unwrap();
+                    machine.assign(3, Value::String("#cfc8f0".into())).unwrap();
+                    // A deliberately loose, valid upper bound distinguishes
+                    // reuse from a full exact heap scan at either call boundary.
+                    let bound = machine.native.owner_retained_storage_bytes() + 1024;
+                    machine.retained_storage = Some(bound);
+                    let status = machine.perform::<57>(4, 0, (3 << 16) | 1);
+                    assert_eq!(status, if throws { THROWN } else { OK });
+                    assert_eq!(machine.retained_storage, Some(bound));
+                    if throws {
+                        assert!(matches!(&machine.error,
+                            Some(ExecutionError::Thrown(Value::String(text))) if text == "#cfc8f0"));
+                    } else {
+                        assert_eq!(machine.registers[4], Some(Value::String("#cfc8f0".into())));
+                    }
+                    assert_eq!(
+                        machine
+                            .native
+                            .values
+                            .operation(1, &[&object, &key], 0)
+                            .unwrap(),
+                        Value::String("#cfc8f0".into())
+                    );
+                    assert_eq!(machine.native.asynchronous.depth, 0);
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn synchronous_allocating_calls_return_invalidation_on_success_and_throw() {
+    unsafe extern "C" fn array_return(ctx: *mut Context) -> i32 {
+        let status = uvm_aot_value_op(ctx, 1, 5, 1 << 16);
+        if status != OK {
+            return status;
+        }
+        uvm_aot_return(ctx, 1)
+    }
+    unsafe extern "C" fn array_throw(ctx: *mut Context) -> i32 {
+        let status = uvm_aot_value_op(ctx, 1, 5, 1 << 16);
+        if status != OK {
+            return status;
+        }
+        uvm_aot_throw(ctx, 1)
+    }
+    for native in [false, true] {
+        for throws in [false, true] {
+            let mut target = function(
+                vec![
+                    instruction(55, 1, 5, 1 << 16),
+                    instruction(if throws { 27 } else { 16 }, 1, 0, 0),
+                ],
+                2,
+            );
+            target.arity = 1;
+            target.modern_values = true;
+            let compiled = unsafe {
+                CompiledProgram::new(0, vec![if throws { array_throw } else { array_return }])
+            };
+            with_function_machine(
+                &[target],
+                vec![None; 2],
+                0,
+                native.then_some(&compiled),
+                |machine| {
+                    machine.retained_storage = Some(0);
+                    let result =
+                        machine.call_values(0, vec![Value::String("payload".into())], false);
+                    let value = match result {
+                        Ok(value) if !throws => value,
+                        Err(ExecutionError::Thrown(value)) if throws => value,
+                        other => panic!("unexpected call result: {other:?}"),
+                    };
+                    assert!(matches!(value, Value::Array(_)));
+                    assert!(
+                        machine.retained_storage.is_none(),
+                        "callee invalidation must propagate"
+                    );
+                    let retained = machine.native.retained_storage_bytes();
+                    assert!(retained > 0);
+                    *machine.live_strings = MAX_STRING_STORAGE_BYTES - retained - 1;
+                    assert_eq!(
+                        machine.assign(0, Value::String("more".into())).unwrap_err(),
+                        "live string storage exceeds 4 MiB"
+                    );
+                    assert!(machine.registers[0].is_none());
+                    drop(value);
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn synchronous_frame_entry_refreshes_stale_bounds_and_charges_captured_arguments() {
+    let mut target = function(vec![instruction(16, 1, 0, 0)], 2);
+    target.arity = 2;
+    target.captures = 1;
+    target.modern_values = true;
+    with_function_machine(&[target], vec![None; 2], 0, None, |machine| {
+        let callable = machine
+            .native
+            .asynchronous
+            .callable(async_state::Callable::Function {
+                function: 0,
+                captures: vec![Value::String("captured".into())],
+            })
+            .unwrap();
+        machine.assign(0, callable.clone()).unwrap();
+        machine.assign(1, Value::String("argument".into())).unwrap();
+        machine.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
+        assert_eq!(
+            machine
+                .invoke_values(callable.clone(), vec![Value::String("argument".into())])
+                .unwrap(),
+            Value::String("argument".into())
+        );
+        assert_eq!(
+            machine.retained_storage,
+            Some(machine.native.owner_retained_storage_bytes())
+        );
+        // The stored capture, caller argument, and both copied callee slots are
+        // all still charged even though frame entry reused the owner-heap bound.
+        *machine.live_strings = MAX_STRING_STORAGE_BYTES
+            - machine.native.retained_storage_bytes()
+            - machine.register_strings
+            - 15;
+        assert!(
+            matches!(machine.invoke_values(callable, vec![Value::String("argument".into())]),
+            Err(ExecutionError::Trap(message)) if message == "live string storage exceeds 4 MiB")
+        );
+        assert_eq!(machine.native.asynchronous.depth, 0);
+    });
+}
+
+#[test]
+fn synchronous_frame_entry_discards_inherited_bound_after_cycle_collection() {
+    let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+    target.arity = 1;
+    with_function_machine(&[target], vec![None], 0, None, |machine| {
+        let cycle = machine.native.values.new_array(vec![None], 0).unwrap();
+        let Value::Array(array) = &cycle else {
+            unreachable!()
+        };
+        array.borrow_mut().items[0] = Some(cycle.clone());
+        let weak = Rc::downgrade(array);
+        machine.retained_storage = Some(machine.native.owner_retained_storage_bytes() + 1024);
+        drop(cycle);
+        machine.native.values.gc_requested.set(true);
+        assert_eq!(
+            machine
+                .call_values(0, vec![Value::Number(42.0)], false)
+                .unwrap(),
+            Value::Number(42.0)
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(machine.retained_storage, Some(0));
+    });
+}
+
+#[test]
+fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
+    for (asynchronous, rest) in [(true, false), (false, true)] {
+        let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+        target.arity = 1;
+        target.is_async = asynchronous;
+        target.rest_index = rest.then_some(0);
+        target.modern_values = true;
+        with_function_machine(&[target], vec![None], 0, None, |machine| {
+            let callable = machine
+                .native
+                .asynchronous
+                .callable(async_state::Callable::Function {
+                    function: 0,
+                    captures: vec![],
+                })
+                .unwrap();
+            machine.retained_storage = Some(1024);
+            let result = machine
+                .invoke_values(callable, vec![Value::String("argument".into())])
+                .unwrap();
+            assert!(machine.retained_storage.is_none());
+            if asynchronous {
+                assert!(matches!(result, Value::Promise(_)));
+            } else {
+                assert!(matches!(result, Value::Array(_)));
+            }
+        });
+    }
+    with_machine(vec![None], 0, |machine| {
+        let promise = machine.native.asynchronous.promise().unwrap();
+        let resolver = machine
+            .native
+            .asynchronous
+            .callable(async_state::Callable::Resolver {
+                promise: promise.clone(),
+                reject: false,
+            })
+            .unwrap();
+        machine.retained_storage = Some(1024);
+        machine
+            .invoke_values(resolver, vec![Value::String("settled".into())])
+            .unwrap();
+        assert!(machine.retained_storage.is_none());
+        assert!(matches!(&promise.borrow().state,
+            async_state::Settlement::Fulfilled(Value::String(text)) if text == "settled"));
     });
 }

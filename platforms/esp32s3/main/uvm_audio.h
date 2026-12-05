@@ -10,3 +10,5 @@ int uvm_audio_next(uint64_t *token, int *kind, double *number, uint8_t *bytes, u
 int uvm_audio_ready(void);
 /* Must finish before uvm_buses_close; a failure retains owned hardware. */
 int uvm_audio_shutdown(void);
+
+int uvm_audio_prepare(void);

@@ -20,13 +20,13 @@ async function fixture(source) {
  return { directory, input, binary };
 }
 const source = `import {open} from '@silicts/audio';
-const device=await open();console.log('FORMAT',device.sampleRate,device.channels);
+const device=await open();console.log('FORMAT',device.sampleRate,device.channels,device.simulated);
 const pcm=await device.read(64);console.log('PCM',pcm.length,pcm.readInt16LE(0),pcm.readInt16LE(62));
 pcm.writeInt16LE(-1234,0);pcm.writeInt16LE(32767,62);console.log('WRITE',await device.write(pcm));
-await device.setVolume(75);await device.close();await device.close();
+await device.drain();console.log('DRAINED');await device.setVolume(75);await device.close();await device.close();
 try {await device.read(2);} catch(error) {console.log('CLOSED',error instanceof Error);}
 const next=await open({sampleRate:48000,volume:0});console.log('NEXT',next.sampleRate,await next.write(Buffer.alloc(2)));await next.close();console.log('DONE');`;
-const logs = ['FORMAT 16000 1', 'PCM 64 0 0', 'WRITE 64', 'CLOSED true', 'NEXT 48000 2', 'DONE'];
+const logs = ['FORMAT 16000 1 true', 'PCM 64 0 0', 'WRITE 64', 'DRAINED', 'CLOSED true', 'NEXT 48000 2', 'DONE'];
 const closeSource = `import {open} from '@silicts/audio';
 async function rejected(label:string,pending:Promise<unknown>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
 const device=await open();
@@ -36,8 +36,9 @@ await rejected('CLOSING',device.read(2));await rejected('DUPLICATE',device.close
 console.log('READ CANCELLED',await reading);await closing;await device.close();
 const next=await open();const writing=next.write(Buffer.alloc(4096)).then(()=>false,error=>error instanceof Error);
 await next.close();console.log('WRITE CANCELLED',await writing);
+const draining=await open();const pendingDrain=draining.drain().then(()=>false,error=>error instanceof Error);await draining.close();console.log('DRAIN CANCELLED',await pendingDrain);
 const final=await open();console.log('RECOVERED',(await final.read(2)).length);await final.close();console.log('DONE');`;
-const closeLogs=['CLOSING true','DUPLICATE true','READ CANCELLED true','WRITE CANCELLED true','RECOVERED 2','DONE'];
+const closeLogs=['CLOSING true','DUPLICATE true','READ CANCELLED true','WRITE CANCELLED true','DRAIN CANCELLED true','RECOVERED 2','DONE'];
 
 
 test('audio links only reachable operations and preserves opaque handles', () => {
@@ -65,18 +66,24 @@ test('audio PCM buffers and device lifecycle work through compiled SDK modules',
 });
 
 test('audio validation and exclusive operations reject errors without losing the device',{timeout:60000},async()=>{
- const {input}=await fixture(`import {open} from '@silicts/audio';
+ const {input}=await fixture(`import {open} from '@silicts/audio';import type {AudioDevice} from '@silicts/audio';
 async function rejected(label:string,pending:Promise<unknown>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
+async function validateDrain(device:AudioDevice):Promise<void>{
+await rejected('DRAINZERO',device.drain(0));await rejected('DRAINLARGE',device.drain(60001));await rejected('DRAINFRACTION',device.drain(1.5));
+const drain=device.drain();await rejected('DRAINBUSY',device.write(Buffer.alloc(2)));await drain;
+}
 await rejected('RATE',open({sampleRate:12345 as 16000}));
 await rejected('CHANNELS',open({channels:2 as 1}));await rejected('VOLUME',open({volume:1.5}));
 const device=await open();await rejected('EXCLUSIVE',open());
 await rejected('ODD',device.read(3));await rejected('ZERO',device.read(0));await rejected('LARGE',device.read(4098));
 await rejected('TIMEOUT',device.read(2,0));await rejected('VOLUME2',device.setVolume(101));
 await rejected('WRITEODD',device.write(Buffer.alloc(3)));
-const pending=device.read(2);await rejected('BUSY',device.read(2));await pending;
+await validateDrain(device);
+const pending=device.read(2);await rejected('BUSY',device.drain());await pending;
+
 console.log('RECOVERED',(await device.read(2)).length);await device.close();console.log('DONE');`);
  const host=startHost(runtime,[input],root);
- try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['RATE true','CHANNELS true','VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','WRITEODD true','BUSY true','RECOVERED 2','DONE']);}
+ try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['RATE true','CHANNELS true','VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','WRITEODD true','DRAINZERO true','DRAINLARGE true','DRAINFRACTION true','DRAINBUSY true','BUSY true','RECOVERED 2','DONE']);}
  finally {await host.stop();}
 });
 

@@ -1,4 +1,4 @@
-# Buffered I2S audio
+# PCM and native compressed audio
 
 `@silicts/audio` records microphone PCM and sends PCM to a speaker through the board's selected native codec driver. The initial ESP32-S3 implementation uses ES8311 and I2S DMA. The application keeps its ordinary async scheduler; an internal native worker owns the blocking device operations and never runs TypeScript callbacks.
 
@@ -12,6 +12,7 @@ try {
   while (offset < pcm.length) {
     offset += await audio.write(pcm.subarray(offset));
   }
+  await audio.drain();
 } finally {
   await audio.close();
 }
@@ -19,19 +20,165 @@ try {
 
 This example demonstrates API ownership. For microphone monitoring, avoid feeding a nearby speaker continuously: the board has no acoustic echo cancellation. The [audio example](../examples/audio/main.ts) instead plays a short quiet tone, then captures microphone samples with the output muted.
 
-## API and format
+## PCM API and format
 
 | Operation | Behavior |
 | --- | --- |
 | `open(options?)` | Open the build-selected codec. Defaults: 16000 Hz, one channel, volume 25%. One open device owns the controller. |
 | `read(bytes = 2048, timeoutMs = 1000)` | Return owned mono PCM bytes; request an even count from 2 through 4096. A timeout after partial progress returns that aligned progress. |
 | `write(pcm, timeoutMs = 1000)` | Submit an even-sized Buffer of 2 through 4096 bytes; return the count accepted into I2S DMA. Submission snapshots the bytes before a worker accesses them. |
+| `drain(timeoutMs = 1000)` | Append native silence through one physical DMA-ring capacity and wait until earlier writes have played. Reject on timeout; `close()` can cancel it. |
+| `simulated` | Readonly Boolean: the silence/sink host model returns true; physical ESP32 I2S returns false. |
 | `setVolume(percent)` | Integer 0 through 100; volume is applied by the codec. Zero mutes output. |
 | `close()` | Disable the amplifier, release codec/I2S resources and invalidate the handle. Repeating a successful close is harmless. |
 
-PCM is signed 16-bit little-endian, mono. Supported sample rates are 8000, 16000, 32000, 44100 and 48000 Hz; there is no software format conversion or resampling. Use `readInt16LE`/`writeInt16LE` for samples. Timeouts are integers from 1 through 60000 ms. Await the previous operation before issuing another read, write or volume operation on the same SDK device. `close()` may cancel pending I/O; handle the pending operation’s rejection. Concurrent full-duplex streaming, stereo, drain, compressed formats, mixing and echo cancellation are not exposed in this milestone.
+PCM is signed 16-bit little-endian, mono. Supported sample rates are 8000, 16000, 32000, 44100 and 48000 Hz; there is no software format conversion or resampling. Use `readInt16LE`/`writeInt16LE` for samples. Timeouts are integers from 1 through 60000 ms. Await the previous operation before issuing another read, write, drain or volume operation on the same SDK device. `close()` may cancel pending I/O; handle the pending operationÃ¢â‚¬â„¢s rejection. The PCM API does not expose concurrent full-duplex streaming, stereo output, mixing or echo cancellation. Compressed playback uses the separate selected decoder APIs below.
 
-`write()` reports DMA acceptance, not audible completion. Closing or muting immediately can truncate the queued tail. Keep the device open while streaming; the tone example waits for the configured DMA tail before muting. Reset/disposal cancel pending operations and close native resources before shared buses are released. Failed cleanup retains ownership rather than freeing a bus still used by the codec.
+`write()` reports DMA acceptance, not audible completion. Closing or muting immediately can truncate the queued tail. Keep the device open while streaming and await `drain()` before graceful EOF close or mute. For stop, pause or seek, close immediately to discard the queued tail. Drain obtains the actual ring size from the selected native driver, uses a 256-byte native silence block, and retains bounded 20 ms I/O slices for cancellation; it does not allocate another PCM ring or rely on a guessed delay. Reset/disposal cancel pending operations and close native resources before shared buses are released. Failed cleanup retains ownership rather than freeing a bus still used by the codec.
+
+For continuous playback, prepare the next PCM chunk while the previous native write is pending. Submit it before expensive visualization or source processing. Hardware I2S paces writes; do not add per-chunk sleeps to hardware playback. The silent simulator does not model real-time timing, so a UI preview may apply pacing only when `audio.simulated` is true. The ES8311 adapter uses four 1024-frame mono16 descriptors (8192 bytes per enabled direction), matching 2048-byte/4096-byte chunk boundaries. That is 256 ms at 16 kHz or about 85 ms at 48 kHz; sustained producer delays longer than the available queued audio still cause gaps. Larger buffers alone cannot correct a producer that is slower than playback.
+
+## Native MP3 and AAC playback
+
+Import the format the application uses:
+
+```ts
+import { open } from '@silicts/audio/mp3';
+// For AAC-LC in ADTS framing, use '@silicts/audio/aac' instead.
+
+const player = await open({ volume: 25 });
+try {
+  // source.read() returns 1..4096 compressed bytes, or an empty Buffer at EOF.
+  // It can wrap a filesystem handle or an HTTP response body.
+  while (true) {
+    const bytes = await source.read(4096);
+    if (bytes.length === 0) break;
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = await player.write(bytes.subarray(offset), 10000);
+      if (written <= 0) throw new Error('Audio source made no progress');
+      offset += written;
+    }
+  }
+  await player.finish(30000);
+} finally {
+  await player.close();
+}
+```
+
+`source` above is supplied by the application; the decoder does not open URLs or files. Chunks may split frame headers or payloads at any byte. The native parser assembles bounded frames, skips bounded MP3 ID3 metadata, and rejects unsupported or truncated input. An MP3 file, an AAC elementary stream and an M4A container are different inputs: changing the import or filename does not convert one to another.
+
+| Format | Current support |
+| --- | --- |
+| MP3 | MPEG Layer III frames, mono or stereo input; bounded ID3 skipping. |
+| AAC | AAC-LC in ADTS frames, mono or stereo input. |
+| Unsupported containers/profiles | M4A/MP4, LATM/LOAS, raw AAC without ADTS, HE-AAC/AAC+, HLS playlists, Ogg, and compressed microphone recording. |
+| Physical output | ES8311 mono S16LE; stereo decoded samples are averaged natively. Supported decoded rates: 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100 and 48000 Hz. No resampling; a rate/channel change within one stream is rejected. |
+
+ESP32-S3 runs the optimized native decoder on its CPU. It has no dedicated MP3/AAC decompressor; ES8311 performs the analog audio conversion and I2S supplies DMA transport. The implementation uses codec-specific entry points from the pinned [Espressif esp_audio_codec 2.6.2 package](https://components.espressif.com/components/espressif/esp_audio_codec/versions/2.6.2/readme). SilicTS deliberately exposes a smaller format set than the vendor package.
+
+### Decoder ownership and controls
+
+| Operation | Behavior |
+| --- | --- |
+| `open({ volume?: number })` | Acquire the exclusive board audio capability; default volume 25%. PCM and compressed playback cannot own it simultaneously. Open reserves the decoder/ring; the physical speaker is configured after the first decoded frame identifies its sample rate. |
+| `write(bytes, timeoutMs = 10000)` | Copy/enqueue 1..4096 encoded bytes; return the count accepted. Partial acceptance requires submitting the remaining bytes. Await each write before the next write or finish. |
+| `finish(timeoutMs = 30000)` | Mark EOF, finish decoding and drain the speaker DMA tail. Call only at actual source EOF. EOF is permanent for this handle, including when waiting for finish times out; retry finish or close, rather than writing more data. |
+| `pause(paused)` | Pause/resume native decoding while retaining buffered data. Already queued DMA audio can still finish before silence. Pausing is not an immediate speaker mute. |
+| `info()` | Return a coherent bounded diagnostics snapshot; may be used while a write/finish is pending. |
+| `setVolume(percent)` | Integer 0..100; zero mutes. Can be used while data submission is waiting. |
+| `close()` | Cancel pending work, stop playback and free this stream. Repeating a completed close is harmless. Reset/disposal also close owned streams. |
+| `simulated` | True for the simulator's silent ownership/sink model. No host MP3/AAC decoding or sound output is supplied. |
+
+Timeouts are integers from 1 through 60000 ms. A full input queue applies backpressure; write waits up to its deadline and can report partial progress. A timeout does not rewind or discard bytes already accepted. Pause can fill the queue, so stop feeding or expect bounded write timeouts until resumed. `close()` can cancel pending writes/finish; their Promises reject and should be handled. A failed close retains ownership for a retry rather than pretending hardware was released. The native queue preserves data/EOF order while allowing pause, volume and info to pass a waiting data operation.
+
+The native task owns framing, decompression, optional stereo downmix and PCM submission. TypeScript never receives every decoded sample or runs in that worker. Awaiting these methods uses the ordinary application async scheduler; it does not create an application `Thread` or share its managed heap.
+
+### Buffering and diagnostics
+
+Compressed playback uses a 64 KiB encoded ring in PSRAM and a 16 KiB startup threshold. Finishing a short stream releases the threshold so a valid file smaller than 16 KiB can play. At 128 kbit/s, 16 KiB represents about one second of encoded audio; it is a buffering policy, not a measured start latency. The native worker uses bounded frame and PCM scratch buffers plus the selected speaker's DMA queue. A persistent 8 KiB internal task stack is reserved before GUI/WiFi allocations and reused across close/reset; it is not included in PCM-only builds. Codec-private allocations are additional to these buffers. The ES8311 reserves paired I2S channels, but allocates microphone RX DMA only on the first PCM read; playback-only use retains the full 8 KiB TX DMA queue without paying for unused RX buffers.
+
+Keep reading/submitting while playback is active, without artificial per-chunk sleeps on hardware. Sampling `info()` and drawing at a bounded UI rate avoids spending application time on a JSON snapshot per decoded frame. A larger ring cannot compensate indefinitely for a source slower than the stream's bitrate.
+
+`info()` includes:
+
+- `state`: `buffering`, `playing`, `paused`, `ended` or `error`; `error` contains the failure detail.
+- `sampleRate` and `channels`: decoded stream format, initially zero until known. `channels` describes the input; the board output remains mono.
+- `encodedBytes` and `bufferedBytes`: total compressed bytes accepted and bytes currently in the encoded ring.
+- `decodedFrames` and `playedFrames`: PCM sample frames decoded and submitted to I2S, respectively. **`playedFrames` is not an acoustic playback position** and can lead the speaker by the DMA queue.
+- `underruns`: input-starvation transitions, not an electrical DMA underrun counter or proof of audible gaps.
+- `levels`: eight bounded 0..100 amplitude envelopes sampled natively for visualization; these are not FFT frequency bands.
+- `stackFree`: sampled native decoder task minimum free stack in bytes; this is separate from application stack use.
+
+### Files and HTTP/HTTPS sources
+
+For local storage, mount a configured drive and read a file in bounded chunks with `@silicts/fs`; see the [filesystem guide](filesystem-guide.md). For a network source, use `@silicts/http/stream` or `@silicts/https/stream`. Decoding does not implicitly link filesystem, WiFi or TLS support: the source APIs used by the program select those dependencies.
+
+Use `requestStream(options)` from a dedicated `/stream` module when the application only needs media bytes; it omits the collecting `text()`/`json()` helpers and their parser dependencies. A live response should use `response.readStream(4096, 10000)`. This gives each body read its own deadline, including chunk framing. Ordinary `response.read()` and the full `request()` response's `text()` retain the request's total deadline and are inappropriate for an indefinitely live stream. Reads remain bounded and serialized; an empty Buffer denotes normal EOF. The response retains a 2 GiB total-body limit, so a long-running radio application should close/reconnect at that limit and handle server disconnects.
+
+For example, after WiFi is connected and trusted certificate time is set:
+
+```ts
+import { requestStream } from '@silicts/https/stream';
+import { setTime } from '@silicts/tls';
+
+// Supply a trusted current Unix time and the server's PEM CA from your config.
+await setTime(trustedEpochMilliseconds);
+const response = await requestStream({
+  host: streamHost,
+  path: streamPath,
+  ca: trustedCaPem,
+  timeoutMs: 15000,
+  headers: { 'icy-metadata': '0' },
+});
+try {
+  if (response.status !== 200) throw new Error('Unexpected stream HTTP status');
+  // Feed response.readStream(4096, 10000) to the decoder loop above.
+} finally {
+  await response.close();
+}
+```
+
+Use a direct MP3 or AAC-LC/ADTS media endpoint. Verify its status and content type before feeding it; HTML pages, playlist files, error documents and interleaved ICY metadata are not audio frames. Redirects are not followed automatically: choose the final endpoint or validate redirects explicitly. Request metadata-free radio bytes, and reject a response with `icy-metaint` unless the application explicitly removes those metadata blocks. HTTPS requires explicit CA trust, hostname verification and a valid trusted clock; never replace certificate verification with an insecure fallback. See the [TLS guide](network-protocols-guide.md#tls-streams).
+
+### Build selection, flash layout and license
+
+Only reachable `@silicts/audio/mp3`/`aac` open calls select their respective native decoders. Unused imports do not add them, PCM-only firmware does not link them, and a headless decoder does not add GUI. The builder verifies the pinned archive SHA-256 and every reused dependency file, directly links the required codec entry points without the vendor's all-codec registry or simple-container parser, and verifies selected/omitted decoder symbols in the final ELF.
+
+GUI firmware with selected compressed audio decoding uses the `media-6m` layout: application at `0x10000` with 6 MiB capacity, assets at `0x610000` with `0x1f0000` bytes (1.9375 MiB) capacity. Both end before the existing filesystem region at `0x800000`; filesystem offsets/data are not moved or flashed by ordinary upload. Oversized external assets fail the build with their required/available sizes. Other programs, including JPEG-only GUI applications, retain the existing 3 MiB or networking 4 MiB application layouts. Layout capacity is not application size; the build still links only selected features.
+
+During this milestone, isolating streaming HTTP from text/JSON collection removed 279,616 application bytes in a comparable Music build. The complete Music image still exceeds the 4 MiB application partition, so GUI plus compressed audio selects the 6 MiB application layout. The final measured image size and device playback checks are recorded in the [Music example](../examples/music/README.md#device-validation--2026-12-04). A JPEG-only example keeps the smaller layout; see its [measured result](video-guide.md#device-measurement). These are application-image measurements, not merged upload-image sizes.
+
+The decoder dependency uses the [Espressif Modified MIT license](https://components.espressif.com/components/espressif/esp_audio_codec/versions/2.6.2/license), restricted to use with Espressif products. Its LICENSE and README are copied into the firmware output `licenses` directory. Review the linked vendor [third-party notices](https://docs.espressif.com/projects/esp-adf/en/latest/COPYRIGHT.html) when distributing firmware. The prebuilt Espressif decoder library is not linked into the desktop simulator.
+
+Native parser/ownership/queue tests and firmware symbol checks validate bounded framing, cancellation, selection and lifecycle. They do not establish audible quality or sustained real-time playback for a particular network, bitrate and UI workload; those require measured device runs.
+
+### Historical decoder-stack validation (12 KiB; 2026-12-05)
+
+A headless ES3C28P probe tested both formats with the earlier **12 KiB native decoder stack** and lazy microphone RX allocation. The MP3 fixture completed 1,060,992 decoded/submitted frames at 44.1 kHz in 24.242048 seconds; AAC-LC/ADTS completed 1,153,024 frames at 48 kHz in 24.176028 seconds. Both reported `ended`, zero buffered bytes, zero input-starvation events and an empty error. The sampled minimum free decoder stack was 9,664 bytes after MP3 and 9,552 bytes after AAC; these are task-stack diagnostics, not a guarantee for every supported input. The current 8 KiB reserve leaves 5,456 bytes above the largest observed use (2,736 bytes); the historical results here do not constitute validation of that smaller allocation.
+
+After both streams closed, managed binary storage returned to zero, internal free memory was 255,911 bytes and PSRAM free was 8,385,100 bytes. The final snapshot was not faulted. The verified application image was 1,158,640 bytes with GUI, networking and filesystem omitted. Evidence is in `out/codec-probe-final-device.json`, `out/codec-probe-final-device.log` and `out/codec-probe-final-verification.json`; the JSON report ties results to the firmware SHA-256. This verifies digital decode/drain and resource cleanup on the test fixtures, not acoustic quality.
+
+### Decoder-stack revalidation (8 KiB; 2026-12-05)
+
+The reduced 8 KiB reserve was tested again on ES3C28P/COM46. The MP3 fixture
+completed 1,060,992 sample frames at 44.1 kHz in 24.240136 seconds; AAC-LC/ADTS
+completed 1,153,024 frames at 48 kHz in 24.338155 seconds. Both ended with zero
+buffered bytes, zero encoded-input starvation transitions and no decoder error.
+Both reported 5,456 bytes of minimum free decoder stack. This recovers 4 KiB of
+internal RAM for the independent touch acquisition task, with no change to the
+encoded ring, PCM scratch or I2S DMA capacity. Revalidate stack usage when changing
+the pinned codec, supported profiles or native call chain. These fixture results
+do not prove a maximum stack requirement for arbitrary media.
+
+Evidence: `out/codec-8k-device.json`, `out/codec-8k-device.log` and
+`out/codec-8k-verified.json`. Digital timing does not establish acoustic quality.
+
+## Compressed audio and Video milestone verification
+
+The final TypeScript check and all **604 Rust workspace tests** pass. The broad JavaScript run completed 880 tests: 878 passed, one failed on an intermediate Music buffer type annotation, and one reached the compatibility compile-batch timeout; none were skipped. After correction, the fresh-config type-check test and all 22 LLVM fixture/optimization cases passed on focused reruns. Only the outer compile/link batch timeout was increased; executable deadlines and semantic assertions remain unchanged. The complete JavaScript suite was not repeated after these corrections. A stale Rust test expectation was updated to match the intentional pure-clock accounting-cache behavior; quota, GC and asynchronous-boundary checks remain covered.
+
+`out/media-validation-summary.json` records commands, results and log paths. Final normal Music firmware was verified and restored to COM46 with profiling disabled, then checked in its paused ready state. PCM playback/seek, compressed streaming, volume, pause/resume, track switching and reset passed the device checks in `out/music-final-device.json`. The final image SHA-256 is `e310e08b1674db9631f9ce7ca39ec65f5a2efc2f5843e2f907a6d0860ceef0db`; decoder and Video measurements are documented separately above and in the [Video guide](video-guide.md). No changes were committed.
 
 ## Board configuration
 
@@ -79,11 +226,17 @@ npm run sim:audio
 
 The upload script targets COM46. Firmware uses the native USB console. First-time builds provision the pinned codec source; subsequent verified-cache builds work offline. See [firmware setup](../readme.md#set-up-the-firmware-toolchain) and [board/driver packages](board-and-driver-guide.md) for toolchain and custom-board details.
 
+## Playback pacing and drain validation (2026-12-04)
+
+A headless ES3C28P probe on COM46 completed three reset cycles with the aligned DMA descriptors. At 16 kHz it accepted 131,072 PCM bytes in 4.076559–4.076562 seconds, then completed drain in 256.828 ms. At 48 kHz the same byte count took 1.346576–1.346579 seconds plus 81.822 ms drain. At 8 kHz, 32,768 bytes took 2.029576–2.029581 seconds plus 511.827 ms drain. These match hardware-paced transfer rates with the expected queued tail; they exclude per-sample visualization and are not acoustic latency or audible-quality measurements.
+
+Each cycle also rejected a 1 ms drain timeout, cancelled a pending drain with close, and completed five reopen/write/drain/close loops. Internal free memory varied by 24 bytes (272,743–272,767); PSRAM remained 8,385,100 bytes after cleanup. No error, panic or watchdog warning appeared. The ignored probe and evidence are `out/music-audio-probe/main.ts`, `serial.log` and `timings.json`. Its verified firmware omitted GUI, networking and filesystem support. This isolated check does not establish that a particular UI/source producer supplies every chunk on time.
+
 ## Device validation (2026-12-03)
 
-On the ES3C28P attached to COM46, a dedicated native-firmware probe completed four reset cycles. Each cycle captured 16,384 bytes in 497,149–497,153 microseconds at 16 kHz mono S16LE (0.512 seconds of PCM, with the first samples already buffered). This timing excludes per-sample TypeScript diagnostics and is not an end-to-end acoustic latency measurement.
+On the ES3C28P attached to COM46, a dedicated native-firmware probe completed four reset cycles. Each cycle captured 16,384 bytes in 497,149Ã¢â‚¬â€œ497,153 microseconds at 16 kHz mono S16LE (0.512 seconds of PCM, with the first samples already buffered). This timing excludes per-sample TypeScript diagnostics and is not an end-to-end acoustic latency measurement.
 
-The probe exercised write/volume, duplicate-open rejection, odd-sized read rejection, repeated close, read-after-close rejection, cancellation of an in-flight read by close, and five reopen/read/close loops per cycle. Internal free memory stayed within 16 bytes (271,255–271,271) and PSRAM free remained 8,385,100 bytes after cleanup. No panic or watchdog warning was recorded. The separate example captured nonzero microphone samples. These checks prove digital transfers and lifecycle behavior; audible speaker quality and acoustic fidelity were not independently measured.
+The probe exercised write/volume, duplicate-open rejection, odd-sized read rejection, repeated close, read-after-close rejection, cancellation of an in-flight read by close, and five reopen/read/close loops per cycle. Internal free memory stayed within 16 bytes (271,255Ã¢â‚¬â€œ271,271) and PSRAM free remained 8,385,100 bytes after cleanup. No panic or watchdog warning was recorded. The separate example captured nonzero microphone samples. These checks prove digital transfers and lifecycle behavior; audible speaker quality and acoustic fidelity were not independently measured.
 
 A combined display/touch/audio probe also completed two clean runs with 14 injected button updates and six reopen/capture/close cycles while the FT6336G touch driver polled the shared I2C bus. Capturing 49,152 bytes took 1.528 to 1.556 seconds per cycle (1.536 seconds of PCM), and PSRAM returned to the same 8,364,580 bytes after each run. No I2C error, panic or watchdog warning appeared. A separate deliberate reset during capture recovered successfully; its cancellation diagnostic is expected and is retained separately from the clean run. These are logical event and bus-coexistence checks, not measured physical finger-to-display latency.
 
@@ -91,8 +244,8 @@ The final audio example application binary is 984,112 bytes with GUI, networking
 
 The local evidence is `out/audio-hardware-check.log` and `out/audio-gui-clean.log`; simulator/native ownership tests are in `tests/audio.test.mjs`, `tests/audio-native.test.mjs` and `runtime/src/audio_queue_tests.rs`. Board selection, optional dependency omission, alias compatibility and GUI/audio package coexistence are covered by `tests/audio-board.test.mjs`.
 
-## Software verification
+## Earlier PCM milestone verification
 
 TypeScript checking and the final workspace build pass. The final `cargo test --workspace` run passed all 548 tests. The full JavaScript suite ran 816 tests with no skips: 813 passed immediately; three pre-audio fixture expectations failed because audio metadata fields and newly documented GPIO availability changed. Those expectations were corrected, and all 19 tests in the affected hardware/peripheral/network-client files pass on rerun. The complete suite was not rerun after those fixture-only corrections.
 
-Additional focused checks cover audio interpreter/LLVM O0/O2 parity, native ownership and codec cleanup, seven board/audio policy cases, and microphone-only/speaker-only endpoint parity. Evidence is summarized in `out/audio-final-test-summary.json`. The normal final-source Widgets image in `out/widgets-current-device` is left on COM46 with profiling disabled; the audio example remains ready in `out/audio-device`. No changes were committed.
+Additional focused checks cover audio interpreter/LLVM O0/O2 parity, native ownership and codec cleanup, seven board/audio policy cases, and microphone-only/speaker-only endpoint parity. Evidence is summarized in `out/audio-final-test-summary.json`. That earlier PCM milestone left the Widgets image on COM46 with profiling disabled. Current compressed-audio and Video validation is recorded in the [Music example](../examples/music/README.md) and [Video guide](video-guide.md); the current restoration target is Music. No changes were committed.

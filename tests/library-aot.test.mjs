@@ -207,3 +207,20 @@ const ignored = await Promise.resolve(11).then(undefined).catch(() => 0);
 console.log('pass through', ignored);
 console.log('done');
 `, 'promise-library', true));
+
+test('LLVM fixed argument methods preserve receivers and argument evaluation at O0/O2', options,
+	() => compareSource(`
+function mark(label:string,value:number){console.log(label);return value;}
+class Calls {
+ value=10;
+ get chosen(){console.log('get');return this.sum;}
+ sum(a:number=1,b:number=2,...rest:number[]){console.log('body',this.value,a,b,rest.join(','));return this.value+a+b;}
+ run(){return this.chosen(mark('first',3),mark('second',4),5,6);}
+ wide(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number,i:number,j:number,k:number){return this.value+a+b+c+d+e+f+g+h+i+j+k;}
+ fail():number{throw new Error('argument');}
+}
+const calls=new Calls();
+console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11));
+const args=[3,4,5];console.log('spread',calls.sum(...args));
+try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
+`, 'direct-method-library'));

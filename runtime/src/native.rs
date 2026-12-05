@@ -261,6 +261,13 @@ pub(super) enum Import {
     GpioSetMode,
     GpioGetMode,
     DisplayBrightness,
+    AudioIsSimulated,
+    #[cfg(feature = "native-widgets")]
+    Video(super::video::Operation),
+    #[cfg(feature = "native-widgets")]
+    UiBindEvent,
+    #[cfg(feature = "canvas2d")]
+    Canvas(super::canvas::Operation),
     SchedulerYield,
     ClockMicroseconds,
     WatchdogStart,
@@ -268,6 +275,7 @@ pub(super) enum Import {
     WatchdogStop,
     ResourceInfo,
     ResourceRead,
+    ResourceReadOwned,
     External(&'static Binding),
     Async(&'static super::native_async::Binding),
     #[cfg(feature = "threading")]
@@ -292,13 +300,20 @@ impl Import {
             Self::GpioSetMode => "uvm.gpio.setMode",
             Self::GpioGetMode => "uvm.gpio.getMode",
             Self::DisplayBrightness => "uvm.display.brightness.set",
+            Self::AudioIsSimulated => "silicts.audio.isSimulated",
+            #[cfg(feature = "native-widgets")]
+            Self::Video(op) => op.name(),
+            #[cfg(feature = "native-widgets")]
+            Self::UiBindEvent => "silicts.ui.bindEvent",
+            #[cfg(feature = "canvas2d")]
+            Self::Canvas(op) => op.name(),
             Self::SchedulerYield => "uvm.scheduler.yield",
             Self::ClockMicroseconds => "uvm.clock.microseconds",
             Self::WatchdogStart => "uvm.watchdog.start",
             Self::WatchdogFeed => "uvm.watchdog.feed",
             Self::WatchdogStop => "uvm.watchdog.stop",
             Self::ResourceInfo => "uvm.resource.info",
-            Self::ResourceRead => "uvm.resource.read",
+            Self::ResourceRead | Self::ResourceReadOwned => "uvm.resource.read",
             Self::External(binding) => binding.name,
             Self::Async(binding) => binding.name,
             #[cfg(feature = "threading")]
@@ -315,10 +330,17 @@ impl Import {
             Self::GpioSetMode => 2,
             Self::GpioGetMode => 1,
             Self::DisplayBrightness => 1,
+            Self::AudioIsSimulated => 0,
+            #[cfg(feature = "native-widgets")]
+            Self::Video(op) => op.arity(),
+            #[cfg(feature = "native-widgets")]
+            Self::UiBindEvent => 2,
+            #[cfg(feature = "canvas2d")]
+            Self::Canvas(op) => op.arity(),
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
             Self::ResourceInfo => 1,
-            Self::ResourceRead => 3,
+            Self::ResourceRead | Self::ResourceReadOwned => 3,
             Self::External(binding) => binding.parameters.len(),
             Self::Async(binding) => binding.parameters.len(),
             #[cfg(feature = "threading")]
@@ -327,6 +349,7 @@ impl Import {
     }
     pub fn version(self) -> u16 {
         match self {
+            Self::ResourceReadOwned => 2,
             Self::External(binding) => binding.version,
             Self::Async(binding) => binding.version,
             _ => 1,
@@ -373,10 +396,15 @@ pub(super) fn read_imports(
             || binding.version == 0
             || binding.name.starts_with("uvm.")
             || binding.name.starts_with("silicts.thread.")
+            || binding.name.starts_with("silicts.canvas.")
+            || binding.name.starts_with("silicts.video.")
+            || binding.name == "silicts.ui.bindEvent"
+            || binding.name == "silicts.audio.isSimulated"
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
                 .chain(super::audio::BINDINGS.iter())
+                    .chain(super::video::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry
                 .iter()
@@ -401,10 +429,15 @@ pub(super) fn read_imports(
             || binding.version == 0
             || binding.name.starts_with("uvm.")
             || binding.name.starts_with("silicts.thread.")
+            || binding.name.starts_with("silicts.canvas.")
+            || binding.name.starts_with("silicts.video.")
+            || binding.name == "silicts.ui.bindEvent"
+            || binding.name == "silicts.audio.isSimulated"
             || super::network::BINDINGS
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
                 .chain(super::audio::BINDINGS.iter())
+                    .chain(super::video::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry[..index]
                 .iter()
@@ -435,6 +468,15 @@ pub(super) fn read_imports(
             ("uvm.gpio.setMode", 1) => Import::GpioSetMode,
             ("uvm.gpio.getMode", 1) => Import::GpioGetMode,
             ("uvm.display.brightness.set", 1) => Import::DisplayBrightness,
+            ("silicts.audio.isSimulated", 1) => Import::AudioIsSimulated,
+            #[cfg(feature = "native-widgets")]
+            ("silicts.ui.bindEvent", 1) => Import::UiBindEvent,
+            #[cfg(feature = "canvas2d")]
+            _ if super::canvas::Operation::lookup(&name, version).is_some() => {
+                Import::Canvas(super::canvas::Operation::lookup(&name, version).unwrap())
+            }
+            #[cfg(feature = "native-widgets")]
+            _ if super::video::Operation::lookup(&name, version).is_some() => Import::Video(super::video::Operation::lookup(&name, version).unwrap()),
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
@@ -442,6 +484,7 @@ pub(super) fn read_imports(
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
             ("uvm.resource.info", 1) => Import::ResourceInfo,
             ("uvm.resource.read", 1) => Import::ResourceRead,
+            ("uvm.resource.read", 2) => Import::ResourceReadOwned,
             #[cfg(feature = "threading")]
             _ if super::threading::Operation::lookup(&name, version).is_some() => {
                 Import::Thread(super::threading::Operation::lookup(&name, version).unwrap())
@@ -462,6 +505,7 @@ pub(super) fn read_imports(
                     .chain(super::network::BINDINGS.iter())
                     .chain(super::filesystem::BINDINGS.iter())
                     .chain(super::audio::BINDINGS.iter())
+                    .chain(super::video::BINDINGS.iter())
                     .find(|binding| binding.name == name && usize::from(binding.version) == version)
                 {
                     Some(binding) => Import::Async(binding),
@@ -503,6 +547,21 @@ pub(super) fn gpio_handles(hardware: &Hardware) -> Vec<Rc<GpioHandle>> {
         .collect()
 }
 
+pub(super) fn read_resource(arguments: &[&Value], assets: &super::assets::Assets) -> Result<Vec<u8>> {
+    if arguments.len() != 3 {
+        return Err("invalid resource read argument count".into());
+    }
+    let mut values = [0usize; 3];
+    for (index, argument) in arguments.iter().enumerate() {
+        let value = argument.number()?;
+        if !value.is_finite() || value.fract() != 0.0 || !(0.0..=67108864.0).contains(&value) {
+            return Err("invalid resource read argument".into());
+        }
+        values[index] = value as usize;
+    }
+    assets.read_resource(values[0], values[1], values[2])
+}
+
 pub(super) fn invoke(
     import: Import,
     arguments: &[&Value],
@@ -523,6 +582,13 @@ pub(super) fn invoke(
         Import::Thread(_) => {
             return Err("thread native operation requires an execution context".into())
         }
+        #[cfg(feature = "canvas2d")]
+        Import::Canvas(op) => return super::canvas::invoke(op, arguments, native),
+        #[cfg(feature = "native-widgets")]
+        Import::Video(op) => return super::video::invoke(op, arguments, native),
+        Import::AudioIsSimulated => return Ok(Value::Bool(cfg!(not(target_os = "espidf")))),
+        #[cfg(feature = "native-widgets")]
+        Import::UiBindEvent => return super::ui_events::bind(arguments, native),
         Import::DisplayBrightness => {
             if native.display_brightness.is_none() {
                 return Err("display brightness requires a configured display".into());
@@ -544,20 +610,10 @@ pub(super) fn invoke(
             return Ok(Value::String(assets.resource_info(route)));
         }
         Import::ResourceRead => {
-            let mut values = [0usize; 3];
-            for (index, argument) in arguments.iter().enumerate() {
-                let value = argument.number()?;
-                if !value.is_finite()
-                    || value.fract() != 0.0
-                    || !(0.0..=67108864.0).contains(&value)
-                {
-                    return Err("invalid resource read argument".into());
-                }
-                values[index] = value as usize;
-            }
-            return Ok(Value::Buffer(Rc::from(
-                assets.read_resource(values[0], values[1], values[2])?,
-            )));
+            return Ok(Value::Buffer(Rc::from(read_resource(arguments, assets)?)));
+        }
+        Import::ResourceReadOwned => {
+            return Err("owned resource reads require an execution storage budget".into());
         }
         Import::Peripheral(op) => return super::peripherals::invoke(op, arguments, native),
         Import::Io(op) => return super::io::invoke(op, arguments, native),

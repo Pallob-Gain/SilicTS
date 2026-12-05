@@ -644,3 +644,87 @@ fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnos
     assert_eq!(renderer.texture_count(), 0);
     assert_eq!(renderer.resident_bytes(), 0);
 }
+
+#[test]
+fn background_canvas_updates_are_acknowledged_without_gtk_paint_callbacks() {
+    use std::time::{Duration, Instant};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let directory = root.join(".cache/rust-simulator-tests").join(format!(
+        "canvas-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let entry = directory.join("main.tsx");
+    std::fs::write(
+        &entry,
+        r#"
+        import {createCanvasRef} from '@silicts/canvas';
+        import {Canvas} from '@silicts/widgets';
+        import {View,render} from '@silicts/ui';
+        import {createDisplay} from '@silicts/display';
+        const ref=createCanvasRef();
+        function App(){return <View><Canvas ref={ref} width={32} height={32} capacity={8}/></View>;}
+        const display=createDisplay({driver:'virtual',width:64,height:64});
+        render(App,{display});
+        const context=ref.current!.getContext('2d')!;
+        context.fillStyle='#ff0000';
+        let count=0;
+        const timer=setInterval(()=>{
+            context.fillRect(count%16,0,1,1);
+            count++;
+            if(count===24){clearInterval(timer);console.log('Canvas complete');}
+        },20);
+    "#,
+    )
+    .unwrap();
+    let fixture = Fixture::compile(entry.to_str().unwrap(), "desktop");
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::remove_dir(&directory).unwrap();
+    let mut session = Session::load_async(&fixture.0, 0).unwrap();
+    let mut renderer = Renderer::new(&session.assets).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if session.poll().unwrap().is_some() {
+            assert!(!session.is_faulted(), "{}", session.snapshot["failure"]);
+            renderer.sync(&session.snapshot).unwrap();
+            // This deliberately never calls paint: a minimized GTK window must
+            // consume incremental drawing commands without a redraw callback.
+            renderer.apply_staged_canvas(64, 64, true).unwrap();
+            session.acknowledge_canvases(&renderer).unwrap();
+        }
+        if renderer.canvas_sequence(1) >= 25 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background Canvas did not finish: {}",
+            session.snapshot
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!renderer.has_pending_canvas());
+    assert!(
+        session
+            .logs
+            .iter()
+            .any(|entry| entry.text == "Canvas complete")
+    );
+    // Acknowledge without presenting a framebuffer, then observe runtime memory.
+    session.command("snapshot").unwrap();
+    while session.is_busy() {
+        session.poll().unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        session.snapshot["widgets"][1]["value"]["commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(session.snapshot["widgets"][1]["value"]["firstSequence"], 26);
+    session.close();
+}

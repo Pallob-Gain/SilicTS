@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures } from '../tools/firmware-features.mjs';
 import { firmwareStorage, validateFirmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from '../tools/firmware-storage.mjs';
-import { validateFirmwarePartitionLayout } from '../tools/firmware-layout.mjs';
+import { firmwareFlashLayout, validateFirmwarePartitionLayout } from '../tools/firmware-layout.mjs';
 import { prepareFlashSegments } from '../tools/upload-firmware.mjs';
 import { validateFirmwareFilesystemConfig } from '../tools/firmware-config.mjs';
 import { validateFirmwareHardware } from '../tools/firmware-validation.mjs';
@@ -54,14 +54,15 @@ test('flash filesystems occupy aligned unused board flash without relocating fir
 	assert.match(header, /"sd","",2,1,4,20000000,\{38,40,39,41,48,47,-1,-1,-1,-1\}/);
 	assert.equal(firmwareStoragePartitionCsv('factory,app,factory,0x10000,3M,\n', [flash, sd]), 'factory,app,factory,0x10000,3M,\nstorage, data, fat, 0x800000, 0x200000,\n');
 });
-function partitions() {
-	const entries = [['nvs', 1, 2, 0x9000, 0x6000], ['phy_init', 1, 1, 0xf000, 0x1000], ['factory', 0, 0, 0x10000, 0x300000], ['uvm_assets', 1, 0x40, 0x310000, 0x4f0000], ['storage', 1, 0x81, 0x800000, 0x200000]];
+function partitions(name = 'reference-3m') {
+	const layout = firmwareFlashLayout(name);
+	const entries = [['nvs', 1, 2, 0x9000, 0x6000], ['phy_init', 1, 1, 0xf000, 0x1000], ['factory', 0, 0, layout.applicationOffset, layout.applicationBytes], ['uvm_assets', 1, 0x40, layout.assetsOffset, layout.assetsBytes], ['storage', 1, 0x81, 0x800000, 0x200000]];
 	const bytes = Buffer.alloc(entries.length * 32);
 	entries.forEach(([name, type, subtype, offset, size], index) => { const at = index * 32; bytes.writeUInt16LE(0x50aa, at); bytes[at + 2] = type; bytes[at + 3] = subtype; bytes.writeUInt32LE(offset, at + 4); bytes.writeUInt32LE(size, at + 8); bytes.write(name, at + 12, 'ascii'); });
 	return bytes;
 }
 test('uploads verify FAT partition declarations but never write filesystem data', async () => {
-	assert.doesNotThrow(() => validateFirmwarePartitionLayout(partitions(), 'reference-3m', [flash], 0x1000000));
+	for (const name of ['reference-3m', 'network-4m', 'media-6m']) assert.doesNotThrow(() => validateFirmwarePartitionLayout(partitions(name), name, [flash], 0x1000000));
 	assert.throws(() => validateFirmwarePartitionLayout(partitions(), 'reference-3m'), /disagrees/);
 	const parent = resolve('out'); await mkdir(parent, { recursive: true }); const directory = await mkdtemp(join(parent, 'filesystem-upload-test-'));
 	try {

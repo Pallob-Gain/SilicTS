@@ -16,7 +16,7 @@ after(() => { if (directory) { assert.equal(dirname(resolve(directory)), output)
 function compile(children, locals = 'const text=state("Elena");const enabled=state(true);const selected=state(0);const date=state("2026-11-29");const point=state(30);', helpers = '') {
 	return compileSource(`import {createDisplay} from '@silicts/display';import {render} from '@silicts/ui';import {App} from './app';
 		const display=createDisplay();render(App,{display});`, { fileName: join(directory, 'main.ts'), target: 'desktop', files: {
-		'app.tsx': `import {View,Text,Button,state} from '@silicts/ui';import {TextInput,Switch,Checkbox,Dropdown,Calendar,Chart,Gauge,ScrollView,TabView,Tab} from '@silicts/widgets';
+		'app.tsx': `import {View,Text,Button,state} from '@silicts/ui';import {TextInput,Switch,Checkbox,Dropdown,Calendar,Chart,Gauge,Canvas,ScrollView,TabView,Tab} from '@silicts/widgets';
 			${helpers}export function App(){${locals}return <View>${children}</View>;}`,
 	} });
 }
@@ -66,6 +66,21 @@ test('reactive chart data constructs fresh bounded arrays and updates native val
 	assert.equal(replies[1].widgets[2].value, 60);
 	assert.deepEqual(replies[2].widgets[1].value, [[10,30]]);
 	assert.throws(() => compile('<Chart series={[{name:"A",color:"#2196f3",points:[10]}]} data={[[effect()]]}/>', '', 'function effect(){console.log("bad");return 10;}'), /pure|effect|binding/i);
+});
+
+test('canvas command lists select UVM29, update reactively, and stay bounded', () => {
+	const binary = compile(`<Canvas capacity={2} data={[[1,0,0,100,point.value,0,255,2],[0,0,0,0,0,0,0,0]]} style={{width:120,height:120}}/>
+		<Button onClick={()=>point.value=90}>Bump</Button>`);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMT');
+	const replies = run(binary, ['click 2', 'reset']);
+	assert.deepEqual(replies[0].widgets[1].value, [[1,0,0,100,30,0,255,2],[0,0,0,0,0,0,0,0]]);
+	assert.deepEqual(replies[1].widgets[1].value, [[1,0,0,100,90,0,255,2],[0,0,0,0,0,0,0,0]]);
+	assert.deepEqual(replies[2].widgets[1].value, [[1,0,0,100,30,0,255,2],[0,0,0,0,0,0,0,0]]);
+	assert.equal(replies.at(-1).faulted, false);
+	assert.throws(() => compile('<Canvas capacity={1} data={[[1,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]]}/>'), /capacity|rows/i);
+	assert.throws(() => compile('<Canvas data={[[1,0,0,0,0,0,0]]}/>'), /8 numbers/i);
+	assert.throws(() => compile('<Canvas capacity={65}/>'), /capacity/i);
+	assert.throws(() => compile('<Canvas data={[[effect(),0,0,0,0,0,0,0]]}/>', '', 'function effect(){console.log("bad");return 1;}'), /pure|effect|binding/i);
 });
 
 test('native widget configuration rejects unsupported options and invalid composition', () => {

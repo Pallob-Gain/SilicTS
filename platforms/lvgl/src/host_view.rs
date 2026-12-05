@@ -1,8 +1,8 @@
 // SilicTS typed owner-thread renderer bridge. Project license not yet selected.
 //! Static scene metadata is validated once at mount. Subsequent updates carry
 //! only borrowed dynamic values; they never encode or parse a JSON snapshot.
-use super::{controls, Asset, Renderer, DEFAULT_CACHE_BYTES, MAX_CACHE_BYTES, MAX_WIDGETS};
-use serde_json::{json, Value};
+use super::{Asset, DEFAULT_CACHE_BYTES, MAX_CACHE_BYTES, MAX_WIDGETS, Renderer, controls};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -21,11 +21,13 @@ pub enum WidgetValue<'a> {
     Number(f64),
     Text(&'a str),
     Chart(&'a [Vec<f64>]),
+    Canvas(super::canvas::View<'a>),
 }
 
 impl WidgetValue<'_> {
     fn matches(self, value: &Value) -> bool {
         match self {
+            Self::Canvas(_) => false,
             Self::None => value.is_null(),
             Self::Bool(v) => value.as_bool() == Some(v),
             Self::Number(v) => v.is_finite() && value.as_f64() == Some(v),
@@ -47,6 +49,7 @@ impl WidgetValue<'_> {
 
     fn json(self) -> Result<Value, String> {
         Ok(match self {
+            Self::Canvas(batch) => batch.json()?,
             Self::None => Value::Null,
             Self::Bool(value) => Value::Bool(value),
             Self::Number(value) if value.is_finite() => {
@@ -66,7 +69,9 @@ impl WidgetValue<'_> {
             Self::Text(value) if value.len() <= 65536 => Value::from(value),
             Self::Text(_) => return Err("Invalid widget text".into()),
             Self::Chart(rows) => {
-                if rows.len() > 8
+                // Chart series (up to 8) and Canvas command lists (up to 64) share this
+                // bounded transport; per-kind limits are validated upstream.
+                if rows.len() > 64
                     || rows
                         .iter()
                         .any(|row| row.len() > 256 || row.iter().any(|n| !n.is_finite()))
@@ -211,6 +216,7 @@ impl Renderer {
             interactive: bool,
             value: f64,
             control: Option<Value>,
+            canvas: Option<super::canvas::Batch>,
         }
         let mut updates: Vec<Update<'a>> = Vec::with_capacity(self.nodes.len());
         for (id, state) in widgets.into_iter().enumerate() {
@@ -245,7 +251,15 @@ impl Renderer {
             } else {
                 0.0
             };
-            let control = if state.value.matches(&node.control_value) {
+            let canvas = if let WidgetValue::Canvas(batch) = state.value {
+                if node.kind != "Canvas" || node.config["mode"] != "2d" {
+                    return Err("Canvas commands require a 2D Canvas".into());
+                }
+                Some(batch.owned()?)
+            } else {
+                None
+            };
+            let control = if canvas.is_some() || state.value.matches(&node.control_value) {
                 None
             } else {
                 let value = state.value.json()?;
@@ -271,6 +285,7 @@ impl Renderer {
                 interactive,
                 value,
                 control,
+                canvas,
             });
         }
         if updates.len() != self.nodes.len() {
@@ -291,6 +306,9 @@ impl Renderer {
             node.enabled = update.enabled;
             node.interactive = update.interactive;
             node.value = update.value;
+            if let Some(batch) = update.canvas {
+                node.canvas_pending = Some(batch);
+            }
             if let Some(value) = update.control {
                 node.control_value = value;
             }
@@ -303,11 +321,14 @@ impl Renderer {
         }) {
             self.cancel_pointer();
         }
-        // Reuse retained buffers; layout recalculates geometry during update().
-        self.rects.fill(None);
-        self.hit_rects.fill(None);
-        self.input_rects.fill(None);
-        self.clips.fill(super::Rect::NOTHING);
+        // Keep valid geometry across unrelated async completions. Canvas batches
+        // do not affect layout and are still consumed by update() on this path.
+        if self.dirty_nodes.iter().any(|dirty| *dirty) {
+            self.rects.fill(None);
+            self.hit_rects.fill(None);
+            self.input_rects.fill(None);
+            self.clips.fill(super::Rect::NOTHING);
+        }
         Ok(())
     }
 }
@@ -411,23 +432,29 @@ mod tests {
             WidgetValue::Bool(true),
             WidgetValue::Text("bad"),
         ] {
-            assert!(renderer
-                .sync_widget_values([
-                    state(0, "must not apply", WidgetValue::None),
-                    state(1, "", value)
-                ])
-                .is_err());
+            assert!(
+                renderer
+                    .sync_widget_values([
+                        state(0, "must not apply", WidgetValue::None),
+                        state(1, "", value)
+                    ])
+                    .is_err()
+            );
             assert_eq!(renderer.nodes, before);
         }
-        assert!(renderer
-            .sync_widget_values([state(0, "", WidgetValue::None)])
-            .is_err());
-        assert!(renderer
-            .sync_widget_values([
-                state(0, "", WidgetValue::None),
-                state(99, "", WidgetValue::Number(0.0))
-            ])
-            .is_err());
+        assert!(
+            renderer
+                .sync_widget_values([state(0, "", WidgetValue::None)])
+                .is_err()
+        );
+        assert!(
+            renderer
+                .sync_widget_values([
+                    state(0, "", WidgetValue::None),
+                    state(99, "", WidgetValue::Number(0.0))
+                ])
+                .is_err()
+        );
         assert_eq!(renderer.nodes, before);
         renderer.clear();
         assert!(
@@ -436,6 +463,314 @@ mod tests {
                 .is_err(),
             "stale updates after clear"
         );
+    }
+
+    #[test]
+    fn unchanged_async_updates_reuse_layout_and_preserve_input_until_values_change() {
+        let mut renderer = empty();
+        renderer
+            .mount_widgets([
+                descriptor(state(0, "", WidgetValue::None), "View", None),
+                descriptor(state(1, "before", WidgetValue::None), "Text", None),
+                WidgetDescriptor {
+                    style: r#"{"width":60,"height":30}"#,
+                    ..descriptor(state(2, "Tap", WidgetValue::None), "Button", None)
+                },
+            ])
+            .unwrap();
+        renderer.update(160, 100, true).unwrap();
+        let point = renderer.hit_rect(2).unwrap().center();
+        let rectangles = renderer.rects.clone();
+        let states = [
+            state(0, "", WidgetValue::None),
+            state(1, "before", WidgetValue::None),
+            state(2, "Tap", WidgetValue::None),
+        ];
+        for _ in 0..100 {
+            renderer.sync_widget_values(states).unwrap();
+            assert_eq!(
+                renderer.rects, rectangles,
+                "an unrelated async completion must preserve valid geometry"
+            );
+            renderer.update(160, 100, true).unwrap();
+            assert_eq!(renderer.hit_test(point.x, point.y), Some(2));
+        }
+        assert_eq!(renderer.layout_passes, 1);
+        assert_eq!(
+            renderer.pointer_down(point.x, point.y),
+            Some(crate::InputEvent::Click(2))
+        );
+        renderer.pointer_up(point.x, point.y);
+        let mut changed = states;
+        changed[1].text = "different text";
+        renderer.sync_widget_values(changed).unwrap();
+        renderer.update(160, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 2);
+        changed[2].enabled = false;
+        renderer.sync_widget_values(changed).unwrap();
+        renderer.update(160, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 3);
+        assert_eq!(renderer.hit_test(point.x, point.y), None);
+        // Native observations still require a controlled-value reapply even
+        // when the application leaves its logical value unchanged.
+        renderer.observed_controls.borrow_mut().insert(2);
+        renderer.sync_widget_values(changed).unwrap();
+        renderer.update(160, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 4);
+    }
+
+    #[test]
+    fn viewport_changes_failures_and_empty_viewports_invalidate_reused_layout() {
+        use crate::{Point, Rect};
+        let mut renderer = empty();
+        renderer
+            .mount_widgets([
+                descriptor(state(0, "", WidgetValue::None), "View", None),
+                descriptor(state(1, "Tap", WidgetValue::None), "Button", None),
+            ])
+            .unwrap();
+        renderer.update(160, 100, true).unwrap();
+        renderer.update(160, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 1);
+        renderer.update(160, 100, false).unwrap();
+        assert!(!renderer.input_enabled);
+        assert_eq!(renderer.layout_passes, 2);
+        renderer.update(160, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 3);
+        let clip = Rect::from_min_size(Point::ZERO, Point::new(320.0, 200.0));
+        renderer
+            .update_viewport_transformed(
+                [320.0, 200.0],
+                160,
+                100,
+                true,
+                clip,
+                Point::new(10.0, 20.0),
+                1.5,
+            )
+            .unwrap();
+        assert_eq!(renderer.layout_passes, 4);
+        let point = renderer.hit_rect(1).unwrap().center();
+        renderer
+            .update_viewport_transformed(
+                [320.0, 200.0],
+                160,
+                100,
+                true,
+                clip,
+                Point::new(10.0, 20.0),
+                1.5,
+            )
+            .unwrap();
+        assert_eq!(renderer.layout_passes, 4);
+        assert_eq!(renderer.hit_test(point.x, point.y), Some(1));
+        assert!(renderer.update(0, 100, true).is_err());
+        assert!(!renderer.input_enabled);
+        renderer
+            .update_viewport_transformed(
+                [320.0, 200.0],
+                160,
+                100,
+                true,
+                clip,
+                Point::new(10.0, 20.0),
+                1.5,
+            )
+            .unwrap();
+        assert_eq!(renderer.layout_passes, 5);
+        renderer
+            .update_viewport_transformed([0.0, 200.0], 160, 100, true, clip, Point::ZERO, 1.0)
+            .unwrap();
+        assert!(!renderer.input_enabled);
+        renderer
+            .update_viewport_transformed(
+                [320.0, 200.0],
+                160,
+                100,
+                true,
+                clip,
+                Point::new(10.0, 20.0),
+                1.5,
+            )
+            .unwrap();
+        assert_eq!(renderer.layout_passes, 6);
+        renderer.update(200, 100, true).unwrap();
+        assert_eq!(renderer.layout_passes, 7);
+    }
+
+    #[test]
+    fn canvas_batches_are_applied_and_presented_without_repeating_layout() {
+        use crate::canvas::{Command, View};
+        let mut renderer = empty();
+        renderer
+            .mount_widgets([
+                WidgetDescriptor {
+                    style: r##"{"width":16,"height":16,"backgroundColor":"#000000"}"##,
+                    ..descriptor(state(0, "", WidgetValue::None), "View", None)
+                },
+                WidgetDescriptor {
+                    style: r#"{"width":16,"height":16}"#,
+                    ..descriptor(
+                        state(1, "", WidgetValue::None),
+                        "Canvas",
+                        Some(r#"{"mode":"2d","width":16,"height":16,"capacity":32}"#),
+                    )
+                },
+            ])
+            .unwrap();
+        renderer.update(16, 16, true).unwrap();
+        renderer
+            .present(|_| panic!("no assets"), |_, _| Ok(()))
+            .unwrap();
+        let commands = [
+            Command {
+                opcode: 19,
+                flags: 0,
+                args: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                color: 0xff0000,
+            },
+            Command {
+                opcode: 11,
+                flags: 0,
+                args: [0.0, 0.0, 16.0, 16.0, 0.0, 0.0, 0.0, 0.0],
+                color: 0,
+            },
+        ];
+        let states = [
+            state(0, "", WidgetValue::None),
+            state(
+                1,
+                "",
+                WidgetValue::Canvas(View {
+                    first_sequence: 1,
+                    commands: &commands,
+                }),
+            ),
+        ];
+        renderer.sync_widget_values(states).unwrap();
+        renderer.update(16, 16, true).unwrap();
+        assert_eq!(renderer.layout_passes, 1);
+        assert_eq!(renderer.canvas_sequence(1), 2);
+        let mut pixels = Vec::new();
+        renderer
+            .present(
+                |_| panic!("no assets"),
+                |_, bytes| {
+                    pixels.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|p| u32::from_ne_bytes(p.try_into().unwrap()) == 0xffff0000)
+        );
+        renderer.sync_widget_values(states).unwrap();
+        renderer.update(16, 16, true).unwrap();
+        assert_eq!(
+            renderer.canvas_sequence(1),
+            2,
+            "replaying an acknowledged batch must remain harmless"
+        );
+        assert_eq!(renderer.layout_passes, 1);
+        let mut flushes = 0;
+        renderer
+            .present(
+                |_| panic!("no assets"),
+                |_, _| {
+                    flushes += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            flushes, 0,
+            "an already applied batch must not invalidate the display again"
+        );
+    }
+
+    #[test]
+    fn native_video_invalidation_survives_unchanged_typed_updates() {
+        let mut renderer = empty();
+        renderer.set_pixel_format(crate::PixelFormat::Rgb565);
+        renderer
+            .mount_widgets([
+                WidgetDescriptor {
+                    style: r#"{"width":32,"height":16}"#,
+                    ..descriptor(state(0, "", WidgetValue::None), "View", None)
+                },
+                WidgetDescriptor {
+                    style: r#"{"width":32,"height":16}"#,
+                    ..descriptor(
+                        state(1, "", WidgetValue::None),
+                        "Video",
+                        Some(r#"{"width":32,"height":16}"#),
+                    )
+                },
+            ])
+            .unwrap();
+        renderer.update(32, 16, true).unwrap();
+        let states = [
+            state(0, "", WidgetValue::None),
+            state(1, "", WidgetValue::None),
+        ];
+        for color in [0xf800u16, 0x001fu16] {
+            // Vec owns stable immutable bytes for the complete native borrow.
+            unsafe {
+                renderer
+                    .set_video_frame(1, 32, 16, Box::new(color.to_le_bytes().repeat(32 * 16)))
+                    .unwrap();
+            }
+            for _ in 0..10 {
+                renderer.sync_widget_values(states).unwrap();
+                renderer.update(32, 16, true).unwrap();
+            }
+            let mut pixels = Vec::new();
+            renderer
+                .present(
+                    |_| panic!("no assets"),
+                    |_, bytes| {
+                        pixels.extend_from_slice(bytes);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(
+                pixels
+                    .chunks_exact(2)
+                    .any(|p| u16::from_le_bytes([p[0], p[1]]) == color)
+            );
+        }
+        assert_eq!(renderer.layout_passes, 1);
+    }
+
+    #[test]
+    fn unchanged_typed_updates_keep_native_keyboard_focus() {
+        let mut renderer = empty();
+        renderer.mount_widgets([
+            descriptor(state(0,"",WidgetValue::None),"View",None),
+            WidgetDescriptor { style:r#"{"width":240,"height":40}"#,
+                ..descriptor(state(1,"",WidgetValue::Text("")),"TextInput",Some(r#"{"placeholder":"Name","maxLength":16,"password":false,"keyboard":true}"#)) },
+        ]).unwrap();
+        renderer.update(320, 240, true).unwrap();
+        let point = renderer.native_rect(1).unwrap().center();
+        renderer.pointer_down(point.x, point.y);
+        renderer.pointer_up(point.x, point.y);
+        let keyboard = renderer
+            .keyboard_rect()
+            .expect("touch focus must show the keyboard");
+        let states = [
+            state(0, "", WidgetValue::None),
+            state(1, "", WidgetValue::Text("")),
+        ];
+        for _ in 0..50 {
+            renderer.sync_widget_values(states).unwrap();
+            renderer.update(320, 240, true).unwrap();
+            renderer.prepare().unwrap();
+            assert_eq!(renderer.keyboard_rect(), Some(keyboard));
+        }
+        assert_eq!(renderer.layout_passes, 1);
     }
 
     #[test]
@@ -448,31 +783,39 @@ mod tests {
             external: false,
         };
         assert!(Renderer::with_asset_descriptors([asset], DEFAULT_CACHE_BYTES).is_ok());
-        assert!(Renderer::with_asset_descriptors(
-            [asset, AssetDescriptor { id: 1, ..asset }],
-            DEFAULT_CACHE_BYTES
-        )
-        .is_err());
-        assert!(Renderer::with_asset_descriptors(
-            [AssetDescriptor {
-                width: 1025,
-                ..asset
-            }],
-            DEFAULT_CACHE_BYTES
-        )
-        .is_err());
-        assert!(Renderer::with_asset_descriptors(
-            [AssetDescriptor {
-                byte_length: 1,
-                ..asset
-            }],
-            DEFAULT_CACHE_BYTES
-        )
-        .is_err());
-        assert!(Renderer::with_asset_descriptors(
-            [AssetDescriptor { id: 1, ..asset }],
-            DEFAULT_CACHE_BYTES
-        )
-        .is_err());
+        assert!(
+            Renderer::with_asset_descriptors(
+                [asset, AssetDescriptor { id: 1, ..asset }],
+                DEFAULT_CACHE_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            Renderer::with_asset_descriptors(
+                [AssetDescriptor {
+                    width: 1025,
+                    ..asset
+                }],
+                DEFAULT_CACHE_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            Renderer::with_asset_descriptors(
+                [AssetDescriptor {
+                    byte_length: 1,
+                    ..asset
+                }],
+                DEFAULT_CACHE_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            Renderer::with_asset_descriptors(
+                [AssetDescriptor { id: 1, ..asset }],
+                DEFAULT_CACHE_BYTES
+            )
+            .is_err()
+        );
     }
 }

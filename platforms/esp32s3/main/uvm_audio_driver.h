@@ -17,5 +17,7 @@ typedef struct {
     esp_err_t (*volume)(uvm_audio_device *, uint32_t);
     /* Only clears the owner after all channels/devices were safely released. */
     esp_err_t (*close)(uvm_audio_device **);
+    /* Actual allocated TX ring bytes, not an estimate of queued playback. */
+    esp_err_t (*playback_capacity)(uvm_audio_device *, size_t *);
 } uvm_audio_driver;
 const uvm_audio_driver *uvm_audio_es8311_driver(void);

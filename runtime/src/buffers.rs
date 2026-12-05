@@ -143,7 +143,7 @@ impl Registry {
             .map(|b| b.length)
             .sum()
     }
-    fn allocate(&mut self, length: usize, other_bytes: usize) -> Result<Rc<Backing>> {
+    fn reserve_backing(&mut self, length: usize, other_bytes: usize) -> Result<()> {
         if length != 0
             && other_bytes
                 .saturating_add(self.storage_bytes())
@@ -166,6 +166,10 @@ impl Registry {
         {
             return Err("live value storage exceeds 4 MiB".into());
         }
+        Ok(())
+    }
+    fn allocate(&mut self, length: usize, other_bytes: usize) -> Result<Rc<Backing>> {
+        self.reserve_backing(length, other_bytes)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(length)
@@ -212,6 +216,19 @@ impl Registry {
         let backing = self.allocate(size, other)?;
         self.view(backing, kind, 0, length)
     }
+    /// Transfer an already-owned native payload into a mutable Buffer without
+    /// allocating or copying its bytes again. Backing/view quotas remain shared
+    /// with ordinary Buffer/typed-array allocations and aliases are charged once.
+    pub(super) fn adopt_bytes(&mut self, bytes: Vec<u8>, other: usize) -> Result<Value> {
+        let length = bytes.len();
+        self.reserve_backing(length, other)?;
+        let backing = Rc::new(Backing {
+            bytes: RefCell::new(bytes),
+            length,
+        });
+        self.backings.push(Rc::downgrade(&backing));
+        self.view(backing, 10, 0, length)
+    }
     pub(super) fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
         let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
         if source.len() % width != 0 {
@@ -226,7 +243,14 @@ impl Registry {
         Ok(result)
     }
 
-    pub(super) fn needs_storage_budget(op: usize) -> bool {
+    pub(super) fn needs_storage_budget(op: usize, args: &[&Value]) -> bool {
+        // Buffer.from(ArrayBuffer, offset, length) only aliases a registered
+        // backing. View headers are bounded by MAX_VIEWS, not the payload quota;
+        // operation/view still validate bounds, prune weak entries, and retain
+        // the backing. String/view overloads allocate and must keep the budget.
+        if op == 16 && matches!(args.first(), Some(Value::ArrayBuffer(_))) {
+            return false;
+        }
         // These operations only inspect or modify existing backing bytes (or
         // return a scalar/string checked by Machine::assign). Keep allocation
         // and scratch-buffer operations on the full combined-budget path.
@@ -531,6 +555,20 @@ impl Registry {
                 )?))
             }
             16 => match args[0] {
+                // Native I/O produces immutable byte buffers. Copy bytes in one
+                // operation instead of converting every u8 through a JS number
+                // and integer coercion (software f64 on embedded targets).
+                Value::Buffer(source) => self.copy_bytes(source, 10, other),
+                Value::ByteView(source) if matches!(source.kind, 1 | 2 | 10) => {
+                    let bytes = source.backing.bytes.borrow();
+                    self.copy_bytes(
+                        &bytes[source.offset..source.offset + source.length],
+                        10,
+                        other,
+                    )
+                }
+                // Wider/signed/packed views retain element conversion below;
+                // ArrayBuffer retains its distinct shared-backing overload.
                 Value::String(text) => {
                     self.scratch(text.len().saturating_mul(2), other)?;
                     let data = encode(text, encoding(args[1])?)?;
@@ -1293,6 +1331,106 @@ mod tests {
     }
 
     #[test]
+    fn buffer_from_native_bytes_copies_full_chunks_and_owns_mutable_output() {
+        let mut registry = Registry::default();
+        let bytes: Rc<[u8]> = Rc::from((0..4096).map(|i| i as u8).collect::<Vec<_>>());
+        let source = Value::Buffer(bytes.clone());
+        let copy = invoke(&mut registry, 16, &[source, Value::Null, Value::Null]);
+        assert_eq!(super::bytes(&copy).unwrap().as_ref(), bytes.as_ref());
+        assert_eq!(view(&copy).unwrap().kind, 10);
+        assert_eq!(registry.storage_bytes(), 4096);
+        set(view(&copy).unwrap(), 255, &n(17)).unwrap();
+        assert_eq!(bytes[255], 255);
+        assert_eq!(get(view(&copy).unwrap(), 255).unwrap(), n(17));
+        let empty = Value::Buffer(Rc::from(Vec::<u8>::new()));
+        let empty_copy = invoke(&mut registry, 16, &[empty, Value::Null, Value::Null]);
+        assert!(super::bytes(&empty_copy).unwrap().as_ref().is_empty());
+    }
+
+    #[test]
+    fn buffer_from_byte_views_copies_only_view_bounds_without_aliasing() {
+        for kind in [1, 2, 10] {
+            let mut registry = Registry::default();
+            let backing = registry.allocate(8, 0).unwrap();
+            backing
+                .bytes
+                .borrow_mut()
+                .copy_from_slice(&[10, 20, 0, 127, 128, 255, 30, 40]);
+            let source = registry.view(backing.clone(), kind, 2, 4).unwrap();
+            let copy = invoke(&mut registry, 16, &[source, Value::Null, Value::Null]);
+            assert_eq!(bytes(&copy).unwrap().as_ref(), &[0, 127, 128, 255]);
+            assert!(!Rc::ptr_eq(&backing, &view(&copy).unwrap().backing));
+            backing.bytes.borrow_mut()[2] = 11;
+            set(view(&copy).unwrap(), 3, &n(12)).unwrap();
+            assert_eq!(backing.bytes.borrow()[5], 255);
+            assert_eq!(bytes(&copy).unwrap().as_ref(), &[0, 127, 128, 12]);
+            let empty = registry.view(backing.clone(), kind, 8, 0).unwrap();
+            let empty_copy = invoke(&mut registry, 16, &[empty, Value::Null, Value::Null]);
+            assert!(bytes(&empty_copy).unwrap().as_ref().is_empty());
+            drop(backing);
+            assert_eq!(bytes(&copy).unwrap().as_ref(), &[0, 127, 128, 12]);
+        }
+    }
+
+    #[test]
+    fn buffer_from_nonbyte_views_keeps_element_conversion_and_dataview_rejection() {
+        let mut registry = Registry::default();
+        let words = registry.owned(4, 2, 0).unwrap();
+        set(view(&words).unwrap(), 0, &n(0x1234)).unwrap();
+        set(view(&words).unwrap(), 1, &n(0xabff)).unwrap();
+        let copy = invoke(&mut registry, 16, &[words, Value::Null, Value::Null]);
+        assert_eq!(bytes(&copy).unwrap().as_ref(), &[0x34, 0xff]);
+        let floats = registry.owned(7, 3, 0).unwrap();
+        for (i, value) in [-1.5, 257.9, f64::NAN].into_iter().enumerate() {
+            set(view(&floats).unwrap(), i, &Value::Number(value)).unwrap();
+        }
+        let copy = invoke(&mut registry, 16, &[floats, Value::Null, Value::Null]);
+        assert_eq!(bytes(&copy).unwrap().as_ref(), &[255, 1, 0]);
+        let signed = registry.owned(0, 1, 0).unwrap();
+        set(view(&signed).unwrap(), 0, &Value::Number(-128.0)).unwrap();
+        let copy = invoke(&mut registry, 16, &[signed, Value::Null, Value::Null]);
+        assert_eq!(bytes(&copy).unwrap().as_ref(), &[128]);
+        let backing = registry.allocate(4, 0).unwrap();
+        let data = registry.view(backing, 9, 0, 4).unwrap();
+        assert!(registry
+            .operation(16, &[&data, &Value::Null, &Value::Null], 0)
+            .unwrap_err()
+            .contains("DataView has no indexed elements"));
+    }
+
+    #[test]
+    fn buffer_from_bulk_copy_preserves_combined_allocation_quota() {
+        for kind in [None, Some(1), Some(2), Some(10)] {
+            let mut registry = Registry::default();
+            let source = match kind {
+                None => Value::Buffer(Rc::from(vec![0x5a; 1024])),
+                Some(kind) => {
+                    let backing = registry.allocate(1028, 0).unwrap();
+                    backing.bytes.borrow_mut().fill(0x5a);
+                    registry.view(backing, kind, 2, 1024).unwrap()
+                }
+            };
+            let baseline = registry.storage_bytes();
+            let budget = MAX_STRING_STORAGE_BYTES - baseline - 1024;
+            assert!(registry
+                .operation(16, &[&source, &Value::Null, &Value::Null], budget + 1)
+                .unwrap_err()
+                .contains("live value storage exceeds 4 MiB"));
+            assert_eq!(registry.storage_bytes(), baseline);
+            let copy = registry
+                .operation(16, &[&source, &Value::Null, &Value::Null], budget)
+                .unwrap();
+            assert_eq!(registry.storage_bytes(), baseline + 1024);
+            assert_eq!(bytes(&copy).unwrap().as_ref(), &[0x5a; 1024]);
+            assert!(registry
+                .operation(16, &[&source, &Value::Null, &Value::Null], budget)
+                .is_err());
+            drop(copy);
+            assert_eq!(registry.storage_bytes(), baseline);
+        }
+    }
+
+    #[test]
     fn buffer_aliases_copy_constructors_and_pattern_overlap() {
         let mut registry = Registry::default();
         let buffer = invoke(
@@ -1568,3 +1706,72 @@ mod tests {
 #[cfg(test)]
 #[path = "buffer_primitive_tests.rs"]
 mod primitive_tests;
+
+#[cfg(test)]
+mod owned_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn owned_buffer_adoption_moves_payload_and_charges_aliases_once() {
+        let mut registry = Registry::default();
+        let payload = vec![1, 2, 3, 4];
+        let original = payload.as_ptr();
+        let value = registry.adopt_bytes(payload, 0).unwrap();
+        assert_eq!(bytes(&value).unwrap().as_ref().as_ptr(), original);
+        let Value::ByteView(owner) = &value else {
+            panic!("expected mutable Buffer")
+        };
+        assert_eq!(owner.kind, 10);
+        let alias = registry.view(owner.backing.clone(), 10, 1, 2).unwrap();
+        let Value::ByteView(shared) = &alias else {
+            unreachable!()
+        };
+        shared.backing.bytes.borrow_mut()[1] = 99;
+        assert_eq!(bytes(&value).unwrap().as_ref(), &[1, 99, 3, 4]);
+        assert_eq!(registry.storage_bytes(), 4);
+        drop(value);
+        assert_eq!(registry.storage_bytes(), 4);
+        drop(alias);
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn owned_buffer_adoption_preserves_payload_backing_and_view_quotas() {
+        let mut registry = Registry::default();
+        assert!(registry
+            .adopt_bytes(vec![0; 5], MAX_STRING_STORAGE_BYTES - 4)
+            .is_err());
+        assert!(registry
+            .adopt_bytes(vec![0; MAX_BUFFER_BYTES + 1], 0)
+            .is_err());
+        assert_eq!(registry.storage_bytes(), 0);
+        let mut retained = Vec::new();
+        for _ in 0..MAX_BACKINGS {
+            retained.push(registry.adopt_bytes(vec![7], 0).unwrap());
+        }
+        assert!(registry.adopt_bytes(vec![8], 0).is_err());
+        retained.pop();
+        retained.push(registry.adopt_bytes(vec![8], 0).unwrap());
+        assert_eq!(registry.storage_bytes(), MAX_BACKINGS);
+        drop(retained);
+        let value = registry.adopt_bytes(vec![9], 0).unwrap();
+        let Value::ByteView(owner) = &value else {
+            unreachable!()
+        };
+        let mut aliases = Vec::new();
+        for _ in 1..MAX_VIEWS {
+            aliases.push(registry.view(owner.backing.clone(), 10, 0, 1).unwrap());
+        }
+        assert!(registry.adopt_bytes(vec![10], 0).is_err());
+        assert_eq!(
+            registry.storage_bytes(),
+            1,
+            "failed adoption must drop its backing"
+        );
+        drop(aliases);
+        drop(value);
+        assert_eq!(registry.storage_bytes(), 0);
+        let empty = registry.adopt_bytes(Vec::new(), 0).unwrap();
+        assert!(bytes(&empty).unwrap().as_ref().is_empty());
+    }
+}

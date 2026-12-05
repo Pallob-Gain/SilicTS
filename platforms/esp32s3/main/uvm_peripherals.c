@@ -2,6 +2,7 @@
  * Interrupts enqueue observations only. Application callbacks run on the VM
  * owner task. These drivers expose the subset documented by the uVM SDK. */
 #include "uvm_peripherals.h"
+#include "uvm_platform.h"
 #include "uvm_board_config.h"
 #include <stdbool.h>
 #include <math.h>
@@ -105,7 +106,7 @@ static portMUX_TYPE event_lock = portMUX_INITIALIZER_UNLOCKED;
 typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;
 static QueueHandle_t gpio_events;
 static bool interrupt_pins[49];
-static bool owns_gpio_service;
+static bool gpio_service_acquired;
 static volatile bool gpio_overflow;
 #endif
 
@@ -137,11 +138,11 @@ int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) {
     if (!gpio_events) {
         gpio_events = xQueueCreate(GPIO_QUEUE_LENGTH, sizeof(gpio_event));
         if (!gpio_events) return ESP_ERR_NO_MEM;
-        esp_err_t error = gpio_install_isr_service(0);
-        if (error == ESP_OK) owns_gpio_service = true;
-        else if (error != ESP_ERR_INVALID_STATE) {
+        esp_err_t error = uvm_gpio_isr_service_acquire();
+        if (error != ESP_OK) {
             vQueueDelete(gpio_events); gpio_events = NULL; return error;
         }
+        gpio_service_acquired = true;
     }
     /* The portable event filter needs both transitions to recognize repeated
      * rising-only/falling-only callbacks. Debouncing and requested-edge
@@ -200,15 +201,18 @@ void uvm_gpio_interrupt_close_all(void) {
     for (uint32_t pin = 0; pin < 49; pin++) if (interrupt_pins[pin]) {
         uvm_gpio_interrupt_remove(pin);
     }
-    /* Native-library disposal precedes hardware teardown. Never uninstall a
-     * service owned by another native integration. */
-    if (owns_gpio_service) { gpio_uninstall_isr_service(); owns_gpio_service = false; }
     portENTER_CRITICAL(&event_lock);
     QueueHandle_t detached = gpio_events;
     gpio_events = NULL;
     gpio_overflow = false;
     portEXIT_CRITICAL(&event_lock);
     if (detached) vQueueDelete(detached);
+    /* Touch/native components can still own the shared service after this
+     * queue is retired. Release only this component's lifecycle lease. */
+    if (gpio_service_acquired) {
+        uvm_gpio_isr_service_release();
+        gpio_service_acquired = false;
+    }
 }
 #else
 int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) { return ESP_ERR_NOT_SUPPORTED; }

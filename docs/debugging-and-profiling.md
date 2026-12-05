@@ -79,34 +79,84 @@ The native embedding APIs are `Runtime::profile_snapshot()`,
 ## Physical touch sampling
 
 For GUI firmware using the FT6336G driver, `--profile` also enables bounded,
-owner-task touch counters. The `profile` command reports `samples`, `down`,
+native acquisition counters. To measure normal playback without managed function
+timing, use the independent opt-in environment setting instead:
+
+```powershell
+$env:UVM_TOUCH_PROFILE = '1'
+node tools/silicts.mjs firmware out/music.uvm --console usb -o out/music-touch-device
+Remove-Item Env:UVM_TOUCH_PROFILE
+```
+
+Omit `--profile` for this diagnostic build. The setting accepts only `0` or `1`
+(and an unset/empty value disables it); enabling it requires a selected touch
+driver with profiling support. It compiles the driver's existing counter hooks
+only in its own C sources, preserving the locked source fingerprint. The manifest
+records `touchProfiling` and `ownerLoopProfiling` independently of `profiling`.
+Function timing stays disabled when `--profile` is absent.
+
+This mode also reports `Owner phase=poll_events`, `phase=refresh`, and
+`phase=present`, each with `count`, `total_us`, and `max_us`. These are elapsed
+owner-thread times: polling includes callbacks, Promise jobs and bindings;
+refresh includes log output, widget synchronization, layout and Canvas command
+rasterization; presentation includes dirty LVGL redraws and physical display
+transfers. Idle calls count too, so compare maxima as well as totals/counts.
+These counters include synchronous waits and OS preemption, without tracing
+individual managed function calls. `profile reset` clears owner timings alongside
+touch counters. A normal build with the environment setting removed and without
+`--profile` includes neither counter group.
+
+The `profile` command reports `samples`, `down`,
 `move`, `up`, `errors`, `max_gap_us`, and `max_read_us`. No touch counter storage,
 extra clock reads, or reporting code is included in ordinary firmware or in
 firmware without that driver.
 
-`max_gap_us` is the largest interval between actual I2C read starts, excluding
-calls skipped by the existing 20 ms polling gate. `max_read_us` is the longest
-I2C read duration. Samples include unchanged contacts, rejected coordinates,
-and failed reads; down/move/up count only observations returned by the driver.
-They are not counts of physical finger contacts or accepted LVGL clicks.
-Counters reset on successful touch initialization and `profile reset`; closing
-the device preserves its last counters for inspecting a failure. Resetting
-counters does not change pressed state or the next polling deadline.
+A separate `Touch worker minimum_free_stack_bytes=N` line reports the native
+acquisition task's minimum free stack since it was created (ESP-IDF bytes).
+The allocation is currently 4096 bytes. Zero means the worker is closed;
+`profile reset` does not reset this FreeRTOS task-lifetime high-water mark.
+The query runs only for an explicit diagnostic `profile` command, and both its
+function and stack scan are omitted from ordinary firmware. Measure actual
+acquisition/error paths before reducing the allocation; an idle sample alone
+does not establish worst-case stack use.
 
-The driver samples on the application owner task. Display transfers and long
-synchronous handlers can lengthen the interval beyond 20 ms. A complete press
-and release between actual reads may be unobserved; these counters cannot count
-an event the sensor never reported. This is a sampling limitation, not evidence
-that a particular missed tap has that cause.
+`samples` counts actual I2C acquisitions performed by the native touch worker,
+not calls to the owner's nonblocking event dequeue. In interrupt mode, idle
+periods normally produce no samples. `max_gap_us` is the largest interval
+between read starts during an active contact; intentional interrupt-idle waits
+are excluded. For a no-interrupt board's 20 ms fallback, every interval counts.
+`max_read_us` is the longest I2C read duration. Samples include unchanged
+contacts, rejected coordinates and failed reads. `down`/`move`/`up` count sensor
+transitions observed before motion coalescing, not dispatched LVGL clicks;
+`errors` counts I2C failures and unrecoverable event-queue overflow.
+
+Counter reads and resets synchronize with the native worker. Successful touch
+initialization and `profile reset` clear counters; closing preserves the last
+values for failure inspection. Resetting counters does not change contact
+state, queued input or worker wakeups. These seven fields retain their console
+format, but their acquisition semantics differ from the earlier owner-polling
+implementation. Do not compare an idle interrupt build's zero sample count or
+zero maximum gap with the old continuous-polling baseline as a latency result.
+
+The GPIO ISR only wakes acquisition. The worker samples independently of the
+application owner and queues observed down/move/up phases. The owner still
+must consume those events and render a response; acquisition timing therefore
+is not end-to-end input latency. A transition too short for the controller to
+report cannot be recovered from software counters. Record actual contacts
+alongside the owner-phase timings when investigating a missed tap.
 
 For scale, a full 320 x 240 RGB565 frame contains 1,228,800 bits: at 20 MHz SPI,
 its theoretical pixel-wire time is 61.44 ms, before command and software overhead.
 That is a calculated lower bound for a full-frame transfer, **not a measured
 refresh time or touch latency**. Partial redraws transfer fewer pixels. Compare
-the measured polling gaps during the affected interaction before changing
-polling or rendering behavior; serial profile output itself also takes time.
+the acquisition gaps and owner-phase timing during the affected interaction
+before changing capture or rendering behavior; serial profile output itself also takes time.
 
-The profiling widgets firmware was built and uploaded to the Hosyond ESP32-S3
+### Earlier owner-polling baseline
+
+The following measurements predate interrupt-driven acquisition and are retained
+for context; they do not validate the current interrupt path. The profiling
+widgets firmware was built and uploaded to the Hosyond ESP32-S3
 on COM46. After resetting counters, 160 idle samples reported no I2C errors,
 a 24,981 µs maximum read-start gap and a 332 µs maximum read duration. Five
 console-injected button clicks produced five callback invocations and the expected

@@ -323,7 +323,15 @@ impl Simulator {
     }
 
     fn completed(&mut self, command: &str) -> Result<(), String> {
-        if let Err(error) = self.renderer.sync(&self.session.snapshot) {
+        let healthy = self.healthy();
+        let updated = self.renderer.sync(&self.session.snapshot).and_then(|()| {
+            if let Some(preview) = &self.preview {
+                self.renderer.apply_staged_canvas(preview.width, preview.height, healthy)?;
+                self.session.acknowledge_canvases(&self.renderer)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = updated {
             self.host_error = Some(error.clone());
             self.renderer.clear_textures();
             self.stop_serial();
@@ -505,17 +513,21 @@ impl Simulator {
             return;
         }
         let healthy = self.healthy();
-        if let Err(error) = self.renderer.paint(
-            context,
-            size,
-            preview.width,
-            preview.height,
-            healthy,
-            self.session.snapshot["displayBrightness"]
-                .as_f64()
-                .unwrap_or(100.0),
-            |id| self.session.load_asset(id),
-        ) {
+        if let Err(error) = self
+            .renderer
+            .paint(
+                context,
+                size,
+                preview.width,
+                preview.height,
+                healthy,
+                self.session.snapshot["displayBrightness"]
+                    .as_f64()
+                    .unwrap_or(100.0),
+                |id| self.session.load_asset(id),
+            )
+            .and_then(|()| self.session.acknowledge_canvases(&self.renderer))
+        {
             self.host_error = Some(error.clone());
             self.message = error.clone();
             self.session.append_log("error", &error);

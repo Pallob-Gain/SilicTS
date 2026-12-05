@@ -1,5 +1,6 @@
 // uVM static component composition. Project license not yet selected.
 import ts from 'typescript';
+import { canvasReference } from './widgets.mjs';
 
 const unwrap = node => { while (ts.isParenthesizedExpression(node)) node = node.expression; return node; };
 const scalar = value => value === null || ['number', 'string', 'boolean'].includes(typeof value);
@@ -42,6 +43,8 @@ export class ComponentTemplates {
 			const value = unwrap(attribute.initializer.expression), state = this.state(value);
 			if (state !== undefined) props.set(name, { kind: 'state', id: state });
 			else {
+				const reference = canvasReference(compiler, value);
+				if (reference) { props.set(name, { kind: 'ref', node: reference }); continue; }
 				const forwarded = this.prop(value);
 				const constant = forwarded?.kind === 'scalar' ? forwarded.value : compiler.staticValue(value);
 				if (!scalar(constant)) compiler.fail(value, 'Component props support state handles and static scalar values only');

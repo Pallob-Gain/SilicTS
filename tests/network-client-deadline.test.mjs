@@ -36,3 +36,30 @@ for (const kind of ['tcp', 'tls']) {
 		assert.equal(invalid.calls.length, 0);
 	});
 }
+
+// A live media body may outlive connection setup; each streaming read still
+// shares one bounded deadline across every chunk-header/body/trailer read.
+async function liveResponse(parts, setupMs = 10) {
+	const source = await readFile(new URL('../sdk/http/client-core.ts', import.meta.url), 'utf8');
+	const js = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+	let now=0,closed=false,delay=0;const exports={};
+	const require=name=>name==='../system/index'?{timer:{getMicroseconds:()=>now}}:name==='./encoding'?{headerName:value=>value.toLowerCase()}:assert.fail(name);
+	new Function('require','exports',js)(require,exports);
+	const socket={async write(){},async close(){closed=true;},async read(){now+=delay;return parts.shift()??Buffer.alloc(0);}};
+	const response=await exports.executeStream(exports.prepare({host:'localhost',timeoutMs:setupMs},80),async()=>socket);
+	return {response,advance:us=>{now+=us;},delay:us=>{delay=us;},closed:()=>closed};
+}
+test('HTTP streaming reads outlive setup deadline while ordinary read retains total timeout',async()=>{
+	const test=await liveResponse([Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'),Buffer.from('3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n')]);
+	test.advance(50000);assert.equal((await test.response.readStream(3,20)).toString(),'abc');
+	await assert.rejects(test.response.read(),/deadline exceeded/);assert.equal(test.closed(),true);
+	const stream=await liveResponse([Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n'),Buffer.from('abc')]);
+	stream.advance(100000);assert.equal((await stream.response.readStream(4096,10)).toString(),'abc');
+	stream.advance(100000);assert.equal((await stream.response.readStream()).length,0);assert.equal(stream.closed(),true);
+});
+test('HTTP streaming timeout bounds chunk framing and validates timeout without closing',async()=>{
+	const stream=await liveResponse([Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'),Buffer.from('3'),Buffer.from('\r'),Buffer.from('\nabc')]);
+	for(const timeout of [0,-1,0.5,60001,Infinity,NaN])await assert.rejects(stream.response.readStream(4096,timeout),/timeout must be/);
+	assert.equal(stream.closed(),false);stream.delay(4000);
+	await assert.rejects(stream.response.readStream(4096,10),/deadline exceeded/);assert.equal(stream.closed(),true);
+});

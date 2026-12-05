@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { publicResources } from '../compiler/resources.mjs';
+import { crc32 } from '../compiler/bytecode.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
@@ -81,4 +82,30 @@ test('public resource compiler rejects unsafe filenames and preserves raw binary
 	assert.deepEqual(publicResources(directory, 'embedded')[0].data, bytes);
 	await writeFile(join(directory, 'unsafe name.txt'), 'no');
 	assert.throws(() => publicResources(directory, 'embedded'), /filename/);
+});
+
+
+test('resource read v2 delivers an owned writable Buffer and v1 packages remain compatible',async()=>{
+	await mkdir(join(root,'out'),{recursive:true});
+	const directory=await mkdtemp(join(root,'out','resource-owned-')),publicDir=join(directory,'public');await mkdir(publicDir);
+	await writeFile(join(publicDir,'bytes.bin'),Buffer.from([1,2,3,4,5,6]));
+	const owned=`import {info,read} from '@silicts/resources';const file=info('/bytes.bin');if(!file)throw new Error('missing');
+const first=read(file.id,0,4);console.log('BUFFER',Buffer.isBuffer(first),first.readUInt16LE(0));
+const alias=first.subarray(1,3);alias[0]=99;console.log('ALIAS',first[1],first.length,alias.length);
+const second=read(file.id,0,4);console.log('INDEPENDENT',second[1],second!==first);
+console.log('EOF',read(file.id,6,1).length);try{read(file.id,0,4097);}catch(error){console.log('BOUND',error instanceof Error);}`;
+	const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
+	const input=join(directory,'owned.uvm'),artifact=compileSourceArtifact(owned,{fileName:join(directory,'main.ts'),target:'desktop',assets:'embedded',publicDir});
+	await writeFile(input,artifact.binary);
+	const snapshots=execute(runtime,[input]);
+	assert.deepEqual(snapshots[0].logs,['BUFFER true 513','ALIAS 99 4 2','INDEPENDENT 2 true','EOF 0','BOUND true']);
+	assert.deepEqual(snapshots[1].logs,snapshots[0].logs);assert.ok(snapshots.every(snapshot=>!snapshot.faulted));
+	const legacy=compileSourceArtifact(`import{read}from'@silicts/resources';const bytes=Buffer.from(read(0,0,4));console.log('LEGACY',bytes.toString('hex'));`,{fileName:join(directory,'legacy.ts'),target:'desktop',assets:'embedded',publicDir}).binary;
+	const name=Buffer.from('uvm.resource.read'),position=legacy.indexOf(name);assert.ok(position>=0);assert.equal(legacy.indexOf(name,position+1),-1);
+	const version=position+name.length;assert.equal(legacy.readUInt16LE(version),2);legacy.writeUInt16LE(1,version);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);
+	const oldInput=join(directory,'legacy.uvm');await writeFile(oldInput,legacy);const old=execute(runtime,[oldInput]);
+	assert.deepEqual(old[0].logs,['LEGACY 01020304']);assert.deepEqual(old[1].logs,old[0].logs);assert.ok(old.every(snapshot=>!snapshot.faulted));
+	legacy.writeUInt16LE(3,version);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);const unknown=join(directory,'unknown.uvm');await writeFile(unknown,legacy);
+	const rejected=spawnSync(runtime,[unknown,'--inspect'],{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
+	assert.equal(rejected.status,1);assert.match(rejected.stderr,/unsupported native import name or version/);
 });

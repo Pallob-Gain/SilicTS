@@ -673,6 +673,48 @@ fn native_tabs_and_scroll_view_own_child_geometry_and_input() {
 }
 
 #[test]
+fn native_canvas_draws_commands_and_updates_without_input_echo() {
+    let (mut r, mut s) = renderer(vec![
+        root(),
+        node(
+            1,
+            Some(0),
+            "Canvas",
+            json!({"width":160,"height":160}),
+            json!({"capacity":8}),
+            json!([
+                [1, 10, 10, 150, 20, 0, 0x8673ff, 3],
+                [2, 20, 40, 60, 30, 6, 0x22aa55, 0],
+                [3, 80, 110, 30, 0, 180, 0xff6633, 4],
+                [0, 0, 0, 0, 0, 0, 0, 0]
+            ]),
+        ),
+    ]);
+    let empty_reference = {
+        let (mut blank, _) = renderer(vec![
+            root(),
+            node(
+                1,
+                Some(0),
+                "Canvas",
+                json!({"width":160,"height":160}),
+                json!({"capacity":8}),
+                serde_json::Value::Null,
+            ),
+        ]);
+        frame(&mut blank)
+    };
+    let first = frame(&mut r);
+    // Commands must actually paint pixels compared with an empty canvas.
+    assert_ne!(first, empty_reference);
+    s["widgets"][1]["value"] = json!([[1, 10, 10, 150, 90, 0, 0x8673ff, 3]]);
+    r.sync(&s).unwrap();
+    let second = frame(&mut r);
+    assert_ne!(first, second);
+    assert!(r.poll_native_event().is_none());
+}
+
+#[test]
 fn native_chart_and_gauge_frames_update_without_input_echo() {
     let (mut r, mut s) = renderer(vec![
         root(),

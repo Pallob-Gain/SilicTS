@@ -10,8 +10,12 @@ pub mod aot;
 mod async_state;
 mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
+pub mod canvas;
+pub mod video;
 mod collections;
 pub mod host_view;
+#[cfg(feature = "native-widgets")]
+mod ui_events;
 mod values;
 mod widgets;
 pub use values::valid_value_operation;
@@ -904,6 +908,9 @@ impl Package {
             b"UVMQ" => 26,
             b"UVMR" => 27,
             b"UVMS" => 28,
+            b"UVMT" => 29,
+            b"UVMU" => 30,
+            b"UVMV" => 31,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1061,8 +1068,10 @@ impl Package {
             let text = constant_string(&constants, reader.u16()?)?;
             let style = constant_string(&constants, reader.u16()?)?;
             add_string_storage(&mut decoded_strings, text.len() + style.len())?;
-            if kind > 15
+            if kind > 17
+                || (kind == 17 && version < 31)
                 || (kind >= 6 && version < 19)
+                || (kind == 16 && version < 29)
                 || (kind == 3 && version < 5)
                 || (kind == 4 && version < 6)
                 || (kind == 5 && version < 18)
@@ -1250,7 +1259,7 @@ impl Package {
                     4 if version >= 19 && matches!(record.kind, 9 | 14) => Property::Selected,
                     5 if version >= 19 && record.kind == 6 => Property::InputText,
                     6 if version >= 19 && record.kind == 10 => Property::Date,
-                    7 if version >= 19 && record.kind == 11 => Property::ChartData,
+                    7 if version >= 19 && matches!(record.kind, 11 | 16) => Property::ChartData,
                     8 if version >= 19 && record.kind == 12 => Property::GaugeValue,
                     _ => return Err("invalid property binding kind or target".into()),
                 };
@@ -1347,10 +1356,11 @@ impl Package {
                     return Err("invalid callable arity".into());
                 }
                 if startup == Some(id)
-                    || events
-                        .iter()
-                        .enumerate()
-                        .any(|(widget, event)| *event == Some(id) && widgets[widget].kind == 2)
+                    || (version < 30
+                        && events
+                            .iter()
+                            .enumerate()
+                            .any(|(widget, event)| *event == Some(id) && widgets[widget].kind == 2))
                     || bindings.iter().any(|binding| binding.function == id)
                     || hardware.as_ref().is_some_and(|hardware| {
                         hardware
@@ -1504,7 +1514,7 @@ impl Package {
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
-                native::Import::ResourceInfo | native::Import::ResourceRead
+                native::Import::ResourceInfo | native::Import::ResourceRead | native::Import::ResourceReadOwned
             )
         }) {
             return Err("raw resource imports require UVM15".into());
@@ -1547,6 +1557,20 @@ impl Package {
                     return Err("duplicate native widget descriptor".into());
                 }
                 widget.control = Some(widgets::parse(widget.kind, config)?);
+                if widget
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| matches!(control.data, widgets::Data::Canvas))
+                {
+                    if version < 30 {
+                        return Err("Canvas 2d context requires UVM30".into());
+                    }
+                    if bindings.iter().any(|binding| {
+                        binding.widget == id && binding.property == Property::ChartData
+                    }) {
+                        return Err("Canvas 2d context cannot have a reactive data binding".into());
+                    }
+                }
             }
             widgets::validate_tree(&mut widgets)?;
             for (id, widget) in widgets.iter().enumerate() {
@@ -1563,6 +1587,15 @@ impl Package {
                 }
             }
         }
+        #[cfg(feature = "canvas2d")]
+        if version < 30
+            && native_imports
+                .iter()
+                .any(|import| matches!(import, native::Import::Canvas(_)))
+        {
+            return Err("Canvas context imports require UVM30".into());
+        }
+        if version < 31 && native_imports.iter().any(|import|import.name().starts_with("silicts.video.")) { return Err("Video imports require UVM31".into()); }
         if version >= 20 {
             let description = hardware
                 .as_mut()
@@ -1605,8 +1638,9 @@ impl Package {
             assets.fonts = fonts::Fonts::read(&mut reader, widgets.len(), version >= 28)?;
         }
         let uses_audio = native_imports.iter().any(|import| {
-            matches!(import,
-            native::Import::Async(binding) if binding.name.starts_with("silicts.audio."))
+            matches!(import, native::Import::AudioIsSimulated)
+                || matches!(import,
+                native::Import::Async(binding) if binding.name.starts_with("silicts.audio."))
         });
         if version >= 28 {
             let description = hardware
@@ -1640,13 +1674,21 @@ impl Package {
             let Some(id) = *event else { continue };
             let function = &functions[id];
             let expected = usize::from(widgets[widget].kind != 2);
-            if function.arity != expected
-                || function.captures != 0
+            if function.arity != expected + function.captures
+                || (version < 30 && function.captures != 0)
+                || (function.captures > 0
+                    && callables
+                        .as_ref()
+                        .is_none_or(|items| items[id] != Some(function.arity)))
                 || function.receives_this
                 || function.rest_index.is_some()
             {
                 return Err("widget event callback has invalid parameter metadata".into());
             }
+        }
+        #[cfg(feature = "native-widgets")]
+        if version < 30 && native_imports.contains(&native::Import::UiBindEvent) {
+            return Err("captured widget event imports require UVM30".into());
         }
         if version < 18 && native_imports.contains(&native::Import::DisplayBrightness) {
             return Err("display brightness imports require UVM18".into());
@@ -2306,6 +2348,11 @@ struct NativeState {
     filesystem: filesystem::Service,
     #[cfg(not(target_os = "espidf"))]
     audio: audio::Service,
+    canvas: canvas::State,
+    #[cfg(feature = "native-widgets")]
+    video: video::State,
+    #[cfg(feature = "native-widgets")]
+    ui_events: ui_events::State,
     buffers: buffers::Registry,
     values: values::Registry,
     io: io::State,
@@ -2341,6 +2388,19 @@ impl NativeState {
             + self.buffers.storage_bytes()
             + self.values.storage_bytes()
             + self.io.storage_bytes()
+            + self.canvas.storage_bytes()
+            + self.ui_callback_storage_bytes()
+    }
+
+    fn ui_callback_storage_bytes(&self) -> usize {
+        #[cfg(feature = "native-widgets")]
+        {
+            self.ui_events.storage_bytes() + self.video.storage_bytes()
+        }
+        #[cfg(not(feature = "native-widgets"))]
+        {
+            0
+        }
     }
 
     fn external_retained_storage_bytes(&self) -> usize {
@@ -2865,6 +2925,8 @@ impl Runtime {
         self.native.filesystem.shutdown();
         #[cfg(not(target_os = "espidf"))]
         self.native.audio.shutdown();
+        #[cfg(feature = "native-widgets")]
+        self.native.ui_events.clear();
         self.native.release_managed_values();
         self.states.clear();
         self.widgets.clear();
@@ -2912,6 +2974,13 @@ impl Runtime {
             .map(|state| state.initial.clone())
             .collect();
         self.widgets = self.package.widgets.clone();
+        self.native.canvas = canvas::State::configure(&self.widgets);
+        #[cfg(feature = "native-widgets")]
+        { self.native.video = video::State::configure(&self.widgets); }
+        #[cfg(feature = "native-widgets")]
+        {
+            self.native.ui_events = ui_events::State::configure(&self.package);
+        }
         self.live_strings = self.states.iter().map(Value::string_bytes).sum::<usize>()
             + self
                 .widgets
@@ -3148,6 +3217,15 @@ impl Runtime {
                 }
             }
         }
+        self.native.canvas.publish(|id| {
+            if !self
+                .updates
+                .iter()
+                .any(|(widget, property, _)| *widget == id && *property == Property::ChartData)
+            {
+                self.updates.push((id, Property::ChartData, Value::Null));
+            }
+        });
         Ok(())
     }
 
@@ -3180,7 +3258,7 @@ impl Runtime {
             }
             ancestor = self.widgets[id].parent;
         }
-        self.event(function, "click");
+        self.widget_event(widget, function, "click", &[]);
         Ok(())
     }
 
@@ -3210,7 +3288,7 @@ impl Runtime {
             }
             ancestor = self.widgets[id].parent;
         }
-        self.event_arguments(function, "change", &[Value::Number(value)]);
+        self.widget_event(widget, function, "change", &[Value::Number(value)]);
         Ok(())
     }
 
@@ -3261,8 +3339,32 @@ impl Runtime {
             .ok_or("missing native widget configuration")?
             .value(item.kind, &value)?;
         let function = self.package.events[widget].ok_or("widget has no input handler")?;
-        self.event_arguments(function, "input", &[value]);
+        self.widget_event(widget, function, "input", &[value]);
         Ok(())
+    }
+
+    fn widget_event(
+        &mut self,
+        widget: usize,
+        function: usize,
+        phase: &'static str,
+        arguments: &[Value],
+    ) {
+        #[cfg(feature = "native-widgets")]
+        if let Some(callback) = self.native.ui_events.callback(widget) {
+            let async_state::Callable::Function { function, captures } = callback.as_ref() else {
+                unreachable!("verified widget callback")
+            };
+            let mut values = Vec::with_capacity(captures.len() + arguments.len());
+            values.extend(captures.iter().cloned());
+            values.extend(arguments.iter().cloned());
+            self.event_arguments(*function, phase, &values);
+            return;
+        }
+        #[cfg(not(feature = "native-widgets"))]
+        let _ = widget;
+        // An unbound captured callback fails the existing exact-arity guard.
+        self.event_arguments(function, phase, arguments);
     }
 
     // All external application callbacks share this execution/flush boundary.
@@ -3462,7 +3564,11 @@ impl Runtime {
                 output.push_str(",\"config\":");
                 output.push_str(&control.config);
                 output.push_str(",\"value\":");
-                control.data.json(&mut output);
+                if matches!(control.data, widgets::Data::Canvas) {
+                    self.native.canvas.view(id).json(&mut output);
+                } else {
+                    control.data.json(&mut output);
+                }
             }
             if widget.control.is_some() || !widget.enabled {
                 let _ = write!(output, ",\"enabled\":{}", widget.enabled);
@@ -3503,12 +3609,16 @@ impl Runtime {
                     | Property::Date
                     | Property::GaugeValue
             ) {
-                self.widgets[*id]
+                let data = &self.widgets[*id]
                     .control
                     .as_ref()
                     .expect("verified native widget")
-                    .data
-                    .json(&mut output);
+                    .data;
+                if matches!(data, widgets::Data::Canvas) {
+                    self.native.canvas.view(*id).json(&mut output);
+                } else {
+                    data.json(&mut output);
+                }
             } else {
                 value.json(&mut output);
             }

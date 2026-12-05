@@ -10,6 +10,7 @@ pub enum WidgetValue<'a> {
     Number(f64),
     Text(&'a str),
     Chart(&'a [Vec<f64>]),
+    Canvas(super::canvas::View<'a>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +94,7 @@ impl Runtime {
                     widgets::Data::Number(value) => WidgetValue::Number(*value),
                     widgets::Data::Text(value) => WidgetValue::Text(value),
                     widgets::Data::Chart(value) => WidgetValue::Chart(value),
+                    widgets::Data::Canvas => WidgetValue::Canvas(self.native.canvas.view(id)),
                 }
             } else if let Some(progress) = &widget.progress {
                 WidgetValue::Number(progress.value)

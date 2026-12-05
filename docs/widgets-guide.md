@@ -34,6 +34,7 @@ previous one.
 | `Dropdown` | `selected: number`, `onChange(number)` | Zero-based index; static `options`, 1..32 nonempty single-line strings |
 | `Calendar` | `value: string`, `onChange(string)` | Valid `YYYY-MM-DD`; `minYear`/`maxYear` inside 1900..2100 |
 | `Chart` | Optional `data: number[][]` | `variant="line"` or `"bar"`; finite increasing `minimum`/`maximum`; 1..8 `series` with `name`, `color: '#rrggbb'`, and 1..256 `points` each |
+| `Canvas` | Optional `data: number[][]` | Native drawing surface and container; `capacity` 1..64 command rows of exactly 8 numbers `[op, a, b, c, d, e, color, width]` (op 1 line, 2 filled rect, 3 arc); children draw above the commands |
 | `Gauge` | `value: number` | `minimum`, `maximum`, `label`; native arc with value text |
 | `ScrollView` | Children | `direction="vertical"`, `"horizontal"`, or `"both"` |
 | `TabView` | `selected: number`, `onChange(number)` | 1..16 direct `Tab` children |
@@ -98,3 +99,7 @@ of enabled native widget constructors, not per-widget link selection. See
 The [widgets example](../examples/widgets/README.md) demonstrates the complete module.
 Native rendering does not imply a measured frame-rate or memory guarantee on every
 board; physical display/touch performance must be measured on the selected hardware.
+
+## Drawing with a Canvas context
+
+New drawings can use `<Canvas ref={drawing} />` and `drawing.current.getContext('2d')` from `@silicts/canvas`. See the [Canvas guide](canvas-guide.md) for the supported API, batching and memory bounds. The `data` form above remains the older retained-command interface; do not combine it with a ref.

@@ -98,6 +98,7 @@ test('firmware packs image, web and font resources into one verified aligned fla
 		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),[{...descriptors[1],path:'assets/../outside.bin'}],output),/Invalid external asset path/);
 		const oversized=Buffer.alloc(0x3f0001);await writeFile(join(directory,webPath),oversized);
 		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),[{...descriptors[1],byteLength:oversized.length,checksum:crc32(oversized)}],output,'network-4m'),/network-4m flash asset partition/);
+		await assert.rejects(packFirmwareAssets(join(directory,'app.uvm'),[{...descriptors[1],byteLength:oversized.length,checksum:crc32(oversized)}],output,'media-6m'),/media-6m flash asset partition.*2031616 available.*filesystem partitions will not be moved/);
 	}finally{assert.equal(dirname(directory),join(root,'out'));await rm(directory,{recursive:true,force:true});}
 });
 
