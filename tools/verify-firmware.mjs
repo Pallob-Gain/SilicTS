@@ -27,6 +27,7 @@ import { validateDriverSnapshots } from '../hardware/drivers.mjs';
 import { validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols, validateFirmwareExecutionValidatorSymbols, validateFirmwareRuntimeExecution } from './firmware-package-policy.mjs';
 import { validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 import { validateFirmwareFontValidation, validateFirmwareFontValidatorSymbols, validateFirmwareFontCacheBytes } from './firmware-font-policy.mjs';
+import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -42,6 +43,7 @@ export async function verifyFirmware(directory,tools) {
 	const board=firmwareBoard(manifest.hardware ?? manifest.target);
 	check(board.id===manifest.target,'Frozen board identity disagrees with firmware target');
 	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
+	if(manifest.memory!==undefined)check(JSON.stringify(manifest.memory)===JSON.stringify(resolveBoardMemory(board)),'Firmware memory disagrees with the frozen board profile');
 	let buildOptions,resolvedConfig;
 	if(manifest.buildOptions!==undefined) {
 		check(manifest.console!==undefined,'Firmware build options require a console descriptor');
@@ -53,7 +55,7 @@ export async function verifyFirmware(directory,tools) {
 		const configFile=await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json'));
 		const config=JSON.parse(await readFile(configFile,'utf8'));
 		resolvedConfig=config;
-		validateFirmwareMemoryConfig(config);
+		validateFirmwareMemoryConfig(config,board);
 		validateFirmwareBuildConfig(config,board,expected,buildOptions);
 	}
 	const layout=firmwareFlashLayout(manifest.flashLayout);

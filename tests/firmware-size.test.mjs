@@ -1,0 +1,103 @@
+// SilicTS build-time memory accounting regressions. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { firmwareSizeReport, formatFirmwareSizeReport } from '../tools/firmware-size.mjs';
+
+function sample() {
+	return {
+		// Captured from the pinned ESP-IDF size tool on a linked ESP32-S3 image.
+		// IRAM/DRAM address windows alias, but these groups already account for that.
+		idfSize: { used_dram: 0, dram_total: 0, used_iram: 16384, iram_total: 16384,
+			used_diram: 69075, diram_total: 341760, total_size: 701783 },
+		memory: { flash: { sizeMiB: 16 }, psram: { sizeMiB: 8, interface: 'octal' } },
+		layout: { applicationOffset: 0x10000, applicationBytes: 0x300000, assetsOffset: 0x310000, assetsBytes: 0x4f0000 },
+		applicationBytes: 701936, externalAssetBytes: 1024,
+		flashSegments: [{ offset: 0, bytes: 22304 }, { offset: 0x8000, bytes: 3072 },
+			{ offset: 0x10000, bytes: 701936 }, { offset: 0x310000, bytes: 1024 }],
+	};
+}
+
+test('flash percentages use actual upload images and partition capacities', () => {
+	const report = firmwareSizeReport(sample());
+	assert.equal(report.format, 'silicts-firmware-size-v1');
+	assert.deepEqual(report.flash.application, { usedBytes: 701936, capacityBytes: 3145728, percent: 22.31 });
+	assert.deepEqual(report.flash.assets, { usedBytes: 1024, capacityBytes: 5177344, percent: 0.02 });
+	assert.equal(report.flash.buildPayload.usedBytes, 728336);
+	assert.equal(report.flash.buildPayload.capacityBytes, 16777216);
+	assert.equal(report.flash.buildPayload.percent, 4.34);
+	// No ELF, sparse merged-image gaps, nor IDF total_size substitutes for binary bytes.
+	assert.notEqual(report.flash.application.usedBytes, sample().idfSize.total_size);
+	assert.ok(report.flash.buildPayload.usedBytes < sample().layout.assetsOffset);
+});
+
+test('static internal RAM uses disjoint physical-region accounting, not both aliases', () => {
+	const report = firmwareSizeReport(sample()).ram.staticInternal;
+	assert.equal(report.usedBytes, 85459);
+	assert.equal(report.capacityBytes, 358144);
+	assert.equal(report.percent, 23.86);
+	assert.equal(report.regions.dram.capacityBytes, 0);
+	assert.equal(report.regions.dram.percent, null);
+	assert.equal(report.regions.iram.percent, 100);
+	assert.equal(report.regions.diram.percent, 20.21);
+	assert.equal(report.capacityBasis, 'linker-regions-alias-deduplicated');
+	assert.notEqual(report.capacityBytes, 0x57700 + 0x53700);
+});
+
+test('dynamic RAM and PSRAM usage stay unknown rather than being reported as zero', () => {
+	for (const [sizeMiB, interfaceName] of [[2, 'quad'], [8, 'octal']]) {
+		const input = sample();
+		input.memory.psram = { sizeMiB, interface: interfaceName };
+		const report = firmwareSizeReport(input);
+		assert.deepEqual(report.ram.psram, { capacityBytes: sizeMiB * 1048576, interface: interfaceName, usedBytes: null, percent: null });
+		assert.deepEqual(report.ram.dynamicRuntime, { heapUsedBytes: null, stackUsedBytes: null });
+		const text = formatFirmwareSizeReport(report);
+		assert.match(text, /usage requires runtime measurement/);
+		assert.match(text, /runtime heap\/stacks not measured/);
+		assert.match(text, /excludes gaps and existing storage/);
+		assert.match(text, /Static internal RAM: 85,459 \/ 358,144 bytes \(23.86%\)/);
+	}
+});
+
+test('zero external assets and undeclared PSRAM have distinct meanings', () => {
+	const input = sample();
+	input.externalAssetBytes = 0; input.flashSegments.pop(); input.memory.psram = null;
+	const report = firmwareSizeReport(input);
+	assert.equal(report.flash.assets.percent, 0);
+	assert.equal(report.flash.assets.usedBytes, 0);
+	assert.equal(report.ram.psram, null);
+	assert.match(formatFirmwareSizeReport(report), /PSRAM: not declared/);
+});
+
+test('same payload written to separate addresses consumes both ranges', () => {
+	const input = sample();
+	input.flashSegments.push({ offset: 0x400000, bytes: input.applicationBytes });
+	const report = firmwareSizeReport(input);
+	assert.equal(report.flash.buildPayload.usedBytes, 728336 + 701936);
+});
+
+test('invalid or inconsistent source measurements fail rather than invent percentages', () => {
+	for (const bad of [NaN, Infinity, -1, 0.5, undefined, Number.MAX_SAFE_INTEGER + 1]) {
+		const input = sample(); input.idfSize.used_diram = bad;
+		assert.throws(() => firmwareSizeReport(input), /Invalid firmware size/);
+	}
+	for (const input of [{ ...sample(), idfSize: null }, { ...sample(), idfSize: [] }]) {
+		assert.throws(() => firmwareSizeReport(input), /Invalid ESP-IDF size summary/);
+	}
+	const zero = sample();
+	zero.idfSize = { used_dram: 0, dram_total: 0, used_iram: 0, iram_total: 0, used_diram: 0, diram_total: 0 };
+	assert.throws(() => firmwareSizeReport(zero), /no internal RAM regions/);
+	const missing = sample(); delete missing.idfSize.diram_total;
+	assert.throws(() => firmwareSizeReport(missing), /diram_total/);
+	const app = sample(); app.applicationBytes++;
+	assert.throws(() => firmwareSizeReport(app), /Application image size disagrees/);
+	const assets = sample(); assets.externalAssetBytes++;
+	assert.throws(() => firmwareSizeReport(assets), /External asset size disagrees/);
+});
+
+test('flash accounting rejects overlapping or out-of-range upload segments', () => {
+	const overlap = sample(); overlap.flashSegments.push({ offset: 100, bytes: 1000 });
+	assert.throws(() => firmwareSizeReport(overlap), /overlap/);
+	const outside = sample(); outside.flashSegments.push({ offset: 16 * 1048576, bytes: 1 });
+	assert.throws(() => firmwareSizeReport(outside), /exceed board flash/);
+	assert.throws(() => firmwareSizeReport({ ...sample(), flashSegments: [] }), /requires flash segments/);
+});

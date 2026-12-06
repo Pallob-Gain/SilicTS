@@ -1,4 +1,5 @@
 // SilicTS ESP-IDF configuration composition. Project license not yet selected.
+import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 const setting = line => /^(?:#\s*)?(CONFIG_[A-Z0-9_]+)(?:=|\s+is not set\s*$)/.exec(line.trim())?.[1];
 
@@ -12,9 +13,23 @@ export function mergeFirmwareSdkconfig(base, overrides) {
 }
 
 export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFirmwareOptions({}, board)) {
+	const memory = resolveBoardMemory(board);
+	if (!memory.psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
 	const settings = {
-		CONFIG_ESPTOOLPY_FLASHSIZE_8MB: board.firmware.flashSizeMiB === 8 ? 'y' : 'n',
-		CONFIG_ESPTOOLPY_FLASHSIZE_16MB: board.firmware.flashSizeMiB === 16 ? 'y' : 'n',
+		CONFIG_ESPTOOLPY_FLASHSIZE_8MB: memory.flash?.sizeMiB === 8 ? 'y' : 'n',
+		CONFIG_ESPTOOLPY_FLASHSIZE_16MB: memory.flash?.sizeMiB === 16 ? 'y' : 'n',
+		CONFIG_SPIRAM: 'y',
+		CONFIG_SPIRAM_MODE_QUAD: memory.psram.interface === 'quad' ? 'y' : 'n',
+		CONFIG_SPIRAM_MODE_OCT: memory.psram.interface === 'octal' ? 'y' : 'n',
+		CONFIG_SPIRAM_TYPE_AUTO: 'y',
+		CONFIG_SPIRAM_TYPE_ESPPSRAM16: 'n',
+		CONFIG_SPIRAM_TYPE_ESPPSRAM32: 'n',
+		CONFIG_SPIRAM_TYPE_ESPPSRAM64: 'n',
+		CONFIG_SPIRAM_SPEED_40M: 'n',
+		CONFIG_SPIRAM_SPEED_80M: 'y',
+		CONFIG_SPIRAM_SPEED_120M: 'n',
+		CONFIG_SPIRAM_USE_MALLOC: 'y',
+		CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND: 'y',
 		CONFIG_ESP_CONSOLE_UART_DEFAULT: 'n',
 		CONFIG_ESP_CONSOLE_UART_CUSTOM: console.transport === 'uart' ? 'y' : 'n',
 		CONFIG_ESP_CONSOLE_USB_CDC: 'n',
@@ -37,12 +52,21 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 }
 
 /** Check resolved Kconfig, including hidden choice values, rather than defaults. */
-export function validateFirmwareMemoryConfig(config) {
-	if (config.SPIRAM !== true || config.SPIRAM_MODE_OCT !== true || config.SPIRAM_USE_MALLOC !== true) {
-		throw new Error('Generated ESP-IDF configuration omitted board PSRAM; rebuild with the esp_psram component enabled');
+export function validateFirmwareMemoryConfig(config, board) {
+	const psram = board ? resolveBoardMemory(board).psram : { interface: 'octal' };
+	if (!psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
+	const selected = psram.interface === 'quad' ? 'SPIRAM_MODE_QUAD' : 'SPIRAM_MODE_OCT';
+	const other = psram.interface === 'quad' ? 'SPIRAM_MODE_OCT' : 'SPIRAM_MODE_QUAD';
+	if (config.SPIRAM !== true || config[selected] !== true || config[other] === true || config.SPIRAM_USE_MALLOC !== true) {
+		throw new Error(`Generated ESP-IDF configuration omitted board PSRAM or selected the wrong interface; expected ${psram.interface} PSRAM`);
 	}
 	if (config.STDATOMIC_S32C1I_SPIRAM_WORKAROUND !== true) {
 		throw new Error('Generated ESP-IDF configuration must enable STDATOMIC_S32C1I_SPIRAM_WORKAROUND for safe atomics in PSRAM');
+	}
+	if (board && (config.SPIRAM_TYPE_AUTO !== true
+		|| ['SPIRAM_TYPE_ESPPSRAM16', 'SPIRAM_TYPE_ESPPSRAM32', 'SPIRAM_TYPE_ESPPSRAM64'].some(key => config[key] === true)
+		|| config.SPIRAM_SPEED_80M !== true || config.SPIRAM_SPEED_40M === true || config.SPIRAM_SPEED_120M === true)) {
+		throw new Error('Generated ESP-IDF configuration must auto-detect PSRAM capacity at 80 MHz');
 	}
 }
 

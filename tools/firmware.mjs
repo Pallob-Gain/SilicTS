@@ -5,6 +5,8 @@ import { mkdir, readFile, writeFile, appendFile, copyFile, lstat, realpath, read
 import { basename, dirname, extname, join, resolve, relative, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { resolveBoardMemory } from '../hardware/board-packages.mjs';
+import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport } from './firmware-size.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
@@ -314,7 +316,7 @@ export async function buildFirmware(options) {
 	const buildEnv={...tools.env,IDF_COMPONENT_MANAGER:'0'};
 	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
-	validateFirmwareMemoryConfig(resolvedConfig);
+	validateFirmwareMemoryConfig(resolvedConfig,board);
 	const cxxDependencies={nativeLibraries:native.libraries,driverPackages:selectedDrivers,arduino:native.needsArduino};
 	const cxxRuntime=firmwareCxxPolicy(cxxDependencies);
 	validateFirmwareCxxConfig(resolvedConfig,cxxRuntime,cxxDependencies);
@@ -332,7 +334,7 @@ export async function buildFirmware(options) {
 	// loader in DIO and enable quad transfers later. Every merged segment must
 	// remain byte-identical to the corresponding individual flash artifact.
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
-	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
+	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,memory:resolveBoardMemory(board),flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	if(description.application?.boardPolicy)manifest.hardware=description.application;
 	manifest.driverPackages=selectedDrivers.map(({driver})=>driverSnapshot(driver));
 	manifest.packageValidation=firmwarePackageValidation(mode,binary);
@@ -356,8 +358,14 @@ export async function buildFirmware(options) {
 	if(threadStacks)manifest.threadStacks=threadStacks;
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
+	manifest.sizeReport=firmwareSizeReport({
+		idfSize:readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')}),
+		memory:manifest.memory,layout,applicationBytes:manifest.applicationBytes,externalAssetBytes:manifest.externalAssetBytes,
+		flashSegments:await Promise.all(manifest.flashFiles.map(async item=>({offset:Number(item.offset),bytes:(await stat(resolve(directory,item.file))).size}))),
+	});
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
+	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
 	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; audio ${features.audio?`enabled (${features.audioDriver})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);

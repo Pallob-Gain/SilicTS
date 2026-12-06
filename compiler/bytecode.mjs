@@ -43,7 +43,7 @@ class Writer {
 // SilicTS board policy is parsed once at mount. Keep JSON/schema processing in
 // the build tools; the MCU consumes this bounded binary hardware description.
 function writeBoardPolicy(writer, policy) {
-	if (!policy || ![1, 2].includes(policy.version)) throw new Error('Unsupported board policy version');
+	if (!policy || ![1, 2, 3].includes(policy.version)) throw new Error('Unsupported board policy version');
 	const out = new Writer();
 	const vector = (values, emit, maximum = 255) => {
 		if (!Array.isArray(values) || values.length > maximum) throw new Error('Board policy vector exceeds its limit');
@@ -84,8 +84,15 @@ function writeBoardPolicy(writer, policy) {
 			}, 16);
 		}
 		out.u16(driver.address ?? 65535); out.u32(driver.maxFrequencyHz);
-	}, policy.version === 2 ? 3 : 2);
-	if (policy.version === 2) vector(policy.i2sPorts, value => out.u8(value), 16);
+	}, policy.version >= 2 ? 3 : 2);
+	if (policy.version >= 2) vector(policy.i2sPorts, value => out.u8(value), 16);
+	if (policy.version >= 3) {
+		const ram = policy.psram;
+		if (ram !== null && (!ram || !(ram.interface === 'quad' ? [2, 4, 8] : ram.interface === 'octal' ? [4, 8, 16, 32, 64] : []).includes(ram.sizeMiB)))
+			throw new Error('Invalid board PSRAM policy');
+		out.u8(ram === null ? 0 : ram.interface === 'quad' ? 1 : 2);
+		out.u8(ram?.sizeMiB ?? 0);
+	}
 	const bytes = out.finish();
 	if (bytes.length > 65536) throw new Error('Board policy exceeds 64 KiB');
 	writer.parts.push(bytes);

@@ -26,7 +26,7 @@ test('ES3C28P canonical board and compatibility alias share verified physical wi
 	assert.equal(board.defaultAudio.microphone.model,'LMA2718B381-OA7');
 	const unused=validateHardwareConfig({target});
 	assert.equal(unused.audio,undefined);
-	assert.equal(createBoardPolicy(board,unused).version,1);
+	assert.equal(createBoardPolicy(board,unused).version,3);
 	assert.deepEqual(createBoardPolicy(board,unused).drivers,[]);
 });
 
@@ -94,9 +94,9 @@ test('audio driver manifests and frozen policies enforce the I2C control frequen
 	} finally { fs.rmSync(manifestFile,{force:true});fs.rmdirSync(directory); }
 });
 
-test('audio v2 frozen policy survives source-independent validation and pins exact selected driver', () => {
+test('audio memory policy survives source-independent validation and pins exact selected driver', () => {
 	const hardware=audio();hardware.boardPolicy=createBoardPolicy(resolveTarget(target),hardware);
-	assert.equal(hardware.boardPolicy.version,2);
+	assert.equal(hardware.boardPolicy.version,3);
 	assert.deepEqual(hardware.boardPolicy.i2sPorts,[0,1]);
 	assert.deepEqual(validateHardwareConfig(hardware),hardware);
 	const driver=resolveDriver('audio','es8311');
@@ -105,7 +105,7 @@ test('audio v2 frozen policy survives source-independent validation and pins exa
 	snapshot.manifest.vendor.version='999';
 	assert.throws(()=>validateDriverSnapshots([snapshot],hardware.boardPolicy.drivers),/fingerprints changed/);
 	const forged=structuredClone(hardware.boardPolicy);forged.version=1;forged.sha256=boardPolicyHash(forged);
-	assert.throws(()=>validateBoardPolicy(forged),/driver policy/);
+	assert.throws(()=>validateBoardPolicy(forged),/driver policy|PSRAM requires/);
 });
 
 test('audio native dependencies are selected independently from GUI and network', () => {

@@ -1,4 +1,5 @@
 // SilicTS firmware board and console configuration. Project license not selected.
+import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { resolveTarget, resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
 
 // Packages before explicit touch metadata inherited the onboard controller.
@@ -14,6 +15,7 @@ export function firmwareBoard(target) {
 	try { board = target && typeof target === 'object' ? resolveHardwareBoard(target) : resolveTarget(target); }
 	catch (error) { throw new Error(`Unsupported firmware target: ${error.message}`); }
 	if (board.chip !== 'esp32s3' || ![8, 16].includes(board.firmware?.flashSizeMiB)) throw new Error('Unsupported firmware target: requires an ESP32-S3 board with 8 or 16 MiB flash');
+	if (!resolveBoardMemory(board).psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
 	return board;
 }
 

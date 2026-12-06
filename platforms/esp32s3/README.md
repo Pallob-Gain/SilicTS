@@ -8,6 +8,20 @@ N8R8 reference profile uses 8 MiB flash and 8 MiB octal PSRAM.
 The [Hosyond ES3C28P profile](../../examples/hosyond-display/README.md) uses
 16 MiB flash, 8 MiB octal PSRAM, an ILI9341V panel and FT6336G touch input.
 
+PSRAM selection comes from the board's hardware description:
+`memory: { flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad' } }`.
+Both `quad` and `octal` use 80 MHz and ESP-IDF chip-type/capacity auto-detection;
+flash remains independently configured. The builder checks resolved Kconfig
+against the package's frozen memory policy and retains the PSRAM atomics
+workaround. Declared capacity is not a measurement of the attached device.
+
+Legacy ESP32-S3 descriptions/packages without memory metadata retain the previous
+8 MiB octal PSRAM assumption. Explicitly missing/null PSRAM is currently rejected
+by the firmware builder. The deprecated `firmware.flashSizeMiB` alias remains
+accepted, but conflicts with `memory.flash.sizeMiB` are errors. See
+[board memory](../../docs/board-and-driver-guide.md#describe-physical-memory).
+Changing a board's memory requires recompiling its `.uvm` package.
+
 Build with `node tools/silicts.mjs firmware PACKAGE.uvm -o OUTPUT_DIRECTORY` after
 compiling the package for `uvm-esp32s3-reference` or `hosyond-esp32s3-2.8cap`.
 The firmware board is inferred from the package. `--mode vm` selects bytecode

@@ -34,7 +34,7 @@ export function resolveDrives(board, chip, { pin, ports }, supplied) {
 			// Existing firmware/assets layouts occupy the first 8 MiB. Preserve them.
 			integer(offset, 0x800000, 0x1000000, `${prefix} offset`);
 			integer(size, 0x10000, 0x800000, `${prefix} size`);
-			if (offset % 4096 || size % 4096 || offset + size > (board.firmware?.flashSizeMiB ?? 8) * 1048576) throw new Error(`${prefix}: partition must be 4 KiB aligned and fit flash after the existing 8 MiB layout`);
+			if (offset % 4096 || size % 4096 || offset + size > (board.memory?.flash?.sizeMiB ?? board.firmware?.flashSizeMiB ?? 8) * 1048576) throw new Error(`${prefix}: partition must be 4 KiB aligned and fit flash after the existing 8 MiB layout`);
 			if (partitions.some(other => offset < other.offset + other.size && other.offset < offset + size)) throw new Error(`${prefix}: flash partitions overlap`);
 			partitions.push({ offset, size });
 			return { name, type: item.type, filesystem: item.filesystem, partition: { label, offset, size } };

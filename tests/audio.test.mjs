@@ -46,7 +46,7 @@ test('audio links only reachable operations and preserves opaque handles', () =>
   const binary=compileSource(unused,options);
   assert.equal(binary.includes(Buffer.from('silicts.audio.')),false);
   assert.ok(binary.readUInt16LE(4)<28,'Unused audio must retain older package encoding');
-  assert.equal(binary.readUInt8(packageSections(binary).boardPolicy),1);
+  assert.equal(binary.readUInt8(packageSections(binary).boardPolicy),3);
  }
  assert.throws(()=>compileSource(`import {audioRead} from '../sdk/audio/native';import type {NativeAudioHandle} from '../sdk/audio/types';await audioRead(1 as unknown as NativeAudioHandle,2,1);`,options),/Type assertions cannot forge an opaque SDK native handle/);
 });
@@ -56,7 +56,7 @@ test('audio PCM buffers and device lifecycle work through compiled SDK modules',
  // Numeric option records select v34; audio policy/section isolation stays intact.
  assert.equal(binary.subarray(0,4).toString(),'UVMY');
  const sections=packageSections(binary);
- assert.equal(binary.readUInt8(sections.boardPolicy),2);
+ assert.equal(binary.readUInt8(sections.boardPolicy),3);
  assert.equal(binary.readUInt16LE(sections.fonts),0);
  assert.equal(binary.readUInt8(sections.audio),1);
  assert.equal(binary.readUInt16LE(sections.widgets),0);

@@ -79,7 +79,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
-			assert.equal(description.application.boardPolicy.version, 1);
+			assert.equal(description.application.boardPolicy.version, 3);
 			assert.deepEqual(description.application.boardPolicy.drivers.map(driver => driver.id),
 				[description.application.display.driver, description.application.touch.driver]);
 			const result = equal(app, ['click 2', 'reset']);

@@ -71,6 +71,7 @@ export function packageSections(bytes) {
 			offset += 6;
 		}
 		if (policyVersion >= 2) { const count = u8(); offset += count; }
+		if (policyVersion >= 3) { sections.boardPsram = offset; offset += 2; }
 	}
 	if (version >= 27) {
 		sections.fonts = offset;

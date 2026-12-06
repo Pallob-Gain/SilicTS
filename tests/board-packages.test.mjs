@@ -8,9 +8,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BOARD_PROFILES, CHIP_PROFILES, resolveTarget, validateHardwareConfig, createBoardPolicy, resolveHardwareBoard } from '../hardware/catalog.mjs';
 import { boardPolicyHash, validateBoardPolicy, createPolicy } from '../hardware/board-policy.mjs';
-import { readDescription, loadBoard } from '../hardware/board-packages.mjs';
+import { readDescription, loadBoard, resolveBoardMemory, validateBoard } from '../hardware/board-packages.mjs';
 import { resolveDriver } from '../hardware/drivers.mjs';
 import { compileSource } from '../compiler/index.mjs';
+import { crc32 } from '../compiler/bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 import { resolveFirmwareOptions } from '../tools/firmware-options.mjs';
 
@@ -150,4 +152,106 @@ test('source-only board and chip metadata preserves SHA through binary runtime i
 	assert.deepEqual(Object.keys(policy.peripherals).sort(), ['adcPins', 'ledcChannels', 'mcpwmGroups', 'pcntUnits', 'rmtTxChannels']);
 	assert.equal(boardPolicyHash(policy), policy.sha256);
 	assert.deepEqual(validateHardwareConfig(application), application);
+});
+
+test('root memory normalizes the legacy flash alias and resolves physical PSRAM', () => {
+	const description = board();
+	description.memory = { flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad' } };
+	delete description.firmware.flashSizeMiB;
+	const selected = loadBoard(write('quad-memory.json', description));
+	assert.equal(selected.firmware.flashSizeMiB, 16);
+	assert.doesNotThrow(() => validateBoard(selected, CHIP_PROFILES.esp32s3));
+	assert.deepEqual(resolveBoardMemory(selected), { flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad' } });
+	for (const [interfaceName, sizes] of [['quad', [2, 4, 8]], ['octal', [4, 8, 16, 32, 64]]]) {
+		for (const sizeMiB of sizes) {
+			description.memory.psram = { sizeMiB, interface: interfaceName };
+			assert.deepEqual(resolveBoardMemory(description).psram, description.memory.psram);
+		}
+	}
+	const legacy = board(); delete legacy.memory; legacy.firmware.flashSizeMiB = 16;
+	assert.deepEqual(resolveBoardMemory(legacy), { flash: { sizeMiB: 16 }, psram: { sizeMiB: 8, interface: 'octal' } });
+	assert.equal(createPolicy(loadBoard(write('legacy-memory.json', legacy)), {}).version, 1);
+	assert.equal(createPolicy(loadBoard(write('legacy-memory-v2.json', legacy)), { audio: {} }, { drivers: [] }).version, 2);
+	const desktop = resolveTarget('desktop');
+	assert.deepEqual(resolveBoardMemory(desktop), { flash: null, psram: null });
+	assert.equal(createPolicy(desktop, {}).version, 1);
+});
+
+test('memory declarations reject conflicting flash and unsupported PSRAM combinations', () => {
+	const description = board();
+	description.memory = { flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad' } };
+	description.firmware.flashSizeMiB = 8;
+	assert.throws(() => loadBoard(write('conflicting-memory.json', description)), /Conflicting/);
+	delete description.firmware.flashSizeMiB;
+	for (const psram of [
+		{ sizeMiB: 2, interface: 'octal' }, { sizeMiB: 16, interface: 'quad' },
+		{ sizeMiB: 3, interface: 'quad' }, { sizeMiB: 2, interface: 'opi' },
+		{ sizeMiB: '2', interface: 'quad' }, [], false,
+	]) {
+		description.memory.psram = psram;
+		assert.throws(() => loadBoard(write('invalid-memory.json', description)), /PSRAM/);
+	}
+	for (const psram of [undefined, null]) {
+		description.memory.psram = psram;
+		assert.equal(resolveBoardMemory(description).psram, null);
+	}
+	for (const memory of [
+		{ flash: { sizeMiB: 16 }, typo: 1 },
+		{ flash: { sizeMiB: 16, typo: 1 } },
+		{ flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad', mode: 'quad' } },
+	]) assert.throws(() => resolveBoardMemory({ ...description, memory }), /Unknown board memory/);
+	description.memory.flash.sizeMiB = 0;
+	assert.throws(() => resolveBoardMemory(description), /Flash size/);
+});
+
+function inspectMemoryPackage(binary, name) {
+	const filename = path.join(directory, name + '.uvm'); fs.writeFileSync(filename, binary);
+	const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+	const executable = path.join(process.env.CARGO_TARGET_DIR ? path.resolve(root, process.env.CARGO_TARGET_DIR) : path.join(root, 'target'),
+		'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	return spawnSync(executable, [filename, '--inspect'], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+}
+
+test('policy v3 freezes quad and octal memory through binary inspection without source JSON', () => {
+	for (const psram of [{ sizeMiB: 2, interface: 'quad' }, { sizeMiB: 8, interface: 'octal' }, null]) {
+		const description = board();
+		description.memory = { flash: { sizeMiB: 16 }, psram };
+		delete description.firmware.flashSizeMiB;
+		const target = write('frozen-memory-' + (psram?.interface ?? 'none') + '.json', description);
+		const binary = compileSource('console.log(42);', { fileName: path.join(directory, 'memory.ts'), target });
+		assert.equal(binary.readUInt16LE(4), 26, 'policy v3 has its own version, independent of application features');
+		const sections = packageSections(binary);
+		assert.equal(binary[sections.boardPolicy], 3);
+		assert.deepEqual([...binary.subarray(sections.boardPsram, sections.boardPsram + 2)],
+			psram ? [psram.interface === 'quad' ? 1 : 2, psram.sizeMiB] : [0, 0]);
+		fs.unlinkSync(target);
+		const inspected = inspectMemoryPackage(binary, 'frozen-memory');
+		assert.equal(inspected.status, 0, inspected.error?.message ?? inspected.stderr);
+		const hardware = JSON.parse(inspected.stdout).application, policy = hardware.boardPolicy;
+		assert.equal(policy.version, 3);
+		assert.deepEqual(policy.psram, psram);
+		assert.deepEqual(policy.i2sPorts, [0, 1]);
+		assert.equal(boardPolicyHash(policy), policy.sha256);
+		assert.deepEqual(resolveBoardMemory(resolveHardwareBoard(hardware)), { flash: { sizeMiB: 16 }, psram });
+		assert.deepEqual(validateHardwareConfig(hardware), hardware);
+		const damaged = structuredClone(policy); damaged.psram = { sizeMiB: 2, interface: 'octal' };
+		damaged.sha256 = boardPolicyHash(damaged);
+		assert.throws(() => validateBoardPolicy(damaged), /PSRAM/);
+	}
+});
+
+test('malformed policy v3 PSRAM bytes are rejected with valid package checksum', () => {
+	const description = board();
+	description.memory = { flash: { sizeMiB: 16 }, psram: { sizeMiB: 2, interface: 'quad' } };
+	const target = write('malformed-memory.json', description);
+	const binary = compileSource('console.log(42);', { fileName: path.join(directory, 'memory-invalid.ts'), target });
+	const at = packageSections(binary).boardPsram;
+	for (const [interfaceCode, sizeMiB] of [[0, 2], [1, 0], [1, 16], [2, 2], [3, 8], [255, 8]]) {
+		const invalid = Buffer.from(binary);
+		invalid[at] = interfaceCode; invalid[at + 1] = sizeMiB;
+		invalid.writeUInt32LE(crc32(invalid.subarray(16)), 12);
+		const result = inspectMemoryPackage(invalid, 'invalid-memory');
+		assert.notEqual(result.status, 0);
+		assert.match(result.stderr, /PSRAM/, result.error?.message);
+	}
 });

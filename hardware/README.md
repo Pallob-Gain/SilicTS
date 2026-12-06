@@ -6,6 +6,23 @@ For the complete entry-to-package workflow, see the [application guide](../docs/
 
 Chip and board descriptions are versioned JSON data. The compiler discovers definitions by ID or accepts a local board path; there is no source-code-maintained list of board names. Legacy explicitly selected literal TypeScript descriptions remain readable as data and are never executed. The build freezes only required capability and driver metadata into UVM26, and Rust independently validates resource bounds and wiring before startup. Follow the [board and driver guide](../docs/board-and-driver-guide.md) to add your own board or native driver package.
 
+## Memory hardware
+
+Board JSON declares physical memory separately from console/build policy:
+
+```json
+{
+	"memory": {
+		"flash": { "sizeMiB": 16 },
+		"psram": { "sizeMiB": 8, "interface": "octal" }
+	}
+}
+```
+
+A 2 MiB quad-PSRAM board instead declares `{ "sizeMiB": 2, "interface": "quad" }`. The builder selects that interface at 80 MHz and keeps ESP-IDF capacity auto-detection and the PSRAM atomic workaround. Capacity is declared hardware information, not a host measurement or a guarantee that an application fits. Explicitly absent PSRAM is not currently supported by the ESP32-S3 firmware builder.
+
+New references use `memory.flash.sizeMiB`; the deprecated `firmware.flashSizeMiB` remains compatible and must agree if both are supplied. Legacy ESP32-S3 descriptions without memory metadata retain the 8 MiB octal assumption. Board-policy version 3 freezes explicit memory into the package, avoiding runtime board JSON lookup and preserving firmware rebuilds without source files. See [physical memory](../docs/board-and-driver-guide.md#describe-physical-memory) for the full contract.
+
 ## Custom reference target
 
 Optional `drives` entries describe storage by name, independently of display and

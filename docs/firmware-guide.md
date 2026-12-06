@@ -35,6 +35,44 @@ node tools/silicts.mjs build examples/firmware/main.tsx --target uvm-esp32s3-ref
 node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --setup
 ```
 
+### Board memory and build size report
+
+Board files describe physical memory at the root, for example:
+
+```json
+"memory": {
+  "flash": { "sizeMiB": 16 },
+  "psram": { "sizeMiB": 2, "interface": "quad" }
+}
+```
+
+The compiler freezes these declarations into the package. The firmware builder
+selects quad or octal PSRAM at 80 MHz with ESP-IDF capacity auto-detection.
+Legacy descriptions without this section keep their existing octal defaults;
+see the [board memory guide](board-and-driver-guide.md#describe-physical-memory)
+for compatibility and supported capacities. Recompile the package when changing
+hardware declarations.
+
+After a successful firmware build, the terminal summary and `firmware.json`
+(`sizeReport`) show:
+
+- **Firmware flash:** actual application `.bin` bytes and percentage of its
+  application partition.
+- **External assets:** compiled asset bytes and percentage of the asset partition.
+- **Build flash payload:** bytes in the flash segments produced by this build,
+  compared with declared physical flash. ELF debug information, sparse merged-image
+  gaps and unused reserved partitions are excluded. Existing device filesystem
+  and NVS contents are not measured.
+- **Static internal RAM:** linked code/data occupying internal RAM, compared with
+  usable linker regions reported by ESP-IDF. Shared instruction/data RAM aliases
+  are counted once; this is not a percentage of free heap or of nominal chip SRAM.
+- **PSRAM:** declared capacity and interface. Heap use, task-stack use and peak
+  runtime consumption are not known from the build and are not reported as zero.
+
+The report runs on the development computer and adds no MCU profiling code,
+runtime work or firmware logging. Application memory-fit and peak-use checks still
+require execution on the selected hardware.
+
 ### Fixed AOT configuration validation
 
 The default AOT firmware build validates static board and driver configuration on

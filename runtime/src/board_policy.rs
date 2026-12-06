@@ -59,6 +59,21 @@ pub struct DriverPolicy {
     pub address: Option<u8>,
     pub max_frequency_hz: usize,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsramPolicy {
+    pub size_mib: u8,
+    /// Quad = 1, octal = 2. Zero is reserved for absent PSRAM on the wire.
+    pub interface: u8,
+}
+impl PsramPolicy {
+    fn valid(&self) -> bool {
+        match self.interface {
+            1 => matches!(self.size_mib, 2 | 4 | 8),
+            2 => matches!(self.size_mib, 4 | 8 | 16 | 32 | 64),
+            _ => false,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct BoardPolicy {
     pub version: u8,
@@ -70,6 +85,7 @@ pub struct BoardPolicy {
     pub uart_ports: Vec<u8>,
     pub cpu_frequencies_mhz: Vec<usize>,
     pub flash_size_mib: u8,
+    pub psram: Option<PsramPolicy>,
     pub console_uart: Option<ConsoleUart>,
     /// Only the selected onboard display reserves this pin.
     pub backlight_pin: Option<usize>,
@@ -131,7 +147,7 @@ impl BoardPolicy {
     pub(crate) fn read(reader: &mut Reader<'_>, strings: &mut usize) -> Result<Self> {
         let start = reader.position;
         let version = reader.u8()?;
-        if !matches!(version, 1 | 2) {
+        if !matches!(version, 1 | 2 | 3) {
             return Err("unsupported board policy version".into());
         }
         let sha256 = short_text(reader, strings, 64)?;
@@ -172,7 +188,7 @@ impl BoardPolicy {
         let mcpwm_groups = reader.u8()?;
         let rmt_tx_channels = reader.u8()?;
         let count = reader.u8()? as usize;
-        if count > if version == 2 { 3 } else { 2 } {
+        if count > if version >= 2 { 3 } else { 2 } {
             return Err("too many selected driver policies".into());
         }
         let mut drivers = Vec::new();
@@ -217,6 +233,25 @@ impl BoardPolicy {
         } else {
             Vec::new()
         };
+        let psram = if version >= 3 {
+            let interface = reader.u8()?;
+            let size_mib = reader.u8()?;
+            match (interface, size_mib) {
+                (0, 0) => None,
+                _ => {
+                    let policy = PsramPolicy {
+                        interface,
+                        size_mib,
+                    };
+                    if !policy.valid() {
+                        return Err("invalid board PSRAM policy".into());
+                    }
+                    Some(policy)
+                }
+            }
+        } else {
+            None
+        };
         if reader.position - start > MAX_POLICY_BYTES {
             return Err("board policy exceeds 64 KiB".into());
         }
@@ -230,6 +265,7 @@ impl BoardPolicy {
             uart_ports,
             cpu_frequencies_mhz,
             flash_size_mib,
+            psram,
             console_uart,
             backlight_pin,
             adc_pins,
@@ -264,7 +300,10 @@ impl BoardPolicy {
             "esp32s3" => false,
             _ => return Err("unsupported native platform for board policy".into()),
         };
-        if !matches!(self.version, 1 | 2) || (self.version == 1 && !self.i2s_ports.is_empty()) {
+        if !matches!(self.version, 1 | 2 | 3)
+            || (self.version == 1 && !self.i2s_ports.is_empty())
+            || (self.version < 3 && self.psram.is_some())
+        {
             return Err("unsupported board policy version or I2S controller set".into());
         }
         if !identifier(&hardware.target, 128)
@@ -319,6 +358,11 @@ impl BoardPolicy {
         {
             return Err("unsupported platform flash size".into());
         }
+        if let Some(psram) = &self.psram {
+            if desktop || !psram.valid() {
+                return Err("invalid platform PSRAM policy".into());
+            }
+        }
         if self.adc_pins.len() > 64
             || self.adc_pins.iter().any(|p| {
                 !(1..=10).contains(p)
@@ -347,12 +391,12 @@ impl BoardPolicy {
             self.pin(console.rx, UART | INPUT)?;
         }
         let mut kinds = BTreeSet::new();
-        if self.drivers.len() > if self.version == 2 { 3 } else { 2 } {
+        if self.drivers.len() > if self.version >= 2 { 3 } else { 2 } {
             return Err("too many selected drivers".into());
         }
         for driver in &self.drivers {
-            if driver.kind > if self.version == 2 { 2 } else { 1 }
-                || driver.transport > if self.version == 2 { 4 } else { 3 }
+            if driver.kind > if self.version >= 2 { 2 } else { 1 }
+                || driver.transport > if self.version >= 2 { 4 } else { 3 }
                 || !kinds.insert(driver.kind)
                 || !identifier(&driver.id, 128)
                 || !identifier(&driver.version, 32)
@@ -829,6 +873,19 @@ impl BoardPolicy {
         if self.version >= 2 {
             vector(out, "i2sPorts", &self.i2s_ports);
         }
+        if self.version >= 3 {
+            out.push_str(",\"psram\":");
+            if let Some(ram) = &self.psram {
+                let interface = if ram.interface == 1 { "quad" } else { "octal" };
+                let _ = write!(
+                    out,
+                    "{{\"sizeMiB\":{},\"interface\":\"{interface}\"}}",
+                    ram.size_mib
+                );
+            } else {
+                out.push_str("null");
+            }
+        }
         out.push('}');
     }
 }
@@ -895,6 +952,7 @@ mod tests {
             uart_ports: vec![0, 1, 2],
             cpu_frequencies_mhz: vec![80, 160, 240],
             flash_size_mib: 16,
+            psram: None,
             console_uart: Some(ConsoleUart {
                 port: 0,
                 tx: 43,
@@ -1241,7 +1299,7 @@ mod tests {
         oversized[1..5].copy_from_slice(&65536u32.to_le_bytes());
         assert!(read(&oversized).unwrap_err().contains("length"));
         let mut unknown = bytes.clone();
-        unknown[0] = 3;
+        unknown[0] = 4;
         assert!(read(&unknown).unwrap_err().contains("version"));
         let mut count = bytes.clone();
         *count.last_mut().unwrap() = 3;
@@ -1422,6 +1480,73 @@ mod tests {
         h.board_policy.as_mut().unwrap().i2s_ports.push(16);
         assert!(h.validate(0, 0).is_err());
     }
+    #[test]
+    fn binary_v3_policy_preserves_legacy_layout_and_bounds_memory_metadata() {
+        for (interface, sizes) in [(1, vec![2, 4, 8]), (2, vec![4, 8, 16, 32, 64])] {
+            for size_mib in sizes {
+                let mut bytes = encoded_policy();
+                bytes[0] = 3;
+                bytes.extend_from_slice(&[2, 0, 1, interface, size_mib]);
+                let decoded = read(&bytes).unwrap();
+                assert_eq!(decoded.i2s_ports, vec![0, 1]);
+                assert_eq!(
+                    decoded.psram,
+                    Some(PsramPolicy {
+                        interface,
+                        size_mib
+                    })
+                );
+                assert!(decoded.validate_policy(&hardware()).is_ok());
+                let mut json = String::new();
+                decoded.json(&mut json);
+                assert!(json.contains("\"psram\":{"));
+                for length in 0..bytes.len() {
+                    assert!(
+                        read(&bytes[..length]).is_err(),
+                        "accepted truncation at {length}"
+                    );
+                }
+            }
+        }
+        for (interface, size) in [(0, 2), (1, 0), (1, 16), (2, 2), (3, 8), (255, 8)] {
+            let mut bytes = encoded_policy();
+            bytes[0] = 3;
+            bytes.extend_from_slice(&[0, interface, size]);
+            assert!(read(&bytes).unwrap_err().contains("PSRAM"));
+        }
+        let mut bytes = encoded_policy();
+        bytes[0] = 3;
+        bytes.extend_from_slice(&[0, 0, 0]);
+        let decoded = read(&bytes).unwrap();
+        assert_eq!(decoded.psram, None);
+        let mut json = String::new();
+        decoded.json(&mut json);
+        assert!(json.contains("\"psram\":null"));
+    }
+
+    #[test]
+    fn memory_metadata_cannot_be_smuggled_into_legacy_or_desktop_policies() {
+        for version in [1, 2] {
+            let mut p = policy();
+            p.version = version;
+            p.psram = Some(PsramPolicy {
+                interface: 1,
+                size_mib: 2,
+            });
+            assert!(p.validate_policy(&hardware()).is_err());
+        }
+        let mut h = hardware();
+        h.chip = "desktop".into();
+        let mut p = policy();
+        p.version = 3;
+        p.flash_size_mib = 0;
+        p.psram = Some(PsramPolicy {
+            interface: 1,
+            size_mib: 2,
+        });
+        assert!(p.validate_policy(&h).unwrap_err().contains("PSRAM"));
+    }
+
     #[test]
     fn rendering_snapshots_omit_build_policy_but_inspection_includes_it() {
         let h = screen();

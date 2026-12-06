@@ -57,7 +57,12 @@ declare module '@uvm/hardware/definitions' {
 		drives?: Readonly<Record<string, DriveDefinition>>;
 		/** Audio wiring; unused declarations add no audio code or resources. */
 		defaultAudio?: AudioDefinition;
-		firmware?: { flashSizeMiB: 8 | 16; consoleUart: { port: 0; tx: number; rx: number; baudRate: number } };
+		/** Physical board memory; frozen into the package for firmware configuration. */
+		memory?: { flash: { sizeMiB: 8 | 16 }; psram?:
+			{ sizeMiB: 2 | 4 | 8; interface: 'quad' } |
+			{ sizeMiB: 4 | 8 | 16 | 32 | 64; interface: 'octal' } | null };
+		/** flashSizeMiB is a legacy alias; prefer memory.flash in new board files. */
+		firmware?: { flashSizeMiB?: 8 | 16; consoleUart?: { port: 0; tx: number; rx: number; baudRate: number } };
 		defaultDisplay?: {
 			/** Final logical viewport dimensions at the default rotation. */
 			width?: number;

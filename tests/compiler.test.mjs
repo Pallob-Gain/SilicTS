@@ -71,7 +71,8 @@ function decode(buffer) {
 	if (version >= 20) assert.equal(u8(), 0, 'Touch calibration flags');
 	if (version >= 21) assert.equal(u16(), 0, 'Storage drive count');
 	if (version >= 26) {
-		assert.equal(u8(), 1, 'Board policy schema');
+		const policyVersion = u8();
+		assert.equal(policyVersion, application.chip === 'desktop' ? 1 : 3, 'Board policy schema');
 		assert.match(string(), /^[0-9a-f]{64}$/, 'Board configuration identity');
 		const pins = u16(); offset += pins * 4;
 		for (let index = 0; index < 3; index++) { const ports = u8(); offset += ports; }
@@ -86,6 +87,8 @@ function decode(buffer) {
 			if (u8()) { offset += 6; const sizes = u8(); offset += sizes * 4; }
 			u16(); u32();
 		}
+		if (policyVersion >= 2) { const ports = u8(); offset += ports; }
+		if (policyVersion >= 3) { assert.equal(u8(), 2, 'Octal PSRAM'); assert.equal(u8(), 8, 'PSRAM capacity'); }
 	}
 	if (version >= 27) {
 		for (let count = u16(); count > 0; count--) {

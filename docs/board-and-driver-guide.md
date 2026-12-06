@@ -26,7 +26,8 @@ The main fields are:
 | `exposedPins` | GPIO numbers physically usable on this board |
 | `reservedPins` | GPIO numbers mapped to reasons they cannot be claimed by applications |
 | `pins` | Application aliases, such as `STATUS_LED` and `DISPLAY_DC` |
-| `firmware` | Flash capacity and console UART wiring |
+| `memory` | Physical flash capacity and PSRAM capacity/interface |
+| `firmware` | Console UART wiring; legacy flash-capacity alias |
 | `defaultDisplay` | Optional display driver, logical dimensions, rotation, calibration, backlight, and bus wiring |
 | `defaultTouch` | Optional touch driver, I2C wiring, address, and sensor calibration |
 | `drives` | Optional flash/SD storage declarations; see the [filesystem guide](filesystem-guide.md) |
@@ -55,7 +56,7 @@ For a Hosyond-compatible panel, the relevant display and touch defaults look lik
 }
 ```
 
-This is an excerpt, not a complete board file. Keep the chip, exposed/reserved pins, firmware settings, and identity from your edited copy.
+This is an excerpt, not a complete board file. Keep the chip, exposed/reserved pins, memory and console settings, and identity from your edited copy.
 
 Display width and height are the final logical viewport dimensions. Touch calibration first swaps raw sensor axes if requested, then mirrors the calibrated axes, then follows display rotation. LCD address-order mirrors and touch-sensor mirrors are independent; do not copy one to the other. See [display and touch configuration](display-touch-guide.md).
 
@@ -73,6 +74,27 @@ render(App, { display });
 ```
 
 Omit touch when the application does not need it. Explicit supported options in `createDisplay` and `createTouch` override defaults. `@silicts/target` continues exposing the selected board's constants; importing it does not execute the board definition on the MCU.
+
+## Describe physical memory
+
+Memory belongs to the board's hardware description. For a board with 16 MiB flash and 2 MiB quad-SPI PSRAM:
+
+```json
+{
+	"memory": {
+		"flash": { "sizeMiB": 16 },
+		"psram": { "sizeMiB": 2, "interface": "quad" }
+	}
+}
+```
+
+Use `"interface": "octal"` for octal PSRAM and declare the fitted capacity. These fields describe hardware, not an application choice: changing the interface does not turn quad memory into octal memory. Flash and PSRAM interfaces are separate; selecting quad PSRAM does not change flash mode.
+
+The ESP32-S3 builder derives the PSRAM Kconfig choice from the frozen board description, using 80 MHz and ESP-IDF chip-type/capacity auto-detection for either interface. It validates the resolved settings and retains the PSRAM atomics workaround. `sizeMiB` is declared expected hardware capacity; a host build cannot measure the memory fitted to a physical device or guarantee an application's peak RAM fits.
+
+New board files should use `memory.flash.sizeMiB`. The deprecated `firmware.flashSizeMiB` remains accepted for older descriptions; if both fields exist they must agree. Legacy ESP32-S3 descriptions/packages without memory metadata keep the previous 8 MiB octal PSRAM assumption. An explicit memory section with missing or null `psram` does not enable a no-PSRAM firmware build: that configuration is currently rejected with a diagnostic. Describe the actual board rather than adding fictional PSRAM to bypass the check.
+
+Explicit memory uses frozen board-policy version 3. The package preserves the flash capacity plus PSRAM capacity/interface, so firmware rebuilding uses the compiled snapshot instead of reloading the original JSON. Rebuild `.uvm` after changing memory hardware. Policy versions 1 and 2 remain readable. Selection adds no per-operation runtime dispatch.
 
 ## Build and upload
 

@@ -71,6 +71,32 @@ function numbers(value, min, max, limit, label) {
 	if (!Array.isArray(value) || value.length > limit || new Set(value).size !== value.length) throw new Error(`Invalid ${label}`);
 	for (const item of value) integer(item, min, max, label);
 }
+/** Build-host memory contract; legacy ESP32-S3 boards retain their historical octal RAM. */
+export function resolveBoardMemory(board) {
+	const explicit = board.memory !== undefined;
+	const legacy = board.firmware?.flashSizeMiB;
+	if (legacy !== undefined && !(board.chip === 'desktop' && legacy === 0)) integer(legacy, 1, 128, 'Legacy flash size');
+	if (!explicit) return {
+		flash: legacy ? { sizeMiB: legacy } : null,
+		psram: board.chip === 'esp32s3' && legacy ? { sizeMiB: 8, interface: 'octal' } : null,
+	};
+	const memory = object(board.memory, 'Board memory');
+	if (Object.keys(memory).some(key => !['flash', 'psram'].includes(key))) throw new Error('Unknown board memory field');
+	const flash = object(memory.flash, 'Board memory flash');
+	if (Object.keys(flash).some(key => key !== 'sizeMiB')) throw new Error('Unknown board memory flash field');
+	integer(flash.sizeMiB, 1, 128, 'Flash size');
+	if (legacy !== undefined && legacy !== flash.sizeMiB) throw new Error('Conflicting memory.flash.sizeMiB and firmware.flashSizeMiB');
+	let psram = null;
+	if (memory.psram !== undefined && memory.psram !== null) {
+		const value = object(memory.psram, 'Board memory PSRAM');
+		if (Object.keys(value).some(key => !['sizeMiB', 'interface'].includes(key))) throw new Error('Unknown board memory PSRAM field');
+		const sizes = value.interface === 'quad' ? [2, 4, 8] : value.interface === 'octal' ? [4, 8, 16, 32, 64] : [];
+		if (!sizes.includes(value.sizeMiB)) throw new Error('Invalid PSRAM size or interface (quad: 2/4/8 MiB; octal: 4/8/16/32/64 MiB)');
+		psram = { sizeMiB: value.sizeMiB, interface: value.interface };
+	}
+	return { flash: { sizeMiB: flash.sizeMiB }, psram };
+}
+
 export function validateChip(chip) {
 	object(chip, 'Chip');
 	if (!identifier.test(chip.id) || (chip.format !== undefined && chip.format !== 'silicts-chip-v1')) throw new Error('Invalid chip identity or format');
@@ -107,9 +133,9 @@ export function validateBoard(board, chip) {
 	const aliases = Object.entries(object(board.pins, 'Pin aliases'));
 	if (aliases.length > 256) throw new Error('Too many board pin aliases');
 	for (const [key, pin] of aliases) if (!/^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(key) || !board.exposedPins.includes(pin)) throw new Error(`Invalid board pin alias ${key}`);
+	if (board.firmware !== undefined) object(board.firmware, 'Firmware defaults');
+	resolveBoardMemory(board);
 	if (board.firmware) {
-		object(board.firmware, 'Firmware defaults');
-		integer(board.firmware.flashSizeMiB, 1, 128, 'Flash size');
 		if (board.firmware.consoleUart) {
 			const uart = board.firmware.consoleUart;
 			if (!chip.uartPorts.includes(uart.port)) throw new Error('Invalid console UART port');
@@ -165,6 +191,8 @@ export function loadBoard(name = 'desktop', options = {}) {
 	const { board, file } = boardDescription(selectionFile, options);
 	const chip = loadChip(board.chipDefinition ?? board.chip, { ...options, baseDir: path.dirname(file) });
 	validateBoard(board, chip);
+	// Retain the build-tool compatibility alias without mutating already validated/frozen boards.
+	if (board.memory !== undefined) board.firmware = { ...board.firmware, flashSizeMiB: resolveBoardMemory(board).flash.sizeMiB };
 	origins.set(board, { file, selectionFile, directory: path.dirname(file), chip });
 	return freezeDescription(board);
 }

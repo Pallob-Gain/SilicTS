@@ -1783,7 +1783,7 @@ impl Package {
                 && description
                     .board_policy
                     .as_ref()
-                    .is_some_and(|p| p.version >= 2)
+                    .is_some_and(|p| p.version == 2 || p.drivers.iter().any(|driver| driver.kind == 2))
             {
                 return Err("audio board policy requires UVM28".into());
             }

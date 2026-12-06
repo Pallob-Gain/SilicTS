@@ -5,8 +5,16 @@
 	"chip": "esp32s3",
 	"module": "ESP32-S3-N16R8",
 	"revision": "1",
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		},
+		"psram": {
+			"sizeMiB": 8,
+			"interface": "octal"
+		}
+	},
 	"firmware": {
-		"flashSizeMiB": 16,
 		"consoleUart": {
 			"port": 0,
 			"tx": 43,

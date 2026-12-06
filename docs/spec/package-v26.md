@@ -10,7 +10,7 @@ All integers are little-endian. A string is a `u32` UTF-8 byte count followed by
 
 | Order | Field | Encoding |
 | --- | --- | --- |
-| 1 | Policy schema version | `u8`, currently 1 |
+| 1 | Policy schema version | `u8`; original layout 1, extensions 2/3 described below and in UVM28 |
 | 2 | Build configuration digest | string, 64 lowercase hexadecimal SHA-256 characters |
 | 3 | Pin capabilities and availability | `u16` count; each entry `u8` pin, `u16` capabilities, `u8` available |
 | 4 | SPI ports | `u8` count, then `u8` ports |
@@ -54,3 +54,11 @@ Only repeated general hardware-policy checks are omitted from this MCU loading p
 Safe public loaders, desktop simulation, ordinary host registration and `--mode vm` firmware continue full on-load hardware validation, including older packages. Fixed AOT firmware can still use an older package when it has passed the full host checks; it is not a general loader for new runtime-supplied packages.
 
 Parsing occurs at load/mount, outside operation and rendering loops. The format adds no JSON parser, runtime package discovery, or per-transfer driver selection. Native source and dependencies are selected by the build tooling. See the [board and driver guide](../board-and-driver-guide.md).
+
+## Board policy v3: hardware memory
+
+Policy schema v3 extends v2 (including its I2S port vector and optional audio driver) with two bytes after the I2S ports: `u8` PSRAM interface (`0` absent, `1` quad, `2` octal), then `u8` capacity in MiB. An absent interface requires zero capacity. Quad supports declared capacities 2/4/8 MiB; octal supports 4/8/16/32/64 MiB. Flash retains its existing field. Package and AOT ABI versions do not change: this is an independently versioned board-policy record.
+
+The description JSON includes `psram: null` or `{ "sizeMiB": 2, "interface": "quad" }`; those fields and I2S ports participate in the canonical policy digest. New board files use root-level `memory.flash` and `memory.psram` declarations. The builder reconstructs these from the package; it does not reread the source board file. Policy v1/v2 retain their original bytes and historical ESP32-S3 octal/8 MiB defaults. Boards without explicit memory metadata retain their earlier policy version.
+
+The firmware builder selects the declared PSRAM interface, uses ESP-IDF capacity auto-detection at 80 MHz, and validates the resolved Kconfig. Declared capacity is hardware metadata, not proof of the installed chip or an application memory-fit guarantee. Current ESP32-S3 firmware requires PSRAM; an explicit absent PSRAM is rejected instead of silently selecting octal. This adds no per-operation memory-mode dispatch.
