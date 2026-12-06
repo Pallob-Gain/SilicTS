@@ -182,7 +182,12 @@
 		"build:udp": "npm run build:udp:package && npm run silicts:firmware -- out/udp.uvm -o out/udp-device --console usb",
 		"sim:udp": "npm run silicts:build -- examples/udp/main.ts --target desktop -o out/udp-desktop.uvm && npm run silicts:run -- out/udp-desktop.uvm --headless",
 		"upload:udp": "npm run upload:binary -- --directory out/udp-device --port COM46",
-		"test:network": "cargo build -p uvm-runtime && cargo test -p uvm-runtime network && node --test --test-concurrency=2 tests/network*.test.mjs tests/websocket*.test.mjs tests/ssr*.test.mjs tests/resources*.test.mjs tests/sdk_resources.test.mjs tests/wifi-server*.test.mjs"
+		"test:network": "cargo build -p uvm-runtime && cargo test -p uvm-runtime network && node --test --test-concurrency=2 tests/network*.test.mjs tests/websocket*.test.mjs tests/ssr*.test.mjs tests/resources*.test.mjs tests/sdk_resources.test.mjs tests/wifi-server*.test.mjs",
+		
+		"build:round-display:package": "npm run silicts:build -- examples/round-display/main.ts --target waveshare-esp32-s3-touch-lcd-1.28 -o out/round-display.uvm",
+		"sim:round-display": "npm run build:round-display:package && npm run silicts:run -- out/round-display.uvm --gui",
+		"build:round-display": "npm run build:round-display:package && npm run silicts:firmware -- out/round-display.uvm -o out/round-display-device --console usb",
+		"upload:round-display": "npm run upload:binary -- --directory out/round-display-device --port COM46"
 	},
 	"dependencies": {
 		"pngjs": "7.0.0",

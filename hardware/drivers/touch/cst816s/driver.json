@@ -1,0 +1,51 @@
+{
+	"format": "silicts-driver-v1",
+	"version": "1.0.0",
+	"id": "cst816s",
+	"kind": "touch",
+	"transport": "i2c",
+	"geometry": {
+		"nativeWidth": 240,
+		"nativeHeight": 240,
+		"exact": true,
+		"rotations": [
+			0,
+			90,
+			180,
+			270
+		]
+	},
+	"maxFrequencyHz": 400000,
+	"defaults": {
+		"address": 21
+	},
+	"platforms": {
+		"esp32s3": {
+			"interface": "i2c-touch-v1",
+			"sources": [
+				"uvm_touch_cst816s.c"
+			],
+			"files": [
+				"uvm_touch_cst816s.h",
+				"../../../../platforms/esp32s3/main/uvm_display_orientation.h",
+				"../../../../platforms/esp32s3/main/uvm_owner.h",
+				"../../../../platforms/esp32s3/main/uvm_i2c.h"
+			],
+			"includeDirectories": [
+				".",
+				"../../../../platforms/esp32s3/main"
+			],
+			"requires": [],
+			"defines": [
+				"UVM_TOUCH_CST816S"
+			],
+			"symbols": [
+				"uvm_touch_open",
+				"uvm_touch_poll",
+				"uvm_touch_close"
+			],
+			"profiling": true
+		}
+	},
+	"address": 21
+}

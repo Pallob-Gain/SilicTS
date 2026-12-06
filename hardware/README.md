@@ -1,6 +1,6 @@
 # SilicTS hardware descriptions
 
-Status: static target validation, desktop simulation, and experimental ESP32-S3 firmware drivers. Supported physical LCDs are ST7789 and ILI9341; SSD1306 remains declaration/simulation only.
+Status: static target validation, desktop simulation, and experimental ESP32-S3 firmware drivers. Native LCD drivers are ST7789, ILI9341 and GC9A01A; touch drivers include FT6336G and CST816S. GC9A01A/CST816S have host/build validation only; physical testing remains pending. SSD1306 remains declaration/simulation only.
 
 For the complete entry-to-package workflow, see the [application guide](../docs/application-guide.md). This document describes the hardware configuration accepted by that workflow.
 
@@ -226,3 +226,7 @@ The supplied specification identifies model ES3C28P, ESP32-S3 N16R8, dual-core X
 The display's native mirrorX/RGB/inversion calibration and independent identity touch calibration are retained in the JSON definition. No project license has been selected for these SilicTS descriptions.
 
 The canonical `ES3C28P` profile now includes manufacturer-verified ES8311 I2S speaker/microphone wiring. The older Hosyond ID remains an alias. See [audio setup and sources](../docs/audio-guide.md).
+
+## Waveshare round touch board
+
+[ESP32-S3-Touch-LCD-1.28, SKU 25098](boards/waveshare-esp32-s3-touch-lcd-1.28/README.md) supplies a 240 x 240 GC9A01A panel, CST816S touch, 16 MiB flash and 2 MiB quad PSRAM. Select `waveshare-esp32-s3-touch-lcd-1.28`; its USB connector uses a UART bridge. The selected native drivers are omitted when unused. Physical board validation remains pending.

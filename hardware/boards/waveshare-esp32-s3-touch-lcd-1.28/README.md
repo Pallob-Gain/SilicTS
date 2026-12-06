@@ -1,57 +1,100 @@
-# Waveshare ESP32-S3-Touch-LCD-1.28 reference draft
+# Waveshare ESP32-S3-Touch-LCD-1.28 - SKU 25098
 
-SilicTS board planning notes. Project license not yet selected.
+SilicTS board reference. Project license not yet selected.
 
-**Status: documentation-verified draft, not buildable or hardware-tested.** The display/touch native drivers and physical bring-up remain deferred; board-selected memory configuration is now implemented. [board.reference.json](board.reference.json) deliberately uses a draft format and is not named `board.json`, so board discovery does not register it. Do not select it with `--target` or rename it into an active package yet.
+[board.json](board.json) is selectable as `waveshare-esp32-s3-touch-lcd-1.28`.
+This reference targets **SKU 25098**, the touch model, using the manufacturer's
+Rev3 schematics and pinned example sources. It is not a claim of hardware
+validation: no physical Waveshare board was available during implementation.
 
-## Verified hardware and wiring
+## Hardware and wiring
 
-The [manufacturer documentation](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.28) identifies a 240 x 240 round GC9A01A display, CST816S touch, 16 MB flash, 2 MB PSRAM and QMI8658 IMU. Check the physical revision and SoC marking before bring-up. This reference is for the touch model.
-
-| Function | GPIO / address |
+| Function | GPIO / configuration |
 | --- | --- |
+| SoC | ESP32-S3R2; documented RH2 variants also have 2 MiB quad PSRAM |
+| Flash / PSRAM | 16 MiB / 2 MiB quad SPI |
+| Display | GC9A01A, round visible area, 240 x 240 RGB565 address space |
 | LCD SCK / MOSI / MISO | 10 / 11 / 12 |
 | LCD CS / DC / reset / backlight | 9 / 8 / 14 / 2 |
-| Shared touch/IMU I2C SDA / SCL | 6 / 7 |
-| Touch reset / interrupt | 13 / 5 |
-| CST816S I2C address | 0x15 |
-| UART0 TX / RX via CH343P USB bridge | 43 / 44 |
-| Battery ADC | 1 |
+| Touch / shared IMU I2C SDA / SCL | 6 / 7 |
+| CST816S reset / interrupt / address | 13 / 5 / 0x15 |
+| UART0 TX / RX | 43 / 44, through the CH343P USB bridge |
+| Battery ADC | 1, battery divider; do not use as an arbitrary digital output |
+| External connector GPIOs | 15, 16, 17, 18, 21, 33 |
 
-Pins come from the [pinned vendor sample](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.28/blob/aa5edc3f73ee4c92e4477ab19b713d61474fd2f2/examples/arduino/examples/ESP32-S3-Touch-LCD-1.28-Test/DEV_Config.h); touch address comes from [CST816S.h](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.28/blob/aa5edc3f73ee4c92e4477ab19b713d61474fd2f2/examples/arduino/examples/ESP32-S3-Touch-LCD-1.28-Test/CST816S.h). Use UART console routing for this USB bridge. The JSON records proposed display settings, not verified calibration. Header pin availability, reservation rules, color order, inversion, rotation and touch corners remain to be checked.
+USB-C is connected to the **UART bridge**, not ESP32 native USB; GPIO19/20 are
+unconnected in the reference schematic. Use the default UART console. GPIO0
+is reserved for BOOT; GPIO3/4 are reserved for the onboard QMI8658 interrupt
+outputs. The IMU shares the touch I2C wiring, but its dedicated SDK driver is
+not implemented here. The exposed-pin list includes actual onboard resources,
+UART, and connector pins; it is not a list of free external GPIOs.
 
-## PSRAM configuration
+Display defaults follow the vendor rotation-0 setup: BGR, inversion enabled,
+no native-axis mirrors, and identity touch calibration. SPI writes use the
+vendor's 80 MHz setting. The existing display rotation transform also applies
+to touch; no per-pixel software rotation is added. If physical bring-up shows
+signal instability, lower `defaultDisplay.connection.frequencyHz` and rebuild.
 
-ESP32-S3 supports quad and octal PSRAM. The R2/RH2 variants have **2 MB quad-SPI PSRAM**, according to the [Espressif part-number table](https://documentation.espressif.com/esp32_s3_datasheet_en.pdf). Capacity and bus mode are separate properties.
+The GC9A01 and CST816S native packages are selected only when used. Headless
+programs omit both, and applications without touch omit CST816S. Pixel data
+uses the existing native SPI/DMA path. Touch interrupts notify a native worker;
+I2C reads and queued samples never execute application code in the ISR.
+Bounded active-contact recovery handles missing release notifications.
 
-The proposed board settings now declare the physical memory separately from console configuration:
+## Build and simulate
 
-```json
-{
-	"memory": {
-		"flash": { "sizeMiB": 16 },
-		"psram": { "sizeMiB": 2, "interface": "quad" }
-	}
-}
+From the repository root:
+
+```powershell
+node tools/silicts.mjs build examples/round-display/main.ts --target waveshare-esp32-s3-touch-lcd-1.28 --assets external -o out/round-display.uvm
+node tools/silicts.mjs firmware out/round-display.uvm -o out/round-display-device
+node tools/silicts.mjs run out/round-display.uvm --gui
 ```
 
-The builder derives quad PSRAM settings from the frozen package, uses 80 MHz with ESP-IDF chip-type/capacity auto-detection, and preserves the atomic workaround. Flash QIO mode is independent. The capacity is declared expected hardware, not a host measurement. Existing legacy boards without memory metadata retain their octal assumption. See [the memory contract](../../../docs/board-and-driver-guide.md#describe-physical-memory).
+The [round-display example](../../../examples/round-display/README.md) keeps
+controls inside the circular visible area. The simulator presents the logical
+240 x 240 square framebuffer; it does not simulate the panel's circular mask,
+electrical wiring, touch controller, or PSRAM.
 
-This closes the builder configuration gap; it does not provide the missing display/touch drivers or establish physical operation on this board.
+Firmware configuration comes from the package's frozen board metadata:
+16 MiB flash, quad PSRAM at 80 MHz with capacity auto-detection, and UART console.
+Recompile the package after editing the board. The build summary reports linked
+RAM and flash usage; actual peak heap/PSRAM consumption requires hardware.
 
-The vendor repository's product CI metadata specifies OPI PSRAM; this conflicts with the documented R2/RH2 part. Do not copy that setting blindly. Confirm the chip fitted to the purchased board and use its required mode.
+## Local validation
 
-## Deferred implementation
+Focused checks passed: GC9A01 native transport/lifecycle (2), CST816S
+interrupt/queue/lifecycle (2), and board/package/example integration (3).
+Type-checking and one complete ESP-IDF AOT build plus artifact verification
+passed. The verifier found only the selected GC9A01/CST816S driver interfaces;
+unrelated display drivers, networking, audio and filesystem support were omitted.
 
-1. Add a selected GC9A01A native package using `esp-lcd-spi-rgb565-v1` and a CST816S package using `i2c-touch-v1`. Use interrupt notification for touch; I2C reads run outside the ISR and application callbacks remain on their owner. Do not substitute ILI9341 or FT6336G drivers.
-2. Complete exposed/reserved pin declarations and physical calibration, then promote the settings to a validated `board.json`. Follow the [board and driver guide](../../../docs/board-and-driver-guide.md); do not add board-name branches to compiler/runtime code.
+The round-display build produced a 1,154,672-byte application and 865,852 bytes
+of external assets. Upload payloads totalled 2,046,092 bytes (12.20% of 16 MiB);
+linked static internal RAM was 85,503 bytes (23.87% of linker-usable regions).
+These build-time figures do not measure runtime heap, task stacks, actual PSRAM
+capacity, touch latency, or physical display speed.
 
-Selection and configuration belong in the build tools. Native transfers should retain direct selected-driver calls, bounded buffers and DMA ownership, with no added runtime JSON lookup or generic pixel dispatch.
+## First physical test
 
-## Memory and validation plan
+Check the delivered SKU, PCB revision and SoC marking before flashing. Both
+current schematic downloads are labelled Rev3; SKU alone does not establish
+the revision. No image should be flashed to the existing ES3C28P on COM46.
 
-No unconditional allocation larger than 2 MB was found in the focused audit, but this does not establish that every application fits. The current GUI uses 32-row partial buffers: at width 240, an RGB565 buffer is 15,360 bytes. A full 240 x 240 RGB565 surface would be 115,200 bytes. Internal DMA RAM, task stacks, fonts, application objects, images, audio and networking need separate budgets; PSRAM cannot replace every internal allocation.
+When the Waveshare board arrives, use its own serial port with the generated
+firmware directory. Confirm detected 2 MiB PSRAM, RGB bars, readable upright
+text, Tap/Reset response, slider drag and release, and brightness endpoints.
+Then test display rotations 90/180/270 and the four visible cardinal points.
+Check long presses, fast repeated taps, reset/disposal and reboot. Record
+SPI stability, responsiveness, minimum free internal RAM, PSRAM and stack
+high-water marks. A successful local build does not establish those results.
 
-The host validation covers memory metadata and generated configuration; physical quad-PSRAM validation remains pending. On the actual new board, confirm detected PSRAM size, allocation/atomics, RGB output, all touch corners and release events, redraw timing, free/largest internal RAM blocks, PSRAM and stack high-water marks. Compare performance first, RAM second, flash third. No throughput or application-fit guarantee is implied by capacity alone.
+## Sources
 
-COM46 currently identifies the user's ES3C28P test setup, not this Waveshare board. This draft does not authorize flashing a Waveshare image to that device.
+- [Manufacturer documentation and SKU table](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.28)
+- [Schematic](https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28/ESP32-S3-Touch-LCD-1.28-Sch.pdf)
+- [Rev3 schematic](https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28/ESP32-S3-Touch-LCD-1.28_Rev3.pdf)
+- [Pinned vendor display setup](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.28/blob/aa5edc3f73ee4c92e4477ab19b713d61474fd2f2/examples/arduino/libraries/board_config/Setup207_GC9A01.h)
+- [Pinned vendor LVGL/touch integration](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.28/blob/aa5edc3f73ee4c92e4477ab19b713d61474fd2f2/examples/arduino/examples/LVGL_Arduino/LVGL_Arduino.ino)
+
+Native driver packages include their source attribution and applicable notices.

@@ -1,0 +1,126 @@
+{
+	"format": "silicts-board-v1",
+	"id": "waveshare-esp32-s3-touch-lcd-1.28",
+	"name": "Waveshare ESP32-S3-Touch-LCD-1.28 (SKU 25098)",
+	"chip": "esp32s3",
+	"module": "ESP32-S3R2",
+	"revision": "rev3",
+	"sku": "25098",
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		},
+		"psram": {
+			"sizeMiB": 2,
+			"interface": "quad"
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		14,
+		15,
+		16,
+		17,
+		18,
+		21,
+		33,
+		43,
+		44
+	],
+	"reservedPins": {
+		"0": "BOOT strapping button",
+		"3": "Onboard QMI8658 IMU INT2 output",
+		"4": "Onboard QMI8658 IMU INT1 output"
+	},
+	"pins": {
+		"DISPLAY_DC": 8,
+		"DISPLAY_CS": 9,
+		"DISPLAY_SCK": 10,
+		"DISPLAY_MOSI": 11,
+		"DISPLAY_MISO": 12,
+		"DISPLAY_RESET": 14,
+		"DISPLAY_BACKLIGHT": 2,
+		"TOUCH_SDA": 6,
+		"TOUCH_SCL": 7,
+		"TOUCH_RESET": 13,
+		"TOUCH_INTERRUPT": 5,
+		"IMU_SDA": 6,
+		"IMU_SCL": 7,
+		"BATTERY_ADC": 1,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"BUTTON": 0,
+		"GPIO15": 15,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO21": 21,
+		"GPIO33": 33
+	},
+	"defaultDisplay": {
+		"driver": "gc9a01",
+		"width": 240,
+		"height": 240,
+		"rotation": 0,
+		"backlightPin": 2,
+		"orientation": {
+			"mirrorX": false,
+			"mirrorY": false,
+			"colorOrder": "bgr",
+			"invertColor": true
+		},
+		"bus": {
+			"kind": "spi",
+			"port": 2,
+			"pins": {
+				"sck": 10,
+				"mosi": 11,
+				"miso": 12
+			},
+			"frequencyHz": 0
+		},
+		"connection": {
+			"kind": "spi",
+			"cs": 9,
+			"dc": 8,
+			"reset": 14,
+			"frequencyHz": 80000000,
+			"mode": 0
+		}
+	},
+	"defaultTouch": {
+		"driver": "cst816s",
+		"port": 0,
+		"sda": 6,
+		"scl": 7,
+		"reset": 13,
+		"interrupt": 5,
+		"address": 21,
+		"orientation": {
+			"swapXY": false,
+			"mirrorX": false,
+			"mirrorY": false
+		}
+	}
+}
