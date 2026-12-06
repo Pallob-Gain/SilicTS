@@ -22,6 +22,8 @@ pub enum Type {
     Primitive(u8),
     /// Owned async capabilities only; excluded from external C ABI v1.
     Handle,
+    /// Bounded owned metadata trees; asynchronous replies only.
+    Data,
 }
 
 #[repr(C)]
@@ -262,6 +264,7 @@ pub(super) enum Import {
     GpioGetMode,
     DisplayBrightness,
     AudioIsSimulated,
+    SsrSnapshot,
     #[cfg(feature = "native-widgets")]
     Video(super::video::Operation),
     #[cfg(feature = "native-widgets")]
@@ -301,6 +304,7 @@ impl Import {
             Self::GpioGetMode => "uvm.gpio.getMode",
             Self::DisplayBrightness => "uvm.display.brightness.set",
             Self::AudioIsSimulated => "silicts.audio.isSimulated",
+            Self::SsrSnapshot => "silicts.ssr.snapshot",
             #[cfg(feature = "native-widgets")]
             Self::Video(op) => op.name(),
             #[cfg(feature = "native-widgets")]
@@ -331,6 +335,7 @@ impl Import {
             Self::GpioGetMode => 1,
             Self::DisplayBrightness => 1,
             Self::AudioIsSimulated => 0,
+            Self::SsrSnapshot => 1,
             #[cfg(feature = "native-widgets")]
             Self::Video(op) => op.arity(),
             #[cfg(feature = "native-widgets")]
@@ -388,6 +393,10 @@ pub(super) fn read_imports(
             || binding.name.len() > 128
             || binding.parameters.len() > 32
             || binding.parameters.contains(&Type::Void)
+            || binding.parameters.contains(&Type::Data)
+            || binding.result == Type::Data
+                && (binding.version < 2
+                    || !cfg!(any(not(target_os = "espidf"), feature = "native-data")))
             || binding
                 .parameters
                 .iter()
@@ -404,7 +413,7 @@ pub(super) fn read_imports(
                 .iter()
                 .chain(super::filesystem::BINDINGS.iter())
                 .chain(super::audio::BINDINGS.iter())
-                    .chain(super::video::BINDINGS.iter())
+                .chain(super::video::BINDINGS.iter())
                 .any(|item| item.name == binding.name)
             || registry
                 .iter()
@@ -424,6 +433,8 @@ pub(super) fn read_imports(
             || binding.parameters.len() > 32
             || binding.parameters.contains(&Type::Void)
             || binding.parameters.contains(&Type::Handle)
+            || binding.parameters.contains(&Type::Data)
+            || binding.result == Type::Data
             || binding.result == Type::Handle
             || binding.parameters.iter().chain(std::iter::once(&binding.result)).any(|kind| matches!(kind, Type::Primitive(k) if !(1..=10).contains(k) || binding.invoke.abi_version() != 2))
             || binding.version == 0
@@ -476,9 +487,13 @@ pub(super) fn read_imports(
                 Import::Canvas(super::canvas::Operation::lookup(&name, version).unwrap())
             }
             #[cfg(feature = "native-widgets")]
-            _ if super::video::Operation::lookup(&name, version).is_some() => Import::Video(super::video::Operation::lookup(&name, version).unwrap()),
+            _ if super::video::Operation::lookup(&name, version).is_some() => {
+                Import::Video(super::video::Operation::lookup(&name, version).unwrap())
+            }
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
+            #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
+            ("silicts.ssr.snapshot", 1) => Import::SsrSnapshot,
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
             ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
@@ -508,7 +523,13 @@ pub(super) fn read_imports(
                     .chain(super::video::BINDINGS.iter())
                     .find(|binding| binding.name == name && usize::from(binding.version) == version)
                 {
-                    Some(binding) => Import::Async(binding),
+                    Some(binding)
+                        if binding.result != Type::Data
+                            || cfg!(any(not(target_os = "espidf"), feature = "native-data")) =>
+                    {
+                        Import::Async(binding)
+                    }
+                    Some(_) => return Err("native metadata support was not linked".into()),
                     None => return Err("unsupported native import name or version".into()),
                 },
             },
@@ -547,7 +568,10 @@ pub(super) fn gpio_handles(hardware: &Hardware) -> Vec<Rc<GpioHandle>> {
         .collect()
 }
 
-pub(super) fn read_resource(arguments: &[&Value], assets: &super::assets::Assets) -> Result<Vec<u8>> {
+pub(super) fn read_resource(
+    arguments: &[&Value],
+    assets: &super::assets::Assets,
+) -> Result<Vec<u8>> {
     if arguments.len() != 3 {
         return Err("invalid resource read argument count".into());
     }
@@ -590,7 +614,9 @@ pub(super) fn invoke(
             #[cfg(not(target_os = "espidf"))]
             if let Some(provider) = &native.host_provider {
                 let provider = provider.borrow();
-                if provider.handles("silicts.audio.open") { return Ok(Value::Bool(provider.is_simulated())); }
+                if provider.handles("silicts.audio.open") {
+                    return Ok(Value::Bool(provider.is_simulated()));
+                }
             }
             return Ok(Value::Bool(cfg!(not(target_os = "espidf"))));
         }
@@ -626,6 +652,9 @@ pub(super) fn invoke(
         Import::Io(op) => return super::io::invoke(op, arguments, native),
         Import::SchedulerYield => return native.scheduler_yield(),
         Import::ClockMicroseconds => return native.monotonic_us().map(Value::Number),
+        Import::SsrSnapshot => {
+            return Err("SSR snapshot requires active-frame budget accounting".into())
+        }
         Import::WatchdogStart => return native.watchdog_start(arguments[0]),
         Import::WatchdogFeed => return native.watchdog_feed(arguments[0]),
         Import::WatchdogStop => return native.watchdog_stop(arguments[0]),

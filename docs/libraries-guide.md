@@ -32,9 +32,10 @@ export function summarize(readings: Reading[], options: { scale?: number } = {})
 - Ordinary records use shared field layouts where eligible; see [in-memory objects](object-layout-guide.md). Interface annotations and ordinary function calls do not serialize objects.
 - Ordinary records and arrays have reference identity. Assignment aliases the same container; explicitly copy for independent storage. Missing properties return `undefined`, distinct from `null` in UVM13.
 - Functions support optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Nested named declarations use lexical-block hoisting and preserve captured lexical initialization checks. Runtime operations must still belong to the supported subset. Type assertions, `satisfies`, and non-null assertions erase; they do not validate values or grant native capabilities.
-- Object rest bindings and destructuring assignments, `do...while`, and ordinary/const enums are supported. See [language compatibility](language-compatibility-guide.md) for evaluation order, iterable limits and enum initialization rules.
+- Object rest bindings and destructuring assignments, `do...while`, labels/labelled `break` and `continue`, and ordinary/const enums are supported. See [language compatibility](language-compatibility-guide.md) for evaluation order, iterable limits and enum initialization rules.
 - Conditions use JavaScript truthiness. Logical operators return their selected operand; `??` tests only null/undefined. Optional chains skip unevaluated keys/arguments. Ordinary `number` bitwise operations use JavaScript's 32-bit conversions; [native integer types](numeric-types.md) retain their declared width.
-- Array operations include indexing/length, push/pop, shift/unshift, slice/splice, concat/join, search, reverse, supported callback methods, and built-in keys/values/entries iteration. Custom iterator protocols, arbitrary named array properties, and sorting remain separate work. See [collections and control flow](collections-guide.md) for Map, Set, switch and enumeration.
+- `for await...of` in async functions or application entry awaits values from arrays, Unicode strings, numeric typed arrays, PackedArray, Buffer, Map/Set and their built-in iterators. It retains per-iteration bindings, finally unwinding and async close ordering; custom sync/async iterator protocols and synchronous generators are also supported. See [async iteration](async-guide.md#async-iteration).
+- Array operations include indexing/length, push/pop, shift/unshift, slice/splice, concat/join, search, reverse, supported callback methods, and built-in keys/values/entries iteration. Custom iterator protocols are supported; arbitrary named array properties and sorting remain limited. See [collections and control flow](collections-guide.md) for Map, Set, switch and enumeration.
 - Core string operations include UTF-16 lengths/indexing, character codes, substring/slicing, search, trimming, case conversion, splitting, literal replacement, and repeat. Basic `Math`, number conversion, and plain-data JSON operations are available. This is not the full ECMAScript standard library.
 
 ## Modules and existing packages
@@ -53,11 +54,13 @@ Native hardware and C/C++ APIs still require trusted binding definitions. Matchi
 | Objects | Properties, computed keys, methods/accessors, spread, `in`, `delete`, `Object.keys`, `assign`, `create` with a prototype, `getPrototypeOf`, `setPrototypeOf`, `hasOwn` |
 | Strings | Length/indexing, `charAt`, `charCodeAt`, `slice`, `substring`, `indexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `toLowerCase`, `toUpperCase`, `split`, literal `replace`, `repeat`, `String.fromCharCode` |
 | Math | `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `sqrt`, `sign`, `sin`, `cos`, `tan`, `log`, `exp`, `clz32`, `pow`, `imul`, and standard numeric constants |
+| BigInt | Global `bigint`/`n` literals, `BigInt`, exact arithmetic and comparisons, radix `toString`, `asIntN`/`asUintN`, copied thread values; bounded to 4096-bit magnitudes. See [BigInt](bigint-guide.md). |
+| RegExp | Build-time literal/static-string compilation; `test`, `exec`, mutable `lastIndex`, source/flag reads; string `match`, `search`, `replace` (templates/synchronous callbacks), `split`; `g`, `i`, `m`, `s`, `y`. Bounded syntax and UTF-16 results; see [regular expressions](regexp-guide.md). |
 | Conversion | `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isFinite`, `isNaN`, and the corresponding supported `Number` static methods |
 | JSON | One-argument `parse`/`stringify` for plain data; no custom serialization callbacks |
 | Functions | Ordinary calls, receiver-aware methods, `call`, `apply`, supported array spread calls; `bind` is not implemented |
 
-These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, array sorting, custom iterators, regex overloads, Symbol keys, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. For recoverable input validation, use [the ordinary `@silicts/json` module](collections-guide.md#recoverable-json-input). Promise chaining/combinators have their own [async contract](async-guide.md).
+These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, array sorting, iterator helper methods, regex `matchAll`/`replaceAll`, general Symbol construction, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. For recoverable input validation, use [the ordinary `@silicts/json` module](collections-guide.md#recoverable-json-input). Promise chaining/combinators have their own [async contract](async-guide.md).
 
 ## Ownership and limits
 
@@ -70,3 +73,5 @@ Strings use valid UTF-8 storage with UTF-16 indexing. Operations producing lone 
 Mutable objects/arrays are not scalar reactive `state` values. Reads that could invoke getters or observe mutable collections remain excluded from pure UI bindings. Use supported scalar state to drive retained widgets.
 
 The [UVM13 contract](spec/package-v13.md) defines encoding, shared operations, verification, and memory policy. See the [feature tracker](feature-status.md), [source tests](../tests/library.test.mjs), [class comparisons](../tests/class-libraries.test.mjs), and [native comparisons](../tests/library-aot.test.mjs).
+
+Loose `==`/`!=` comparisons now support scalar conversions and ordinary object coercion hooks. See [loose equality](loose-equality.md) for exact native integers, null prototypes and reactive-binding limits.

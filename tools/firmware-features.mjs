@@ -116,8 +116,9 @@ export function firmwareNetworkSelection(features) {
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
-export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
+export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
+	if (features.touchDriver || features.audio || features.network || features.filesystem) sources.push('uvm_owner.c');
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
 	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
@@ -129,6 +130,27 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (!Array.isArray(nativeLibraries)) throw new Error('Invalid firmware native library selection');
 	if (arduino || nativeLibraries.length) requires.push('driver', 'esp_adc');
 	const cargoFeatures = [];
+	// Keep language runtime selection separate from the legacy hardware manifest.
+	// These selectors come from the verified package, not source text or imports.
+	if (!Array.isArray(valueOperations) || valueOperations.some((operation, index) => !Number.isInteger(operation)
+		|| operation < 0 || operation > 65535 || (index > 0 && valueOperations[index - 1] >= operation)))
+		throw new Error('Invalid firmware value operation selection');
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'iterator-protocols', 'generators'].includes(feature)
+		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
+	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
+	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
+	if (valueOperations.includes(139)) cargoFeatures.push('numeric-updates');
+	if (valueOperations.some(operation => operation >= 200 && operation <= 207)) cargoFeatures.push('regexp-strings');
+	if (languageFeatures.includes('packed-records') || valueOperations.includes(208)) cargoFeatures.push('packed-records');
+	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 229)) cargoFeatures.push('iterator-protocols');
+	if (languageFeatures.includes('generators')) cargoFeatures.push('generators');
+	const looseCoercion = valueOperations.includes(131) || valueOperations.includes(133);
+	if (valueOperations.includes(130) || looseCoercion) cargoFeatures.push('loose-equality');
+	if (looseCoercion) cargoFeatures.push('loose-coercion');
+	if (features.audio || features.network || features.filesystem) cargoFeatures.push('native-data');
+	// SSR does not require a network or display. Select its native snapshot engine
+	// from verified reachable imports without changing older manifest schemas.
+	if (nativeImports.some(binding => binding.name === 'silicts.ssr.snapshot')) cargoFeatures.push('ssr');
 	if (features.threading) {
 		sources.push('uvm_thread.c');
 		defines.push('UVM_WITH_THREADING');

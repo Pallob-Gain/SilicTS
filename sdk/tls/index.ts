@@ -31,7 +31,7 @@ export class Socket {
 			offset += written;
 		}
 	}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.tlsInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.tlsInfo(this.handle); }
 	async close(): Promise<void> { if (!this.closed) { this.closed = true; await native.tlsClose(this.handle); } }
 }
 export class Server {
@@ -41,7 +41,7 @@ export class Server {
 		if (this.closed) throw new Error('TLS server is closed');
 		return new Socket(await native.tlsAccept(this.handle, timeoutMs));
 	}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.tlsInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.tlsInfo(this.handle); }
 	async close(): Promise<void> { if (!this.closed) { this.closed = true; await native.tlsClose(this.handle); } }
 }
 export async function listen(options: ListenOptions): Promise<Server> {

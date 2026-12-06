@@ -1,5 +1,8 @@
 # AOT ABI version 6: guarded record slots
 
+Historical contract, retained and extended by [ABI v7](aot-abi-v7.md). Current
+native objects and generated registration must be rebuilt together for v7.
+
 ABI 6 retains the opaque context, exact numeric scalar representation and bounded
 checkpoint contract from [ABI 5](aot-abi-v5.md). Rebuild native objects and firmware
 when moving from ABI 5. The `.uvm` format and interpreter execution path are unchanged.

@@ -26,7 +26,7 @@ export class Socket {
 		return { data: packet.subarray(8), address: packet[0] + '.' + packet[1] + '.' + packet[2] + '.' + packet[3],
 			port: packet.readUInt16BE(4), truncated: packet[6] !== 0 };
 	}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.udpInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.udpInfo(this.handle); }
 	async close(): Promise<void> { if (!this.closed) { this.closed = true; await native.udpClose(this.handle); } }
 }
 export async function bind(options: BindOptions): Promise<Socket> {

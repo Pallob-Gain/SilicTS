@@ -8,7 +8,7 @@ const definitions = [
 	['aacOpen', 'aac.open', ['number'], 'audioHandle'],
 	['encodedWrite', 'encoded.write', ['audioHandle', 'buffer', 'number'], 'number'],
 	['encodedFinish', 'encoded.finish', ['audioHandle', 'number'], 'void'],
-	['encodedInfo', 'encoded.info', ['audioHandle'], 'string'],
+	['encodedInfo', 'encoded.info', ['audioHandle'], 'value'],
 	['encodedPause', 'encoded.pause', ['audioHandle', 'boolean'], 'void'],
 	['audioOpen', 'open', ['number', 'number', 'number'], 'audioHandle'],
 	['audioRead', 'read', ['audioHandle', 'number', 'number'], 'buffer'],
@@ -18,7 +18,7 @@ const definitions = [
 	['audioDrain', 'drain', ['audioHandle', 'number'], 'void'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
-	source: source('./native.d.ts'), export: name, id: 'silicts.audio.' + id, version: 1,
+	source: source('./native.d.ts'), export: name, id: 'silicts.audio.' + id, version: name === 'encodedInfo' ? 2 : 1,
 	minimumVersion: 28, parameters, result, asynchronous: true, effect: 'audio', handles, hardware: ['audio'],
 })).concat([{
 	source: source('./native.d.ts'), export: 'isSimulated', id: 'silicts.audio.isSimulated', version: 1,

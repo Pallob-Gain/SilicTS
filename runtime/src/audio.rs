@@ -1,5 +1,5 @@
 // SilicTS bounded PCM audio contracts. Project license not selected.
-use crate::native::Type::{Boolean, Buffer, Handle, Number, String as Text, Void};
+use crate::native::Type::{Boolean, Buffer, Data, Handle, Number, String as Text, Void};
 use crate::native_async::Binding;
 use crate::{add_string_storage, Reader, Result};
 
@@ -15,9 +15,19 @@ macro_rules! binding {
 pub static BINDINGS: &[Binding] = &[
     binding!("silicts.audio.mp3.open", [Number], Handle),
     binding!("silicts.audio.aac.open", [Number], Handle),
-    binding!("silicts.audio.encoded.write", [Handle, Buffer, Number], Number),
+    binding!(
+        "silicts.audio.encoded.write",
+        [Handle, Buffer, Number],
+        Number
+    ),
     binding!("silicts.audio.encoded.finish", [Handle, Number], Void),
     binding!("silicts.audio.encoded.info", [Handle], Text),
+    Binding {
+        name: "silicts.audio.encoded.info",
+        version: 2,
+        parameters: &[Handle],
+        result: Data,
+    },
     binding!("silicts.audio.encoded.pause", [Handle, Boolean], Void),
     binding!("silicts.audio.open", [Number, Number, Number], Handle),
     binding!("silicts.audio.read", [Handle, Number, Number], Buffer),
@@ -26,6 +36,62 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.audio.close", [Handle], Void),
     binding!("silicts.audio.drain", [Handle, Number], Void),
 ];
+
+/// Internal decoder status snapshot, shared by host and physical adapters.
+/// The application receives a newly owned ordinary record, never this structure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecoderInfo {
+    pub state: &'static str,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub encoded_bytes: u64,
+    pub decoded_frames: u64,
+    pub played_frames: u64,
+    pub buffered_bytes: u32,
+    pub underruns: u32,
+    pub stack_free: u32,
+    pub levels: [u32; 8],
+    pub error: String,
+}
+impl DecoderInfo {
+    pub fn metadata(self) -> crate::native_async::OwnedData {
+        use crate::native_async::OwnedData as D;
+        D::Object(vec![
+            ("state".into(), D::String(self.state.into())),
+            ("sampleRate".into(), D::Number(self.sample_rate as f64)),
+            ("channels".into(), D::Number(self.channels as f64)),
+            ("encodedBytes".into(), D::Number(self.encoded_bytes as f64)),
+            (
+                "decodedFrames".into(),
+                D::Number(self.decoded_frames as f64),
+            ),
+            ("playedFrames".into(), D::Number(self.played_frames as f64)),
+            (
+                "bufferedBytes".into(),
+                D::Number(self.buffered_bytes as f64),
+            ),
+            ("underruns".into(), D::Number(self.underruns as f64)),
+            ("stackFree".into(), D::Number(self.stack_free as f64)),
+            (
+                "levels".into(),
+                D::Array(
+                    self.levels
+                        .into_iter()
+                        .map(|n| D::Number(n as f64))
+                        .collect(),
+                ),
+            ),
+            ("error".into(), D::String(self.error)),
+        ])
+    }
+    /// Legacy version-one package compatibility; new SDK calls never use JSON.
+    pub fn json(&self) -> String {
+        let mut error = String::new();
+        crate::json_string(&mut error, &self.error);
+        format!("{{\"state\":\"{}\",\"sampleRate\":{},\"channels\":{},\"encodedBytes\":{},\"decodedFrames\":{},\"playedFrames\":{},\"bufferedBytes\":{},\"underruns\":{},\"stackFree\":{},\"levels\":{:?},\"error\":{error}}}",
+            self.state,self.sample_rate,self.channels,self.encoded_bytes,self.decoded_frames,self.played_frames,self.buffered_bytes,self.underruns,self.stack_free,self.levels)
+    }
+}
 
 /// Frozen physical wiring. Driver selection and validation happen during build.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,5 +1,7 @@
 /* SilicTS bounded FATFS service. Project license not selected.
  * One native worker owns files and mounts; callers exchange copied bytes only. */
+#include "uvm_owner.h"
+#include "uvm_native_data.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,17 +203,26 @@ static void file_io(fs_job_t *j,bool writing) {
         errno=saved;if(count<0)fail_errno(j,"file read failed");else result(j,3,bytes,count);free(bytes);
     }
 }
-static void inspect(fs_job_t *j,bool listing) {
+static void inspect(fs_job_t *j,bool listing,bool typed) {
     char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
     if(!listing){struct stat s;if(stat(name,&s)!=0){fail_errno(j,"stat failed");return;}
+        if(typed){uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,4);
+            uvm_data_field_number(&w,"size",S_ISDIR(s.st_mode)?0:(double)s.st_size);uvm_data_field_number(&w,"mtimeMs",(double)s.st_mtime*1000);
+            uvm_data_field_bool(&w,"isFile",S_ISREG(s.st_mode));uvm_data_field_bool(&w,"isDirectory",S_ISDIR(s.st_mode));
+            if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);free(w.bytes);return;}
         cJSON *v=cJSON_CreateObject();if(v&&(!cJSON_AddNumberToObject(v,"size",S_ISDIR(s.st_mode)?0:s.st_size)||!cJSON_AddNumberToObject(v,"mtimeMs",(double)s.st_mtime*1000)||!cJSON_AddBoolToObject(v,"isFile",S_ISREG(s.st_mode))||!cJSON_AddBoolToObject(v,"isDirectory",S_ISDIR(s.st_mode)))){cJSON_Delete(v);v=NULL;}json_result(j,2,v);return;}
     DIR *dir=opendir(name);if(!dir){fail_errno(j,"readdir failed");return;}
-    cJSON *v=cJSON_CreateArray();if(!v){closedir(dir);fail(j,"ENOMEM","directory result allocation failed");return;}
+    cJSON *v=typed?NULL:cJSON_CreateArray();uvm_data_writer w={0};
+    if(typed){w=uvm_data_begin();uvm_data_array(&w,0);}else if(!v){closedir(dir);fail(j,"ENOMEM","directory result allocation failed");return;}
     unsigned count=0;size_t bytes=2;struct dirent *entry;
-    while(true){errno=0;entry=readdir(dir);if(!entry){if(errno){fail_errno(j,"readdir failed");cJSON_Delete(v);closedir(dir);return;}break;}if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-        bytes+=strlen(entry->d_name)*6+3;if(++count>64||bytes>FS_RESULT_LIMIT){cJSON_Delete(v);closedir(dir);fail(j,"EFBIG","directory listing exceeds its bound");return;}
-        if(!cJSON_AddItemToArray(v,cJSON_CreateString(entry->d_name))){cJSON_Delete(v);closedir(dir);fail(j,"ENOMEM","directory result allocation failed");return;}}
-    closedir(dir);json_result(j,2,v);
+    while(true){errno=0;entry=readdir(dir);if(!entry){if(errno){fail_errno(j,"readdir failed");goto listing_done;}break;}if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
+        bytes+=strlen(entry->d_name)*6+3;if(++count>64||bytes>FS_RESULT_LIMIT){fail(j,"EFBIG","directory listing exceeds its bound");goto listing_done;}
+        if(typed){uvm_data_string(&w,entry->d_name);if(w.failed){fail(j,"ENOMEM","directory result allocation failed");goto listing_done;}}
+        else if(!cJSON_AddItemToArray(v,cJSON_CreateString(entry->d_name))){fail(j,"ENOMEM","directory result allocation failed");goto listing_done;}}
+    if(typed){uint16_t entries=(uint16_t)count;if(!w.failed)memcpy(w.bytes+5,&entries,2);if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);}
+    else {json_result(j,2,v);v=NULL;}
+listing_done:
+    closedir(dir);cJSON_Delete(v);free(w.bytes);
 }
 static void execute(fs_job_t *j) {
     const char *op=j->operation+11; /* silicts.fs. */
@@ -234,8 +245,10 @@ static void execute(fs_job_t *j) {
         fs_file_t *f=file_handle(j);if(!f)return;
         if(!strcmp(op,"sync")){if(fsync(f->fd)!=0)fail_errno(j,"sync failed");}
         else {int fd=f->fd;f->used=false;if(close(fd)!=0)fail_errno(j,"close failed");}
-    }else if(!strcmp(op,"stat"))inspect(j,false);
-    else if(!strcmp(op,"readdir"))inspect(j,true);
+    }else if(!strcmp(op,"stat"))inspect(j,false,false);
+    else if(!strcmp(op,"readdir"))inspect(j,true,false);
+    else if(!strcmp(op,"stat.typed"))inspect(j,false,true);
+    else if(!strcmp(op,"readdir.typed"))inspect(j,true,true);
     else {
         char name[258],destination[258];int drive,other;if(!path(j,text(j,0),name,&drive))return;
         if(root_path(name)){fail(j,"EBUSY","cannot modify a drive root");return;}
@@ -281,7 +294,7 @@ static void worker_loop(void *unused) {
             portENTER_CRITICAL(&fs_mux);fs_job_t *j=jobs[n];bool discard=j&&(j->cancelled||j->acknowledged),run=j&&!j->done&&!discard;
             if(j&&discard)jobs[n]=NULL;else if(run)j->busy=true;portEXIT_CRITICAL(&fs_mux);
             if(discard){if(!j->acknowledged)rollback(j);free_job(j);continue;}
-            if(run){execute(j);if(j->kind==5){rollback(j);j->created_file=0;j->created_mount=-1;}portENTER_CRITICAL(&fs_mux);j->busy=false;j->done=true;portEXIT_CRITICAL(&fs_mux);active=true;}
+            if(run){execute(j);if(j->kind==5){rollback(j);j->created_file=0;j->created_mount=-1;}portENTER_CRITICAL(&fs_mux);j->busy=false;j->done=true;portEXIT_CRITICAL(&fs_mux);uvm_owner_notify();active=true;}
         }
         portENTER_CRITICAL(&fs_mux);bool stop=stopping;bool empty=true;for(int n=0;n<FS_JOBS;n++)if(jobs[n])empty=false;portEXIT_CRITICAL(&fs_mux);
         if(stop&&empty&&!cleanup_failed){bool complete=cleanup();portENTER_CRITICAL(&fs_mux);stopping=!complete;cleanup_failed=!complete;portEXIT_CRITICAL(&fs_mux);}

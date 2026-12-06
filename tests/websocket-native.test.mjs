@@ -202,8 +202,16 @@ int main(void) {
 
 test('ESP WebSocket pending writers cannot be starved by idle readers and busy deadlines retain ownership',options,()=>{
 	const transports=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_transports.h'),'utf8');
-	const websocket=transports.slice(transports.indexOf('static void ws_operation('));
-	const io=websocket.slice(websocket.indexOf('    if(!reading&&!writing)'),websocket.lastIndexOf('\n}\n#endif'));
+	const extract=text=>{
+		const normalized=text.replaceAll('\r\n','\n');
+		const websocket=normalized.match(/^static void ws_operation\([^\n]*\) \{\n([\s\S]*?)^\}/m);
+		assert.ok(websocket,'Select only the complete ws_operation body, excluding its feature guard');
+		const start=websocket[1].indexOf('    if(!reading&&!writing)');
+		assert.ok(start>=0,'Select the WebSocket read/write dispatch after upgrade handling');
+		return websocket[1].slice(start);
+	};
+	const io=extract(transports);
+	assert.equal(extract(transports.replace(/\r?\n/g,'\r\n')),io,'CRLF and LF sources select the same operation body');
 	assert.ok(io.includes('uvm_ws_io_pending'));
 	run(String.raw`
 #include <assert.h>

@@ -74,6 +74,10 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         58 => "invoke_method_array",
         59 => "promise_op",
         60 => "primitive_op",
+        61 => "generator_call",
+        62 => "generator_start",
+        63 => "generator_yield",
+        64 => "generator_resume",
         _ => return None,
     })
 }
@@ -170,6 +174,7 @@ mod size_tests {
                 arity: 0,
                 captures: 0,
                 is_async: false,
+                is_generator: false,
                 receives_this: false,
                 rest_index: None,
                 modern_values: true,
@@ -229,7 +234,7 @@ mod size_tests {
         assert!(limited.contains("Native scalar specialization omitted"));
         assert!(limited.contains("call i32 @uvm_aot_fn_31(ptr %ctx)"));
         assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx)"));
-        assert!(!limited.contains("_strict(ptr"));
+        assert!(!limited.contains("_strict(ptr %ctx"));
         assert_eq!(
             emit_with_size_limit(&program, triple, strict.len() - 1).unwrap_err(),
             LLVM_SIZE_ERROR
@@ -251,15 +256,15 @@ fn emit_llvm_inner(
     }
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
-    out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
+    out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_enter_strict(ptr, i32)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
     let property_kernels = property::kernels(program);
     if optimize && property_kernels.iter().any(Option::is_some) {
-        writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
+        writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_try_property_scalar(ptr, i32, i32, i32, i32, ptr)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
     }
     primitive::declarations(&mut out);
-    for opcode in 0..=60 {
+    for opcode in 0..=64 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
@@ -309,7 +314,7 @@ fn emit_llvm_inner(
                     let name =
                         operation_name(opcode).ok_or("control opcode in AOT value operation")?;
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
-                    if matches!(opcode, 40..=43 | 56..=58) {
+                    if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
                         // Application throws use the same catch/finally edge as
                         // ordinary calls. Suspension status 3 returns intact to
                         // the scheduler and never enters an exception handler.
@@ -636,7 +641,7 @@ fn emit_registration_impl(
     out.push_str("    let scalar_kernels = vec![\n");
     for (id, kernel) in kernels.iter().enumerate() {
         if let Some(kernel) = kernel {
-            writeln!(out, "        Some(ScalarKernel {{ version: 1, parameters: &{:?}, result: {}, instructions: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions).unwrap();
+            writeln!(out, "        Some(ScalarKernel {{ version: 2, parameters: &{:?}, result: {}, instructions: {}, return_pc: {}, depth: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions, kernel.return_pc, kernel.depth).unwrap();
         } else {
             out.push_str("        None,\n");
         }

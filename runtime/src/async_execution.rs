@@ -8,6 +8,27 @@ impl Machine<'_> {
         destination: usize,
         window: usize,
     ) -> i32 {
+        self.property_call(function, destination, window, None)
+    }
+
+    pub(super) fn try_property_scalar(
+        &mut self,
+        function: usize,
+        destination: usize,
+        window: usize,
+        tag: u32,
+        out: &mut u64,
+    ) -> i32 {
+        self.property_call(function, destination, window, Some((tag, out)))
+    }
+
+    fn property_call(
+        &mut self,
+        function: usize,
+        destination: usize,
+        window: usize,
+        scalar_output: Option<(u32, &mut u64)>,
+    ) -> i32 {
         const DECLINED: i32 = 4;
         if !self.fast_enabled() || self.call_depth() as usize >= MAX_CALL_DEPTH {
             return DECLINED;
@@ -18,6 +39,9 @@ impl Machine<'_> {
         else {
             return DECLINED;
         };
+        if scalar_output.is_some() && kernel.operation != 1 {
+            return DECLINED;
+        }
         let Some(range) = arguments(window, self.registers.len()) else {
             return DECLINED;
         };
@@ -74,19 +98,45 @@ impl Machine<'_> {
         let Ok(borrowed) = object.try_borrow() else {
             return DECLINED;
         };
-        let Some(slot) = self.native.values.cached_property_slot(
-            &borrowed,
-            key,
-            self.function_id as u32,
-            self.failure_pc as u32,
-        ) else {
-            return DECLINED;
+        // Packed fields are checked against their actual stored kind. The
+        // scalar bridge reads raw bits directly and keeps them native until the
+        // caller's next effect boundary; no tagged numeric Value is created.
+        let packed = borrowed.properties.is_packed();
+        let slot = self.native.values.cached_property_slot(&borrowed, key,
+            self.function_id as u32, self.failure_pc as u32);
+        let Some(slot) = slot else { return DECLINED; };
+        let mut packed_store = None;
+        let (result, scalar_bits) = if packed && scalar_output.is_some() {
+            let expected = scalar_output.as_ref().unwrap().0;
+            let Ok(expected) = u8::try_from(expected) else { return DECLINED; };
+            let Some(bits) = borrowed.properties.native_scalar_at(slot, expected) else { return DECLINED; };
+            (Value::Undefined, bits)
+        } else if packed && next.is_some() {
+            let result = next.as_ref().unwrap().clone();
+            let (kind, bits) = match &result {
+                Value::Number(value) => (11, value.to_bits()),
+                Value::Bool(value) => (12, u64::from(*value)),
+                Value::Primitive(value) => (value.kind, value.bits),
+                _ => return DECLINED,
+            };
+            if !borrowed.properties.scalar_kind_at(slot, kind) { return DECLINED; }
+            packed_store = Some((kind, bits));
+            (result, 0)
+        } else {
+            let property = borrowed.properties.get(slot).unwrap();
+            let value = property.value.as_ref();
+            if !scalar(value) { return DECLINED; }
+            let result = next.as_ref().unwrap_or(value).clone();
+            let scalar_bits = if let Some((expected, _)) = scalar_output.as_ref() {
+                match &result {
+                    Value::Number(value) if *expected == 11 => value.to_bits(),
+                    Value::Bool(value) if *expected == 12 => u64::from(*value),
+                    Value::Primitive(value) if *expected == u32::from(value.kind) => value.bits,
+                    _ => return DECLINED,
+                }
+            } else { 0 };
+            (result, scalar_bits)
         };
-        let value = borrowed.properties.get(slot).unwrap().value;
-        if !scalar(value) {
-            return DECLINED;
-        }
-        let result = next.as_ref().unwrap_or(value).clone();
         drop(borrowed);
         #[cfg(feature = "profiling")]
         let profile_started = std::time::Instant::now();
@@ -110,8 +160,13 @@ impl Machine<'_> {
         if peak.saturating_add(retained) > MAX_STRING_STORAGE_BYTES {
             return DECLINED;
         }
-        if let Some(next) = next {
-            *object.borrow_mut().properties.value_mut(slot) = next;
+        if let Some((kind, bits)) = packed_store {
+            // No application code ran after the guard. GC can clear only
+            // unreachable objects, while this owner reference keeps ours live.
+            let stored = object.borrow_mut().properties.set_native_scalar_at(slot, kind, bits);
+            debug_assert!(stored);
+        } else if let Some(next) = next {
+            object.borrow_mut().properties.set_value(slot, next);
         }
         self.metrics.instructions = self
             .metrics
@@ -130,10 +185,27 @@ impl Machine<'_> {
         if let Some(error) = self.native.system.control.failure() {
             return self.trap(error);
         }
-        match self.assign(destination, result) {
-            Ok(()) => OK,
+        // Scalar results are represented by the caller's native dirty slot.
+        // Release the old managed destination now so quotas/root lifetimes
+        // match assigning a zero-storage scalar, even near the storage limit.
+        let managed_result = if scalar_output.is_some() { Value::Undefined } else { result };
+        match self.assign(destination, managed_result) {
+            Ok(()) => {
+                if let Some((_, out)) = scalar_output {
+                    *out = scalar_bits;
+                }
+                OK
+            }
             Err(error) => self.trap(error),
         }
+    }
+
+    pub(super) fn enter_strict(&mut self, next_pc: usize) -> i32 {
+        if next_pc >= self.functions[self.function_id].instruction_count {
+            return self.trap("invalid strict native continuation");
+        }
+        self.resume = next_pc;
+        OK
     }
 
     /// Scalar callbacks never allocate a managed callee frame. The adapter only
@@ -174,8 +246,10 @@ impl Machine<'_> {
                 reserved: 0,
             };
         }
-        if self.call_depth() as usize >= MAX_CALL_DEPTH {
-            return Some(Err("call stack depth exceeds 32 frames".into()));
+        if (self.call_depth() as usize).saturating_add(kernel.depth as usize) > MAX_CALL_DEPTH {
+            // A nested original call owns the actual failure PC. Decline the
+            // whole pure prefix before work instead of trapping too early.
+            return None;
         }
         let active = *self.live_strings + self.register_strings + self.suspended_strings;
         let mut retained = self
@@ -226,7 +300,7 @@ impl Machine<'_> {
             .instructions
             .saturating_add(u64::from(kernel.instructions));
         self.failure_function = function;
-        self.failure_pc = kernel.instructions as usize - 1;
+        self.failure_pc = kernel.return_pc as usize;
         if let Some(error) = failure(self) {
             return Some(Err(error.into()));
         }
@@ -290,6 +364,8 @@ impl Machine<'_> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        if self.functions[function].is_generator { return self.generator_create(function, values); }
         if !force_async {
             if let Some(result) = self.try_scalar_call(function, &values) {
                 return result;
@@ -357,6 +433,8 @@ impl Machine<'_> {
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
             completion: completion.clone(),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            generator: None,
         };
         let status = child.run_current();
         let value = child.returned.take().unwrap_or(Value::Null);
@@ -416,6 +494,10 @@ impl Machine<'_> {
             return Err("value is not callable".into());
         };
         match &*callable {
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            async_state::Callable::GeneratorMethod(kind) => self.generator_resume(receiver, *kind, values.into_iter().next().unwrap_or(Value::Undefined)),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            async_state::Callable::IteratorMethod(kind) => self.iterator_method(*kind, receiver),
             async_state::Callable::Resolver { promise, reject } => {
                 self.retained_storage = None;
                 async_state::settle(
@@ -470,10 +552,7 @@ impl Machine<'_> {
                         let other = *self.live_strings
                             + self.register_strings
                             + self.suspended_strings
-                            + self.native.asynchronous.storage_bytes()
-                            + self.native.buffers.storage_bytes()
-                            + self.native.native_async.storage_bytes()
-                            + self.native.io.storage_bytes();
+                            + self.native.non_value_storage_bytes();
                         all.push(self.native.values.operation(5, &tail, other)?);
                     }
                 } else {
@@ -842,6 +921,8 @@ pub(super) fn poll(
                     base_depth: 0,
                     compiled,
                     completion: None,
+                    #[cfg(any(not(target_os="espidf"),feature="generators"))]
+                    generator:None,
                 };
                 machine
                     .run_reaction(reaction)
@@ -944,6 +1025,8 @@ pub(super) fn poll(
             base_depth: 0,
             compiled,
             completion: completion.clone(),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            generator: None,
         };
         if let Some(callback) = callback {
             if let Err(error) = machine.invoke_values(callback, Vec::new()) {
@@ -998,4 +1081,27 @@ pub(super) fn poll(
         }
     }
     Ok(())
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+impl Machine<'_> {
+	fn iterator_type_error(message:&str)->ExecutionError{
+		ExecutionError::Thrown(Value::Error(Rc::new(ErrorValue{name:"TypeError",message:message.into(),errors:None})))
+	}
+    fn is_generator_value(value:&Value)->bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        if matches!(value,Value::Generator(_)){return true;}
+        let _=value;false
+    }
+	fn iterator_method(&mut self,kind:u8,receiver:Value)->std::result::Result<Value,ExecutionError>{
+		match kind{
+			0=>if matches!(receiver,Value::Iterator(_)) || Self::is_generator_value(&receiver){Ok(receiver)}else{Err(Self::iterator_type_error("Iterator method requires an iterator receiver"))},
+			1|2=>{
+				let mode=Value::Number(0.0);let args=if kind==1{vec![&receiver,&mode]}else{vec![&receiver]};
+				let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.values.storage_bytes());
+				Ok(self.native.values.operation(if kind==1{173}else{174},&args,other)?)
+			}
+			_=>Err("invalid iterator builtin method".into()),
+		}
+	}
 }

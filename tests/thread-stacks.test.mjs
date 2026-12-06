@@ -139,7 +139,7 @@ test('managed transitions use target runtime frames while audited native calls s
 		llvm: `define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_${call}(ptr %ctx)\n ret i32 %x\n}\n` });
 	const native = make('native_call');
 	assert.equal(native.maximumPathBytes, 32, 'worker native bindings do not synchronously reenter managed callbacks');
-	for (const call of ['invoke', 'value_op', 'async_call', 'promise_new', 'promise_op']) {
+	for (const call of ['invoke', 'value_op', 'async_call', 'promise_new', 'promise_op', 'generator_call', 'generator_resume']) {
 		const managed = make(call);
 		assert.equal(managed.transitionFrames.perform, 304, 'take maximum monomorphization, not sum of alternatives');
 		assert.equal(managed.transitionReserveBytes, 1168);

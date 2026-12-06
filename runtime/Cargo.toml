@@ -11,14 +11,33 @@ native-widgets = ["dep:serde_json"]
 canvas2d = ["native-widgets"]
 threading = []
 profiling = []
+# Host snapshots remain available; firmware selects this only for linked SSR.
+ssr = []
+# Typed native metadata materialization; host support is always available.
+native-data = []
+# Equality is selected from verified VALUE_OP selectors; host support is always available.
+bigint = ["dep:num-bigint", "dep:num-traits"]
+regexp = []
+regexp-strings = ["regexp"]
+packed-records = []
+iterator-protocols = []
+generators = ["iterator-protocols"]
+# Dynamic scalar ToNumeric/update support does not imply BigInt or coercion.
+numeric-updates = []
+loose-equality = []
+loose-coercion = ["loose-equality"]
 # Fixed ESP-IDF native images omit interpreter opcode dispatch. Host/simulator
 # behavior is unchanged; ordinary VM firmware leaves this feature disabled.
 fixed-aot = []
 
 [dependencies]
+num-bigint = { version = "=0.4.6", optional = true }
+num-traits = { version = "=0.2.19", optional = true }
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
+num-bigint = "=0.4.6"
+num-traits = "=0.2.19"
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }

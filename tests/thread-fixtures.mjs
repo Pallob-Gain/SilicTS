@@ -11,6 +11,28 @@ const output = join(root, 'out');
 export const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'), 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 export const imports = `import {Thread,Shared,Mutex,Notify,Signal,SignalQueue} from '@silicts/thread';`;
 
+// Both protocol symbols belong to the immutable package. The actual iterators,
+// generator frames and async completions are created on the worker owner.
+export const iteratorWorkerSource = `
+const iteratorWorker=Thread.spawn(()=>{
+    let closed=0;let sum=0;
+    const synchronous={*[Symbol.iterator](){try{yield 2;yield 3;}finally{closed++;}}};
+    for(const value of synchronous){sum+=value;}
+    return String(sum)+':'+String(closed);
+});
+console.log('worker iterators',await iteratorWorker.join());
+const asyncIteratorWorker=Thread.spawn(async()=>{
+    let closed=0;let sum=0;
+    const asynchronous={ [Symbol.asyncIterator](){return {
+        async next():Promise<IteratorResult<number>>{return {done:false,value:7};},
+        async return():Promise<IteratorResult<number>>{closed++;return {done:true,value:undefined};}
+    };}};
+    for await(const value of asynchronous){sum+=value;break;}
+    return String(sum)+':'+String(closed);
+});
+console.log('worker async iterators',await asyncIteratorWorker.join());`;
+export const iteratorWorkerLogs = ['worker iterators 5:1', 'worker async iterators 7:1'];
+
 export function fixture() {
 	mkdirSync(output, { recursive: true });
 	const directory = mkdtempSync(join(output, 'threads-test-'));

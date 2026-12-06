@@ -14,6 +14,8 @@ The [documentation index](docs/README.md) links the implementation contracts and
 
 Library foundations now include `switch`, `for...of`, `for...in`, bounded Map/Set, built-in iterators and recoverable JSON parsing; see the [collections guide](docs/collections-guide.md) and [collections example](examples/collections/main.ts). Trusted native completions support the [networking SDK](docs/networking-guide.md): Wi-Fi, TCP sockets, HTTP routing, and [HTML SSR](docs/ssr-guide.md). The [Wi-Fi dashboard](examples/wifi-server/README.md) renders JSX on the ESP32 for each request and streams packaged raw resources. Try `npm run sim:wifi-server`, then open `http://127.0.0.1:8080/`. Async resumes on its runtime owner thread; it does not create an application thread.
 
+Language support also includes labelled `break`/`continue`, `for await...of` over supported built-in iterables, [exact bounded BigInt](docs/bigint-guide.md), and [build-time regular expressions](docs/regexp-guide.md). Regex matching runs natively on the MCU; pattern compilation stays in the build tools. These are documented subsets; custom async iterators and generator functions remain pending.
+
 The separate [`@silicts/thread` SDK](docs/thread-guide.md) provides real desktop threads and ESP32 FreeRTOS tasks, worker-local async, synchronized `Shared<T>` values, mutexes and bounded messaging. Try `npm run sim:thread`, or `npm run build:thread` to build the [thread example](examples/thread/README.md) for the Hosyond ESP32-S3. Firmware worker stack sizes are calculated by the builder; applications do not specify them.
 
 ## Compilation and execution

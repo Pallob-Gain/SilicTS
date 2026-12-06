@@ -1,5 +1,8 @@
 # LLVM AOT runtime ABI v3
 
+Historical contract. Current native builds use [ABI v7](aot-abi-v7.md), retaining
+the scalar/checkpoint guarantees described here.
+
 ABI v3 adds native scalar execution and bounded cancellation checkpoints to the
 [v2 native ABI](aot-abi-v2.md). The TypeScript/TSX → `.uvm` → interpreter/simulator
 and `.uvm` → LLVM → native firmware paths are unchanged. This is a native ABI

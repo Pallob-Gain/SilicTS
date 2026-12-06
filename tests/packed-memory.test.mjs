@@ -16,10 +16,10 @@ function compile(source,target='desktop') {
 	const bytes=compileSource(source,{fileName:join(directory,`${name}.ts`),target});
 	writeFileSync(input,bytes);return {input,bytes,name};
 }
-for(const [name,source,logs] of [['packed arrays',packedStorage,packedStorageLogs],['exact 64-bit byte access',exactAccess,exactAccessLogs],['packed thread transfers',packedThreads,packedThreadLogs]]) {
+for(const [name,source,logs,version=26] of [['packed arrays',packedStorage,packedStorageLogs],['exact 64-bit byte access',exactAccess,exactAccessLogs],['packed thread transfers',packedThreads,packedThreadLogs,34]]) {
 	test(`${name} preserve exact values and memory aliasing`,async()=>{
-		const app=compile(source);assert.equal(app.bytes.subarray(0,4).toString(),'UVMQ');
-		assert.equal(app.bytes.readUInt16LE(4),26);
+		const app=compile(source);assert.equal(app.bytes.subarray(0,4).toString(),version===34?'UVMY':'UVMQ');
+		assert.equal(app.bytes.readUInt16LE(4),version);
 		assert.deepEqual((await execute(runtime,[app.input])).logs,logs);
 	});
 }

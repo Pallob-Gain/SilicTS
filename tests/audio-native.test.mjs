@@ -20,6 +20,7 @@ test('native PCM audio owns copied payloads, bounds work and retires stale capab
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_audio.c"
+void uvm_owner_notify(void) {}
 struct uvm_audio_device { int live; };
 static unsigned opens,closes,writes,reads,drained;
 static bool drain_test,cancel_drain,no_speaker;

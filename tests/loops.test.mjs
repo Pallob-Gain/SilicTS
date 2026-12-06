@@ -152,8 +152,8 @@ test('infinite for loops retain the shared fatal instruction budget and skip app
 test('unsupported loop forms remain explicit compiler errors', () => {
 	for (const source of [
 		'for(var index=0;index<1;index++){}',
-		'outer: for(;;){break outer;}',
-		'outer: while(true){continue outer;}',
-		'for await(const value of [1,2]){}',
+		'outer: { continue outer; }',
+		'for(;;){break missing;}',
+		'function sync(){for await(const value of [1,2]){}}',
 	]) assert.throws(() => compile(source), /main\.ts:\d+:\d+:/, source);
 });

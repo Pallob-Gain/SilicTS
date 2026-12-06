@@ -1,4 +1,5 @@
 // uVM prototype code. A project license has not yet been selected.
+import { encodeRegExpProgram } from './regexp.mjs';
 
 export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE: 3,
 	ADD: 4, SUB: 5, MUL: 6, DIV: 7, MOD: 8, EQ: 9, LT: 10, LE: 11,
@@ -12,7 +13,8 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	SET_TIMER: 46, CLEAR_TIMER: 47, DATE_NOW: 48, MONOTONIC_US: 49,
 	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54,
 	VALUE_OP: 55, INVOKE_ARRAY: 56, INVOKE_METHOD: 57, INVOKE_METHOD_ARRAY: 58,
-	PROMISE_OP: 59, PRIMITIVE: 60 });
+	PROMISE_OP: 59, PRIMITIVE: 60,
+	GENERATOR_CALL: 61, GENERATOR_START: 62, GENERATOR_YIELD: 63, GENERATOR_RESUME: 64 });
 
 export function crc32(bytes) {
 	let crc = 0xffffffff;
@@ -128,6 +130,35 @@ export function encodePackage(program) {
 		if (constant && typeof constant === 'object' && Number.isInteger(constant.primitive) && typeof constant.bits === 'string') {
 			if ((program.minimumVersion ?? 1) < 24) throw new Error('Native primitive constants require UVM24');
 			writer.u8(5); writer.u8(constant.primitive); writer.u64(constant.bits);
+		}
+		else if (constant && typeof constant === 'object' && typeof constant.bigint === 'string') {
+			if ((program.minimumVersion ?? 1) < 33) throw new Error('BigInt constants require UVM33');
+			let value = BigInt(constant.bigint);
+			const sign = Number(value < 0n); if (sign) value = -value;
+			const bytes = [];
+			while (value) { bytes.push(Number(value & 255n)); value >>= 8n; if (bytes.length > 512) throw new Error('BigInt constant exceeds 4096 bits'); }
+			writer.u8(6); writer.u8(sign); writer.u16(bytes.length); writer.parts.push(Buffer.from(bytes));
+		}
+		else if (constant && typeof constant === 'object' && constant.regexp !== undefined) {
+			if ((program.minimumVersion ?? 1) < 33) throw new Error('RegExp constants require UVM33');
+			const bytes = encodeRegExpProgram(constant.regexp);
+			if (bytes.length > 65536) throw new Error('RegExp program exceeds 65536 bytes');
+			writer.u8(7); writer.u32(bytes.length); writer.parts.push(bytes);
+		}
+		else if (constant && typeof constant === 'object' && constant.recordLayout) {
+			if ((program.minimumVersion ?? 1) < 34) throw new Error('Packed record layouts require UVM34');
+			const fields = constant.recordLayout;
+			if (!Array.isArray(fields) || fields.length < 1 || fields.length > 64) throw new Error('Invalid packed record layout');
+			writer.u8(8); writer.u8(fields.length);
+			for (const [key, kind] of fields) {
+				const bytes = Buffer.from(key, 'utf8');
+				if (!key || bytes.length > 4096 || kind < 1 || kind > 12) throw new Error('Invalid packed record field');
+				writer.u8(kind); writer.u16(bytes.length); writer.parts.push(bytes);
+			}
+		}
+		else if (constant && typeof constant === 'object' && constant.symbol !== undefined) {
+			if ((program.minimumVersion ?? 1) < 34 || ![1, 2].includes(constant.symbol)) throw new Error('Invalid well-known Symbol constant');
+			writer.u8(9); writer.u8(constant.symbol);
 		}
 		else if (constant === null) writer.u8(0);
 		else if (constant === undefined) {
@@ -249,7 +280,7 @@ export function encodePackage(program) {
 	}
 	if (version >= 10) {
 		writer.u16(program.functions.length);
-		for (const fn of program.functions) { writer.u8(fn.captureCount ?? 0); writer.u8(fn.async ? 1 : 0); }
+		for (const fn of program.functions) { writer.u8(fn.captureCount ?? 0); writer.u8((fn.async ? 1 : 0) | (fn.generator ? 2 : 0)); }
 	}
 	if (version >= 12) {
 		const kinds = ['adc', 'ledc', 'pcnt', 'mcpwm', 'rmt', 'encoder', 'encoder-generator'];
@@ -353,7 +384,7 @@ export function encodePackage(program) {
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

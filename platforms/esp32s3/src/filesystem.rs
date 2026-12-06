@@ -41,7 +41,11 @@ impl Filesystem {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if request.version != 1 || self.pending.len() >= 16 {
+        if !(request.version == 1
+            || request.version == 2
+                && matches!(request.operation, "silicts.fs.stat" | "silicts.fs.readdir"))
+            || self.pending.len() >= 16
+        {
             return Err(StartError::Rejected(
                 "EBUSY: filesystem request capacity reached".into(),
             ));
@@ -51,7 +55,12 @@ impl Filesystem {
                 StartError::Rejected(message) => StartError::Rejected(format!("EINVAL: {message}")),
                 error => error,
             })?;
-        let operation = CString::new(request.operation)
+        let name = if request.version == 2 {
+            format!("{}.typed", request.operation)
+        } else {
+            request.operation.to_owned()
+        };
+        let operation = CString::new(name)
             .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
@@ -158,6 +167,9 @@ impl Filesystem {
                     }
                     Outcome::Resolved(OwnedValue::Handle(handle))
                 }
+                6 => Outcome::Resolved(OwnedValue::Data(
+                    uvm_runtime::native_async::OwnedData::decode_native(data)?,
+                )),
                 5 => Outcome::Rejected(if data.is_empty() {
                     "ENOMEM: filesystem completion allocation failed".into()
                 } else {

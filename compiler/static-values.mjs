@@ -13,7 +13,7 @@ const numeric = new Map([
 	[ts.SyntaxKind.GreaterThanToken, (left, right) => left > right],
 	[ts.SyntaxKind.GreaterThanEqualsToken, (left, right) => left >= right],
 ]);
-const binary = new Set([...numeric.keys(), ts.SyntaxKind.EqualsEqualsEqualsToken,
+const binary = new Set([...numeric.keys(), ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken,
 	ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.AmpersandAmpersandToken,
 	ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]);
 
@@ -46,6 +46,9 @@ export function evaluateStaticScalar(node, read, fail) {
 	if (operator === ts.SyntaxKind.BarBarToken) return left ? left : scalar(node.right);
 	if (operator === ts.SyntaxKind.QuestionQuestionToken) return left === null || left === undefined ? scalar(node.right) : left;
 	const right = scalar(node.right);
+	// Both operands above are validated scalars; no application coercion hooks run here.
+	if (operator === ts.SyntaxKind.EqualsEqualsToken) return left == right;
+	if (operator === ts.SyntaxKind.ExclamationEqualsToken) return left != right;
 	if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken) return left === right;
 	if (operator === ts.SyntaxKind.ExclamationEqualsEqualsToken) return left !== right;
 	if (typeof left !== 'number' || typeof right !== 'number')

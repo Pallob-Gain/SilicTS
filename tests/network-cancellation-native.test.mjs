@@ -12,8 +12,8 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
-	const transports = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
+	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
+	const transports = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
 	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('static void worker('));
 	const workerStart = native.indexOf('            abandon_dns(j->token);', native.indexOf('static void worker('));
 	const workerCancellation = native.slice(workerStart, native.indexOf('\n        } else {', workerStart));

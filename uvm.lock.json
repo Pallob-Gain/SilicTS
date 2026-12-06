@@ -12,7 +12,7 @@
 			"targets": [
 				"esp32s3"
 			],
-			"revision": "0c2894147e1562b7716db418b37ebe2bd0168bb3de428fd20276179e2bdd7265"
+			"revision": "f457bb930f25249841ac1539b8cca217e32289505d0c0651a78bf794abfff0b5"
 		},
 		{
 			"id": "native-numbers",

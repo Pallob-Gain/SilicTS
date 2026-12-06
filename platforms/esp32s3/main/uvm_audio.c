@@ -1,6 +1,7 @@
 /* SilicTS bounded asynchronous PCM service. Project license not selected.
  * One native worker owns the codec and channels. It never accesses VM values.
  * Payloads are copied once at submit, with at most eight 4096-byte requests. */
+#include "uvm_owner.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@
 #define AUDIO_HANDLE 18
 #define AUDIO_IO_SLICE_MS 20
 
-typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE } audio_operation;
+typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_ENCODED_INFO_TYPED } audio_operation;
 typedef struct {
     uint64_t token, created_handle;
     audio_operation operation;
@@ -147,7 +148,11 @@ static void encoded_operation(audio_job *j){
     if(!valid_handle(j))return;
     if(!decoder){fail(j,"EINVAL","Compressed operation used with a PCM handle");return;}
     esp_err_t status=ESP_OK;
-    if(j->operation==AUDIO_ENCODED_INFO){
+    if(j->operation==AUDIO_ENCODED_INFO_TYPED){
+        j->output=malloc(sizeof(uvm_audio_status));if(!j->output){fail(j,"ENOMEM","Audio status allocation failed");return;}
+        status=uvm_audio_decode_snapshot(decoder,(uvm_audio_status *)j->output);
+        if(status==ESP_OK){j->kind=6;j->output_length=sizeof(uvm_audio_status);}
+    }else if(j->operation==AUDIO_ENCODED_INFO){
         j->output=malloc(768);if(!j->output){fail(j,"ENOMEM","Audio info allocation failed");return;}
         status=uvm_audio_decode_info(decoder,(char *)j->output,768);
         if(status==ESP_OK){j->kind=2;j->output_length=strlen((char *)j->output);}
@@ -268,7 +273,7 @@ static bool worker_step(void){
 #else
         next->done=true;
 #endif
-        portEXIT_CRITICAL(&audio_mux);active=true;}
+        bool completed=next->done;portEXIT_CRITICAL(&audio_mux);if(completed)uvm_owner_notify();active=true;}
     portENTER_CRITICAL(&audio_mux);bool stop=stopping,empty=true;for(int n=0;n<AUDIO_JOBS;n++)if(jobs[n])empty=false;portEXIT_CRITICAL(&audio_mux);
     if(stop&&empty){bool complete=cleanup();portENTER_CRITICAL(&audio_mux);stopping=!complete;cleanup_failed=!complete;portEXIT_CRITICAL(&audio_mux);}
     return active;
@@ -295,6 +300,7 @@ static bool parse_operation(const uint8_t *name,audio_operation *operation,uint3
     if(!strcmp((const char *)name,"silicts.audio.aac.open")){*operation=AUDIO_AAC_OPEN;*count=1;return true;}
 #endif
 #if UVM_AUDIO_DECODE
+    if(!strcmp((const char *)name,"silicts.audio.encoded.info.typed")){*operation=AUDIO_ENCODED_INFO_TYPED;*count=1;return true;}
     const char *encoded_names[]={"silicts.audio.encoded.write","silicts.audio.encoded.finish","silicts.audio.encoded.info","silicts.audio.encoded.pause"};
     const uint32_t encoded_counts[]={3,2,1,2};
     for(int n=0;n<4;n++)if(!strcmp((const char *)name,encoded_names[n])){*operation=(audio_operation)(AUDIO_ENCODED_WRITE+n);*count=encoded_counts[n];return true;}

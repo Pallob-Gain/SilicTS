@@ -13,6 +13,8 @@ export class AsyncLanguage {
 		this.compiler = compiler;
 		this.captured = new Set();
 		this.namedValues = new Map();
+		// Share the existing capture/materialization reachability with feature selection.
+		this.reachableFunctions = new Set();
 		for(const source of compiler.graph.files) this.scanCaptures(source);
 	}
 	isFunctionValue(node) {
@@ -63,7 +65,7 @@ export class AsyncLanguage {
 				const fn = this.compiler.graph.functionDeclaration(node);
 				if(fn&&this.compiler.graph.functions.has(fn)&&(!ts.isSourceFile(fn.parent)||this.isFunctionValue(node)))this.namedValues.set(fn,this.compiler.bindingSymbol(node));
 				if (fn && this.compiler.graph.functions.has(fn) && !reachable.has(fn)) {
-					reachable.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
+					reachable.add(fn);this.reachableFunctions.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
 				}
 			}
 			if (ts.isIdentifier(node)) {
@@ -88,7 +90,7 @@ export class AsyncLanguage {
 	}
 	isPromise(type) { return type.getSymbol()?.name === 'Promise' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
 	isDate(type) { return type.getSymbol()?.name === 'Date' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
-	isCallable(type) { return this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0; }
+	isCallable(type) { return (!!this.compiler.collectionLanguage?.protocol?.protocols && !!(type.flags & ts.TypeFlags.Any)) || this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0; }
 	promiseOperation(fn,kind,values,node) {
 		this.use(fn,node);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,13);
 		return fn.callValues(OP.PROMISE_OP,kind,values,node);
@@ -139,9 +141,9 @@ export class AsyncLanguage {
 		const functions = fn.componentContext?.callables ?? compiler.callableFunctions;
 		let callee = functions.get(declaration);
 		if (callee) return callee;
-		if (!declaration.body || declaration.asteriskToken ||
+		if (!declaration.body ||
 			declaration.modifiers?.some(modifier => ![ts.SyntaxKind.AsyncKeyword, ts.SyntaxKind.ExportKeyword,ts.SyntaxKind.DefaultKeyword].includes(modifier.kind)))
-			fn.fail(declaration, 'Callbacks require a function body without generators');
+			fn.fail(declaration, 'Callbacks require a supported function body');
 		const parameters=[...declaration.parameters].filter(parameter=>parameter.name?.text!=='this');
 		let thisUsed=false;
 		const scanThis=item=>{if(item!==declaration.body&&isFunction(item)&&!ts.isArrowFunction(item))return;if(item.kind===ts.SyntaxKind.ThisKeyword)thisUsed=true;ts.forEachChild(item,scanThis);};
@@ -175,6 +177,8 @@ export class AsyncLanguage {
 		callee.classContext=lexicalClass;callee.classStatic=lexicalClass?fn.classStatic:undefined;
 		callee.stateSymbols = fn.stateSymbols;
 		callee.async = asyncModifier(declaration);
+		callee.generator = !!declaration.asteriskToken;
+		if(callee.generator){if(callee.async)fn.fail(declaration,'Async generators are not implemented yet');compiler.minimumVersion=Math.max(compiler.minimumVersion,34);}
 		callee.captureThis=captureThis;callee.receivesThis=receivesThis;
 		callee.captureCount = captures.size+Number(captureThis);
 		callee.captureSymbols = [...captures.keys()];

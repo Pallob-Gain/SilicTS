@@ -89,6 +89,7 @@ pub struct Function {
     pub arity: usize,
     pub captures: usize,
     pub is_async: bool,
+    pub is_generator: bool,
     pub receives_this: bool,
     pub rest_index: Option<usize>,
     pub modern_values: bool,
@@ -173,7 +174,7 @@ impl Program {
                             arguments: c,
                         }
                     }
-                    0..=60 => Operation::Value { opcode, a, b, c },
+                    0..=64 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -206,6 +207,7 @@ impl Program {
                 arity: function.arity,
                 captures: function.captures,
                 is_async: function.is_async,
+                    is_generator: function.is_generator,
                 receives_this: function.receives_this,
                 rest_index: function.rest_index,
                 modern_values: function.modern_values,
@@ -292,7 +294,7 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=60) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
@@ -391,6 +393,14 @@ impl Program {
                                 );
                             }
                         }
+                        if opcode == 61 {
+                            let callee = self.functions.get(b).ok_or("invalid generator target")?;
+                            let count = argument_window(c, function.registers)?;
+                            if !callee.is_generator || callee.captures != 0 || count != callee.arity { return Err("invalid generator call arguments".into()); }
+                        }
+                        if opcode == 62 && (!function.is_generator || a != 0 || b != 0 || c != 0) { return Err("invalid generator start".into()); }
+                        if opcode == 63 { register(b)?; register(c & 65535)?; if !function.is_generator || c >> 16 > 1 || a == (c & 65535) { return Err("invalid generator yield".into()); } }
+                        if opcode == 64 && (b > 2 || argument_window(c, function.registers)? != 2) { return Err("invalid generator resume".into()); }
                         if opcode == 60 {
                             register(b)?;
                             let (kind, operation, right) = crate::primitive::decode(c);
@@ -432,7 +442,7 @@ impl Program {
                             .ok_or("invalid AOT call target")?;
                         register(destination)?;
                         let count = argument_window(arguments, function.registers)?;
-                        if callee.is_async || callee.captures != 0 || count != callee.arity {
+                        if callee.is_async || callee.is_generator || callee.captures != 0 || count != callee.arity {
                             return Err("invalid AOT call target or arguments".into());
                         }
                     }
@@ -461,7 +471,7 @@ impl Program {
                             operation,
                             Operation::Call { .. }
                                 | Operation::Value {
-                                    opcode: 40..=43 | 56..=58,
+                                    opcode: 40..=43 | 56..=58 | 61 | 64,
                                     ..
                                 }
                         ) {

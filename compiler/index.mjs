@@ -1,3 +1,4 @@
+import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
 
 import fs from 'node:fs';
@@ -138,6 +139,7 @@ class Compiler {
 	constructor(sourceFile, checker, program) {
 		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
 		this.primitiveLanguage = new PrimitiveLanguage(this);
+		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		const consoleSource = program.getSourceFile(path.join(sdkDirectory, 'console.d.ts'));
 		const consoleDeclaration = consoleSource?.statements.filter(ts.isVariableStatement)
 			.flatMap(statement => [...statement.declarationList.declarations])
@@ -260,13 +262,15 @@ class Compiler {
 	}
 	assertRuntimeValue(node) {
 		const type = this.checker.getTypeAtLocation(node);
-		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown;
+		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.isErrorType(item) || this.isSerialBufferType(item)))
 			this.fail(node, 'Only numbers, strings, booleans, null, Error, SerialBuffer and unknown catch values are supported');
 	}
 	constant(value, node = this.sourceFile) {
 		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
-		if (value !== null && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
+		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
+		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
+		if (value !== null && !languageConstant && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string' && !value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
 		if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
@@ -554,8 +558,8 @@ class BootstrapCompiler extends Compiler {
 		this.libraryLanguage = new LibraryLanguage(this);
 		this.enumLanguage = new EnumLanguage(this);
 		this.collectionLanguage = new CollectionLanguage(this);
-		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		this.classes = new ClassLanguage(this);
+		this.generatorLanguage = new GeneratorLanguage(this);
 		this.classes.prepare?.();
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;
@@ -606,7 +610,7 @@ class BootstrapCompiler extends Compiler {
 			this.fail(this.sourceFile, 'A created touch controller must be used by createDisplay({ ..., touch })');
 		for (let next = 0; next < this.callableQueue.length; next++) {
 			const { declaration, fn, captures = new Map(), compile } = this.callableQueue[next];
-			this.primitiveLanguage.functionReturn(fn, declaration);
+			if(!fn.generator)this.primitiveLanguage.functionReturn(fn, declaration);
 			if (compile) { compile(fn); continue; }
 			if (this.components.declarations.has(declaration)) this.fail(declaration, 'Rendered components cannot be called as runtime functions');
 			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, { register: fn.register(declaration), cell: true, mutable: local.mutable });
@@ -627,6 +631,7 @@ class BootstrapCompiler extends Compiler {
 			}
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
 			this.assertValueType(type, declaration, true);
+			if (fn.generator) fn.emit(OP.GENERATOR_START);
 			if (ts.isBlock(declaration.body)) fn.block(declaration.body);
 			else {
 				if (fn.primitiveNumberReturn && this.primitiveLanguage.kind(declaration.body)) this.fail(declaration.body, 'Use Number(value) explicitly when returning an ordinary number');
@@ -654,7 +659,7 @@ class BootstrapCompiler extends Compiler {
 	isGpioType(type) { return this.isNativeHandleType(type, 'gpio'); }
 	makeFunction(name) { return new FunctionCompiler(this, name, false); }
 	assertValueType(type, node, allowVoid = false) {
-		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
+		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
 			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
 			this.fail(node, 'Runtime function values require scalars, Error, binary buffers/views, opaque SDK handles or unknown catch values');
@@ -677,7 +682,7 @@ class BootstrapCompiler extends Compiler {
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
 		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
-		return fn.callValues(callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
+		return fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
 	validateCallEffects() {
 		const impure = new Set(this.functions.filter(fn => fn.effectful || this.handlers.some(handler => handler.function === fn.id)).map(fn => fn.id));
@@ -1218,6 +1223,7 @@ class FunctionCompiler {
 	tryDepth = 0;
 	finalizers = [];
 	loops = [];
+	labels = [];
 	constructor(compiler, name, pure) {
 		this.compiler = compiler; this.pure = pure;
 		this.componentContext = compiler.componentContext;
@@ -1280,6 +1286,7 @@ class FunctionCompiler {
 		}
 	}
 	readTarget(node) {
+		const generated=this.compiler.generatorLanguage?.expression(this,node);if(generated!==undefined)return generated;
 		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const functionValue=this.compiler.asyncLanguage?.readNamedValue(this,node);
 		if(functionValue!==undefined)return functionValue;
@@ -1340,6 +1347,7 @@ class FunctionCompiler {
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
 		node = unwrap(node);
+		const generated=this.compiler.generatorLanguage?.expression(this,node);if(generated!==undefined)return generated;
 		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
 		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
@@ -1502,7 +1510,8 @@ class FunctionCompiler {
 	loopJump(loop, kind) {
 		// Only leave finalizers entered inside this loop. A continue within a
 		// loop enclosed by a try must not prematurely run that try's finally.
-		const frame = this.finalizers.length > loop.finalizerDepth ? this.finalizers.at(-1) : undefined;
+		const depth = kind === 'continues' ? loop.continueFinalizerDepth ?? loop.finalizerDepth : loop.finalizerDepth;
+		const frame = this.finalizers.length > depth ? this.finalizers.at(-1) : undefined;
 		if (!frame) { loop[kind].push(this.emit(OP.JUMP)); return; }
 		let completion = frame.jumps.get(loop[kind]);
 		if (!completion) {
@@ -1531,7 +1540,7 @@ class FunctionCompiler {
 		if (isFor) this.iterationBindings(node.initializer);
 		const start = this.instructions.length, condition = isFor ? node.condition : node.expression;
 		let exit = !isDo && condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
-		const loop = { finalizerDepth: this.finalizers.length, breaks: [], continues: [] };
+		const loop = this.compiler.controlFlowLanguage.loopScope(this, node);
 		this.loops.push(loop);
 		this.statement(node.statement);
 		this.loops.pop();
@@ -1587,13 +1596,18 @@ class FunctionCompiler {
 		frame.exits.push(this.emit(OP.JUMP));
 	}
 	tryFinally(node) {
+		this.finallyRegion(node, () => {
+			if (node.catchClause) this.tryCatch(node);
+			else this.block(node.tryBlock);
+		}, () => this.block(node.finallyBlock));
+	}
+	finallyRegion(node, body, cleanup) {
 		// Completion tags: 0 = normal, 1 = throw, 2 = return, 3+ = loop exits.
 		// Initialize both registers on every entry, before any exception edge.
 		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: [], jumps: new Map() };
 		const handler = this.beginHandler(node, frame.value);
 		this.finalizers.push(frame);
-		if (node.catchClause) this.tryCatch(node);
-		else this.block(node.tryBlock);
+		body(frame);
 		this.finalizers.pop();
 		const done = this.emit(OP.JUMP);
 		handler.end = this.instructions.length;
@@ -1604,7 +1618,7 @@ class FunctionCompiler {
 		for (const exit of frame.exits) this.patch(exit);
 		// One shared cleanup body, outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
-		this.block(node.finallyBlock);
+		cleanup(frame);
 		const isThrow = this.register(node);
 		this.emit(OP.EQ, isThrow, frame.kind, this.loadConstant(1, node));
 		const notThrown = this.emit(OP.JUMP_FALSE, isThrow);
@@ -1630,7 +1644,7 @@ class FunctionCompiler {
 	compileStatement(node) {
 		if(ts.isEnumDeclaration(node)){this.compiler.enumLanguage.declaration(this,node);return;}
 		if(ts.isFunctionDeclaration(node)) {
-			if(node.body&&node.asteriskToken)this.fail(node,'Generator functions are unsupported');
+
 			if(!ts.isBlock(node.parent)&&!ts.isCaseClause(node.parent)&&!ts.isDefaultClause(node.parent)&&!ts.isSourceFile(node.parent))this.fail(node,'Function declarations require a lexical block');
 			return;
 		}
@@ -1669,12 +1683,6 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node)) { this.loop(node); return; }
-		if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
-			if (node.label) this.fail(node, 'Labeled break and continue are unsupported');
-			const loop = ts.isBreakStatement(node)?this.loops.at(-1):this.loops.findLast(scope=>scope.kind!=='switch');
-			if (!loop) this.fail(node, ts.isBreakStatement(node)?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
-			this.loopJump(loop, ts.isBreakStatement(node) ? 'breaks' : 'continues'); return;
-		}
 		this.fail(node, `Unsupported statement: ${ts.SyntaxKind[node.kind]}`);
 	}
 }

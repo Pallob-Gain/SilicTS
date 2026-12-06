@@ -28,6 +28,7 @@
 			"files": [
 				"../../../../platforms/esp32s3/main/uvm_touch_ft6336.h",
 				"../../../../platforms/esp32s3/main/uvm_display_orientation.h",
+				"../../../../platforms/esp32s3/main/uvm_owner.h",
 				"../../../../platforms/esp32s3/main/uvm_i2c.h"
 			],
 			"includeDirectories": [

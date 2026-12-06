@@ -66,6 +66,11 @@ interface PackedArray<T extends NativeNumeric> extends ArrayBufferView<ArrayBuff
 	readonly BYTES_PER_ELEMENT: number;
 	[index: number]: T;
 	at(index: number): T | undefined;
+	/** Preserves the native element width; stores use the usual checked conversion. */
+	map(callback: (value: T, index: number, array: PackedArray<T>) => T, thisArg?: unknown): PackedArray<T>;
+	filter(callback: (value: T, index: number, array: PackedArray<T>) => unknown, thisArg?: unknown): PackedArray<T>;
+	reduce(callback: (previous: T, current: T, index: number, array: PackedArray<T>) => T): T;
+	reduce<U>(callback: (previous: U, current: T, index: number, array: PackedArray<T>) => U, initialValue: U): U;
 	/** Copies elements into independent storage. */
 	slice(start?: number, end?: number): PackedArray<T>;
 	/** Creates a view sharing this array's backing storage. */

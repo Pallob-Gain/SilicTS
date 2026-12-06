@@ -53,7 +53,7 @@ export class PrimitiveLanguage {
 		return 0;
 	}
 	functionReturn(fn, declaration) {
-		if (!declaration?.parameters || !declaration.body) return;
+		if (!declaration?.parameters || !declaration.body || declaration.asteriskToken) return;
 		const signature = this.compiler.checker.getSignatureFromDeclaration(declaration);
 		if (!signature) return;
 		let type = this.compiler.checker.getReturnTypeOfSignature(signature);
@@ -213,6 +213,10 @@ export class PrimitiveLanguage {
 			if (token === ts.SyntaxKind.EqualsToken) this.checkNumberBoundary(node.left, node.right);
 			if (token === ts.SyntaxKind.PlusToken && [node.left, node.right].some(value => checker.getTypeAtLocation(value).flags & ts.TypeFlags.StringLike)) return;
 			const operation = binaryOps.get(token), compound = compoundOps.get(token);
+			if (operation >= 12 && (leftKind || rightKind)) {
+				const bigint = this.compiler.libraryLanguage?.bigint.nativeComparison(fn, node, leftKind, rightKind, operation);
+				if (bigint !== undefined) return bigint;
+			}
 			if (token === ts.SyntaxKind.EqualsToken && leftKind) {
 				const ref = this.reference(fn, node.left), value = fn.expression(node.right, leftKind); ref.set(value); return value;
 			}

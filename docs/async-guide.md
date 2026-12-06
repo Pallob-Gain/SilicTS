@@ -72,6 +72,30 @@ await check();
 
 Timers and Promise operations are effects and cannot run inside reactive UI binding expressions. Keep side effects in startup, event callbacks, or functions they call; update scalar state to trigger rendering.
 
+## Async iteration
+
+`for await...of` is supported in async functions and application entry for ordinary arrays, Unicode strings, numeric typed arrays, PackedArray, Buffer, Map, Set and their built-in iterators. It awaits each yielded value, so an array or Set of Promises supplies resolved values to the body. A Promise containing an iterable must be awaited explicitly before iteration.
+
+```ts
+async function consume(readings: Promise<number>[]): Promise<void> {
+	outer: for await (const reading of readings) {
+		try {
+			if (reading < 0) continue outer;
+			console.log(reading);
+			if (reading > 100) break outer;
+		} finally {
+			await Promise.resolve();
+			console.log('Reading handled');
+		}
+	}
+}
+await consume([Promise.resolve(21), Promise.resolve(102)]);
+```
+
+The iterable expression is evaluated once; each iteration creates fresh lexical bindings. Mutation and iterator exhaustion follow the synchronous built-in rules. Next-result fulfillment/rejection and abrupt iterator-close completion retain JavaScript Promise job ordering. Labelled exits and return/throw run applicable finalizers; same-loop continue does not close the iterator. Awaiting a rejected yielded value throws before entering that iteration's body. Pending iteration is cancelled with the owner on reset/disposal, just like other async work.
+
+Custom `Symbol.iterator` and `Symbol.asyncIterator` protocols are also supported. A true async iterator has its next result awaited without unwrapping its value; synchronous values are Promise-unwrapped. Async generators and custom thenables remain unsupported. See [iterators and generators](iterators-and-generators.md). Iteration creates no thread. Ordinary `for...of` avoids Promise scheduling when values do not need awaiting.
+
 ## Promise chains and groups
 
 Promise callbacks run as queued jobs after the current synchronous code. `.then(onFulfilled, onRejected)` returns a new Promise. A callback's return value resolves that Promise, a returned Promise is adopted, and an explicit throw rejects it. Missing handlers pass the value or rejection through. A throw from `onFulfilled` reaches the returned Promise; it does not call the sibling `onRejected` argument.

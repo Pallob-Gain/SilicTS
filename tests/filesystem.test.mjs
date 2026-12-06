@@ -24,7 +24,8 @@ test('filesystem imports are opt-in and cannot forge native file capabilities',(
 test('compiled filesystem performs bounded I/O, preserves data across mounts and returns recoverable errors',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true}); const directory=await mkdtemp(join(root,'out','filesystem-test-'));
 	const input=join(directory,'app.uvm'); const binary=compileSource(filesystemSource,{fileName:join(directory,'main.ts'),target:'desktop'});
-	assert.equal(binary.subarray(0,4).toString(),'UVMQ'); await writeFile(input,binary);
+	// Scalar option records select v34 alongside the existing filesystem sections.
+	assert.equal(binary.subarray(0,4).toString(),'UVMY'); await writeFile(input,binary);
 	const host=startHost(runtime,[input],root);
 	try { await host.waitLog(log=>log==='DONE'); assert.deepEqual(host.logs,filesystemLogs); }
 	finally { await host.stop(); }

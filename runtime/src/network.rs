@@ -2,7 +2,7 @@
 //! Built-in asynchronous imports share one contract between desktop sockets and
 //! the ESP-IDF backend. Tokens are opaque, mount-bound native values, not numbers.
 
-use crate::native::Type::{Buffer, Handle, Number, String as Text, Void};
+use crate::native::Type::{Buffer, Data, Handle, Number, String as Text, Void};
 use crate::native_async::Binding;
 
 pub const TCP_LISTENER: u8 = 1;
@@ -26,9 +26,27 @@ macro_rules! binding {
 }
 pub static BINDINGS: &[Binding] = &[
     binding!("silicts.wifi.start", [Text], Text),
+    Binding {
+        name: "silicts.wifi.start",
+        version: 2,
+        parameters: &[Text],
+        result: Data,
+    },
     binding!("silicts.wifi.stop", [], Void),
     binding!("silicts.wifi.wait", [Number], Text),
+    Binding {
+        name: "silicts.wifi.wait",
+        version: 2,
+        parameters: &[Number],
+        result: Data,
+    },
     binding!("silicts.net.info", [], Text),
+    Binding {
+        name: "silicts.net.info",
+        version: 2,
+        parameters: &[],
+        result: Data,
+    },
     binding!("silicts.net.lookup", [Text, Number], Text),
     binding!("silicts.tcp.listen", [Text, Number], Handle),
     binding!("silicts.tcp.accept", [Handle, Number], Handle),
@@ -37,9 +55,21 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.tcp.write", [Handle, Buffer, Number], Number),
     binding!("silicts.tcp.close", [Handle], Void),
     binding!("silicts.tcp.info", [Handle], Text),
+    Binding {
+        name: "silicts.tcp.info",
+        version: 2,
+        parameters: &[Handle],
+        result: Data,
+    },
     binding!("silicts.http.listen", [Text, Number], Handle),
     binding!("silicts.http.next", [Handle, Number], Handle),
     binding!("silicts.http.info", [Handle], Text),
+    Binding {
+        name: "silicts.http.info",
+        version: 2,
+        parameters: &[Handle],
+        result: Data,
+    },
     binding!("silicts.http.body", [Handle, Number, Number], Buffer),
     binding!("silicts.http.respondStart", [Handle, Number, Text], Void),
     binding!("silicts.http.write", [Handle, Buffer, Number], Number),
@@ -53,6 +83,12 @@ pub static BINDINGS: &[Binding] = &[
         Number
     ),
     binding!("silicts.udp.info", [Handle], Text),
+    Binding {
+        name: "silicts.udp.info",
+        version: 2,
+        parameters: &[Handle],
+        result: Data,
+    },
     binding!("silicts.udp.close", [Handle], Void),
     binding!("silicts.tls.setTime", [Number], Void),
     binding!("silicts.tls.listen", [Text, Number, Text], Handle),
@@ -62,6 +98,12 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.tls.write", [Handle, Buffer, Number], Number),
     binding!("silicts.tls.close", [Handle], Void),
     binding!("silicts.tls.info", [Handle], Text),
+    Binding {
+        name: "silicts.tls.info",
+        version: 2,
+        parameters: &[Handle],
+        result: Data,
+    },
     binding!("silicts.tls.httpListen", [Text, Number, Text], Handle),
     binding!("silicts.ws.upgrade", [Handle, Text], Handle),
     binding!("silicts.ws.read", [Handle, Number, Number], Buffer),

@@ -136,6 +136,8 @@ export class ClassLanguage {
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
 		fn.captureCount = captured.size; fn.receivesThis = receivesThis;
 		fn.async = node.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
+		fn.generator = !!node.asteriskToken;
+		if (fn.generator) { compiler.minimumVersion = Math.max(34, compiler.minimumVersion); if (fn.async) owner.fail(node, 'Async generators are not supported yet'); }
 		const ordinary = parameters.filter(parameter => parameter.name?.text !== 'this');
 		const arity = captured.size + Number(receivesThis) + ordinary.length;
 		if (arity > 32) owner.fail(node, 'Class callable exceeds 32 parameters and captures');
@@ -157,6 +159,7 @@ export class ClassLanguage {
 				if (parameter.initializer) value = this.lib.defaultValue(child, value, parameter.initializer, parameter);
 				this.lib.bindPattern(child, parameter.name, value, false, parameter);
 			}
+			if (child.generator) child.emit(OP.GENERATOR_START);
 			compile(child, values);
 			this.finish(child);
 		} });

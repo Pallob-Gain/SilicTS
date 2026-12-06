@@ -93,12 +93,46 @@ enum Data {
     Null,
     Number(f64),
     Primitive(super::primitives::Primitive),
+    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+    BigInt(u8, Vec<u8>),
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+    RegExpProgram(Vec<u8>),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    RecordLayout(Vec<(String, u8)>),
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    WellKnownSymbol(u8),
     Bool(bool),
     String(String),
     Buffer(Vec<u8>),
     ByteView(Vec<u8>, usize),
 }
 impl Data {
+    // Immutable package constants are rebuilt for each worker owner. These
+    // internal variants do not extend the ordinary message/capture data API.
+    fn from_constant(value: &Value) -> Result<Self> {
+        match value {
+            Value::String(text) => Ok(Self::String(text.clone())),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Value::RegExpProgram(program) => Ok(Self::RegExpProgram(program.encode())),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Value::RecordLayout(layout) => Ok(Self::RecordLayout(
+                layout
+                    .fields()
+                    .iter()
+                    .map(|field| (field.key.to_string(), field.kind))
+                    .collect(),
+            )),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            Value::Symbol(id) => {
+                if !(1..=2).contains(id) {
+                    return Err("invalid immutable thread well-known Symbol".into());
+                }
+                Ok(Self::WellKnownSymbol(*id))
+            }
+            _ => Self::from_value(value),
+        }
+    }
+
     fn from_value(value: &Value) -> Result<Self> {
         let length = match value {
             Value::String(v) => v.len(),
@@ -114,6 +148,11 @@ impl Data {
             Value::Null => Self::Null,
             Value::Number(v) => Self::Number(*v),
             Value::Primitive(v) => Self::Primitive(*v),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            Value::BigInt(v) => {
+                let (sign, bytes) = v.owned_bytes();
+                Self::BigInt(sign, bytes)
+            }
             Value::Bool(v) => Self::Bool(*v),
             Value::String(v) => Self::String(v.clone()),
             Value::Buffer(v) => Self::Buffer(v.to_vec()),
@@ -133,6 +172,22 @@ impl Data {
             Self::Null => Value::Null,
             Self::Number(v) => Value::Number(*v),
             Self::Primitive(v) => Value::Primitive(*v),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            Self::BigInt(sign, bytes) => Value::BigInt(
+                super::bigint::BigInt::from_bytes(*sign, bytes).expect("validated thread BigInt"),
+            ),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Self::RegExpProgram(bytes) => Value::RegExpProgram(Rc::new(
+                super::regexp::Program::decode(bytes)
+                    .expect("validated immutable thread RegExp program"),
+            )),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::RecordLayout(fields) => Value::RecordLayout(Rc::new(
+                super::record_layout::Layout::new(fields.clone())
+                    .expect("validated immutable thread record layout"),
+            )),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            Self::WellKnownSymbol(id) => Value::Symbol(*id),
             Self::Bool(v) => Value::Bool(*v),
             Self::String(v) => Value::String(v.clone()),
             Self::Buffer(v) | Self::ByteView(v, _) => Value::Buffer(Rc::from(v.clone())),
@@ -150,6 +205,12 @@ impl Data {
     }
     fn bytes(&self) -> usize {
         match self {
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            Self::BigInt(_, v) => v.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Self::RegExpProgram(bytes) => bytes.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::RecordLayout(fields) => fields.iter().map(|(key, _)| key.len() + 3).sum(),
             Self::String(v) => v.len(),
             Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
             _ => 0,
@@ -633,10 +694,18 @@ impl Graph {
         // state must never be smuggled through the SDK prototype graph.
         if let Value::Object(object) = value {
             let object = object.borrow();
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            if object
+                .symbols
+                .as_ref()
+                .is_some_and(|properties| !properties.is_empty())
+            {
+                return Err("Symbol properties cannot cross thread owners".into());
+            }
             if object
                 .properties
                 .iter()
-                .any(|p| p.key == "handle" && matches!(p.value, Value::ThreadHandle(_)))
+                .any(|p| p.key == "handle" && matches!(p.value.as_ref(), Value::ThreadHandle(_)))
                 && (object.properties.len() != 1 || !object.private.is_empty())
             {
                 return Err(
@@ -663,11 +732,11 @@ impl Graph {
             match value {
                 Value::Object(object) => {
                     let object = object.borrow();
-                    if object.constructor.is_none()
+                    if !object.is_class()
                         && !object.properties.iter().any(|p| {
                             p.key == "handle"
                                 && !p.accessor
-                                && matches!(p.value, Value::ThreadHandle(_))
+                                && matches!(p.value.as_ref(), Value::ThreadHandle(_))
                         })
                     {
                         return Err("ordinary objects cannot be captured by a thread; use Shared or a message queue".into());
@@ -744,6 +813,20 @@ impl Graph {
             }
             Value::Array(array) if infrastructure => {
                 let array = array.borrow();
+                #[cfg(any(
+                    not(target_os = "espidf"),
+                    feature = "regexp",
+                    feature = "iterator-protocols"
+                ))]
+                if array.named_properties.as_ref().is_some_and(|properties| {
+                    properties.borrow().properties.len() != 0
+                        || properties.borrow().symbol_storage_bytes() != 0
+                }) {
+                    return Err(
+                        "arrays with named properties cannot cross thread capture boundaries"
+                            .into(),
+                    );
+                }
                 // Sparse holes still occupy the transport and restored array.
                 self.charge(array.items.len() * std::mem::size_of::<Option<Value>>())?;
                 Node::Array(
@@ -854,7 +937,8 @@ impl Graph {
                             enumerable: p.enumerable,
                             configurable: p.configurable,
                         })
-                        .collect::<Vec<_>>().into();
+                        .collect::<Vec<_>>()
+                        .into();
                     object.prototype = prototype.map(|id| match &values[id] {
                         Value::Object(v) => v.clone(),
                         _ => unreachable!(),
@@ -897,10 +981,7 @@ impl Runtime {
             .package
             .constants
             .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(Data::String(s.clone())),
-                _ => Data::from_value(v),
-            })
+            .map(Data::from_constant)
             .collect::<Result<_>>()?;
         self.native.threading = State {
             group: Some(Arc::new(Group::new())),
@@ -1468,6 +1549,51 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    fn immutable_well_known_symbols_restore_on_workers_without_enabling_message_transfer() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Data>();
+        for id in [1, 2] {
+            let value = Value::Symbol(id);
+            let data = Data::from_constant(&value).unwrap();
+            assert_eq!(data.bytes(), 0);
+            let restored = std::thread::spawn(move || match data.value() {
+                Value::Symbol(restored) => restored,
+                _ => panic!("well-known Symbol constant expected"),
+            })
+            .join()
+            .unwrap();
+            assert_eq!(restored, id);
+            assert!(Data::from_value(&value).is_err());
+        }
+        for id in [0, 3, u8::MAX] {
+            assert!(Data::from_constant(&Value::Symbol(id)).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+    fn shared_thread_data_keeps_bigint_exact_and_owned() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Data>();
+        let original = Value::BigInt(
+            crate::bigint::BigInt::parse("-340282366920938463463374607431768211457").unwrap(),
+        );
+        let data = Data::from_value(&original).unwrap();
+        assert!(data.bytes() > 16 && data.bytes() <= crate::bigint::MAX_BYTES);
+        let copied = data.value();
+        assert_eq!(copied, original);
+        let (
+            Value::BigInt(crate::bigint::BigInt::Large(a)),
+            Value::BigInt(crate::bigint::BigInt::Large(b)),
+        ) = (original, copied)
+        else {
+            panic!("expected large exact values")
+        };
+        assert!(!Rc::ptr_eq(&a, &b));
+    }
+
+    #[test]
     fn shared_thread_data_keeps_primitive_kind_and_all_integer_bits() {
         for (kind, bits) in [(7, u64::MAX), (8, 1u64 << 63), (9, 0x80000000)] {
             let value =
@@ -1860,5 +1986,100 @@ mod tests {
             object.borrow().constructor,
             Some(Value::Callable(copy.clone()))
         );
+    }
+}
+
+#[cfg(all(test, any(not(target_os = "espidf"), feature = "regexp")))]
+mod regexp_transfer_tests {
+    use super::*;
+    fn program() -> Rc<crate::regexp::Program> {
+        let mut bytes = b"RXP1".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0; 8]);
+        Rc::new(crate::regexp::Program::decode(&bytes).unwrap())
+    }
+    #[test]
+    fn immutable_regexp_programs_restore_on_worker_without_moving_rc() {
+        let original = program();
+        let bytes = original.encode();
+        let data = Data::RegExpProgram(bytes.clone());
+        assert_eq!(data.bytes(), bytes.len());
+        let copied = std::thread::spawn(move || {
+            let Value::RegExpProgram(restored) = data.value() else {
+                panic!("program expected")
+            };
+            assert!(restored
+                .find("abc", 0, false, false, || Ok(()))
+                .unwrap()
+                .is_some());
+            restored.encode()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(copied, bytes);
+        // General messages/captures cannot smuggle mutable matcher state.
+        assert!(Data::from_value(&Value::RegExpProgram(original.clone())).is_err());
+        let instance = Value::RegExp(Rc::new(RefCell::new(crate::regexp::Instance::new(
+            original,
+        ))));
+        assert!(Data::from_value(&instance).is_err());
+    }
+    #[test]
+    fn infrastructure_array_transfer_rejects_named_properties_instead_of_dropping_them() {
+        let mut registry = values::Registry::default();
+        let array = registry.new_array(Vec::new(), 0).unwrap();
+        registry
+            .set(&array, "input".into(), Value::String("retained".into()), 0)
+            .unwrap();
+        let mut graph = Graph {
+            nodes: Vec::new(),
+            root: 0,
+            bytes: 0,
+        };
+        assert!(graph
+            .add(&array, true, &mut HashMap::new())
+            .unwrap_err()
+            .contains("named properties"));
+    }
+}
+
+#[cfg(all(test, any(not(target_os = "espidf"), feature = "packed-records")))]
+mod record_layout_transfer_tests {
+    use super::*;
+    #[test]
+    fn packed_record_layouts_restore_as_owner_local_metadata() {
+        let fields = vec![
+            ("count".to_string(), 5),
+            ("wide".to_string(), 7),
+            ("gain".to_string(), 9),
+        ];
+        let original = Rc::new(crate::record_layout::Layout::new(fields.clone()).unwrap());
+        let original_ptr = Rc::as_ptr(&original) as usize;
+        let data = Data::RecordLayout(fields);
+        assert_eq!(data.bytes(), 5 + 4 + 4 + 9);
+        let copied = std::thread::spawn(move || {
+            let Value::RecordLayout(layout) = data.value() else {
+                panic!("layout expected")
+            };
+            assert_ne!(Rc::as_ptr(&layout) as usize, original_ptr);
+            assert_eq!(layout.byte_len(), 24);
+            layout
+                .fields()
+                .iter()
+                .map(|field| (field.key.to_string(), field.kind, field.offset))
+                .collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            copied,
+            vec![
+                ("count".into(), 5, 0),
+                ("wide".into(), 7, 8),
+                ("gain".into(), 9, 16)
+            ]
+        );
+        // Internal metadata is not an ordinary user message or capture.
+        assert!(Data::from_value(&Value::RecordLayout(original)).is_err());
     }
 }

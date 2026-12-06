@@ -1,0 +1,74 @@
+// SilicTS bounded owner-local pull-driven generator frames. No project license selected.
+use super::{Result, Value, MAX_STRING_STORAGE_BYTES};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+pub(super) const MAX_GENERATORS: usize = 256;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase { Executing, Start, Yield, Completed }
+#[derive(Debug)]
+pub(super) struct Generator {
+	pub function: usize,
+	pub phase: Phase,
+	pub registers: Vec<Option<Value>>,
+	pub register_capacity: usize,
+	pub pc: usize,
+	pub destination: usize,
+	pub kind_destination: usize,
+	pub yielded: Option<Value>,
+    pub yielded_raw: bool,
+}
+impl Generator {
+	pub fn storage_bytes(&self)->usize {
+		std::mem::size_of::<Self>()+self.register_capacity*std::mem::size_of::<Option<Value>>()
+			+self.registers.iter().flatten().map(Value::string_bytes).sum::<usize>()
+			+self.yielded.as_ref().map_or(0,Value::string_bytes)
+	}
+	pub fn clear(&mut self){self.phase=Phase::Completed;self.registers=Vec::new();self.register_capacity=0;self.yielded=None;}
+	pub fn visit_values<E>(&self,visitor:&mut impl FnMut(&Value)->std::result::Result<(),E>)->std::result::Result<(),E>{
+		for value in self.registers.iter().flatten(){visitor(value)?;}
+		if let Some(value)=&self.yielded{visitor(value)?;}Ok(())
+	}
+}
+#[derive(Default)]
+pub(super) struct Registry {pub frames:Vec<Weak<RefCell<Generator>>>,pub allocations:u64}
+impl Registry {
+	pub fn storage_bytes(&self)->usize{self.frames.iter().filter_map(Weak::upgrade).map(|frame|frame.borrow().storage_bytes()).sum()}
+	pub fn allocate(&mut self,function:usize,registers:usize,other:usize)->Result<Rc<RefCell<Generator>>>{
+		self.frames.retain(|frame|frame.strong_count()!=0);
+		if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (256)".into());}
+		let frame=Generator{function,phase:Phase::Executing,registers:Vec::new(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
+		if other.saturating_add(self.storage_bytes()).saturating_add(frame.storage_bytes())>MAX_STRING_STORAGE_BYTES{return Err("generator storage exceeds 4 MiB".into());}
+		let frame=Rc::new(RefCell::new(frame));self.frames.push(Rc::downgrade(&frame));self.allocations=self.allocations.saturating_add(1);Ok(frame)
+	}
+	pub fn clear(&mut self){for frame in self.frames.drain(..).filter_map(|frame|frame.upgrade()){frame.borrow_mut().clear();}}
+}
+impl Drop for Registry{fn drop(&mut self){self.clear();}}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NativeState;
+    #[test]
+    fn suspended_generator_cycles_are_collected_and_disposal_clears_storage(){
+        let mut native=NativeState::default();
+        let generator=native.generators.allocate(0,2,0).unwrap();
+        let object=native.values.new_object(None,native.generators.storage_bytes()).unwrap();
+        native.values.operation(2,&[&object,&Value::String("generator".into()),&Value::Generator(generator.clone())],native.generators.storage_bytes()).unwrap();
+        generator.borrow_mut().registers=vec![Some(object.clone()),None];generator.borrow_mut().phase=Phase::Yield;
+        drop(object);drop(generator);
+        assert_eq!(native.collect_cycles().reclaimed_nodes,2);
+        assert_eq!(native.generators.storage_bytes(),0);
+        let generator=native.generators.allocate(0,16,0).unwrap();
+        generator.borrow_mut().registers=vec![Some(Value::String("retained".into()))];
+        assert!(native.generators.storage_bytes()>0);native.release_managed_values();
+        assert_eq!(native.generators.storage_bytes(),0);assert_eq!(generator.borrow().phase,Phase::Completed);assert!(generator.borrow().registers.is_empty());
+    }
+    #[test]
+    fn generator_register_capacity_is_charged_while_executing(){
+        let mut registry=Registry::default();let generator=registry.allocate(0,256,0).unwrap();
+        assert!(registry.storage_bytes()>=256*std::mem::size_of::<Option<Value>>());
+        let bytes=registry.storage_bytes();assert!(registry.allocate(0,256,MAX_STRING_STORAGE_BYTES-bytes).is_err());
+        assert_eq!(registry.frames.len(),1);drop(generator);assert_eq!(registry.storage_bytes(),0);
+    }
+}

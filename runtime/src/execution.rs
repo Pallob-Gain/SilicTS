@@ -39,6 +39,8 @@ pub(super) struct Machine<'a> {
     base_depth: usize,
     compiled: Option<&'a CompiledProgram>,
     completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    generator: Option<Rc<std::cell::RefCell<generator_state::Generator>>>,
 }
 
 impl Machine<'_> {
@@ -320,6 +322,11 @@ impl Machine<'_> {
     // The interpreter chooses the same specializations in its dispatch loop.
     #[inline]
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        if (61..=64).contains(&OPCODE) {
+            if self.native.collect_cycles_if_needed() { self.retained_storage=None; }
+            return self.generator_operation::<OPCODE>(a,b,c);
+        }
         if (35..=59).contains(&OPCODE) && self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
@@ -366,7 +373,7 @@ impl Machine<'_> {
                 if self.native.threading.worker()
                     && !matches!(
                         import,
-                        native::Import::ClockMicroseconds | native::Import::SchedulerYield
+                        native::Import::ClockMicroseconds | native::Import::SchedulerYield | native::Import::SsrSnapshot
                     )
                 {
                     return self.trap(
@@ -457,10 +464,7 @@ impl Machine<'_> {
             *self.live_strings
                 + self.register_strings
                 + self.suspended_strings
-                + self.native.asynchronous.storage_bytes()
-                + self.native.values.storage_bytes()
-                + self.native.io.storage_bytes()
-                + self.native.native_async.storage_bytes()
+                + self.native.retained_storage_bytes().saturating_sub(self.native.buffers.storage_bytes())
         } else {
             0
         };
@@ -518,20 +522,37 @@ impl Machine<'_> {
                 // error if this conservative combined bound cannot prove room.
             }
         }
-        if values::needs_storage_budget(operation) {
-            self.retained_storage = None;
+        let needs_budget=values::needs_storage_budget(operation);
+        #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+        let needs_budget=needs_budget||(operation==1&&self.native.values.protocol_read_needs_budget(args));
+        if needs_budget { self.retained_storage=None; }
+        let other=if needs_budget {*self.live_strings+self.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()}else{0};
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        if operation == 193 || operation == 194 {
+            let system = &self.native.system;
+            #[cfg(feature = "threading")]
+            let threading = &self.native.threading;
+            let value = self.native.values.regexp_operation(operation,args,other,|| {
+                #[cfg(feature = "threading")]
+                if let Some(error)=threading.fatal() { return Err(error.into()); }
+                if let Some(error)=system.control.failure() { return Err(error.into()); }
+                Ok(())
+            })?;
+            return self.assign(destination,value);
         }
-        let other = if values::needs_storage_budget(operation) {
-            *self.live_strings
-                + self.register_strings
-                + self.suspended_strings
-                + self.native.asynchronous.storage_bytes()
-                + self.native.buffers.storage_bytes()
-                + self.native.io.storage_bytes()
-                + self.native.native_async.storage_bytes()
-        } else {
-            0
-        };
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        if (200..=207).contains(&operation) {
+            let system = &self.native.system;
+            #[cfg(feature = "threading")]
+            let threading = &self.native.threading;
+            let value = self.native.values.regexp_string_operation(operation, args, other, || {
+                #[cfg(feature = "threading")]
+                if let Some(error) = threading.fatal() { return Err(error.into()); }
+                if let Some(error) = system.control.failure() { return Err(error.into()); }
+                Ok(())
+            })?;
+            return self.assign(destination, value);
+        }
         let value = self.native.values.operation(operation, args, other)?;
         self.assign(destination, value)
     }
@@ -595,6 +616,8 @@ impl Machine<'_> {
             4 => {
                 let left = register(&registers, b)?;
                 let right = register(&registers, c)?;
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                if matches!(left,Value::Symbol(_))||matches!(right,Value::Symbol(_)){return Err("cannot implicitly convert a Symbol for arithmetic".into());}
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
                     let mut text = left.display();
                     let suffix = right.display();
@@ -604,8 +627,21 @@ impl Machine<'_> {
                     text.push_str(&suffix);
                     Some(Value::String(text))
                 } else {
-                    Some(Value::Number(left.number()? + right.number()?))
+                    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                    let bigint = matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_));
+                    #[cfg(not(any(not(target_os = "espidf"), feature = "bigint")))]
+                    let bigint = false;
+                    if bigint {
+                        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                        { Some(super::bigint::binary(4, left, right)?) }
+                        #[cfg(not(any(not(target_os = "espidf"), feature = "bigint")))]
+                        { unreachable!() }
+                    } else { Some(Value::Number(left.number()? + right.number()?)) }
                 }
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            5..=8 if matches!(register(&registers, b)?, Value::BigInt(_)) || matches!(register(&registers, c)?, Value::BigInt(_)) => {
+                Some(super::bigint::binary(OPCODE as usize, register(&registers, b)?, register(&registers, c)?)?)
             }
             5..=8 => {
                 let left = register(&registers, b)?.number()?;
@@ -620,6 +656,11 @@ impl Machine<'_> {
             9 => Some(Value::Bool(
                 register(&registers, b)? == register(&registers, c)?,
             )),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            10 | 11 if matches!(register(&registers, b)?, Value::BigInt(_)) || matches!(register(&registers, c)?, Value::BigInt(_)) => {
+                let order = super::bigint::compare_values(register(&registers, b)?, register(&registers, c)?)?;
+                Some(Value::Bool(order == Some(std::cmp::Ordering::Less) || (OPCODE == 11 && order == Some(std::cmp::Ordering::Equal))))
+            }
             10 | 11 => {
                 let left = register(&registers, b)?.number()?;
                 let right = register(&registers, c)?.number()?;
@@ -630,6 +671,11 @@ impl Machine<'_> {
                 }))
             }
             12 => Some(Value::Bool(!register(&registers, b)?.boolean()?)),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            13 if matches!(register(&registers, b)?, Value::BigInt(_)) => {
+                let Value::BigInt(value) = register(&registers, b)? else { unreachable!() };
+                Some(Value::BigInt(value.neg()?))
+            }
             13 => Some(Value::Number(-register(&registers, b)?.number()?)),
             17 => Some(Value::String(register(&registers, b)?.display())),
             18 | 28 => {
@@ -785,7 +831,14 @@ impl Machine<'_> {
                     *slot = register(&registers, id)?;
                 }
                 let import = *imports.get(b).ok_or("invalid native import")?;
-                if import == native::Import::ResourceReadOwned {
+                if import == native::Import::SsrSnapshot {
+                    if count != 1 {
+                        return Err("native call argument count mismatch".into());
+                    }
+                    let other = *live_strings + register_strings + suspended_strings
+                        + native.non_value_storage_bytes();
+                    Some(native.values.snapshot(slots[0], other)?)
+                } else if import == native::Import::ResourceReadOwned {
                     let bytes = native::read_resource(&slots[..count], self.assets)?;
                     // Native reads own at most one bounded chunk while pending
                     // adoption. Include every other retained owner/worker payload
@@ -917,6 +970,15 @@ impl Machine<'_> {
                 58 => self.perform::<58>(a, b, c),
                 59 => self.perform::<59>(a, b, c),
                 60 => self.perform::<60>(a, b, c),
+                #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+                61 => self.perform::<61>(a,b,c),
+                #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+                62 => self.perform::<62>(a,b,c),
+                #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+                63 => self.perform::<63>(a,b,c),
+                #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+                64 => self.perform::<64>(a,b,c),
+
                 _ => self.trap("invalid opcode"),
             };
             if status == THROWN {
@@ -976,6 +1038,8 @@ pub(super) fn invoke_thread(
         base_depth: 0,
         compiled,
         completion: None,
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        generator: None,
     };
     machine.invoke_values(callback, Vec::new())
 }
@@ -1060,6 +1124,8 @@ pub(super) fn execute_arguments(
         base_depth: 0,
         compiled,
         completion: None,
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        generator: None,
     };
     for (register, value) in arguments.iter().enumerate() {
         if let Err(error) = machine.assign(register, value.clone()) {
@@ -1126,6 +1192,8 @@ pub(super) fn execute_arguments(
         pc: machine.failure_pc,
     })
 }
+#[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+include!("generator_execution.rs");
 include!("async_execution.rs");
 include!("promise_execution.rs");
 #[cfg(test)]
@@ -1210,8 +1278,45 @@ mod accounting_tests {
             base_depth: 0,
             compiled: None,
             completion: None,
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        generator: None,
         };
         test(&mut machine);
+    }
+
+    #[test]
+    #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
+    fn snapshot_accounts_active_suspended_and_non_value_storage_at_exact_quota() {
+        for aot in [false, true] {
+            let mut native = NativeState::default();
+            let backing = native.buffers.operation(0, &[&Value::Number(4096.)], 0).unwrap();
+            let cell = native.asynchronous.cell(Value::String("retained async text".into())).unwrap();
+            let source = native.values.operation(129, &[&Value::String("{\"a\":[1,2],\"text\":\"copy\"}".into())], 0).unwrap();
+            let before = native.values.storage_bytes();
+            let trial = native.values.snapshot(&source, 0).unwrap();
+            let growth = native.values.storage_bytes() - before;
+            drop(trial);
+            assert_eq!(native.non_value_storage_bytes() + native.values.storage_bytes(), native.retained_storage_bytes());
+            with_accounting_machine(&mut native, &[native::Import::SsrSnapshot], |machine| {
+                machine.assign(0, source).unwrap();
+                machine.assign(1, Value::String("active frame".into())).unwrap();
+                machine.suspended_strings = 19;
+                *machine.live_strings = MAX_STRING_STORAGE_BYTES - machine.native.retained_storage_bytes()
+                    - growth - machine.register_strings - machine.suspended_strings;
+                let invoke = |machine: &mut Machine<'_>| if aot {
+                    unsafe { aot::uvm_aot_native_call((machine as *mut Machine<'_>).cast(), 2, 0, 1 << 16) }
+                } else { machine.perform::<35>(2, 0, 1 << 16) };
+                assert_eq!(invoke(machine), OK);
+                assert!(matches!(machine.registers[2], Some(Value::Object(_))));
+                machine.assign(2, Value::Undefined).unwrap();
+                *machine.live_strings += 1;
+                assert_eq!(invoke(machine), TRAP);
+                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
+                assert_eq!(machine.native.values.storage_bytes(), before);
+                *machine.live_strings = 0;
+            });
+            drop((backing, cell));
+        }
     }
 
     #[test]

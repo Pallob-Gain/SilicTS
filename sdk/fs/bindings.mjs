@@ -15,14 +15,14 @@ const definitions = [
 	['fsWrite', 'write', ['filesystemHandle', 'buffer', 'number'], 'number'],
 	['fsSync', 'sync', ['filesystemHandle'], 'void'],
 	['fsClose', 'close', ['filesystemHandle'], 'void'],
-	['fsStat', 'stat', ['string'], 'string'],
-	['fsReaddir', 'readdir', ['string'], 'string'],
+	['fsStat', 'stat', ['string'], 'value'],
+	['fsReaddir', 'readdir', ['string'], 'value'],
 	['fsMkdir', 'mkdir', ['string'], 'void'],
 	['fsUnlink', 'unlink', ['string'], 'void'],
 	['fsRmdir', 'rmdir', ['string'], 'void'],
 	['fsRename', 'rename', ['string', 'string'], 'void'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
-	source: native, export: name, id: 'silicts.fs.' + id, version: 1, minimumVersion: 21,
+	source: native, export: name, id: 'silicts.fs.' + id, version: result === 'value' ? 2 : 1, minimumVersion: 21,
 	parameters, result, asynchronous: true, effect: 'filesystem', handles, hardware: ['drives'],
 })));

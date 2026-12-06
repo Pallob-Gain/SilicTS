@@ -216,6 +216,8 @@ mod tests {
                 arity: 0,
                 captures: 0,
                 is_async: false,
+
+                is_generator: false,
                 receives_this: false,
                 rest_index: None,
                 modern_values: true,
@@ -270,6 +272,27 @@ mod tests {
             assert!(!text.contains("add nuw"));
             assert!(!text.contains("fadd fast"));
         }
+    }
+
+    #[test]
+    fn checked_packed_read_keeps_following_primitive_arithmetic_native() {
+        let text = generate(&module(
+            vec![
+                Constant::Number(0.0),
+                Constant::Primitive { kind: 5, bits: 3 },
+            ],
+            vec![
+                value(0, 1, 0, 0),
+                value(54, 2, 7, 2 << 16),
+                value(0, 3, 1, 0),
+                typed(5, 1, 4, 2, 3),
+                Operation::Return { register: 4 },
+            ],
+        ));
+        assert!(text.contains("buffer_reload_1:"));
+        assert!(text.contains("@uvm_aot_try_get_primitive(ptr %ctx, i32 2, i32 5"));
+        assert!(text.contains("%primitive_3 = add i32"));
+        assert!(text.contains("@uvm_aot_enter_strict(ptr %ctx, i32 2)"));
     }
 
     #[test]
@@ -397,8 +420,10 @@ mod tests {
                 Operation::Return { register: 2 },
             ],
         ));
-        let directory = std::env::temp_dir()
-            .join(format!("silicts-primitive-llvm-test-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "silicts-primitive-llvm-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
         let source = directory.join("primitive-operations.ll");
         let object = directory.join("primitive-operations.obj");
@@ -436,12 +461,17 @@ mod tests {
             ],
         );
         program.functions[0].arity = 3;
-        let directory = std::env::temp_dir()
-            .join(format!("silicts-primitive-llvm-test-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "silicts-primitive-llvm-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
         let source = directory.join("xtensa-rounding.ll");
-        std::fs::write(&source, crate::emit_llvm(&program, "xtensa-esp-elf").unwrap())
-            .unwrap();
+        std::fs::write(
+            &source,
+            crate::emit_llvm(&program, "xtensa-esp-elf").unwrap(),
+        )
+        .unwrap();
         let output = std::process::Command::new(clang)
             .args([
                 "--target=xtensa-esp-elf",

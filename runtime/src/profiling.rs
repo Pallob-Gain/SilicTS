@@ -358,6 +358,8 @@ mod tests {
                         parameters: &[11],
                         result: 11,
                         instructions: 1,
+                        return_pc: 0,
+                        depth: 1,
                         invoke: profiled_adapter,
                     }),
                 ],

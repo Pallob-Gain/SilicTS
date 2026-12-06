@@ -17,7 +17,7 @@ export async function startAccessPoint(options: AccessPointOptions): Promise<Int
 	const maxClients = options.maxClients ?? 4;
 	if (!Number.isFinite(channel) || channel % 1 !== 0 || channel < 1 || channel > 11) throw new Error('AP channel must be 1..11');
 	if (!Number.isFinite(maxClients) || maxClients % 1 !== 0 || maxClients < 1 || maxClients > 4) throw new Error('AP supports 1..4 clients');
-	return JSON.parse(await wifiStart(JSON.stringify({ mode: 'ap', ssid: options.ssid, password, channel, maxClients, timeoutMs: 15000 })));
+	return await wifiStart(JSON.stringify({ mode: 'ap', ssid: options.ssid, password, channel, maxClients, timeoutMs: 15000 }));
 }
 export async function connect(options: StationOptions): Promise<InterfaceInfo> {
 	const password = options.password ?? '';
@@ -26,10 +26,10 @@ export async function connect(options: StationOptions): Promise<InterfaceInfo> {
 	if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Wi-Fi timeout must be 1..60000 ms');
 	const powerSave = options.powerSave ?? 'minimum';
 	if (powerSave !== 'none' && powerSave !== 'minimum') throw new Error('Wi-Fi powerSave must be none or minimum');
-	return JSON.parse(await wifiStart(JSON.stringify({ mode: 'station', ssid: options.ssid, password, channel: 1, maxClients: 4, timeoutMs, powerSave })));
+	return await wifiStart(JSON.stringify({ mode: 'station', ssid: options.ssid, password, channel: 1, maxClients: 4, timeoutMs, powerSave }));
 }
 export async function stop(): Promise<void> { await wifiStop(); }
 export async function nextEvent(timeoutMs = 0): Promise<InterfaceInfo | null> {
 	const event = await wifiWait(timeoutMs);
-	return event === '' ? null : JSON.parse(event);
+	return event;
 }

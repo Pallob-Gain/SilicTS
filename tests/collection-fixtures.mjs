@@ -27,7 +27,7 @@ export const collectionCases=[
 			for(const value of Buffer.from([8,9]))console.log('buffer',value);`,
 	},
 	{
-		name:'for-in preserves enumerable prototype order, deletion and nonenumerable shadowing',version:14,
+		name:'for-in preserves enumerable prototype order, deletion and nonenumerable shadowing',version:34,
 		source:`const base={inherited:1,shadow:2};const object=Object.assign(Object.create(base),{'2':'two','1':'one',shadow:3,a:4,b:5});
 			for(const key in object){console.log('key',key);if(key==='a')delete object.b;}
 			class Child{shadow(){return 1;}}Object.setPrototypeOf(Child.prototype,{shadow:7,visible:8});
@@ -35,7 +35,7 @@ export const collectionCases=[
 			for(const key in {a:1,b:2}){console.log('loop',key);break;}`,
 	},
 	{
-		name:'Map and Set use reference identity, SameValueZero keys and constructor iterables',version:14,
+		name:'Map and Set use reference identity, SameValueZero keys and constructor iterables',version:34,
 		source:`function maps(){const key={id:1};const map=new Map<object|number|string,string>();
 			console.log(map.set(key,'object')===map,map.set(NaN,'nan')===map);map.set(-0,'zero');map.set('1','string');
 			console.log(map.size,map.get(key),map.get({id:1}),map.get(NaN),map.has(0),map.has(1));
@@ -91,7 +91,7 @@ export const collectionCases=[
 			entries();values();`,
 	},
 	{
-		name:'built-in iterable spread and assignment targets preserve evaluation order',version:14,
+		name:'built-in iterable spread and assignment targets preserve evaluation order',version:34,
 		source:`function spreads(){const map=new Map([['a',1],['b',2]]);console.log([...map.keys()].join(','),[...map.values()].join(','));
 			console.log([...new Set([1,2,1])].join(','),[...'A😀B'].join('|'),[...new Uint8Array([7,8])].join(','));
 			const combine=(...values:number[])=>values.join(':');console.log(combine(...new Set([4,5])));}
@@ -101,7 +101,7 @@ export const collectionCases=[
 			spreads();assignments();`,
 	},
 	{
-		name:'enumeration distinguishes canonical indices and preserves current Map entry values',version:14,
+		name:'enumeration distinguishes canonical indices and preserves current Map entry values',version:34,
 		source:`function keys(){const value={'01':1,'+1':2,'4294967295':3,'-0':4,'2':5,'0':6,'4294967294':7};for(const key in value)console.log('property',key);}
 			function map(){const values=new Map([['a',1],['b',2]]);const iterator=values.entries();const first=iterator.next().value!;
 			values.set('a',7);values.set('b',8);console.log('snapshot',first[0],first[1]);for(const [key,value] of iterator)console.log('updated',key,value);

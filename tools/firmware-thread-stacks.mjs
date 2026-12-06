@@ -126,7 +126,7 @@ function applicationFunctions(llvm, frames) {
 			if (!definition || definition.id !== id) throw new Error(`Missing native scalar implementation ${symbol}`);
 			const body = definition.body, next = new Set([...active, symbol]);
 			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)) calls.add(Number(call[1]));
-			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)\(/.test(body);
+			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(body);
 			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1]);
 			// At low optimization the wrapper and selected implementation both have
 			// frames. When LLVM inlines a helper, its frame is already in the caller.
@@ -161,10 +161,10 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	// the largest monomorphization. Inlined helpers are already charged to their
 	// caller's emitted frame. ABI/window spill allowance is additional. A fully
 	// inlined/unknown toolchain shape retains the conservative internal fallback.
-	const transitionFrames = Object.fromEntries(['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation', 'invoke_values', 'invoke_receiver', 'call_values', 'run_current', ...(mode === 'vm' ? ['interpret'] : [])].map(name => [name, 0]));
+	const transitionFrames = Object.fromEntries(['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation', 'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'generator_operation', 'generator_create', 'generator_resume', 'generator_run', ...(mode === 'vm' ? ['interpret'] : [])].map(name => [name, 0]));
 	let abiFrame = 0;
 	for (const [symbol, bytes] of runtimeFrames) {
-		if (/^uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op)$/.test(symbol)) abiFrame = Math.max(abiFrame, bytes);
+		if (/^uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op|generator_call|generator_resume)$/.test(symbol)) abiFrame = Math.max(abiFrame, bytes);
 		if (!symbol.includes('Machine') || !symbol.includes('execution')) continue;
 		for (const name of Object.keys(transitionFrames)) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
 	}

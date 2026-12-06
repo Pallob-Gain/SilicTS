@@ -1,5 +1,8 @@
 # AOT ABI v4: exact native numeric values
 
+Historical contract. Current native builds use [ABI v7](aot-abi-v7.md), retaining
+the exact numeric boundaries described here.
+
 ABI v4 extends [ABI v3](aot-abi-v3.md) with exact native numeric values. Existing
 status codes, opaque contexts, call ownership, guarded scalar restoration,
 instruction budgets and bounded checkpoints keep the v3 contract. Rebuild older

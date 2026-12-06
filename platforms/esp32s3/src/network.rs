@@ -38,13 +38,31 @@ impl Network {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if request.version != 1 || self.pending.len() >= 32 {
+        if !(request.version == 1
+            || request.version == 2
+                && matches!(
+                    request.operation,
+                    "silicts.wifi.start"
+                        | "silicts.wifi.wait"
+                        | "silicts.net.info"
+                        | "silicts.tcp.info"
+                        | "silicts.udp.info"
+                        | "silicts.tls.info"
+                        | "silicts.http.info"
+                ))
+            || self.pending.len() >= 32
+        {
             return Err(StartError::Rejected(
                 "ESP networking request capacity reached".into(),
             ));
         }
         let arguments = Arguments::new(&request.arguments, 16384, 16384)?;
-        let operation = CString::new(request.operation)
+        let name = if request.version == 2 {
+            format!("{}.typed", request.operation)
+        } else {
+            request.operation.to_owned()
+        };
+        let operation = CString::new(name)
             .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
@@ -155,6 +173,9 @@ impl Network {
                     }
                     Outcome::Resolved(OwnedValue::Handle(handle))
                 }
+                6 => Outcome::Resolved(OwnedValue::Data(
+                    uvm_runtime::native_async::OwnedData::decode_native(bytes)?,
+                )),
                 5 => Outcome::Rejected(if bytes.is_empty() {
                     "ESP network allocation failed".into()
                 } else {

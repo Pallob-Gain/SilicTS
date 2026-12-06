@@ -1,6 +1,6 @@
 # LLVM AOT runtime ABI v1
 
-Historical contract. [ABI v2](aot-abi-v2.md) added native continuation entry points and async operations; the current runtime uses [ABI v6](aot-abi-v6.md). Rebuild ABI v1 native output for the current runtime; older portable package encodings remain loadable.
+Historical contract. [ABI v2](aot-abi-v2.md) added native continuation entry points and async operations; the current runtime uses [ABI v7](aot-abi-v7.md). Rebuild ABI v1 native output for the current runtime; older portable package encodings remain loadable.
 
 Status: experimental desktop and ESP32-S3 native-execution contract. This ABI is implemented by `runtime/src/aot.rs`, shared execution services in `runtime/src/execution.rs`, and the LLVM emitter in `aot/`. It describes generated application code calling the runtime; it is separate from the package-native import names described in [UVM9](package-v9.md).
 

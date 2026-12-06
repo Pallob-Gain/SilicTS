@@ -249,7 +249,7 @@ export async function buildFirmware(options) {
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
-	const {cargoFeatures}=firmwareComponents(features,{project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const {cargoFeatures}=firmwareComponents(features,{nativeImports:description.nativeImports??[],valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	// Old packages have no font table. Only that compatibility path embeds the
 	// renderer's pinned builtins; new GUI packages supply their selected faces.
 	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');

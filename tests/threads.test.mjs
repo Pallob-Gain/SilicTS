@@ -2,11 +2,16 @@
 // Project license not yet selected.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, execute, runtime } from './thread-fixtures.mjs';
+import { fixture, execute, runtime, iteratorWorkerSource, iteratorWorkerLogs } from './thread-fixtures.mjs';
 let files;
 before(() => { files = fixture(); });
 after(() => files.close());
 const run = (source, options) => execute(runtime, [files.compile(source).file], options);
+
+test('workers restore protocol symbols and own custom iterators and generator frames', async () => {
+    const result = await run(iteratorWorkerSource + "\nconsole.log('done');");
+    assert.deepEqual(result.logs, [...iteratorWorkerLogs, 'done']);
+});
 
 test('worker busy loop progresses concurrently with the main async scheduler', async () => {
 	const result = await run(`

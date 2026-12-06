@@ -1,6 +1,6 @@
 # AOT ABI v5: bounded scalar calls
 
-Historical contract, superseded by [AOT ABI v6](aot-abi-v6.md). ABI v5 introduced bounded scalar calls; v6 retains them and adds guarded record-slot calls. Current native builds require v6.
+Historical contract. ABI v5 introduced bounded scalar calls; [v6](aot-abi-v6.md) retains them and adds guarded record-slot calls. Current native builds require [v7](aot-abi-v7.md), which also specializes guarded scalar field and packed-read results.
 
 ABI v5 native objects require version **5**. Rebuild native objects and generated registration together. The package fingerprint incorporates the AOT ABI version; attaching an older or mismatched function table fails validation. The `.uvm` package format and interpreter execution are unchanged by this ABI revision. Native third-party library ABI v2 is a separate contract.
 

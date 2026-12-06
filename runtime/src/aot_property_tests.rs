@@ -68,6 +68,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         base_depth: 0,
         compiled: Some(&compiled),
         completion: None,
+        generator: None,
     };
     machine.assign(0, record).unwrap();
     machine.assign(1, Value::String("value".into())).unwrap();
@@ -93,6 +94,61 @@ fn native_slot_get_set_preserve_identity_and_charge_original_helper_instructions
         );
         assert_eq!(m.registers[0], Some(reference));
         assert!(m.suspended.is_empty());
+    });
+}
+
+#[test]
+fn native_scalar_field_bridge_preserves_exact_kind_bits_and_declines_without_effects() {
+    for (value, tag, expected) in [
+        (Value::Number(-0.0), 11, (-0.0f64).to_bits()),
+        (Value::Number(f64::NAN), 11, f64::NAN.to_bits()),
+        (Value::Bool(true), 12, 1),
+        (
+            Value::Primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap()),
+            7,
+            9_007_199_254_740_993,
+        ),
+        (
+            Value::Primitive(primitives::Primitive::new(9, 1).unwrap()),
+            9,
+            1,
+        ),
+    ] {
+        with_machine(|m| {
+            let object = m.registers[0].as_ref().unwrap().clone();
+            m.native
+                .values
+                .operation(2, &[&object, &Value::String("value".into()), &value], 0)
+                .unwrap();
+            m.retained_storage = None;
+            let mut bits = 0xabab;
+            for wrong_tag in [0, if tag == 11 { 12 } else { 11 }, 99] {
+                assert_eq!(
+                    m.try_property_scalar(0, 4, 2 << 16, wrong_tag, &mut bits),
+                    4
+                );
+                assert_eq!(bits, 0xabab);
+                assert_eq!(m.metrics.instructions, 0);
+                assert!(m.registers[4].is_none());
+            }
+            assert_eq!(m.try_property_scalar(1, 4, 3 << 16, tag, &mut bits), 4);
+            assert_eq!(m.try_property_scalar(0, 4, 2 << 16, tag, &mut bits), OK);
+            assert_eq!(bits, expected);
+            assert_eq!(m.metrics.instructions, 10);
+            assert!(m.registers[4].is_some());
+            assert!(m.suspended.is_empty());
+        });
+    }
+}
+
+#[test]
+fn strict_continuation_selects_current_function_pc_without_charging() {
+    with_machine(|m| {
+        assert_eq!(m.enter_strict(0), OK);
+        assert_eq!(m.resume_pc(), 0);
+        assert_eq!(m.metrics.instructions, 0);
+        assert_eq!(m.enter_strict(1), TRAP);
+        assert_eq!(m.metrics.instructions, 0);
     });
 }
 #[test]
@@ -194,4 +250,34 @@ fn native_slot_invalidates_after_delete_descriptor_or_prototype_change() {
             assert_eq!(m.metrics.instructions, 10);
         });
     }
+}
+
+#[test]
+fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
+    with_machine(|m| {
+        let layout = Rc::new(crate::record_layout::Layout::new(vec![("value".into(),7)]).unwrap());
+        let object = m.native.values.new_record(layout,0).unwrap();
+        let initial = Value::Primitive(primitives::Primitive::new(7,u64::MAX).unwrap());
+        m.native.values.set(&object,"value".into(),initial,0).unwrap();
+        m.assign(0,object.clone()).unwrap();
+        m.assign(4,Value::String("old".repeat(64))).unwrap();
+        let before = m.register_strings;
+        let mut bits = 0;
+        assert_eq!(m.try_property_scalar(0,4,2 << 16,7,&mut bits),OK);
+        assert_eq!(bits,u64::MAX);
+        assert_eq!(m.registers[4],Some(Value::Undefined));
+        assert_eq!(m.register_strings,before-192);
+        let Value::Object(reference)=&object else {unreachable!()};
+        assert!(reference.borrow().properties.is_packed());
+        let updated = Value::Primitive(primitives::Primitive::new(7,7).unwrap());
+        m.assign(2,updated.clone()).unwrap();
+        assert_eq!(m.try_property_call(1,4,3 << 16),OK);
+        assert_eq!(reference.borrow().properties.native_scalar("value",7),Some(7));
+        assert_eq!(m.registers[4],Some(updated));
+        let charged=m.metrics.instructions;
+        m.assign(2,Value::Number(3.0)).unwrap();
+        assert_eq!(m.try_property_call(1,4,3 << 16),4);
+        assert_eq!(m.metrics.instructions,charged);
+        assert!(reference.borrow().properties.is_packed());
+    });
 }

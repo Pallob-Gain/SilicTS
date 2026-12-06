@@ -18,6 +18,13 @@ cross-kind copies perform checked conversions; arithmetic wraps at its declared
 width. The existing JavaScript typed arrays keep their established conversion
 rules.
 
+Indexed reads and writes with `u8`, `i8`, `u16`, `i16`, `u32`, or `i32` indices
+use integer bounds checks directly, avoiding a double-precision conversion on
+the MCU. `usize`/`isize` use this path when the selected target lowers them to
+32 bits. Negative and out-of-range behavior is unchanged. `number`, `f32`,
+`f64`, `u64`, and `i64` indices retain the existing checked Number boundary,
+including rejection of wide integers that cannot be represented exactly.
+
 Construct from a length, supported numeric array/view, or an `ArrayBuffer` with
 an aligned byte offset and optional element count. `subarray` aliases its backing;
 `slice` copies. Properties include `length`, `byteLength`, `byteOffset`, `buffer`,
@@ -54,3 +61,32 @@ See [the example](../examples/packed-memory/main.ts),
 [conformance tests](../tests/packed-memory.test.mjs), and
 [package v25](spec/package-v25.md). Exact C/C++ calls use
 [native-library ABI2](spec/native-library-abi-v2.md).
+
+
+## Compiled callback methods
+
+Typed arrays and `PackedArray<T>` support `map`, `filter`, and `reduce`.
+`map` and `filter` return independent storage with the source element kind.
+`PackedArray` stores remain checked and preserve exact 64-bit values; ordinary
+JavaScript typed arrays retain their normal conversion and rounding rules.
+
+```ts
+const input = new PackedArray<f32>([1, 2, 3]);
+const doubled = input.map(value => value * 2);
+const selected = doubled.filter(value => value > 2);
+const sum = selected.reduce((total, value) => total + value, f32(0));
+```
+
+The compiler emits bounded ordinary loops. Small expression-only numeric arrows
+can be lowered directly into the loop. Other callbacks use the normal function
+call path, including native specialization when its guards succeed. Captured
+mutations, receiver binding, exceptions and explicit instruction budgets retain
+the same execution semantics. The length is captured once; each source element
+is read immediately before calling the callback, so changes to later elements
+are observed. Async callbacks are not implicitly awaited.
+
+Filtering uses a packed temporary with the source capacity, then copies only the
+selected prefix into an exact-size result. If every element is retained, that
+copy is skipped. Partial filtering can therefore briefly require both buffers;
+all backing storage remains charged against the existing bounded memory quota.
+Custom constructors/species and resizable or detached ArrayBuffers are unsupported.

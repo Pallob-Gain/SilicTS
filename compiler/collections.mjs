@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
+import { IteratorLanguage } from './iterators.mjs';
 
 export const COLLECTION = Object.freeze({
 	MAP_NEW:160, MAP_GET:161, MAP_SET:162, MAP_HAS:163, MAP_DELETE:164, MAP_CLEAR:165, MAP_SIZE:166,
@@ -12,13 +13,14 @@ export const COLLECTION = Object.freeze({
 export class CollectionLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.helpers=new Map();this.types=new Map();this.results=new Set();
-		const kinds={Map:'map',ReadonlyMap:'map',Set:'set',ReadonlySet:'set',MapIterator:'iterator',SetIterator:'iterator',ArrayIterator:'iterator',StringIterator:'iterator',IterableIterator:'iterator',IteratorObject:'iterator',Iterator:'iterator',Iterable:'iterable'};
+		const kinds={Map:'map',ReadonlyMap:'map',Set:'set',ReadonlySet:'set',MapIterator:'iterator',SetIterator:'iterator',ArrayIterator:'iterator',StringIterator:'iterator',IterableIterator:'protocol',IteratorObject:'protocol',Iterator:'protocol',Iterable:'protocol',AsyncIterator:'protocol',AsyncIterable:'protocol',AsyncIterableIterator:'protocol',Generator:'protocol',AsyncGenerator:'protocol'};
 		for(const source of compiler.program.getSourceFiles())if(compiler.program.isSourceFileDefaultLibrary(source))for(const statement of source.statements){
 			if(!ts.isInterfaceDeclaration(statement))continue;
 			const symbol=compiler.checker.getSymbolAtLocation(statement.name);
 			if(kinds[statement.name.text])this.types.set(symbol,kinds[statement.name.text]);
 			if(['IteratorYieldResult','IteratorReturnResult'].includes(statement.name.text))this.results.add(symbol);
 		}
+		this.protocol=new IteratorLanguage(compiler);
 	}
 	get lib(){return this.compiler.libraryLanguage;}
 	kind(type){
@@ -52,7 +54,7 @@ export class CollectionLanguage {
 		if(args.length>1||args.some(ts.isSpreadElement))fn.fail(node,'Map and Set constructors accept one optional supported iterable');
 		if(args[0]){
 			const type=this.compiler.checker.getTypeAtLocation(args[0]);
-			if(!(type.flags&(ts.TypeFlags.Any|ts.TypeFlags.Null|ts.TypeFlags.Undefined))&&!this.iterable(type))fn.fail(args[0],'Map and Set constructor inputs require supported built-in iterables');
+			if(!(type.flags&(ts.TypeFlags.Any|ts.TypeFlags.Null|ts.TypeFlags.Undefined))&&!this.iterable(type)&&!this.protocol.protocols)fn.fail(args[0],'Map and Set constructor inputs require an iterable');
 		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
 		let helper=this.helpers.get(`construct_${kind}`);
@@ -61,8 +63,8 @@ export class CollectionLanguage {
 			const source=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:1});
 			const result=this.op(helper,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
 			const nil=this.lib.op(helper,VALUE.NULLISH,[source],node,false),present=helper.emit(OP.JUMP_FALSE,nil);helper.emit(OP.RETURN,result);helper.patch(present);
-			const iterator=this.iterator(helper,source,0,node);
-			this.iterate(helper,iterator,node,value=>{
+			const record=this.protocol.protocols?this.protocol.prepare(helper,source,node):{iterator:this.iterator(helper,source,0,node),builtin:true};
+			this.protocol.iterate(helper,record,node,value=>{
 				if(kind==='map'){
 					this.op(helper,COLLECTION.REQUIRE_ENTRY,[value],node);
 					const key=this.lib.get(helper,value,helper.loadConstant(0,node),node),entry=this.lib.get(helper,value,helper.loadConstant(1,node),node);
@@ -76,7 +78,7 @@ export class CollectionLanguage {
 	}
 	property(fn,node){
 		if(!ts.isPropertyAccessExpression(node))return;
-		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind)return;
+		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind||kind==='protocol')return;
 		if(node.name.text==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[fn.expression(node.expression)],node);
 		fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
 	}
@@ -85,7 +87,7 @@ export class CollectionLanguage {
 		if(!ts.isPropertyAccessExpression(expression))return;
 		const receiver=expression.expression,name=expression.name.text,type=this.compiler.checker.getTypeAtLocation(receiver),kind=this.kind(type);
 		const iteration=['keys','values','entries'].includes(name)&&(kind==='map'||kind==='set'||this.lib.array(type)||this.compiler.bufferLanguage.isType(type));
-		if(!kind&&!iteration)return;
+		if((!kind&&!iteration)||kind==='protocol')return;
 		if((node.questionDotToken||expression.questionDotToken)&&!fn.expressionValues?.has(unwrapValue(receiver)))fn.fail(node,'Optional collection method calls must use the supported optional-chain path');
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
 		const object=fn.expression(receiver);

@@ -56,10 +56,14 @@ enum Node {
     Callable(Rc<async_state::Callable>),
     Promise(Rc<RefCell<async_state::Promise>>),
     Error(Rc<ErrorValue>),
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    Generator(Rc<RefCell<super::generator_state::Generator>>),
 }
 impl Node {
     fn value(value: &Value) -> Option<Self> {
         Some(match value {
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Value::Generator(value) => Self::Generator(value.clone()),
             Value::Object(value) => Self::Object(value.clone()),
             Value::Array(value) => Self::Array(value.clone()),
             Value::Map(value) | Value::Set(value) => Self::Table(value.clone()),
@@ -81,6 +85,8 @@ impl Node {
             Self::Callable(v) => (5, Rc::as_ptr(v) as usize),
             Self::Promise(v) => (6, Rc::as_ptr(v) as usize),
             Self::Error(v) => (7, Rc::as_ptr(v) as usize),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(v) => (8,Rc::as_ptr(v) as usize),
         }
     }
     fn strong_count(&self) -> usize {
@@ -93,6 +99,8 @@ impl Node {
             Self::Callable(v) => Rc::strong_count(v),
             Self::Promise(v) => Rc::strong_count(v),
             Self::Error(v) => Rc::strong_count(v),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(v) => Rc::strong_count(v),
         }
     }
     fn immutable(&self) -> bool {
@@ -119,6 +127,8 @@ impl Node {
                 for (_, item) in &v.private {
                     value(item)?;
                 }
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                if let Some(properties)=&v.symbols { for (_,property) in properties.iter() {value(&property.value)?;value(&property.getter)?;value(&property.setter)?;} }
                 // Drop the closure's mutable visitor borrow before direct Rc edges.
                 drop(value);
                 if let Some(prototype) = &v.prototype {
@@ -133,6 +143,8 @@ impl Node {
                 for item in v.items.iter().flatten() {
                     value(item)?;
                 }
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+                if let Some(properties) = &v.named_properties { drop(value); visitor(Self::Object(properties.clone()))?; }
             }
             Self::Table(v) => {
                 let v = v.try_borrow().map_err(|_| "managed value is borrowed")?;
@@ -144,8 +156,14 @@ impl Node {
                     value(source)?;
                 }
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(v)=>v.try_borrow().map_err(|_|"managed generator is borrowed")?.visit_values(&mut value)?,
             Self::Cell(v) => value(&*v.try_borrow().map_err(|_| "managed value is borrowed")?)?,
             Self::Callable(v) => match &**v {
+                #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+                async_state::Callable::GeneratorMethod(_)=>{},
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                async_state::Callable::IteratorMethod(_)=>{},
                 async_state::Callable::Function { captures, .. } => {
                     for capture in captures {
                         value(capture)?;
@@ -188,6 +206,8 @@ impl Node {
             Self::Iterator(v) => v.try_borrow_mut().is_ok(),
             Self::Cell(v) => v.try_borrow_mut().is_ok(),
             Self::Promise(v) => v.try_borrow_mut().is_ok(),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(v) => v.try_borrow_mut().is_ok(),
             Self::Callable(_) | Self::Error(_) => true,
         }
     }
@@ -199,8 +219,16 @@ impl Node {
                 v.prototype = None;
                 v.constructor = None;
                 v.private.clear();
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                {v.symbols=None;}
             }
-            Self::Array(v) => v.borrow_mut().items.clear(),
+            Self::Array(v) => {
+                let mut v=v.borrow_mut(); v.items.clear();
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+                { v.named_properties=None; }
+            },
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(v)=>v.borrow_mut().clear(),
             Self::Table(v) => v.borrow_mut().clear_storage(),
             Self::Iterator(v) => v.borrow_mut().finish(),
             Self::Cell(v) => *v.borrow_mut() = Value::Undefined,
@@ -337,6 +365,8 @@ impl Graph {
         {
             self.intern(Node::Callable(node), false)?;
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        for node in native.generators.frames.iter().filter_map(std::rc::Weak::upgrade) {self.intern(Node::Generator(node),false)?;}
         for node in &native.asynchronous.promises {
             self.intern(Node::Promise(node.clone()), true)?;
         }
@@ -448,6 +478,12 @@ impl Graph {
     }
 }
 impl NativeState {
+    fn generator_gc_stats(&self)->(usize,u64) {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        { (self.generators.frames.len(),self.generators.allocations) }
+        #[cfg(not(any(not(target_os="espidf"),feature="generators")))]
+        {(0,0)}
+    }
     fn tracked_gc_nodes(&self) -> usize {
         self.values.objects.len()
             + self.values.arrays.len()
@@ -456,12 +492,14 @@ impl NativeState {
             + self.asynchronous.cells.len()
             + self.asynchronous.closures.len()
             + self.asynchronous.promises.len()
+            + self.generator_gc_stats().0
     }
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
         let allocations = self
             .values
             .allocations
-            .saturating_add(self.asynchronous.allocations);
+            .saturating_add(self.asynchronous.allocations)
+            .saturating_add(self.generator_gc_stats().1);
         let count = self.tracked_gc_nodes();
         // Being close to a node quota does not itself mean the graph changed.
         // Retry that pressure only after another allocation; otherwise every
@@ -474,7 +512,8 @@ impl NativeState {
                 >= 1008
                 || self.asynchronous.cells.len() >= 248
                 || self.asynchronous.closures.len() >= 248
-                || self.asynchronous.promises.len() >= 248);
+                || self.asynchronous.promises.len() >= 248
+                || self.generator_gc_stats().0 >= 248);
         let pressure = self.values.gc_requested.get()
             || self.asynchronous.gc_requested.get()
             || self.buffers.gc_requested
@@ -494,7 +533,8 @@ impl NativeState {
         self.gc.attempted_at = self
             .values
             .allocations
-            .saturating_add(self.asynchronous.allocations);
+            .saturating_add(self.asynchronous.allocations)
+            .saturating_add(self.generator_gc_stats().1);
         self.gc.attempts = self.gc.attempts.saturating_add(1);
         self.values.gc_requested.set(false);
         self.asynchronous.gc_requested.set(false);
@@ -594,6 +634,8 @@ impl NativeState {
             .filter_map(std::rc::Weak::upgrade)
             .map(Some)
             .collect();
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        self.generators.clear();
         self.values.clear();
         for cell in &cells {
             *cell.borrow_mut() = Value::Undefined;

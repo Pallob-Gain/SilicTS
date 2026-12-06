@@ -40,9 +40,9 @@ export class SourceGraph {
 			if (ts.isImportDeclaration(statement)) this.import(statement);
 			else if (ts.isFunctionDeclaration(statement)) {
 				if (!statement.body && statement.name) continue; // Type-only overload signatures.
-				if ((!statement.name&&!statement.modifiers?.some(item=>item.kind===ts.SyntaxKind.DefaultKeyword)) || !statement.body || statement.asteriskToken ||
+				if ((!statement.name&&!statement.modifiers?.some(item=>item.kind===ts.SyntaxKind.DefaultKeyword)) || !statement.body ||
 					statement.modifiers?.some(modifier => ![ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.DefaultKeyword, ts.SyntaxKind.AsyncKeyword].includes(modifier.kind)))
-					this.fail(statement, 'Source functions must have a name and body; generators are unsupported');
+					this.fail(statement, 'Source functions must have a name and body');
 				if (statement.parameters.length > 32) this.fail(statement, 'Source functions support at most 32 parameters');
 				for (const parameter of statement.parameters) {
 					if (parameter.modifiers?.length) this.fail(parameter, 'Function parameter modifiers are unsupported');

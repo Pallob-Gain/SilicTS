@@ -53,7 +53,8 @@ test('audio links only reachable operations and preserves opaque handles', () =>
 
 test('audio PCM buffers and device lifecycle work through compiled SDK modules',{timeout:60000},async()=>{
  const {input,binary}=await fixture(source);
- assert.equal(binary.subarray(0,4).toString(),'UVMS');
+ // Numeric option records select v34; audio policy/section isolation stays intact.
+ assert.equal(binary.subarray(0,4).toString(),'UVMY');
  const sections=packageSections(binary);
  assert.equal(binary.readUInt8(sections.boardPolicy),2);
  assert.equal(binary.readUInt16LE(sections.fonts),0);

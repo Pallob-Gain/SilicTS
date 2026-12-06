@@ -1,3 +1,4 @@
+use crate::native_async::OwnedData;
 // SilicTS desktop network service. Project license not yet selected.
 // The VM owner polls nonblocking sockets. Bounded DNS/connect workers transfer
 // owned results and never touch VM data.
@@ -225,7 +226,9 @@ enum Action {
         offset: usize,
         after: AfterWrite,
     },
-    WifiWait,
+    WifiWait {
+        typed: bool,
+    },
 }
 impl Action {
     // Preserve read ordering and write ordering independently. Serializing both
@@ -260,6 +263,7 @@ impl Action {
         match self {
             Self::Ready(Outcome::Resolved(OwnedValue::Buffer(b))) => b.len(),
             Self::Ready(Outcome::Resolved(OwnedValue::String(s))) => s.len(),
+            Self::Ready(Outcome::Resolved(OwnedValue::Data(data))) => data.storage_bytes(),
             Self::Write { bytes, .. } | Self::DatagramWrite { bytes, .. } => bytes.len(),
             _ => 0,
         }
@@ -279,8 +283,8 @@ pub struct Service {
     next_id: u64,
     resources: BTreeMap<u64, Resource>,
     pending: Vec<Pending>,
-    wifi: String,
-    wifi_events: VecDeque<String>,
+    wifi: Option<OwnedData>,
+    wifi_events: VecDeque<OwnedData>,
     tls_clock: Option<tls::Clock>,
 }
 impl Default for Service {
@@ -290,7 +294,7 @@ impl Default for Service {
             next_id: 1,
             resources: BTreeMap::new(),
             pending: Vec::new(),
-            wifi: String::new(),
+            wifi: None,
             wifi_events: VecDeque::new(),
             tls_clock: None,
         }
@@ -310,7 +314,14 @@ impl Service {
             ));
         }
         let (action, deadline) = self
-            .prepare(request.operation, request.arguments)
+            .prepare(
+                &if request.version == 2 {
+                    format!("{}.typed", request.operation)
+                } else {
+                    request.operation.to_owned()
+                },
+                request.arguments,
+            )
             .map_err(StartError::Rejected)?;
         self.pending.push(Pending {
             id: request.id,
@@ -340,7 +351,7 @@ impl Service {
         self.pending.clear();
         self.resources.clear();
         self.wifi_events.clear();
-        self.wifi = String::new();
+        self.wifi = None;
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed) as u64;
     }
     pub fn storage_bytes(&self) -> usize {
@@ -371,8 +382,12 @@ impl Service {
                     _ => 0,
                 })
                 .sum::<usize>()
-            + self.wifi.len()
-            + self.wifi_events.iter().map(String::len).sum::<usize>()
+            + self.wifi.as_ref().map_or(0, OwnedData::storage_bytes)
+            + self
+                .wifi_events
+                .iter()
+                .map(OwnedData::storage_bytes)
+                .sum::<usize>()
     }
     pub fn poll(&mut self) {
         self.poll_servers();
@@ -383,8 +398,12 @@ impl Service {
             let lane = operation.action.lane();
             let expired = operation.deadline.is_some_and(|d| Instant::now() >= d);
             let outcome = if expired {
-                if matches!(operation.action, Action::WifiWait) {
-                    Some(Outcome::Resolved(OwnedValue::String(String::new())))
+                if let Action::WifiWait { typed } = operation.action {
+                    Some(Outcome::Resolved(if typed {
+                        OwnedValue::Data(OwnedData::Null)
+                    } else {
+                        OwnedValue::String(String::new())
+                    }))
                 } else {
                     if matches!(
                         operation.action,
@@ -414,8 +433,19 @@ impl Service {
                         operation.action = Action::Ready(error.outcome);
                         operation.deadline = None;
                         self.pending.push(operation);
-                    } else if let Some(handle) = minted {
-                        self.close(handle.id);
+                    } else {
+                        if let Some(handle) = minted {
+                            self.close(handle.id);
+                        }
+                        if error.kind == SendErrorKind::TooLarge {
+                            // A provider invariant failure must still terminate its
+                            // accepted operation; silently dropping it hangs await.
+                            operation.action = Action::Ready(Outcome::Trap(
+                                "Network metadata completion exceeds its bound".into(),
+                            ));
+                            operation.deadline = None;
+                            self.pending.push(operation);
+                        }
                     }
                 }
             } else {
@@ -485,6 +515,8 @@ impl Service {
         name: &str,
         args: Vec<OwnedValue>,
     ) -> Result<(Action, Option<Instant>), String> {
+        let typed = name.ends_with(".typed");
+        let name = name.strip_suffix(".typed").unwrap_or(name);
         let ready = |value| Ok((Action::Ready(Outcome::Resolved(value)), None));
         let stream_kind = if name.starts_with("silicts.tls.") {
             TLS_SOCKET
@@ -552,10 +584,10 @@ impl Service {
                     let Some(Resource::Datagram(socket)) = self.resources.get(&h.id) else {
                         unreachable!()
                     };
-                    return ready(OwnedValue::String(address_json(
-                        socket.local_addr().map_err(io_error)?,
-                        None,
-                    )));
+                    return ready(metadata_reply(
+                        address_data(socket.local_addr().map_err(io_error)?, None),
+                        typed,
+                    ));
                 }
                 if name == "silicts.udp.receive" {
                     return Ok((
@@ -670,21 +702,25 @@ impl Service {
                         }
                     }
                 }
-                self.wifi = wifi_status("connected", &mode, &ssid);
+                self.wifi = Some(wifi_status("connected", &mode, &ssid));
                 self.event();
-                ready(OwnedValue::String(self.wifi.clone()))
+                ready(metadata_reply(self.wifi.clone().unwrap(), typed))
             }
             "silicts.wifi.stop" => {
-                self.wifi = wifi_status("stopped", "ap", "");
+                self.wifi = Some(wifi_status("stopped", "ap", ""));
                 self.event();
                 ready(OwnedValue::Null)
             }
-            "silicts.net.info" => ready(OwnedValue::String(if self.wifi.is_empty() {
-                wifi_status("stopped", "ap", "")
-            } else {
-                self.wifi.clone()
-            })),
-            "silicts.wifi.wait" => Ok((Action::WifiWait, deadline(number(&args, 0, 0, 60000)?))),
+            "silicts.net.info" => ready(metadata_reply(
+                self.wifi
+                    .clone()
+                    .unwrap_or_else(|| wifi_status("stopped", "ap", "")),
+                typed,
+            )),
+            "silicts.wifi.wait" => Ok((
+                Action::WifiWait { typed },
+                deadline(number(&args, 0, 0, 60000)?),
+            )),
             "silicts.tcp.listen"
             | "silicts.http.listen"
             | "silicts.tls.listen"
@@ -877,17 +913,17 @@ impl Service {
                     },
                 )?;
                 let info = match &self.resources[&h.id] {
-                    Resource::Request(r) => r.head.json(),
+                    Resource::Request(r) => r.head.metadata(),
                     Resource::Listener(l) | Resource::Server { listener: l, .. } => {
-                        address_json(l.local_addr().map_err(io_error)?, None)
+                        address_data(l.local_addr().map_err(io_error)?, None)
                     }
-                    Resource::Socket(s) => address_json(
+                    Resource::Socket(s) => address_data(
                         s.local_addr().map_err(io_error)?,
                         Some(s.peer_addr().map_err(io_error)?),
                     ),
                     _ => return Err("Incorrect network metadata handle".into()),
                 };
-                ready(OwnedValue::String(info))
+                ready(metadata_reply(info, typed))
             }
             "silicts.http.respondStart" => {
                 let h = handle(&args, 0)?;
@@ -1017,7 +1053,9 @@ impl Service {
         if self.wifi_events.len() == 8 {
             self.wifi_events.pop_front();
         }
-        self.wifi_events.push_back(self.wifi.clone());
+        if let Some(info) = &self.wifi {
+            self.wifi_events.push_back(info.clone());
+        }
     }
     fn poll_servers(&mut self) {
         let stale: Vec<_> = self
@@ -1056,12 +1094,17 @@ impl Service {
         }
         let result: Result<Option<OwnedValue>, String> = match action {
             Action::Ready(_) => {
-                let Action::Ready(outcome) = std::mem::replace(action, Action::WifiWait) else {
+                let Action::Ready(outcome) =
+                    std::mem::replace(action, Action::WifiWait { typed: false })
+                else {
                     unreachable!()
                 };
                 return Some(outcome);
             }
-            Action::WifiWait => Ok(self.wifi_events.pop_front().map(OwnedValue::String)),
+            Action::WifiWait { typed } => Ok(self
+                .wifi_events
+                .pop_front()
+                .map(|info| metadata_reply(info, *typed))),
             Action::Lookup(receive) => match receive.try_recv() {
                 Ok(Ok(address)) => Ok(Some(OwnedValue::String(address.to_string()))),
                 Ok(Err(error)) => Err(error),
@@ -1418,23 +1461,36 @@ fn address(host: &str, port: u16) -> Result<SocketAddr, String> {
     };
     Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
-fn address_json(addr: SocketAddr, peer: Option<SocketAddr>) -> String {
-    let mut out = format!("{{\"address\":\"{}\",\"port\":{}", addr.ip(), addr.port());
-    if let Some(peer) = peer {
-        out.push_str(&format!(
-            ",\"remoteAddress\":\"{}\",\"remotePort\":{}",
-            peer.ip(),
-            peer.port()
-        ));
+fn metadata_reply(data: OwnedData, typed: bool) -> OwnedValue {
+    if typed {
+        OwnedValue::Data(data)
+    } else {
+        OwnedValue::String(data.legacy_json())
     }
-    out.push('}');
-    out
 }
-fn wifi_status(state: &str, mode: &str, ssid: &str) -> String {
-    let mut out = format!("{{\"state\":\"{state}\",\"connected\":{},\"mode\":\"{mode}\",\"address\":\"127.0.0.1\",\"simulated\":true,\"ssid\":", state == "connected");
-    http::quote(&mut out, ssid);
-    out.push('}');
-    out
+fn address_data(addr: SocketAddr, peer: Option<SocketAddr>) -> OwnedData {
+    let mut fields = vec![
+        ("address".into(), OwnedData::String(addr.ip().to_string())),
+        ("port".into(), OwnedData::Number(addr.port() as f64)),
+    ];
+    if let Some(peer) = peer {
+        fields.push((
+            "remoteAddress".into(),
+            OwnedData::String(peer.ip().to_string()),
+        ));
+        fields.push(("remotePort".into(), OwnedData::Number(peer.port() as f64)));
+    }
+    OwnedData::Object(fields)
+}
+fn wifi_status(state: &str, mode: &str, ssid: &str) -> OwnedData {
+    OwnedData::Object(vec![
+        ("state".into(), OwnedData::String(state.into())),
+        ("connected".into(), OwnedData::Boolean(state == "connected")),
+        ("mode".into(), OwnedData::String(mode.into())),
+        ("address".into(), OwnedData::String("127.0.0.1".into())),
+        ("simulated".into(), OwnedData::Boolean(true)),
+        ("ssid".into(), OwnedData::String(ssid.into())),
+    ])
 }
 fn reason(status: u16) -> &'static str {
     match status {
@@ -1523,6 +1579,71 @@ mod tests {
             _ => panic!(),
         };
         (handle, addr)
+    }
+    #[test]
+    fn typed_metadata_matches_legacy_values_and_retains_independent_records() {
+        let mut service = Service::default();
+        let legacy = run(&mut service, "silicts.net.info", vec![]);
+        let OwnedValue::Data(data) = run(&mut service, "silicts.net.info.typed", vec![]) else {
+            panic!()
+        };
+        assert_eq!(legacy, OwnedValue::String(data.legacy_json()));
+        let (listener, _) = listener(&mut service, false);
+        let legacy = run(&mut service, "silicts.tcp.info", vec![h(listener)]);
+        let OwnedValue::Data(data) = run(&mut service, "silicts.tcp.info.typed", vec![h(listener)])
+        else {
+            panic!()
+        };
+        assert_eq!(legacy, OwnedValue::String(data.legacy_json()));
+        assert!(data.storage_bytes() < 1024);
+        let (action, _) = service
+            .prepare("silicts.wifi.wait.typed", vec![num(1)])
+            .unwrap();
+        assert!(matches!(action, Action::WifiWait { typed: true }));
+    }
+    #[test]
+    fn typed_http_metadata_preserves_long_valid_header_names() {
+        let key = "x".repeat(1025);
+        let head = http::parse_head(
+            format!("GET / HTTP/1.1\r\nHost: example\r\n{key}: allowed\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let data = head.metadata();
+        assert!(data.storage_bytes() < crate::native_async::MAX_PAYLOAD_BYTES);
+        let OwnedData::Object(fields) = data else {
+            panic!()
+        };
+        let (_, OwnedData::Object(headers)) =
+            fields.iter().find(|(key, _)| key == "headers").unwrap()
+        else {
+            panic!()
+        };
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == &key && *value == OwnedData::String("allowed".into())));
+    }
+    #[test]
+    fn invalid_provider_metadata_terminates_the_accepted_operation() {
+        let mut native = crate::NativeState::default();
+        let binding = super::super::BINDINGS
+            .iter()
+            .find(|b| b.name == "silicts.net.info" && b.version == 2)
+            .unwrap();
+        crate::native_async::start(binding, &[], &mut native).unwrap();
+        native.network.pending[0].action = Action::Ready(Outcome::Resolved(OwnedValue::Data(
+            OwnedData::Number(f64::NAN),
+        )));
+        native.network.poll();
+        assert!(
+            matches!(&native.network.pending[0].action,Action::Ready(Outcome::Trap(message)) if message.contains("bound"))
+        );
+        assert_eq!(native.native_async.storage_bytes(), 0);
+        native.network.poll();
+        assert!(native.network.pending.is_empty());
+        assert!(
+            native.native_async.storage_bytes() > 0,
+            "terminal failure must be published"
+        );
     }
     fn connect(addr: SocketAddr) -> TcpStream {
         let stream = TcpStream::connect(addr).unwrap();

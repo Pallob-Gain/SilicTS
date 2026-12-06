@@ -67,6 +67,7 @@ impl Service {
                     .sum::<usize>()
                     + match &p.outcome {
                         Some(Outcome::Resolved(OwnedValue::Buffer(b))) => b.len(),
+                        Some(Outcome::Resolved(OwnedValue::Data(data))) => data.storage_bytes(),
                         Some(Outcome::Rejected(e) | Outcome::Trap(e)) => e.len(),
                         _ => 32,
                     }
@@ -78,7 +79,8 @@ impl Service {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if request.version != 1
+        if !((request.version == 1)
+            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
             || !super::BINDINGS.iter().any(|b| {
                 b.name == request.operation && b.parameters.len() == request.arguments.len()
             })
@@ -116,7 +118,11 @@ impl Service {
                     if pending.outcome.is_none()
                         && matches!(
                             pending.request.operation,
-                            "silicts.audio.read" | "silicts.audio.write" | "silicts.audio.drain" | "silicts.audio.encoded.write" | "silicts.audio.encoded.finish"
+                            "silicts.audio.read"
+                                | "silicts.audio.write"
+                                | "silicts.audio.drain"
+                                | "silicts.audio.encoded.write"
+                                | "silicts.audio.encoded.finish"
                         )
                         && pending.request.arguments.first() == Some(handle)
                     {
@@ -189,12 +195,32 @@ impl Service {
             .as_ref()
             .ok_or_else(|| error("ENODEV", "Audio device is not configured"))?;
         let args = &request.arguments;
-        let encoded_open = matches!(request.operation, "silicts.audio.mp3.open" | "silicts.audio.aac.open");
+        let encoded_open = matches!(
+            request.operation,
+            "silicts.audio.mp3.open" | "silicts.audio.aac.open"
+        );
         if request.operation == "silicts.audio.open" || encoded_open {
-            let rate = if encoded_open { 16000 } else { integer(args.first(), 48000)? };
-            let channels = if encoded_open { 1 } else { integer(args.get(1), 1)? };
-            let volume = integer(if encoded_open { args.first() } else { args.get(2) }, 100)?;
-            if encoded_open && config.speaker_channels == 0 { return Err(error("ENOTSUP", "Audio device has no speaker")); }
+            let rate = if encoded_open {
+                16000
+            } else {
+                integer(args.first(), 48000)?
+            };
+            let channels = if encoded_open {
+                1
+            } else {
+                integer(args.get(1), 1)?
+            };
+            let volume = integer(
+                if encoded_open {
+                    args.first()
+                } else {
+                    args.get(2)
+                },
+                100,
+            )?;
+            if encoded_open && config.speaker_channels == 0 {
+                return Err(error("ENOTSUP", "Audio device has no speaker"));
+            }
             if !SAMPLE_RATES.contains(&rate) || channels != 1 {
                 return Err(error("EINVAL", "Audio supports mono signed 16-bit PCM at 8000, 16000, 32000, 44100 or 48000 Hz"));
             }
@@ -227,34 +253,81 @@ impl Service {
         if args.first() != Some(&OwnedValue::Handle(device.handle)) {
             return Err(error("EBADF", "Stale or foreign audio handle"));
         }
-        if device.encoded && matches!(request.operation, "silicts.audio.read" | "silicts.audio.write" | "silicts.audio.drain") {
-            return Err(error("EINVAL", "PCM operations cannot use a compressed decoder"));
+        if device.encoded
+            && matches!(
+                request.operation,
+                "silicts.audio.read" | "silicts.audio.write" | "silicts.audio.drain"
+            )
+        {
+            return Err(error(
+                "EINVAL",
+                "PCM operations cannot use a compressed decoder",
+            ));
         }
         if request.operation.starts_with("silicts.audio.encoded.") && !device.encoded {
-            return Err(error("EINVAL", "Encoded operations require a compressed decoder"));
+            return Err(error(
+                "EINVAL",
+                "Encoded operations require a compressed decoder",
+            ));
         }
         match request.operation {
             "silicts.audio.encoded.write" => {
-                if integer(args.get(2), 60000)? == 0 { return Err(error("EINVAL", "Decoder timeout must be 1..60000 ms")); }
-                let Some(OwnedValue::Buffer(bytes)) = args.get(1) else { return Err(error("EINVAL", "Encoded write requires bytes")); };
-                if bytes.is_empty() || bytes.len() > MAX_CHUNK || device.ended { return Err(error("EINVAL", "Invalid encoded write or already finished")); }
+                if integer(args.get(2), 60000)? == 0 {
+                    return Err(error("EINVAL", "Decoder timeout must be 1..60000 ms"));
+                }
+                let Some(OwnedValue::Buffer(bytes)) = args.get(1) else {
+                    return Err(error("EINVAL", "Encoded write requires bytes"));
+                };
+                if bytes.is_empty() || bytes.len() > MAX_CHUNK || device.ended {
+                    return Err(error("EINVAL", "Invalid encoded write or already finished"));
+                }
                 // Explicit sink model: no fabricated decoded samples or timing.
-                device.encoded_bytes = device.encoded_bytes.checked_add(bytes.len()).ok_or_else(|| error("EOVERFLOW", "Encoded byte count exhausted"))?;
+                device.encoded_bytes = device
+                    .encoded_bytes
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| error("EOVERFLOW", "Encoded byte count exhausted"))?;
                 Ok(OwnedValue::Number(bytes.len() as f64))
             }
             "silicts.audio.encoded.finish" => {
-                if integer(args.get(1), 60000)? == 0 { return Err(error("EINVAL", "Decoder timeout must be 1..60000 ms")); }
+                if integer(args.get(1), 60000)? == 0 {
+                    return Err(error("EINVAL", "Decoder timeout must be 1..60000 ms"));
+                }
                 device.ended = true;
                 Ok(OwnedValue::Null)
             }
             "silicts.audio.encoded.pause" => {
-                let Some(OwnedValue::Boolean(paused)) = args.get(1) else { return Err(error("EINVAL", "Pause requires a boolean")); };
+                let Some(OwnedValue::Boolean(paused)) = args.get(1) else {
+                    return Err(error("EINVAL", "Pause requires a boolean"));
+                };
                 device.paused = *paused;
                 Ok(OwnedValue::Null)
             }
             "silicts.audio.encoded.info" => {
-                let state = if device.ended { "ended" } else if device.paused { "paused" } else { "buffering" };
-                Ok(OwnedValue::String(format!("{{\"state\":\"{state}\",\"sampleRate\":0,\"channels\":0,\"encodedBytes\":{},\"decodedFrames\":0,\"playedFrames\":0,\"bufferedBytes\":0,\"underruns\":0,\"stackFree\":0,\"levels\":[0,0,0,0,0,0,0,0],\"error\":\"\"}}", device.encoded_bytes)))
+                let state = if device.ended {
+                    "ended"
+                } else if device.paused {
+                    "paused"
+                } else {
+                    "buffering"
+                };
+                let info = super::DecoderInfo {
+                    state,
+                    sample_rate: 0,
+                    channels: 0,
+                    encoded_bytes: device.encoded_bytes as u64,
+                    decoded_frames: 0,
+                    played_frames: 0,
+                    buffered_bytes: 0,
+                    underruns: 0,
+                    stack_free: 0,
+                    levels: [0; 8],
+                    error: String::new(),
+                };
+                Ok(if request.version == 2 {
+                    OwnedValue::Data(info.metadata())
+                } else {
+                    OwnedValue::String(info.json())
+                })
             }
             "silicts.audio.read" => {
                 let count = integer(args.get(1), MAX_CHUNK as u32)? as usize;

@@ -5,6 +5,7 @@
 #include "uvm_touch_ft6336.h"
 #include "uvm_i2c.h"
 #include "uvm_platform.h"
+#include "uvm_owner.h"
 #include "uvm_display_orientation.h"
 #include "driver/gpio.h"
 #include "esp_attr.h"
@@ -114,6 +115,7 @@ static void acquire_sample(void) {
     if (error != ESP_OK) {
         failed = true; event_count = 0;
         portEXIT_CRITICAL(&touch_lock);
+        uvm_owner_notify();
         return;
     }
     uint8_t count = data[0] & 0x0F, event = data[1] >> 6;
@@ -139,7 +141,9 @@ static void acquire_sample(void) {
             pressed = true; last_x = x; last_y = y;
         }
     }
+    bool notify = event_count != 0 || failed;
     portEXIT_CRITICAL(&touch_lock);
+    if (notify) uvm_owner_notify();
 }
 
 static TickType_t acquisition_wait(void) {

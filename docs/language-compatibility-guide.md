@@ -19,15 +19,15 @@ do {
 } while (attempts < 3);
 ```
 
-Labels, generators and custom iterator protocols remain unsupported.
+Labels and labelled `break`/`continue` preserve loop targets and enclosing cleanup. Custom `Symbol.iterator`/`Symbol.asyncIterator` protocols and synchronous generators are supported; see [iterators and generators](iterators-and-generators.md). Async generators remain unsupported.
 
 ## Destructuring and object rest
 
 Object bindings and assignments support nested patterns, computed keys, defaults
-and a final rest binding. Rest copies the remaining own enumerable string keys
-in property order, reads each retained getter once, and creates ordinary data
-properties. Inherited and deleted properties are excluded. Symbols are not yet
-supported. Null and undefined sources retain the runtime's fatal operand checks;
+and a final rest binding. Rest copies the remaining own enumerable string and
+supported Symbol keys in property order, reads each retained getter once, and
+creates ordinary data properties. Inherited and deleted properties are excluded.
+Null and undefined sources retain the runtime's fatal operand checks;
 this does not introduce catchable built-in JavaScript errors.
 
 ```ts
@@ -40,10 +40,11 @@ let first = 0, second = 0;
 Assignment evaluates the right-hand side once and returns that original value.
 Computed keys and target receivers evaluate in source order, before their
 corresponding getter/default reads. Defaults run only for undefined values.
-Array assignment consumes supported built-in iterables, including strings by
-Unicode code point, arrays, typed/packed arrays, Set, Map and their iterators.
-Array *binding* patterns retain the existing indexed-array behavior. Custom
-`Symbol.iterator` methods and iterator cleanup hooks are not implemented.
+Array bindings and assignments consume supported synchronous iterables, including
+strings by Unicode code point, arrays, typed/packed arrays, Set, Map, their
+iterators and custom `Symbol.iterator` methods. An unfinished iterator is closed
+after a fixed-length pattern or an abrupt binding/default failure; rest consumes
+it to completion. Async protocols are used by `for await...of`, not destructuring.
 
 Native numeric targets retain their checked conversions and exact primitive
 representation. Convert primitive sources explicitly with `Number(value)` before
@@ -68,7 +69,7 @@ console.log(next(), next());
 ```
 
 Functions declared directly as an `if` or loop body require an explicit block.
-Runtime namespaces and generator functions remain unsupported.
+Runtime namespaces and async generator functions remain unsupported.
 
 ## Enums
 

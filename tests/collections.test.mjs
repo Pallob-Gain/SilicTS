@@ -20,7 +20,7 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),26);
+	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),Math.max(26,fixture.version));
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',complete=false;
@@ -35,10 +35,8 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	});
 	assert.deepEqual(logs,oracle.stdout.trimEnd().split(/\r?\n/));
 });
-test('unsupported iterator protocols, labels and untrusted collection methods fail explicitly',()=>{
+test('unsupported iterator protocols and untrusted collection methods fail explicitly',()=>{
 	for(const source of [
-		`for await(const value of [1,2])console.log(value);`,
-		`outer:for(const value of [1,2])break outer;`,
 		`const values=new Map();const get=values.get;get('key');`,
 		`const iterator=[1,2].values();iterator.return?.();`,
 	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),/unsupported|not implemented|direct call|next\(|Labeled/i,source);

@@ -128,9 +128,13 @@ void check_retained(uint8_t *handle){
 	writeFileSync(join(directory, 'abi.rs'), String.raw`
 extern crate self as uvm_runtime;
 pub mod native_async {
+    // Transport routing fixture; malformed descriptor validation is exercised
+    // against the real OwnedData decoder in runtime/native_data.rs.
+    #[derive(Debug,PartialEq)] pub struct OwnedData(Vec<u8>);
+    impl OwnedData {pub fn decode_native(bytes:&[u8])->Result<Self,String>{Ok(Self(bytes.to_vec()))}}
     #[derive(Debug)] pub enum StartError { Rejected(String) }
     #[derive(Debug,PartialEq)] pub struct NativeHandle {pub kind:u8,pub id:u64,pub generation:u64}
-    pub enum OwnedValue {Null,Number(f64),Boolean(bool),String(String),Buffer(Vec<u8>),Handle(NativeHandle)}
+    pub enum OwnedValue {Null,Number(f64),Boolean(bool),String(String),Buffer(Vec<u8>),Handle(NativeHandle),Data(OwnedData)}
 }
 ` + `#[path=${JSON.stringify(sourcePath)}] mod native_transport;\n` + String.raw`
 use native_transport::{Argument,Arguments,decode_handle};
@@ -171,11 +175,15 @@ test('ESP owner bridges retain completions under backpressure and cancel exactly
 	writeFileSync(join(directory, 'owner.rs'), String.raw`
 extern crate self as uvm_runtime;
 pub mod native_async {
+    // Transport routing fixture; malformed descriptor validation is exercised
+    // against the real OwnedData decoder in runtime/native_data.rs.
+    #[derive(Debug,PartialEq)] pub struct OwnedData(Vec<u8>);
+    impl OwnedData {pub fn decode_native(bytes:&[u8])->Result<Self,String>{Ok(Self(bytes.to_vec()))}}
     use std::sync::{Arc,Mutex};
     #[derive(Debug)] pub enum StartError {Rejected(String),Trap(String)}
     pub type OperationId=u64;
     #[derive(Debug,PartialEq)] pub struct NativeHandle {pub kind:u8,pub id:u64,pub generation:u64}
-    #[derive(Debug,PartialEq)] pub enum OwnedValue {Null,Number(f64),Boolean(bool),String(String),Buffer(Vec<u8>),Handle(NativeHandle)}
+    #[derive(Debug,PartialEq)] pub enum OwnedValue {Null,Number(f64),Boolean(bool),String(String),Buffer(Vec<u8>),Handle(NativeHandle),Data(OwnedData)}
     #[derive(Debug,PartialEq)] pub enum Outcome {Resolved(OwnedValue),Rejected(String)}
     pub struct Request {pub version:u16,pub id:OperationId,pub operation:&'static str,pub arguments:Vec<OwnedValue>}
     pub enum SendErrorKind {Full,Closed,Stale,Duplicate,TooLarge}

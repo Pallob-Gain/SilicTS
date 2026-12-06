@@ -65,6 +65,16 @@ round a large 64-bit integer. Source declarations that explicitly require ordina
 `number` require this conversion. A type assertion such as `value as u32` does
 not perform a conversion and cannot grant a numeric representation.
 
+## BigInt is a separate integer type
+
+Global `bigint`, `123n` literals and `BigInt(value)` preserve exact integers beyond
+64 bits, within a 4096-bit resource quota. BigInt arithmetic does not wrap; explicit
+`BigInt.asIntN`/`BigInt.asUintN` request wrapping to a chosen width. Native `u8`
+through `u64` and `i8` through `i64` keep their existing fixed-width wrapping and
+performance characteristics. `BigInt(u64Value)` preserves all integer bits;
+`Number(bigintValue)` may round. Mixed BigInt/number arithmetic requires explicit
+conversion. See the [BigInt guide](bigint-guide.md) for semantics and limits.
+
 ## Values across calls and storage
 
 Native numeric values retain their kind and exact bits in supported variables,
@@ -93,7 +103,7 @@ The simulator executes typed instructions; LLVM emits native integer and floatin
 operations where verified, with checked runtime boundaries for conversions and
 dynamic values. Unsupported or unsafe native specialization uses the checked
 implementation. Existing budgets, watchdog/cancellation checks and async semantics
-remain active. New native builds use [AOT ABI v6](spec/aot-abi-v6.md).
+remain active. New native builds use [AOT ABI v7](spec/aot-abi-v7.md).
 
 See [the primitive example](../examples/primitives/README.md) for build, simulation
 and ESP32-S3 upload commands. Fixed-width scalar types do not by themselves turn

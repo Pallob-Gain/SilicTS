@@ -34,7 +34,8 @@ test('Canvas ref attaches at render, caches context and publishes native records
  for(const snapshot of snapshots){assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));
  assert.deepEqual(snapshot.logs,['BEFORE true','SIZE 120 80 true true','STATE 1 1 #f008 false']);
  const commands=snapshot.widgets[1].value.commands;assert.equal(commands[0].color,0xff0000);assert.ok(Math.abs(commands[0].args[0]-136/255)<1e-6);assert.equal(commands[1].args[0],.25);}
- assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),'UVMU');
+ // Canvas context scalar state now uses the v34 packed-record representation.
+ assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),'UVMY');
 });
 test('Canvas refs forward through static child components and callbacks',()=>{
  const snapshots=run(`const ref=createRef<CanvasElement>();

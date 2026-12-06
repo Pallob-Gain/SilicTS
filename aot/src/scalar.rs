@@ -69,6 +69,8 @@ pub(crate) struct Kernel {
     parameters: Vec<Kind>,
     result: Kind,
     pub(crate) instructions: usize,
+    pub(crate) return_pc: usize,
+    pub(crate) depth: usize,
 }
 
 impl Kernel {
@@ -101,39 +103,83 @@ impl Kernel {
 }
 
 pub(crate) fn kernels(program: &Program) -> Vec<Option<Kernel>> {
-    program
-        .functions
+    // Bounded bottom-up proof: recursive components never acquire a seed and
+    // cannot specialize. Every accepted call reaches a previously proven DAG.
+    let mut result = vec![None; program.functions.len()];
+    for _ in 0..uvm_runtime::aot::MAX_SCALAR_KERNEL_DEPTH {
+        let mut changed = false;
+        for id in 0..program.functions.len() {
+            if result[id].is_none() {
+                if let Some(kernel) = prove_kernel(program, id, &result) {
+                    result[id] = Some(kernel);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    result
+}
+fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Option<Kernel> {
+    let function = &program.functions[id];
+    if function.is_async
+        || function.is_generator
+        || function.captures != 0
+        || function.receives_this
+        || function.rest_index.is_some()
+        || function.blocks.iter().any(|block| block.catch.is_some())
+    {
+        return None;
+    }
+    let last = function
+        .blocks
         .iter()
-        .map(|function| {
-            if function.is_async
-                || function.captures != 0
-                || function.receives_this
-                || function.rest_index.is_some()
-                || function.blocks.iter().any(|block| block.catch.is_some())
-            {
-                return None;
-            }
-            let last = function
-                .blocks
-                .iter()
-                .position(|block| matches!(block.operation, Operation::Return { .. }))?;
-            if last + 1 > uvm_runtime::aot::MAX_SCALAR_KERNEL_INSTRUCTIONS {
-                return None;
-            }
-            let mut prefix = function.clone();
-            prefix.blocks.truncate(last + 1);
-            let kinds = infer(program, &prefix, true, &[]);
-            let parameters = kinds[..function.arity].to_vec();
-            if parameters.iter().any(|kind| !kind.native()) {
-                return None;
-            }
-            let nonzero = nonzero_constants(program, &prefix);
-            let mut initialized = vec![false; function.registers];
-            initialized[..function.arity].fill(true);
-            for block in &prefix.blocks[..last] {
-                let Operation::Value { opcode, a, b, c } = block.operation else {
+        .position(|block| matches!(block.operation, Operation::Return { .. }))?;
+    if last + 1 > uvm_runtime::aot::MAX_SCALAR_KERNEL_INSTRUCTIONS {
+        return None;
+    }
+    let mut prefix = function.clone();
+    prefix.blocks.truncate(last + 1);
+    let kinds = infer(program, &prefix, true, kernels, &[]);
+    let parameters = kinds[..function.arity].to_vec();
+    if parameters.iter().any(|kind| !kind.native()) {
+        return None;
+    }
+    let nonzero = nonzero_constants(program, &prefix);
+    let mut initialized = vec![false; function.registers];
+    initialized[..function.arity].fill(true);
+    let mut instructions = last + 1;
+    let mut depth = 1;
+    for block in &prefix.blocks[..last] {
+        match block.operation {
+            Operation::Call {
+                target,
+                destination,
+                arguments,
+            } => {
+                let callee = kernels.get(target)?.as_ref()?;
+                if callee.call_kind(arguments, &kinds) != kinds[destination]
+                    || !kinds[destination].native()
+                {
                     return None;
-                };
+                }
+                let first = arguments & 0xffff;
+                let count = arguments >> 16;
+                if initialized[first..first + count].iter().any(|value| !value) {
+                    return None;
+                }
+                instructions = instructions.checked_add(callee.instructions)?;
+                depth = depth.max(callee.depth + 1);
+                if instructions > uvm_runtime::aot::MAX_SCALAR_KERNEL_INSTRUCTIONS
+                    || depth > uvm_runtime::aot::MAX_SCALAR_KERNEL_DEPTH
+                {
+                    return None;
+                }
+                initialized[destination] = true;
+            }
+            Operation::Value { opcode, a, b, c } => {
                 if !matches!(opcode, 0 | 3..=13 | 60)
                     || !pure(block.operation, &kinds, program, &nonzero)
                 {
@@ -153,20 +199,23 @@ pub(crate) fn kernels(program: &Program) -> Vec<Option<Kernel>> {
                 }
                 initialized[a] = true;
             }
-            let Operation::Return { register } = prefix.blocks[last].operation else {
-                unreachable!()
-            };
-            if !initialized[register] || !kinds[register].native() {
-                return None;
-            }
-            Some(Kernel {
-                result: kinds[register],
-                kinds,
-                parameters,
-                instructions: last + 1,
-            })
-        })
-        .collect()
+            _ => return None,
+        }
+    }
+    let Operation::Return { register } = prefix.blocks[last].operation else {
+        unreachable!()
+    };
+    if !initialized[register] || !kinds[register].native() {
+        return None;
+    }
+    Some(Kernel {
+        result: kinds[register],
+        kinds,
+        parameters,
+        instructions,
+        return_pc: last,
+        depth,
+    })
 }
 
 /// Emit the stable raw adapter separately from the private LLVM-typed function.
@@ -193,7 +242,7 @@ pub(crate) fn emit_kernels(
                 .map(|(i, kind)| format!("{} %arg{i}", kind.llvm()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(out, "\n; verified pure scalar leaf, {} original instructions\ndefine internal {result_type} @uvm_aot_scalar_kernel_{id}({parameters}) strictfp {{\nentry:", kernel.instructions).unwrap();
+            writeln!(out, "\n; verified pure scalar call DAG, {} expanded original instructions\ndefine internal {result_type} @uvm_aot_scalar_kernel_{id}({parameters}) alwaysinline strictfp {{\nentry:", kernel.instructions).unwrap();
             for (register, kind) in kernel
                 .kinds
                 .iter()
@@ -215,7 +264,24 @@ pub(crate) fn emit_kernels(
                 )
                 .unwrap();
             }
-            for block in &program.functions[id].blocks[..kernel.instructions - 1] {
+            for block in &program.functions[id].blocks[..kernel.return_pc] {
+                if let Operation::Call {
+                    target,
+                    destination,
+                    arguments,
+                } = block.operation
+                {
+                    emit_kernel_call(
+                        out,
+                        block.pc,
+                        target,
+                        destination,
+                        arguments,
+                        &kernel.kinds,
+                        kernels[target].as_ref().unwrap(),
+                    );
+                    continue;
+                }
                 emit_scalar(
                     out,
                     block.operation,
@@ -225,11 +291,11 @@ pub(crate) fn emit_kernels(
                 );
             }
             let Operation::Return { register } =
-                program.functions[id].blocks[kernel.instructions - 1].operation
+                program.functions[id].blocks[kernel.return_pc].operation
             else {
                 unreachable!()
             };
-            writeln!(out, "  ; silicts-pc {}", kernel.instructions - 1).unwrap();
+            writeln!(out, "  ; silicts-pc {}", kernel.return_pc).unwrap();
             writeln!(
                 out,
                 "  %result = load {result_type}, ptr %r{register}\n  ret {result_type} %result\n}}"
@@ -293,6 +359,42 @@ pub(crate) fn emit_kernels(
     Ok(())
 }
 
+fn emit_kernel_call(
+    out: &mut String,
+    pc: usize,
+    target: usize,
+    destination: usize,
+    arguments: usize,
+    kinds: &[Kind],
+    kernel: &Kernel,
+) {
+    writeln!(out, "  ; silicts-pc {pc}").unwrap();
+    let first = arguments & 0xffff;
+    let mut parameters = Vec::new();
+    for (i, expected) in kernel.parameters.iter().enumerate() {
+        let register = first + i;
+        let actual = kinds[register];
+        writeln!(
+            out,
+            "  %kernel_arg_{pc}_{i} = load {}, ptr %r{register}",
+            actual.llvm()
+        )
+        .unwrap();
+        let value = if actual == Kind::UInt32 && *expected == Kind::Number {
+            writeln!(
+                out,
+                "  %kernel_number_{pc}_{i} = uitofp i32 %kernel_arg_{pc}_{i} to double"
+            )
+            .unwrap();
+            format!("%kernel_number_{pc}_{i}")
+        } else {
+            format!("%kernel_arg_{pc}_{i}")
+        };
+        parameters.push(format!("{} {value}", expected.llvm()));
+    }
+    writeln!(out, "  %kernel_result_{pc} = call {} @uvm_aot_scalar_kernel_{target}({})\n  store {} %kernel_result_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}", kernel.result.llvm(), parameters.join(", "), kernel.result.llvm()).unwrap();
+}
+
 fn binary_type(left: Kind, right: Kind, output: Kind, booleans: bool) -> Kind {
     if left == Kind::Dynamic || right == Kind::Dynamic {
         Kind::Dynamic
@@ -327,7 +429,11 @@ fn constant_kind(constant: Option<&Constant>) -> Kind {
 /// Candidate parameter representations are derived from operations, then checked
 /// without effects on entry. This is a specialization guard, never a claim that
 /// a TypeScript annotation makes a dynamic caller trustworthy.
-fn input_candidates(function: &Function, conversion_guards: bool) -> Vec<Kind> {
+fn input_candidates(
+    function: &Function,
+    conversion_guards: bool,
+    kernels: &[Option<Kernel>],
+) -> Vec<Kind> {
     let mut needs = vec![Kind::Bottom; function.registers];
     for block in &function.blocks {
         let mut require = |register: usize, kind: Kind| {
@@ -355,6 +461,18 @@ fn input_candidates(function: &Function, conversion_guards: bool) -> Vec<Kind> {
                     require(b, Kind::Primitive(kind));
                     if !primitive::unary(operation) {
                         require(right, Kind::Primitive(kind));
+                    }
+                }
+            }
+            Operation::Call {
+                target, arguments, ..
+            } => {
+                if let Some(callee) = kernels.get(target).and_then(Option::as_ref) {
+                    let first = arguments & 0xffff;
+                    if arguments >> 16 == callee.parameters.len() {
+                        for (index, kind) in callee.parameters.iter().enumerate() {
+                            require(first + index, *kind);
+                        }
                     }
                 }
             }
@@ -390,9 +508,14 @@ fn infer(
     function: &Function,
     conversion_guards: bool,
     kernels: &[Option<Kernel>],
+    properties: &[Option<uvm_runtime::aot::PropertyKernel>],
 ) -> Vec<Kind> {
     let mut kinds = vec![Kind::Bottom; function.registers];
-    let candidates = input_candidates(function, conversion_guards);
+    let candidates = input_candidates(function, conversion_guards, kernels);
+    // A read can speculate on the exact kind accepted by a subsequent identity
+    // conversion: mismatches continue at that conversion in strict code. Entry
+    // parameter guards retain their narrower, existing inference rules.
+    let read_candidates = input_candidates(function, true, kernels);
     // Arity already includes captured arguments, receiver and rest slots.
     for (register, kind) in kinds.iter_mut().enumerate().take(function.arity) {
         *kind = if candidates[register].native() {
@@ -432,6 +555,11 @@ fn infer(
                                 Kind::Primitive(kind)
                             }
                         }
+                        // Indexed binary reads establish a candidate only after
+                        // the normal checked operation and an exact-kind guard.
+                        54 if b == 7 && !properties.is_empty() && read_candidates[a].native() => {
+                            read_candidates[a]
+                        }
                         // These operations only read `a` and never replace it.
                         2 | 18 | 19 | 22 | 28 | 39 | 47 => continue,
                         _ => Kind::Dynamic,
@@ -443,10 +571,20 @@ fn infer(
                     destination,
                     arguments,
                 } => {
-                    let result = kernels
+                    let property_get = properties
                         .get(target)
                         .and_then(Option::as_ref)
-                        .map_or(Kind::Dynamic, |kernel| kernel.call_kind(arguments, &kinds));
+                        .is_some_and(|kernel| kernel.operation == 1);
+                    let result = if property_get && read_candidates[destination].native() {
+                        // This is a guarded candidate, not a static type proof.
+                        // The post-call bridge deopts at the next PC on mismatch.
+                        read_candidates[destination]
+                    } else {
+                        kernels
+                            .get(target)
+                            .and_then(Option::as_ref)
+                            .map_or(Kind::Dynamic, |kernel| kernel.call_kind(arguments, &kinds))
+                    };
                     (destination, result)
                 }
                 _ => continue,
@@ -582,12 +720,51 @@ pub(crate) struct Analysis {
     resumes: Vec<usize>,
     suspends: bool,
     dirty_at: Vec<Vec<usize>>,
+    checkpoint_at: Vec<bool>,
+    property_reads: Vec<bool>,
+    buffer_reads: Vec<bool>,
+}
+
+/// Every effect clears pending pure-instruction accounting before executing.
+/// Consequently only a normal edge from a pure instruction can arrive at an
+/// effect with a nonzero count. Catch and async-resume edges arrive clean. A
+/// pure branch/backedge still counts even when it writes no scalar register.
+fn pending_boundaries(function: &Function, pure: &[bool]) -> Vec<bool> {
+    let mut pending = vec![false; function.blocks.len()];
+    for (pc, block) in function.blocks.iter().enumerate() {
+        if !pure[pc] {
+            continue;
+        }
+        let mut mark = |next: usize| {
+            if let Some(pending) = pending.get_mut(next) {
+                *pending = true;
+            }
+        };
+        match block.operation {
+            Operation::Jump { target } => mark(target),
+            Operation::Branch { when_false, .. } => {
+                mark(when_false);
+                mark(pc + 1);
+            }
+            Operation::Return { .. } | Operation::Throw { .. } => {}
+            _ => mark(pc + 1),
+        }
+    }
+    pending
 }
 
 /// Registers that may have been written natively since the preceding bridge.
 /// A generic operation flushes before either its normal or exception edge, so
 /// both successors start clean. Runtime dirty guards still handle path joins.
+#[cfg(test)]
 fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
+    dirty_boundaries_with_deferred(function, pure, &[])
+}
+fn dirty_boundaries_with_deferred(
+    function: &Function,
+    pure: &[bool],
+    deferred: &[bool],
+) -> Vec<Vec<usize>> {
     let count = function.blocks.len();
     let mut incoming = vec![vec![false; function.registers]; count];
     let mut reached = vec![false; count];
@@ -603,7 +780,7 @@ fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
         } else {
             vec![false; function.registers]
         };
-        if pure[pc] {
+        if pure[pc] || deferred.get(pc).copied().unwrap_or(false) {
             match block.operation {
                 Operation::Value { a, .. } | Operation::Call { destination: a, .. } => {
                     outgoing[a] = true
@@ -613,23 +790,28 @@ fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
         }
         let mut successors = Vec::with_capacity(3);
         match block.operation {
-            Operation::Jump { target } => successors.push(target),
+            Operation::Jump { target } => successors.push((target, false)),
             Operation::Branch { when_false, .. } => {
-                successors.push(when_false);
-                successors.push(pc + 1);
+                successors.push((when_false, false));
+                successors.push((pc + 1, false));
             }
             Operation::Return { .. } | Operation::Throw { .. } => {}
-            _ => successors.push(pc + 1),
+            _ => successors.push((pc + 1, false)),
         }
         if !pure[pc] {
             if let Some(catch) = block.catch {
-                successors.push(catch.block);
+                successors.push((catch.block, true));
             }
         }
-        for next in successors.into_iter().filter(|next| *next < count) {
+        for (next, is_catch) in successors.into_iter().filter(|(next, _)| *next < count) {
             let mut changed = !reached[next];
             reached[next] = true;
-            for (destination, source) in incoming[next].iter_mut().zip(&outgoing) {
+            // A successful native property result is deferred only along the
+            // normal edge. A throwing getter never publishes that value. Edge
+            // identity matters: catch and normal fallthrough may share a PC.
+            let clean = vec![false; function.registers];
+            let edge = if is_catch { &clean } else { &outgoing };
+            for (destination, source) in incoming[next].iter_mut().zip(edge) {
                 if *source && !*destination {
                     *destination = true;
                     changed = true;
@@ -658,17 +840,185 @@ fn dirty_boundaries(function: &Function, pure: &[bool]) -> Vec<Vec<usize>> {
         .collect()
 }
 
+// Optional backward liveness is bounded and applies only to immutable scalar
+// temporaries. It never changes registers that could retain a previous managed
+// reference, parameters, catch destinations, or suspended-frame restoration.
+// Runtime control/budget checks are independent of whether a dead scalar boxes.
+fn prune_dead_scalar_temporaries(
+    function: &Function,
+    kinds: &[Kind],
+    pure: &[bool],
+    deferred: &[bool],
+    dirty_at: &mut [Vec<usize>],
+) {
+    if function.is_async || function.is_generator || function.registers > 256 {
+        return;
+    }
+    type Bits = [u64; 4];
+    fn set(bits: &mut Bits, register: usize) {
+        bits[register / 64] |= 1 << (register % 64);
+    }
+    fn clear(bits: &mut Bits, register: usize) {
+        bits[register / 64] &= !(1 << (register % 64));
+    }
+    fn contains(bits: &Bits, register: usize) -> bool {
+        bits[register / 64] & (1 << (register % 64)) != 0
+    }
+    fn merge(destination: &mut Bits, source: &Bits) {
+        for (destination, source) in destination.iter_mut().zip(source) {
+            *destination |= source;
+        }
+    }
+    let count = function.blocks.len();
+    let mut reads = vec![[0; 4]; count];
+    let mut writes = vec![None; count];
+    let mut write_count = vec![0u8; function.registers];
+    let mut candidates = vec![false; function.registers];
+    for (pc, block) in function.blocks.iter().enumerate() {
+        let use_registers = &mut reads[pc];
+        let mut use_arguments = |window: usize| {
+            for register in (window & 65535)..(window & 65535) + (window >> 16) {
+                set(use_registers, register);
+            }
+        };
+        match block.operation {
+            Operation::Call {
+                destination,
+                arguments,
+                ..
+            } => {
+                use_arguments(arguments);
+                writes[pc] = Some(destination);
+            }
+            Operation::Branch { register, .. }
+            | Operation::Return { register }
+            | Operation::Throw { register } => set(use_registers, register),
+            Operation::Jump { .. } => {}
+            Operation::Value { opcode, a, b, c } => {
+                // Keep this table aligned with the verified runtime operands.
+                // A future opcode must conservatively disable this optimization.
+                if opcode > 64 {
+                    return;
+                }
+                if matches!(
+                    opcode,
+                    35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64
+                ) {
+                    use_arguments(c);
+                }
+                if matches!(opcode, 0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64)
+                {
+                    writes[pc] = Some(a);
+                }
+                match opcode {
+                    2 | 18 | 19 | 22 | 28 | 47 => set(use_registers, a),
+                    3 | 12 | 13 | 17 | 23..=26 | 30 | 32 => set(use_registers, b),
+                    4..=11 | 31 | 56 => {
+                        set(use_registers, b);
+                        set(use_registers, c);
+                    }
+                    37 if b == 65535 => {}
+                    37 | 38 | 40 | 42..=45 | 50..=52 | 57 | 58 | 63 => set(use_registers, b),
+                    39 => {
+                        set(use_registers, a);
+                        set(use_registers, b);
+                    }
+                    46 => {
+                        set(use_registers, b);
+                        set(use_registers, c & 65535);
+                    }
+                    60 => {
+                        set(use_registers, b);
+                        if !primitive::unary(((c >> 8) & 255) as u8) {
+                            set(use_registers, c >> 16);
+                        }
+                    }
+                    _ => {}
+                }
+                // These are unreachable in ordinary functions, but retaining
+                // full materialization is safer than inferring suspend semantics.
+                if matches!(opcode, 42 | 62 | 63 | 64) {
+                    return;
+                }
+            }
+        }
+        if let Some(register) = writes[pc] {
+            write_count[register] = write_count[register].saturating_add(1);
+            candidates[register] = kinds[register].native()
+                && (pure[pc] || deferred.get(pc).copied().unwrap_or(false));
+        }
+    }
+    for register in 0..function.registers {
+        candidates[register] &= write_count[register] == 1 && register >= function.arity;
+    }
+    for block in &function.blocks {
+        if let Some(catch) = block.catch {
+            candidates[catch.register] = false;
+        }
+    }
+    let mut live = vec![[0; 4]; count];
+    // Usually one or two backward sweeps suffice. Adversarial CFGs exceeding
+    // this compile-time budget keep the conservative existing flush sets.
+    for _ in 0..32 {
+        let mut changed = false;
+        for pc in (0..count).rev() {
+            let block = &function.blocks[pc];
+            let mut next = [0; 4];
+            let mut add_normal = |successor: usize| {
+                if let Some(successor) = live.get(successor) {
+                    merge(&mut next, successor);
+                }
+            };
+            match block.operation {
+                Operation::Jump { target } => add_normal(target),
+                Operation::Branch { when_false, .. } => {
+                    add_normal(pc + 1);
+                    add_normal(when_false);
+                }
+                Operation::Return { .. } | Operation::Throw { .. } => {}
+                _ => add_normal(pc + 1),
+            }
+            if let Some(register) = writes[pc] {
+                clear(&mut next, register);
+            }
+            if let Some(catch) = block.catch {
+                let mut exception = live[catch.block];
+                // Calls can throw before writing their destination: only the
+                // catch register is defined on the exceptional edge.
+                clear(&mut exception, catch.register);
+                merge(&mut next, &exception);
+            }
+            merge(&mut next, &reads[pc]);
+            if next != live[pc] {
+                live[pc] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            for (pc, registers) in dirty_at.iter_mut().enumerate() {
+                registers
+                    .retain(|&register| !candidates[register] || contains(&live[pc], register));
+            }
+            return;
+        }
+    }
+}
+
 impl Analysis {
     pub(crate) fn with_kernels(
         program: &Program,
         function: &Function,
         kernels: &[Option<Kernel>],
     ) -> Option<Self> {
+        if function.is_generator {
+            return None;
+        }
         let suspends = function
             .blocks
             .iter()
             .any(|block| matches!(block.operation, Operation::Value { opcode: 42, .. }));
-        let mut kinds = infer(program, function, false, kernels);
+        let properties = crate::property::kernels(program);
+        let mut kinds = infer(program, function, false, kernels, &properties);
         let unsigned = crate::integer::unsigned_registers(program, function);
         for (kind, unsigned) in kinds.iter_mut().zip(unsigned) {
             if *kind == Kind::Number && unsigned {
@@ -676,6 +1026,23 @@ impl Analysis {
             }
         }
         let nonzero = nonzero_constants(program, function);
+        let property_reads: Vec<_> = function
+            .blocks
+            .iter()
+            .map(|block| {
+                matches!(block.operation, Operation::Call { target, destination, .. }
+                if kinds[destination].native() && properties.get(target).and_then(Option::as_ref)
+                    .is_some_and(|kernel| kernel.operation == 1))
+            })
+            .collect();
+        let buffer_reads: Vec<_> = function
+            .blocks
+            .iter()
+            .map(|block| {
+                matches!(block.operation, Operation::Value { opcode: 54, a, b: 7, .. }
+                if kinds[a].native())
+            })
+            .collect();
         let pure: Vec<_> = function
             .blocks
             .iter()
@@ -697,9 +1064,11 @@ impl Analysis {
         if !pure.iter().any(|value| *value) {
             return None;
         }
-        let dirty_at = dirty_boundaries(function, &pure);
+        let mut dirty_at = dirty_boundaries_with_deferred(function, &pure, &property_reads);
+        prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
+        let checkpoint_at = pending_boundaries(function, &pure);
         let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
-            !pure[*pc] && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if kinds[a].native())
+            property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if kinds[a].native())
         }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
             + reload_slots
@@ -765,6 +1134,9 @@ impl Analysis {
             },
             suspends,
             dirty_at,
+            checkpoint_at,
+            property_reads,
+            buffer_reads,
         })
     }
 }
@@ -966,6 +1338,55 @@ fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, fail
     }
 }
 
+fn property_scalar_bridge(
+    out: &mut String,
+    pc: usize,
+    target: usize,
+    destination: usize,
+    arguments: usize,
+    kind: Kind,
+    next: &str,
+) {
+    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_scalar(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {}, ptr %property_bits)\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %property_native_{pc}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  ret i32 %property_{pc}\nproperty_native_{pc}:\n  %property_raw_{pc} = load i64, ptr %property_bits", kind.tag()).unwrap();
+    let raw = format!("%property_raw_{pc}");
+    let value = match kind {
+        Kind::Primitive(kind) => primitive::from_bits(out, kind, &raw, &format!("property_{pc}")),
+        Kind::Number => {
+            writeln!(out, "  %property_number_{pc} = bitcast i64 {raw} to double").unwrap();
+            format!("%property_number_{pc}")
+        }
+        Kind::Bool => {
+            writeln!(out, "  %property_bool_{pc} = trunc i64 {raw} to i1").unwrap();
+            format!("%property_bool_{pc}")
+        }
+        _ => unreachable!(),
+    };
+    writeln!(out, "  store {} {value}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}\n  br label %{next}\nproperty_generic_{pc}:", kind.llvm()).unwrap();
+}
+
+fn scalar_reload_after_effect(
+    out: &mut String,
+    id: usize,
+    pc: usize,
+    destination: usize,
+    kind: Kind,
+    next: &str,
+    source: &str,
+) {
+    let reload = format!("{source}_reload_{pc}");
+    let fallback = format!("{source}_strict_{pc}");
+    writeln!(out, "{reload}:").unwrap();
+    load_scalar(out, destination, kind, &reload, &fallback);
+    writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %{next}\n{fallback}:\n  %{source}_resume_{pc} = call i32 @uvm_aot_enter_strict(ptr %ctx, i32 {})", pc + 1).unwrap();
+    check_status(
+        out,
+        &format!("{source}_resume_{pc}"),
+        &format!("{source}_resume_{pc}"),
+        &format!("{source}_continue_{pc}"),
+    );
+    writeln!(out, "{source}_continue_{pc}:\n  %{source}_fallback_{pc} = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %{source}_fallback_{pc}").unwrap();
+}
+
 pub(crate) fn emit(
     out: &mut String,
     program: &Program,
@@ -983,6 +1404,9 @@ pub(crate) fn emit(
     if has_scalar_calls {
         out.push_str("  %call_depth = call i32 @uvm_aot_call_depth(ptr %ctx)\n");
     }
+    if analysis.property_reads.iter().any(|&read| read) {
+        out.push_str("  %property_bits = alloca i64\n");
+    }
     for (register, kind) in analysis
         .kinds
         .iter()
@@ -991,7 +1415,9 @@ pub(crate) fn emit(
     {
         writeln!(out, "  %r{register} = alloca {}\n  %dirty_{register} = alloca i1\n  store i1 false, ptr %dirty_{register}", kind.llvm()).unwrap();
         let reload = function.blocks.iter().enumerate().any(|(pc, block)| !analysis.pure[pc]
-            && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if a == register));
+            && (matches!(block.operation, Operation::Value { opcode: 60, a, .. } if a == register)
+                || analysis.buffer_reads[pc] && matches!(block.operation, Operation::Value { a, .. } if a == register)
+                || analysis.property_reads[pc] && matches!(block.operation, Operation::Call { destination, .. } if destination == register)));
         if register < function.arity || analysis.suspends || reload {
             let ty = match kind {
                 Kind::Primitive(_) => "i64",
@@ -1062,30 +1488,38 @@ pub(crate) fn emit(
                 {
                     let kernel = kernels[target].as_ref().unwrap();
                     let pc = block.pc;
-                    writeln!(out, "  %depth_ok_{pc} = icmp ult i32 %call_depth, 32\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:").unwrap();
+                    writeln!(out, "  %depth_ok_{pc} = icmp ule i32 %call_depth, {}\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:", uvm_runtime::MAX_CALL_DEPTH - kernel.depth).unwrap();
                     checkpoint(out, id, pc, &format!("depth_{pc}"));
-                    writeln!(out, "  %depth_failure_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc})\n  ret i32 %depth_failure_{pc}\nkernel_call_{pc}:").unwrap();
-                    writeln!(out, "  ; silicts-pc {pc}").unwrap();
-                    let first = arguments & 0xffff;
-                    let mut parameters = Vec::new();
-                    for (i, expected) in kernel.parameters.iter().enumerate() {
-                        let register = first + i;
-                        let actual = analysis.kinds[register];
-                        writeln!(
-                            out,
-                            "  %kernel_arg_{pc}_{i} = load {}, ptr %r{register}",
-                            actual.llvm()
-                        )
-                        .unwrap();
-                        let value = if actual == Kind::UInt32 && *expected == Kind::Number {
-                            writeln!(out, "  %kernel_number_{pc}_{i} = uitofp i32 %kernel_arg_{pc}_{i} to double").unwrap();
-                            format!("%kernel_number_{pc}_{i}")
-                        } else {
-                            format!("%kernel_arg_{pc}_{i}")
-                        };
-                        parameters.push(format!("{} {value}", expected.llvm()));
-                    }
-                    writeln!(out, "  %kernel_result_{pc} = call {} @uvm_aot_scalar_kernel_{target}({})\n  store {} %kernel_result_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}", kernel.result.llvm(), parameters.join(", "), kernel.result.llvm()).unwrap();
+                    let native_registers: Vec<_> = analysis
+                        .kinds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(register, kind)| kind.native().then_some(register))
+                        .collect();
+                    flush(out, &analysis.kinds, &native_registers, pc);
+                    // Continue the original unexecuted call at a depth limit;
+                    // only its actual deepest invocation may report the fault.
+                    writeln!(
+                        out,
+                        "  %depth_resume_{pc} = call i32 @uvm_aot_enter_strict(ptr %ctx, i32 {pc})"
+                    )
+                    .unwrap();
+                    check_status(
+                        out,
+                        &format!("depth_resume_{pc}"),
+                        &format!("depth_resume_{pc}"),
+                        &format!("depth_strict_{pc}"),
+                    );
+                    writeln!(out, "depth_strict_{pc}:\n  %depth_fallback_{pc} = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %depth_fallback_{pc}\nkernel_call_{pc}:").unwrap();
+                    emit_kernel_call(
+                        out,
+                        pc,
+                        target,
+                        destination,
+                        arguments,
+                        &analysis.kinds,
+                        kernel,
+                    );
                     continue;
                 }
                 emit_scalar(
@@ -1111,7 +1545,15 @@ pub(crate) fn emit(
             continue;
         }
         let pc = start;
-        checkpoint(out, id, pc, &format!("effect_{pc}"));
+        if analysis.checkpoint_at[pc] {
+            checkpoint(out, id, pc, &format!("effect_{pc}"));
+        } else {
+            // There is no uncharged pure work and no native dirty value on any
+            // incoming edge. The ordinary effect tick still checks control,
+            // validates the PC and charges this instruction at the same PC.
+            // A raw property bridge can have a dirty scalar without pending
+            // instruction charges; flush it below before this effect's tick.
+        }
         flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
         writeln!(
             out,
@@ -1141,7 +1583,11 @@ pub(crate) fn emit(
                     writeln!(out, "{reload}:\n  ; silicts-internal").unwrap();
                     load_scalar(out, a, analysis.kinds[a], &reload, "primitive_reload_trap");
                     writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
-                } else if matches!(opcode, 40..=43 | 56..=58) {
+                } else if analysis.buffer_reads[pc] {
+                    let reload = format!("buffer_reload_{pc}");
+                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    scalar_reload_after_effect(out, id, pc, a, analysis.kinds[a], &next, "buffer");
+                } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
                     throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
@@ -1156,13 +1602,19 @@ pub(crate) fn emit(
                 throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
-                if property_kernels[target].is_some() {
+                if analysis.property_reads[pc] {
+                    property_scalar_bridge(out, pc, target, destination, arguments, analysis.kinds[destination], &next);
+                } else if property_kernels[target].is_some() {
                     crate::property::emit_try(out, pc, target, destination, arguments, &next);
                 }
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 check_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
-                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
+                let reload = format!("property_reload_{pc}");
+                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(if analysis.property_reads[pc] { &reload } else { &next }));
+                if analysis.property_reads[pc] {
+                    scalar_reload_after_effect(out, id, pc, destination, analysis.kinds[destination], &next, "property");
+                }
             }
             Operation::Jump { .. } => unreachable!(),
         }
@@ -1184,6 +1636,7 @@ mod tests {
             arity: 0,
             captures: 0,
             is_async: false,
+            is_generator: false,
             receives_this: false,
             rest_index: None,
             modern_values: true,
@@ -1213,6 +1666,175 @@ mod tests {
             a,
             b: 0,
             c: 0,
+        }
+    }
+
+    #[test]
+    fn liveness_prunes_only_dead_single_writer_scalars() {
+        let mut f = function(
+            vec![
+                constant(0),
+                constant(1),
+                constant(2),
+                effect(1),
+                constant(2),
+                Operation::Return { register: 1 },
+            ],
+            3,
+        );
+        f.arity = 1;
+        let pure = [true, true, true, false, true, false];
+        let mut dirty = dirty_boundaries(&f, &pure);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        assert_eq!(dirty[3], [0, 1, 2]);
+        f.arity = 0;
+        let mut dirty = dirty_boundaries(&f, &pure);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        assert_eq!(dirty[3], [1, 2]);
+        for variant in 0..2 {
+            f.is_async = variant == 0;
+            f.is_generator = variant == 1;
+            let mut dirty = dirty_boundaries(&f, &pure);
+            prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+            assert_eq!(dirty[3], [0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn liveness_preserves_catch_inputs_and_old_throwing_destinations() {
+        let mut f = function(
+            vec![
+                constant(0),
+                constant(1),
+                Operation::Call {
+                    target: 0,
+                    destination: 1,
+                    arguments: 0,
+                },
+                Operation::Return { register: 1 },
+                effect(0),
+                Operation::Return { register: 1 },
+            ],
+            3,
+        );
+        f.blocks[2].catch = Some(CatchTarget {
+            block: 4,
+            register: 2,
+        });
+        let pure = [true, true, false, false, false, false];
+        let mut dirty = dirty_boundaries(&f, &pure);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        assert_eq!(dirty[2], [0, 1]);
+        f.blocks[2].catch = Some(CatchTarget {
+            block: 4,
+            register: 0,
+        });
+        f.blocks[4].operation = Operation::Return { register: 1 };
+        let mut dirty = dirty_boundaries(&f, &pure);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        assert!(dirty[2].contains(&0));
+    }
+
+    #[test]
+    fn liveness_preserves_call_arguments_backedges_and_deferred_reads() {
+        let f = function(
+            vec![
+                constant(0),
+                constant(1),
+                Operation::Call {
+                    target: 0,
+                    destination: 2,
+                    arguments: 1 | (1 << 16),
+                },
+                effect(1),
+                Operation::Call {
+                    target: 1,
+                    destination: 3,
+                    arguments: 0,
+                },
+                Operation::Branch {
+                    register: 1,
+                    when_false: 7,
+                },
+                Operation::Jump { target: 3 },
+                Operation::Return { register: 3 },
+            ],
+            4,
+        );
+        let pure = [true, true, false, false, false, false, false, false];
+        let deferred = [false, false, true, false, true, false, false, false];
+        let mut dirty = dirty_boundaries_with_deferred(&f, &pure, &deferred);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 4], &pure, &deferred, &mut dirty);
+        assert_eq!(dirty[2], [1]);
+        assert!(dirty[3].is_empty());
+        assert_eq!(dirty[5], [3]);
+    }
+
+    #[test]
+    fn liveness_keeps_indirect_windows_cells_timers_and_packed_operands() {
+        let cases = [
+            (
+                Operation::Value {
+                    opcode: 39,
+                    a: 0,
+                    b: 1,
+                    c: 0,
+                },
+                vec![0, 1],
+            ),
+            (
+                Operation::Value {
+                    opcode: 46,
+                    a: 5,
+                    b: 2,
+                    c: 3 | (1 << 16),
+                },
+                vec![2, 3],
+            ),
+            (
+                Operation::Call {
+                    target: 0,
+                    destination: 5,
+                    arguments: 1 | (3 << 16),
+                },
+                vec![1, 2, 3],
+            ),
+            (
+                Operation::Value {
+                    opcode: 40,
+                    a: 5,
+                    b: 2,
+                    c: 3 | (2 << 16),
+                },
+                vec![2, 3, 4],
+            ),
+            (
+                Operation::Value {
+                    opcode: 60,
+                    a: 5,
+                    b: 1,
+                    c: 5 | (1 << 8) | (3 << 16),
+                },
+                vec![1, 3],
+            ),
+        ];
+        for (effect, expected) in cases {
+            let f = function(
+                vec![
+                    constant(0),
+                    constant(1),
+                    constant(2),
+                    constant(3),
+                    constant(4),
+                    effect,
+                    Operation::Return { register: 5 },
+                ],
+                6,
+            );
+            let pure = [true, true, true, true, true, false, false];
+            let mut dirty = dirty_boundaries(&f, &pure);
+            prune_dead_scalar_temporaries(&f, &[Kind::Number; 6], &pure, &[], &mut dirty);
+            assert_eq!(dirty[5], expected);
         }
     }
 
@@ -1292,6 +1914,145 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scalar_call_dag_proof_tracks_expanded_cost_depth_and_rejects_recursion() {
+        let mut leaf = function(
+            vec![
+                constant(1),
+                Operation::Value {
+                    opcode: 4,
+                    a: 2,
+                    b: 0,
+                    c: 1,
+                },
+                Operation::Return { register: 2 },
+            ],
+            4,
+        );
+        leaf.arity = 1;
+        let mut wrapper = function(
+            vec![
+                Operation::Call {
+                    target: 0,
+                    destination: 1,
+                    arguments: 1 << 16,
+                },
+                Operation::Return { register: 1 },
+            ],
+            4,
+        );
+        wrapper.arity = 1;
+        let mut program = Program {
+            fingerprint: 0,
+            abi_version: uvm_runtime::aot::ABI_VERSION,
+            constants: vec![Constant::Number(1.0)],
+            functions: vec![leaf, wrapper.clone()],
+        };
+        let proof = kernels(&program);
+        assert_eq!(
+            (
+                proof[0].as_ref().unwrap().instructions,
+                proof[0].as_ref().unwrap().depth
+            ),
+            (3, 1)
+        );
+        let wrapper_proof = proof[1].as_ref().unwrap();
+        assert_eq!(
+            (
+                wrapper_proof.instructions,
+                wrapper_proof.return_pc,
+                wrapper_proof.depth
+            ),
+            (5, 1, 2)
+        );
+        assert_eq!(wrapper_proof.parameter_tags(), [11]);
+        let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(ir.contains("alwaysinline strictfp"));
+        assert!(ir.contains("call double @uvm_aot_scalar_kernel_0"));
+        for id in 2..9 {
+            wrapper.blocks[0].operation = Operation::Call {
+                target: id - 1,
+                destination: 1,
+                arguments: 1 << 16,
+            };
+            program.functions.push(wrapper.clone());
+        }
+        let proof = kernels(&program);
+        assert_eq!(proof[7].as_ref().unwrap().depth, 8);
+        assert!(proof[8].is_none());
+        program.functions[0].blocks[0].operation = Operation::Call {
+            target: 1,
+            destination: 1,
+            arguments: 1 << 16,
+        };
+        assert!(kernels(&program).iter().all(Option::is_none));
+    }
+    #[test]
+    fn deferred_property_scalar_is_flushed_on_success_but_not_on_throw() {
+        let mut body = function(
+            vec![
+                Operation::Call {
+                    target: 0,
+                    destination: 0,
+                    arguments: 0,
+                },
+                effect(0),
+                Operation::Return { register: 0 },
+                effect(1),
+            ],
+            2,
+        );
+        body.blocks[0].catch = Some(CatchTarget {
+            block: 3,
+            register: 1,
+        });
+        let dirty =
+            dirty_boundaries_with_deferred(&body, &[false; 4], &[true, false, false, false]);
+        assert_eq!(dirty[1], [0]);
+        assert!(dirty[2].is_empty());
+        assert!(dirty[3].is_empty());
+    }
+    #[test]
+    fn shared_catch_and_normal_successor_preserves_successful_deferred_result() {
+        let mut body = function(
+            vec![
+                Operation::Call {
+                    target: 0,
+                    destination: 0,
+                    arguments: 0,
+                },
+                effect(0),
+                Operation::Return { register: 0 },
+            ],
+            2,
+        );
+        body.blocks[0].catch = Some(CatchTarget {
+            block: 1,
+            register: 1,
+        });
+        let mut dirty = dirty_boundaries_with_deferred(&body, &[false; 3], &[true, false, false]);
+        assert_eq!(
+            dirty[1],
+            [0],
+            "successful scalar result must reach the shared block"
+        );
+        prune_dead_scalar_temporaries(
+            &body,
+            &[Kind::Number; 2],
+            &[false; 3],
+            &[true, false, false],
+            &mut dirty,
+        );
+        assert_eq!(
+            dirty[1],
+            [0],
+            "generic read at shared target requires managed materialization"
+        );
+        assert!(
+            dirty[2].is_empty(),
+            "the preceding effect already materializes it"
+        );
+    }
     #[test]
     fn scalar_kernel_size_cap_and_strict_fallback_keep_original_instructions() {
         let mut operations = vec![constant(0); 127];
@@ -1390,6 +2151,62 @@ mod tests {
         assert!(dirty[2].is_empty());
         assert_eq!(dirty[4], vec![1]);
         assert!(dirty[5].is_empty());
+    }
+
+    #[test]
+    fn pending_effects_only_require_checks_after_pure_predecessors() {
+        let mut function = function(
+            vec![
+                effect(0),
+                effect(1),
+                constant(0),
+                Operation::Branch {
+                    register: 0,
+                    when_false: 6,
+                },
+                effect(0),
+                Operation::Jump { target: 1 },
+                effect(0),
+                effect(1),
+                Operation::Return { register: 0 },
+            ],
+            2,
+        );
+        function.blocks[4].catch = Some(CatchTarget {
+            block: 7,
+            register: 1,
+        });
+        let pure = [false, false, true, true, false, true, false, false, false];
+        assert_eq!(
+            pending_boundaries(&function, &pure),
+            [false, true, false, true, true, false, true, false, false]
+        );
+        // A pure branch can require a checkpoint without any dirty scalar.
+        assert!(dirty_boundaries(&function, &pure)[1].is_empty());
+    }
+
+    #[test]
+    fn adjacent_effects_keep_ticks_without_duplicate_zero_checkpoints() {
+        let program = leaf_program(
+            vec![
+                constant(0),
+                effect(0),
+                effect(0),
+                Operation::Return { register: 0 },
+            ],
+            0,
+        );
+        let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        let fast = ir
+            .split("define internal i32 @uvm_aot_fn_0_fast")
+            .nth(1)
+            .unwrap();
+        assert!(fast.contains("%checkpoint_effect_1 = call"));
+        assert!(!fast.contains("%checkpoint_effect_2 = call"));
+        assert!(!fast.contains("%checkpoint_effect_3 = call"));
+        for pc in 1..=3 {
+            assert!(fast.contains(&format!("%tick_{pc} = call")));
+        }
     }
 
     #[test]

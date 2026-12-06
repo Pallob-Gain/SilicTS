@@ -101,6 +101,9 @@ typedef int BaseType_t;
 #define portEXIT_CRITICAL_ISR(m) (void)(m)
 #define portYIELD_FROM_ISR() do { yields++; } while(0)
 static unsigned task_live, binary_live, notifications, isr_notifications, yields, service_refs;
+static unsigned owner_notifications;
+static bool in_isr;
+static void uvm_owner_notify(void) { assert(!in_isr);owner_notifications++; }
 static unsigned remove_order, worker_stop_order, device_close_order, operation_order;
 static unsigned last_wait;
 static void (*task_entry)(void *);
@@ -223,8 +226,9 @@ int main(void) {
     steps=0;fail_at=0;bus_creations=0;
     assert(open_touch(240,320)==ESP_OK&&mode_value==1&&service_refs==1&&task_live==1);
     assert(acquisition_wait()==portMAX_DELAY); /* Interrupt-idle never polls I2C. */
-    unsigned before=reads, notified=isr_notifications;
-    isr_handler(isr_argument);assert(reads==before&&isr_notifications==notified+1&&yields);
+    unsigned before=reads, notified=isr_notifications, owner_before=owner_notifications;
+    in_isr=true;isr_handler(isr_argument);in_isr=false;
+    assert(reads==before&&isr_notifications==notified+1&&yields&&owner_notifications==owner_before);
     uint32_t x=77,y=88;
     for(unsigned i=0;i<100;i++)assert(uvm_touch_poll(&x,&y)==0);
     assert(reads==before&&x==77&&y==88); /* Owner dequeue performs no I2C. */
@@ -235,6 +239,7 @@ int main(void) {
     /* A quick tap is fully captured before the busy owner sees either event. */
     sensor(1,0,42,99);assert(acquisition_wait()==20);
     sensor(0,0,0,0);assert(acquisition_wait()==portMAX_DELAY);
+    assert(owner_notifications==owner_before+2); /* Worker publication wakes the owner. */
     assert(uvm_touch_poll(&x,&y)==1&&x==42&&y==99);
     assert(uvm_touch_poll(&x,&y)==3&&x==42&&y==99);assert(uvm_touch_poll(&x,&y)==0);
     /* Thousands of motion samples coalesce without overwriting down/up. */
@@ -252,7 +257,9 @@ int main(void) {
     }
     /* Full transition queue cannot silently manufacture a stuck pointer. */
     for(unsigned i=0;i<8;i++){sensor(1,0,10,50);sensor(0,0,0,0);}
+    owner_before=owner_notifications;
     sensor(1,0,20,60);assert(failed&&uvm_touch_poll(&x,&y)==-1);
+    assert(owner_notifications==owner_before+1); /* Overflow cannot leave the owner asleep. */
     assert(acquisition_wait()==portMAX_DELAY);
     uvm_touch_close();assert_closed();assert(remove_order<worker_stop_order&&worker_stop_order<device_close_order);
     assert(open_touch(240,320)==ESP_OK);
@@ -267,7 +274,9 @@ int main(void) {
     sensor(1,0,240,30);assert(uvm_touch_poll(&x,&y)==0);
     sensor(1,0,42,99);assert(uvm_touch_poll(&x,&y)==1);
     sensor(1,1,0,0);assert(uvm_touch_poll(&x,&y)==3&&x==42&&y==99);
+    owner_before=owner_notifications;
     fail_at=steps+1;sensor(1,0,40,60);fail_at=0;assert(failed&&uvm_touch_poll(&x,&y)==-1);
+    assert(owner_notifications==owner_before+1); /* I2C failure also wakes cleanup. */
     uvm_touch_close();assert_closed();uvm_buses_close();assert(!bus_live);
     /* No interrupt wiring selects mode0 and worker-based20ms fallback. */
     assert(uvm_touch_open(0,16,15,100000,0x38,-1,-1,240,320,-1,0)==ESP_OK);

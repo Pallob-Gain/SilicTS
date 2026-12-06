@@ -64,6 +64,11 @@ impl<'a> Arguments<'a> {
         let mut has_buffer = false;
         for (index, value) in values.iter().enumerate() {
             result.values[index] = match value {
+                OwnedValue::Data(_) => {
+                    return Err(StartError::Rejected(
+                        "Native metadata cannot be used as a hardware argument".into(),
+                    ))
+                }
                 OwnedValue::Null => NULL,
                 OwnedValue::Number(number) => Argument {
                     tag: 1,

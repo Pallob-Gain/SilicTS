@@ -1,5 +1,6 @@
 // uVM binary memory language lowering. Project license not yet selected.
 import ts from 'typescript';
+import { packedCallback } from './packed-callbacks.mjs';
 import { OP } from './bytecode.mjs';
 
 const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer', 'PackedArray'];
@@ -61,7 +62,7 @@ export class BufferLanguage {
 	}
 	op(fn, code, values, node) {
 		this.use(fn, node);
-		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 25);
+		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, code >= 34 ? 34 : 25);
 		return fn.callValues(OP.BUFFER_OP, code, values, node);
 	}
 	constant(fn, value, node) { return fn.loadConstant(value, node); }
@@ -221,6 +222,7 @@ export class BufferLanguage {
 		this.use(fn, node);
 		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
+		if (['map', 'filter', 'reduce'].includes(name) && (kind < 9 || kind === 10 || kind === 12)) return packedCallback(this, fn, name, object, node);
 		if (kind === 9 || kind === 10) {
 			const exact = kind === 9 ? /^(get|set)(U64|I64)$/.exec(name) : /^(read|write)(UInt64|Int64)(LE|BE)$/.exec(name);
 			if (exact) {

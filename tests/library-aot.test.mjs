@@ -100,7 +100,7 @@ function completion(): void {
 objects(); values(); strings(); receiverAndRest(); completion();
 `;
 
-async function compareSource(source, prefix, asynchronous = false) {
+async function compareSource(source, prefix, asynchronous = false, packageHeader = 'UVMQ') {
 	assert.ok(clang, missing);
 	const oracleSource = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 	const oracle = spawnSync(process.execPath, ['--input-type=module', '-e', oracleSource], { windowsHide: true, encoding: 'utf8' });
@@ -110,7 +110,7 @@ async function compareSource(source, prefix, asynchronous = false) {
 	const directory = await mkdtemp(join(root, 'out', `${prefix}-aot-`));
 	const input = join(directory, 'library.uvm');
 	const binary = compileSource(source, { fileName: join(directory, 'main.ts') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), packageHeader);
 	await writeFile(input, binary);
 	for (const opt of ['0', '2']) {
 		const ir = join(directory, `library-${opt}.ll`);
@@ -130,7 +130,7 @@ async function compareSource(source, prefix, asynchronous = false) {
 
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 300000 };
 test('LLVM source libraries preserve values, receivers, rest arguments and exception edges at O0/O2', options,
-	() => compareSource(source, 'library'));
+	() => compareSource(source, 'library', false, 'UVMY')); // Scalar records require v34.
 
 test('LLVM classes preserve inheritance, accessors, decorators and initializers at O0/O2', options,
 	() => compareSource(`

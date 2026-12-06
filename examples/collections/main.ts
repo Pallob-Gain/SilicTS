@@ -58,3 +58,18 @@ async function sample(readings: Map<string, number>): Promise<void> {
 }
 
 await sample(readings);
+
+// for-await resolves values from a supported synchronous iterable. It creates
+// no thread; a labelled exit still runs finally before leaving this loop.
+async function pendingReadings(): Promise<void> {
+	readings: for await (const value of [Promise.resolve(-1), Promise.resolve(24), Promise.resolve(105)]) {
+		try {
+			if (value < 0) continue readings;
+			console.log('Resolved reading:', value);
+			if (value > 100) break readings;
+		} finally {
+			console.log('Reading handled');
+		}
+	}
+}
+await pendingReadings();

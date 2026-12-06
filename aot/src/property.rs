@@ -12,6 +12,7 @@ fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
 fn recognize(program: &Program, function: &Function) -> Option<PropertyKernel> {
     if !function.modern_values
         || function.is_async
+                || function.is_generator
         || function.captures != 0
         || function.receives_this
         || function.rest_index.is_some()
@@ -174,6 +175,8 @@ mod tests {
                 arity: if set { 3 } else { 2 },
                 captures: 0,
                 is_async: false,
+
+                is_generator: false,
                 receives_this: false,
                 rest_index: None,
                 modern_values: true,
@@ -233,6 +236,61 @@ mod tests {
     }
 
     #[test]
+    fn scalar_property_result_uses_exact_bits_and_continues_after_completed_getter() {
+        let mut program = fixture(false);
+        program.constants.push(Constant::Number(1.0));
+        program.functions.push(Function {
+            name: "scalar user".into(),
+            registers: 5,
+            arity: 2,
+            captures: 0,
+            is_async: false,
+
+            is_generator: false,
+            receives_this: false,
+            rest_index: None,
+            modern_values: true,
+            handlers: Vec::new(),
+            blocks: vec![
+                Operation::Call {
+                    target: 0,
+                    destination: 2,
+                    arguments: 2 << 16,
+                },
+                value(0, 3, 1, 0),
+                value(4, 4, 2, 3),
+                Operation::Return { register: 4 },
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(pc, operation)| Block {
+                pc,
+                operation,
+                catch: None,
+            })
+            .collect(),
+        });
+        let text = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(text
+            .contains("@uvm_aot_try_property_scalar(ptr %ctx, i32 0, i32 2, i32 131072, i32 11"));
+        assert!(text.contains("%property_number_0 = bitcast i64 %property_raw_0 to double"));
+        assert!(text.contains("%scalar_2 = fadd double"));
+        assert!(text.contains("@uvm_aot_enter_strict(ptr %ctx, i32 1)"));
+        let strict = crate::emit_llvm_inner(
+            &program,
+            "x86_64-pc-windows-msvc",
+            false,
+            crate::MAX_LLVM_BYTES,
+        )
+        .unwrap();
+        assert!(!strict.contains("call i32 @uvm_aot_try_property_scalar"));
+        // An assertion/name cannot enable the result guard for another helper.
+        program.functions[0].blocks[8].operation = value(55, 9, 3, 131079);
+        let rejected = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(!rejected.contains("call i32 @uvm_aot_try_property_scalar"));
+    }
+
+    #[test]
     fn property_emission_keeps_generic_fallback_and_omits_fast_calls_without_optimization() {
         let mut program = fixture(false);
         program.functions.push(Function {
@@ -241,6 +299,8 @@ mod tests {
             arity: 2,
             captures: 0,
             is_async: false,
+
+            is_generator: false,
             receives_this: false,
             rest_index: None,
             modern_values: true,

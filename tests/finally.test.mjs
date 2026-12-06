@@ -222,7 +222,7 @@ test('finally keeps protected-depth, register and unsupported-source boundaries 
 	}
 	assert.throws(() => compile(`try{}finally{${'console.log(1);'.repeat(300)}}`), /256 registers/);
 	for (const statement of ['break outer;', 'continue outer;'])
-		assert.throws(() => compile(`outer:while(true){try{}finally{${statement}}}`), /Unsupported statement/);
+		assert.throws(() => compile(`while(true){try{}finally{${statement}}}`), /enclosing (?:iteration )?statement|Unknown enclosing label/);
 	assert.throws(() => compile('try{let scoped=1;}finally{console.log(scoped);}'), /Cannot find name/);
 	assert.throws(() => compile(`import {View,Button} from '@uvm/ui';export function App(){return <View><Button onClick={()=>{try{}finally{console.log('cleanup');}}}>Run</Button></View>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });

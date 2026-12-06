@@ -90,13 +90,13 @@ export class Stats {
 }
 export async function stat(path: string): Promise<Stats> {
 	pathName(path);
-	try { return new Stats(JSON.parse(await native.fsStat(path))); }
+	try { return new Stats(await native.fsStat(path)); }
 	catch (error) { throw failure(error); }
 }
 /** Return at most 64 names; oversized directories reject rather than truncate. */
 export async function readdir(path: string): Promise<string[]> {
 	pathName(path);
-	try { return JSON.parse(await native.fsReaddir(path)); }
+	try { return await native.fsReaddir(path); }
 	catch (error) { throw failure(error); }
 }
 async function mkdirOne(path: string, recursive: boolean): Promise<void> {

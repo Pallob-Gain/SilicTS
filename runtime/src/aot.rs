@@ -12,11 +12,12 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 8;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
 pub const SUSPENDED: i32 = 3;
+pub const YIELDED: i32 = 5;
 /// Maximum completed pure instructions between optimized native checkpoints.
 /// Effectful operations still enter through the ordinary checked ABI.
 pub const MAX_CHECKPOINT_INSTRUCTIONS: u32 = 256;
@@ -41,7 +42,8 @@ pub struct RawScalar {
 }
 
 pub type ScalarFunction = unsafe extern "C" fn(*const RawScalar, *mut RawScalar) -> i32;
-pub const SCALAR_KERNEL_VERSION: u32 = 1;
+pub const SCALAR_KERNEL_VERSION: u32 = 2;
+pub const MAX_SCALAR_KERNEL_DEPTH: usize = 8;
 /// A size-limited native module may decline an optional adapter without effects.
 pub const SCALAR_DECLINED: i32 = 4;
 pub const MAX_SCALAR_KERNEL_INSTRUCTIONS: usize = 128;
@@ -52,7 +54,12 @@ pub struct ScalarKernel {
     pub version: u32,
     pub parameters: &'static [u32],
     pub result: u32,
+    /// Expanded original instruction count, including every nested call body.
     pub instructions: u32,
+    /// Original source return instruction; distinct from expanded work.
+    pub return_pc: u32,
+    /// Maximum simultaneously entered functions, including this callee.
+    pub depth: u32,
     pub invoke: ScalarFunction,
 }
 
@@ -92,6 +99,7 @@ pub struct Function {
     pub arity: usize,
     pub captures: usize,
     pub is_async: bool,
+    pub is_generator: bool,
     pub receives_this: bool,
     pub rest_index: Option<usize>,
     pub modern_values: bool,
@@ -202,6 +210,10 @@ pub enum Constant {
     Null,
     Number(f64),
     Primitive { kind: u8, bits: u64 },
+    BigInt(String),
+    RegExp(Vec<u8>),
+    RecordLayout(Vec<(String, u8)>),
+    Symbol(u8),
     Bool(bool),
     String(String),
 }
@@ -319,9 +331,15 @@ impl CompiledProgram {
                 || !(1..=12).contains(&kernel.result)
                 || count == 0
                 || count > MAX_SCALAR_KERNEL_INSTRUCTIONS
-                || count > function.instruction_count
-                || function.instruction(count - 1).opcode != 16
+                || kernel.return_pc as usize >= function.instruction_count
+                || kernel.return_pc as usize >= count
+                || function.instruction(kernel.return_pc as usize).opcode != 16
+                || kernel.depth == 0
+                || kernel.depth as usize > MAX_SCALAR_KERNEL_DEPTH
+                || (kernel.depth == 1 && count != kernel.return_pc as usize + 1)
+                || (kernel.depth > 1 && count <= kernel.return_pc as usize + 1)
                 || function.is_async
+                || function.is_generator
                 || function.captures != 0
                 || function.receives_this
                 || function.rest_index.is_some()
@@ -358,6 +376,7 @@ impl CompiledProgram {
                 || function.registers != registers
                 || function.instruction_count != total
                 || function.is_async
+                || function.is_generator
                 || function.captures != 0
                 || function.receives_this
                 || function.rest_index.is_some()
@@ -390,6 +409,14 @@ impl Package {
                         kind: value.kind,
                         bits: value.bits,
                     },
+                    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                    super::Value::BigInt(value) => Constant::BigInt(value.display()),
+                    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+                    super::Value::RegExpProgram(value) => Constant::RegExp(value.encode()),
+                    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                    super::Value::RecordLayout(value) => Constant::RecordLayout(value.fields().iter().map(|field| (field.key.to_string(), field.kind)).collect()),
+                    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                    super::Value::Symbol(id) => Constant::Symbol(*id),
                     super::Value::Bool(value) => Constant::Bool(*value),
                     super::Value::String(value) => Constant::String(value.clone()),
                     _ => unreachable!("verified package literals are scalar values"),
@@ -402,6 +429,7 @@ impl Package {
                     arity: function.arity,
                     captures: function.captures,
                     is_async: function.is_async,
+                    is_generator: function.is_generator,
                     receives_this: function.receives_this,
                     rest_index: function.rest_index,
                     modern_values: function.modern_values,
@@ -469,6 +497,14 @@ pub(crate) fn fingerprint(package: &Package) -> u64 {
                     self.number(value.kind as usize);
                     self.bytes(&value.bits.to_le_bytes());
                 }
+                #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                super::Value::BigInt(value) => { self.number(6); self.text(&value.display()); }
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+                super::Value::RegExpProgram(value) => { self.number(7); let encoded=value.encode(); self.number(encoded.len()); self.bytes(&encoded); }
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                super::Value::RecordLayout(value) => { self.number(8); self.number(value.len()); for field in value.fields() { self.number(field.kind as usize); self.text(&field.key); } }
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                super::Value::Symbol(id) => { self.number(9); self.number(*id as usize); }
                 super::Value::Bool(value) => {
                     self.number(2);
                     self.number(usize::from(*value));
@@ -498,6 +534,7 @@ pub(crate) fn fingerprint(package: &Package) -> u64 {
         hash.number(function.arity);
         hash.number(function.captures);
         hash.number(usize::from(function.is_async));
+        hash.number(usize::from(function.is_generator));
         if function.modern_values {
             hash.number(13);
             hash.number(usize::from(function.receives_this));
@@ -796,6 +833,47 @@ pub unsafe extern "C" fn uvm_aot_try_property_call(
     machine(ctx).try_property_call(callee as usize, destination as usize, window as usize)
 }
 
+/// Try an own-data GET and copy its exact scalar bits to native local storage.
+/// The managed destination is cleared, preserving scalar roots/quota behavior.
+/// Native code must mark its result dirty and flush it before any effect or exit.
+/// A kind/layout mismatch returns 4 before effects and leaves `out` untouched.
+/// # Safety
+/// Same call contract as uvm_aot_try_property_call. `out` is aligned writable
+/// caller-owned u64 storage, never an alias of managed state. Tags are the v5
+/// RawScalar tags. Only a proven GET kernel may use this entry point.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_property_scalar(
+    ctx: *mut Context,
+    callee: u32,
+    destination: u32,
+    window: u32,
+    tag: u32,
+    out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let status = machine(ctx).try_property_scalar(
+        callee as usize,
+        destination as usize,
+        window as usize,
+        tag,
+        &mut bits,
+    );
+    if status == OK {
+        out.write(bits);
+    }
+    status
+}
+
+/// Select the next unexecuted PC for a strict native continuation. This charges
+/// nothing, never executes bytecode, and never repeats a completed getter.
+/// # Safety
+/// Flush all native locals first. Only continue within the current function;
+/// immediately call its strict native body after a successful return.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_enter_strict(ctx: *mut Context, next_pc: u32) -> i32 {
+    machine(ctx).enter_strict(next_pc as usize)
+}
+
 #[cfg(test)]
 mod property_metadata_tests {
     use super::*;
@@ -983,3 +1061,18 @@ operation!(uvm_aot_invoke_array, 56);
 operation!(uvm_aot_invoke_method, 57);
 operation!(uvm_aot_invoke_method_array, 58);
 operation!(uvm_aot_promise_op, 59);
+
+// Generators resume directly at a verified native continuation.
+macro_rules! generator_operation {
+    ($name:ident, $opcode:literal) => {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
+            machine(ctx).perform::<$opcode>(a as usize, b as usize, c as usize)
+        }
+    };
+}
+generator_operation!(uvm_aot_generator_call, 61);
+generator_operation!(uvm_aot_generator_start, 62);
+generator_operation!(uvm_aot_generator_yield, 63);
+generator_operation!(uvm_aot_generator_resume, 64);

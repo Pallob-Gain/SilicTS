@@ -17,6 +17,10 @@ pub const MAX_PAYLOAD_BYTES: usize = 65536;
 pub const MAX_PENDING_BYTES: usize = 512 * 1024;
 pub const MAX_QUEUED_COMPLETIONS: usize = 64;
 pub const MAX_QUEUED_BYTES: usize = 512 * 1024;
+#[path = "native_data.rs"]
+mod data;
+pub use data::OwnedData;
+
 static NEXT_MOUNT: AtomicUsize = AtomicUsize::new(1);
 
 /// Build-approved asynchronous native import. The loader validates this separate
@@ -72,6 +76,7 @@ pub enum OwnedValue {
     String(String),
     Buffer(Vec<u8>),
     Handle(NativeHandle),
+    Data(OwnedData),
 }
 impl OwnedValue {
     fn kind(&self) -> Type {
@@ -82,6 +87,7 @@ impl OwnedValue {
             Self::String(_) => Type::String,
             Self::Buffer(_) => Type::Buffer,
             Self::Handle(_) => Type::Handle,
+            Self::Data(_) => Type::Data,
         }
     }
     fn bytes(&self) -> usize {
@@ -89,18 +95,25 @@ impl OwnedValue {
             Self::String(v) => v.len(),
             Self::Buffer(v) => v.len(),
             Self::Handle(_) => HANDLE_BYTES,
+            Self::Data(data) => data.storage_bytes(),
             _ => 0,
         }
     }
-    fn into_managed(self, mount: usize) -> Value {
-        match self {
+    fn into_managed(
+        self,
+        mount: usize,
+        registry: &mut crate::values::Registry,
+        other: usize,
+    ) -> crate::Result<Value> {
+        Ok(match self {
             Self::Null => Value::Undefined,
             Self::Number(v) => Value::Number(v),
             Self::Boolean(v) => Value::Bool(v),
             Self::String(v) => Value::String(v),
             Self::Buffer(v) => Value::Buffer(Rc::from(v)),
             Self::Handle(token) => Value::NativeHandle(Rc::new(ManagedHandle { mount, token })),
-        }
+            Self::Data(data) => return data.into_managed(registry, other),
+        })
     }
 }
 
@@ -462,8 +475,17 @@ pub(super) fn start(
     };
     let result = match native.platform.as_ref() {
         #[cfg(not(target_os = "espidf"))]
-        None if native.host_provider.as_ref().is_some_and(|p| p.borrow().handles(binding.name)) => {
-            native.host_provider.as_ref().unwrap().borrow_mut().start(request, completion)
+        None if native
+            .host_provider
+            .as_ref()
+            .is_some_and(|p| p.borrow().handles(binding.name)) =>
+        {
+            native
+                .host_provider
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .start(request, completion)
         }
         Some(platform) => platform
             .borrow_mut()
@@ -483,8 +505,15 @@ pub(super) fn start(
             native.filesystem.start(request, completion)
         }
         #[cfg(not(target_os = "espidf"))]
-        None if super::video::BINDINGS.iter().any(|b| b.name == request.operation) => {
-            completion.complete(Outcome::Rejected("ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider".into())).map_err(|_| StartError::Trap("Video completion queue unavailable".into()))
+        None if super::video::BINDINGS
+            .iter()
+            .any(|b| b.name == request.operation) =>
+        {
+            completion
+                .complete(Outcome::Rejected(
+                    "ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider".into(),
+                ))
+                .map_err(|_| StartError::Trap("Video completion queue unavailable".into()))
         }
         #[cfg(not(target_os = "espidf"))]
         None if super::audio::BINDINGS
@@ -531,7 +560,9 @@ impl Runtime {
             self.native.network.cancel(id);
             self.native.filesystem.cancel(id);
             self.native.audio.cancel(id);
-            if let Some(provider) = &self.native.host_provider { provider.borrow_mut().cancel(id); }
+            if let Some(provider) = &self.native.host_provider {
+                provider.borrow_mut().cancel(id);
+            }
         }
         cancelled
     }
@@ -553,7 +584,10 @@ impl Runtime {
                 self.clear_command();
             }
             changed = true;
-            if outcome.bytes() + self.live_strings + self.native.retained_storage_bytes()
+            if outcome
+                .bytes()
+                .saturating_add(self.live_strings)
+                .saturating_add(self.native.retained_storage_bytes())
                 > super::MAX_STRING_STORAGE_BYTES
             {
                 self.platform_failure(
@@ -564,7 +598,14 @@ impl Runtime {
             }
             match outcome {
                 Outcome::Resolved(value) if value.kind() == pending.result => {
-                    async_state::settle(&pending.promise, value.into_managed(id.mount), false)
+                    let other = self.live_strings + self.native.non_value_storage_bytes();
+                    match value.into_managed(id.mount, &mut self.native.values, other) {
+                        Ok(value) => async_state::settle(&pending.promise, value, false),
+                        Err(message) => {
+                            self.platform_failure(message, "native async");
+                            return true;
+                        }
+                    }
                 }
                 Outcome::Resolved(_) => {
                     self.platform_failure(
@@ -1456,6 +1497,72 @@ mod tests {
                 .kind,
             SendErrorKind::Closed
         );
+    }
+
+    #[test]
+    fn typed_reply_queue_checks_owned_bounds_duplicates_cancellation_and_storage() {
+        static DATA: Binding = Binding {
+            name: "test.metadata",
+            version: 2,
+            parameters: &[],
+            result: Type::Data,
+        };
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut native = NativeState::default();
+        native.platform = Some(Rc::new(RefCell::new(Box::new(Host(observed.clone())))));
+        start(&DATA, &[], &mut native).unwrap();
+        let sender = observed.borrow().requests[0].1.clone();
+        let invalid = OwnedData::Object(vec![
+            ("x".into(), OwnedData::Null),
+            ("x".into(), OwnedData::Null),
+        ]);
+        assert_eq!(
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Data(invalid)))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::TooLarge
+        );
+        assert_eq!(native.native_async.storage_bytes(), 0);
+        let data = OwnedData::Object(vec![("message".into(), OwnedData::String("owned".into()))]);
+        let charged = data.storage_bytes();
+        sender
+            .complete(Outcome::Resolved(OwnedValue::Data(data)))
+            .unwrap();
+        assert_eq!(native.native_async.storage_bytes(), charged);
+        assert_eq!(
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Data(OwnedData::Null)))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Duplicate
+        );
+        native.native_async.shutdown(native.platform.as_ref());
+        assert_eq!(native.native_async.storage_bytes(), 0);
+        assert_eq!(
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Data(OwnedData::Null)))
+                .unwrap_err()
+                .kind,
+            SendErrorKind::Closed
+        );
+    }
+    #[test]
+    fn metadata_imports_require_v2_async_results_and_reject_metadata_arguments() {
+        static OLD: [Binding; 1] = [Binding {
+            name: "test.metadata",
+            version: 1,
+            parameters: &[],
+            result: Type::Data,
+        }];
+        static ARGUMENT: [Binding; 1] = [Binding {
+            name: "test.metadata",
+            version: 2,
+            parameters: &[Type::Data],
+            result: Type::Void,
+        }];
+        assert!(Package::from_bytes_with_registries(&encoded(14), &[], &OLD).is_err());
+        assert!(Package::from_bytes_with_registries(&encoded(14), &[], &ARGUMENT).is_err());
     }
 
     thread_local! {

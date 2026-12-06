@@ -14,7 +14,7 @@ before(()=>{mkdirSync(output,{recursive:true});temporary=mkdtempSync(join(output
 after(()=>{if(temporary){assert.equal(dirname(resolve(temporary)),output);rmSync(temporary,{recursive:true,force:true});}});
 for(const fixture of libraryCases)test(fixture.name,()=>{
 	const binary=compileSource(fixture.source,{fileName:join(temporary,'main.ts'),files:fixture.files??{}});
-	assert.equal(binary.toString('ascii',0,4),'UVMQ');
+	assert.equal(binary.toString('ascii',0,4),fixture.packageHeader??'UVMQ');
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const result=spawnSync(runtime,[file],{cwd:root,input:'quit\n',encoding:'utf8',timeout:10000,windowsHide:true});
 	assert.equal(result.error,undefined);assert.equal(result.status,0,result.stdout+'\n'+result.stderr);

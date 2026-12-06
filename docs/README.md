@@ -24,6 +24,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | --- | --- |
 | [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
 | [Canvas drawing through refs](canvas-guide.md) | Persistent native Canvas2D, lifecycle, bounds, and supported drawing methods |
+| [Native library milestone](native-library-milestone.md) | Packed records, native call specialization, packed callbacks, iterators/generators, RegExp strings and measured validation status |
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Display and touch setup](display-touch-guide.md) | Display rotation, attached touch, board defaults, explicit FT6336G wiring, and package/source compatibility |
@@ -42,11 +43,15 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Firmware size investigation](firmware-size-audit.md) | Measured retained drivers/fonts/runtime code, current omissions, and the plan for finer capability selection |
 | [Modules and executable SDK code](modules-guide.md) | Named helpers, SDK source, module-owned resource/default/callback definitions, native bindings, and shared call limits |
 | [Writing source libraries](libraries-guide.md) | Runtime objects/arrays, generic functions, source module initialization, standard library subset, and memory policy |
-| [Collections, control flow, and request parsing](collections-guide.md) | Switch, for-of/for-in, bounded Map/Set, built-in iterators, and recoverable JSON input |
+| [Loose equality](loose-equality.md) | Supported `==`/`!=` coercion, strict equality, object hooks and native feature selection |
+| [Exact BigInt values](bigint-guide.md) | Global arbitrary-width integer syntax, arithmetic, conversions, bounds and thread copies |
+| [Build-time regular expressions](regexp-guide.md) | Static patterns, native `test`/`exec`, string matching/replacement/splitting, cursor semantics and bounded work |
+| [Collections, control flow, and request parsing](collections-guide.md) | Switch, labelled exits, for-of/for-in/for-await-of, bounded Map/Set, built-in iterators, and recoverable JSON input |
 | [Classes and modern decorators](classes-guide.md) | Instances, inheritance, private members, accessors, decorators, initializer ordering, and compatibility boundaries |
 | [SPI/I2C source libraries](bus-libraries-guide.md) | Reusable opaque bus handles, bounded transfers, TMP102 driver, and simulated replies |
 | [LLVM AOT compilation](aot-guide.md) | Native desktop executables, LLVM toolchain selection, interpreter comparison, benchmarks, and the optional Xtensa object/link probe |
 | [Native firmware performance](native-performance.md) | Physical ESP32-S3 loop timings, matched C++ arithmetic comparisons, methodology and limits |
+| [Native data-path optimization](native-pipeline-optimization.md) | Guarded field/packed reads, typed metadata, isolated SSR snapshots, owner wakeups and measured ESP32-S3 results |
 | [Global native numeric types](numeric-types.md) | Fixed-width integers, wrapping arithmetic, f32/f64, exact values and checked conversions |
 | [Packed native memory](packed-memory-guide.md) | Contiguous numeric arrays, exact 64-bit byte fields, aliases/copies and thread transfers |
 | [Native implementation milestones](native-evolution-plan.md) | Packed storage/bindings, calls and map performance, debugging, compatibility and cycle reclamation |
@@ -78,9 +83,14 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
-| [AOT native ABI v6](spec/aot-abi-v6.md) | Guarded compact-record field calls, retaining scalar kernels, exact boundaries and strict budgets |
+| [AOT native ABI v8](spec/aot-abi-v8.md) | Packed scalar records, bounded native call chains and generator continuations |
+| [UVM34 native libraries](spec/package-v34.md) | Packed records/callbacks, custom iterators, generators and RegExp string APIs |
+| [AOT native ABI v7](spec/aot-abi-v7.md) | Guarded scalar field and packed-read results, native continuation after failed guards, exact boundaries and strict budgets |
+| [AOT native ABI v6](spec/aot-abi-v6.md) | Historical compact-record field-call contract retained by v7 |
 | [In-memory object layouts](object-layout-guide.md) | Shared field layouts, reference identity, native access, JSON boundaries and current limits |
 | [AOT native ABI v5](spec/aot-abi-v5.md) | Verified scalar calls and callback adapters, retaining exact primitive boundaries, bounded checkpoints and strict budgets |
+| [UVM33 BigInt and RegExp](spec/package-v33.md) | Exact integer constants, precompiled matching programs, value operations and independent firmware selection |
+| [UVM32 loose equality](spec/package-v32.md) | Primitive/object coercion operations, explicit null prototypes and compatible strict equality |
 | [UVM31 JPEG video](spec/package-v31.md) | Ref-owned native RGB565 surfaces, bounded async JPEG submission and buffer leases |
 | [UVM30 Canvas refs](spec/package-v30.md) | Persistent native bitmap commands, sequence acknowledgement, and captured UI callbacks |
 | [UVM29 Canvas control](spec/package-v29.md) | Bounded native drawing-command widget, container composition and value limits |

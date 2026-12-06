@@ -2,6 +2,8 @@
 
 SilicTS provides an asynchronous, Node-inspired filesystem API from `@silicts/fs` or `@silicts/fs/promises`. Public helpers are executable TypeScript modules. Trusted native bindings perform bounded storage operations on a host worker or the ESP32 storage worker; completion resumes the application on its runtime owner. Calling an async function does not create an application thread.
 
+`stat()` and `readdir()` now use typed native metadata replies instead of internal JSON strings. Their public `Stats` and `string[]` results, path checks, entry limits and cancellation behavior are unchanged. Workers return bounded owned fields; only the runtime owner constructs managed values. Version 1 imports remain available for older packages. The [native reply contract](native-async-guide.md#typed-metadata-replies) describes validation and quota accounting.
+
 ESP32 starts one filesystem worker lazily, with a 6 KiB stack. It sleeps between jobs and is reused across application resets; each reset still closes the application's files and volumes. There is no new worker for each asynchronous call.
 
 ```ts

@@ -2,7 +2,7 @@
 import { netInfo, netLookup } from './native';
 import type { InterfaceInfo, LookupOptions, LookupResult } from './types';
 export type { InterfaceInfo, AddressInfo, LookupOptions, LookupResult } from './types';
-export async function info(): Promise<InterfaceInfo> { return JSON.parse(await netInfo()); }
+export async function info(): Promise<InterfaceInfo> { return await netInfo(); }
 /** Resolve the first IPv4 result using the platform resolver. No DNS record API. */
 export async function lookup(host: string, options: LookupOptions = {}): Promise<LookupResult> {
 	if (typeof host !== 'string' || host.length === 0 || host.length > 253 || host.includes('\0')) throw new Error('Invalid network hostname');

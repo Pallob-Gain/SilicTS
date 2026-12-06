@@ -3,6 +3,28 @@ use super::object_shapes::{Properties, PropertyRef, Shapes};
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+#[cfg(any(
+    not(target_os = "espidf"),
+    feature = "loose-equality",
+    feature = "bigint",
+    feature = "regexp",
+    feature = "numeric-updates"
+))]
+#[path = "values_equality.rs"]
+mod equality;
+#[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+#[path = "values_regexp.rs"]
+mod regular_expressions;
+#[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+#[path = "values_regexp_strings.rs"]
+mod regexp_strings;
+#[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
+#[path = "values_snapshot.rs"]
+mod snapshot;
+
+#[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+#[path = "values_symbols.rs"]
+mod symbols;
 
 const MAX_CONTAINERS: usize = 1024;
 const MAX_ITEMS: usize = 65536;
@@ -47,6 +69,20 @@ pub(super) struct Object {
     pub prototype: Option<Rc<RefCell<Object>>>,
     pub constructor: Option<Value>,
     pub private: Vec<(Rc<RefCell<Object>>, Value)>,
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    pub symbols: Option<Box<Vec<(u8, Property)>>>,
+}
+impl Object {
+    #[cfg(not(any(not(target_os="espidf"),feature="iterator-protocols")))]
+    pub(crate) fn symbol_storage_bytes(&self)->usize { 0 }
+    pub(super) fn is_class(&self) -> bool {
+        matches!(self.constructor, Some(Value::Callable(_)))
+    }
+    // Undefined marks an explicit null prototype without growing every object.
+    // Ordinary objects retain None and class constructors are always Callable.
+    pub(super) fn has_implicit_prototype(&self) -> bool {
+        self.constructor.is_none()
+    }
 }
 // Retain the pre-shape logical allocation charge independently of physical storage.
 #[allow(dead_code)]
@@ -60,14 +96,18 @@ const OBJECT_BYTES: usize = std::mem::size_of::<LegacyObjectCharge>();
 #[derive(Debug, Default)]
 pub(super) struct Array {
     pub items: Vec<Option<Value>>,
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+    pub named_properties: Option<Rc<RefCell<Object>>>,
 }
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) allocations: u64,
+    #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+    iterator_methods: Vec<Option<Rc<super::async_state::Callable>>>,
     shapes: Shapes,
     pub(super) gc_requested: std::cell::Cell<bool>,
-    // Enabled only during the synchronous built-in JSON parser. Its existing
-    // mutation paths charge each proposed growth before changing any container.
+    // Enabled only during callback-free synchronous builders (JSON, SSR snapshots,
+    // and typed native replies). Mutations charge growth before changing storage.
     json_storage_bound: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     storage_scans: std::cell::Cell<usize>,
@@ -75,10 +115,28 @@ pub(super) struct Registry {
     pub(super) arrays: Vec<Weak<RefCell<Array>>>,
     pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
     pub(super) iterators: Vec<Weak<RefCell<super::collections::Iterator>>>,
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+    regexps: Vec<Weak<RefCell<super::regexp::Instance>>>,
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+    regexp_plans: Vec<Weak<RefCell<super::regexp_strings::ReplacePlan>>>,
 }
 
 pub fn valid_value_operation(op: usize, count: usize) -> bool {
+    // A checked package must not admit selectors whose implementation was omitted.
+    // The same guard protects live fixed-AOT dispatch after trusted build validation.
+    if (200..=207).contains(&op)
+        && !cfg!(any(not(target_os = "espidf"), feature = "regexp-strings"))
+        || op == 208 && !cfg!(any(not(target_os = "espidf"), feature = "packed-records"))
+        || (220..=224).contains(&op)
+            && !cfg!(any(not(target_os = "espidf"), feature = "iterator-protocols"))
+    {
+        return false;
+    }
     match op {
+        200 | 201 | 204..=206 => count == 2,
+        202 | 203 => count == 3,
+        207 => count == 1,
+        208 | 220..=224 => count == 1,
         0
         | 4
         | 7
@@ -95,7 +153,8 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 103..=109
         | 111..=113
         | 115
-        | 128..=129 => count == 1,
+        | 128..=129
+        | 132..=133 => count == 1,
         1
         | 3
         | 14
@@ -113,13 +172,17 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 66
         | 78
         | 110
-        | 114 => count == 2,
+        | 114
+        | 130..=131 => count == 2,
         2 | 10 | 12..=13 | 26 | 30 | 45 | 67..=72 | 76 | 77 => count == 3,
         20 => count == 4 || count == 6,
         24 => count == 6,
         5 | 79 | 101 | 102 => count <= 32,
         6 | 9 | 16 | 17 => (1..=32).contains(&count),
         11 => (3..=32).contains(&count),
+        134 | 138 | 192 => count == 1,
+        135..=137 | 139 => count == 2,
+        193..=196 => count == 2,
         160..=179 => super::collections::valid_operation(op, count),
         _ => false,
     }
@@ -134,6 +197,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         op,
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
+            | 130..=131 | 133..=139
             | 161 | 163..=166 | 169..=172 | 175..=179
     )
 }
@@ -144,6 +208,8 @@ pub(super) fn truthy(value: &Value) -> bool {
         Value::Bool(v) => *v,
         Value::Number(v) => *v != 0.0 && !v.is_nan(),
         Value::Primitive(v) => v.truthy(),
+        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+        Value::BigInt(v) => !v.is_zero(),
         Value::String(v) => !v.is_empty(),
         _ => true,
     }
@@ -155,7 +221,22 @@ fn string(value: &Value) -> Result<&str> {
         Err("expected a string".into())
     }
 }
-fn number(value: &Value) -> Result<f64> {
+// New language operations use ECMAScript scalar ToNumber without changing the
+// legacy conversion contract of older value-operation selectors.
+#[cfg(any(
+    not(target_os = "espidf"),
+    feature = "bigint",
+    feature = "regexp",
+    feature = "numeric-updates"
+))]
+pub(super) fn scalar_number(value: &Value) -> Result<f64> {
+    match value {
+        Value::String(text) => Ok(equality::string_number(text)),
+        _ => number(value),
+    }
+}
+
+pub(super) fn number(value: &Value) -> Result<f64> {
     Ok(match value {
         Value::Number(v) => *v,
         Value::Primitive(v) => v.lossless_number()?,
@@ -313,7 +394,7 @@ pub(super) struct ExistingDataStore<'a> {
 }
 impl ExistingDataStore<'_> {
     pub(super) fn commit(self) -> Value {
-        *self.object.borrow_mut().properties.value_mut(self.index) = self.value.clone();
+        self.object.borrow_mut().properties.set_value(self.index, self.value.clone());
         self.value.clone()
     }
 }
@@ -378,7 +459,8 @@ fn property<T>(
         let node = node
             .try_borrow()
             .map_err(|_| "object is already borrowed")?;
-        if let Some(p) = node.properties.iter().find(|p| p.key == key) {
+        if let Some(index) = node.properties.find(key) {
+            let p = node.properties.get(index).unwrap();
             // Read only the requested field. Cloning a whole descriptor here
             // also copied its key and value during mere getter/existence checks.
             return Ok(Some(read(p)));
@@ -389,6 +471,29 @@ fn property<T>(
 }
 
 impl Registry {
+    #[cfg(all(target_os = "espidf", not(feature = "ssr")))]
+    pub(super) fn snapshot(&mut self, _value: &Value, _other: usize) -> Result<Value> {
+        Err("SSR snapshot is unavailable in this firmware".into())
+    }
+
+    /// A synchronous, callback-free builder may reuse a conservative heap bound.
+    /// Pass the same external/active `other` budget to every nested mutation.
+    /// Exact scans still precede pressure/limit decisions; no bound escapes the
+    /// operation, including errors. Do not poll/settle native jobs in this scope.
+    pub(super) fn with_storage_scope<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.json_storage_bound.get().is_some() {
+            // Nested builders share their enclosing synchronous budget scope.
+            return operation(self);
+        }
+        let previous = self.json_storage_bound.replace(Some(self.storage_bytes()));
+        let result = operation(self);
+        self.json_storage_bound.set(previous);
+        result
+    }
+
     pub(super) fn cached_property_slot(
         &mut self,
         object: &Object,
@@ -399,6 +504,8 @@ impl Registry {
         self.shapes
             .cached_slot(&object.properties, key, function, pc)
     }
+    #[cfg(not(any(not(target_os="espidf"),feature="iterator-protocols")))]
+    fn iterator_method_storage(&self)->usize {0}
     pub fn storage_bytes(&self) -> usize {
         #[cfg(test)]
         self.storage_scans.set(self.storage_scans.get() + 1);
@@ -409,7 +516,8 @@ impl Registry {
             .map(|o| {
                 let o = o.borrow();
                 OBJECT_BYTES
-                    + o.properties.iter().map(|p| p.bytes()).sum::<usize>()
+                    + o.properties.storage_bytes()
+                    + o.symbol_storage_bytes()
                     + o.private
                         .iter()
                         .map(|(_, value)| {
@@ -420,7 +528,24 @@ impl Registry {
                         .sum::<usize>()
             })
             .sum::<usize>();
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        let regexps = self
+            .regexps
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|value| value.borrow().storage_bytes())
+            .sum::<usize>();
+        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp")))]
+        let regexps = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        let plans = self.regexp_plans.iter().filter_map(Weak::upgrade)
+            .map(|plan| plan.borrow().storage_bytes()).sum::<usize>();
+        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp-strings")))]
+        let plans = 0;
         objects
+            + self.iterator_method_storage()
+            + plans
+            + regexps
             + self
                 .arrays
                 .iter()
@@ -483,7 +608,24 @@ impl Registry {
         self.arrays.retain(|v| v.strong_count() > 0);
         self.tables.retain(|v| v.strong_count() > 0);
         self.iterators.retain(|v| v.strong_count() > 0);
-        if self.objects.len() + self.arrays.len() + self.tables.len() + self.iterators.len()
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        self.regexps.retain(|v| v.strong_count() > 0);
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        let regexps = self.regexps.len();
+        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp")))]
+        let regexps = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        self.regexp_plans.retain(|v| v.strong_count() > 0);
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        let plans = self.regexp_plans.len();
+        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp-strings")))]
+        let plans = 0;
+        if self.objects.len()
+            + plans
+            + self.arrays.len()
+            + self.tables.len()
+            + self.iterators.len()
+            + regexps
             >= MAX_CONTAINERS
         {
             return Err("ordinary object/array/collection/iterator limit exceeded (1024)".into());
@@ -505,10 +647,23 @@ impl Registry {
             prototype,
             constructor: None,
             private: Vec::new(),
+            #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+            symbols: None,
         }));
         self.objects.push(Rc::downgrade(&o));
         self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Object(o))
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn new_record(&mut self, layout: Rc<super::record_layout::Layout>, other: usize) -> Result<Value> {
+        self.room(OBJECT_BYTES, other)?;
+        let object = Rc::new(RefCell::new(Object {
+            properties: Properties::packed(layout),
+            ..Object::default()
+        }));
+        self.objects.push(Rc::downgrade(&object));
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(Value::Object(object))
     }
     pub(super) fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
         if items.len() > MAX_ITEMS {
@@ -522,7 +677,10 @@ impl Registry {
                 .map(Value::string_bytes)
                 .sum::<usize>();
         self.room(bytes, other)?;
-        let a = Rc::new(RefCell::new(Array { items }));
+        let a = Rc::new(RefCell::new(Array {
+            items,
+            ..Array::default()
+        }));
         self.arrays.push(Rc::downgrade(&a));
         self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Array(a))
@@ -552,15 +710,13 @@ impl Registry {
         if property.key.len() > MAX_STRING_BYTES {
             return Err("property key exceeds 65536 bytes".into());
         }
-        let previous = object
-            .borrow()
-            .properties
-            .iter()
-            .find(|p| p.key == property.key)
-            .map_or(0, |p| p.bytes());
+        let previous = {
+            let object = object.borrow();
+            object.properties.find(&property.key).and_then(|index| object.properties.get(index)).map_or(0, |property| property.bytes())
+        };
         self.check_growth(property.bytes().saturating_sub(previous), other)?;
         let mut object = object.borrow_mut();
-        if let Some(index) = object.properties.iter().position(|p| p.key == property.key) {
+        if let Some(index) = object.properties.find(&property.key) {
             object.properties.replace(index, property);
         } else {
             if object.properties.len() >= MAX_ITEMS {
@@ -570,9 +726,26 @@ impl Registry {
         }
         Ok(())
     }
-    fn set(&mut self, target: &Value, key: String, value: Value, other: usize) -> Result<Value> {
+    pub(super) fn set(
+        &mut self,
+        target: &Value,
+        key: String,
+        value: Value,
+        other: usize,
+    ) -> Result<Value> {
         match target {
             Value::Object(o) => {
+                // Packed construction/own stores are ordinary data properties.
+                // A changed prototype or descriptor already deopts storage;
+                // verify the owner markers before skipping descriptor copies.
+                let direct = {
+                    let object = o.borrow();
+                    object.properties.is_packed() && object.prototype.is_none() && object.constructor.is_none()
+                };
+                if direct {
+                    self.put(o, Property::data(key, value.clone()), other)?;
+                    return Ok(value);
+                }
                 if let Some((accessor, writable)) = property(o, &key, |p| (p.accessor, p.writable))?
                 {
                     if accessor {
@@ -592,7 +765,28 @@ impl Registry {
                 p.value = value.clone();
                 self.put(o, p, other)?;
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Value::RegExp(_) => {
+                if key != "lastIndex" {
+                    return Err("Only RegExp.lastIndex is writable".into());
+                }
+                return self.regexp_operation(196, &[target, &value], other, || Ok(()));
+            }
             Value::Array(a) => {
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+                if key != "length" && array_index(&key).is_none() {
+                    let existing = a.borrow().named_properties.clone();
+                    let properties = if let Some(properties) = existing {
+                        properties
+                    } else {
+                        let Value::Object(properties) = self.new_object(None, other)? else {
+                            unreachable!()
+                        };
+                        a.borrow_mut().named_properties = Some(properties.clone());
+                        properties
+                    };
+                    return self.set(&Value::Object(properties), key, value, other);
+                }
                 if key == "length" {
                     let n = number(&value)?;
                     if !n.is_finite() || n.fract() != 0.0 || !(0.0..=MAX_ITEMS as f64).contains(&n)
@@ -644,16 +838,29 @@ impl Registry {
             o.prototype = None;
             o.constructor = None;
             o.private.clear();
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            { o.symbols = None; }
         }
         for array in arrays {
-            array.borrow_mut().items.clear();
+            let mut array = array.borrow_mut();
+            array.items.clear();
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+            {
+                array.named_properties = None;
+            }
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        self.regexps.clear();
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        self.regexp_plans.clear();
         for table in tables {
             table.borrow_mut().clear_storage();
         }
         for iterator in iterators {
             iterator.borrow_mut().finish();
         }
+        #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+        self.iterator_methods.clear();
         self.shapes.clear();
         self.objects.clear();
         self.arrays.clear();
@@ -664,7 +871,19 @@ impl Registry {
         if !valid_value_operation(op, args.len()) {
             return Err("invalid ordinary value operation or argument count".into());
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        if let Some(result) = self.symbol_operation(op, args, other) { return result; }
         let result = match op {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            208 => {
+                let Value::RecordLayout(layout) = args[0] else {
+                    return Err("packed record creation requires an internal layout".into());
+                };
+                self.new_record(layout.clone(), other)?
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            192 | 195 | 196 => self.regexp_operation(op, args, other, || Ok(()))?,
+            193 | 194 => return Err("RegExp matching requires execution checkpoints".into()),
             0 => self.new_object(
                 match args[0] {
                     Value::Null | Value::Undefined => None,
@@ -896,6 +1115,9 @@ impl Registry {
                 }
                 let mut object = o.borrow_mut();
                 object.properties.dictionary();
+                if !object.is_class() {
+                    object.constructor = p.is_none().then_some(Value::Undefined);
+                }
                 object.prototype = p;
                 args[0].clone()
             }
@@ -953,6 +1175,15 @@ impl Registry {
                         if k == "length" {
                             return Err("cannot delete array length".into());
                         }
+                        #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+                        if array_index(&k).is_none() {
+                            if let Some(properties) = &a.borrow().named_properties {
+                                properties
+                                    .borrow_mut()
+                                    .properties
+                                    .retain(|property| property.key != k);
+                            }
+                        }
                         if let Some(i) = array_index(&k) {
                             if let Some(v) = a.borrow_mut().items.get_mut(i) {
                                 *v = None;
@@ -972,7 +1203,7 @@ impl Registry {
                     Value::Null | Value::Undefined => None,
                     v => {
                         let base = object(v)?;
-                        if base.borrow().constructor.is_none() {
+                        if !base.borrow().is_class() {
                             return Err("class base must be a class".into());
                         }
                         Some(base.clone())
@@ -992,10 +1223,11 @@ impl Registry {
                 .borrow()
                 .constructor
                 .clone()
+                .filter(|value| matches!(value, Value::Callable(_)))
                 .ok_or("value is not a class")?,
-            28 => {
-                Value::Bool(matches!(args[0],Value::Object(o)if o.borrow().constructor.is_some()))
-            }
+            28 => Value::Bool(matches!(args[0],Value::Object(o)if o.borrow().is_class())),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            29 if matches!(args[0], Value::BigInt(_)) => Value::Bool(false),
             29 => Value::Bool(!matches!(
                 args[0],
                 Value::Undefined
@@ -1057,18 +1289,39 @@ impl Registry {
                     Value::Undefined => "undefined",
                     Value::Bool(_) => "boolean",
                     Value::Number(_) | Value::Primitive(_) => "number",
+                    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                    Value::BigInt(_) => "bigint",
+                    #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                    Value::Symbol(_) => "symbol",
                     Value::String(_) => "string",
                     Value::Callable(_) => "function",
-                    Value::Object(o) if o.borrow().constructor.is_some() => "function",
+                    Value::Object(o) if o.borrow().is_class() => "function",
                     _ => "object",
                 }
                 .into(),
             ),
             35 => Value::Number(match args[0] {
                 Value::Primitive(v) => v.float(),
+                #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                Value::BigInt(v) => v.to_number(),
                 value => number(value)?,
             }),
-            36 => Value::String(to_string(args[0], 0)?),
+            36 => {
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                if matches!(args[0],Value::Symbol(_)){return Ok(Value::String(args[0].display()));}
+                Value::String(to_string(args[0],0)?)
+            },
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            37..=44 if args.iter().any(|value| matches!(value, Value::BigInt(_))) => {
+                if op == 40 {
+                    let Value::BigInt(value) = args[0] else {
+                        unreachable!()
+                    };
+                    Value::BigInt(value.not()?)
+                } else {
+                    super::bigint::binary(op, args[0], args[1])?
+                }
+            }
             37..=43 => {
                 let a = uint32(args[0])?;
                 let b = if args.len() > 1 { uint32(args[1])? } else { 0 };
@@ -1096,6 +1349,63 @@ impl Registry {
                 }
             }
             129 => JsonParser::new(string(args[0])?).parse(self, other)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "loose-equality"))]
+            130 => equality::probe(args[0], args[1])?,
+            #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+            131 => equality::builtin(args[0], args[1])?,
+            132 => {
+                let prototype = match args[0] {
+                    Value::Null => None,
+                    value => Some(object(value)?.clone()),
+                };
+                let explicit_null = prototype.is_none();
+                let result = self.new_object(prototype, other)?;
+                object(&result)?.borrow_mut().constructor =
+                    explicit_null.then_some(Value::Undefined);
+                result
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+            133 => Value::Error(Rc::new(super::ErrorValue {
+                name: "TypeError",
+                message: string(args[0])?.to_owned(),
+                errors: None,
+            })),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            134..=138 => super::bigint::operation(op, args)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "numeric-updates"))]
+            139 => {
+                let Value::Number(step) = args[1] else {
+                    return Err("invalid increment step".into());
+                };
+                if !matches!(*step, -1.0 | 0.0 | 1.0) {
+                    return Err("invalid increment step".into());
+                }
+                match args[0] {
+                    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                    Value::BigInt(value) => Value::BigInt(if *step == 0.0 {
+                        value.clone()
+                    } else {
+                        value.add(&super::bigint::BigInt::from_i64(*step as i64))?
+                    }),
+                    Value::Primitive(value) if *step != 0.0 => {
+                        let one = Value::Primitive(super::primitives::convert(
+                            value.kind,
+                            &Value::Number(1.0),
+                        )?);
+                        super::primitives::operation(
+                            value.kind,
+                            if *step > 0.0 { 1 } else { 2 },
+                            args[0],
+                            Some(&one),
+                        )?
+                    }
+                    Value::Primitive(_) => args[0].clone(),
+                    value => {
+                        let old = scalar_number(value)?;
+                        Value::Number(if *step == 0.0 { old } else { old + *step })
+                    }
+                }
+            }
             160..=179 => self.collection_operation(op, args, other)?,
             _ => return Err("unsupported ordinary value operation".into()),
         };
@@ -1111,8 +1421,33 @@ impl Drop for Registry {
     }
 }
 
+#[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+fn implicit_object_to_string(value: &Value) -> Result<Value> {
+    let mut current = object(value)?.clone();
+    for depth in 0..=MAX_PROTOTYPES {
+        let item = current.borrow();
+        if let Some(next) = &item.prototype {
+            if depth == MAX_PROTOTYPES {
+                return Err("prototype chain exceeds 64 levels".into());
+            }
+            let next = next.clone();
+            drop(item);
+            current = next;
+        } else {
+            return Ok(if item.has_implicit_prototype() {
+                Value::String("[object Object]".into())
+            } else {
+                value.clone()
+            });
+        }
+    }
+    unreachable!()
+}
+
 fn get(value: &Value, k: &str) -> Result<Value> {
     match value {
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        Value::RegExp(instance) => regular_expressions::regexp_get(instance, k),
         Value::Error(error) => Ok(match k {
             "name" => Value::String(error.name.into()),
             "message" => Value::String(error.message.clone()),
@@ -1125,12 +1460,19 @@ fn get(value: &Value, k: &str) -> Result<Value> {
             } else if p.accessor {
                 Err("accessor read requires its getter invocation".into())
             } else {
-                Ok(p.value.clone())
+                Ok(p.value.into_owned())
             }
         })?
         .unwrap_or(Ok(Value::Undefined)),
         Value::Array(a) => {
             let a = a.borrow();
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+            if k != "length" && array_index(k).is_none() {
+                return match &a.named_properties {
+                    Some(properties) => get(&Value::Object(properties.clone()), k),
+                    None => Ok(Value::Undefined),
+                };
+            }
             if k == "length" {
                 Ok(Value::Number(a.items.len() as f64))
             } else {
@@ -1161,10 +1503,20 @@ fn get(value: &Value, k: &str) -> Result<Value> {
 fn has(value: &Value, k: &str) -> Result<bool> {
     match value {
         Value::Object(o) => Ok(property(o, k, |_| ())?.is_some()),
-        Value::Array(a) => Ok(k == "length"
-            || array_index(k)
-                .and_then(|i| a.borrow().items.get(i).map(Option::is_some))
-                .unwrap_or(false)),
+        Value::Array(a) => {
+            let a = a.borrow();
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+            if k != "length" && array_index(k).is_none() {
+                return match &a.named_properties {
+                    Some(properties) => has(&Value::Object(properties.clone()), k),
+                    None => Ok(false),
+                };
+            }
+            Ok(k == "length"
+                || array_index(k)
+                    .and_then(|i| a.items.get(i).map(Option::is_some))
+                    .unwrap_or(false))
+        }
         _ => Err("in requires an object or array".into()),
     }
 }
@@ -1205,6 +1557,19 @@ fn keys(value: &Value) -> Result<Vec<String>> {
             .collect(),
         _ => return Err("Object.keys requires an object or array".into()),
     };
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+    if let Value::Array(array) = value {
+        if let Some(properties) = &array.borrow().named_properties {
+            keys.extend(
+                properties
+                    .borrow()
+                    .properties
+                    .iter()
+                    .filter(|property| property.enumerable)
+                    .map(|property| property.key.to_string()),
+            );
+        }
+    }
     keys.sort_by(|a, b| match (array_index(a), array_index(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -1235,6 +1600,8 @@ fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
 }
 fn to_string(value: &Value, depth: usize) -> Result<String> {
     match value {
+        #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+        Value::Symbol(_)=>Err("cannot implicitly convert a Symbol to a string".into()),
         Value::Array(a) => join(a, ",", depth),
         Value::Object(_) => Ok("[object Object]".into()),
         v => Ok(v.display()),
@@ -1620,6 +1987,12 @@ fn json_value(
         return Err("JSON nesting exceeds 32 levels".into());
     }
     match value {
+        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+        Value::BigInt(_) => {
+            return Err("JSON cannot serialize BigInt; convert it to a string explicitly".into())
+        }
+        #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+        Value::Symbol(_) => return Ok(false),
         Value::Undefined | Value::Callable(_) => return Ok(false),
         Value::Null => out.push_str("null"),
         Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
@@ -1648,6 +2021,8 @@ fn json_value(
             let mut first = true;
             for key in keys(value)? {
                 let val = get(value, &key)?;
+                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                if matches!(val,Value::Symbol(_)){continue;}
                 if matches!(val, Value::Undefined | Value::Callable(_)) {
                     continue;
                 }
@@ -1729,14 +2104,7 @@ impl<'a> JsonParser<'a> {
             return self.parse_value(registry, other);
         }
         debug_assert!(registry.json_storage_bound.get().is_none());
-        let previous = registry
-            .json_storage_bound
-            .replace(Some(registry.storage_bytes()));
-        let result = self.parse_value(registry, other);
-        // Restore on every Result, including malformed input and quota errors.
-        // No budget survives into another operation or an async checkpoint.
-        registry.json_storage_bound.set(previous);
-        result
+        registry.with_storage_scope(|registry| self.parse_value(registry, other))
     }
     fn parse_value(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
         let result = self.value(registry, other, 0)?;
@@ -2113,6 +2481,59 @@ mod tests {
         ] {
             assert!(r.operation(129, &[&s(text)], 0).is_err(), "{text}");
         }
+    }
+    #[test]
+    fn packed_records_preserve_aliases_json_descriptors_and_legacy_quotas() {
+        let mut packed = Registry::default();
+        let mut ordinary = Registry::default();
+        ordinary.shapes.disable();
+        let layout = Rc::new(super::super::record_layout::Layout::new(vec![("2".into(),11), ("x".into(),11), ("1".into(),11)]).unwrap());
+        let one = packed.new_record(layout, 0).unwrap();
+        let alias = one.clone();
+        let two = ordinary.new_object(None, 0).unwrap();
+        assert_eq!(packed.storage_bytes(), ordinary.storage_bytes());
+        for (key, value) in [("2", 2.0), ("x", -0.0), ("1", 1.0)] {
+            packed.set(&one, key.into(), n(value), 0).unwrap();
+            ordinary.set(&two, key.into(), n(value), 0).unwrap();
+            assert_eq!(packed.storage_bytes(), ordinary.storage_bytes());
+            assert!(object(&one).unwrap().borrow().properties.is_packed());
+        }
+        assert_eq!(keys(&one).unwrap(), ["1", "2", "x"]);
+        assert_eq!(run(&mut packed, 128, &[one.clone()]), s("{\"1\":1,\"2\":2,\"x\":0}"));
+        let exact = packed.storage_bytes();
+        packed.set(&one, "x".into(), n(5.0), MAX_STRING_STORAGE_BYTES - exact).unwrap();
+        assert!(packed.set(&one, "x".into(), n(6.0), MAX_STRING_STORAGE_BYTES - exact + 1).is_err());
+        assert_eq!(get(&alias, "x").unwrap(), n(5.0));
+        assert!(object(&one).unwrap().borrow().properties.is_packed());
+        let mut descriptor = Property::data("x".into(), n(9.0));
+        descriptor.writable = false;
+        packed.put(object(&one).unwrap(), descriptor, 0).unwrap();
+        assert!(!object(&one).unwrap().borrow().properties.is_packed());
+        assert_eq!(get(&alias, "x").unwrap(), n(9.0));
+        assert!(packed.set(&alias, "x".into(), n(10.0), 0).is_err());
+        run(&mut packed, 25, &[one.clone(), s("2")]);
+        packed.set(&alias, "2".into(), s("new type"), 0).unwrap();
+        assert_eq!(get(&one, "2").unwrap(), s("new type"));
+        assert_eq!(one, alias);
+    }
+    #[test]
+    fn packed_layout_hints_never_coerce_false_assertions_or_hide_partial_fields() {
+        let mut registry = Registry::default();
+        let layout = Rc::new(super::super::record_layout::Layout::new(vec![("a".into(),7), ("b".into(),12)]).unwrap());
+        let value = registry.new_record(layout.clone(), 0).unwrap();
+        assert_eq!(get(&value, "a").unwrap(), Value::Undefined);
+        let wide = Value::Primitive(super::super::primitives::Primitive::new(7,u64::MAX).unwrap());
+        registry.set(&value, "a".into(), wide.clone(), 0).unwrap();
+        assert_eq!(get(&value, "b").unwrap(), Value::Undefined);
+        registry.set(&value, "b".into(), s("not a bool"), 0).unwrap();
+        assert!(!object(&value).unwrap().borrow().properties.is_packed());
+        assert_eq!(get(&value, "a").unwrap(), wide);
+        assert_eq!(get(&value, "b").unwrap(), s("not a bool"));
+        let accessor = registry.new_record(layout, 0).unwrap();
+        registry.set(&accessor, "a".into(), n(3.0), 0).unwrap();
+        assert!(!object(&accessor).unwrap().borrow().properties.is_packed());
+        run(&mut registry, 20, &[accessor.clone(), s("a"), Value::Undefined, Value::Undefined]);
+        assert_eq!(get(&accessor, "a").unwrap(), Value::Undefined);
     }
     #[test]
     fn shaped_records_keep_identity_descriptors_order_and_legacy_quota() {

@@ -1,4 +1,6 @@
 // SilicTS bounded shared layouts for ordinary data records. No license selected.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+use super::record_layout::{Layout, Packed};
 use super::{values::Property, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -21,8 +23,13 @@ pub(crate) struct Shape {
 }
 #[derive(Debug)]
 pub(crate) enum Properties {
-    Shaped { shape: Rc<Shape>, slots: Vec<Value> },
+    Shaped {
+        shape: Rc<Shape>,
+        slots: Vec<Value>,
+    },
     Dictionary(Vec<Property>),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    Packed(Packed),
 }
 impl Default for Properties {
     fn default() -> Self {
@@ -34,10 +41,47 @@ impl From<Vec<Property>> for Properties {
         Self::Dictionary(value)
     }
 }
-#[derive(Clone, Copy)]
+/// Keep the old pointer-sized borrowed descriptor when packed records are
+/// excluded from firmware. The owned scalar alternative exists only with that
+/// feature, and never allocates for a numeric read.
+#[derive(Clone)]
+pub(crate) enum PropertyValue<'a> {
+    Borrowed(&'a Value),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    Owned(Value),
+}
+impl<'a> PropertyValue<'a> {
+    pub fn into_owned(self) -> Value {
+        match self {
+            Self::Borrowed(value) => value.clone(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Owned(value) => value,
+        }
+    }
+}
+impl std::ops::Deref for PropertyValue<'_> {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Owned(value) => value,
+        }
+    }
+}
+impl AsRef<Value> for PropertyValue<'_> {
+    fn as_ref(&self) -> &Value {
+        self
+    }
+}
+#[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+const _: () =
+    assert!(std::mem::size_of::<PropertyValue<'static>>() == std::mem::size_of::<&Value>());
+
+#[derive(Clone)]
 pub(crate) struct PropertyRef<'a> {
     pub key: &'a str,
-    pub value: &'a Value,
+    pub value: PropertyValue<'a>,
     pub getter: &'a Value,
     pub setter: &'a Value,
     pub accessor: bool,
@@ -49,7 +93,7 @@ impl PropertyRef<'_> {
     pub fn to_owned(self) -> Property {
         Property {
             key: self.key.into(),
-            value: self.value.clone(),
+            value: self.value.into_owned(),
             getter: self.getter.clone(),
             setter: self.setter.clone(),
             accessor: self.accessor,
@@ -95,6 +139,25 @@ impl Properties {
         match self {
             Self::Shaped { slots, .. } => slots.len(),
             Self::Dictionary(v) => v.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(v) => v.len(),
+        }
+    }
+    /// Legacy logical accounting remains representation independent. Packed
+    /// scalars have no transitive storage, so do not reconstruct them to count.
+    pub fn storage_bytes(&self) -> usize {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.storage_bytes();
+        }
+        self.iter().map(|property| property.bytes()).sum()
+    }
+    pub fn find(&self, key: &str) -> Option<usize> {
+        match self {
+            Self::Dictionary(properties) => {
+                properties.iter().position(|property| property.key == key)
+            }
+            _ => self.slot(key),
         }
     }
     pub fn iter(&self) -> Iter<'_> {
@@ -107,7 +170,7 @@ impl Properties {
         match self {
             Self::Shaped { shape, slots } => Some(PropertyRef {
                 key: shape.keys.get(index)?,
-                value: slots.get(index)?,
+                value: PropertyValue::Borrowed(slots.get(index)?),
                 getter: &Value::Undefined,
                 setter: &Value::Undefined,
                 accessor: false,
@@ -115,9 +178,25 @@ impl Properties {
                 enumerable: true,
                 configurable: true,
             }),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(v) => {
+                if index >= v.len() {
+                    return None;
+                }
+                Some(PropertyRef {
+                    key: &v.layout.fields()[index].key,
+                    value: PropertyValue::Owned(v.value(index)),
+                    getter: &Value::Undefined,
+                    setter: &Value::Undefined,
+                    accessor: false,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                })
+            }
             Self::Dictionary(v) => v.get(index).map(|p| PropertyRef {
                 key: &p.key,
-                value: &p.value,
+                value: PropertyValue::Borrowed(&p.value),
                 getter: &p.getter,
                 setter: &p.setter,
                 accessor: p.accessor,
@@ -127,36 +206,140 @@ impl Properties {
             }),
         }
     }
-    pub fn value_mut(&mut self, index: usize) -> &mut Value {
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub fn packed(layout: Rc<Layout>) -> Self {
+        Self::Packed(Packed::new(layout))
+    }
+    pub fn is_packed(&self) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if matches!(self, Self::Packed(_)) {
+            return true;
+        }
+        false
+    }
+    /// Preserve compact storage for an actual same-kind value. A type hint is
+    /// never permission to coerce: any different value falls back in place.
+    pub fn set_value(&mut self, index: usize, value: Value) {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(packed) = self {
+            if packed.set(index, &value) {
+                return;
+            }
+            self.dictionary()[index].value = value;
+            return;
+        }
         match self {
-            Self::Shaped { slots, .. } => &mut slots[index],
-            Self::Dictionary(v) => &mut v[index].value,
+            Self::Shaped { slots, .. } => slots[index] = value,
+            Self::Dictionary(properties) => properties[index].value = value,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(_) => unreachable!(),
         }
     }
+    pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.scalar_kind_at(index, kind);
+        }
+        let _ = (index, kind);
+        false
+    }
+    pub fn native_scalar_at(&self, index: usize, kind: u8) -> Option<u64> {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.native_scalar_at(index, kind);
+        }
+        let _ = (index, kind);
+        None
+    }
+    pub fn set_native_scalar_at(&mut self, index: usize, kind: u8, bits: u64) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.set_native_scalar_at(index, kind, bits);
+        }
+        let _ = (index, kind, bits);
+        false
+    }
+    fn cache_identity(&self) -> Option<(u32, usize)> {
+        match self {
+            Self::Shaped { shape, .. } => Some((shape.id, 0)),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(data) => Some((0, Rc::as_ptr(&data.layout) as usize)),
+            _ => None,
+        }
+    }
+    fn slot_matches(&self, slot: usize, key: &str) -> bool {
+        match self {
+            Self::Shaped { shape, slots } => {
+                slot < slots.len() && shape.keys.get(slot).is_some_and(|name| &**name == key)
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(data) => {
+                slot < data.len()
+                    && data
+                        .layout
+                        .fields()
+                        .get(slot)
+                        .is_some_and(|field| &*field.key == key)
+            }
+            _ => false,
+        }
+    }
+    pub fn native_scalar(&self, key: &str, kind: u8) -> Option<u64> {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.native_scalar(key, kind);
+        }
+        let _ = (key, kind);
+        None
+    }
+    pub fn set_native_scalar(&mut self, key: &str, kind: u8, bits: u64) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Packed(data) = self {
+            return data.set_native_scalar(key, kind, bits);
+        }
+        let _ = (key, kind, bits);
+        false
+    }
     pub fn dictionary(&mut self) -> &mut Vec<Property> {
-        if matches!(self, Self::Shaped { .. }) {
-            let old = std::mem::take(self);
-            let Self::Shaped { shape, slots } = old else {
-                unreachable!()
-            };
-            *self = Self::Dictionary(
-                shape
+        if !matches!(self, Self::Dictionary(_)) {
+            let previous = std::mem::take(self);
+            let fields = match previous {
+                Self::Shaped { shape, slots } => shape
                     .keys
                     .iter()
                     .zip(slots)
                     .map(|(key, value)| Property::data(key.to_string(), value))
                     .collect(),
-            );
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                Self::Packed(data) => (0..data.len())
+                    .map(|index| {
+                        Property::data(
+                            data.layout.fields()[index].key.to_string(),
+                            data.value(index),
+                        )
+                    })
+                    .collect(),
+                Self::Dictionary(_) => unreachable!(),
+            };
+            *self = Self::Dictionary(fields);
         }
-        let Self::Dictionary(v) = self else {
-            unreachable!()
-        };
-        v
+        match self {
+            Self::Dictionary(v) => v,
+            _ => unreachable!(),
+        }
     }
     pub fn clear(&mut self) {
         *self = Self::default();
     }
     pub fn push(&mut self, property: Property) {
+        if plain(&property) {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            if let Self::Packed(data) = self {
+                if data.push(&property.key, &property.value) {
+                    return;
+                }
+            }
+        }
         self.dictionary().push(property);
     }
     #[cfg(test)]
@@ -175,6 +358,10 @@ impl Properties {
     pub fn slot(&self, key: &str) -> Option<usize> {
         match self {
             Self::Shaped { shape, .. } => shape.keys.iter().position(|v| &**v == key),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(data) => data.layout.fields()[..data.len()]
+                .iter()
+                .position(|field| &*field.key == key),
             _ => None,
         }
     }
@@ -189,8 +376,8 @@ impl Properties {
         }
     }
     pub fn replace(&mut self, index: usize, property: Property) {
-        if plain(&property) && matches!(self, Self::Shaped { .. }) {
-            *self.value_mut(index) = property.value;
+        if plain(&property) && !matches!(self, Self::Dictionary(_)) {
+            self.set_value(index, property.value);
         } else {
             self.dictionary()[index] = property;
         }
@@ -209,6 +396,8 @@ struct CacheEntry {
     function: u32,
     pc: u32,
     shape: u32,
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    layout: usize,
     slot: u32,
 }
 #[derive(Default)]
@@ -351,16 +540,22 @@ impl Shapes {
         function: u32,
         pc: u32,
     ) -> Option<usize> {
-        let shape = properties.shape_id()?;
+        let (shape, layout) = properties.cache_identity()?;
         let index = ((function.wrapping_mul(31) ^ pc) & 15) as usize;
         if let Some(cache) = &self.cache {
             let entry = cache[index];
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            let layout_matches = entry.layout == layout;
+            #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+            let layout_matches = {
+                let _ = layout;
+                true
+            };
             if entry.function == function
                 && entry.pc == pc
                 && entry.shape == shape
-                && properties
-                    .guarded_slot(shape, entry.slot as usize, key)
-                    .is_some()
+                && layout_matches
+                && properties.slot_matches(entry.slot as usize, key)
             {
                 return Some(entry.slot as usize);
             }
@@ -373,6 +568,8 @@ impl Shapes {
             function,
             pc,
             shape,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            layout,
             slot: slot as u32,
         };
         Some(slot)
@@ -396,6 +593,43 @@ mod tests {
         result
     }
     #[test]
+    fn packed_fields_deopt_only_when_the_actual_operation_requires_it() {
+        let layout = Rc::new(Layout::new(vec![("a".into(), 7), ("b".into(), 11)]).unwrap());
+        let mut fields = Properties::packed(layout.clone());
+        let mut shapes = Shapes::default();
+        shapes.push(
+            &mut fields,
+            Property::data(
+                "a".into(),
+                Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+            ),
+        );
+        shapes.push(&mut fields, field("b", 3.0));
+        assert!(fields.is_packed());
+        assert_eq!(fields.native_scalar("a", 7), Some(u64::MAX));
+        assert!(fields.set_native_scalar("b", 11, (-0.0f64).to_bits()));
+        assert_eq!(fields.native_scalar("b", 11), Some((-0.0f64).to_bits()));
+        assert!(!fields.set_native_scalar("a", 11, 0));
+        fields.set_value(1, Value::String("changed".into()));
+        assert!(!fields.is_packed());
+        assert_eq!(
+            fields.get(0).unwrap().value.as_ref(),
+            &Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap())
+        );
+        assert_eq!(
+            fields.get(1).unwrap().value.as_ref(),
+            &Value::String("changed".into())
+        );
+        fields.set_value(1, Value::Number(4.0));
+        assert!(!fields.is_packed()); // No speculative repacking during mutation.
+
+        let mut incomplete = Properties::packed(layout);
+        incomplete.push(field("b", 1.0)); // Wrong insertion order preserves JS enumeration.
+        assert!(!incomplete.is_packed());
+        assert_eq!(incomplete.iter().map(|p| p.key).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(incomplete.len(), 1);
+    }
+    #[test]
     fn layouts_share_metadata_slots_preserve_dynamic_values_and_cache_guards() {
         let mut shapes = Shapes::default();
         let mut first = record(&mut shapes, 3);
@@ -413,15 +647,15 @@ mod tests {
         );
         assert_eq!(first.shape_id(), second.shape_id());
         assert_eq!(
-            first.get(0).unwrap().value,
-            &Value::String("new kind".into())
+            *first.get(0).unwrap().value,
+            Value::String("new kind".into())
         );
         let mut read_only = field("field0", 6.);
         read_only.writable = false;
         first.replace(0, read_only);
         assert!(first.shape_id().is_none());
         assert_eq!(shapes.cached_slot(&first, "field0", 8, 9), None);
-        assert_eq!(second.get(0).unwrap().value, &Value::Number(0.));
+        assert_eq!(*second.get(0).unwrap().value, Value::Number(0.));
         assert!(!first.get(0).unwrap().writable);
     }
     #[test]
@@ -442,7 +676,7 @@ mod tests {
         shapes.next_id = u32::MAX;
         shapes.push(&mut next, field("never seen before", 7.));
         assert!(next.shape_id().is_none());
-        assert_eq!(next.get(0).unwrap().value, &Value::Number(7.));
+        assert_eq!(*next.get(0).unwrap().value, Value::Number(7.));
         shapes.clear();
         assert!(shapes.cache.is_none());
         assert_eq!(shapes.next_id, 0);

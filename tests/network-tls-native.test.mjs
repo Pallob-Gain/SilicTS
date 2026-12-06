@@ -12,7 +12,7 @@ test('ESP TLS writers retain retry buffers and close cancels or excludes pending
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
+	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
 	const tls = source.slice(source.indexOf('static void tls_operation('), source.indexOf('#ifdef UVM_WITH_WEBSOCKET'));
 	const io = tls.match(/    bool reading=!strcmp\(op,"read"\),writing=!strcmp\(op,"write"\);([\s\S]*?)\n}\n#endif/)?.[0].replace(/\n}\n#endif$/, '');
 	const close = tls.match(/    if\(!strcmp\(op,"close"\)\)\{([\s\S]*?)\n    }\n    if\(!strcmp\(op,"info"\)/)?.[1];

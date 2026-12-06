@@ -62,6 +62,45 @@ test('GUI alone selects the renderer and physical display without networking', (
 	assert.equal(component.requires.includes('esp_wifi'), false);
 });
 
+test('SSR snapshot and event-wakeup storage are omitted from unrelated firmware', () => {
+	const headless = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	const plain = firmwareComponents(headless);
+	assert.equal(plain.sources.includes('uvm_owner.c'), false);
+	assert.equal(plain.cargoFeatures.includes('ssr'), false);
+	assert.equal(plain.cargoFeatures.includes('native-data'), false);
+	const ssr = firmwareComponents(headless, { nativeImports: [{ name: 'silicts.ssr.snapshot', version: 1 }] });
+	assert.deepEqual(ssr.cargoFeatures, ['ssr']);
+	assert.equal(ssr.requires.includes('esp_http_server'), false);
+	assert.equal(ssr.sources.includes('uvm_owner.c'), false);
+	const audio = firmwareComponents({ ...headless, audio: true });
+	assert.equal(audio.sources.includes('uvm_owner.c'), true);
+	assert.equal(audio.cargoFeatures.includes('ssr'), false);
+	assert.equal(audio.cargoFeatures.includes('native-data'), true);
+});
+
+test('loose equality firmware selects only the required numeric or coercion helpers', () => {
+	const headless = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	const plain = firmwareComponents(headless);
+	const objectCreateOnly = firmwareComponents(headless, { valueOperations: [0, 1, 2, 132] });
+	assert.deepEqual(objectCreateOnly.cargoFeatures, []);
+	const scalar = firmwareComponents(headless, { valueOperations: [35, 130] });
+	assert.deepEqual(scalar.cargoFeatures, ['loose-equality']);
+	const coercion = firmwareComponents(headless, { valueOperations: [0, 130, 131, 133] });
+	assert.deepEqual(coercion.cargoFeatures, ['loose-equality', 'loose-coercion']);
+	for (const valueOperations of [[131], [133]]) {
+		assert.deepEqual(firmwareComponents(headless, { valueOperations }).cargoFeatures, ['loose-equality', 'loose-coercion']);
+	}
+	for (const selected of [objectCreateOnly, scalar, coercion]) {
+		assert.deepEqual(selected.sources, plain.sources);
+		assert.deepEqual(selected.requires, plain.requires);
+		assert.deepEqual(selected.defines, plain.defines);
+	}
+	assert.deepEqual(validateFirmwareFeatures(headless, { valueOperations: [130, 131, 133] }), headless);
+	for (const valueOperations of [null, '130', [130, 130], [131, 130], [-1], [1.5], [65536], [NaN]]) {
+		assert.throws(() => firmwareComponents(headless, { valueOperations }), /Invalid firmware value operation selection/);
+	}
+});
+
 test('physical drivers follow the selected display and explicit touch independently', () => {
 	for (const displayDriver of ['st7789', 'ili9341']) {
 		for (const touchDriver of [null, 'ft6336g']) {
@@ -220,4 +259,32 @@ test('touch-only diagnostics select only supported driver sources without global
 		assert.throws(() => firmwareTouchProfileSources(selected, { UVM_TOUCH_PROFILE }), /must be 0 or 1/);
 	for (const driver of [undefined, { native: { profiling: false, sources: ['touch.c'] } }, { native: { profiling: true, sources: [] } }])
 		assert.throws(() => firmwareTouchProfileSources(driver, { UVM_TOUCH_PROFILE: '1' }), /selected touch driver with profiling support/);
+});
+
+
+test('BigInt and RegExp native support follows verified constants and selectors independently', () => {
+	const headless = firmwareFeatures({ application: { display: null, touch: null } });
+	assert.deepEqual(firmwareComponents(headless).cargoFeatures, []);
+	for (const operation of [134, 135, 136, 137, 138]) assert.deepEqual(firmwareComponents(headless, {valueOperations:[operation]}).cargoFeatures, ['bigint']);
+	for (const operation of [192, 193, 194, 195, 196]) assert.deepEqual(firmwareComponents(headless, {valueOperations:[operation]}).cargoFeatures, ['regexp']);
+	assert.deepEqual(firmwareComponents(headless, {languageFeatures:['bigint']}).cargoFeatures, ['bigint']);
+	assert.deepEqual(firmwareComponents(headless, {languageFeatures:['regexp']}).cargoFeatures, ['regexp']);
+	assert.deepEqual(firmwareComponents(headless, {languageFeatures:['bigint','regexp'],valueOperations:[134,192]}).cargoFeatures, ['bigint','regexp']);
+	for (const languageFeatures of [null,'bigint',['unknown'],['bigint','bigint']]) assert.throws(()=>firmwareComponents(headless,{languageFeatures}),/Invalid firmware language feature selection/);
+});
+
+
+test('dynamic numeric updates select scalar conversion without unrelated language engines', () => {
+	const headless = firmwareFeatures({ application: { display: null, touch: null } });
+	const plain = firmwareComponents(headless);
+	const dynamic = firmwareComponents(headless, { valueOperations: [139] });
+	assert.deepEqual(dynamic.cargoFeatures, ['numeric-updates']);
+	assert.deepEqual(dynamic.sources, plain.sources);
+	assert.deepEqual(dynamic.requires, plain.requires);
+	assert.deepEqual(dynamic.defines, plain.defines);
+	assert.deepEqual(firmwareComponents(headless, { languageFeatures: ['bigint'], valueOperations: [139] }).cargoFeatures, ['bigint', 'numeric-updates']);
+	assert.deepEqual(firmwareComponents(headless, { languageFeatures: ['regexp'], valueOperations: [139] }).cargoFeatures, ['regexp', 'numeric-updates']);
+	assert.deepEqual(firmwareComponents(headless, { valueOperations: [130, 139] }).cargoFeatures, ['numeric-updates', 'loose-equality']);
+	assert.deepEqual(firmwareComponents(headless, { valueOperations: [131, 139] }).cargoFeatures, ['numeric-updates', 'loose-equality', 'loose-coercion']);
+	assert.throws(() => firmwareComponents(headless, { languageFeatures: ['numeric-updates'] }), /Invalid firmware language feature selection/);
 });

@@ -231,14 +231,14 @@ export class Server {
 	private serving = false;
 	private active = 0;
 	constructor(private handle: NativeHandle) {}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.httpInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.httpInfo(this.handle); }
 	async close(): Promise<void> {
 		if (!this.closed) { this.closed = true; await native.httpClose(this.handle); }
 	}
 	private async dispatch(handle: NativeHandle, handler: Handler): Promise<void> {
 		let response: Response | null = null;
 		try {
-			const info: Metadata = JSON.parse(await native.httpInfo(handle));
+			const info: Metadata = await native.httpInfo(handle);
 			response = new Response(handle, info.method);
 			const request = new Request(handle, info);
 			await handler(request, response);

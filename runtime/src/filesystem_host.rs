@@ -201,9 +201,8 @@ fn path_key(path: &str) -> String {
 }
 fn check_entry_space(dir: &Dir, path: &str, moving_from: Option<&str>) -> Result<(), String> {
     let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
-    let same_parent = moving_from.is_some_and(|source| {
-        source.rsplit_once('/').map_or(".", |(parent, _)| parent) == parent
-    });
+    let same_parent = moving_from
+        .is_some_and(|source| source.rsplit_once('/').map_or(".", |(parent, _)| parent) == parent);
     let mut count = 0;
     for entry in dir.read_dir(parent).map_err(io_error)? {
         entry.map_err(io_error)?;
@@ -410,7 +409,11 @@ fn run_worker(
             continue;
         }
         let mut outcome = match disk.execute(
-            job.request.operation,
+            match (job.request.operation, job.request.version) {
+                ("silicts.fs.stat", 2) => "silicts.fs.stat.typed",
+                ("silicts.fs.readdir", 2) => "silicts.fs.readdir.typed",
+                (name, _) => name,
+            },
             &job.request.arguments,
             &job.cancelled,
         ) {
@@ -430,7 +433,13 @@ fn run_worker(
                 }
                 Err(failure) => {
                     disk.discard(&failure.outcome);
-                    break;
+                    if failure.kind == SendErrorKind::TooLarge {
+                        outcome = Outcome::Trap(
+                            "Filesystem metadata completion exceeds its bound".into(),
+                        );
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -643,8 +652,13 @@ impl Disk {
                 dir.rename(from, dir, to).map_err(io_error)?;
                 Ok(OwnedValue::Null)
             }
-            "silicts.fs.stat" | "silicts.fs.readdir" | "silicts.fs.mkdir" | "silicts.fs.unlink"
-            | "silicts.fs.rmdir" => self.path_operation(operation, args),
+            "silicts.fs.stat"
+            | "silicts.fs.readdir"
+            | "silicts.fs.mkdir"
+            | "silicts.fs.unlink"
+            | "silicts.fs.rmdir"
+            | "silicts.fs.stat.typed"
+            | "silicts.fs.readdir.typed" => self.path_operation(operation, args),
             _ => Err(error("ENOSYS", "Unknown filesystem operation")),
         }
     }
@@ -809,6 +823,9 @@ impl Disk {
         result
     }
     fn path_operation(&self, operation: &str, args: &[OwnedValue]) -> Result<OwnedValue, String> {
+        let typed = operation.ends_with(".typed");
+        let operation = operation.strip_suffix(".typed").unwrap_or(operation);
+        use crate::native_async::OwnedData;
         let (drive, path) = path(text(args, 0)?)?;
         self.validate(drive, path, operation == "silicts.fs.mkdir")?;
         let dir = self.mounted(drive)?;
@@ -825,6 +842,21 @@ impl Disk {
                     .ok()
                     .and_then(|time| time.into_std().duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |duration| duration.as_millis());
+                if typed {
+                    return Ok(OwnedValue::Data(OwnedData::Object(vec![
+                        (
+                            "size".into(),
+                            OwnedData::Number(if metadata.is_file() {
+                                metadata.len() as f64
+                            } else {
+                                0.0
+                            }),
+                        ),
+                        ("mtimeMs".into(), OwnedData::Number(modified as f64)),
+                        ("isFile".into(), OwnedData::Boolean(metadata.is_file())),
+                        ("isDirectory".into(), OwnedData::Boolean(metadata.is_dir())),
+                    ])));
+                }
                 Ok(OwnedValue::String(format!(
                     "{{\"size\":{},\"mtimeMs\":{},\"isFile\":{},\"isDirectory\":{}}}",
                     if metadata.is_file() {
@@ -860,6 +892,11 @@ impl Disk {
                     names.push(name);
                 }
                 names.sort();
+                if typed {
+                    return Ok(OwnedValue::Data(OwnedData::Array(
+                        names.into_iter().map(OwnedData::String).collect(),
+                    )));
+                }
                 let mut output = String::from("[");
                 for (index, name) in names.iter().enumerate() {
                     if index != 0 {

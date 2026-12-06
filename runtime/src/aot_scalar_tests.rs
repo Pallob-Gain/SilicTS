@@ -58,6 +58,7 @@ fn with_function_machine(
         base_depth: 0,
         compiled,
         completion: None,
+        generator: None,
     };
     test(&mut machine);
 }
@@ -462,6 +463,8 @@ fn scalar_table(invoke: ScalarFunction, result: u32) -> CompiledProgram {
                 parameters: &[7],
                 result,
                 instructions: 1,
+                return_pc: 0,
+                depth: 1,
                 invoke,
             })],
         )
@@ -503,11 +506,7 @@ fn scalar_adapters_keep_cancellation_depth_and_canonical_result_checks() {
     let wide = Value::Primitive(primitives::Primitive::new(7, 1).unwrap());
     with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
         machine.base_depth = 31;
-        let error = machine
-            .try_scalar_call(0, &[wide.clone()])
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(error, ExecutionError::Trap(message) if message.contains("32 frames")));
+        assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
         assert_eq!(machine.metrics.instructions, 0);
         machine.base_depth = 0;
         machine.native.system.control.cancel();
@@ -1054,5 +1053,58 @@ fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
         assert!(machine.retained_storage.is_none());
         assert!(matches!(&promise.borrow().state,
             async_state::Settlement::Fulfilled(Value::String(text)) if text == "settled"));
+    });
+}
+
+
+#[test]
+fn language_constants_preserve_identity_and_never_pass_native_scalar_guards() {
+    let mut package = crate::tests::fixture();
+    let large = crate::bigint::BigInt::parse("18446744073709551616").unwrap();
+    package.constants.push(Value::BigInt(large.clone()));
+    let original = package.aot_ir();
+    assert_eq!(original.constants.last(), Some(&Constant::BigInt("18446744073709551616".into())));
+    *package.constants.last_mut().unwrap() = Value::BigInt(large.add(&crate::bigint::BigInt::from_i64(1)).unwrap());
+    assert_ne!(original.fingerprint, package.aot_ir().fingerprint);
+    let mut bytes = b"RXP1".to_vec();
+    bytes.extend_from_slice(&[0,0,0,0,1,0,0,0,4,0]); bytes.extend_from_slice(b"(?:)"); bytes.extend_from_slice(&[0;8]);
+    let program = Rc::new(crate::regexp::Program::decode(&bytes).unwrap());
+    package.constants.push(Value::RegExpProgram(program.clone()));
+    let original = package.aot_ir();
+    assert_eq!(original.constants.last(), Some(&Constant::RegExp(bytes.clone())));
+    bytes[4] = 1;
+    *package.constants.last_mut().unwrap() = Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+    assert_ne!(original.fingerprint, package.aot_ir().fingerprint);
+    for value in [Value::BigInt(large),Value::RegExpProgram(program)] {
+        with_machine(vec![Some(value)],0,|machine|unsafe {
+            let context = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut number = 17.0;
+            assert_eq!(uvm_aot_try_get_number(context,0,&mut number),0);
+            assert_eq!(number,17.0);
+            let mut bits = 17;
+            assert_eq!(uvm_aot_try_get_primitive(context,0,7,&mut bits),0);
+            assert_eq!(bits,17);
+            assert!(machine.error.is_none());
+        });
+    }
+}
+
+#[test]
+fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_depth_fault() {
+    let mut compiled = scalar_table(echo_scalar, 7);
+    let kernel = compiled.scalar_kernels[0].as_mut().unwrap();
+    kernel.instructions = 7;
+    kernel.return_pc = 2;
+    kernel.depth = 3;
+    let wide = Value::Primitive(primitives::Primitive::new(7,u64::MAX).unwrap());
+    with_compiled_machine(vec![None],0,Some(&compiled),|machine| {
+        machine.base_depth = 29;
+        assert!(machine.try_scalar_call(0,&[wide.clone()]).is_none());
+        assert_eq!(machine.metrics.instructions,0);
+        assert_eq!(machine.registers,vec![None]);
+        machine.base_depth = 28;
+        assert_eq!(machine.try_scalar_call(0,&[wide.clone()]).unwrap().unwrap(),wide);
+        assert_eq!(machine.metrics.instructions,7);
+        assert_eq!(machine.failure_pc,2);
     });
 }

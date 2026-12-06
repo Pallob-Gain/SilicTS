@@ -295,7 +295,7 @@ test('uncaught helper exceptions and fatal buffer traps retain callback phase an
 	assert.equal(serial.replies[2].serial[0].rxPending, 0);
 });
 
-test('32 arguments, library parameter forms and nested declarations work while generators remain explicit errors', () => {
+test('32 arguments, library parameter forms, nested declarations and synchronous generators work', () => {
 	const parameters = count => Array.from({ length: count }, (_, index) => `p${index}:number`).join(',');
 	const arguments_ = count => Array.from({ length: count }, (_, index) => index).join(',');
 	const result = execute(compile(`function edges(${parameters(32)}):number{return p0+p31;}console.log(edges(${arguments_(32)}));`));
@@ -310,8 +310,9 @@ test('32 arguments, library parameter forms and nested declarations work while g
 		`function f(value:number):number{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
 		`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`,
 	]) healthy(execute(compile(source)));
-	for(const source of [`function* f(){yield 1;}f();`])
-		assert.throws(()=>compile(source),/function|parameter|argument|closure|supported|static|scalar|configuration|capture/i);
+	const generated=execute(compile(`function* f(){yield 1;}console.log(f().next().value);`));
+	healthy(generated);assert.deepEqual(generated.replies[0].logs,['1']);
+	assert.throws(()=>compile(`async function* f(){yield 1;}f();`),/Async generators are not implemented/i);
 });
 
 test('module initialization executes once while GPIO capabilities cannot be forged or constructed in helpers', () => {

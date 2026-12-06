@@ -495,6 +495,8 @@ mod tests {
                 arity: 0,
                 captures: 0,
                 is_async: false,
+
+                is_generator: false,
                 receives_this: false,
                 rest_index: None,
                 modern_values: true,

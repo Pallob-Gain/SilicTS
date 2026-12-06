@@ -134,5 +134,7 @@ Local evidence is retained under ignored `out/`: `native-opt-baseline.log`,
 directories, build logs and upload logs. Generated firmware and toolchains are
 not committed. The November arithmetic measurements used
 [AOT ABI v3](spec/aot-abi-v3.md). The current
-[AOT ABI v6](spec/aot-abi-v6.md) retains numeric and strict-budget guarantees and
-adds guarded record-slot calls; native objects must match the runtime ABI.
+[AOT ABI v7](spec/aot-abi-v7.md) retains numeric and strict-budget guarantees and
+adds guarded scalar field and checked packed-read results to the record-slot
+calls introduced in v6; native objects must match the runtime ABI. See the
+[native pipeline measurements](native-pipeline-optimization.md) for this revision.

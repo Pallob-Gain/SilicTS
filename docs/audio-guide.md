@@ -79,6 +79,8 @@ ESP32-S3 runs the optimized native decoder on its CPU. It has no dedicated MP3/A
 
 ### Decoder ownership and controls
 
+`info()` uses a version 2 typed native reply. The ESP32 decoder copies a fixed 180-byte scalar status record under its lock; the runtime validates it and creates the ordinary `DecoderInfo` object on the owner thread. Desktop providers return the equivalent owned record directly. This removes internal JSON formatting and parsing from status polling. Older packages retain the version 1 JSON reply; no package-format or external audio format changes are required. See [typed native replies](native-async-guide.md#typed-metadata-replies) and the [offline decoder/status benchmark](../tests/fixtures/audio-metadata-benchmark/README.md).
+
 | Operation | Behavior |
 | --- | --- |
 | `open({ volume?: number })` | Acquire the exclusive board audio capability; default volume 25%. PCM and compressed playback cannot own it simultaneously. Open reserves the decoder/ring; the physical speaker is configured after the first decoded frame identifies its sample rate. |

@@ -43,7 +43,10 @@ impl Audio {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if request.version != 1 || self.pending.len() >= 8 {
+        if !((request.version == 1)
+            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
+            || self.pending.len() >= 8
+        {
             return Err(StartError::Rejected(
                 "EBUSY: audio request capacity reached".into(),
             ));
@@ -52,8 +55,12 @@ impl Audio {
             StartError::Rejected(message) => StartError::Rejected(format!("EINVAL: {message}")),
             error => error,
         })?;
-        let operation = CString::new(request.operation)
-            .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
+        let operation = CString::new(if request.version == 2 {
+            "silicts.audio.encoded.info.typed"
+        } else {
+            request.operation
+        })
+        .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
             .checked_add(1)
@@ -169,6 +176,7 @@ impl Audio {
                     }
                     Outcome::Resolved(OwnedValue::Handle(handle))
                 }
+                6 => Outcome::Resolved(OwnedValue::Data(decode_status(data)?.metadata())),
                 5 => Outcome::Rejected(if data.is_empty() {
                     "ENOMEM: audio completion allocation failed".into()
                 } else {
@@ -193,4 +201,50 @@ impl Audio {
         }
         complete
     }
+}
+
+// uvm_audio_status is an owned fixed scalar snapshot; no pointer is transported.
+fn decode_status(bytes: &[u8]) -> Result<uvm_runtime::audio::DecoderInfo, String> {
+    if bytes.len() != 180 {
+        return Err("Invalid typed audio status length".into());
+    }
+    let word =
+        |index: usize| u32::from_ne_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+    if word(0) != 1
+        || word(1) > 4
+        || word(3) > 2
+        || word(4) > 65536
+        || (word(2) != 0 && !(8000..=48000).contains(&word(2)))
+    {
+        return Err("Invalid typed audio status header".into());
+    }
+    let mut levels = [0u32; 8];
+    for (index, value) in levels.iter_mut().enumerate() {
+        *value = word(7 + index);
+        if *value > 100 {
+            return Err("Invalid audio amplitude level".into());
+        }
+    }
+    let error = &bytes[84..];
+    let length = error
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or("Invalid audio status error terminator")?;
+    let error = std::str::from_utf8(&error[..length])
+        .map_err(|_| "Invalid audio status UTF-8")?
+        .to_owned();
+    let counter = |index: usize| u64::from(word(index)) | (u64::from(word(index + 1)) << 32);
+    Ok(uvm_runtime::audio::DecoderInfo {
+        state: ["buffering", "playing", "paused", "ended", "error"][word(1) as usize],
+        sample_rate: word(2),
+        channels: word(3),
+        buffered_bytes: word(4),
+        underruns: word(5),
+        stack_free: word(6),
+        levels,
+        encoded_bytes: counter(15),
+        decoded_frames: counter(17),
+        played_frames: counter(19),
+        error,
+    })
 }

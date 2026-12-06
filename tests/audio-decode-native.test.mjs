@@ -22,6 +22,8 @@ test('compressed audio native framing, fragmented feed, downmix, pause, EOF and 
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_audio_decode.c"
+_Static_assert(sizeof(uvm_audio_status)==180,"fixed status descriptor size");
+_Static_assert(offsetof(uvm_audio_status,error)==84,"fixed error offset");
 struct mock_task { HANDLE thread,event;void (*fn)(void *);void *arg; };
 static _Thread_local struct mock_task *self;
 static LONG created,opens,closes,writes,worker_delays;
@@ -139,6 +141,7 @@ test('compressed producer backpressure preserves byte order while info, pause an
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_audio.c"
+void uvm_owner_notify(void) {}
 struct uvm_audio_decoder{bool paused;};
 static int64_t now;static unsigned room,consumed,finished,closed;static uint8_t result[64];
 int64_t esp_timer_get_time(void){return now;}
@@ -153,6 +156,7 @@ esp_err_t uvm_audio_decode_write(uvm_audio_decoder*s,const uint8_t*bytes,size_t 
  assert(s&&!timeout&&!cancel(context));*actual=n<room?n:room;memcpy(result+consumed,bytes,*actual);consumed+=*actual;room-=*actual;return *actual?ESP_OK:ESP_ERR_TIMEOUT;
 }
 esp_err_t uvm_audio_decode_finish(uvm_audio_decoder*s,uint32_t timeout,uvm_audio_cancel_fn cancel,void*context){assert(s&&!timeout&&!cancel(context));finished++;return ESP_ERR_TIMEOUT;}
+esp_err_t uvm_audio_decode_snapshot(uvm_audio_decoder*s,uvm_audio_status*out){assert(s);*out=(uvm_audio_status){.abi=1,.state=0,.buffered_bytes=4};return ESP_OK;}
 esp_err_t uvm_audio_decode_info(uvm_audio_decoder*s,char*out,size_t n){assert(s&&n>=512);memcpy(out,"{}",3);return ESP_OK;}
 esp_err_t uvm_audio_decode_pause(uvm_audio_decoder*s,bool pause,uvm_audio_cancel_fn cancel,void*context){assert(s&&!cancel(context));s->paused=pause;return ESP_OK;}
 esp_err_t uvm_audio_decode_volume(uvm_audio_decoder*s,unsigned volume,uvm_audio_cancel_fn cancel,void*context){assert(s&&volume<=100&&!cancel(context));return ESP_OK;}
@@ -163,6 +167,7 @@ static int take(uint64_t expected,double*value){uint8_t b[4096];uint32_t n;uint6
 static void step(void){now+=2000;worker_step();}
 int main(void){
  double value;uvm_native_argument a[3]={num(25)};assert(!uvm_audio_submit(1,(uint8_t*)"silicts.audio.mp3.open",a,1));step();assert(take(1,&value)==4);uvm_audio_acknowledge(1);step();
+ a[0]=cap();assert(!uvm_audio_submit(9,(uint8_t*)"silicts.audio.encoded.info.typed",a,1));step();assert(take(9,&value)==6);uvm_audio_acknowledge(9);step();
  a[0]=cap();a[1]=bytes("ABCD");a[2]=num(1000);room=2;assert(!uvm_audio_submit(2,(uint8_t*)"silicts.audio.encoded.write",a,3));step();assert(consumed==2&&!uvm_audio_completion_size());
  a[1]=bytes("EFGH");assert(!uvm_audio_submit(3,(uint8_t*)"silicts.audio.encoded.write",a,3));
  a[1]=num(1000);assert(!uvm_audio_submit(4,(uint8_t*)"silicts.audio.encoded.finish",a,2));

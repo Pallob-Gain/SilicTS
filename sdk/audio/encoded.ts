@@ -64,7 +64,7 @@ function constructor(): (handle: NativeAudioHandle, simulated: boolean) => Encod
 			finally { this.finishing = false; }
 		}
 		async pause(paused: boolean): Promise<void> { this.active(); await native.encodedPause(this.handle, paused); }
-		async info(): Promise<DecoderInfo> { this.active(); return JSON.parse(await native.encodedInfo(this.handle)); }
+		async info(): Promise<DecoderInfo> { this.active(); return await native.encodedInfo(this.handle); }
 		async setVolume(percent: number): Promise<void> {
 			this.active(); checkedVolume({ volume: percent }); await native.audioVolume(this.handle, percent);
 		}

@@ -123,23 +123,21 @@ npm run upload:music   # COM46
 
 ### Simulator behavior
 
-The simulator draws the real native Canvas UI and reads real packaged files,
-private filesystem files and HTTP streams. Audio uses a silent model:
+The simulator draws the native Canvas UI and reads packaged files, private
+filesystem files and real HTTP streams. Its default GTK `system` audio mode
+plays PCM through the selected OS output and decodes MP3/AAC-LC ADTS on the host.
+Decoder frame counts and levels come from that playback pipeline. Devices can be
+listed or selected using the [audio simulator options](../../docs/audio-guide.md#desktop-system-audio).
 
-- PCM writes are discarded and microphone reads return silence. This example
-  adds simulator-only PCM pacing so the progress and source-based animation
-  can be previewed without host sound.
-- MP3/AAC bytes are accepted without decoding, format validation or playback
-  pacing. Finite files can finish at source-read speed. Decoder levels, sample
-  rate, frame counts, buffering and diagnostic counters remain zero.
-- Live radio can keep reading through the PC's connection until EOF, an error,
-  stop/close or the HTTP body limit. The UI may say `Playing` while remaining at
-  `0:00` with stationary bars because there is no decoded audio clock or level
-  data. This does not by itself mean the HTTP connection failed.
+`--audio silent` and headless execution keep the deterministic test model:
+PCM is discarded, capture returns silence, and MP3/AAC input is an unpaced byte
+sink. The example adds preview pacing only when audio reports `simulated: true`.
+In that mode live radio can read successfully while the UI stays at `0:00` with
+stationary bars; it has no decoded playback clock or levels.
 
-Use the device for audible output, decoder validation and timing measurements.
-Zero simulated underruns do not establish smooth playback. See the
-[simulator support matrix](../../docs/feature-status.md#simulator-support-for-media-and-networking).
+Use the device to measure MCU decoder throughput, I2S timing, memory and
+underruns. Host sound and zero silent-model underruns do not establish smooth
+hardware playback. See the [simulator support matrix](../../docs/feature-status.md#simulator-support-for-media-and-networking).
 
 ### Direct internet radio
 

@@ -8,16 +8,27 @@ use std::rc::Rc;
 
 pub mod aot;
 mod async_state;
+#[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+mod bigint;
+#[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+mod regexp;
 mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
 pub mod canvas;
-pub mod video;
 mod collections;
 pub mod host_view;
+mod object_shapes;
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+mod record_layout;
+#[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+mod regexp_strings;
+#[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+mod generator_state;
+
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
-mod object_shapes;
+pub mod video;
 mod widgets;
 pub use values::valid_value_operation;
 pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
@@ -37,11 +48,11 @@ pub use gc::{CollectionStats, MemoryStatistics};
 mod board_policy;
 mod gpio;
 mod hardware;
+#[cfg(not(target_os = "espidf"))]
+pub mod host_services;
 mod io;
 pub mod native;
 pub mod native_async;
-#[cfg(not(target_os = "espidf"))]
-pub mod host_services;
 pub mod network;
 mod peripherals;
 mod primitives;
@@ -98,6 +109,20 @@ enum Value {
     Null,
     Number(f64),
     Primitive(primitives::Primitive),
+    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+    BigInt(bigint::BigInt),
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+    RegExpProgram(Rc<regexp::Program>),
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+    RegExp(Rc<std::cell::RefCell<regexp::Instance>>),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    RecordLayout(Rc<record_layout::Layout>),
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    Symbol(u8),
+    #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+    RegExpReplacePlan(Rc<std::cell::RefCell<regexp_strings::ReplacePlan>>),
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    Generator(Rc<std::cell::RefCell<generator_state::Generator>>),
     Bool(bool),
     String(String),
     Error(Rc<ErrorValue>),
@@ -125,9 +150,23 @@ enum Value {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            (Self::BigInt(a), Self::BigInt(b)) => a == b,
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            (Self::RegExp(a), Self::RegExp(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            (Self::RegExpProgram(a), Self::RegExpProgram(b)) => Rc::ptr_eq(a, b),
             (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
                 primitives::compare(self, other) == Some(std::cmp::Ordering::Equal)
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            (Self::RecordLayout(a), Self::RecordLayout(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            (Self::Symbol(a), Self::Symbol(b)) => a == b,
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            (Self::Generator(a), Self::Generator(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+            (Self::RegExpReplacePlan(a), Self::RegExpReplacePlan(b)) => Rc::ptr_eq(a, b),
             (Self::Null, Self::Null) => true,
             (Self::Undefined, Self::Undefined) => true,
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
@@ -161,7 +200,16 @@ impl PartialEq for Value {
 impl Value {
     fn string_bytes(&self) -> usize {
         match self {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::RecordLayout(_) => 0,
             Self::String(value) => value.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            Self::BigInt(value) => value.storage_bytes(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Self::RegExpProgram(value) => value.storage_bytes(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            // Mutable RegExp payloads are charged by the owning values registry.
+            Self::RegExp(_) => 0,
             Self::Error(value) => value.message.len(),
             // Conservatively charge each live alias against the existing
             // aggregate value-storage budget, despite sharing immutable bytes.
@@ -195,6 +243,20 @@ impl Value {
     fn display(&self) -> String {
         match self {
             Self::Primitive(value) => value.display(),
+            #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+            Self::BigInt(value) => value.display(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Self::RegExpProgram(_) => "<compiled RegExp>".into(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Self::RegExp(value) => value.borrow().display(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::RecordLayout(_) => "<record layout>".into(),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            Self::Symbol(id) => if *id == 1 { "Symbol(Symbol.iterator)" } else { "Symbol(Symbol.asyncIterator)" }.into(),
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+            Self::RegExpReplacePlan(_) => "<RegExp replacement>".into(),
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Self::Generator(_) => "[object Generator]".into(),
             Self::Undefined => "undefined".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
@@ -293,6 +355,7 @@ struct Function {
     arity: usize,
     captures: usize,
     is_async: bool,
+    is_generator: bool,
     receives_this: bool,
     rest_index: Option<usize>,
     modern_values: bool,
@@ -585,6 +648,43 @@ impl Package {
         } else {
             output.push_str("null");
         }
+        // Build-time native dependency selection consumes verified selectors;
+        // it never executes startup to discover which helpers may be needed.
+        output.push_str(",\"valueOperations\":[");
+        let operations: std::collections::BTreeSet<_> = self
+            .functions
+            .iter()
+            .flat_map(|function| function.code.iter())
+            .filter(|instruction| instruction.opcode == 55)
+            .map(|instruction| instruction.b)
+            .collect();
+        for (index, operation) in operations.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            let _ = write!(output, "{operation}");
+        }
+        output.push(']');
+        output.push_str(",\"languageFeatures\":[");
+        let mut language_features: Vec<&str> = Vec::new();
+        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+        if self.constants.iter().any(|value| matches!(value, Value::BigInt(_))) {
+            language_features.push("bigint");
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        if self.constants.iter().any(|value| matches!(value, Value::RegExpProgram(_))) {
+            language_features.push("regexp");
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.constants.iter().any(|value| matches!(value, Value::RecordLayout(_))) { language_features.push("packed-records"); }
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        if self.constants.iter().any(|value| matches!(value, Value::Symbol(_))) || self.functions.iter().any(|function| function.code.iter().any(|instruction| instruction.opcode == 55 && (220..=224).contains(&instruction.b))) { language_features.push("iterator-protocols"); }
+        if self.functions.iter().any(|function| function.is_generator || function.code.iter().any(|instruction| (61..=64).contains(&instruction.opcode))) { language_features.push("generators"); }
+        for (index, feature) in language_features.iter().enumerate() {
+            if index != 0 { output.push(','); }
+            json_string(&mut output, feature);
+        }
+        output.push(']');
         // Include every retained widget, including initially hidden tabs. Build
         // tooling must select native controls without executing startup or bindings.
         output.push_str(",\"widgets\":[");
@@ -914,6 +1014,9 @@ impl Package {
             b"UVMT" => 29,
             b"UVMU" => 30,
             b"UVMV" => 31,
+            b"UVMW" => 32,
+            b"UVMX" => 33,
+            b"UVMY" => 34,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -954,6 +1057,8 @@ impl Package {
             return Err("constant pool is empty".into());
         }
         let mut constants = Vec::new();
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        let mut record_layout_bytes = 0usize;
         let mut decoded_strings = 0;
         for _ in 0..constant_count {
             let value = match reader.u8()? {
@@ -980,6 +1085,44 @@ impl Package {
                     bits.copy_from_slice(&reader.bytes(8)?);
                     let primitive = primitives::Primitive::new(kind, u64::from_le_bytes(bits))?;
                     Value::Primitive(primitive)
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                6 if version >= 33 => {
+                    let sign = reader.u8()? as u8;
+                    let length = reader.u16()?;
+                    if length > 512 { return Err("BigInt constant exceeds 4096 bits".into()); }
+                    Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.bytes(length)?)?)
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+                7 if version >= 33 => {
+                    let length = reader.u32()?;
+                    if length > 65536 { return Err("RegExp program exceeds 65536 bytes".into()); }
+                    Value::RegExpProgram(Rc::new(regexp::Program::decode(&reader.bytes(length)?)?))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                8 if version >= 34 => {
+                    let count = reader.u8()? as usize;
+                    if !(1..=64).contains(&count) { return Err("invalid packed record field count".into()); }
+                    let mut fields = Vec::with_capacity(count);
+                    let mut total = 0usize;
+                    for _ in 0..count {
+                        let kind = reader.u8()? as u8;
+                        let len = reader.u16()?;
+                        total = total.checked_add(len).ok_or("record key length overflow")?;
+                        if total > 4096 { return Err("record keys exceed 4096 bytes".into()); }
+                        let key = String::from_utf8(reader.bytes(len)?.to_vec()).map_err(|_| "invalid record key UTF-8")?;
+                        fields.push((key, kind));
+                    }
+                    let layout = record_layout::Layout::new(fields)?;
+                    record_layout_bytes = record_layout_bytes.checked_add(32 + count * 40 + total).ok_or("record layout metadata overflow")?;
+                    if record_layout_bytes > 65536 { return Err("record layouts exceed 64 KiB".into()); }
+                    Value::RecordLayout(Rc::new(layout))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                9 if version >= 34 => {
+                    let id = reader.u8()? as u8;
+                    if !(1..=2).contains(&id) { return Err("invalid well-known Symbol".into()); }
+                    Value::Symbol(id)
                 }
                 _ => return Err("unknown constant tag".into()),
             };
@@ -1042,6 +1185,7 @@ impl Package {
                 arity: 0,
                 captures: 0,
                 is_async: false,
+                is_generator: false,
                 receives_this: false,
                 rest_index: None,
                 modern_values: version >= 13,
@@ -1396,10 +1540,12 @@ impl Package {
             for function in &mut functions {
                 function.captures = reader.u8()? as usize;
                 let flags = reader.u8()?;
-                if flags > 1 {
+                if flags > (if version >= 34 { 2 } else { 1 }) {
                     return Err("invalid async function flags".into());
                 }
                 function.is_async = flags == 1;
+                function.is_generator = flags == 2;
+                if function.is_generator && !cfg!(any(not(target_os = "espidf"), feature = "generators")) { return Err("generator support is not linked".into()); }
             }
         }
         if version >= 12 {
@@ -1517,7 +1663,9 @@ impl Package {
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
-                native::Import::ResourceInfo | native::Import::ResourceRead | native::Import::ResourceReadOwned
+                native::Import::ResourceInfo
+                    | native::Import::ResourceRead
+                    | native::Import::ResourceReadOwned
             )
         }) {
             return Err("raw resource imports require UVM15".into());
@@ -1598,7 +1746,13 @@ impl Package {
         {
             return Err("Canvas context imports require UVM30".into());
         }
-        if version < 31 && native_imports.iter().any(|import|import.name().starts_with("silicts.video.")) { return Err("Video imports require UVM31".into()); }
+        if version < 31
+            && native_imports
+                .iter()
+                .any(|import| import.name().starts_with("silicts.video."))
+        {
+            return Err("Video imports require UVM31".into());
+        }
         if version >= 20 {
             let description = hardware
                 .as_mut()
@@ -1731,7 +1885,7 @@ impl Package {
             }
         }
         for binding in &bindings {
-            if functions[binding.function].is_async {
+            if functions[binding.function].is_async || functions[binding.function].is_generator {
                 return Err("reactive bindings cannot be async".into());
             }
         }
@@ -1739,7 +1893,7 @@ impl Package {
             for function in &functions {
                 for instruction in &function.code {
                     match instruction.opcode {
-                        33 if functions[instruction.b].is_async
+                        33 if functions[instruction.b].is_async || functions[instruction.b].is_generator
                             || functions[instruction.b].captures != 0 =>
                         {
                             return Err(
@@ -1753,6 +1907,9 @@ impl Package {
                             return Err(
                                 "ASYNC_CALL requires an async function without captures".into()
                             )
+                        }
+                        61 if !functions[instruction.b].is_generator || functions[instruction.b].captures != 0 => {
+                            return Err("GENERATOR_CALL requires an uncaptured generator".into());
                         }
                         36 if arguments(instruction.c, function.registers).unwrap().len()
                             != functions[instruction.b].captures =>
@@ -1794,7 +1951,7 @@ fn verify_binding(function: &Function) -> Result<()> {
     if function.code.iter().any(|instruction| {
         matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
             || (instruction.opcode == 55
-                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
+                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
     }) {
         return Err("binding functions cannot STORE_STATE or use native instructions".into());
     }
@@ -1808,7 +1965,7 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
     for instruction in &function.code {
         if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
             || (instruction.opcode == 55
-                && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
+                && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
         {
             return Err("Chart binding contains an impure operation".into());
         }
@@ -1841,7 +1998,7 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
             _ => {
                 if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
                     || (instruction.opcode == 55
-                        && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 175..=177))
+                        && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
                 {
                     return Err("Chart binding contains an impure operation".into());
                 }
@@ -1989,7 +2146,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=60 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 => {
             Some(instruction.a)
         }
         _ => None,
@@ -2006,7 +2163,7 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
         39 => [Some(instruction.a), Some(instruction.b)],
         46 => [Some(instruction.b), Some(instruction.c & 65535)],
         56 => [Some(instruction.b), Some(instruction.c)],
-        57 | 58 => [Some(instruction.b), None],
+        57 | 58 | 63 => [Some(instruction.b), None],
         47 => [Some(instruction.a), None],
         60 => [
             Some(instruction.b),
@@ -2027,7 +2184,7 @@ fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
             None,
         ],
-        33 | 40 | 42 | 43 | 56..=58 => [
+        33 | 40 | 42 | 43 | 56..=58 | 61 | 64 => [
             Some(pc + 1),
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
         ],
@@ -2188,12 +2345,16 @@ fn verify_function_full(
             54 => {
                 version >= 11
                     && (b < 31 || version >= 25)
+                    && (b < 34 || version >= 34)
                     && a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|v| valid_buffer_operation(b, v.len()))
             }
             55 => {
                 version >= 13
+                    && (!(130..=133).contains(&b) || version >= 32)
+                    && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
+                    && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)
                     && a < function.registers
                     && arguments(c, function.registers)
@@ -2217,6 +2378,10 @@ fn verify_function_full(
                         }
                     })
             }
+            61 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && a < function.registers && arguments(c, function.registers).is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len())),
+            62 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && function.is_generator && a == 0 && b == 0 && c == 0,
+            63 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && function.is_generator && a < function.registers && b < function.registers && (c & 65535) < function.registers && c >> 16 <= 1 && a != (c & 65535),
+            64 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && a < function.registers && b <= 2 && arguments(c, function.registers).is_some_and(|args| args.len() == 2),
             59 => {
                 version >= 13
                     && a < function.registers
@@ -2246,6 +2411,10 @@ fn verify_function_full(
         if let Some(register) = writes(&function.code[pc]) {
             output[register / 64] |= 1 << (register % 64);
         }
+        if function.code[pc].opcode == 63 {
+            let register = function.code[pc].c & 65535;
+            output[register / 64] |= 1 << (register % 64);
+        }
         if function.code[pc].opcode == 27 {
             if let Some(handler) = function.handler_at[pc] {
                 let register = function.handlers[handler].register;
@@ -2262,7 +2431,7 @@ fn verify_function_full(
             // CALL may throw before writing its destination. Only the catch
             // register is definitely initialized on that exceptional edge.
             let edge_output =
-                if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43 | 56..=58) && edge == 1 {
+                if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43 | 56..=58 | 61 | 64) && edge == 1 {
                     let mut exceptional = inputs[pc].unwrap();
                     let handler = function.handler_at[pc].unwrap();
                     let register = function.handlers[handler].register;
@@ -2291,7 +2460,7 @@ fn verify_function_full(
             let instruction = &function.code[pc];
             let call_arguments = if matches!(
                 instruction.opcode,
-                33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59
+                33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64
             ) {
                 arguments(instruction.c, function.registers).unwrap()
             } else {
@@ -2344,6 +2513,8 @@ struct NativeState {
     #[cfg(feature = "threading")]
     threading: threading::State,
     asynchronous: async_state::Scheduler,
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    generators: generator_state::Registry,
     native_async: native_async::State,
     #[cfg(not(target_os = "espidf"))]
     host_provider: Option<host_services::Shared>,
@@ -2386,15 +2557,35 @@ impl NativeState {
         self.owner_retained_storage_bytes() + self.external_retained_storage_bytes()
     }
 
+    // Builders of ordinary values need every other retained payload without
+    // first traversing and subtracting the ordinary-value registry twice.
+    fn non_value_storage_bytes(&self) -> usize {
+        self.asynchronous.storage_bytes()
+            + self.generator_storage_bytes()
+            + self.buffers.storage_bytes()
+            + self.io.storage_bytes()
+            + self.canvas.storage_bytes()
+            + self.ui_callback_storage_bytes()
+            + self.external_retained_storage_bytes()
+    }
+
     // Only owner-local payloads can use a Machine's conservative cached bound.
     // Completion producers and real workers may grow their queues concurrently.
     fn owner_retained_storage_bytes(&self) -> usize {
         self.asynchronous.storage_bytes()
+            + self.generator_storage_bytes()
             + self.buffers.storage_bytes()
             + self.values.storage_bytes()
             + self.io.storage_bytes()
             + self.canvas.storage_bytes()
             + self.ui_callback_storage_bytes()
+    }
+
+    fn generator_storage_bytes(&self)->usize {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        { self.generators.storage_bytes() }
+        #[cfg(not(any(not(target_os="espidf"), feature="generators")))]
+        { 0 }
     }
 
     fn ui_callback_storage_bytes(&self) -> usize {
@@ -2453,7 +2644,10 @@ impl NativeState {
             self.network.storage_bytes()
                 + self.filesystem.storage_bytes()
                 + self.audio.storage_bytes()
-                + self.host_provider.as_ref().map_or(0, |p| p.borrow().storage_bytes())
+                + self
+                    .host_provider
+                    .as_ref()
+                    .map_or(0, |p| p.borrow().storage_bytes())
         }
         #[cfg(target_os = "espidf")]
         {
@@ -2723,7 +2917,11 @@ impl Runtime {
         }
         let mut runtime = Self {
             #[cfg(not(target_os = "espidf"))]
-            host_provider: if platform.is_none() { host_services::current() } else { None },
+            host_provider: if platform.is_none() {
+                host_services::current()
+            } else {
+                None
+            },
             package,
             compiled,
             platform,
@@ -2944,7 +3142,9 @@ impl Runtime {
         #[cfg(not(target_os = "espidf"))]
         self.native.audio.shutdown();
         #[cfg(not(target_os = "espidf"))]
-        if let Some(provider) = self.native.host_provider.take() { provider.borrow_mut().shutdown(); }
+        if let Some(provider) = self.native.host_provider.take() {
+            provider.borrow_mut().shutdown();
+        }
         #[cfg(feature = "native-widgets")]
         self.native.ui_events.clear();
         self.native.release_managed_values();
@@ -2982,7 +3182,9 @@ impl Runtime {
     fn reset(&mut self) {
         self.release();
         #[cfg(not(target_os = "espidf"))]
-        { self.native.host_provider = self.host_provider.clone(); }
+        {
+            self.native.host_provider = self.host_provider.clone();
+        }
         self.reset_profile();
         self.control.clear_watchdog();
         self.native.system = system::SystemState::with_control(self.control.clone());
@@ -2998,7 +3200,9 @@ impl Runtime {
         self.widgets = self.package.widgets.clone();
         self.native.canvas = canvas::State::configure(&self.widgets);
         #[cfg(feature = "native-widgets")]
-        { self.native.video = video::State::configure(&self.widgets); }
+        {
+            self.native.video = video::State::configure(&self.widgets);
+        }
         #[cfg(feature = "native-widgets")]
         {
             self.native.ui_events = ui_events::State::configure(&self.package);
@@ -3954,7 +4158,9 @@ impl Drop for NativeState {
         #[cfg(not(target_os = "espidf"))]
         self.audio.shutdown();
         #[cfg(not(target_os = "espidf"))]
-        if let Some(provider) = self.host_provider.take() { provider.borrow_mut().shutdown(); }
+        if let Some(provider) = self.host_provider.take() {
+            provider.borrow_mut().shutdown();
+        }
         self.release_managed_values();
         // Library destructors may still need the physical driver. Release their
         // state before shutting down the application's hardware resources.

@@ -4,9 +4,7 @@ impl Machine<'_> {
         let other = *self.live_strings
             + self.register_strings
             + self.suspended_strings
-            + self.native.asynchronous.storage_bytes()
-            + self.native.buffers.storage_bytes()
-            + self.native.io.storage_bytes();
+            + self.native.non_value_storage_bytes();
         self.native
             .values
             .operation(operation, &args.iter().collect::<Vec<_>>(), other)

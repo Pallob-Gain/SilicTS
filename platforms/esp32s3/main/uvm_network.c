@@ -4,6 +4,8 @@
  * Accept/read/next/wait retry nonblocking; a slow HTTP sender occupies only one
  * worker for the socket timeout. VM Promise settlement happens in Rust polling.
  */
+#include "uvm_owner.h"
+#include "uvm_native_data.h"
 #include "uvm_network.h"
 #include "uvm_network_http.h"
 #include "uvm_network_request.h"
@@ -65,7 +67,7 @@
 #define CHUNK 4096
 #define BODY_LIMIT 16384
 enum { FREE, READY, RUNNING, DONE, TAKEN };
-enum { RESULT_VOID, RESULT_NUMBER, RESULT_STRING, RESULT_BUFFER, RESULT_HANDLE, RESULT_ERROR };
+enum { RESULT_VOID, RESULT_NUMBER, RESULT_STRING, RESULT_BUFFER, RESULT_HANDLE, RESULT_ERROR, RESULT_DATA };
 enum { TCP_LISTENER=1, TCP_SOCKET=2, HTTP_SERVER=3, RESOURCE_HTTP_REQUEST=4, UDP_SOCKET=5, TLS_LISTENER=6, TLS_SOCKET=7, WS_SOCKET=8 };
 typedef struct {
     uint32_t kind;
@@ -77,7 +79,7 @@ typedef struct {
     uint64_t parent;
     bool delivered, response_started, response_sent, head, no_body, close_connection;
     size_t body_left;
-    char *metadata, *status;
+    cJSON *metadata; char *status;
     cJSON *headers;
     bool secure, tls_server_side, http11;
 #ifdef UVM_WITH_WEBSOCKET
@@ -94,7 +96,7 @@ typedef struct {
 } resource_t;
 typedef struct {
     int state, result_kind, phase;
-    bool cancelled,dns_pending;
+    bool cancelled,dns_pending,typed;
     uint64_t token, created;
     int64_t deadline;
     char operation[40];
@@ -177,7 +179,108 @@ static void fail(job_t *j,const char *message) { result(j,RESULT_ERROR,message,s
 static void fail_errno(job_t *j,const char *operation) { char message[128]; snprintf(message,sizeof(message),"%s failed (errno %d)",operation,errno); fail(j,message); }
 static void fail_esp(job_t *j,const char *operation,esp_err_t err) { char message[128]; snprintf(message,sizeof(message),"%s: %s",operation,esp_err_to_name(err)); fail(j,message); }
 static void void_result(job_t *j) { result(j,RESULT_VOID,NULL,0); }
-static void json_result(job_t *j,cJSON *value) { char *text=cJSON_PrintUnformatted(value); if(text)result(j,RESULT_STRING,text,strlen(text));else fail(j,"Network metadata allocation failed"); free(text);cJSON_Delete(value); }
+static void data_value(uvm_data_writer *w, const cJSON *value, unsigned depth) {
+    if (!value || depth > 32) {
+        w->failed = true;
+        return;
+    }
+    if (cJSON_IsString(value)) {
+        uvm_data_string(w, value->valuestring);
+        return;
+    }
+    if (cJSON_IsBool(value)) {
+        uvm_data_bool(w, cJSON_IsTrue(value));
+        return;
+    }
+    if (cJSON_IsNumber(value)) {
+        uvm_data_number(w, value->valuedouble);
+        return;
+    }
+    if (cJSON_IsNull(value)) {
+        uvm_data_null(w);
+        return;
+    }
+    bool object = cJSON_IsObject(value);
+    if (!object && !cJSON_IsArray(value)) {
+        w->failed = true;
+        return;
+    }
+    unsigned count = 0;
+    const cJSON *item;
+    for (item = value->child; item; item = item->next) {
+        if (++count > (object ? 64 : 4096)) {
+            w->failed = true;
+            return;
+        }
+    }
+    if (object) {
+        uvm_data_object(w, count);
+    } else {
+        uvm_data_array(w, count);
+    }
+    for (item = value->child; item && !w->failed; item = item->next) {
+        if (object) {
+            uvm_data_text(w, item->string);
+        }
+        data_value(w, item, depth + 1);
+    }
+}
+static void metadata_result(job_t *j, const cJSON *value) {
+    if (j->typed) {
+        uvm_data_writer w = uvm_data_begin();
+        data_value(&w, value, 0);
+        if (w.failed) {
+            fail(j, "Network metadata allocation failed");
+        } else {
+            result(j, RESULT_DATA, w.bytes, w.length);
+        }
+        free(w.bytes);
+    } else {
+        char *text = cJSON_PrintUnformatted(value);
+        if (text) {
+            result(j, RESULT_STRING, text, strlen(text));
+        } else {
+            fail(j, "Network metadata allocation failed");
+        }
+        free(text);
+    }
+}
+static void json_result(job_t *j, cJSON *value) {
+    metadata_result(j, value);
+    cJSON_Delete(value);
+}
+/* Keep the existing HTTP JSON-size admission bound without creating a string.
+ * Incoming request metadata consists solely of bounded objects/string leaves. */
+static size_t metadata_text_size(const char *s) {
+    size_t n = 2;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        n += c < 32 ? (strchr("\b\f\n\r\t", c) ? 2 : 6) : (c == '"' || c == '\\' ? 2 : 1);
+        if (n > CHUNK) {
+            return CHUNK + 1;
+        }
+    }
+    return n;
+}
+static size_t metadata_json_size(const cJSON *v, unsigned depth) {
+    if (!v || depth > 3) {
+        return CHUNK + 1;
+    }
+    if (cJSON_IsString(v)) {
+        return metadata_text_size(v->valuestring);
+    }
+    if (!cJSON_IsObject(v)) {
+        return CHUNK + 1;
+    }
+    size_t size = 2;
+    for (const cJSON *p = v->child; p; p = p->next) {
+        size += metadata_text_size(p->string) + 1 + metadata_json_size(p, depth + 1) + (p != v->child);
+        if (size > CHUNK) {
+            return CHUNK + 1;
+        }
+    }
+    return size;
+}
 static void deadline(job_t *j,int index,int fallback) {
     double ms=number_arg(j,index);
     if(!integer(ms,0,3600000)) { fail(j,"Network timeout must be 0..3600000 milliseconds"); return; }
@@ -251,7 +354,7 @@ static void release_request(resource_t *r,bool close_connection) {
     if(!uvm_http_dispose(&r->owner,complete_request))return;
         /* The HTTP owner observes EOF after shutdown. Do not also enqueue an
          * FD-based close: the descriptor could already belong to a new client. */
-    free(r->metadata);free(r->status);cJSON_Delete(r->headers);memset(r,0,sizeof(*r));
+    cJSON_Delete(r->metadata);free(r->status);cJSON_Delete(r->headers);memset(r,0,sizeof(*r));
 }
 static void release(resource_t *r) {
     if(r->kind==TLS_LISTENER)for(int i=0;i<RESOURCES;i++)if(resources[i].kind==TLS_SOCKET&&resources[i].parent==r->id)release(&resources[i]);
@@ -450,20 +553,22 @@ static esp_err_t http_handler(httpd_req_t *req) {
     if(cJSON_GetObjectItemCaseSensitive(headers,"expect")){cJSON_Delete(headers);httpd_resp_set_status(req,"417 Expectation Failed");httpd_resp_sendstr(req,"Expect is unsupported");return ESP_FAIL;}
     const cJSON *connection=cJSON_GetObjectItemCaseSensitive(headers,"connection");
     bool close_connection=connection && strcasestr(connection->valuestring,"close");
-    cJSON *metadata=cJSON_CreateObject();cJSON_AddStringToObject(metadata,"method",http_method_str(req->method));cJSON_AddStringToObject(metadata,"path",req->uri);cJSON_AddItemToObject(metadata,"headers",headers);
-    char *text=cJSON_PrintUnformatted(metadata);cJSON_Delete(metadata);
-    if(!text || strlen(text)>CHUNK){free(text);httpd_resp_send_err(req,HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE,"Request metadata exceeds 4 KiB");return ESP_FAIL;}
+    cJSON *metadata=cJSON_CreateObject();
+    if(!metadata||!cJSON_AddStringToObject(metadata,"method",http_method_str(req->method))||!cJSON_AddStringToObject(metadata,"path",req->uri)||!cJSON_AddItemToObject(metadata,"headers",headers)){
+        cJSON_Delete(headers);cJSON_Delete(metadata);httpd_resp_set_status(req,"503 Service Unavailable");httpd_resp_sendstr(req,"Metadata allocation failed");return ESP_FAIL;
+    }
+    if(metadata_json_size(metadata,0)>CHUNK){cJSON_Delete(metadata);httpd_resp_send_err(req,HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE,"Request metadata exceeds 4 KiB");return ESP_FAIL;}
     lock();resource_t *parent=NULL;
     for(int i=0;i<RESOURCES;i++)if(resources[i].kind==HTTP_SERVER && resources[i].server==req->handle)parent=&resources[i];
     resource_t *r=parent && !resetting && transport_connections()<CLIENTS?allocate(RESOURCE_HTTP_REQUEST):NULL;
-    if(!r){unlock();free(text);httpd_resp_set_status(req,"503 Service Unavailable");httpd_resp_sendstr(req,"Request capacity reached");return ESP_FAIL;}
+    if(!r){unlock();cJSON_Delete(metadata);httpd_resp_set_status(req,"503 Service Unavailable");httpd_resp_sendstr(req,"Request capacity reached");return ESP_FAIL;}
     esp_err_t err=httpd_req_async_handler_begin(req,&r->request);
-    if(err!=ESP_OK){memset(r,0,sizeof(*r));unlock();free(text);return err;}
+    if(err!=ESP_OK){memset(r,0,sizeof(*r));unlock();cJSON_Delete(metadata);return err;}
     r->owner.request=r->request;
 #ifdef UVM_WITH_WEBSOCKET
     r->http11=uvm_ws_request_http11(req);
 #endif
-    r->server=req->handle;r->parent=parent->id;r->body_left=req->content_len;r->metadata=text;r->head=req->method==HTTP_HEAD;r->close_connection=close_connection;
+    r->server=req->handle;r->parent=parent->id;r->body_left=req->content_len;r->metadata=metadata;r->head=req->method==HTTP_HEAD;r->close_connection=close_connection;
     unlock();return ESP_OK;
 }
 static esp_err_t http_socket_open(httpd_handle_t server,int fd) {
@@ -622,7 +727,7 @@ static void http_operation(job_t *j,const char *op) {
     }
     if(r->owner.busy)return;
     if(!strcmp(op,"info")){
-        if(r->kind==HTTP_SERVER){cJSON *info=cJSON_CreateObject();cJSON_AddStringToObject(info,"address","0.0.0.0");cJSON_AddNumberToObject(info,"port",r->fd);json_result(j,info);}else result(j,RESULT_STRING,r->metadata,strlen(r->metadata));return;
+        if(r->kind==HTTP_SERVER){cJSON *info=cJSON_CreateObject();cJSON_AddStringToObject(info,"address","0.0.0.0");cJSON_AddNumberToObject(info,"port",r->fd);json_result(j,info);}else metadata_result(j,r->metadata);return;
     }
     if(!strcmp(op,"respondStart")) {
         if(r->response_started){fail(j,"HTTP response already started");return;}
@@ -689,7 +794,7 @@ static void step(job_t *j) {
     else if(!strcmp(op,"silicts.net.lookup"))net_lookup(j);
     else if(!strcmp(op,"silicts.wifi.wait")) {
         if(j->phase==0){deadline(j,0,0);if(j->phase!=-1)j->phase=1;}
-        if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event){cJSON *info=network_info();cJSON_ReplaceItemInObjectCaseSensitive(info,"state",cJSON_CreateString(event));cJSON_ReplaceItemInObjectCaseSensitive(info,"connected",cJSON_CreateBool(!strcmp(event,"connected")));json_result(j,info);}else if(expired(j))result(j,RESULT_STRING,NULL,0);}
+        if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event){cJSON *info=network_info();cJSON_ReplaceItemInObjectCaseSensitive(info,"state",cJSON_CreateString(event));cJSON_ReplaceItemInObjectCaseSensitive(info,"connected",cJSON_CreateBool(!strcmp(event,"connected")));json_result(j,info);}else if(expired(j)){if(j->typed){const uint8_t empty[]={85,77,68,1,0};result(j,RESULT_DATA,empty,sizeof(empty));}else result(j,RESULT_STRING,NULL,0);}}
     }
 #ifdef UVM_WITH_TCP
     else if(!strncmp(op,"silicts.tcp.",12))tcp_operation(j,op+12);
@@ -751,7 +856,7 @@ static void worker(void *argument) {
                 portENTER_CRITICAL(&job_mux);j->state=READY;workers_active--;portEXIT_CRITICAL(&job_mux);
             }
         } else {
-            portENTER_CRITICAL(&job_mux);j->state=j->phase==-1?DONE:READY;workers_active--;portEXIT_CRITICAL(&job_mux);
+            portENTER_CRITICAL(&job_mux);j->state=j->phase==-1?DONE:READY;bool completed=j->state==DONE;workers_active--;portEXIT_CRITICAL(&job_mux);if(completed)uvm_owner_notify();
         }
         vTaskDelay(pdMS_TO_TICKS(2));
     }
@@ -790,7 +895,7 @@ int uvm_network_submit(uint64_t token,const char *operation,const uvm_native_arg
     uvm_native_arguments *args=uvm_native_copy_arguments(arguments,count,CHUNK*4,CHUNK*4,payload_allocate,&input,&length);
     if(!args)return -1;
     job_t *j=NULL;portENTER_CRITICAL(&job_mux);
-    if(!resetting)for(int i=0;i<JOBS;i++)if(jobs[i].state==FREE){j=&jobs[i];memset(j,0,sizeof(*j));j->token=token;strcpy(j->operation,operation);j->args=args;j->input=input;j->input_len=length;j->state=READY;break;}
+    if(!resetting)for(int i=0;i<JOBS;i++)if(jobs[i].state==FREE){j=&jobs[i];memset(j,0,sizeof(*j));j->token=token;strcpy(j->operation,operation);size_t op_length=strlen(j->operation);if(op_length>6&&!strcmp(j->operation+op_length-6,".typed")){j->typed=true;j->operation[op_length-6]=0;}j->args=args;j->input=input;j->input_len=length;j->state=READY;break;}
     portEXIT_CRITICAL(&job_mux);
     if(!j){free(args);return -1;}grow_workers();return 0;
 }

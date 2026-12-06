@@ -7,6 +7,8 @@ SilicTS networking runs the same executable TypeScript SDK modules in the deskto
 
 This is an experimental, bounded networking subset. Desktop sockets are real operating-system sockets; desktop Wi-Fi reports `simulated: true` and does not change the computer's network settings. ESP32 uses ESP-IDF Wi-Fi, lwIP TCP, and the ESP-IDF HTTP server. Firmware compilation/linking and physical radio testing are separate checks.
 
+Wi-Fi status/events, interface and socket information, and HTTP request metadata use version 2 typed native replies. These internal values no longer require JSON formatting and parsing; application JSON bodies, headers/configuration protocols and public method signatures retain their existing behavior. Version 1 metadata imports remain supported for older packages. HTTP header admission limits are unchanged, including long valid header names within the total 4 KiB bound. Native inbound HTTP requests retain their bounded parsed header records until disposal or upgrade; this trades longer native record lifetime for avoiding intermediate text and parsing, so reduced peak MCU RAM is not assumed. Outbound HTTP client streams do not use that server-request representation. See [native reply bounds](native-async-guide.md#typed-metadata-replies).
+
 ## Packages
 
 | Import | Implementation | Responsibility |

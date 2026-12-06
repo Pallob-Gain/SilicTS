@@ -31,7 +31,7 @@ export class Socket {
 			offset += written;
 		}
 	}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.tcpInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.tcpInfo(this.handle); }
 	async close(): Promise<void> {
 		if (!this.closed) { this.closed = true; await native.tcpClose(this.handle); }
 	}
@@ -43,7 +43,7 @@ export class Server {
 		if (this.closed) throw new Error('TCP server is closed');
 		return new Socket(await native.tcpAccept(this.handle, timeoutMs));
 	}
-	async info(): Promise<AddressInfo> { return JSON.parse(await native.tcpInfo(this.handle)); }
+	async info(): Promise<AddressInfo> { return await native.tcpInfo(this.handle); }
 	async close(): Promise<void> {
 		if (!this.closed) { this.closed = true; await native.tcpClose(this.handle); }
 	}

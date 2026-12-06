@@ -68,10 +68,8 @@ const CHART: &str = r##"{"variant":"line","minimum":0,"maximum":100,"series":[{"
 #[test]
 fn description_exposes_verified_widget_configs_without_running_startup() {
     let mut p = package(6, Value::String("old".into()));
-    p.functions[p.startup.unwrap()] = function(
-        vec![instruction(0, 0, 3, 0), instruction(27, 0, 0, 0)],
-        1,
-    );
+    p.functions[p.startup.unwrap()] =
+        function(vec![instruction(0, 0, 3, 0), instruction(27, 0, 0, 0)], 1);
     let verified = Package::from_bytes(&bytes(&p, &[(1, TEXT)])).unwrap();
     let description = verified.description_json();
     assert!(description.contains(&format!(
@@ -398,6 +396,7 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
                 .into_iter()
                 .map(|v| Some(Value::Number(v)))
                 .collect(),
+            ..Default::default()
         })))
     };
     assert!(chart.value(11, &array(vec![1.0; 256])).is_ok());
@@ -425,16 +424,20 @@ fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
                 .into_iter()
                 .map(|v| Some(Value::Number(v)))
                 .collect(),
+            ..Default::default()
         })))
     };
     let rows = |rows: Vec<Vec<f64>>| {
         Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
             items: rows.into_iter().map(|row| Some(numbers(row))).collect(),
+            ..Default::default()
         })))
     };
     let line = vec![1.0, 4.0, 4.0, 90.0, 90.0, 0.0, 65535.0, 2.0];
     assert!(canvas.value(16, &rows(vec![line.clone()])).is_ok());
-    assert!(canvas.value(16, &rows(vec![line.clone(), line.clone()])).is_ok());
+    assert!(canvas
+        .value(16, &rows(vec![line.clone(), line.clone()]))
+        .is_ok());
     // Capacity, row width, opcode, geometry, color, and width bounds.
     assert!(canvas
         .value(16, &rows(vec![line.clone(); 3]))
@@ -442,19 +445,31 @@ fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
         .contains("capacity"));
     assert!(canvas.value(16, &rows(vec![vec![1.0; 7]])).is_err());
     assert!(canvas
-        .value(16, &rows(vec![vec![4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]))
+        .value(
+            16,
+            &rows(vec![vec![4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        )
         .unwrap_err()
         .contains("opcode"));
     assert!(canvas
-        .value(16, &rows(vec![vec![1.0, 5000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]))
+        .value(
+            16,
+            &rows(vec![vec![1.0, 5000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        )
         .unwrap_err()
         .contains("geometry"));
     assert!(canvas
-        .value(16, &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16777216.0, 0.0]]))
+        .value(
+            16,
+            &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16777216.0, 0.0]])
+        )
         .unwrap_err()
         .contains("color"));
     assert!(canvas
-        .value(16, &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 257.0]]))
+        .value(
+            16,
+            &rows(vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 257.0]])
+        )
         .unwrap_err()
         .contains("width"));
     assert!(canvas.value(16, &numbers(vec![f64::NAN])).is_err());

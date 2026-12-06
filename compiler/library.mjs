@@ -1,6 +1,10 @@
 // SilicTS ordinary values and source-library lowering. Project license not selected.
 import ts from 'typescript';
+import { recordLayout } from './records.mjs';
 import { OP } from './bytecode.mjs';
+import { EqualityLanguage } from './equality.mjs';
+import { BigIntLanguage } from './bigint.mjs';
+import { RegExpLanguage } from './regexp.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -16,7 +20,7 @@ export function unwrapValue(node) {
 }
 
 export class LibraryLanguage {
-	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); }
+	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler); }
 	exportAssignment(fn, node) {
 		if(node.isExportEquals)fn.fail(node,'CommonJS export assignments are unsupported');
 		const symbol=this.compiler.checker.getExportsOfModule(node.getSourceFile().symbol).find(item=>item.name==='default');
@@ -36,7 +40,7 @@ export class LibraryLanguage {
 	}
 	undefined(fn, node) { this.use(fn, node, false); return fn.loadConstant(undefined, node); }
 	global(node, name) { return this.compiler.asyncLanguage.global(unwrapValue(node), name); }
-	array(type) { type=this.compiler.checker.getNonNullableType(type);return this.compiler.checker.isArrayType(type) || this.compiler.checker.isTupleType(type); }
+	array(type) { type=this.compiler.checker.getNonNullableType(type);return this.compiler.checker.isArrayType(type) || this.compiler.checker.isTupleType(type) || (['RegExpExecArray', 'RegExpMatchArray'].includes(type.getSymbol()?.name) && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile)); }
 	string(type) { type=this.compiler.checker.getNonNullableType(type);return (type.isUnion() ? type.types : [type]).every(item => !!(item.flags & ts.TypeFlags.StringLike)); }
 	object(type) {
 		if (type.isUnion()) return type.types.some(item => this.object(item));
@@ -45,8 +49,8 @@ export class LibraryLanguage {
 			return !!base && base !== type && this.object(base);
 		}
 		if(this.compiler.classes?.decoratorType?.(type))return true;
-		if(this.compiler.collectionLanguage?.isResult(type))return true;
-		if(this.compiler.collectionLanguage?.kind(type))return false;
+		if(this.compiler.collectionLanguage?.isResult(type)||this.compiler.collectionLanguage?.kind(type)==='protocol')return true;
+		if((this.compiler.collectionLanguage?.kind(type) && this.compiler.collectionLanguage.kind(type) !== 'protocol') || this.regexp?.isType(type))return false;
 		if(type.flags & ts.TypeFlags.Any) return true;
 		if (!(type.flags & ts.TypeFlags.Object)) return false;
 		if (this.compiler.isNativeHandleType(type) || this.compiler.isSerialBufferType(type) || this.compiler.isErrorType(type) ||
@@ -56,7 +60,7 @@ export class LibraryLanguage {
 		return this.array(type) || !symbol?.declarations?.every(item => item.getSourceFile().isDeclarationFile);
 	}
 	aggregateError(type) {return type.getSymbol()?.name==='AggregateError'&&type.getSymbol()?.declarations?.every(node=>node.getSourceFile().isDeclarationFile);}
-	type(type) { return this.object(type) || this.aggregateError(type) || !!this.compiler.collectionLanguage?.kind(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
+	type(type) { return this.regexp?.isType(type) || this.object(type) || this.aggregateError(type) || !!this.compiler.collectionLanguage?.kind(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
 	checkAssertion(node) {
 		for(let current=node;current&&(ts.isParenthesizedExpression(current)||ts.isAsExpression(current)||ts.isTypeAssertionExpression(current)||ts.isNonNullExpression(current)||ts.isSatisfiesExpression(current));current=current.expression){
 			if(!ts.isAsExpression(current)&&!ts.isTypeAssertionExpression(current))continue;
@@ -111,9 +115,10 @@ export class LibraryLanguage {
 	}
 	reference(fn, input) {
 		const node = unwrapValue(input);
+		const regexp = this.regexp.reference(fn, node); if (regexp !== undefined) return regexp;
 		if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || node.questionDotToken) return;
 		if (fn.stateId(node) !== undefined || this.compiler.components?.prop(node, fn.componentContext)) return;
-		if (!this.object(this.compiler.checker.getTypeAtLocation(node.expression))) return;
+		if (!this.object(this.compiler.checker.getTypeAtLocation(node.expression))&&!(ts.isElementAccessExpression(node)&&!!(this.compiler.checker.getTypeAtLocation(node.argumentExpression).flags&ts.TypeFlags.ESSymbolLike))) return;
 		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
 		return { get: () => this.get(fn, object, key, node), set: value => this.set(fn, object, key, value, node), object, key };
 	}
@@ -156,6 +161,7 @@ export class LibraryLanguage {
 		fn.emit(OP.MOVE,result,value);for(const exit of exits)fn.patch(exit);return result;
 	}
 	property(fn, node) {
+		const regexp = this.regexp.property(fn, node); if (regexp !== undefined) return regexp;
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
 		if(this.compiler.graph.isNamespaceMember(node)) return;
 		if(ts.isPropertyAccessExpression(node)&&this.global(node.expression,'Math')) {
@@ -185,8 +191,11 @@ export class LibraryLanguage {
 		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
 	}
 	expression(fn, node) {
+		const bigint = this.bigint.expression(fn, node); if (bigint !== undefined) return bigint;
+		const regexp = this.regexp.construct(fn, node); if (regexp !== undefined) return regexp;
 		if (ts.isObjectLiteralExpression(node)) {
-			const value = this.op(fn, VALUE.OBJECT, [fn.loadConstant(null, node)], node);
+			const layout = recordLayout(this.compiler, node);
+			const value = this.op(fn, layout ? 208 : VALUE.OBJECT, [fn.loadConstant(layout ?? null, node)], node);
 			for (const field of node.properties) {
 				if (ts.isSpreadAssignment(field)) { this.copyObject(fn,value,fn.expression(field.expression),field,true); continue; }
 				if (ts.isMethodDeclaration(field) || ts.isGetAccessorDeclaration(field) || ts.isSetAccessorDeclaration(field)) {
@@ -236,10 +245,10 @@ export class LibraryLanguage {
 	copyArray(fn, destination, source, node) {
 		if(ts.isSpreadElement(node)) {
 			const type=this.compiler.checker.getTypeAtLocation(node.expression),collections=this.compiler.collectionLanguage;
-			if(!this.array(type)) {
-				if(!collections?.iterable(type))fn.fail(node,'Spread requires an array or supported built-in iterable');
-				const iterator=collections.iterator(fn,source,0,node);
-				collections.iterate(fn,iterator,node,value=>this.op(fn,VALUE.PUSH,[destination,value],node));
+			if(!this.array(type)||collections.protocol.protocols) {
+				if(!collections?.iterable(type)&&!collections.protocol.protocols)fn.fail(node,'Spread requires an iterable');
+				const record=collections.protocol.protocols?collections.protocol.prepare(fn,source,node):{iterator:collections.iterator(fn,source,0,node),builtin:true};
+				collections.protocol.iterate(fn,record,node,value=>this.op(fn,VALUE.PUSH,[destination,value],node));
 				return destination;
 			}
 		}
@@ -259,7 +268,13 @@ export class LibraryLanguage {
 			const kind=this.op(helper,VALUE.TYPEOF,[input],node,false),supported=[];
 			for(const name of ['object','function','string']){const matches=helper.register(node);helper.emit(OP.EQ,matches,kind,helper.loadConstant(name,node));const next=helper.emit(OP.JUMP_FALSE,matches);supported.push(helper.emit(OP.JUMP));helper.patch(next);}
 			helper.emit(OP.RETURN,target);for(const jump of supported)helper.patch(jump);
-			const keys=this.op(helper,VALUE.KEYS,[input],node),length=this.get(helper,keys,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
+			let keys=this.op(helper,VALUE.KEYS,[input],node);
+			if(this.compiler.collectionLanguage?.protocol?.protocols) {
+				const symbols=this.op(helper,223,[input],node);
+				keys=this.op(helper,VALUE.CONCAT,[keys,symbols],node);
+				this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,34);
+			}
+			const length=this.get(helper,keys,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
 			const begin=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
 			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists);
 			let exclude;
@@ -271,6 +286,7 @@ export class LibraryLanguage {
 		fn.calls.add(helper.id);this.use(fn,node);return fn.callValues(OP.CALL,helper.id,[destination,source,...(rest?[excluded]:[])],node);
 	}
 	binary(fn, node) {
+		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		const k = ts.SyntaxKind, kind = node.operatorToken.kind;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
 			this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
@@ -409,11 +425,16 @@ export class LibraryLanguage {
 		if (ts.isIdentifier(name)) {
 			if (!(ts.isVariableDeclaration(node) && !node.initializer)) value = this.compiler.primitiveLanguage.boundary(fn, name, value);
 			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(name));
+            if(existing?.patternPrebound){fn.emit(existing.cell?OP.CELL_SET:OP.MOVE,existing.register,value);existing.patternPrebound=false;return;}
 			if(existing?.cell) { fn.emit(OP.CELL_SET,existing.register,value); return; }
 			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);
 			fn.bind(name,{register,cell:captured,mutable:!constant}); return;
 		}
 		if(!ts.isObjectBindingPattern(name)&&!ts.isArrayBindingPattern(name)) fn.fail(name,'Unsupported binding pattern');
+		if(ts.isArrayBindingPattern(name)&&this.compiler.collectionLanguage.protocol.protocols){
+            const predeclare=pattern=>{if(ts.isIdentifier(pattern)){if(fn.local(pattern)?.patternPrebound)return;const captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(pattern)),initial=this.undefined(fn,pattern),register=fn.register(pattern);fn.emit(captured?OP.CELL:OP.MOVE,register,initial);fn.bind(pattern,{register,cell:captured,mutable:!constant,patternPrebound:true});}else for(const item of pattern.elements)if(!ts.isOmittedExpression(item))predeclare(item.name);};predeclare(name);
+			this.compiler.collectionLanguage.protocol.destructure(fn,value,name,(next,rest)=>{for(const item of name.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}let member=item.dotDotDotToken?rest(item):next(item);if(item.initializer)member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));this.bindPattern(fn,item.name,member,constant,item);}});return;
+		}
 		const object=ts.isObjectBindingPattern(name);
 		if(object)this.requireObject(fn,value,name);
 		const excluded=object&&name.elements.some(item=>item.dotDotDotToken)?this.op(fn,VALUE.ARRAY,[],name):undefined;
@@ -425,7 +446,7 @@ export class LibraryLanguage {
 				else member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
 			} else {
 				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,VALUE.STRING,[key],item,false)],item);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
 				member=this.get(fn,value,key,item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
@@ -482,10 +503,13 @@ export class LibraryLanguage {
 				}
 				if(!ts.isPropertyAssignment(property)&&!ts.isShorthandPropertyAssignment(property))fn.fail(property,'Destructuring assignments require properties or a final rest target');
 				const key=this.key(fn,property.name);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,VALUE.STRING,[key],property,false)],property);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],property,false)],property);
 				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>this.get(fn,value,key,property),property.objectAssignmentInitializer);
 			}
 			return;
+		}
+		if(ts.isArrayLiteralExpression(pattern)&&this.compiler.collectionLanguage.protocol.protocols){
+			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item));}});return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)) {
 			const collections=this.compiler.collectionLanguage,iterator=collections.iterator(fn,value,0,pattern);
@@ -508,6 +532,9 @@ export class LibraryLanguage {
 		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer,primitiveKind)); fn.patch(done); return result;
 	}
 	call(fn, node) {
+		const bigint = this.bigint.call(fn, node); if (bigint !== undefined) return bigint;
+		const regexp = this.regexp.call(fn, node); if (regexp !== undefined) return regexp;
+		const regexpString = this.regexp.stringCall(fn, node); if (regexpString !== undefined) return regexpString;
 		const expression=unwrapValue(node.expression), args=[...node.arguments];
 		if(this.compiler.graph.isNamespaceMember(expression))return;
 		if(ts.isPropertyAccessExpression(expression)&&this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(expression.expression))?.declarations?.some(ts.isSourceFile))return;
@@ -554,9 +581,9 @@ export class LibraryLanguage {
 		if(this.global(receiver,'String')&&name==='fromCharCode') return this.op(fn,79,args.map(arg=>fn.expression(arg)),node,false);
 		if(this.global(receiver,'JSON')&&['parse','stringify'].includes(name)) return this.op(fn,name==='parse'?129:128,values(1,1),node);
 		if(this.global(receiver,'Object')) {
-			const operations={keys:[VALUE.KEYS,1,1],getPrototypeOf:[VALUE.GET_PROTO,1,1],setPrototypeOf:[VALUE.SET_PROTO,2,2],create:[VALUE.OBJECT,1,1],hasOwn:[48,2,2]};
+			const operations={keys:[VALUE.KEYS,1,1],getPrototypeOf:[VALUE.GET_PROTO,1,1],setPrototypeOf:[VALUE.SET_PROTO,2,2],create:[132,1,1],hasOwn:[48,2,2]};
 			if(name==='assign') {if(!args.length)fn.fail(node,'Object.assign requires a target');const all=args.map(arg=>fn.expression(arg));for(const source of all.slice(1))this.copyObject(fn,all[0],source,node);return all[0];}
-			if(operations[name]) {const [op,min,max]=operations[name]; return this.op(fn,op,values(min,max),node);}
+			if(operations[name]) {const [op,min,max]=operations[name]; if(op===132)this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,32); return this.op(fn,op,values(min,max),node);}
 		}
 		if(this.global(receiver,'Array')&&name==='isArray')return this.op(fn,47,values(1,1),node,false);
 		if(this.string(type)) {

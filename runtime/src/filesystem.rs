@@ -1,5 +1,5 @@
 // SilicTS bounded filesystem contracts. Project license not selected.
-use crate::native::Type::{Buffer, Handle, Number, String as Text, Void};
+use crate::native::Type::{Buffer, Data, Handle, Number, String as Text, Void};
 use crate::native_async::Binding;
 
 pub const FILE_HANDLE: u8 = 17;
@@ -27,7 +27,19 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.fs.sync", [Handle], Void),
     binding!("silicts.fs.close", [Handle], Void),
     binding!("silicts.fs.stat", [Text], Text),
+    Binding {
+        name: "silicts.fs.stat",
+        version: 2,
+        parameters: &[Text],
+        result: Data,
+    },
     binding!("silicts.fs.readdir", [Text], Text),
+    Binding {
+        name: "silicts.fs.readdir",
+        version: 2,
+        parameters: &[Text],
+        result: Data,
+    },
     binding!("silicts.fs.mkdir", [Text], Void),
     binding!("silicts.fs.unlink", [Text], Void),
     binding!("silicts.fs.rmdir", [Text], Void),

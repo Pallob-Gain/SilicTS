@@ -704,6 +704,8 @@ fn compact_scalar_registration_reads_borrowed_return_and_keeps_descriptor_checks
         parameters: &[],
         result: 11,
         instructions: 2,
+        return_pc: 1,
+        depth: 1,
         invoke: scalar_constant_adapter,
     };
     let fingerprint = package.identity.get(&package);

@@ -94,6 +94,7 @@ impl Service {
                     .sum::<usize>()
                     + match &p.outcome {
                         Some(Outcome::Resolved(OwnedValue::Buffer(b))) => b.len(),
+                        Some(Outcome::Resolved(OwnedValue::Data(data))) => data.storage_bytes(),
                         Some(
                             Outcome::Resolved(OwnedValue::String(s))
                             | Outcome::Rejected(s)
@@ -110,7 +111,8 @@ impl Service {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if request.version != 1
+        if !((request.version == 1)
+            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
             || !uvm_runtime::audio::BINDINGS.iter().any(|b| {
                 b.name == request.operation && b.parameters.len() == request.arguments.len()
             })
@@ -378,7 +380,14 @@ impl Service {
                 device.output.pause(*paused);
                 OwnedValue::Null
             }
-            "silicts.audio.encoded.info" => OwnedValue::String(device.output.info()),
+            "silicts.audio.encoded.info" => {
+                let info = device.output.snapshot();
+                if request.version == 2 {
+                    OwnedValue::Data(info.metadata())
+                } else {
+                    OwnedValue::String(info.json())
+                }
+            }
             "silicts.audio.close" => {
                 self.device = None;
                 OwnedValue::Null

@@ -163,6 +163,7 @@ fn packed_sources_accept_managed_arrays_without_float_staging() {
             Some(primitive(7, u64::MAX)),
             Some(primitive(7, u64::MAX - 1)),
         ],
+        ..Default::default()
     })));
     let data = call(
         &mut registry,
@@ -179,6 +180,7 @@ fn packed_sources_accept_managed_arrays_without_float_staging() {
     assert!(call(&mut registry, 2, &[n(1), source, Value::Null, Value::Null]).is_err());
     let holes = Value::Array(Rc::new(RefCell::new(crate::values::Array {
         items: vec![None],
+        ..Default::default()
     })));
     assert!(call(&mut registry, 31, &[n(7), holes, Value::Null, Value::Null]).is_err());
     let copy = call(&mut registry, 31, &[n(7), data, Value::Null, Value::Null]).unwrap();

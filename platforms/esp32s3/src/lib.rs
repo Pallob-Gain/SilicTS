@@ -172,7 +172,12 @@ extern "C" {
     fn uvm_watchdog_start(timeout_ms: u32) -> i32;
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
+    #[cfg(not(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
     fn uvm_delay(ms: u32);
+    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    fn uvm_owner_initialize();
+    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    fn uvm_owner_wait(ms: u32);
     fn uvm_reboot();
 }
 fn checked(code: i32, operation: &str) -> Result<(), String> {
@@ -1344,6 +1349,8 @@ fn command(
     }
 }
 fn run() -> Result<(), String> {
+    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    unsafe { uvm_owner_initialize(); }
     #[cfg(uvm_video)]
     video::prepare()?;
     // Selected compressed audio needs an internal task stack. Reserve it before
@@ -1504,6 +1511,9 @@ fn run() -> Result<(), String> {
             }
         }
         unsafe {
+            #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+            uvm_owner_wait(5);
+            #[cfg(not(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
             uvm_delay(5);
         }
     }

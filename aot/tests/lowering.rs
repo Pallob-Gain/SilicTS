@@ -18,6 +18,7 @@ fn source(code: &[(u8, usize, usize, usize)]) -> aot::Program {
             arity: 0,
             captures: 0,
             is_async: false,
+            is_generator: false,
             receives_this: false,
             rest_index: None,
             modern_values: false,
@@ -198,6 +199,46 @@ fn async_metadata_and_capture_windows_are_checked_before_emission() {
     assert!(Program::lower(source(&[(51, 0, 0, 12), (16, 0, 0, 0)]))
         .unwrap_err()
         .contains("Date accessor"));
+}
+
+#[test]
+fn generator_yield_raw_flag_and_resume_registers_are_checked_before_emission() {
+    let fixture = |c| {
+        let mut input = source(&[(62, 0, 0, 0), (0, 0, 0, 0), (63, 1, 0, c), (16, 2, 0, 0)]);
+        input.functions[0].is_generator = true;
+        input
+    };
+    for c in [2, (1 << 16) | 2] {
+        let program = Program::lower(fixture(c)).unwrap();
+        let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(llvm.contains(&format!(
+            "call i32 @uvm_aot_generator_yield(ptr %ctx, i32 1, i32 0, i32 {c})"
+        )));
+    }
+    for c in [(2 << 16) | 2, 0x80000002, 0xffffffff, 4, (1 << 16) | 4, 1, (1 << 16) | 1] {
+        assert!(Program::lower(fixture(c)).is_err(), "invalid yield operand {c:#x}");
+    }
+}
+
+#[test]
+fn generator_throw_edges_cannot_hide_reachable_catch_fallthrough() {
+    for (opcode, b, c) in [(61, 1, 0), (64, 0, 2 << 16)] {
+        let mut input = source(&[(opcode, 0, b, c), (16, 0, 0, 0), (0, 1, 0, 0)]);
+        input.functions[0].handlers.push(Handler {
+            start: 0,
+            end: 1,
+            catch_pc: 2,
+            register: 2,
+        });
+        input.functions[0].handler_at[0] = Some(0);
+        let mut generator = source(&[(62, 0, 0, 0), (16, 0, 0, 0)]).functions.remove(0);
+        generator.is_generator = true;
+        input.functions.push(generator);
+        assert!(
+            Program::lower(input).unwrap_err().contains("reachable AOT function fallthrough"),
+            "generator opcode {opcode} must retain its exception successor"
+        );
+    }
 }
 
 #[test]

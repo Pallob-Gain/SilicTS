@@ -57,15 +57,52 @@ struct Enumeration {
     depth: usize,
 }
 
+#[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+enum IteratorKind {
+    Array,
+    Map,
+    Set,
+    String,
+    Enumeration,
+}
+
 #[derive(Debug)]
 pub(super) struct Iterator {
     source: Option<Value>,
     mode: u8,
+    #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+    kind: IteratorKind,
     index: usize,
     next_sequence: u64,
     enumeration: Option<Enumeration>,
 }
+// Enforce the no-growth contract on every target, including 32-bit MCU builds.
+const _: () = {
+    #[allow(dead_code)]
+    struct PreviousIterator {
+        source: Option<Value>,
+        mode: u8,
+        index: usize,
+        next_sequence: u64,
+        enumeration: Option<Enumeration>,
+    }
+    assert!(std::mem::size_of::<Iterator>() == std::mem::size_of::<PreviousIterator>());
+};
 impl Iterator {
+    // The source is released at exhaustion. Its tiny kind tag survives without
+    // retaining that source or enlarging the iterator's existing padded layout.
+    #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+    pub(super) fn to_string_tag(&self) -> &'static str {
+        match self.kind {
+            IteratorKind::Array => "[object Array Iterator]",
+            IteratorKind::Map => "[object Map Iterator]",
+            IteratorKind::Set => "[object Set Iterator]",
+            IteratorKind::String => "[object String Iterator]",
+            IteratorKind::Enumeration => "[object Iterator]",
+        }
+    }
     pub(super) fn source_value(&self) -> Option<&Value> {
         self.source.as_ref()
     }
@@ -224,6 +261,17 @@ impl values::Registry {
         let result = Rc::new(RefCell::new(Iterator {
             source: Some(value.clone()),
             mode,
+            #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+            kind: if mode == 4 {
+                IteratorKind::Enumeration
+            } else {
+                match value {
+                    Value::Map(_) => IteratorKind::Map,
+                    Value::Set(_) => IteratorKind::Set,
+                    Value::String(_) => IteratorKind::String,
+                    _ => IteratorKind::Array,
+                }
+            },
             index: 0,
             next_sequence: 0,
             enumeration: (mode == 4).then(Enumeration::default),
@@ -265,11 +313,13 @@ impl values::Registry {
         let (value, next_index, next_sequence) = match source {
             Value::Map(table) | Value::Set(table) => {
                 let table = table.borrow();
-                if let Some(entry) = table
+                // Updates retain sequence IDs; deletion/clear preserve sorted
+                // order and reinsertions append fresh IDs. Search by identity,
+                // not a cached vector index that deletion could invalidate.
+                let next = table
                     .entries
-                    .iter()
-                    .find(|entry| entry.sequence >= state.next_sequence)
-                {
+                    .partition_point(|entry| entry.sequence < state.next_sequence);
+                if let Some(entry) = table.entries.get(next) {
                     let is_set = matches!(source, Value::Set(_));
                     let growth = if mode == 3 || (!is_set && mode == 0) {
                         entry.key.string_bytes()
@@ -598,7 +648,7 @@ impl values::Registry {
             }
             179 => {
                 if matches!(args[0], Value::Callable(_))
-                    || matches!(args[0], Value::Object(object) if object.borrow().constructor.is_some())
+                    || matches!(args[0], Value::Object(object) if object.borrow().is_class())
                 {
                     Ok(args[0].clone())
                 } else {
@@ -1007,4 +1057,39 @@ mod tests {
         assert_eq!(run(&mut registry, 179, &[class.clone()]), class);
         assert!(registry.operation(179, &[], 0).is_err());
     }
+    #[test]
+    fn iterator_string_tags_survive_exhaustion_without_growing_storage() {
+        #[allow(dead_code)]
+        struct PreviousIterator {
+            source: Option<Value>,
+            mode: u8,
+            index: usize,
+            next_sequence: u64,
+            enumeration: Option<Enumeration>,
+        }
+        assert_eq!(
+            std::mem::size_of::<Iterator>(),
+            std::mem::size_of::<PreviousIterator>()
+        );
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        let set = run(&mut registry, 167, &[]);
+        let array = run(&mut registry, 5, &[]);
+        let bytes = Value::Buffer(Rc::from([]));
+        for (source, expected) in [
+            (map, "[object Map Iterator]"),
+            (set, "[object Set Iterator]"),
+            (array, "[object Array Iterator]"),
+            (bytes, "[object Array Iterator]"),
+            (text(""), "[object String Iterator]"),
+        ] {
+            let iterator = run(&mut registry, 173, &[source, number(0.0)]);
+            assert_eq!(run(&mut registry, 131, &[iterator.clone(), number(0.0)]), text(expected));
+            assert_eq!(next(&mut registry, &iterator), (Value::Undefined, true));
+            assert_eq!(run(&mut registry, 131, &[iterator.clone(), number(0.0)]), text(expected));
+            let Value::Iterator(iterator) = iterator else { unreachable!() };
+            assert!(iterator.borrow().source_value().is_none());
+        }
+    }
+
 }

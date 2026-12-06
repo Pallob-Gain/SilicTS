@@ -30,7 +30,7 @@ The completion channel uses a mutex and is intended for ordinary thread or task 
 
 `Request`, `CompletionSender`, and completion data can cross threads. Managed application `Value`, `Rc`, callback closures, and borrowed VM buffers cannot. String and buffer arguments are copied before the provider starts; a typed view copies only its visible byte range. Application mutations after the call do not alter the submitted request.
 
-An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v6](spec/aot-abi-v6.md).
+An `await` retains managed locals and a continuation position, then releases the native call stack. When a completion is polled, LLVM execution resumes in its generated native function. It does not switch to interpreting the application. Optimized scalar locals are materialized before suspension and guarded when restored; a guard failure resumes the general native implementation at the saved position. See [async support](async-guide.md) and [AOT ABI v7](spec/aot-abi-v7.md).
 
 ## Declaring an SDK operation
 
@@ -116,7 +116,7 @@ fn native_async_start(
 fn native_async_cancel(&mut self, id: OperationId);
 ```
 
-`Request` contains an opaque operation identity, operation name, version, and owned argument values. `OwnedValue` supports null, number, Boolean, string, and buffer. The provider selects its implementation using the trusted operation name/version and submits exactly one terminal outcome:
+`Request` contains an opaque operation identity, operation name, version, and owned argument values. `OwnedValue` supports null, number, Boolean, string, buffer and opaque capabilities; bounded data trees are additionally supported for replies only. The provider selects its implementation using the trusted operation name/version and submits exactly one terminal outcome:
 
 ```rust
 completion.complete(Outcome::Resolved(OwnedValue::Number(42.0)))?;
@@ -137,6 +137,28 @@ Provider rules:
 The default platform implementation rejects unsupported async starts. Implementing the descriptor without a provider therefore does not fabricate successful device operations.
 
 The [test provider](../tests/fixtures/native-async-host.rs) is a complete deterministic implementation. It demonstrates queueing requests, completing them outside application execution, and cancelling by identity. It does not perform real I/O.
+
+## Typed metadata replies
+
+Trusted metadata bindings can return an owned tree instead of JSON text. Current SDK declarations use a typed `Promise<T>`, their binding metadata uses `result: 'value'` with version 2, and the corresponding Rust async registry declares `Type::Data`. The trusted registry supplies this contract; an application interface or type assertion cannot create it. `Type::Data` is accepted only as an asynchronous result, not an argument or a synchronous C/C++ library signature.
+
+A provider returns `OwnedValue::Data(OwnedData::Object(...))`, or another supported `OwnedData` tree. The tree contains null, finite binary64 numbers, Booleans, strings, arrays and ordered named fields. It contains no managed `Rc`, callbacks, getters, pointers or shared mutable application storage. Duplicate field names and nonfinite numbers are invalid. This is a bounded data contract, not arbitrary JavaScript serialization or a claim that an interface has a C struct layout.
+
+The runtime validates and constructs fresh owner-local arrays and null-prototype records before settling the Promise. Application code receives ordinary values without a JSON stringify/parse roundtrip or a reviver. The provider thread never runs application code. Existing version 1 metadata imports retain their original JSON-string result, so old packages remain compatible. Recompile source to select the newer SDK bindings; external network protocols and explicitly JSON-valued APIs are unchanged.
+
+| Owned metadata bound | Limit |
+| --- | --- |
+| Nesting depth, with root at zero | 32 |
+| Total tree nodes | 4,096 |
+| Fields in one object | 64 |
+| One field name | Within the total owned-data charge; native descriptor length is u16 |
+| Structural and owned-data charge per reply | 64 KiB |
+
+The charge includes tree nodes, fields and text, not just a serialized byte length. Ordinary managed-container and total-storage limits still apply during construction. Invalid data, a result-kind mismatch, or allocation failure follows the fatal provider/resource policy. Queue ownership, payload charging, backpressure and stale-completion handling remain unchanged.
+
+The synchronous construction scope scans managed-value storage once on entry and maintains a conservative growth bound. It rescans exactly near pressure or quota boundaries, retaining existing failure behavior when old values are released. Active/runtime storage outside this registry is accounted separately without traversing the value registry merely to subtract it again. This is local builder accounting, not a persistent heap cache: no application callbacks or native completion polls occur inside the scope. Existing completion-queue and post-operation budget checks still run.
+
+On ESP32, audio, networking or filesystem capabilities select the `native-data` feature. Firmware without it rejects a typed metadata import rather than attempting an unavailable operation. Host builds retain support even with `--no-default-features`.
 
 ## Completion queues, cancellation, and failures
 
@@ -223,7 +245,9 @@ target/debug/uvm-aot out/application.uvm --emit-llvm out/application.ll --emit-h
 
 The ESP networking and filesystem providers pass bounded typed descriptors from Rust to C. Argument construction uses a fixed stack array of at most eight descriptors. Submission copies descriptors, NUL-terminated text and one optional binary chunk into a single C-owned allocation; the worker never retains a pointer into Rust's request. Binary chunks remain limited to 4096 bytes, filesystem text to 256 bytes per value, and network text to 16 KiB in total. Embedded NUL in text is rejected; use a Buffer for binary data.
 
-Handles cross this internal boundary as exact kind, identity and generation fields. Completions encode the same fields in a fixed 17-byte record, preserving both 64-bit values without decimal formatting or JSON parsing. The internal layout does not change the `.uvm` package format, trusted import signatures, native-library ABI or SDK APIs. Configuration and metadata that an SDK API explicitly represents as JSON remain JSON.
+Handles cross this internal boundary as exact kind, identity and generation fields. Completions encode the same fields in a fixed 17-byte record, preserving both 64-bit values without decimal formatting or JSON parsing. The internal layout does not change the `.uvm` package format or native-library ABI. Version 2 metadata bindings use bounded owned data; explicitly JSON-valued configuration and version 1 results retain their JSON contracts.
+
+Selected metadata producers use the bounded internal `UMD\x01` descriptor, decoded into an owned tree before delivery. The current C descriptor builder permits at most 16 KiB. Decoder status instead uses a fixed 180-byte native record for its frequently sampled fields. These are same-process C/Rust transport layouts, not portable package or network formats; no borrowed pointer survives completion acknowledgement.
 
 The C allocation stays alive until completion acknowledgement or cancellation cleanup. A full runtime completion queue retains the owned outcome for retry; cancellation interrupts native I/O and waits for its current owner before freeing its buffer. TLS retries therefore keep the same buffer address. Ordinary application callbacks still resume only on their runtime owner.
 
@@ -233,6 +257,7 @@ The [native transport tests](../tests/native-transport.test.mjs) check C/Rust la
 
 - [Runtime tests](../runtime/src/native_async.rs) exercise cross-thread owned completions, owner-only resumption, cancellation, stale identities, partial-start rejection, panic/reset/drop cleanup, bounded queues, and copied mutable buffer views. They compare interpreter execution with an independent native ABI continuation fixture.
 - [Generated LLVM regression](../tests/native-async-aot.test.mjs) compiles source through trusted SDK metadata and executes real LLVM output at O0 and O2. It compares full interpreter/native snapshots, checks normal output against Node.js, and covers rejection/finally, cancellation, reset, and fatal provider errors.
+- [Metadata tests](../runtime/src/native_data.rs) cover malformed descriptors, structural/byte bounds, duplicate fields, nonfinite numbers and managed allocation limits. [Snapshot tests](../runtime/src/values_snapshot.rs) exercise the shared builder scope, exact budgets and isolation separately from provider replies.
 - [Trusted binding fixture](../tests/fixtures/native-async-bindings.rs) and [provider fixture](../tests/fixtures/native-async-host.rs) show the executable integration contract.
 
 Run the focused checks with:

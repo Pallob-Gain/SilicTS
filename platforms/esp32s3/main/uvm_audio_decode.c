@@ -313,20 +313,33 @@ esp_err_t uvm_audio_decode_pause(uvm_audio_decoder *s,bool pause,uvm_audio_cance
     if(!s)return ESP_ERR_INVALID_ARG;
     portENTER_CRITICAL(&s->mux);s->paused=pause;unsigned seq=++s->pause_seq;portEXIT_CRITICAL(&s->mux);return wait_control(s,false,seq,cancel,context);
 }
-esp_err_t uvm_audio_decode_info(uvm_audio_decoder *s,char *text,size_t size){
-    if(!s||!text||size<512)return ESP_ERR_INVALID_ARG;
-    /* Copy a coherent scalar snapshot under lock; JSON formatting stays outside
-     * the critical section and outside the audio render loop. */
+esp_err_t uvm_audio_decode_snapshot(uvm_audio_decoder *s,uvm_audio_status *status){
+    if(!s||!status)return ESP_ERR_INVALID_ARG;
+    memset(status,0,sizeof(*status));status->abi=1;
+    /* Only copy bounded scalar state under the decoder lock. */
     portENTER_CRITICAL(&s->mux);
-    bool failed=s->error!=ESP_OK,paused=s->paused,ended=s->ended,buffering=s->buffering;
-    unsigned rate=s->sample_rate,channels=s->channels,underruns=s->underruns,stack=s->stack_free;
-    unsigned levels[8];memcpy(levels,s->levels,sizeof(levels));
-    size_t buffered=s->used;uint64_t accepted=s->accepted,decoded=s->decoded,submitted=s->submitted;char detail[96];memcpy(detail,s->detail,sizeof(detail));
-    portEXIT_CRITICAL(&s->mux);
-    const char *state=failed?"error":ended?"ended":paused?"paused":buffering?"buffering":"playing";
-    int n=snprintf(text,size,"{\"state\":\"%s\",\"sampleRate\":%u,\"channels\":%u,\"encodedBytes\":%llu,\"decodedFrames\":%llu,\"playedFrames\":%llu,\"bufferedBytes\":%u,\"underruns\":%u,\"stackFree\":%u,\"levels\":[%u,%u,%u,%u,%u,%u,%u,%u],\"error\":\"%s\"}",state,rate,channels,(unsigned long long)accepted,(unsigned long long)decoded,(unsigned long long)submitted,(unsigned)buffered,underruns,stack,levels[0],levels[1],levels[2],levels[3],levels[4],levels[5],levels[6],levels[7],detail);
+    status->state=s->error!=ESP_OK?4:s->ended?3:s->paused?2:s->buffering?0:1;
+    status->sample_rate=s->sample_rate;status->channels=s->channels;
+    status->buffered_bytes=(uint32_t)s->used;status->underruns=s->underruns;status->stack_free=s->stack_free;
+    memcpy(status->levels,s->levels,sizeof(status->levels));
+    status->encoded_lo=(uint32_t)s->accepted;status->encoded_hi=(uint32_t)(s->accepted>>32);
+    status->decoded_lo=(uint32_t)s->decoded;status->decoded_hi=(uint32_t)(s->decoded>>32);
+    status->played_lo=(uint32_t)s->submitted;status->played_hi=(uint32_t)(s->submitted>>32);
+    memcpy(status->error,s->detail,sizeof(status->error));
+    portEXIT_CRITICAL(&s->mux);status->error[sizeof(status->error)-1]=0;
+    return ESP_OK;
+}
+esp_err_t uvm_audio_decode_info(uvm_audio_decoder *s,char *text,size_t size){
+    if(!text||size<512)return ESP_ERR_INVALID_ARG;
+    uvm_audio_status v;esp_err_t err=uvm_audio_decode_snapshot(s,&v);if(err!=ESP_OK)return err;
+    const char *states[]={"buffering","playing","paused","ended","error"};
+    unsigned long long accepted=((uint64_t)v.encoded_hi<<32)|v.encoded_lo;
+    unsigned long long decoded=((uint64_t)v.decoded_hi<<32)|v.decoded_lo;
+    unsigned long long played=((uint64_t)v.played_hi<<32)|v.played_lo;
+    int n=snprintf(text,size,"{\"state\":\"%s\",\"sampleRate\":%u,\"channels\":%u,\"encodedBytes\":%llu,\"decodedFrames\":%llu,\"playedFrames\":%llu,\"bufferedBytes\":%u,\"underruns\":%u,\"stackFree\":%u,\"levels\":[%u,%u,%u,%u,%u,%u,%u,%u],\"error\":\"%s\"}",states[v.state], (unsigned)v.sample_rate, (unsigned)v.channels,accepted,decoded,played, (unsigned)v.buffered_bytes, (unsigned)v.underruns, (unsigned)v.stack_free, (unsigned)v.levels[0], (unsigned)v.levels[1], (unsigned)v.levels[2], (unsigned)v.levels[3], (unsigned)v.levels[4], (unsigned)v.levels[5], (unsigned)v.levels[6], (unsigned)v.levels[7],v.error);
     return n>=0&&(size_t)n<size?ESP_OK:ESP_ERR_INVALID_SIZE;
 }
+
 esp_err_t uvm_audio_decode_close(uvm_audio_decoder **owner){
     if(!owner||!*owner)return ESP_OK;
     uvm_audio_decoder *s=*owner;

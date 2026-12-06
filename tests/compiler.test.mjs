@@ -295,7 +295,6 @@ test('console arguments preserve left-to-right effects and are evaluated exactly
 test('console rejects unsupported methods and native call syntax', () => {
 	for (const source of [
 		`console.warn('unsupported');`,
-		`console.log(console.log('inner'));`,
 		`console?.log('optional');`,
 		`console.log?.('optional');`,
 		`console.log<number>(1);`,
@@ -313,4 +312,9 @@ test('console logging remains forbidden in reactive bindings and legacy UVM1 han
 	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'App.tsx': `import {View,Text} from '@uvm/ui';
 		export function App(){return <View><Text>{console.log('bad binding')}</Text></View>;}` } }), /Reactive bindings cannot call console\.log/);
 	assert.throws(() => compileSource(app(`return <View><Button onClick={() => console.log('requires UVM2')}>Log</Button></View>;`)), /Unsupported expression: CallExpression/);
+});
+
+test('void-returning calls are valid undefined-valued expression operands',()=>{
+    const binary=compileSource("console.log(console.log('inner'));",{fileName:'main.ts'});
+    assert.ok(binary.length>16);
 });

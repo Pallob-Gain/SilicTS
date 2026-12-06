@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_ASYNC: usize = 256;
 #[derive(Debug)]
 pub(super) enum Callable {
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    GeneratorMethod(u8),
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    IteratorMethod(u8),
     Function {
         function: usize,
         captures: Vec<Value>,
@@ -501,6 +505,7 @@ mod tests {
                 Value::Callable(callable) => {
                     if seen.insert((1, Rc::as_ptr(&callable) as usize)) {
                         match &*callable {
+                            Callable::GeneratorMethod(_) | Callable::IteratorMethod(_)=>{},
                             Callable::Function { captures, .. } => {
                                 roots.extend(captures.iter().cloned())
                             }

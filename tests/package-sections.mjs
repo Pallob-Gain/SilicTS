@@ -15,6 +15,12 @@ export function packageSections(bytes) {
 		else if (tag === 2) offset++;
 		else if (tag === 3) string();
 		else if (tag === 5) offset += 9;
+		else if (tag === 6) { offset++; const length = u16(); offset += length; }
+		else if (tag === 7) string();
+		else if (tag === 8) {
+			for (let fields = u8(); fields > 0; fields--) { offset++; const length = u16(); offset += length; }
+		}
+		else if (tag === 9) offset++;
 		else assert.ok(tag === 0 || tag === 4, `Unknown constant tag ${tag}`);
 	}
 	table('states', 4);

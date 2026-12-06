@@ -218,9 +218,9 @@ static void ws_operation(job_t *j,const char *op) {
     if(upgrade) {
         if(r->owner.busy)return;
         if(r->response_started||r->body_left){fail(j,"WebSocket upgrade requires an unused body-free request");return;}
-        cJSON *metadata=cJSON_Parse(r->metadata);const cJSON *headers=cJSON_GetObjectItemCaseSensitive(metadata,"headers"),*method=cJSON_GetObjectItemCaseSensitive(metadata,"method");
+        const cJSON *metadata=r->metadata;const cJSON *headers=cJSON_GetObjectItemCaseSensitive(metadata,"headers"),*method=cJSON_GetObjectItemCaseSensitive(metadata,"method");
         char wire[512];int count=uvm_ws_handshake(cJSON_IsString(method)?method->valuestring:"",r->http11,headers,r->body_left,text_arg(j,1),wire,sizeof(wire));
-        cJSON_Delete(metadata);if(count<0){fail(j,"Invalid WebSocket upgrade request");return;}
+        if(count<0){fail(j,"Invalid WebSocket upgrade request");return;}
         httpd_req_t *request=uvm_http_acquire(&r->owner);if(!request){fail(j,"HTTP request is closing");return;}
         unlock();int offset=0;while(offset<count){int n=httpd_send(request,wire+offset,count-offset);if(n<=0)break;offset+=n;}lock();uvm_http_return(&r->owner);
         if(offset!=count||r->owner.closing){release_request(r,true);fail(j,"WebSocket upgrade write failed");return;}

@@ -248,7 +248,7 @@ impl Output {
             .paused = paused;
         self.shared.changed.notify_all();
     }
-    pub fn info(&self) -> String {
+    pub fn snapshot(&self) -> uvm_runtime::audio::DecoderInfo {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let label = if state.failure.is_some() {
             "error"
@@ -261,18 +261,23 @@ impl Output {
         } else {
             "playing"
         };
-        let message = serde_json::to_string(state.failure.as_deref().unwrap_or("")).unwrap();
-        format!(
-            "{{\"state\":\"{label}\",\"sampleRate\":{},\"channels\":{},\"encodedBytes\":{},\"decodedFrames\":{},\"playedFrames\":{},\"bufferedBytes\":{},\"underruns\":{},\"stackFree\":0,\"levels\":{:?},\"error\":{message}}}",
-            state.sample_rate,
-            state.channels,
-            state.encoded_bytes,
-            state.decoded_frames,
-            state.played_frames,
-            state.encoded.len(),
-            state.underruns,
-            state.levels
-        )
+        uvm_runtime::audio::DecoderInfo {
+            state: label,
+            sample_rate: state.sample_rate,
+            channels: state.channels as u32,
+            encoded_bytes: state.encoded_bytes,
+            decoded_frames: state.decoded_frames,
+            played_frames: state.played_frames,
+            buffered_bytes: state.encoded.len() as u32,
+            underruns: state.underruns.min(u32::MAX as u64) as u32,
+            stack_free: 0,
+            levels: state.levels.map(u32::from),
+            error: state.failure.clone().unwrap_or_default(),
+        }
+    }
+    #[cfg(test)]
+    pub fn info(&self) -> String {
+        self.snapshot().json()
     }
 }
 impl Drop for Output {

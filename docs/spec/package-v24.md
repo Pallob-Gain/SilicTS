@@ -61,6 +61,6 @@ rounding. Fatal numeric traps retain the existing cleanup and exception policy.
 
 Managed containers, captures and async frames store native scalars by value.
 Thread transfers copy the kind and bits. Exact primitive boundaries were introduced
-in AOT ABI v4; current native objects use [AOT ABI v6](aot-abi-v6.md). External
+in AOT ABI v4; current native objects use [AOT ABI v7](aot-abi-v7.md). External
 C-library ABI versions are independent: ABI1 remains binary64-only for numeric
 arguments, while [ABI2](native-library-abi-v2.md) preserves primitive kinds and bits.

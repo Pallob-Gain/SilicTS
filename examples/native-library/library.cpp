@@ -11,11 +11,11 @@ int32_t loopTest(int32_t count) {
     int32_t result = 0;
     for (int32_t i = 0; i < count; ++i) {
         // Perform some operation in the loop
-        // if(i%10000 == 0){
-        //     //yield or perform some periodic action
-        //     // For example, you could call a yield function here if available
-        //     yield();
-        // }
+        if(i%10000 == 0){
+            //yield or perform some periodic action
+            // For example, you could call a yield function here if available
+            //yield();
+        }
         result ++;
     }
     return result;

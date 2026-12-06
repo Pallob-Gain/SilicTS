@@ -12,7 +12,8 @@ import { app, heading, expected, props } from './ssr-fixtures.mjs';
 async function oracle(component = app) {
 	const directory = await mkdtemp(join(tmpdir(), 'silicts-ssr-'));
 	const sources = {
-		'ssr.mjs': 'let snapshotParses = 0; export function snapshotParseCalls() { return snapshotParses; }\n' + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace('@silicts/buffer', 'node:buffer').replace('@silicts/system', './system.mjs').replace('JSON.parse(encoded)', '(snapshotParses++, JSON.parse(encoded))'),
+		'ssr.mjs': "export { snapshotParseCalls } from './native.mjs';\n" + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace("'./native'", "'./native.mjs'").replace('@silicts/system', './system.mjs'),
+		'native.mjs': await readFile(new URL('./ssr-snapshot-reference.ts', import.meta.url), 'utf8'),
 		'system.mjs': "import { performance } from 'node:perf_hooks'; export const timer = { getMicroseconds: () => performance.now() * 1000 };",
 		'app.mjs': lowerHtmlSource(component, 'app.jsx', name => name.endsWith('heading.jsx') ? heading : undefined).replaceAll('@silicts/ssr', './ssr.mjs').replace("'./heading'", "'./heading.mjs'"),
 		'heading.mjs': lowerHtmlSource(heading, 'heading.jsx', () => undefined).replaceAll('@silicts/ssr', './ssr.mjs'),

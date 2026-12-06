@@ -101,32 +101,22 @@ pub(super) fn decimal(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
-pub(super) fn quote(out: &mut String, value: &str) {
-    crate::json_string(out, value);
-}
-pub(super) fn object_json(values: impl IntoIterator<Item = (String, String)>) -> String {
-    let mut out = String::from("{");
-    for (i, (key, value)) in values.into_iter().enumerate() {
-        if i != 0 {
-            out.push(',');
-        }
-        quote(&mut out, &key);
-        out.push(':');
-        quote(&mut out, &value);
-    }
-    out.push('}');
-    out
-}
 impl Head {
-    pub fn json(&self) -> String {
-        let mut out = String::from("{\"method\":");
-        quote(&mut out, &self.method);
-        out.push_str(",\"path\":");
-        quote(&mut out, &self.path);
-        out.push_str(",\"headers\":");
-        out.push_str(&object_json(self.headers.clone()));
-        out.push('}');
-        out
+    pub fn metadata(&self) -> crate::native_async::OwnedData {
+        use crate::native_async::OwnedData;
+        OwnedData::Object(vec![
+            ("method".into(), OwnedData::String(self.method.clone())),
+            ("path".into(), OwnedData::String(self.path.clone())),
+            (
+                "headers".into(),
+                OwnedData::Object(
+                    self.headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), OwnedData::String(value.clone())))
+                        .collect(),
+                ),
+            ),
+        ])
     }
 }
 

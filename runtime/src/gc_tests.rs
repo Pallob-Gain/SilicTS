@@ -776,3 +776,53 @@ fn gc_teardown_severs_managed_root_chains_before_runtime_field_drop() {
     drop(runtime);
     assert!(probes.iter().all(|array| array.strong_count() == 0));
 }
+
+#[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+#[test]
+fn gc_traces_named_array_properties_and_clears_them_on_disposal() {
+    let mut native = NativeState::default();
+    let value = native.values.new_array(Vec::new(), 0).unwrap();
+    native
+        .values
+        .set(&value, "self".into(), value.clone(), 0)
+        .unwrap();
+    let Value::Array(array) = &value else {
+        unreachable!()
+    };
+    let weak = Rc::downgrade(array);
+    drop(value);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 2);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(native.values.storage_bytes(), 0);
+    let value = native.values.new_array(Vec::new(), 0).unwrap();
+    native
+        .values
+        .set(&value, "self".into(), value.clone(), 0)
+        .unwrap();
+    native.values.clear();
+    let Value::Array(array) = value else {
+        unreachable!()
+    };
+    assert!(array.borrow().named_properties.is_none());
+    assert_eq!(native.values.storage_bytes(), 0);
+}
+
+#[test]
+fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliases() {
+    let mut native = NativeState::default();
+    let layout = Rc::new(crate::record_layout::Layout::new(vec![("field".into(), 11)]).unwrap());
+    let value = native.values.new_record(layout, 0).unwrap();
+    native.values.set(&value, "field".into(), Value::Number(1.0), 0).unwrap();
+    let Value::Object(object) = &value else { unreachable!() };
+    assert!(object.borrow().properties.is_packed());
+    let weak = Rc::downgrade(object);
+    native.values.set(&value, "field".into(), value.clone(), 0).unwrap();
+    assert!(!object.borrow().properties.is_packed());
+    let alias = value.clone();
+    drop(value);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    drop(alias);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(native.values.storage_bytes(), 0);
+}

@@ -16,9 +16,9 @@ fn primitive_kind(kind: usize) -> Option<u8> {
 }
 
 pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
-    const ARITIES: [usize; 34] = [
+    const ARITIES: [usize; 36] = [
         1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2,
-        2, 4, 4, 5,
+        2, 4, 4, 5, 2, 1,
     ];
     if operation == 18 {
         (1..=32).contains(&arguments)
@@ -338,6 +338,12 @@ impl Registry {
                 if source.kind == 9 {
                     return Err("DataView has no indexed elements".into());
                 }
+                if op == 7 {
+                    return match indexed_position(args[1], source.length)? {
+                        Some(index) => get(source, index),
+                        None => Ok(Value::Null),
+                    };
+                }
                 let mut n = number(1)?;
                 if op == 30 {
                     n = if n.is_nan() { 0.0 } else { n.trunc() };
@@ -352,7 +358,7 @@ impl Registry {
             }
             8 => {
                 let target = view(args[0])?;
-                let n = number(1)?;
+                let index = indexed_position(args[1], target.length)?;
                 let value = if primitive_kind(target.kind).is_some() {
                     args[2].clone()
                 } else {
@@ -361,8 +367,8 @@ impl Registry {
                 if target.kind == 9 {
                     return Err("DataView has no indexed elements".into());
                 }
-                if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n < target.length as f64 {
-                    set(target, n as usize, &value)?;
+                if let Some(index) = index {
+                    set(target, index, &value)?;
                 }
                 Ok(args[2].clone())
             }
@@ -793,6 +799,15 @@ impl Registry {
                     _ => false,
                 }))
             }
+            34 => {
+                let source = view(args[0])?;
+                if source.kind == 9 { return Err("DataView has no callback methods".into()); }
+                self.owned(source.kind, exact_index(args[1], 0)?, other)
+            }
+            35 => {
+                if !matches!(args[0], Value::Callable(_)) { return Err("binary callback must be callable".into()); }
+                Ok(Value::Undefined)
+            }
             32 | 33 => {
                 let target = view(args[0])?;
                 if target.kind != 9 && target.kind != 10 {
@@ -853,6 +868,37 @@ fn string(v: &Value) -> Result<&str> {
         Err("expected a string".into())
     }
 }
+/// A <=32-bit integer is already exact and integral. Keep its indexed access
+/// entirely integer on MCUs without binary64 hardware. Other kinds retain the
+/// original Number boundary, including precision-loss errors for wide integers.
+fn indexed_position(value: &Value, length: usize) -> Result<Option<usize>> {
+    if let Value::Primitive(value) = value {
+        if (1..=6).contains(&value.kind) {
+            let index = match value.kind {
+                1 | 3 | 5 => value.bits as u32,
+                kind => {
+                    let signed = match kind {
+                        2 => value.bits as i8 as i32,
+                        4 => value.bits as i16 as i32,
+                        6 => value.bits as i32,
+                        _ => unreachable!(),
+                    };
+                    if signed < 0 {
+                        return Ok(None);
+                    }
+                    signed as u32
+                }
+            };
+            return Ok(usize::try_from(index).ok().filter(|&index| index < length));
+        }
+    }
+    let index = value.number()?;
+    Ok(
+        (index.is_finite() && index.fract() == 0.0 && index >= 0.0 && index < length as f64)
+            .then_some(index as usize),
+    )
+}
+
 fn index(v: &Value, default: usize) -> Result<usize> {
     if null(v) {
         return Ok(default);
@@ -1188,6 +1234,11 @@ fn hex(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+// Share the existing bounded decoder with sealed Buffer ToPrimitive conversion.
+#[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
+pub(super) fn utf8_text(value: &Value) -> Result<String> {
+    decode(bytes(value)?.as_ref(), Encoding::Utf8)
+}
 fn decode(bytes: &[u8], enc: Encoding) -> Result<String> {
     let max = match enc {
         Encoding::Hex => bytes.len().saturating_mul(2),
@@ -1307,6 +1358,147 @@ mod tests {
         length: usize,
     ) -> Value {
         invoke(registry, 2, &[n(kind), backing, n(offset), n(length)])
+    }
+
+    fn primitive(kind: u8, bits: u64) -> Value {
+        Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap())
+    }
+
+    #[test]
+    fn integer_index_shortcut_matches_number_boundary_for_all_kinds() {
+        let original =
+            |value: &Value, length: usize| -> Result<Option<usize>> {
+                let index = value.number()?;
+                Ok((index.is_finite()
+                    && index.fract() == 0.0
+                    && index >= 0.0
+                    && index < length as f64)
+                    .then_some(index as usize))
+            };
+        let mut values = vec![
+            Value::Null,
+            Value::Undefined,
+            Value::Bool(false),
+            Value::String("bad".into()),
+        ];
+        for kind in 1..=8 {
+            let width = super::super::primitives::width(kind).unwrap();
+            let mask = u64::MAX >> (64 - width);
+            for bits in [0, 1, 3, 4, mask >> 1, 1 << (width - 1), mask] {
+                values.push(primitive(kind, bits));
+            }
+        }
+        values.push(primitive(7, 9_007_199_254_740_993));
+        values.push(primitive(8, 9_007_199_254_740_993));
+        for value in [
+            -0.0,
+            -1.0,
+            0.5,
+            3.0,
+            4.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from(u32::MAX),
+        ] {
+            values.extend([
+                Value::Number(value),
+                primitive(9, u64::from((value as f32).to_bits())),
+                primitive(10, value.to_bits()),
+            ]);
+        }
+        for value in values {
+            for length in [0, 1, 4, 256, 65_536, MAX_BUFFER_BYTES] {
+                assert_eq!(
+                    indexed_position(&value, length),
+                    original(&value, length),
+                    "value={value:?}, length={length}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_index_access_retains_alias_ownership_and_validation_order() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(8)]);
+        let source = array(&mut registry, 1, backing.clone(), 2, 4);
+        let alias = invoke(&mut registry, 10, &[source.clone(), n(1), n(3)]);
+        let dataview = array(&mut registry, 9, backing.clone(), 0, 8);
+        drop(backing);
+        for kind in 1..=6 {
+            invoke(
+                &mut registry,
+                8,
+                &[alias.clone(), primitive(kind, 0), n(17 + kind as usize)],
+            );
+            assert_eq!(
+                invoke(&mut registry, 7, &[source.clone(), primitive(kind, 1)]),
+                n(17 + kind as usize)
+            );
+            assert_eq!(
+                invoke(&mut registry, 7, &[alias.clone(), primitive(kind, 2)]),
+                Value::Null
+            );
+            invoke(
+                &mut registry,
+                8,
+                &[alias.clone(), primitive(kind, 2), n(255)],
+            );
+            if kind % 2 == 0 {
+                let bits = u64::MAX >> (64 - super::super::primitives::width(kind).unwrap());
+                assert_eq!(
+                    invoke(&mut registry, 7, &[alias.clone(), primitive(kind, bits)]),
+                    Value::Null
+                );
+                invoke(
+                    &mut registry,
+                    8,
+                    &[alias.clone(), primitive(kind, bits), n(255)],
+                );
+            }
+        }
+        drop(source);
+        assert_eq!(
+            invoke(&mut registry, 7, &[alias.clone(), primitive(5, 0)]),
+            n(23)
+        );
+        let invalid = Value::String("bad".into());
+        let zero = primitive(5, 0);
+        let outside = primitive(5, u32::MAX as u64);
+        // Reads reject DataView before inspecting its index. Stores preserve
+        // index, value, then DataView validation, even for an out-of-range index.
+        assert_eq!(
+            registry
+                .operation(7, &[&dataview, &invalid], 0)
+                .unwrap_err(),
+            "DataView has no indexed elements"
+        );
+        let number_error = invalid.number().unwrap_err();
+        assert_eq!(
+            registry
+                .operation(8, &[&dataview, &invalid, &zero], 0)
+                .unwrap_err(),
+            number_error
+        );
+        assert_eq!(
+            registry
+                .operation(8, &[&dataview, &zero, &invalid], 0)
+                .unwrap_err(),
+            number_error
+        );
+        assert_eq!(
+            registry
+                .operation(8, &[&alias, &outside, &invalid], 0)
+                .unwrap_err(),
+            number_error
+        );
+        assert_eq!(
+            registry
+                .operation(8, &[&dataview, &outside, &zero], 0)
+                .unwrap_err(),
+            "DataView has no indexed elements"
+        );
     }
 
     #[test]
