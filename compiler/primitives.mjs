@@ -95,6 +95,11 @@ export class PrimitiveLanguage {
 	context(node) {
 		try { return this.typeKind(this.compiler.checker.getContextualType(node)); } catch { return 0; }
 	}
+	/** True when the expression is a string or a union that includes a string (for example a ternary of literals). */
+	stringLike(node) {
+		const type = this.compiler.checker.getTypeAtLocation(node);
+		return type.isUnion() ? type.types.some(member => member.flags & ts.TypeFlags.StringLike) : !!(type.flags & ts.TypeFlags.StringLike);
+	}
 	kind(node, seen = new Set()) {
 		if (!node || seen.has(node)) return 0;
 		seen.add(node); node = unparen(node);
@@ -111,8 +116,11 @@ export class PrimitiveLanguage {
 			const declaration = this.compiler.checker.getResolvedSignature(node)?.declaration;
 			if (declaration && !declaration.type) return this.inferredReturn(declaration, seen);
 		}
-		if (ts.isBinaryExpression(node) && (binaryOps.get(node.operatorToken.kind) ?? 99) < 12)
+		if (ts.isBinaryExpression(node) && (binaryOps.get(node.operatorToken.kind) ?? 99) < 12) {
+			// String concatenation is not primitive arithmetic: a primitive operand must not type the whole concatenation.
+			if (node.operatorToken.kind === ts.SyntaxKind.PlusToken && [node.left, node.right].some(value => this.stringLike(value))) return 0;
 			return this.kind(node.left, seen) || this.kind(node.right, seen);
+		}
 		if (ts.isPrefixUnaryExpression(node) && node.operator !== ts.SyntaxKind.ExclamationToken || ts.isPostfixUnaryExpression(node)) return this.kind(node.operand, seen);
 		if (ts.isConditionalExpression(node)) return this.kind(node.whenTrue, seen) || this.kind(node.whenFalse, seen);
 		return 0;
@@ -211,7 +219,7 @@ export class PrimitiveLanguage {
 		if (ts.isBinaryExpression(node)) {
 			const token = node.operatorToken.kind, leftKind = this.kind(node.left), rightKind = this.kind(node.right);
 			if (token === ts.SyntaxKind.EqualsToken) this.checkNumberBoundary(node.left, node.right);
-			if (token === ts.SyntaxKind.PlusToken && [node.left, node.right].some(value => checker.getTypeAtLocation(value).flags & ts.TypeFlags.StringLike)) return;
+			if (token === ts.SyntaxKind.PlusToken && [node.left, node.right].some(value => this.stringLike(value))) return;
 			const operation = binaryOps.get(token), compound = compoundOps.get(token);
 			if (operation >= 12 && (leftKind || rightKind)) {
 				const bigint = this.compiler.libraryLanguage?.bigint.nativeComparison(fn, node, leftKind, rightKind, operation);

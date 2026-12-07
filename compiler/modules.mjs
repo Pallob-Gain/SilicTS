@@ -6,7 +6,7 @@ import { WIDGET_DEFINITIONS } from '../sdk/widgets/bindings.mjs';
 const sdkExports = new Map([
 	['@uvm/widgets', new Set(Object.keys(WIDGET_DEFINITIONS))],
 	['@uvm/core', new Set(['state', 'log'])],
-	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'state', 'render'])],
+	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'Slider', 'state', 'stateTuple', 'stateObject', 'render'])],
 	['@uvm/target', new Set(['target'])],
 	['@uvm/buffer', new Set(['Buffer'])],
 ]);

@@ -117,6 +117,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 	for (const child of children) {
 		if (ts.isJsxText(child) && !child.text.trim() || ts.isJsxExpression(child) && !child.expression) continue;
 		if (!definition.container) compiler.fail(child, `${api.name} cannot contain children`);
+		if (ts.isJsxExpression(child) && compiler.components?.mapChildren(child.expression, id)) continue;
 		compiler.widget(child, id);
 	}
 	if (definition.kind === 14) {

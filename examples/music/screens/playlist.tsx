@@ -7,21 +7,20 @@ import { width, pageHeight, inset, listWidth, paper, ink, muted, accent, pearl, 
 
 interface Selection {
 	playing: State<boolean>;
-	trackRequest: State<number>;
+	trackRequest: State<i32>;
 }
 
 export interface PlaylistProps extends Selection {
-	volume: State<number>;
+	volume: State<u8>;
 	status: State<string>;
 	duration: State<string>;
-	slot0: State<string>; slot1: State<string>; slot2: State<string>;
-	slot3: State<string>; slot4: State<string>; slot5: State<string>;
+	slots: [State<string>, State<string>, State<string>, State<string>, State<string>, State<string>];
 }
 
-function TrackRow(props: Selection & { index: number; label: State<string> }) {
+function TrackRow(props: Selection & { key:usize, index: usize; label: State<string> }) {
 	return (
 		<View visible={props.label.value !== ''} style={{ width: listWidth, height: 33 }}>
-			<Button onClick={() => { props.trackRequest.value = props.index; props.playing.value = true; controlWake.notify(); }}
+			<Button onClick={() => { props.trackRequest.value = i32(props.index); props.playing.value = true; controlWake.notify(); }}
 				style={{ width: listWidth, height: 32, padding: 6, backgroundColor: paper, color: ink, textAlign: 'left', fontSize: 14 }}>{props.label.value}</Button>
 			<View style={{ width: listWidth, height: 1, backgroundColor: pearl }} />
 		</View>
@@ -43,12 +42,9 @@ export function Playlist(props: PlaylistProps) {
 			</View>
 			<Text style={{ width: listWidth, height: 22, fontSize: 11, color: muted }}>{props.status.value}</Text>
 			<ScrollView style={{ width: width, height: pageHeight - 80, padding: inset, backgroundColor: paper }}>
-				<TrackRow index={0} label={props.slot0} trackRequest={props.trackRequest} playing={props.playing} />
-				<TrackRow index={1} label={props.slot1} trackRequest={props.trackRequest} playing={props.playing} />
-				<TrackRow index={2} label={props.slot2} trackRequest={props.trackRequest} playing={props.playing} />
-				<TrackRow index={3} label={props.slot3} trackRequest={props.trackRequest} playing={props.playing} />
-				<TrackRow index={4} label={props.slot4} trackRequest={props.trackRequest} playing={props.playing} />
-				<TrackRow index={5} label={props.slot5} trackRequest={props.trackRequest} playing={props.playing} />
+				{props.slots.map((slot, index) => (
+					<TrackRow key={index} index={index} label={slot} trackRequest={props.trackRequest} playing={props.playing} />
+				))}
 			</ScrollView>
 		</View>
 	);

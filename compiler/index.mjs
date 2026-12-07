@@ -16,7 +16,7 @@ import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
 import { EnumLanguage } from './enums.mjs';
 import { SourceMapCollector } from './source-map.mjs';
-import { ComponentTemplates } from './components.mjs';
+import { ComponentTemplates, StateGroup } from './components.mjs';
 import { nativeWidget, attachCanvasReferences } from './widgets.mjs';
 import { capturedWidgetEvent } from './ui-events.mjs';
 import { isStaticScalarExpression, evaluateStaticScalar } from './static-values.mjs';
@@ -297,7 +297,7 @@ class Compiler {
 					!clause || clause.isTypeOnly || clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings) || statement.attributes)
 					this.fail(statement, 'Legacy components support named widget/state imports from @silicts/ui or @silicts/core (also @uvm/ui and @uvm/core)');
 				for (const item of clause.namedBindings.elements) {
-					const allowed = module === '@uvm/core' ? ['state'] : ['View', 'Text', 'Button', 'state'];
+					const allowed = module === '@uvm/core' ? ['state'] : ['View', 'Text', 'Button', 'state', 'stateTuple', 'stateObject'];
 					if (item.propertyName || item.isTypeOnly || !allowed.includes(item.name.text))
 						this.fail(item, 'Only unaliased View, Text, Button and state imports are supported');
 					this.imports.add(item.name.text);
@@ -347,15 +347,47 @@ class Compiler {
 			const init = declaration.initializer && unwrap(declaration.initializer);
 			const api = init && ts.isCallExpression(init) ? this.api(init.expression) : undefined;
 			if (!ts.isIdentifier(declaration.name) || !init || !ts.isCallExpression(init) ||
-				!api || api.name !== 'state' || !['@uvm/core', '@uvm/ui'].includes(api.module) ||
-				init.arguments.length !== 1 || (init.typeArguments?.length ?? 0) > 1)
-				this.fail(declaration, 'Component declarations must be const name = state(scalarLiteral)');
+				!api || !['state', 'stateTuple', 'stateObject'].includes(api.name) || !['@uvm/core', '@uvm/ui'].includes(api.module) ||
+				init.arguments.length !== 1 || (init.typeArguments?.length ?? 0) > 1 || (api.name !== 'state' && init.typeArguments?.length))
+				this.fail(declaration, 'Component declarations must be const name = state(scalarLiteral), stateTuple([...]) or stateObject({...})');
 			const name = declaration.name.text;
+			if (api.name !== 'state') {
+				this.stateSymbols.set(this.checker.getSymbolAtLocation(declaration.name), this.stateGroup(name, init, api.name));
+				continue;
+			}
 			if (this.states.length >= 1024) this.fail(declaration, 'At most 1024 states are supported');
 			this.stateIds.set(name, this.states.length);
 			this.stateSymbols.set(this.checker.getSymbolAtLocation(declaration.name), this.states.length);
 			this.states.push({ name: this.constant(name), initial: this.constant(this.primitiveLanguage.stateValue(init), init) });
 		}
+	}
+	/** Fixed-size groups lower to ordinary scalar states; the group itself is compile-time only. */
+	stateGroup(name, call, kind) {
+		const argument = unwrap(call.arguments[0]);
+		if (kind === 'stateTuple') {
+			if (!ts.isArrayLiteralExpression(argument) || argument.elements.length < 1 || argument.elements.length > 64 ||
+				argument.elements.some(element => ts.isSpreadElement(element)))
+				this.fail(call, 'stateTuple requires an array literal of 1 to 64 scalar literals');
+			return new StateGroup('array', argument.elements.map((element, index) => this.groupState(`${name}[${index}]`, element)), null);
+		}
+		if (!ts.isObjectLiteralExpression(argument) || argument.properties.length < 1 || argument.properties.length > 64)
+			this.fail(call, 'stateObject requires an object literal of 1 to 64 scalar literal fields');
+		const fields = new Map();
+		for (const property of argument.properties) {
+			if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)))
+				this.fail(property, 'stateObject supports literal property assignments only');
+			const key = property.name.text;
+			if (fields.has(key)) this.fail(property, `Duplicate state field ${key}`);
+			fields.set(key, this.groupState(`${name}.${key}`, property.initializer));
+		}
+		return new StateGroup('object', null, fields);
+	}
+	groupState(name, node) {
+		const initial = this.literal(node);
+		if (this.states.length >= 1024) this.fail(node, 'At most 1024 states are supported');
+		const id = this.states.length;
+		this.states.push({ name: this.constant(name), initial: this.constant(initial, node) });
+		return id;
 	}
 	widget(node, parent) {
 		node = unwrap(node);
@@ -446,6 +478,7 @@ class Compiler {
 			for (const child of children) {
 				if (ts.isJsxText(child) && !jsxText(child.text)) continue;
 				if (ts.isJsxExpression(child) && !child.expression) continue;
+				if (ts.isJsxExpression(child) && this.components?.mapChildren(child.expression, id)) continue;
 				this.widget(child, id);
 			}
 		} else {
@@ -730,7 +763,8 @@ class BootstrapCompiler extends Compiler {
 			if (resource) {
 				if (!(statement.declarationList.flags & ts.NodeFlags.Const)) this.fail(declaration, 'Resource handles must be declared with const');
 				this.openResource(resource, declaration, init);
-			} else if (this.isApiCall(init, '@uvm/core', 'state') || this.isApiCall(init, '@uvm/ui', 'state')) {
+			} else if (this.isApiCall(init, '@uvm/core', 'state') || this.isApiCall(init, '@uvm/ui', 'state') ||
+					this.isApiCall(init, '@uvm/ui', 'stateTuple') || this.isApiCall(init, '@uvm/ui', 'stateObject')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
 			} else if (!this.primitiveLanguage.kind(declaration.name) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
@@ -881,6 +915,8 @@ class BootstrapCompiler extends Compiler {
 			const symbol = this.resolveSymbol(node);
 			if (this.handles.has(symbol)) return this.handles.get(symbol);
 			if (this.staticValues.has(symbol)) return this.staticValues.get(symbol);
+			if (this.stateSymbols.get(this.checker.getSymbolAtLocation(node)) instanceof StateGroup)
+				this.fail(node, 'State groups must be read with a literal index (group[0]), a field (group.name) or a JSX map; they cannot be read as values or indexed at runtime');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
 			if (this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
@@ -1282,7 +1318,10 @@ class FunctionCompiler {
 	stateId(node) {
 		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === 'value') {
 			if (this.compiler.components) return this.compiler.components.state(node.expression, this.componentContext, this.stateSymbols);
-			if (ts.isIdentifier(node.expression)) return this.stateSymbols.get(this.compiler.checker.getSymbolAtLocation(node.expression));
+			if (ts.isIdentifier(node.expression)) {
+				const id = this.stateSymbols.get(this.compiler.checker.getSymbolAtLocation(node.expression));
+				return typeof id === 'number' ? id : undefined;
+			}
 		}
 	}
 	readTarget(node) {

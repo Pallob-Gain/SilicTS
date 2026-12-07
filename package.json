@@ -58,6 +58,12 @@
 
 		"build:desktop": "npm run silicts:build -- examples/desktop/main.ts --target desktop -o out/desktop.uvm",
 
+		"build:echo-bot:package": "npm run silicts:build -- examples/echo-bot/main.tsx --target ES3C28P --assets external -o out/echo-bot.uvm",
+		"build:echo-bot": "npm run build:echo-bot:package && npm run silicts:firmware -- out/echo-bot.uvm -o out/echo-bot-device --console usb",
+		"sim:echo-bot": "npm run build:echo-bot:package && npm run silicts:run -- out/echo-bot.uvm --gui",
+		"upload:echo-bot": "npm run upload:binary -- --directory out/echo-bot-device --port COM46",
+		"test:echo-bot": "cargo build -p uvm-runtime && node --test tests/echo-bot.test.mjs",
+
 		"build:encoder:package": "npm run silicts:build -- examples/encoder/main.ts --target uvm-esp32s3-reference -o out/encoder.uvm",
 		"build:encoder": "npm run build:encoder:package && npm run silicts:firmware -- out/encoder.uvm -o out/encoder-device",
 		"sim:encoder": "npm run build:encoder:package && npm run silicts:run -- out/encoder.uvm --gui",

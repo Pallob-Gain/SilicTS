@@ -64,9 +64,11 @@ fn rgb(pixels: &[u8], x: usize, y: usize) -> [u8; 3] {
         ((color & 31) * 255 / 31) as u8,
     ]
 }
-fn purple(color: [u8; 3]) -> bool {
-    let [r, g, b] = color.map(i32::from);
-    r > 100 && r < 220 && b - r > 25 && b - g > 25
+/// The ring's colours run from pale lilac (#e9dbfc, silence) to blue (#6f8af6):
+/// blue stays saturated while green trails it. White and grey never qualify.
+fn ring_color(color: [u8; 3]) -> bool {
+    let [_, g, b] = color.map(i32::from);
+    b >= 230 && b - g >= 30
 }
 fn capture(path: &Path, pixels: &[u8]) {
     let mut bmp = vec![0u8; 54];
@@ -201,16 +203,17 @@ drawSpectrum(levels);
         let bounds = renderer.native_rect(canvas).unwrap();
         assert_eq!(bounds.width(), 146.0);
         let center = bounds.center();
-        // The actual circular cover is112px across. Bars must remain visible
+        // The actual circular cover is 112px across. Bars must remain visible
         // immediately outside it at every angle, including inside its square
         // transparent corners. Checking geometry bytes alone misses occlusion.
+        // Bar centres sit 4.5 degrees clockwise of each 9-degree step from the top.
         let mut missing = Vec::new();
         for bar in 0..40 {
-            let angle = std::f64::consts::TAU * bar as f64 / 40.0;
+            let angle = std::f64::consts::TAU * (bar as f64 + 0.5) / 40.0;
             let x = (center.x + angle.sin() * 57.5).round() as i32;
             let y = (center.y - angle.cos() * 57.5).round() as i32;
             let visible = (-1..=1).any(|dy| {
-                (-1..=1).any(|dx| purple(rgb(&pixels, (x + dx) as usize, (y + dy) as usize)))
+                (-1..=1).any(|dx| ring_color(rgb(&pixels, (x + dx) as usize, (y + dy) as usize)))
             });
             if !visible {
                 missing.push(bar);
@@ -227,7 +230,7 @@ drawSpectrum(levels);
             .filter(|(x, y)| {
                 let radius =
                     ((*x as f64 - center.x).powi(2) + (*y as f64 - center.y).powi(2)).sqrt();
-                radius > 61.0 && purple(rgb(&pixels, *x, *y))
+                radius > 61.0 && ring_color(rgb(&pixels, *x, *y))
             })
             .count();
         if sample == 0 {

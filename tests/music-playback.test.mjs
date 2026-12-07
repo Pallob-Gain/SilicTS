@@ -7,10 +7,12 @@ import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
 import {startHost} from './network-fixtures.mjs';
 const root=resolve('.');
+// Transpile-only evaluation: the SilicTS native numeric casts are identities for in-range host numbers.
+const numericCasts='const u8=v=>v&255,u16=v=>v&65535,u32=v=>v>>>0,usize=v=>v,i32=v=>v|0,i64=v=>v,u64=v=>v,f32=Math.fround; ';
 async function helper(name){
 	const source=await readFile(join(root,'examples/music',name+'.ts'),'utf8');
 	const result=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}});
-	return import('data:text/javascript;base64,'+Buffer.from(result.outputText).toString('base64'));
+	return import('data:text/javascript;base64,'+Buffer.from(numericCasts+result.outputText).toString('base64'));
 }
 const {writeAll,finishPrefetch,readStationChunk}=await helper('playback');
 const {parseWav}=await helper('sources');

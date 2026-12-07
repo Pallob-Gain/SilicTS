@@ -109,3 +109,13 @@ test('LLVM native integer and floating operations agree with the interpreter at 
 		}
 	}
 });
+
+test('string concatenation with a native integer operand stays a string',async()=>{
+	const source=`const marker:string='> ';let index:usize=usize(2);console.log(marker+(index+1)+'. item');console.log('done');`;
+	assert.deepEqual((await execute(runtime,[compile(source,'hosyond-esp32s3-2.8cap').input])).logs,['> 3. item','done']);
+});
+
+test('string concatenation through a ternary-typed constant and a native integer stays a string',async()=>{
+	const source=`let index:usize=usize(0);const marker=index===usize(0)?'> ':'  ';console.log(marker+(index+1)+'. item');console.log('done');`;
+	assert.deepEqual((await execute(runtime,[compile(source,'hosyond-esp32s3-2.8cap').input])).logs,['> 1. item','done']);
+});

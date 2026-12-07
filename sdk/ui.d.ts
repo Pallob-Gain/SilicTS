@@ -18,6 +18,19 @@ declare module '@uvm/ui' {
 	export function state(value: null): State<null>;
 	/** Use an explicit native type, for example state<u32>(0), to retain its width. */
 	export function state<T extends number>(value: T): State<T>;
+	/** Scalar literal values accepted by fixed state groups. */
+	export type StateScalar = string | number | boolean | null;
+	type StateValueOf<T> = T extends string ? string : T extends number ? number : T extends boolean ? boolean : null;
+	/**
+	 * Fixed-size array of independent scalar states, declared at startup or in a component. The
+	 * length is the literal array length (1..64). Each element is one ordinary state.
+	 */
+	export function stateTuple<const T extends readonly StateScalar[]>(values: T): { -readonly [K in keyof T]: State<StateValueOf<T[K]>> };
+	/**
+	 * Fixed-shape object of independent scalar states (1..64 literal fields). Each field is one
+	 * ordinary state; the object itself exists only at compile time.
+	 */
+	export function stateObject<const T extends Record<string, StateScalar>>(values: T): { readonly [K in keyof T]: State<StateValueOf<T[K]>> };
 	/** Opaque compile-time TrueType asset supplied by a relative .ttf import. */
 	export interface FontSource { readonly __silictsFontSource: unique symbol }
 	/** One face serves both weights; a distinct bold face falls back to normal. */

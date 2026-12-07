@@ -4,7 +4,8 @@
 // Compressed codecs run in a native worker with bounded lookahead. PCM is only moved in bounded chunks: the application
 // never computes audio per sample, which is far too slow on the MCU.
 // The UI layout follows LVGL's music demo; see THIRD_PARTY_NOTICES.md.
-import { render, state } from '@silicts/ui';
+import { render, state, stateTuple } from '@silicts/ui';
+import type { State } from '@silicts/ui';
 import { open } from '@silicts/audio';
 import type { AudioDevice } from '@silicts/audio';
 import * as fs from '@silicts/fs/promises';
@@ -25,33 +26,28 @@ import { controlWake } from './control-wake';
 // UI callbacks only assign these bounded request states; the playback loop
 // below consumes them between audio chunks (sequential audio operations).
 const playing = state(false);
-const trackRequest = state(-1);
-const stepRequest = state(0);
-const seekRequest = state(-1);
+const trackRequest = state<i32>(-1);
+const stepRequest = state<i32>(0);
+const seekRequest = state<i32>(-1);
 // Idle sleeve from the LVGL demo; showTrack replaces it with the real source.
 const title = state('Waiting for true love');
 const artist = state('The John Smith Band');
 const detail = state('Rock · 1997');
-const cover = state(0);
-const position = state(0);
+const cover = state<u8>(0);
+const position = state<u8>(0);
 const elapsed = state('0:00');
 const duration = state('0:00');
 const seekable = state(true);
-const volume = state(60);
+const volume = state<u8>(60);
 const status = state('Ready — press ▶');
-const slot0 = state('   1. Spinning Wheels');
-const slot1 = state('');
-const slot2 = state('');
-const slot3 = state('');
-const slot4 = state('');
-const slot5 = state('');
+const slots = stateTuple(['   1. Spinning Wheels', '', '', '', '', '']);
 
 function App() {
 	return <MusicApp playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
 		title={title} artist={artist} detail={detail} cover={cover}
 		position={position} elapsed={elapsed} duration={duration} seekable={seekable}
 		volume={volume} status={status}
-		slot0={slot0} slot1={slot1} slot2={slot2} slot3={slot3} slot4={slot4} slot5={slot5} />;
+		slots={slots} />;
 }
 
 interface Track {
@@ -59,17 +55,17 @@ interface Track {
 	title: string;
 	artist: string;
 	sampleRate: 8000 | 16000 | 32000 | 44100 | 48000;
-	seconds: number;
+	seconds: u32;
 	path: string;
-	dataOffset: number;
-	dataBytes: number;
+	dataOffset: usize;
+	dataBytes: usize;
 	host: string;
-	port: number;
-	resource: number;
+	port: u16;
+	resource: i32;
 }
 
 /** Narrow an already validated rate to the codec's supported literal rates. */
-function supportedRate(value: number): 8000 | 16000 | 32000 | 44100 | 48000 {
+function supportedRate(value: u32): 8000 | 16000 | 32000 | 44100 | 48000 {
 	if (value === 8000) return 8000;
 	if (value === 16000) return 16000;
 	if (value === 32000) return 32000;
@@ -78,14 +74,14 @@ function supportedRate(value: number): 8000 | 16000 | 32000 | 44100 | 48000 {
 }
 
 let playlist: Track[] = [];
-let trackIndex = 0;
-let resumeBytes = 0;
-let volumeLevel = 60;
+let trackIndex: usize = 0;
+let resumeBytes: usize = 0;
+let volumeLevel: u8 = 60;
 
 /** Build one playlist record; keeps large literals out of big functions. */
 function makeTrack(kind: string, trackTitle: string, trackArtist: string,
-	sampleRate: 8000 | 16000 | 32000 | 44100 | 48000, seconds: number,
-	path: string, dataOffset: number, dataBytes: number, host: string, port: number, resource: number): Track {
+	sampleRate: 8000 | 16000 | 32000 | 44100 | 48000, seconds: u32,
+	path: string, dataOffset: usize, dataBytes: usize, host: string, port: u16, resource: i32): Track {
 	return { kind, title: trackTitle, artist: trackArtist, sampleRate, seconds, path, dataOffset, dataBytes, host, port, resource };
 }
 
@@ -94,32 +90,32 @@ function sleep(ms: number): Promise<void> {
 }
 
 
-function playedMicroseconds(bytes: number, sampleRate: number): number {
+function playedMicroseconds(bytes: usize, sampleRate: number): number {
 	return Math.floor(bytes * 1000000 / (sampleRate * 2));
 }
 
-function totalBytesOf(track: Track): number {
+function totalBytesOf(track: Track): usize {
 	return track.kind === 'resource' || track.kind === 'file' ? track.dataBytes : 0;
 }
 
-function seekOffset(track: Track, percent: number): number {
-	const bytes = Math.floor(totalBytesOf(track) * percent / 100);
-	return bytes - (bytes % 2);
+function seekOffset(track: Track, percent: i32): usize {
+	const bytes = Math.floor(Number(totalBytesOf(track)) * Number(percent) / 100);
+	return usize(bytes - (bytes % 2));
 }
 
-function slotLabel(index: number): string {
+function slotLabel(index: usize): string {
 	if (index >= playlist.length) return '';
 	const marker = index === trackIndex ? '▶ ' : '   ';
 	return marker + (index + 1) + '. ' + playlist[index].title;
 }
 
 function updateSlots(): void {
-	slot0.value = slotLabel(0);
-	slot1.value = slotLabel(1);
-	slot2.value = slotLabel(2);
-	slot3.value = slotLabel(3);
-	slot4.value = slotLabel(4);
-	slot5.value = slotLabel(5);
+	slots[0].value = slotLabel(0);
+	slots[1].value = slotLabel(1);
+	slots[2].value = slotLabel(2);
+	slots[3].value = slotLabel(3);
+	slots[4].value = slotLabel(4);
+	slots[5].value = slotLabel(5);
 }
 
 function showTrack(): void {
@@ -129,15 +125,15 @@ function showTrack(): void {
 	detail.value = track.kind === 'resource' ? 'Chiptune · Bundled PCM'
 		: track.kind === 'file' ? 'WAV · Mono PCM'
 		: track.kind === 'mp3' ? 'MP3 · Native decoding' : track.kind === 'aac' ? 'AAC · Native decoding' : 'Radio · MP3';
-	cover.value = trackIndex % 3;
+	cover.value = u8(trackIndex % 3);
 	seekable.value = track.kind === 'resource' || track.kind === 'file';
 	if (!seekable.value) position.value = 0;
 	duration.value = track.kind === 'station' ? 'LIVE' : track.kind === 'mp3' || track.kind === 'aac' ? 'STREAM' : formatTime(track.seconds);
 	updateSlots();
 }
 
-function showProgress(bytesPlayed: number, track: Track): void {
-	elapsed.value = formatTime(Math.floor(bytesPlayed / (track.sampleRate * 2)));
+function showProgress(bytesPlayed: usize, track: Track): void {
+	elapsed.value = formatTime(u32(Math.floor(Number(bytesPlayed) / (track.sampleRate * 2))));
 	if (track.kind !== 'station') {
 		const total = totalBytesOf(track);
 		const percent = total > 0 ? Math.floor(bytesPlayed * 100 / total) : 0;
@@ -148,9 +144,10 @@ function showProgress(bytesPlayed: number, track: Track): void {
 /** Apply queued track selection; returns true when the track changed. */
 function applyQueuedSelection(): boolean {
 	let switched = false;
-	const requested = trackRequest.value;
-	if (requested >= 0) {
+	const request = trackRequest.value;
+	if (request >= 0) {
 		trackRequest.value = -1;
+		const requested = usize(request);
 		if (requested < playlist.length && requested !== trackIndex) {
 			trackIndex = requested;
 			resumeBytes = 0;
@@ -161,7 +158,8 @@ function applyQueuedSelection(): boolean {
 	if (step !== 0) {
 		stepRequest.value = 0;
 		if (playlist.length > 0) {
-			trackIndex = (trackIndex + step + playlist.length) % playlist.length;
+			const count = i32(playlist.length);
+			trackIndex = usize((i32(trackIndex) + step + count) % count);
 			resumeBytes = 0;
 			switched = true;
 		}
@@ -169,7 +167,7 @@ function applyQueuedSelection(): boolean {
 	return switched;
 }
 
-function takeSeek(): number {
+function takeSeek(): i32 {
 	const seek = seekRequest.value;
 	if (seek >= 0) seekRequest.value = -1;
 	return seek;
@@ -198,17 +196,17 @@ async function applyChunkCommands(device: AudioDevice, track: Track): Promise<st
 	const wanted = volume.value;
 	if (wanted !== volumeLevel) {
 		volumeLevel = wanted;
-		await device.setVolume(wanted);
+		await device.setVolume(Number(wanted));
 	}
 	return '';
 }
 
-function rebaseline(track: Track, played: number): number {
+function rebaseline(track: Track, played: usize): number {
 	return timer.getMicroseconds() - playedMicroseconds(played, track.sampleRate);
 }
 
 /** Only the simulator needs artificial pacing; hardware is clocked by I2S. */
-async function paceChunk(device: AudioDevice, track: Track, played: number, baseline: number): Promise<void> {
+async function paceChunk(device: AudioDevice, track: Track, played: usize, baseline: number): Promise<void> {
 	if (!device.simulated) return;
 	const ahead = playedMicroseconds(played, track.sampleRate) - (timer.getMicroseconds() - baseline) - 100000;
 	if (ahead > 20000) await sleep(Math.floor(ahead / 1000));
@@ -229,7 +227,7 @@ async function animate(): Promise<void> {
 	setTimeout(animate, 150);
 }
 /** Audio output was already submitted. Visualization samples bounded native PCM. */
-function showChunk(pcm: Buffer, played: number, track: Track): void {
+function showChunk(pcm: Buffer, played: usize, track: Track): void {
 	spectrumBands(pcm, visualization.levels);
 	const now = timer.getMicroseconds();
 	if (now >= visualization.nextProgress) { visualization.nextProgress = now + 500000; showProgress(played, track); }
@@ -239,7 +237,7 @@ async function closeQuietly(device: AudioDevice): Promise<void> {
 	finally { await device.close(); }
 }
 /** Synchronous flash reads overlap the already submitted native write. */
-async function playResourceChunk(device: AudioDevice, pcm: Buffer, played: number, track: Track): Promise<Buffer> {
+async function playResourceChunk(device: AudioDevice, pcm: Buffer, played: usize, track: Track): Promise<Buffer> {
 	const writing = writeAll(device, pcm);
 	try {
 		const next = readResourceChunk(track, played);
@@ -248,17 +246,19 @@ async function playResourceChunk(device: AudioDevice, pcm: Buffer, played: numbe
 		return next;
 	} catch (error) { await writing; throw error; }
 }
-function readResourceChunk(track: Track, played: number): Buffer {
-	const request = Math.min(4096, track.dataBytes - played);
+function readResourceChunk(track: Track, played: usize): Buffer {
+	if (played >= track.dataBytes) return Buffer.alloc(0);
+	const remaining = track.dataBytes - played;
+	const request = remaining < 4096 ? remaining : 4096;
 	if (request < 2) return Buffer.alloc(0);
-	const chunk = resources.read(track.resource, track.dataOffset + played, request);
-	if (chunk.length !== request) throw new Error('Truncated bundled PCM data');
+	const chunk = resources.read(Number(track.resource), Number(track.dataOffset + played), Number(request));
+	if (chunk.length !== Number(request)) throw new Error('Truncated bundled PCM data');
 	return chunk;
 }
 
 /** Stream the bundled pre-rendered PCM resource in bounded synchronous reads. */
 async function playResource(track: Track): Promise<string> {
-	const device = await open({ sampleRate: track.sampleRate, volume: volumeLevel });
+	const device = await open({ sampleRate: track.sampleRate, volume: Number(volumeLevel) });
 	try {
 		let played = resumeBytes;
 		const baseline = rebaseline(track, played);
@@ -283,18 +283,19 @@ async function playResource(track: Track): Promise<string> {
 }
 
 /** Read the next even-sized PCM chunk; empty means the track is finished. */
-async function readFileChunk(file: fs.FileHandle, track: Track, played: number): Promise<Buffer> {
+async function readFileChunk(file: fs.FileHandle, track: Track, played: usize): Promise<Buffer> {
+	if (played >= track.dataBytes) return Buffer.alloc(0);
 	const remaining = track.dataBytes - played;
 	const request = remaining < 4096 ? remaining - (remaining % 2) : 4096;
 	if (request < 2) return Buffer.alloc(0);
-	const chunk = await file.read(request, track.dataOffset + played);
+	const chunk = await file.read(Number(request), Number(track.dataOffset + played));
 	const usable = chunk.length - (chunk.length % 2);
 	if (usable === 0) throw new Error('Truncated WAV data');
 	return usable === chunk.length ? chunk : chunk.subarray(0, usable);
 }
 
 /** Start source I/O while the previous PCM block is moving through DMA. */
-async function playFileChunk(device: AudioDevice, file: fs.FileHandle, pcm: Buffer, played: number, track: Track): Promise<Buffer> {
+async function playFileChunk(device: AudioDevice, file: fs.FileHandle, pcm: Buffer, played: usize, track: Track): Promise<Buffer> {
 	const writing = writeAll(device, pcm);
 	const next = finishPrefetch(writing, readFileChunk(file, track, played));
 	try { showChunk(pcm, played, track); }
@@ -304,7 +305,7 @@ async function playFileChunk(device: AudioDevice, file: fs.FileHandle, pcm: Buff
 async function playFile(track: Track): Promise<string> {
 	const file = await fs.open(track.path, 'r');
 	try {
-		const device = await open({ sampleRate: track.sampleRate, volume: volumeLevel });
+		const device = await open({ sampleRate: track.sampleRate, volume: Number(volumeLevel) });
 		try {
 			let played = resumeBytes;
 			const baseline = rebaseline(track, played);
@@ -332,7 +333,7 @@ async function playFile(track: Track): Promise<string> {
 }
 
 /** Native audio continues independently while owner-thread controls/graphics run. */
-async function encodedControls(decoder: EncodedAudio, source: {error: string; paused: boolean; pauseEpoch: number}): Promise<string> {
+async function encodedControls(decoder: EncodedAudio, source: {error: string; paused: boolean; pauseEpoch: u32}): Promise<string> {
 	let paused = false;
 	while (true) {
 		if (source.error !== '') throw new Error(source.error);
@@ -343,7 +344,7 @@ async function encodedControls(decoder: EncodedAudio, source: {error: string; pa
 			if (pause) clearSpectrum();
 			source.pauseEpoch++; await decoder.pause(pause); paused = pause; status.value = paused ? 'Paused' : 'Playing';
 		}
-		if (volume.value !== volumeLevel) { volumeLevel = volume.value; await decoder.setVolume(volumeLevel); }
+		if (volume.value !== volumeLevel) { volumeLevel = volume.value; await decoder.setVolume(Number(volumeLevel)); }
 		takeSeek(); // Compressed seeking requires a frame/sample index; not guessed byte offsets.
 		const info = await decoder.info();
 		if (info.error !== '') throw new Error(info.error);
@@ -352,7 +353,7 @@ async function encodedControls(decoder: EncodedAudio, source: {error: string; pa
 		else if (info.bufferedBytes >= 16384) visualization.buffered = true;
 		const levels = visualization.levels;
 		for (let index = 0; index < 8; index++) levels[index] = info.levels[index];
-		if (info.sampleRate > 0) elapsed.value = formatTime(Math.floor(info.playedFrames / info.sampleRate));
+		if (info.sampleRate > 0) elapsed.value = formatTime(u32(Math.floor(info.playedFrames / info.sampleRate)));
 		await controlWake.wait(150);
 	}
 }
@@ -426,7 +427,7 @@ async function addWavTrack(base: string, name: string): Promise<boolean> {
 			console.log('Skipping', name + ':', info.reason);
 			return false;
 		}
-		const seconds = Math.floor(info.dataBytes / (info.sampleRate * 2));
+		const seconds = u32(Math.floor(Number(info.dataBytes) / (Number(info.sampleRate) * 2)));
 		playlist.push(makeTrack('file', name.slice(0, name.length - 4), 'Drive ' + settings.drive,
 			supportedRate(info.sampleRate), seconds, path, info.dataOffset, info.dataBytes, '', 0, -1));
 		return true;
@@ -486,7 +487,7 @@ function addBundledTrack(): void {
 		return;
 	}
 	playlist.push(makeTrack('resource', 'Spinning Wheels', 'SilicTS chiptune',
-		supportedRate(wav.sampleRate), Math.floor(wav.dataBytes / (wav.sampleRate * 2)),
+		supportedRate(wav.sampleRate), u32(Math.floor(Number(wav.dataBytes) / (Number(wav.sampleRate) * 2))),
 		'', wav.dataOffset, wav.dataBytes, '', 0, bundled.id));
 }
 

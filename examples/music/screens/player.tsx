@@ -20,13 +20,13 @@ import loop from '../assets/btn_loop.png';
 
 export interface PlayerProps {
 	playing: State<boolean>;
-	stepRequest: State<number>;
-	seekRequest: State<number>;
+	stepRequest: State<i32>;
+	seekRequest: State<i32>;
 	title: State<string>;
 	artist: State<string>;
 	detail: State<string>;
-	cover: State<number>;
-	position: State<number>;
+	cover: State<u8>;
+	position: State<u8>;
 	elapsed: State<string>;
 	seekable: State<boolean>;
 	status: State<string>;

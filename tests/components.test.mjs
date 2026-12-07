@@ -101,3 +101,50 @@ test('components reject recursion, dynamic props, render effects, slots and unsu
 	const chain = Array.from({length:32}, (_,i) => `function Layer${i}():JSX.Element{return ${i===31?'<View/>':`<Layer${i+1}/>`};}`).join('\n');
 	assert.throws(() => compile(`import {View} from '@uvm/ui';${chain}export function App(){return <Layer0/>;}`), /32 levels/);
 });
+
+test('fixed state groups lower to scalar states for index, field, prop and map access', () => {
+	const binary = compile(`import {View,Text,Button,state,stateTuple,stateObject,type State} from '@uvm/ui';import {Row} from './row';
+		export function App(){
+			const names=stateTuple(['first','second','third']);
+			const meta=stateObject({title:'Song',count:0,ready:true});
+			return <View>
+				<Text>{names[0].value}:{meta.title.value}:{meta.count.value}</Text>
+				<Button onClick={()=>{names[1].value='B';meta.count.value++;}}>Change</Button>
+				<Row slots={names} meta={meta}/>
+			</View>;
+		}`, {
+		'row.tsx': `import {View,Text,type State} from '@uvm/ui';
+			export function Row(props:{slots:[State<string>,State<string>,State<string>];meta:{title:State<string>;count:State<number>;ready:State<boolean>}}){
+				return <View>{props.slots.map((slot,index)=><Text>{index}:{slot.value}</Text>)}<Text>{props.meta.title.value}:{props.meta.count.value}</Text></View>;
+			}`,
+	});
+	const initial = run(binary)[0];
+	assert.deepEqual(initial.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text),
+		['first:Song:0', '0:first', '1:second', '2:third', 'Song:0']);
+	const buttonId = initial.widgets.find(widget => widget.kind === 'Button').id;
+	const changed = run(binary, [`click ${buttonId}`]).at(-1);
+	assert.deepEqual(changed.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text),
+		['first:Song:1', '0:first', '1:B', '2:third', 'Song:1']);
+});
+
+test('module-level state groups are ordinary startup states shared by App and its props', () => {
+	const binary = compile(`import {View,Text,Button,stateTuple,stateObject} from '@uvm/ui';
+		const labels=stateTuple(['x','y']);const flags=stateObject({on:false});
+		export function App(){return <View><Text>{labels[0].value}{flags.on.value ? '!' : '?'}</Text><Button onClick={()=>{labels[1].value='z';flags.on.value=true;}}>Go</Button><Text>{labels[1].value}</Text></View>;}`);
+	const initial = run(binary)[0];
+	assert.deepEqual(initial.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text), ['x?', 'y']);
+	const buttonId = initial.widgets.find(widget => widget.kind === 'Button').id;
+	assert.deepEqual(run(binary, [`click ${buttonId}`]).at(-1).widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text), ['x!', 'z']);
+});
+
+test('state groups reject non-literal, empty, indexed-object and unknown-field access at compile time', () => {
+	for (const [source, expected] of [
+		[`const names=stateTuple([]);export function App(){return <View/>;}`, /stateTuple requires/],
+		[`const names=stateTuple(['a'+'b']);export function App(){return <View><Text>{names[0].value}</Text></View>;}`, /static scalar literal/],
+		[`const meta=stateObject({title:'a'});export function App(){return <View><Text>{meta.missing.value}</Text></View>;}`, /Unknown state field missing/],
+		[`const meta=stateObject({title:'a'});export function App(){return <View>{meta.map((item)=><Text>x</Text>)}</View>;}`, /requires an array group/],
+		[`export function App(){const bad=state([]);return <View/>;}`, /static scalar literal/],
+		[`const names=stateTuple(['a','b']);const i=0;export function App(){return <View><Text>{names[i].value}</Text></View>;}`, /literal integer/],
+	]) assert.throws(() => compile(`// @ts-nocheck
+		import {View,Text,state,stateTuple,stateObject} from '@uvm/ui';${source}`), expected);
+});

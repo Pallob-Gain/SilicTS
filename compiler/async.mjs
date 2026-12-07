@@ -99,7 +99,8 @@ export class AsyncLanguage {
 		if (!node) return false;
 		if(this.compiler.graph.isFunctionNamespace(node))return true;
 		if (this.compiler.resourceCall(node) ||
-			this.compiler.isApiCall(node, '@uvm/core', 'state') || this.compiler.isApiCall(node, '@uvm/ui', 'state')) return true;
+			this.compiler.isApiCall(node, '@uvm/core', 'state') || this.compiler.isApiCall(node, '@uvm/ui', 'state') ||
+			this.compiler.isApiCall(node, '@uvm/ui', 'stateTuple') || this.compiler.isApiCall(node, '@uvm/ui', 'stateObject')) return true;
 		if (ts.isObjectLiteralExpression(node)) return false;
 		if (this.compiler.staticShape(node) && !this.compiler.libraryLanguage?.object(this.compiler.checker.getTypeAtLocation(node))) return true;
 		if (ts.isIdentifier(node)) {

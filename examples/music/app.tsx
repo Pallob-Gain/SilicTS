@@ -12,21 +12,20 @@ import boldFont from './assets/fonts/Montserrat-Bold.ttf';
 
 export interface MusicProps {
 	playing: State<boolean>;
-	trackRequest: State<number>;
-	stepRequest: State<number>;
-	seekRequest: State<number>;
+	trackRequest: State<i32>;
+	stepRequest: State<i32>;
+	seekRequest: State<i32>;
 	title: State<string>;
 	artist: State<string>;
 	detail: State<string>;
-	cover: State<number>;
-	position: State<number>;
+	cover: State<u8>;
+	position: State<u8>;
 	elapsed: State<string>;
 	duration: State<string>;
 	seekable: State<boolean>;
-	volume: State<number>;
+	volume: State<u8>;
 	status: State<string>;
-	slot0: State<string>; slot1: State<string>; slot2: State<string>;
-	slot3: State<string>; slot4: State<string>; slot5: State<string>;
+	slots: [State<string>, State<string>, State<string>, State<string>, State<string>, State<string>]
 }
 
 export function MusicApp(props: MusicProps) {
@@ -43,8 +42,7 @@ export function MusicApp(props: MusicProps) {
 			<View visible={library.value} style={{ width: width, height: pageHeight }}>
 				<Playlist playing={props.playing} trackRequest={props.trackRequest}
 					volume={props.volume} status={props.status} duration={props.duration}
-					slot0={props.slot0} slot1={props.slot1} slot2={props.slot2}
-					slot3={props.slot3} slot4={props.slot4} slot5={props.slot5} />
+					slots={props.slots} />
 			</View>
 			<View style={{ width: width, height: footerHeight, alignItems: 'center', justifyContent: 'center' }}>
 				<Button onClick={() => library.value = !library.value}

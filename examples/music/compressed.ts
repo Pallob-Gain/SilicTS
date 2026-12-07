@@ -7,10 +7,10 @@ import {requestStream} from '@silicts/http/stream';
 import * as fs from '@silicts/fs/promises';
 export type {EncodedAudio, DecoderInfo};
 export interface EncodedReader { read(): Promise<Buffer>; close(): Promise<void> }
-export async function openDecoder(format: string, volume: number): Promise<EncodedAudio> {
+export async function openDecoder(format: string, volume: u8): Promise<EncodedAudio> {
 	return format === 'aac' ? await openAac({volume}) : await openMp3({volume});
 }
-export async function radioReader(host: string, port: number, path: string): Promise<EncodedReader> {
+export async function radioReader(host: string, port: u16, path: string): Promise<EncodedReader> {
 	const response = await requestStream({host, port, path, headers:{'icy-metadata':'0'}, timeoutMs:10000});
 	if (response.status !== 200 || response.headers['icy-metaint'] !== undefined) {
 		await response.close(); throw new Error('Radio requires HTTP 200 without ICY metadata');
@@ -54,7 +54,7 @@ export async function fileReader(path: string): Promise<EncodedReader> {
 }
 /** At most two bounded SDK chunks: current bytes plus one lookahead read.
  * Native decoding owns its independent 64 KiB encoded ring. */
-export interface FeedControl { paused: boolean; stopped: boolean; pauseEpoch: number }
+export interface FeedControl { paused: boolean; stopped: boolean; pauseEpoch: u32 }
 function sleep(): Promise<void> { return new Promise<void>(resolve => setTimeout(resolve, 50)); }
 // Only a paused producer allocates this waiter. The running path proceeds
 // directly to its real I/O Promise, avoiding redundant async checkpoints.

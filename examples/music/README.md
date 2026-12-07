@@ -66,20 +66,38 @@ The shared ref in [canvas.ts](canvas.ts) is attached with
 `spectrum.current.getContext('2d')`; there is no reactive command-array property
 on the application’s Canvas.
 
-Forty broad radial bars surround the album image. The cover's View and Image
-backgrounds are explicitly transparent, so the square image bounds do not hide
-the diagonal bars. Geometry uses precomputed `f32` directions, eight smoothed
-amplitude bands and two reused `Float32Array` buffers. Ten bars are prepared per
-synchronous turn, with timer yields between groups so the owner can deliver queued
-touch events and handle I/O. Two `context.strokeLines(...)` calls publish the completed frame
-for native rasterization; partial geometry is never displayed. Pause/clear
-invalidates unfinished work and restores cached short bars.
+The ring around the album image follows the spectrum drawing of the LVGL music
+demo. Its forty bars, twenty per side, mirror each other across the vertical
+axis. Their centres sit 9° apart, starting 4.5° from the top. Each bar starts
+under the 112 px cover and rests two pixels outside it. The cover's View and
+Image backgrounds are explicitly transparent, so the square image bounds do not
+hide the diagonal bars.
+
+Each frame derives four values from the eight amplitude levels, standing in for
+the demo's bass, low, mid and high spectrum bands. Raised-cosine weights spread
+them across 20, 8, 4 and 2 of the twenty bar positions on each side. Quiet
+frames rotate the ring by one position. Every second strong bass hit, at least
+six frames apart, moves the bars to the next offset in the demo's shuffle table.
+A bar's colour follows its length, in four steps from pale lilac (`#e9dbfc`) to
+blue (`#6f8af6`).
+
+Geometry uses precomputed `f32` directions and reused packed buffers. Ten bars
+are prepared per synchronous turn, with timer yields between groups so the owner
+can deliver queued touch events and handle I/O. The finished frame then replaces
+the previous one in a single synchronous batch: one `clearRect`, then one
+`context.strokeLines(...)` call for each colour in use, at most four. The
+renderer never shows partial geometry or an empty canvas between frames, which
+prevents flicker. Pause/clear invalidates unfinished work and restores the short
+resting bars.
 
 A single owner timer waits 150 ms after drawing completes before starting the
 next frame. Frames never overlap or catch up. Radio visual updates pause below
 8 KiB of buffered input and resume at 16 KiB, so refilling audio takes priority.
 This is adaptive pacing, not a fixed frame-rate guarantee. The album image
 remains a child above the persistent Canvas bitmap.
+
+The dated device measurements below used the earlier 40-bar animation. The ring
+has not been measured on the board.
 
 Transport, seek, track and volume callbacks notify the playback owner through
 [control-wake.ts](control-wake.ts). The existing 150 ms status timer remains a

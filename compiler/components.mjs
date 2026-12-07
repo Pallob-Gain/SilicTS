@@ -5,6 +5,15 @@ import { canvasReference } from './widgets.mjs';
 const unwrap = node => { while (ts.isParenthesizedExpression(node)) node = node.expression; return node; };
 const scalar = value => value === null || ['number', 'string', 'boolean'].includes(typeof value);
 
+/**
+ * Compile-time fixed group of independent scalar state ids. A group exists only in the
+ * compiler: every element is an ordinary state slot, so reads and writes cost the same as
+ * hand-written state declarations and no runtime object is created.
+ */
+export class StateGroup {
+	constructor(kind, members, fields) { this.kind = kind; this.members = members; this.fields = fields; }
+}
+
 /** Expand the retained widget tree at build time, without evaluating application source. */
 export class ComponentTemplates {
 	constructor(compiler, decodeText) { this.compiler = compiler; this.decodeText = decodeText; this.stack = []; this.declarations = new Set(); }
@@ -15,9 +24,40 @@ export class ComponentTemplates {
 	}
 	state(node, context = this.compiler.componentContext, states = this.compiler.stateSymbols) {
 		node = unwrap(node);
-		if (ts.isIdentifier(node)) return states.get(this.compiler.checker.getSymbolAtLocation(node));
+		if (ts.isIdentifier(node)) {
+			const id = states.get(this.compiler.checker.getSymbolAtLocation(node));
+			return typeof id === 'number' ? id : undefined;
+		}
 		const prop = this.prop(node, context);
 		if (prop?.kind === 'state') return prop.id;
+		return this.member(node, context, states);
+	}
+	group(node, context = this.compiler.componentContext, states = this.compiler.stateSymbols) {
+		node = unwrap(node);
+		if (ts.isIdentifier(node)) {
+			const value = states.get(this.compiler.checker.getSymbolAtLocation(node));
+			return value instanceof StateGroup ? value : undefined;
+		}
+		const prop = this.prop(node, context);
+		if (prop?.kind === 'group') return prop.group;
+	}
+	/** Resolves `group[index]` and `group.field` to the element's state id; other nodes yield undefined. */
+	member(node, context, states) {
+		if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
+			const group = this.group(node.expression, context, states);
+			if (!group) return undefined;
+			const index = unwrap(node.argumentExpression);
+			if (group.kind !== 'array') this.compiler.fail(node, 'Only array state groups support index access');
+			if (!ts.isNumericLiteral(index) || !Number.isInteger(Number(index.text)) || Number(index.text) >= group.members.length)
+				this.compiler.fail(node, `State index must be a literal integer from 0 to ${group.members.length - 1}`);
+			return group.members[Number(index.text)];
+		}
+		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text !== 'value') {
+			const group = this.group(node.expression, context, states);
+			if (!group || group.kind !== 'object') return undefined;
+			if (!group.fields.has(node.name.text)) this.compiler.fail(node.name, `Unknown state field ${node.name.text}`);
+			return group.fields.get(node.name.text);
+		}
 	}
 	expand(node, parent) {
 		const compiler = this.compiler;
@@ -43,15 +83,60 @@ export class ComponentTemplates {
 			const value = unwrap(attribute.initializer.expression), state = this.state(value);
 			if (state !== undefined) props.set(name, { kind: 'state', id: state });
 			else {
+				const group = this.group(value);
+				if (group) { props.set(name, { kind: 'group', group }); continue; }
 				const reference = canvasReference(compiler, value);
 				if (reference) { props.set(name, { kind: 'ref', node: reference }); continue; }
 				const forwarded = this.prop(value);
 				const constant = forwarded?.kind === 'scalar' ? forwarded.value : compiler.staticValue(value);
-				if (!scalar(constant)) compiler.fail(value, 'Component props support state handles and static scalar values only');
+				if (!scalar(constant)) compiler.fail(value, 'Component props support state handles, state groups and static scalar values only');
 				props.set(name, { kind: 'scalar', value: constant });
 			}
 		}
 		this.render(declaration, parent, props);
+		return true;
+	}
+	/**
+	 * Unrolls `group.map((item, index) => <Element/>)` over a fixed array group at build time.
+	 * Each iteration binds the item to one element's state and the index to a static scalar.
+	 */
+	mapChildren(node, parent) {
+		const compiler = this.compiler;
+		node = unwrap(node);
+		if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) ||
+			node.expression.questionDotToken || node.expression.name.text !== 'map') return false;
+		const group = this.group(node.expression.expression);
+		if (!group) return false;
+		const callback = node.arguments.length === 1 ? unwrap(node.arguments[0]) : undefined;
+		if (group.kind !== 'array' || !callback || !ts.isArrowFunction(callback) ||
+			callback.parameters.length < 1 || callback.parameters.length > 2 ||
+			callback.parameters.some(parameter => !ts.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken || parameter.questionToken))
+			compiler.fail(node, 'State group map requires an array group and one arrow callback with simple parameters');
+		const body = ts.isBlock(callback.body)
+			? (callback.body.statements.length === 1 && ts.isReturnStatement(callback.body.statements[0]) ? unwrap(callback.body.statements[0].expression ?? node) : undefined)
+			: unwrap(callback.body);
+		if (!body || !(ts.isJsxElement(body) || ts.isJsxSelfClosingElement(body)))
+			compiler.fail(callback, 'State group map callback must return one JSX element');
+		const [item, index] = callback.parameters;
+		const itemSymbol = compiler.checker.getSymbolAtLocation(item.name);
+		const indexSymbol = index && compiler.checker.getSymbolAtLocation(index.name);
+		const previousStates = compiler.stateSymbols;
+		const hadIndex = indexSymbol !== undefined && compiler.staticValues.has(indexSymbol);
+		const previousIndex = indexSymbol !== undefined ? compiler.staticValues.get(indexSymbol) : undefined;
+		compiler.stateSymbols = new Map(previousStates);
+		try {
+			group.members.forEach((id, position) => {
+				compiler.stateSymbols.set(itemSymbol, id);
+				if (indexSymbol !== undefined) compiler.staticValues.set(indexSymbol, position);
+				compiler.widget(body, parent);
+			});
+		} finally {
+			compiler.stateSymbols = previousStates;
+			if (indexSymbol !== undefined) {
+				if (hadIndex) compiler.staticValues.set(indexSymbol, previousIndex);
+				else compiler.staticValues.delete(indexSymbol);
+			}
+		}
 		return true;
 	}
 	render(declaration, parent = 65535, supplied = new Map()) {

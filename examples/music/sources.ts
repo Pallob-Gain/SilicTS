@@ -6,9 +6,9 @@
 export interface WavInfo {
 	ok: boolean;
 	reason: string;
-	sampleRate: number;
-	dataOffset: number;
-	dataBytes: number;
+	sampleRate: u32;
+	dataOffset: usize;
+	dataBytes: usize;
 }
 
 function hasTag(header: Buffer, offset: number, a: number, b: number, c: number, d: number): boolean {
@@ -40,20 +40,20 @@ export function parseWav(header: Buffer): WavInfo {
 		|| !hasTag(header, 0, 0x52, 0x49, 0x46, 0x46)
 		|| !hasTag(header, 8, 0x57, 0x41, 0x56, 0x45)) return invalidWav('not a RIFF/WAVE file');
 	let offset = 12;
-	let sampleRate = 0;
+	let sampleRate: u32 = 0;
 	let formatOk = false;
 	while (offset + 8 <= header.length) {
 		const size = header.readUInt32LE(offset + 4);
 		if (hasTag(header, offset, 0x66, 0x6d, 0x74, 0x20)) {
 			const problem = fmtProblem(header, offset, size);
 			if (problem !== '') return invalidWav(problem);
-			sampleRate = header.readUInt32LE(offset + 12);
+			sampleRate = u32(header.readUInt32LE(offset + 12));
 			formatOk = true;
 		} else if (hasTag(header, offset, 0x64, 0x61, 0x74, 0x61)) {
 			if (!formatOk) return invalidWav('data chunk before fmt chunk');
 			if (size < 2) return invalidWav('empty data chunk');
 			if (size % 2 !== 0) return invalidWav('incomplete PCM sample');
-			return { ok: true, reason: '', sampleRate, dataOffset: offset + 8, dataBytes: size };
+			return { ok: true, reason: '', sampleRate, dataOffset: usize(offset + 8), dataBytes: usize(size) };
 		}
 		offset += 8 + size + (size % 2);
 	}
