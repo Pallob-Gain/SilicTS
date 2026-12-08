@@ -239,6 +239,8 @@ pub(super) fn builtin(value: &Value, mode: &Value) -> Result<Value> {
     }
     Ok(match value {
         Value::Object(_) | Value::Array(_) => value.clone(),
+        #[cfg(feature = "threading")]
+        Value::Frozen(_) => value.clone(),
         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
         Value::BigInt(_) => value.clone(),
         Value::Undefined

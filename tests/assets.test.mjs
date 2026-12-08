@@ -6,9 +6,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
-import { compileSource } from '../compiler/index.mjs';
+import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { crc32, encodePackage } from '../compiler/bytecode.mjs';
-import { decodePng, ImageAssets } from '../compiler/assets.mjs';
+import { decodePng, ImageAssets, panelPixels } from '../compiler/assets.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -193,4 +193,60 @@ test('UVM5 allows embedded pixels above 1 MiB while retaining the smaller execut
 	const program = { minimumVersion: 5, constants: Array.from({ length: 17 }, () => 'x'.repeat(65536)), states: [], functions: [], widgets: [], bindings: [], events: [], handlers: [],
 		startup: 0, application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null }, assets: [], imageRefs: [] };
 	assert.throws(() => encodePackage(program), /prefix exceeds 1 MiB/);
+});
+
+test('panel conversion keeps LVGL RGB565 truncation and adds an alpha plane only for translucent images', () => {
+	// 0x87,0x45,0x23 keep their top 5/6/5 bits: 0x8000 | 0x0220 | 0x0004, little-endian.
+	const opaque = panelPixels(Buffer.from([255, 255, 255, 255, 0x87, 0x45, 0x23, 255]));
+	assert.equal(opaque.format, 'rgb565');
+	assert.deepEqual([...opaque.data], [0xff, 0xff, 0x24, 0x82]);
+	const translucent = panelPixels(redGreen);
+	assert.equal(translucent.format, 'rgb565a8');
+	assert.deepEqual([...translucent.data], [0x00, 0xf8, 0xe0, 0x07, 255, 128]);
+	const panel = new ImageAssets('embedded', true);
+	assert.equal(panel.add(asset('panel-opaque.png', rgba(1, 2, Buffer.from([255, 255, 255, 255, 0x87, 0x45, 0x23, 255])))), 0);
+	assert.deepEqual([panel.assets[0].format, panel.bytes], ['rgb565', 4]);
+});
+
+test('board targets compile images to RGB565 panel data in UVM36 while desktop keeps RGBA8', () => {
+	asset('logo.png', rgba(2, 1, redGreen));
+	asset('opaque.png', rgba(1, 2, Buffer.from([0x87, 0x45, 0x23, 255, 255, 255, 255, 255])));
+	const source = `import {View,Image,render} from '@silicts/ui'; import {createDisplay} from '@silicts/display';
+		import logo from './logo.png'; import opaque from './opaque.png';
+		const display=createDisplay({width:320,height:240});
+		function Screen(){return <View><Image source={logo}/><Image source={opaque}/></View>;} render(Screen,{display});`;
+	const fileName = join(temporary, 'panel.tsx'), target = 'uvm-esp32s3-reference';
+	const desktop = compileSource(source, { fileName });
+	assert.equal(desktop.toString('ascii', 0, 4), 'UVMR');
+	assert.deepEqual(execute(desktop)[0].assets.map(({ kind, byteLength }) => [kind, byteLength]), [['rgba8', 8], ['rgba8', 8]]);
+	const board = compileSource(source, { fileName, target });
+	assert.equal(board.toString('ascii', 0, 4), 'UVMa');
+	assert.deepEqual([board.readUInt16LE(4), board.readUInt16LE(6)], [36, 36]);
+	const pixels = [[0x00, 0xf8, 0xe0, 0x07, 255, 128], [0x24, 0x82, 0xff, 0xff]];
+	const [mounted, reply] = execute(board, ['assets']);
+	assert.equal(mounted.faulted, false);
+	assert.deepEqual(mounted.assets.map(({ kind, width, height, byteLength }) => [kind, width, height, byteLength]),
+		[['rgb565a8', 2, 1, 6], ['rgb565', 1, 2, 4]]);
+	assert.deepEqual(reply.assets.map(item => [...Buffer.from(item.data, 'base64')]), pixels);
+	// External sidecars name their format and hold the same panel bytes.
+	const artifact = compileSourceArtifact(source, { fileName, target, assets: 'external' });
+	const images = artifact.assets.filter(item => !item.path.endsWith('.ttf'));
+	assert.deepEqual(images.map(item => [item.format, item.path.slice(71), [...item.data]]),
+		[['rgb565a8', '.rgb565a8', pixels[0]], ['rgb565', '.rgb565', pixels[1]]]);
+	mkdirSync(join(temporary, 'assets'), { recursive: true });
+	for (const item of artifact.assets) writeFileSync(join(temporary, item.path), item.data);
+	const [, externalReply] = execute(artifact.binary, ['assets']);
+	assert.deepEqual(externalReply.assets.map(item => [...Buffer.from(item.data, 'base64')]), pixels);
+	// Packages older than UVM36 cannot carry panel formats.
+	const older = Buffer.from(board);
+	older.write('UVMZ', 0, 'ascii'); older.writeUInt16LE(35, 4); older.writeUInt16LE(35, 6);
+	const rejected = spawnSync(runtime, [asset(`${sequence++}.uvm`, older)], { cwd: root, encoding: 'utf8', timeout: 10000, input: 'quit\n' });
+	assert.notEqual(rejected.status, 0);
+	assert.match(rejected.stdout + rejected.stderr, /unsupported asset kind/);
+	const program = { minimumVersion: 35, constants: [], states: [], functions: [], widgets: [], bindings: [], events: [], handlers: [], startup: 0,
+		application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null },
+		assets: [{ width: 1, height: 1, format: 'rgb565', data: Buffer.alloc(2) }], imageRefs: [] };
+	assert.throws(() => encodePackage(program), /require UVM36/);
+	program.assets[0].format = 'rgb888';
+	assert.throws(() => encodePackage(program), /Unsupported image asset format rgb888/);
 });

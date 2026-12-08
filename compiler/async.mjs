@@ -235,6 +235,17 @@ export class AsyncLanguage {
 	call(fn, node) {
 		const expression = node.expression, args = [...node.arguments];
 		if (ts.isIdentifier(expression)) {
+			for (const name of ['requestAnimationFrame', 'cancelAnimationFrame']) if (this.global(expression, name)) {
+				// UVM35: an animation frame is a timer that waits for the host's next display frame.
+				this.use(fn, node);
+				this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 35);
+				if (args.length !== 1 || ts.isSpreadElement(args[0])) fn.fail(node, `${name} requires exactly one argument`);
+				if (name === 'cancelAnimationFrame') {
+					fn.emit(OP.CLEAR_TIMER, fn.expression(args[0])); return fn.loadConstant(null, node);
+				}
+				const callback = fn.expression(args[0]), result = fn.register(node);
+				fn.emit(OP.SET_TIMER, result, callback, fn.loadConstant(0, node) | 2 << 16); return result;
+			}
 			for (const name of ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval']) if (this.global(expression, name)) {
 				this.use(fn, node);
 				if (name.startsWith('clear')) {

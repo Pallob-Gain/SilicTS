@@ -67,6 +67,18 @@ test('Canvas context covers paths, transforms, alpha, clip, reset and bounded er
  const opcodes=new Set(snapshot.widgets[1].value.commands.map(command=>command.opcode));for(const opcode of [4,5,6,7,9,10,12,13,14,15,16,17,18,26,27,28,29,30])assert.ok(opcodes.has(opcode),String(opcode));
 });
 
+test('Canvas colours already in use are not sent again',()=>{
+ const snapshot=run(setup+`render(App,{display});const c=ref.current!.getContext('2d')!;
+ c.fillStyle='#123456';c.fillStyle='#123456';c.strokeStyle='#000000';c.fillRect(0,0,1,1);
+ c.save();c.fillStyle='#abcdef';c.restore();c.fillStyle='#123456';
+ c.reset();c.fillStyle='#000000';c.fillStyle='#123456';c.fill();console.log(c.fillStyle);`)[0];
+ assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));assert.deepEqual(snapshot.logs,['#123456']);
+ // The native context restores and resets its colour itself; only real changes are queued.
+ // A new context sends its first stroke colour even though it is the default.
+ const colours=snapshot.widgets[1].value.commands.filter(command=>command.opcode===19||command.opcode===20).map(command=>command.opcode+':'+command.color.toString(16));
+ assert.deepEqual(colours,['19:123456','20:0','19:abcdef','19:123456']);
+});
+
 test('roundRect preserves signed winding and emits circular quarter arcs',()=>{
  const snapshot=run(setup+`render(App,{display});const c=ref.current!.getContext('2d')!;
  c.beginPath();c.roundRect(10,20,60,40,8);

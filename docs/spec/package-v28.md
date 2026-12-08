@@ -30,6 +30,7 @@ Trusted native signatures, all asynchronous at binding version 1:
 - `silicts.audio.volume(Handle, Number) -> Void`
 - `silicts.audio.close(Handle) -> Void`
 - `silicts.audio.drain(Handle, Number) -> Void`
+- `silicts.audio.gain(Handle, Number) -> Void`, added later: output gain in whole decibels, 0..24, added to the volume of a PCM device. A compressed decoder handle is rejected with `EINVAL`. Runtimes that predate it reject packages that import it, as with any unknown binding.
 
 `silicts.audio.isSimulated() -> Boolean` is a synchronous trusted binding at version 1, also requiring UVM28 and selected audio metadata. It identifies the silent host model without submitting a worker operation. These added binding identities do not change the package layout.
 

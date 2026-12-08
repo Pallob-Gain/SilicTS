@@ -82,7 +82,7 @@ export async function packFirmwareAssets(input,assets,directory,flashLayout='ref
 	const chunks=[],entries=[];let size=0;
 	const source=await realpath(dirname(input));
 	for(const asset of assets.filter(asset=>asset.storage==='external')) {
-		if(!/^assets\/[a-f0-9]{64}\.(?:rgba8|bin|ttf)$/.test(asset.path))throw new Error('Invalid external asset path');
+		if(!/^assets\/[a-f0-9]{64}\.(?:rgba8|rgb565|rgb565a8|bin|ttf)$/.test(asset.path))throw new Error('Invalid external asset path');
 		const file=join(source,asset.path),info=await lstat(file),actual=await realpath(file);
 		if(!info.isFile()||info.isSymbolicLink()||!actual.startsWith(source+sep)||info.size!==asset.byteLength||info.size>4*1024*1024)throw new Error(`Invalid firmware asset ${asset.path}`);
 		const bytes=await readFile(file);if(crc32(bytes)!==(asset.crc32??asset.checksum))throw new Error(`Asset checksum mismatch: ${asset.path}`);

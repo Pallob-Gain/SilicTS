@@ -10,6 +10,7 @@ pub struct AssetDescriptor {
     pub id: usize,
     pub width: usize,
     pub height: usize,
+    pub format: crate::ImageFormat,
     pub byte_length: usize,
     pub external: bool,
 }
@@ -128,7 +129,7 @@ impl Renderer {
             {
                 return Err("Invalid image asset descriptor".into());
             }
-            let length = record.width * record.height * 4;
+            let length = record.width * record.height * record.format.bytes_per_pixel();
             total += length;
             if !record.external {
                 embedded += length;
@@ -143,6 +144,7 @@ impl Renderer {
                 id,
                 Asset {
                     size: [record.width, record.height],
+                    format: record.format,
                     byte_length: length,
                 },
             );
@@ -779,6 +781,7 @@ mod tests {
             id: 0,
             width: 1024,
             height: 1024,
+            format: crate::ImageFormat::Rgba8,
             byte_length: 4 * 1024 * 1024,
             external: false,
         };

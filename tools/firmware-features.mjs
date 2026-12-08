@@ -118,7 +118,9 @@ export function firmwareNetworkSelection(features) {
 // the builder, including direct display libraries that do not need LVGL.
 export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
-	if (features.touchDriver || features.audio || features.network || features.filesystem) sources.push('uvm_owner.c');
+	// The owner wakes for native completions; the display sender is one in every GUI build,
+	// and workers wake it when they complete one of its joins or Promise waits.
+	if (features.gui || features.touchDriver || features.audio || features.network || features.filesystem || features.threading) sources.push('uvm_owner.c');
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
 	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];

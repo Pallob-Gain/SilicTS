@@ -62,9 +62,13 @@ pub mod platform;
 mod storage_config;
 mod system;
 #[cfg(feature = "threading")]
+mod frozen;
+#[cfg(feature = "threading")]
 mod threading;
 #[cfg(all(feature = "threading", not(target_os = "espidf")))]
 mod threading_host;
+#[cfg(feature = "threading")]
+pub use threading::Wake as ThreadWake;
 use hardware::Hardware;
 pub use system::ExecutionControl;
 mod assets;
@@ -78,8 +82,8 @@ pub use fonts::{
 mod resources;
 use assets::Assets;
 pub use assets::{
-    AssetDescriptor, AssetStorage, ExternalAssetSource, MAX_ASSETS, MAX_ASSET_BYTES,
-    MAX_EXTERNAL_ASSET_BYTES,
+    AssetDescriptor, AssetStorage, ExternalAssetSource, PixelFormat, MAX_ASSETS,
+    MAX_ASSET_BYTES, MAX_EXTERNAL_ASSET_BYTES,
 };
 
 pub const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -145,6 +149,9 @@ enum Value {
     NativeHandle(Rc<native_async::ManagedHandle>),
     #[cfg(feature = "threading")]
     ThreadHandle(std::sync::Arc<threading::Handle>),
+    /// Read-only plain data received from another thread, shared in place.
+    #[cfg(feature = "threading")]
+    Frozen(frozen::Frozen),
 }
 
 impl PartialEq for Value {
@@ -178,6 +185,8 @@ impl PartialEq for Value {
             (Self::NativeHandle(a), Self::NativeHandle(b)) => Rc::ptr_eq(a, b),
             #[cfg(feature = "threading")]
             (Self::ThreadHandle(a), Self::ThreadHandle(b)) => std::sync::Arc::ptr_eq(a, b),
+            #[cfg(feature = "threading")]
+            (Self::Frozen(a), Self::Frozen(b)) => a.same(b),
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
@@ -198,6 +207,12 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    fn is_frozen(&self) -> bool {
+        #[cfg(feature = "threading")]
+        return matches!(self, Self::Frozen(_));
+        #[cfg(not(feature = "threading"))]
+        false
+    }
     fn string_bytes(&self) -> usize {
         match self {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -217,6 +232,9 @@ impl Value {
             Self::NativeHandle(_) => native_async::HANDLE_BYTES,
             #[cfg(feature = "threading")]
             Self::ThreadHandle(_) => std::mem::size_of::<threading::Handle>(),
+            // Each live reference is charged its subtree, like Buffer aliases.
+            #[cfg(feature = "threading")]
+            Self::Frozen(value) => value.bytes(),
             _ => 0,
         }
     }
@@ -267,6 +285,8 @@ impl Value {
             Self::NativeHandle(_) => "[NativeHandle]".into(),
             #[cfg(feature = "threading")]
             Self::ThreadHandle(_) => "[ThreadHandle]".into(),
+            #[cfg(feature = "threading")]
+            Self::Frozen(value) => value.display(),
             Self::Gpio(handle) => handle.display(),
             Self::Peripheral(handle) => handle.display(),
             Self::Watchdog(_) => "<Watchdog>".into(),
@@ -1017,6 +1037,8 @@ impl Package {
             b"UVMW" => 32,
             b"UVMX" => 33,
             b"UVMY" => 34,
+            b"UVMZ" => 35,
+            b"UVMa" => 36,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -2332,7 +2354,8 @@ fn verify_function_full(
                     && a < function.registers
                     && b < function.registers
                     && (c & 65535) < function.registers
-                    && (c >> 16) <= 1
+                    // 0 timeout, 1 interval; UVM35 adds 2, an animation frame.
+                    && ((c >> 16) <= 1 || (version >= 35 && (c >> 16) == 2))
             }
             47..=49 => version >= 10 && a < function.registers && b == 0 && c == 0,
             51 => version >= 10 && a < function.registers && b < function.registers && c <= 11,
@@ -2790,6 +2813,9 @@ pub struct Runtime {
     platform: Option<platform::SharedHardware>,
     #[cfg(not(target_os = "espidf"))]
     host_provider: Option<host_services::Shared>,
+    /// Wakes the host's owner loop when a worker completes an owner wait.
+    #[cfg(feature = "threading")]
+    thread_wake: Option<threading::Wake>,
     budget: u64,
     control: ExecutionControl,
     states: Vec<Value>,
@@ -2922,6 +2948,8 @@ impl Runtime {
             } else {
                 None
             },
+            #[cfg(feature = "threading")]
+            thread_wake: None,
             package,
             compiled,
             platform,
@@ -3055,6 +3083,41 @@ impl Runtime {
         }
         true
     }
+    /// True while animation frame callbacks wait for the next display frame.
+    /// A display host renders a frame when this is true and the panel can
+    /// take one; a frame callback alone does not keep a headless host alive.
+    pub fn has_animation_frames(&self) -> bool {
+        !self.disposed && !self.faulted && self.native.asynchronous.frames_requested()
+    }
+
+    /// Start a display frame: run every animation frame callback requested so
+    /// far, in request order, with the monotonic time in milliseconds, then
+    /// apply bindings. Callbacks requested meanwhile wait for the next frame.
+    /// Returns whether any callback ran. Render the frame afterwards.
+    pub fn animation_frame(&mut self) -> bool {
+        if self.disposed || self.faulted || !self.native.asynchronous.frames_requested() {
+            return false;
+        }
+        let time = match self.native.monotonic_us() {
+            Ok(micros) => micros / 1000.,
+            Err(error) => {
+                self.platform_failure(error, "animation frame");
+                return true;
+            }
+        };
+        self.native.asynchronous.begin_frame(time);
+        // A poll may first deliver GPIO or worker events; the frame's callbacks
+        // still run before the host renders it.
+        let mut ran = false;
+        for _ in 0..4 {
+            ran |= self.poll_events();
+            if !self.native.asynchronous.frame_pending() {
+                break;
+            }
+        }
+        ran
+    }
+
     /// An unresolved promise alone does not keep a host alive.
     pub fn has_pending_events(&self) -> bool {
         !self.disposed
@@ -4055,6 +4118,11 @@ impl Runtime {
             match (verb, first, extra) {
                 ("quit", None, None) => return Ok(CommandResult::Quit),
                 ("snapshot", None, None) => Ok(()),
+                // Hosts without a display, and tests, advance animation frames explicitly.
+                ("frame", None, None) => {
+                    self.animation_frame();
+                    Ok(())
+                }
                 ("reset", None, None) => {
                     self.reset();
                     Ok(())

@@ -192,7 +192,7 @@ fn async_metadata_and_capture_windows_are_checked_before_emission() {
         .unwrap_err()
         .contains("async call"));
     assert!(
-        Program::lower(source(&[(46, 0, 0, 2 << 16), (16, 0, 0, 0)]))
+        Program::lower(source(&[(46, 0, 0, 3 << 16), (16, 0, 0, 0)]))
             .unwrap_err()
             .contains("timer mode")
     );

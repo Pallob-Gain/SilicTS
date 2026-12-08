@@ -107,7 +107,7 @@ async function copyAssets(packageDirectory, outputDirectory, assets) {
 		if (dirname(await realpath(directory)) !== await realpath(dirname(directory))) throw new Error(`Asset directory escapes its package: ${directory}`);
 	}
 	for (const asset of external) {
-		if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin|ttf)$/.test(asset.path) || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > 4 * 1024 * 1024)
+		if (!/^assets\/[0-9a-f]{64}\.(rgba8|rgb565|rgb565a8|bin|ttf)$/.test(asset.path) || !Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0 || asset.byteLength > 4 * 1024 * 1024)
 			throw new Error('Invalid external asset descriptor');
 		const file = join(packageDirectory, asset.path);
 		if (dirname(await realpath(file)) !== await realpath(source)) throw new Error(`Asset escapes its package: ${file}`);

@@ -771,10 +771,14 @@ impl Machine<'_> {
             }
             46 => {
                 let callback = get(b)?;
-                let delay = get(c & 65535)?.number()?;
-                self.native
-                    .asynchronous
-                    .timer(callback, delay, c >> 16 != 0)?
+                if c >> 16 == 2 {
+                    self.native.asynchronous.animation_frame(callback)?
+                } else {
+                    let delay = get(c & 65535)?.number()?;
+                    self.native
+                        .asynchronous
+                        .timer(callback, delay, c >> 16 != 0)?
+                }
             }
             47 => {
                 let value = get(a)?;
@@ -966,36 +970,49 @@ pub(super) fn poll(
             if let Some(value) = native.asynchronous.rejected() {
                 return Err(fail(ExecutionError::Thrown(value), 0, 0));
             }
-            if ran_timer {
-                break;
-            }
-            ran_timer = true;
-            // A timer is a new task: return after its following microtask checkpoint.
-            let now = std::time::Instant::now();
-            let Some(index) = native
+            // A frame's callbacks all run in this poll, in request order, each
+            // followed by its microtask checkpoint, before the host renders.
+            let frame = native
                 .asynchronous
                 .timers
                 .iter()
-                .enumerate()
-                .filter(|(_, t)| t.deadline <= now)
-                .min_by_key(|(_, t)| (t.deadline, t.id))
-                .map(|(i, _)| i)
-            else {
-                break;
-            };
-            let callback = native.asynchronous.timers[index].callback.clone();
-            if let Some(interval) = native.asynchronous.timers[index].interval {
-                native.asynchronous.timers[index].deadline = now + interval
+                .position(|t| t.frame_due);
+            let (callback, arguments) = if let Some(index) = frame {
+                let timer = native.asynchronous.timers.remove(index);
+                (timer.callback, vec![Value::Number(native.asynchronous.frame_time)])
             } else {
-                native.asynchronous.timers.remove(index);
-            }
+                if ran_timer {
+                    break;
+                }
+                ran_timer = true;
+                // A timer is a new task: return after its following microtask checkpoint.
+                let now = std::time::Instant::now();
+                let Some(index) = native
+                    .asynchronous
+                    .timers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.frame && t.deadline <= now)
+                    .min_by_key(|(_, t)| (t.deadline, t.id))
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                let callback = native.asynchronous.timers[index].callback.clone();
+                if let Some(interval) = native.asynchronous.timers[index].interval {
+                    native.asynchronous.timers[index].deadline = now + interval
+                } else {
+                    native.asynchronous.timers.remove(index);
+                }
+                (callback, Vec::new())
+            };
             // A placeholder function only supplies scratch registers for invoke; its code is never dispatched.
             (
                 0,
                 vec![None; package.functions[0].registers],
                 0,
                 None,
-                Some(callback),
+                Some((callback, arguments)),
             )
         };
         let strings = registers.iter().flatten().map(Value::string_bytes).sum();
@@ -1028,8 +1045,8 @@ pub(super) fn poll(
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
-        if let Some(callback) = callback {
-            if let Err(error) = machine.invoke_values(callback, Vec::new()) {
+        if let Some((callback, arguments)) = callback {
+            if let Err(error) = machine.invoke_values(callback, arguments) {
                 return Err(fail(error, machine.failure_function, machine.failure_pc));
             }
         } else {

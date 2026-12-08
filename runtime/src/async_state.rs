@@ -53,6 +53,10 @@ pub(super) struct Timer {
     pub callback: Value,
     pub deadline: Instant,
     pub interval: Option<Duration>,
+    /// An animation frame callback waits for the host's next display frame,
+    /// not for its deadline; `frame_due` marks it as part of the current frame.
+    pub frame: bool,
+    pub frame_due: bool,
 }
 #[derive(Debug)]
 pub(super) struct Aggregate {
@@ -104,6 +108,8 @@ pub(super) struct Scheduler {
     next_timer: u64,
     clock: Rc<std::cell::Cell<u64>>,
     pub depth: usize,
+    /// Monotonic milliseconds passed to the current frame's callbacks.
+    pub frame_time: f64,
 }
 impl Scheduler {
     pub fn next_order(&self) -> u64 {
@@ -233,8 +239,15 @@ impl Scheduler {
         Ok(Value::Cell(c))
     }
     pub fn timer(&mut self, callback: Value, delay: f64, repeat: bool) -> Result<Value> {
+        self.add_timer(callback, delay, repeat, false)
+    }
+    /// Run `callback` at the next display frame, after the frames already begun.
+    pub fn animation_frame(&mut self, callback: Value) -> Result<Value> {
+        self.add_timer(callback, 0., false, true)
+    }
+    fn add_timer(&mut self, callback: Value, delay: f64, repeat: bool, frame: bool) -> Result<Value> {
         if !matches!(callback, Value::Callable(_)) {
-            return Err("timer callback must be a function".into());
+            return Err(if frame { "animation frame callback must be a function" } else { "timer callback must be a function" }.into());
         }
         if self.timers.len() >= MAX_ASYNC {
             return Err("active timer limit exceeded (256)".into());
@@ -256,8 +269,29 @@ impl Scheduler {
             callback,
             deadline: Instant::now() + duration,
             interval: repeat.then_some(duration),
+            frame,
+            frame_due: false,
         });
         Ok(Value::Number(id as f64))
+    }
+    /// True while animation frame callbacks wait for a display frame.
+    pub fn frames_requested(&self) -> bool {
+        self.timers.iter().any(|t| t.frame)
+    }
+    /// True while callbacks of the current frame have not run yet.
+    pub fn frame_pending(&self) -> bool {
+        self.timers.iter().any(|t| t.frame_due)
+    }
+    /// Make every frame callback requested so far due, with the frame's time.
+    /// Callbacks they request in turn wait for the following frame.
+    pub fn begin_frame(&mut self, time_ms: f64) -> bool {
+        self.frame_time = time_ms;
+        let mut any = false;
+        for timer in self.timers.iter_mut().filter(|t| t.frame) {
+            timer.frame_due = true;
+            any = true;
+        }
+        any
     }
     pub fn ready(&self) -> bool {
         if self.adoption_job().is_some() || self.reaction_job().is_some() {
@@ -266,13 +300,18 @@ impl Scheduler {
         self.tasks
             .iter()
             .any(|t| !matches!(settlement(&t.waiting), Settlement::Pending))
-            || self.timers.iter().any(|t| t.deadline <= Instant::now())
+            || self
+                .timers
+                .iter()
+                .any(|t| if t.frame { t.frame_due } else { t.deadline <= Instant::now() })
     }
     pub fn pending(&self) -> bool {
         if self.adoption_job().is_some() || self.reaction_job().is_some() {
             return true;
         }
-        !self.timers.is_empty()
+        // Frames come only from a display host; waiting for one does not
+        // keep a headless host alive.
+        self.timers.iter().any(|t| !t.frame || t.frame_due)
             || self
                 .tasks
                 .iter()

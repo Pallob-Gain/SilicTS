@@ -27,8 +27,8 @@ console.log('Shared value:', total.value);
 
 `join()` returns a Promise. Waiting does not block the calling thread's event
 loop. A synchronous entry returns its result directly; an async entry must finish
-before the worker can complete. Return values are copied across the thread
-boundary. Ordinary uncaught application throws reject the join Promise. Runtime
+before the worker can complete. Return values cross the thread boundary as
+shared data (see below). Ordinary uncaught application throws reject the join Promise. Runtime
 traps remain fatal failures, not catchable application exceptions.
 
 A retained failed worker can be joined later without a premature console error.
@@ -54,7 +54,7 @@ Pass an identifiable arrow, function declaration or constant function alias to
 `spawn()`. Dynamically supplied callback parameters are currently rejected.
 Immutable scalar captures and explicit synchronization wrappers are supported;
 ordinary mutable captures, including those hidden in called helpers, are rejected.
-Return only a supported shared payload (or `void`), optionally through a Promise.
+Return only shared data (or `void`), optionally through a Promise; returned arrays and objects reach the joining owner frozen.
 
 `core` defaults to `'auto'`; explicit `0`/`1` selects a CPU and `priority` defaults
 to `Thread.Priority.normal`. ESP32 maps these to task affinity and FreeRTOS
@@ -82,9 +82,54 @@ writers can lose updates. `update()` protects the entire synchronous operation
 and returns the new value. Its callback must not await or perform blocking work.
 An explicit throw releases the lock without committing a replacement value.
 
-Shared payloads are bounded scalar values or copied bytes, not arbitrary object
-graphs, class instances, closures or Promises. Reads of mutable bytes produce
-copies; mutating a returned buffer does not bypass synchronization.
+Shared payloads are plain data: scalars, strings, BigInts, copied bytes and
+typed arrays, Dates, and arrays and plain objects of them, nested up to 32
+levels. Interfaces, tuples and object literal types all qualify:
+
+```ts
+interface Track { title: string; seconds: number; tags: string[]; added?: Date }
+const playlist = new Shared<Track[]>([]);
+const latest = new Signal<{ index: number; track: Track }>();
+const pairs = SignalQueue.create<[number, string]>({ capacity: 8 });
+
+playlist.update(list => [...list, { title: 'Two', seconds: 2, tags: [] }]);
+latest.signal({ index: 1, track: playlist.value[1] });
+```
+
+Sending arrays and plain objects (a `Shared` write or `update()`, `signal()`,
+`push()` or a worker result) freezes them once into one immutable native block.
+The sender keeps its own value; later changes to it are not seen by receivers.
+Every receiver (`.value`, `read()`, `wait()`, `pop()` and `join()`) gets the
+same block: receiving costs one atomic reference increment, with no copy, and
+properties, indexes, `length`, iteration, `JSON.stringify`, `Object.keys`,
+`indexOf`/`includes`, `join`, `slice` and spread read the block in place.
+Reading the same value twice returns the same identity (`shared.value ===
+shared.value`) until the next write, and sending a received value (or nesting
+it in a new one) shares its block instead of copying it.
+
+Received values are therefore deeply read-only. The SDK types them as
+`Frozen<T>`, so assigning a property, `push()`, `sort()` and other writes are
+compile errors. To change one, build a new value and send or write that:
+
+```ts
+playlist.update(list => list.map(track => ({ ...track, seconds: track.seconds + 1 })));
+const local = [...playlist.value]; // an ordinary array of frozen tracks
+local.push({ title: 'Three', seconds: 3, tags: [] });
+playlist.value = local;
+```
+
+A write forced past the types (for example through a cast) is a fatal runtime
+error, not a catchable exception. Each read of a byte or `Date` field inside a
+frozen value returns its own copy, so its identity is not stable. Values that
+contain typed arrays or packed arrays are still copied for each receiver,
+because their backing stores belong to one owner.
+
+Functions, class instances, `Map`/`Set`, Symbol keys, accessors, capabilities
+and cycles are rejected; the types reject functions, `Map`/`Set` and classes
+with methods at compile time, and the runtime rejects the rest when the value is
+sent. Freezing costs time proportional to the value's size once per send, so
+keep frequently changed values small and send bulk samples as packed arrays or
+buffers.
 
 Use a mutex for a transaction across multiple shared values:
 
@@ -142,6 +187,48 @@ Synchronous waits block their calling thread, including that thread's async jobs
 Use messages and asynchronous joining without blocking the main GUI/network
 owner when it needs to process events.
 
+### Waiting without blocking
+
+On the main thread, wait with Promises instead. They never block the thread, so
+its display, input, timers and I/O keep running while it waits:
+
+| Promise | Settles when |
+| --- | --- |
+| `notify.next()` | A notification is pending; it consumes it |
+| `signal.next()` | A value is signalled; it consumes and returns it (frozen) |
+| `queue.receive()` | A message is queued; it removes and returns it (frozen), or rejects once the queue is closed and empty |
+| `queue.send(value)` | The queue has room and the value is queued, or rejects if the queue is closed |
+
+```ts
+import { SignalQueue, Thread } from '@silicts/thread';
+const work = SignalQueue.create<number>({ capacity: 4 });
+const results = SignalQueue.create<number>({ capacity: 4 });
+const worker = Thread.spawn(() => {
+	try {
+		while (true) results.push(work.pop() * 2);
+	} catch (error) {
+		results.close(); // pop() throws once work is closed and empty
+	}
+});
+await work.send(21);
+console.log(await results.receive()); // 42
+work.close();
+await worker.join();
+```
+
+A value that is already available settles the Promise at once. Otherwise the
+runtime retries the wait each time its owner polls, without blocking. Several
+waits on one handle settle in the order they were made. A worker that completes
+a wait wakes the owner, so firmware and the simulator settle it within about a
+millisecond instead of after their idle wait. Workers can use the same Promises
+inside their own async code. A wait that nothing can complete (no live worker
+and nothing queued) does not keep a headless runtime alive. Reset and disposal
+drop pending waits with the rest of the application's state.
+
+These Promises have no timeout. To give up after a while, race one against a
+timer with `Promise.race`; the wait stays registered and consumes the next
+value when it arrives, so prefer closing the queue to end a conversation.
+
 ## Stop and cleanup
 
 `worker.requestStop()` sets a cooperative stop flag and wakes sleeping/waiting
@@ -164,11 +251,13 @@ Limits apply to a runtime and its worker group:
 | Concurrent application workers | 8, subject to available platform RAM |
 | Synchronization/worker handles | 128 live handles |
 | One string or byte payload | 4096 bytes |
+| One structured payload (arrays/objects) | 512 values, 32 levels and 16 KiB, counting 16 bytes per value plus keys, strings and bytes |
 | Retained shared payloads and worker results | 64 KiB total |
 | Retained worker results | 128 |
 | Queue capacity | 1–256 entries |
 | Captured graph | 512 nodes and 64 KiB |
 | Pending joins | 256 per owner |
+| Pending Promise waits (`next`, `receive`, `send`) | 256 per owner |
 | Forwarded worker console | 256 entries and 64 KiB |
 
 The runtime also enforces its ordinary managed-memory and call-depth limits in

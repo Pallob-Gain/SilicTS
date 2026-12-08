@@ -317,7 +317,7 @@ npm run build:assets
 node tools/silicts.mjs run out/assets.uvm
 ```
 
-Keep source PNGs in an `assets/` folder or another convenient directory, import them with `import logo from './assets/logo.png'`, and use `<Image source={logo} fit="contain" style={{ width: 64, height: 64 }} />`. Only referenced images are compiled. `--assets embedded` is the default and produces a self-contained package. `--assets external` produces a UVM8-or-newer manifest with compiled RGBA8 files in `assets/` beside the package; move both together. The simulator reads image data only when needed and uses a bounded image cache, independent of storage mode.
+Keep source PNGs in an `assets/` folder or another convenient directory, import them with `import logo from './assets/logo.png'`, and use `<Image source={logo} fit="contain" style={{ width: 64, height: 64 }} />`. Only referenced images are compiled. `--assets embedded` is the default and produces a self-contained package. `--assets external` produces a UVM8-or-newer manifest with compiled pixel files in `assets/` beside the package (RGBA8 for desktop builds, the RGB565 panel format for board targets); move both together. The simulator reads image data only when needed and uses a bounded image cache, independent of storage mode.
 
 ```sh
 node tools/silicts.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm

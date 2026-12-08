@@ -299,7 +299,10 @@ impl Service {
         if device.encoded
             && matches!(
                 request.operation,
-                "silicts.audio.read" | "silicts.audio.write" | "silicts.audio.drain"
+                "silicts.audio.read"
+                    | "silicts.audio.write"
+                    | "silicts.audio.drain"
+                    | "silicts.audio.gain"
             )
         {
             return Err(error(
@@ -371,6 +374,14 @@ impl Service {
                     return Err(error("ENOTSUP", "Selected audio device has no speaker"));
                 }
                 device.output.volume(integer(args.get(1), 100)? as u8);
+                OwnedValue::Null
+            }
+            "silicts.audio.gain" => {
+                if self.config.speaker_channels == 0 {
+                    return Err(error("ENOTSUP", "Selected audio device has no speaker"));
+                }
+                let gain = integer(args.get(1), uvm_runtime::audio::MAX_OUTPUT_GAIN_DB)?;
+                device.output.gain(gain as u8);
                 OwnedValue::Null
             }
             "silicts.audio.encoded.pause" => {

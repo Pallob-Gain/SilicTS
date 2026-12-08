@@ -14,6 +14,7 @@ const definitions = [
 	['audioRead', 'read', ['audioHandle', 'number', 'number'], 'buffer'],
 	['audioWrite', 'write', ['audioHandle', 'buffer', 'number'], 'number'],
 	['audioVolume', 'volume', ['audioHandle', 'number'], 'void'],
+	['audioGain', 'gain', ['audioHandle', 'number'], 'void'],
 	['audioClose', 'close', ['audioHandle'], 'void'],
 	['audioDrain', 'drain', ['audioHandle', 'number'], 'void'],
 ];

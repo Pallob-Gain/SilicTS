@@ -25,7 +25,7 @@ export interface MusicProps {
 	seekable: State<boolean>;
 	volume: State<u8>;
 	status: State<string>;
-	slots: [State<string>, State<string>, State<string>, State<string>, State<string>, State<string>]
+	slots: State<string>[]
 }
 
 export function MusicApp(props: MusicProps) {

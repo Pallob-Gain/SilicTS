@@ -62,6 +62,24 @@ fn playback_conversion_volume_stereo_and_pause_preserve_frames() {
 }
 
 #[test]
+fn output_gain_multiplies_the_volume_and_clips_at_full_scale() {
+    let output = model(16000, false);
+    output.write(&pcm(&[4096, -16384, 0]), false).unwrap();
+    output.volume(50);
+    output.gain(24);
+    let mut played = [0.0f32; 3];
+    render(&mut played, 1, 16000, &output.shared);
+    // 24 dB is a factor of about 15.85: 0.125 * 0.5 * 15.85, then -0.5 * 0.5 * 15.85 clipped.
+    assert!((played[0] - 0.9906).abs() < 0.001, "{played:?}");
+    assert_eq!(played[1..], [-1.0, 0.0]);
+    output.gain(0);
+    output.write(&pcm(&[8192]), false).unwrap();
+    let mut level = [0.0f32; 1];
+    render(&mut level, 1, 16000, &output.shared);
+    assert_eq!(level, [0.125]);
+}
+
+#[test]
 fn playback_resampling_counts_source_frames_and_silences_underflow() {
     let output = model(8000, false);
     output.write(&pcm(&[0, 16384]), false).unwrap();

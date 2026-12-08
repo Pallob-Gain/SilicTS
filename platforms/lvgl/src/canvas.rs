@@ -184,6 +184,32 @@ mod tests {
             )
             .unwrap();
     }
+    fn batch(first: u64, commands: &[Command]) -> serde_json::Value {
+        json!({"firstSequence":first,"commands":commands.iter().map(|c| json!({"opcode":c.opcode,"flags":c.flags,"args":c.args,"color":c.color})).collect::<Vec<_>>()})
+    }
+    fn hidden_scene(visible: bool, value: serde_json::Value) -> serde_json::Value {
+        json!({"widgets":[
+            {"id":0,"parent":null,"kind":"View","text":"","style":"{\"backgroundColor\":\"#ffffff\",\"width\":64,\"height\":64}","clickable":false},
+            {"id":1,"parent":0,"kind":"View","text":"","style":"{\"width\":64,\"height\":64}","clickable":false,"visible":visible},
+            {"id":2,"parent":1,"kind":"Canvas","text":"","style":"{\"width\":64,\"height\":64}","config":{"mode":"2d","width":64,"height":64,"capacity":256},"value":value,"enabled":true,"clickable":false}
+        ]})
+    }
+    #[test]
+    fn hidden_canvas_keeps_state_but_draws_nothing() {
+        let mut r = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+        let hidden = [style(0xff0000, 1.), command(11, &[2., 2., 20., 20.])];
+        r.sync(&hidden_scene(false, batch(1, &hidden))).unwrap();
+        r.update(64, 64, true).unwrap();
+        // Applied and acknowledged, but nothing was drawn into the bitmap.
+        assert_eq!(r.canvas_sequence(2), 2);
+        r.sync(&hidden_scene(true, batch(3, &[command(11, &[30., 2., 20., 20.])]))).unwrap();
+        r.update(64, 64, true).unwrap();
+        assert_eq!(r.canvas_sequence(2), 3);
+        let shown = frame(&mut r);
+        assert_eq!(pixel(&shown, 10, 10), [255, 255, 255]);
+        // The fill colour set while hidden still applies.
+        assert_eq!(pixel(&shown, 40, 10), [255, 0, 0]);
+    }
     #[test]
     fn persistent_canvas_alpha_clear_and_duplicate_sequences() {
         let mut r = scene();

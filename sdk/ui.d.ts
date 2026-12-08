@@ -20,12 +20,23 @@ declare module '@uvm/ui' {
 	export function state<T extends number>(value: T): State<T>;
 	/** Scalar literal values accepted by fixed state groups. */
 	export type StateScalar = string | number | boolean | null;
-	type StateValueOf<T> = T extends string ? string : T extends number ? number : T extends boolean ? boolean : null;
+	/** `any` comes from `new Array(n).fill(x)`; the compiler still enforces the initial literal's type. */
+	type StateValueOf<T> = 0 extends 1 & T ? any : T extends string ? string : T extends number ? number : T extends boolean ? boolean : null;
 	/**
 	 * Fixed-size array of independent scalar states, declared at startup or in a component. The
-	 * length is the literal array length (1..64). Each element is one ordinary state.
+	 * length is the literal array length (1..64), or a constant `new Array(length).fill(initial)`.
+	 * Each element is one ordinary state. TypeScript types `new Array(length)` as any[], so prefer
+	 * stateTuple(length, initial) or `new Array<string>(length).fill('')` for exact element types.
 	 */
 	export function stateTuple<const T extends readonly StateScalar[]>(values: T): { -readonly [K in keyof T]: State<StateValueOf<T[K]>> };
+	/** Tuple of N copies of T for a literal N; a plain number gives T[]. */
+	type StateRepeat<T, N extends number, R extends T[] = []> = number extends N ? T[] : R['length'] extends N ? R : StateRepeat<T, N, [...R, T]>;
+	/**
+	 * Fixed-size array of `length` independent scalar states that all start at `initial`.
+	 * `length` must be a compile-time integer constant from 1 to 64, such as a module-level
+	 * `const`, so the result is a tuple of that length.
+	 */
+	export function stateTuple<const N extends number, const T extends StateScalar>(length: N, initial: T): StateRepeat<State<StateValueOf<T>>, N>;
 	/**
 	 * Fixed-shape object of independent scalar states (1..64 literal fields). Each field is one
 	 * ordinary state; the object itself exists only at compile time.

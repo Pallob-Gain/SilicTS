@@ -47,6 +47,8 @@ pub struct Session {
     pub logs: VecDeque<LogEntry>,
     pending_tx: Vec<(u8, Vec<u8>)>,
     log_chars: usize,
+    /// Start of the last animation frame of an in-process runtime.
+    frame_started: std::time::Instant,
 }
 
 impl Session {
@@ -64,6 +66,7 @@ impl Session {
             asset_package: None,
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
+            frame_started: std::time::Instant::now(),
             snapshot: Value::Null,
             description,
             assets,
@@ -101,6 +104,7 @@ impl Session {
             asset_package: Some(package),
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
+            frame_started: std::time::Instant::now(),
             snapshot,
             description,
             assets,
@@ -117,7 +121,13 @@ impl Session {
     /// Accept at most one completed command; never wait for application code.
     pub fn poll(&mut self) -> Result<Option<String>, String> {
         if let Some(runtime) = &mut self.runtime {
-            if runtime.poll_events() {
+            // Animation frames at most 60 times a second, as in the worker.
+            let frame = runtime.has_animation_frames()
+                && self.frame_started.elapsed() >= std::time::Duration::from_micros(16_667);
+            if frame {
+                self.frame_started = std::time::Instant::now();
+            }
+            if runtime.poll_events() || (frame && runtime.animation_frame()) {
                 let snapshot = runtime.snapshot_json()?;
                 self.accept_reply(
                     serde_json::from_str(&snapshot).map_err(|error| error.to_string())?,
@@ -625,6 +635,7 @@ mod tests {
             asset_package: None,
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
+            frame_started: std::time::Instant::now(),
             snapshot: Value::Null,
             description,
             assets,

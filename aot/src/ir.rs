@@ -343,7 +343,9 @@ impl Program {
                         }
                         if opcode == 46 {
                             register(c & 0xffff)?;
-                            if c >> 16 > 1 {
+                            // 0 timeout, 1 interval, 2 animation frame; package
+                            // validation limits frames to UVM35 and later.
+                            if c >> 16 > 2 {
                                 return Err("invalid AOT timer mode".into());
                             }
                         }

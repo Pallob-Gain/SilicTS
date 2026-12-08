@@ -40,6 +40,8 @@ static esp_err_t mock_open(const uvm_audio_config *c,uint32_t rate,uint32_t chan
 }
 static esp_err_t mock_close(uvm_audio_device **d){if(close_fail)return ESP_FAIL;if(*d){assert((*d)->live);free(*d);*d=NULL;closes++;}return ESP_OK;}
 static esp_err_t mock_volume(uvm_audio_device *d,uint32_t v){assert(d->live&&v<=100);return ESP_OK;}
+static uint32_t gain_db=99;
+static esp_err_t mock_gain(uvm_audio_device *d,uint32_t db){assert(d->live&&db<=24);gain_db=db;return ESP_OK;}
 static esp_err_t mock_read(uvm_audio_device *d,void *bytes,size_t count,size_t *actual,uint32_t wait){
  assert(d->live&&count<=4096&&wait<=20);reads++;clock_us+=(int64_t)wait*1000;
  *actual=timeout_io?0:odd_io?1:partial_io?2:count;memset(bytes,0x42,*actual);return timeout_io||partial_io?ESP_ERR_TIMEOUT:ESP_OK;
@@ -47,8 +49,10 @@ static esp_err_t mock_read(uvm_audio_device *d,void *bytes,size_t count,size_t *
 static esp_err_t mock_write(uvm_audio_device *d,const void *bytes,size_t count,size_t *actual,uint32_t wait){
  assert(d->live&&count<=4096&&wait<=20);writes++;if(drain_test){for(size_t n=0;n<count;n++)assert(((const uint8_t*)bytes)[n]==0);drained+=count;}if(cancel_drain){cancel_drain=false;for(int n=0;n<AUDIO_JOBS;n++)if(jobs[n]&&jobs[n]->operation==AUDIO_DRAIN)jobs[n]->abort_io=true;}clock_us+=(int64_t)wait*1000;*actual=timeout_io?0:count;memcpy(written,bytes,*actual);return timeout_io?ESP_ERR_TIMEOUT:ESP_OK;
 }
+static unsigned reserves;
+static esp_err_t mock_reserve(const uvm_audio_config *c){assert(c->data_out==8&&c->data_in==6&&c->port==0);reserves++;return ESP_FAIL;}
 static esp_err_t mock_capacity(uvm_audio_device*d,size_t*bytes){assert(d->live);if(no_speaker)return ESP_ERR_NOT_SUPPORTED;*bytes=8192;return ESP_OK;}
-const uvm_audio_driver *uvm_audio_es8311_driver(void){static const uvm_audio_driver drv={mock_open,mock_read,mock_write,mock_volume,mock_close,mock_capacity};return &drv;}
+const uvm_audio_driver *uvm_audio_es8311_driver(void){static const uvm_audio_driver drv={mock_open,mock_read,mock_write,mock_volume,mock_close,mock_capacity,mock_gain,mock_reserve};return &drv;}
 static uvm_native_argument num(double n){uvm_native_argument a={.tag=UVM_NATIVE_NUMBER,.value.number=n};return a;}
 static uvm_native_argument cap(uint64_t id,uint64_t gen){uvm_native_argument a={.tag=UVM_NATIVE_HANDLE,.value.handle={.id=id,.generation=gen,.kind=18}};return a;}
 static int result_kind(uint64_t wanted,uint8_t *bytes,uint32_t *size,double *number){uint64_t token=0;int kind=0;assert(uvm_audio_next(&token,&kind,number,bytes,4096,size)==1&&token==wanted);return kind;}
@@ -56,6 +60,8 @@ static void ack(uint64_t token){uvm_audio_acknowledge(token);worker_step();}
 int main(void){
  uint8_t bytes[4096];uint32_t size;double value;
  uvm_native_argument args[3]={num(16000),num(1),num(40)};
+ // Startup reserves the board's I2S resources once; a failed reservation is not fatal.
+ assert(uvm_audio_prepare()==0&&reserves==1&&opens==0);
  assert(uvm_audio_submit(1,(uint8_t*)"silicts.audio.open",args,3)==0);args[0]=num(48000);worker_step();
  assert(result_kind(1,bytes,&size,&value)==4&&size==17&&bytes[0]==18&&opens==1);uint64_t id=handle,gen=generation;ack(1);
  args[0]=cap(id,gen);args[1]=(uvm_native_argument){.tag=UVM_NATIVE_BUFFER,.length=4,.value.bytes=(uint8_t*)"abcd"};args[2]=num(100);
@@ -76,6 +82,13 @@ int main(void){
  assert(uvm_audio_submit(18,(uint8_t*)"silicts.audio.open",args,3)==-1);
  for(unsigned n=10;n<18;n++)uvm_audio_cancel(n);worker_step();assert(opens==2);
  assert(!uvm_audio_submit(19,(uint8_t*)"silicts.audio.open",args,3));worker_step();assert(result_kind(19,bytes,&size,&value)==4);ack(19);
+ args[0]=cap(handle,generation);args[1]=num(18);assert(!uvm_audio_submit(180,(uint8_t*)"silicts.audio.gain",args,2));worker_step();
+ assert(result_kind(180,bytes,&size,&value)==0&&gain_db==18);ack(180);
+ args[1]=num(25);assert(!uvm_audio_submit(181,(uint8_t*)"silicts.audio.gain",args,2));worker_step();
+ assert(result_kind(181,bytes,&size,&value)==5&&!memcmp(bytes,"EINVAL",6)&&gain_db==18);ack(181);
+ args[1]=num(1.5);assert(!uvm_audio_submit(182,(uint8_t*)"silicts.audio.gain",args,2));worker_step();
+ assert(result_kind(182,bytes,&size,&value)==5&&!memcmp(bytes,"EINVAL",6));ack(182);
+ assert(uvm_audio_submit(183,(uint8_t*)"silicts.audio.gain",args,1)==-1);
  args[0]=cap(handle,generation);args[1]=num(1000);drain_test=true;
  assert(!uvm_audio_submit(190,(uint8_t*)"silicts.audio.drain",args,2));worker_step();
  assert(result_kind(190,bytes,&size,&value)==0&&drained==8192);ack(190);

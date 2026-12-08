@@ -14,7 +14,7 @@ export interface PlaylistProps extends Selection {
 	volume: State<u8>;
 	status: State<string>;
 	duration: State<string>;
-	slots: [State<string>, State<string>, State<string>, State<string>, State<string>, State<string>];
+	slots: State<string>[];
 }
 
 function TrackRow(props: Selection & { key:usize, index: usize; label: State<string> }) {

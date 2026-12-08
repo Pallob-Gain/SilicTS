@@ -37,6 +37,10 @@ const definitions = [
 	['queuePush', 'queue.push', ['threadHandle', 'value', 'number'], 'boolean'],
 	['queuePop', 'queue.pop', ['threadHandle', 'number'], 'value'],
 	['queueClose', 'queue.close', ['threadHandle'], 'void'],
+	['notifyNext', 'notify.next', ['threadHandle'], 'value'],
+	['signalNext', 'signal.next', ['threadHandle'], 'value'],
+	['queueReceive', 'queue.receive', ['threadHandle'], 'value'],
+	['queueSend', 'queue.send', ['threadHandle', 'value'], 'value'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
 	source: native, export: name, id: 'silicts.thread.' + id, version: 1, minimumVersion: 23,

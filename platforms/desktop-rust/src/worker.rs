@@ -19,6 +19,8 @@ struct Mailbox {
     canvas_acks: BTreeMap<usize, (u64, u64)>,
     control: ExecutionControl,
     closed: bool,
+    /// A worker thread completed one of the owner's joins or Promise waits.
+    woken: bool,
 }
 
 pub(super) struct Reply {
@@ -49,6 +51,7 @@ impl Worker {
                 pending: None,
                 canvas_acks: BTreeMap::new(),
                 control: control.clone(),
+                woken: false,
                 closed: false,
             }),
             Condvar::new(),
@@ -255,6 +258,17 @@ fn run(
             return;
         }
     };
+    // Workers end the idle wait below when they complete an owner join or
+    // Promise wait, so it settles now rather than after up to 10 ms.
+    {
+        let shared = shared.clone();
+        runtime.set_thread_wake(Arc::new(move || {
+            if let Ok(mut mailbox) = shared.0.lock() {
+                mailbox.woken = true;
+                shared.1.notify_all();
+            }
+        }));
+    }
     let mut generation = 0;
     if !reply(
         &shared,
@@ -267,7 +281,18 @@ fn run(
     ) {
         return;
     }
+    // Animation frames run at most 60 times a second; the window renders the
+    // reply that carries their drawing as one frame.
+    let mut frame_started = std::time::Instant::now();
     loop {
+        // Wake in time for a requested animation frame.
+        let wait = if runtime.has_animation_frames() {
+            Duration::from_micros(16_667)
+                .saturating_sub(frame_started.elapsed())
+                .clamp(Duration::from_millis(1), Duration::from_millis(10))
+        } else {
+            Duration::from_millis(10)
+        };
         let (lock, ready) = &*shared;
         let mut mailbox = match lock.lock() {
             Ok(mailbox) => mailbox,
@@ -276,12 +301,13 @@ fn run(
         if mailbox.closed {
             break;
         }
-        if mailbox.pending.is_none() && mailbox.canvas_acks.is_empty() {
-            mailbox = match ready.wait_timeout(mailbox, Duration::from_millis(10)) {
+        if mailbox.pending.is_none() && mailbox.canvas_acks.is_empty() && !mailbox.woken {
+            mailbox = match ready.wait_timeout(mailbox, wait) {
                 Ok((mailbox, _)) => mailbox,
                 Err(_) => break,
             };
         }
+        mailbox.woken = false;
         if mailbox.closed {
             break;
         }
@@ -355,6 +381,24 @@ fn run(
         {
             break;
         }
+        if runtime.has_animation_frames()
+            && frame_started.elapsed() >= Duration::from_micros(16_667)
+        {
+            frame_started = std::time::Instant::now();
+            if runtime.animation_frame()
+                && !reply(
+                    &shared,
+                    &send,
+                    Reply {
+                        generation,
+                        command: "events".into(),
+                        result: runtime.snapshot_json(),
+                    },
+                )
+            {
+                break;
+            }
+        }
     }
     // Disposal is performed on the owner thread, after active code unwinds.
     let _ = runtime.command("dispose");
@@ -373,6 +417,7 @@ mod tests {
                     canvas_acks: BTreeMap::new(),
                     control: ExecutionControl::default(),
                     closed: false,
+                    woken: false,
                 }),
                 Condvar::new(),
             )),

@@ -110,6 +110,14 @@ test('LLVM native integer and floating operations agree with the interpreter at 
 	}
 });
 
+test('literal native integer constants fold without changing their exact kind or value',async()=>{
+	// LIMIT, LOW and SIZE fold to compile-time constants; HUGE exceeds 2^53 and stays a runtime variable.
+	const source=`const LIMIT:u32=4294967295;const LOW:i8=-128;const HUGE:u64=18446744073709551615;const SIZE:usize=6;
+function show():void{console.log(''+(LIMIT+u32(1))+' '+(LOW-i8(1))+' '+HUGE+' '+(SIZE*usize(2)));}
+show();console.log('done');`;
+	assert.deepEqual((await execute(runtime,[compile(source,'hosyond-esp32s3-2.8cap').input])).logs,['0 127 18446744073709551615 12','done']);
+});
+
 test('string concatenation with a native integer operand stays a string',async()=>{
 	const source=`const marker:string='> ';let index:usize=usize(2);console.log(marker+(index+1)+'. item');console.log('done');`;
 	assert.deepEqual((await execute(runtime,[compile(source,'hosyond-esp32s3-2.8cap').input])).logs,['> 3. item','done']);

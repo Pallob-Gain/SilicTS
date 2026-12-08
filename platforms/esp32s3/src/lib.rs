@@ -154,6 +154,8 @@ extern "C" {
     #[cfg(feature = "gui")]
     fn uvm_display_flush(x1: i32, y1: i32, x2: i32, y2: i32, pixels: *const u8, len: u32) -> i32;
     #[cfg(feature = "gui")]
+    fn uvm_display_busy() -> i32;
+    #[cfg(feature = "gui")]
     fn uvm_display_close();
     #[cfg(feature = "gui")]
     fn uvm_display_set_brightness(percent: f64) -> i32;
@@ -172,12 +174,14 @@ extern "C" {
     fn uvm_watchdog_start(timeout_ms: u32) -> i32;
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
-    #[cfg(not(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
+    #[cfg(not(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
     fn uvm_delay(ms: u32);
-    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
     fn uvm_owner_initialize();
-    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
     fn uvm_owner_wait(ms: u32);
+    #[cfg(feature = "threading")]
+    fn uvm_owner_notify();
     fn uvm_reboot();
 }
 fn checked(code: i32, operation: &str) -> Result<(), String> {
@@ -211,6 +215,9 @@ struct OwnerProfile {
     present: OwnerPhase,
 }
 const TX_LIMIT: usize = 65536;
+/// Shortest time between animation frames: at most 60 a second.
+#[cfg(feature = "gui")]
+const FRAME_MICROS: f64 = 16_667.0;
 #[derive(Default)]
 struct Device {
     #[cfg(feature = "touch-profiling")]
@@ -1065,6 +1072,11 @@ fn refresh_widgets(
                     id: asset.id,
                     width: asset.width,
                     height: asset.height,
+                    format: match asset.format {
+                        uvm_runtime::PixelFormat::Rgba8 => uvm_lvgl::ImageFormat::Rgba8,
+                        uvm_runtime::PixelFormat::Rgb565 => uvm_lvgl::ImageFormat::Rgb565,
+                        uvm_runtime::PixelFormat::Rgb565A8 => uvm_lvgl::ImageFormat::Rgb565A8,
+                    },
                     byte_length: asset.byte_length,
                     external: matches!(asset.storage, uvm_runtime::AssetStorage::External { .. }),
                 }
@@ -1349,13 +1361,13 @@ fn command(
     }
 }
 fn run() -> Result<(), String> {
-    #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
     unsafe { uvm_owner_initialize(); }
     #[cfg(uvm_video)]
     video::prepare()?;
-    // Selected compressed audio needs an internal task stack. Reserve it before
-    // GUI/network allocations can fragment the DMA-capable internal heap.
-    // PCM-only firmware returns immediately and allocates nothing here.
+    // Reserve the I2S channels/TX DMA ring and, for compressed audio, the
+    // decoder's internal task stack before GUI/network allocations take the
+    // DMA-capable internal heap. Only the decoder stack failure is fatal.
     #[cfg(uvm_audio)]
     if unsafe { uvm_audio_prepare() } != 0 {
         return Err("Unable to reserve native audio decoder task stack".into());
@@ -1382,6 +1394,10 @@ fn run() -> Result<(), String> {
         )),
         control.clone(),
     )?;
+    // Workers wake the owner when they complete one of its joins or Promise
+    // waits, so it settles them now rather than after its idle wait.
+    #[cfg(feature = "threading")]
+    runtime.set_thread_wake(std::sync::Arc::new(|| unsafe { uvm_owner_notify() }));
     let mut renderer = None;
     if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
         println!("console.error: Renderer failure: {error}");
@@ -1389,6 +1405,9 @@ fn run() -> Result<(), String> {
         renderer = None;
     }
     let mut bytes = [0u8; 256];
+    // Start of the last animation frame, in monotonic microseconds.
+    #[cfg(feature = "gui")]
+    let mut frame_started = 0.0f64;
     loop {
         #[cfg(feature = "gui")]
         {
@@ -1500,21 +1519,56 @@ fn run() -> Result<(), String> {
             };
             command(&mut runtime, &control, &device, &mut renderer, &line);
         }
+        // Animation frames follow the display: callbacks run once the panel has
+        // taken the previous frame, at most 60 times a second, and their
+        // drawing is rendered and sent as one frame below.
+        #[cfg(feature = "gui")]
+        if renderer.is_some()
+            && runtime.has_animation_frames()
+            && unsafe { uvm_display_busy() } == 0
+        {
+            let now = unsafe { uvm_monotonic_us() };
+            if now - frame_started >= FRAME_MICROS {
+                frame_started = now;
+                if runtime.animation_frame() {
+                    if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
+                        println!("console.error: Renderer failure: {error}");
+                        let _ = runtime.command_without_snapshot("dispose");
+                        renderer = None;
+                    }
+                }
+            }
+        }
         #[cfg(feature = "gui")]
         if let Some((_, scene)) = renderer.as_mut() {
             #[cfg(uvm_video)]
             device.borrow_mut().video.present(scene)?;
-            if let Err(error) = present(&runtime, scene, &device) {
+            // A native task sends rendered bands to the panel. Render the next
+            // frame only after it has caught up: LVGL keeps collecting the
+            // changed areas meanwhile, and the application keeps running.
+            let ready = unsafe { uvm_display_busy() } == 0;
+            if let Err(error) = ready.then(|| present(&runtime, scene, &device)).unwrap_or(Ok(())) {
                 println!("console.error: Renderer failure: {error}");
                 let _ = runtime.command_without_snapshot("dispose");
                 renderer = None;
             }
         }
+        // Wake in time for a requested animation frame; the display task wakes
+        // the owner itself when the panel has caught up.
+        #[cfg(feature = "gui")]
+        let wait = if runtime.has_animation_frames() {
+            let remaining = FRAME_MICROS - (unsafe { uvm_monotonic_us() } - frame_started);
+            (remaining / 1000.).ceil().clamp(1., 5.) as u32
+        } else {
+            5
+        };
+        #[cfg(not(feature = "gui"))]
+        let wait = 5;
         unsafe {
-            #[cfg(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
-            uvm_owner_wait(5);
-            #[cfg(not(any(uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
-            uvm_delay(5);
+            #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
+            uvm_owner_wait(wait);
+            #[cfg(not(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
+            uvm_delay(wait);
         }
     }
 }

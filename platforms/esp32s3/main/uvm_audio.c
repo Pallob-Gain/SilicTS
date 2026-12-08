@@ -20,7 +20,7 @@
 #define AUDIO_HANDLE 18
 #define AUDIO_IO_SLICE_MS 20
 
-typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_ENCODED_INFO_TYPED } audio_operation;
+typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_ENCODED_INFO_TYPED } audio_operation;
 typedef struct {
     uint64_t token, created_handle;
     audio_operation operation;
@@ -220,12 +220,17 @@ static void execute(audio_job *j){
     else if(valid_handle(j)){
         esp_err_t status;
         if(j->operation==AUDIO_CLOSE){status=close_device();if(status==ESP_OK)handle=0;}
+        else if(j->operation==AUDIO_GAIN){double gain=number(j,1);if(!integer(gain,0,UVM_AUDIO_MAX_GAIN_DB)){fail(j,"EINVAL","output gain must be an integer in 0..24 dB");return;}
+#if UVM_AUDIO_DECODE
+            if(decoder){fail(j,"EINVAL","PCM operation used with a compressed audio handle");return;}
+#endif
+            status=driver->gain?driver->gain(device,(uint32_t)gain):ESP_ERR_NOT_SUPPORTED;}
         else{double volume=number(j,1);if(!integer(volume,0,100)){fail(j,"EINVAL","volume must be an integer in 0..100");return;}
 #if UVM_AUDIO_DECODE
             if(decoder)status=uvm_audio_decode_volume(decoder,(uint32_t)volume,decoder_cancel,j);else
 #endif
             status=driver->volume(device,(uint32_t)volume);}
-        if(status!=ESP_OK)fail_driver(j,status,j->operation==AUDIO_CLOSE?"audio close failed":"audio volume failed");
+        if(status!=ESP_OK)fail_driver(j,status,j->operation==AUDIO_CLOSE?"audio close failed":j->operation==AUDIO_GAIN?"audio gain failed":"audio volume failed");
     }
 }
 static void free_job(audio_job *j){free(j->arguments);free(j->output);free(j);}
@@ -293,6 +298,7 @@ static bool parse_operation(const uint8_t *name,audio_operation *operation,uint3
     const char *names[]={"silicts.audio.open","silicts.audio.read","silicts.audio.write","silicts.audio.volume","silicts.audio.close","silicts.audio.drain"};
     const uint32_t counts[]={3,3,3,2,1,2};
     for(int n=0;n<6;n++)if(!strcmp((const char *)name,names[n])){*operation=(audio_operation)n;*count=counts[n];return true;}
+    if(!strcmp((const char *)name,"silicts.audio.gain")){*operation=AUDIO_GAIN;*count=2;return true;}
 #if UVM_AUDIO_MP3
     if(!strcmp((const char *)name,"silicts.audio.mp3.open")){*operation=AUDIO_MP3_OPEN;*count=1;return true;}
 #endif
@@ -371,9 +377,16 @@ int uvm_audio_shutdown(void){
     return uvm_audio_ready()?0:-1;
 }
 
-/* Called before GUI/Wi-Fi setup so the selected decoder stack is reserved while
- * internal memory is contiguous. PCM-only firmware has no extra worker. */
+/* Called before GUI/Wi-Fi setup so the I2S DMA ring and the selected decoder
+ * stack are reserved while internal memory is free. PCM-only firmware has no
+ * extra worker. A failed I2S reservation is not fatal: each open then
+ * allocates its own channels, which can fail once Wi-Fi is running. */
 int uvm_audio_prepare(void){
+    if(!driver)driver=UVM_AUDIO_SELECTED_DRIVER();
+    if(driver&&driver->reserve){
+        esp_err_t error=driver->reserve(&uvm_audio_board);
+        if(error!=ESP_OK)printf("SilicTS audio: I2S reservation failed (%s)\n",esp_err_to_name(error));
+    }
 #if UVM_AUDIO_DECODE
     return uvm_audio_decode_prepare();
 #else

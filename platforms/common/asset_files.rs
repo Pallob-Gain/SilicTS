@@ -79,15 +79,27 @@ fn opened_path(file: &File) -> Result<PathBuf, String> {
         .map_err(|error| format!("Cannot verify opened asset path: {error}"))
 }
 
+/// A generated sidecar name: `assets/<64 lowercase hex>.<kind>`, where the kind
+/// is an image pixel format (UVM36 adds the panel formats), raw web bytes or a font.
+fn generated_path(path: &str) -> bool {
+    let Some((digest, extension)) = path
+        .strip_prefix("assets/")
+        .and_then(|name| name.split_at_checked(64))
+    else {
+        return false;
+    };
+    digest
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && matches!(
+            extension,
+            ".rgba8" | ".rgb565" | ".rgb565a8" | ".bin" | ".ttf"
+        )
+}
+
 impl AssetFiles {
     fn open_file(&self, path: &str) -> Result<File, String> {
-        if !((path.len() == 77 && path.ends_with(".rgba8"))
-            || (path.len() == 75 && (path.ends_with(".bin") || path.ends_with(".ttf"))))
-            || !path.starts_with("assets/")
-            || !path.as_bytes()[7..71]
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-        {
+        if !generated_path(path) {
             return Err("Invalid external asset path".into());
         }
         let directory = self.root.join("assets");
@@ -212,6 +224,26 @@ mod tests {
         assert!(provider.open("../outside.bin").is_err());
         let uppercase_path = format!("assets/{}.bin", "B".repeat(64));
         assert!(provider.open(&uppercase_path).is_err());
+    }
+
+    #[test]
+    fn generated_paths_name_every_sidecar_kind() {
+        let digest = "0123456789abcdef".repeat(4);
+        for kind in ["rgba8", "rgb565", "rgb565a8", "bin", "ttf"] {
+            assert!(generated_path(&format!("assets/{digest}.{kind}")), "{kind}");
+        }
+        for path in [
+            format!("assets/{digest}.rgb888"),
+            format!("assets/{digest}.rgb565."),
+            format!("assets/{digest}rgb565"),
+            format!("assets/{}.rgb565", &digest[1..]),
+            format!("assets/{}g.rgb565", &digest[1..]),
+            format!("assets/{}.rgb565", digest.to_uppercase()),
+            format!("assets\\{digest}.rgb565"),
+            format!("assets/é{}.rgb565", &digest[2..]),
+        ] {
+            assert!(!generated_path(&path), "{path}");
+        }
     }
 
     #[test]

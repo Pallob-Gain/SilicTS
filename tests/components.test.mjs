@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -137,6 +138,72 @@ test('module-level state groups are ordinary startup states shared by App and it
 	assert.deepEqual(run(binary, [`click ${buttonId}`]).at(-1).widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text), ['x!', 'z']);
 });
 
+// A runtime index compares with each position; the index is evaluated once, before an assigned value.
+const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui';
+	const ROWS = 4;
+	const COUNT: usize = 3;
+	const rows = stateTuple(ROWS, 'r');
+	const flags = stateTuple(COUNT, false);
+	const tail = stateTuple(new Array(2).fill('z'));
+	const touched = state(0);
+	const report = state('');
+	const selected = state(0);
+	const slot = state<u8>(1);
+	function pick(index: number): number { touched.value++; return index; }
+	function fill(): void {
+		for (let i = 0; i < ROWS; i++) rows[i].value = 'row' + i;
+		for (let i = 0; i < tail.length; i++) tail[i].value = 'tail' + i;
+		selected.value = 2;
+		for (let i: usize = 0; i < COUNT; i++) flags[i].value = true;
+		flags[0].value = false;
+		rows[pick(1)].value += '!';
+		const read = rows[pick(3)].value;
+		rows[pick(0)].value = 'n' + touched.value;
+		let caught = '';
+		let index = ROWS;
+		try { rows[index].value = 'x'; } catch (error) { if (error instanceof Error) caught += error.message; }
+		index = index / 8;
+		try { caught += rows[index].value; } catch (error) { if (error instanceof Error) caught += '|' + error.message; }
+		report.value = read + ',' + touched.value + ',' + caught;
+	}
+	export function App(){return <View>
+		<Text>{rows[0].value}|{rows[1].value}|{rows[2].value}|{rows[3].value}</Text>
+		<Text>{flags[0].value ? 'T' : 'F'}{flags[1].value ? 'T' : 'F'}{flags[2].value ? 'T' : 'F'}</Text>
+		<Text>{report.value}</Text>
+		<Button onClick={() => fill()}>Fill</Button>
+		<Text>{rows[selected.value].value}:{rows[ROWS - 1].value}:{rows[rows.length - 2].value}:{flags[COUNT - 1].value ? 'T' : 'F'}{flags[slot.value].value ? 'T' : 'F'}</Text>
+		<Text>{tail[0].value}{tail[1].value}</Text>
+		<Button onClick={() => { selected.value = 9; }}>Far</Button>
+	</View>;}`;
+const texts = snapshot => snapshot.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text);
+
+test('state tuples take a constant length, and ordinary code indexes them at runtime', () => {
+	const binary = compile(indexedTuples);
+	const initial = run(binary)[0];
+	assert.deepEqual(texts(initial), ['r|r|r|r', 'FFF', '', 'r:r:r:FF', 'zz']);
+	const [button, far] = initial.widgets.filter(widget => widget.kind === 'Button').map(widget => widget.id);
+	const outside = 'State index is outside rows (0..3)';
+	const clicked = run(binary, [`click ${button}`, `click ${far}`]);
+	assert.deepEqual(texts(clicked.at(-2)), ['n3|row1!|row2|row3', 'FTT', `row3,3,${outside}|${outside}`, 'row2:row3:row2:TT', 'tail0tail1']);
+	// A binding cannot throw: an index outside the tuple reads undefined, like an array element.
+	assert.equal(texts(clicked.at(-1))[3], 'undefined:row3:row2:TT');
+});
+
+test('runtime state tuple indexes agree in LLVM O2 and the interpreter', { timeout: 300000 }, async t => {
+	let clang;
+	try { clang = findClang(); } catch (error) {
+		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
+		t.skip(error.message); return;
+	}
+	const binary = compile(indexedTuples), input = join(directory, 'indexed.uvm'); writeFileSync(input, binary);
+	const [button, far] = run(binary)[0].widgets.filter(widget => widget.kind === 'Button').map(widget => widget.id);
+	const built = await buildAot({ input, output: join(directory, process.platform === 'win32' ? 'indexed.exe' : 'indexed.native'), clang, opt: '2' }, { quiet: true });
+	const actual = spawnSync(built.output, [], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 20000, input: `click ${button}\nclick ${far}\nquit\n`, maxBuffer: 8 * 1024 * 1024 });
+	assert.equal(actual.status, 0, actual.stderr);
+	const native = actual.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+	assert.deepEqual(native.map(texts), run(binary, [`click ${button}`, `click ${far}`]).map(texts));
+});
+
 test('state groups reject non-literal, empty, indexed-object and unknown-field access at compile time', () => {
 	for (const [source, expected] of [
 		[`const names=stateTuple([]);export function App(){return <View/>;}`, /stateTuple requires/],
@@ -144,7 +211,14 @@ test('state groups reject non-literal, empty, indexed-object and unknown-field a
 		[`const meta=stateObject({title:'a'});export function App(){return <View><Text>{meta.missing.value}</Text></View>;}`, /Unknown state field missing/],
 		[`const meta=stateObject({title:'a'});export function App(){return <View>{meta.map((item)=><Text>x</Text>)}</View>;}`, /requires an array group/],
 		[`export function App(){const bad=state([]);return <View/>;}`, /static scalar literal/],
-		[`const names=stateTuple(['a','b']);const i=0;export function App(){return <View><Text>{names[i].value}</Text></View>;}`, /literal integer/],
+		[`const names=stateTuple(['a','b']);const i=2;export function App(){return <View><Text>{names[i].value}</Text></View>;}`, /State index 2 is outside names \(0\.\.1\)/],
+		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[-1].value}</Text></View>;}`, /State index -1 is outside names/],
+		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[0.5].value}</Text></View>;}`, /State index 0\.5 is outside names/],
+		[`const names=stateTuple(0,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(65,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(1.5,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(new Array(0).fill(''));export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(['a','b']);function Row(props:{label:unknown}){return <Text>x</Text>;}export function App(){return <View><Row label={names[Number('1')]}/></View>;}`, /A component prop needs names\[index\] with a build-time index/],
 	]) assert.throws(() => compile(`// @ts-nocheck
 		import {View,Text,state,stateTuple,stateObject} from '@uvm/ui';${source}`), expected);
 });

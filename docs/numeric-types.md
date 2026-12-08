@@ -105,6 +105,12 @@ dynamic values. Unsupported or unsafe native specialization uses the checked
 implementation. Existing budgets, watchdog/cancellation checks and async semantics
 remain active. New native builds use [AOT ABI v7](spec/aot-abi-v7.md).
 
+A module-level integer constant with a literal initializer, such as
+`const SLOTS: usize = 6`, is folded at compile time when its value is exact as a
+Number (within ±2^53): reads load that value as the declared type, and the
+constant takes no runtime variable. Larger 64-bit constants and floating
+constants stay runtime variables, so their exact bits are kept.
+
 See [the primitive example](../examples/primitives/README.md) for build, simulation
 and ESP32-S3 upload commands. Fixed-width scalar types do not by themselves turn
 ordinary arrays or class instances into packed C memory layouts. Use an explicit

@@ -5,6 +5,9 @@ export type { AudioOptions, AudioDevice } from './types';
 function volume(percent: number): void {
 	if ((!Number.isFinite(percent) || percent % 1 !== 0) || percent < 0 || percent > 100) throw new Error('Audio volume must be within 0..100');
 }
+function gain(decibels: number): void {
+	if ((!Number.isFinite(decibels) || decibels % 1 !== 0) || decibels < 0 || decibels > 24) throw new Error('Audio output gain must be within 0..24 dB');
+}
 function timeout(timeoutMs: number): void {
 	if ((!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Audio timeout must be within 1..60000 ms');
 }
@@ -45,6 +48,11 @@ function constructor(): (handle: NativeAudioHandle, rate: number, simulated: boo
 		async setVolume(percent: number): Promise<void> {
 			volume(percent); this.begin();
 			try { await native.audioVolume(this.handle, percent); }
+			finally { this.busy = false; }
+		}
+		async setOutputGain(decibels: number): Promise<void> {
+			gain(decibels); this.begin();
+			try { await native.audioGain(this.handle, decibels); }
 			finally { this.busy = false; }
 		}
 		async close(): Promise<void> {

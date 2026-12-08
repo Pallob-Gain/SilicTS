@@ -1,53 +1,59 @@
 // SilicTS echo bot voice loop: listen through the microphone, then replay what was
-// heard pitched up while the face follows along. Project license not selected.
+// heard at the rate it was recorded while the face follows along. Project license
+// not selected.
+// This loop runs on the main owner, which alone may use the audio device and the
+// display. It only moves bytes: each block it reads goes to the ear worker thread
+// (worker.ts), which does all the analysis, and finished takes come back in pieces.
+// On the board an awaited async call costs about 3 ms and every audio read or
+// write already makes one inside the SDK, so the loops that feed the codec do as
+// little else as possible: a reply arrives whole before it plays.
 // Audio is half-duplex: the board has no echo cancellation, so the robot does not
 // listen while it talks and discards its own echo before listening again.
 import { open } from '@silicts/audio';
 import type { AudioDevice } from '@silicts/audio';
 import { timer } from '@silicts/system';
 import { pose, IDLE, HEARING, THINKING, SPEAKING, HAPPY, SLEEPY } from './face';
-import { createRecorder, listen, rearm, voiceLevel, gainFor, createShifter, beginShift, shiftTo, blockLevel, giggleSound, syntheticSpeech,
-	SAMPLE_RATE, CHUNK_BYTES, CHUNK_SAMPLES, MAX_CHUNKS, STARTED, ENDED, DISCARDED } from './echo';
-import type { Recorder, Shifter } from './echo';
+import { syntheticSpeech, LISTEN_RATE, VOLUME, BLOCK_BYTES } from './echo';
+import { startEar, hear, resumeEar, nextNews, awaitNews, STALL_MICROS,
+	SPEECH_STARTED, SPEECH_LEVEL, SPEECH_DROPPED, TAKE, GIGGLE, SOUND_HEADER } from './worker';
+import type { Ear } from './worker';
 
 /** Shows a status line under the face. */
 export type Show = (text: string) => void;
 
-/** Speaker volume in percent. */
-const VOLUME = 60;
-/** Reply samples per speaker write: 4096 bytes, 128 ms. */
-const WRITE_SAMPLES = 2048;
 /** Microseconds without speech before the robot dozes off. */
 const DOZE_AFTER = 45000000;
-/** Silent-simulator demo: chunks before the first synthetic phrase and between phrases. */
-const DEMO_FIRST = 60;
-const DEMO_GAP = 150;
+/** Shortest "Hmm..." before a reply, collecting the take included. */
+const THINK_MICROS = 350000;
+/** A new mood redraws the whole face, the slowest frame; it is done before sound starts. */
+const POSE_MS = 250;
+/** Playing time of one microphone block at the listening rate. */
+const BLOCK_MS = BLOCK_BYTES / 2 * 1000 / LISTEN_RATE;
+/** The ear synthesizes the giggle before it listens; allow a slow board that long. */
+const WAKE_MICROS = 30000000;
+/** Silent-simulator demo: blocks before the first synthetic phrase and between phrases. */
+const DEMO_FIRST = 16;
+const DEMO_GAP = 40;
 
 interface Voice {
-	recorder: Recorder;
-	/** The shifted reply and its sample view. */
-	reply: Buffer;
-	samples: Int16Array;
-	shifter: Shifter;
+	/** The open codec; it stays open at the listening rate. */
+	audio: AudioDevice | null;
+	/** True while the ear is recording an utterance. */
+	hearing: boolean;
 	/** Set by a tap on the face; served when not recording. */
 	pet: boolean;
-	/** Silent-simulator phrase, its read position and the chunks until it plays. */
+	giggle: Buffer | null;
+	/** Silent-simulator phrase, its read position and the blocks until it plays. */
 	demo: Buffer | null;
 	demoCursor: number;
 	demoWait: number;
-	giggle: Buffer | null;
 }
 
-/** About 260 KiB allocated once: the recording and the shifted reply, 4 seconds each. */
+// Module objects come from factories: startup keeps only their references.
 function createVoice(): Voice {
-	const recorder = createRecorder();
-	const reply = Buffer.alloc(MAX_CHUNKS * CHUNK_BYTES);
-	const samples = new Int16Array(reply.buffer, reply.byteOffset, reply.length / 2);
-	return { recorder, reply, samples, shifter: createShifter(recorder.samples, samples), pet: false,
-		demo: null, demoCursor: 0, demoWait: DEMO_FIRST, giggle: null };
+	return { audio: null, hearing: false, pet: false, giggle: null, demo: null, demoCursor: 0, demoWait: DEMO_FIRST };
 }
 const voice = createVoice();
-const recorder = voice.recorder;
 
 /** Ask for a giggle; the voice loop plays it as soon as it is not recording. */
 export function pet(): void {
@@ -58,42 +64,46 @@ function sleep(ms: number): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
-/** Partial native writes keep the remaining bytes until every byte is accepted. */
-async function writeAll(audio: AudioDevice, pcm: Buffer): Promise<void> {
-	let offset = 0;
-	while (offset < pcm.length) {
-		const accepted = await audio.write(offset === 0 ? pcm : pcm.subarray(offset));
-		if (accepted < 2 || accepted % 2 !== 0 || accepted > pcm.length - offset) throw new Error('Invalid PCM write progress');
-		offset += accepted;
-	}
-}
-
-/** Silent simulation pretends that queued PCM takes its real playing time. */
-async function play(audio: AudioDevice, pcm: Buffer): Promise<void> {
-	await writeAll(audio, pcm);
-	if (audio.simulated) await sleep(Math.round(pcm.length / 2 * 1000 / SAMPLE_RATE));
+function device(): AudioDevice {
+	const audio = voice.audio;
+	if (audio === null) throw new Error('The audio device is closed');
+	return audio;
 }
 
 /**
- * One 32 ms microphone chunk. The silent simulator has no microphone and no
- * real-time pacing, so it paces the reads and substitutes a synthetic phrase
- * every few seconds to show the whole listen-and-reply cycle.
+ * Queue a whole sound in writes of up to 4096 bytes; a partial native write
+ * keeps the remaining bytes. Silent simulation pretends that the sound takes its
+ * real playing time.
  */
-async function capture(audio: AudioDevice): Promise<Buffer> {
-	const chunk = await audio.read(CHUNK_BYTES, 2000);
-	if (!audio.simulated) return chunk;
-	await sleep(32);
+async function playAll(audio: AudioDevice, pcm: Buffer): Promise<void> {
+	let offset = 0;
+	while (offset < pcm.length) {
+		const end = offset + BLOCK_BYTES < pcm.length ? offset + BLOCK_BYTES : pcm.length;
+		const accepted = await audio.write(pcm.subarray(offset, end));
+		if (accepted < 2 || accepted % 2 !== 0 || accepted > end - offset) throw new Error('Invalid PCM write progress');
+		offset += accepted;
+	}
+	if (audio.simulated) await sleep(Math.round(pcm.length / 2 * 1000 / audio.sampleRate));
+}
+
+/**
+ * The silent simulator has no microphone and no real-time pacing, so it paces
+ * the reads and substitutes a synthetic phrase every few seconds to show the
+ * whole listen-and-reply cycle.
+ */
+async function simulate(block: Buffer): Promise<Buffer> {
+	await sleep(BLOCK_MS);
 	if (voice.demoWait > 0) {
 		voice.demoWait--;
-		return chunk;
+		return block;
 	}
 	let clip = voice.demo;
 	if (clip === null) {
-		clip = syntheticSpeech(SAMPLE_RATE);
+		clip = syntheticSpeech(LISTEN_RATE);
 		voice.demo = clip;
 	}
-	const piece = clip.subarray(voice.demoCursor, voice.demoCursor + CHUNK_BYTES);
-	voice.demoCursor += CHUNK_BYTES;
+	const piece = clip.subarray(voice.demoCursor, voice.demoCursor + BLOCK_BYTES);
+	voice.demoCursor += BLOCK_BYTES;
 	if (voice.demoCursor >= clip.length) {
 		voice.demoCursor = 0;
 		voice.demoWait = DEMO_GAP;
@@ -103,130 +113,150 @@ async function capture(audio: AudioDevice): Promise<Buffer> {
 
 /**
  * Discard microphone input buffered while the speaker played (it holds the
- * robot's own voice), until reads wait for live audio again.
+ * robot's own voice) and the codec's start-up, until reads wait for live audio.
  */
 async function settle(audio: AudioDevice): Promise<void> {
 	const began = timer.getMicroseconds();
 	while (true) {
 		const before = timer.getMicroseconds();
-		if (audio.simulated) await sleep(32);
-		await audio.read(CHUNK_BYTES, 2000);
+		if (audio.simulated) await sleep(BLOCK_MS);
+		await audio.read(BLOCK_BYTES, 2000);
 		const now = timer.getMicroseconds();
 		if (now - began >= 3000000) return;
-		if (now - began >= 350000 && now - before >= 12000) return;
+		if (now - began >= 350000 && now - before >= 48000) return;
 	}
 }
 
 function ready(show: Show): void {
+	voice.hearing = false;
 	pose.mood = IDLE;
 	pose.level = 0;
 	show('Say something!');
 }
 
-/** After the speaker was used: drop its echo, then listen again. */
-async function listenAgain(audio: AudioDevice, show: Show): Promise<void> {
-	await settle(audio);
-	rearm(recorder);
+/** After the speaker was used: drop its echo, then let the ear listen again. */
+async function listenAgain(ear: Ear, show: Show): Promise<void> {
+	await settle(device());
+	resumeEar(ear);
 	ready(show);
 }
 
-/** Think for a moment, then replay the utterance pitched up while the mouth follows it. */
-async function reply(audio: AudioDevice, show: Show): Promise<void> {
+/** Collect a sound's PCM pieces after its header. */
+async function receive(ear: Ear, header: Buffer): Promise<Buffer> {
+	const sound = Buffer.alloc(header.readUInt32LE(4));
+	let got = 0;
+	while (got < sound.length) got += (await awaitNews(ear, STALL_MICROS)).copy(sound, got);
+	return sound;
+}
+
+/**
+ * Think while the whole take arrives, then replay it at full volume, raised by
+ * the take's boost, while the mouth follows its envelope.
+ */
+async function reply(ear: Ear, header: Buffer, show: Show): Promise<void> {
+	voice.hearing = false;
 	pose.mood = THINKING;
 	pose.level = 0;
 	show('Hmm...');
-	await sleep(350);
-	const count = Math.floor(recorder.keep / 2);
-	beginShift(voice.shifter, count, gainFor(recorder.peak), recorder.offset);
-	pose.blocks = Math.ceil(count / CHUNK_SAMPLES);
-	pose.started = 0;
-	let written = 0;
-	while (written < count) {
-		// Shift the next 128 ms just before queuing it; the previous piece is still playing.
-		const end = written + WRITE_SAMPLES < count ? written + WRITE_SAMPLES : count;
-		shiftTo(voice.shifter, end);
-		for (let block = Math.floor(written / CHUNK_SAMPLES); block * CHUNK_SAMPLES < end; block++) {
-			pose.envelope[block] = blockLevel(voice.samples, end, block);
-		}
-		if (written === 0) {
-			pose.started = timer.getMicroseconds();
-			pose.mood = SPEAKING;
-			show('');
-		}
-		await play(audio, voice.reply.subarray(written * 2, end * 2));
-		written = end;
-	}
+	const began = timer.getMicroseconds();
+	const take = await receive(ear, header);
+	const audio = device();
+	const rest = Math.ceil((THINK_MICROS - (timer.getMicroseconds() - began)) / 1000);
+	if (rest > 0) await sleep(rest);
+	pose.envelope = header.subarray(SOUND_HEADER);
+	pose.blocks = header.readUInt16LE(2);
+	pose.mood = SPEAKING;
+	show('');
+	await sleep(POSE_MS);
+	const boost = header[1];
+	if (boost > 0) await audio.setOutputGain(boost);
+	pose.started = timer.getMicroseconds();
+	await playAll(audio, take);
 	await audio.drain(3000);
+	pose.started = 0;
+	if (boost > 0) await audio.setOutputGain(0);
 	pose.mood = HAPPY;
-	await sleep(700);
-	await listenAgain(audio, show);
+	await sleep(500);
+	await listenAgain(ear, show);
 }
 
-async function giggle(audio: AudioDevice, show: Show): Promise<void> {
+async function giggle(ear: Ear, show: Show): Promise<void> {
+	const sound = voice.giggle;
+	if (sound === null) return;
 	pose.mood = HAPPY;
 	show('Hehe!');
-	let sound = voice.giggle;
-	if (sound === null) {
-		sound = giggleSound(SAMPLE_RATE);
-		voice.giggle = sound;
-	}
-	for (let offset = 0; offset < sound.length; offset += 4096) {
-		await play(audio, sound.subarray(offset, offset + 4096 < sound.length ? offset + 4096 : sound.length));
-	}
+	await sleep(POSE_MS);
+	const audio = device();
+	await playAll(audio, sound);
 	await audio.drain(3000);
 	await sleep(500);
-	await listenAgain(audio, show);
+	await listenAgain(ear, show);
 }
 
-async function converse(audio: AudioDevice, show: Show): Promise<void> {
+async function converse(ear: Ear, show: Show): Promise<void> {
 	let quietSince = timer.getMicroseconds();
-	ready(show);
 	while (true) {
-		if (voice.pet && !recorder.recording) {
+		if (voice.pet && !voice.hearing) {
 			voice.pet = false;
-			await giggle(audio, show);
+			await giggle(ear, show);
 			quietSince = timer.getMicroseconds();
 			continue;
 		}
-		const event = listen(recorder, await capture(audio));
-		if (event === STARTED) {
-			pose.mood = HEARING;
-			show('Listening...');
+		// One 128 ms microphone block straight to the ear.
+		const audio = device();
+		let block = await audio.read(BLOCK_BYTES, 2000);
+		if (audio.simulated) block = await simulate(block);
+		hear(ear, block);
+		let news = nextNews(ear);
+		while (news !== null) {
+			const kind = news[0];
+			if (kind === TAKE) {
+				// The ear sends nothing more until it is asked to listen again.
+				await reply(ear, news, show);
+				quietSince = timer.getMicroseconds();
+				break;
+			}
+			if (kind === SPEECH_STARTED) {
+				voice.hearing = true;
+				pose.mood = HEARING;
+				show('Listening...');
+			} else if (kind === SPEECH_LEVEL) {
+				pose.level = news[1] / 4;
+			} else if (kind === SPEECH_DROPPED) {
+				ready(show);
+				quietSince = timer.getMicroseconds();
+			}
+			news = nextNews(ear);
 		}
-		if (recorder.recording) {
-			pose.level = voiceLevel(recorder);
-		} else if (event === DISCARDED) {
-			ready(show);
-			quietSince = timer.getMicroseconds();
-		} else if (event === ENDED) {
-			await reply(audio, show);
-			quietSince = timer.getMicroseconds();
-		} else if (pose.mood === IDLE && timer.getMicroseconds() - quietSince > DOZE_AFTER) {
+		if (pose.mood === IDLE && timer.getMicroseconds() - quietSince > DOZE_AFTER) {
 			pose.mood = SLEEPY;
 			show('Zzz... say something');
 		}
 	}
 }
 
-async function openAudio(show: Show): Promise<AudioDevice | null> {
+/** Start the ear, open the codec and keep listening and replying; status text goes through `show`. */
+export async function startVoice(show: Show): Promise<void> {
+	// The ear's stack must be allocated before the codec takes internal RAM.
+	const ear = startEar();
 	try {
-		return await open({ sampleRate: SAMPLE_RATE, volume: VOLUME });
+		voice.audio = await open({ sampleRate: LISTEN_RATE, volume: VOLUME });
 	} catch (error) {
 		pose.mood = SLEEPY;
 		show('No audio device');
-		return null;
+		return;
 	}
-}
-
-/** Open the codec and keep listening and replying; status text goes through `show`. */
-export async function startVoice(show: Show): Promise<void> {
-	const audio = await openAudio(show);
-	if (audio === null) return;
 	try {
-		await converse(audio, show);
+		const header = await awaitNews(ear, WAKE_MICROS);
+		if (header[0] !== GIGGLE) throw new Error('The ear must send its giggle first');
+		voice.giggle = await receive(ear, header);
+		await listenAgain(ear, show);
+		await converse(ear, show);
 	} catch (error) {
 		pose.mood = SLEEPY;
-		show('Audio stopped');
-		await audio.close();
+		show(ear.failed ? 'No memory for the ear thread' : 'Audio stopped');
+		const audio = voice.audio;
+		voice.audio = null;
+		if (audio !== null) await audio.close();
 	}
 }

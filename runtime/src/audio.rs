@@ -5,6 +5,8 @@ use crate::{add_string_storage, Reader, Result};
 
 pub const AUDIO_HANDLE: u8 = 18;
 pub const MAX_CHUNK: usize = 4096;
+/// Largest output gain in whole decibels that `silicts.audio.gain` adds above the volume.
+pub const MAX_OUTPUT_GAIN_DB: u32 = 24;
 pub const SAMPLE_RATES: &[u32] = &[8000, 16000, 32000, 44100, 48000];
 
 macro_rules! binding {
@@ -33,6 +35,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.audio.read", [Handle, Number, Number], Buffer),
     binding!("silicts.audio.write", [Handle, Buffer, Number], Number),
     binding!("silicts.audio.volume", [Handle, Number], Void),
+    binding!("silicts.audio.gain", [Handle, Number], Void),
     binding!("silicts.audio.close", [Handle], Void),
     binding!("silicts.audio.drain", [Handle, Number], Void),
 ];

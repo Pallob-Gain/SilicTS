@@ -172,9 +172,30 @@ struct PointerCapture {
     last_value: Option<u8>,
 }
 
+/// Compiled image pixel layout: straight-alpha RGBA8 (converted to LVGL's
+/// BGRA8888 on load), or the RGB565 panel format LVGL draws as compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Rgba8,
+    Rgb565,
+    /// The RGB565 plane followed by one alpha byte per pixel.
+    Rgb565A8,
+}
+
+impl ImageFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8 => 4,
+            Self::Rgb565 => 2,
+            Self::Rgb565A8 => 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Asset {
     size: [usize; 2],
+    format: ImageFormat,
     byte_length: usize,
 }
 
@@ -379,7 +400,13 @@ fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, Strin
     let mut total = 0;
     let mut embedded = 0;
     for (id, record) in records.iter().enumerate() {
-        if record["id"].as_u64() != Some(id as u64) || record["kind"] != "rgba8" {
+        let format = match record["kind"].as_str() {
+            Some("rgba8") => crate::ImageFormat::Rgba8,
+            Some("rgb565") => crate::ImageFormat::Rgb565,
+            Some("rgb565a8") => crate::ImageFormat::Rgb565A8,
+            _ => return Err("Invalid image asset identity".into()),
+        };
+        if record["id"].as_u64() != Some(id as u64) {
             return Err("Invalid image asset identity".into());
         }
         let width = record["width"]
@@ -390,7 +417,7 @@ fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, Strin
             .as_u64()
             .filter(|n| (1..=1024).contains(n))
             .ok_or("Invalid image height")? as usize;
-        let length = width * height * 4;
+        let length = width * height * format.bytes_per_pixel();
         total += length;
         if record["storage"] != "external" {
             if !record["storage"].is_null() && record["storage"] != "embedded" {
@@ -411,6 +438,7 @@ fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, Strin
             id,
             Asset {
                 size: [width, height],
+                format,
                 byte_length: length,
             },
         );
@@ -668,9 +696,13 @@ impl Renderer {
                     return Err(format!("Cannot load image asset {id}: {error}"));
                 }
             };
-            // LVGL uses straight-alpha BGRA8888; convert in place, keeping one pixel allocation.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
+            // LVGL uses straight-alpha BGRA8888; convert RGBA8 in place, keeping
+            // one pixel allocation. Panel-format (RGB565/RGB565A8) assets are
+            // already in LVGL's layout and are used exactly as compiled.
+            if asset.format == crate::ImageFormat::Rgba8 {
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
             }
             self.resident_bytes += asset.byte_length;
             self.textures.insert(
@@ -1576,10 +1608,11 @@ impl Renderer {
         if let Some(display) = &self.display {
             for node in &self.nodes {
                 if let Some(id) = node.asset {
-                    let size = self.assets[&id].size.map(|value| value as u32);
+                    let asset = &self.assets[&id];
                     display.set_image(
                         node.id,
-                        size,
+                        asset.size.map(|value| value as u32),
+                        asset.format,
                         self.textures.get(&id).map(|image| image.pixels.as_slice()),
                     )?;
                 }
@@ -1588,15 +1621,20 @@ impl Renderer {
         Ok(())
     }
 
+    /// A canvas that is hidden, or inside a hidden View, keeps its state in
+    /// step with the application but draws nothing until it is shown again.
     fn apply_canvas_batches(&mut self) -> Result<(), String> {
-        for node in &mut self.nodes {
-            if let Some(batch) = node.canvas_pending.as_ref() {
-                self.display
-                    .as_ref()
-                    .unwrap()
-                    .canvas_apply(node.id, batch.view())?;
-                node.canvas_pending = None;
+        for id in 0..self.nodes.len() {
+            let Some(batch) = self.nodes[id].canvas_pending.as_ref() else {
+                continue;
+            };
+            let display = self.display.as_ref().unwrap();
+            if self.is_visible(id) {
+                display.canvas_apply(id, batch.view())?;
+            } else {
+                display.canvas_apply_hidden(id, batch.view())?;
             }
+            self.nodes[id].canvas_pending = None;
         }
         Ok(())
     }
@@ -1762,6 +1800,9 @@ impl Renderer {
             });
             let texture = node.asset.and_then(|id| self.textures.get(&id));
             let source = node.asset.map(|id| self.assets[&id].size).unwrap_or([0, 0]);
+            let image_format = node
+                .asset
+                .map_or(0, |id| native::image_format(self.assets[&id].format));
             let control = controls::Data::new(node, self.native_input, node.enabled && enabled);
             self.display.as_ref().unwrap().upsert(&native::Widget {
                 id: node.id as u32,
@@ -1790,6 +1831,7 @@ impl Renderer {
                 },
                 image_width: source[0] as i32,
                 image_height: source[1] as i32,
+                image_format,
                 text: text.as_ptr(),
                 pixels: texture.map_or(std::ptr::null(), |texture| texture.pixels.as_ptr()),
                 control: &control.raw,

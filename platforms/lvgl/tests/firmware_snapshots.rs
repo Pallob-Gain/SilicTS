@@ -14,6 +14,9 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn compile(source: &str, storage: &str) -> Self {
+        Self::compile_for(source, storage, "uvm-esp32s3-reference")
+    }
+    fn compile_for(source: &str, storage: &str, target: &str) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let directory = root.join(".cache/lvgl-firmware-tests").join(format!(
             "{}-{}",
@@ -30,7 +33,7 @@ impl Fixture {
                 "build",
                 source,
                 "--target",
-                "uvm-esp32s3-reference",
+                target,
                 "--assets",
                 storage,
                 "-o",
@@ -174,12 +177,14 @@ fn firmware_render(storage: &str) {
     assert_eq!(reads.get(), before);
     assert_eq!(opens.get(), font_opens);
     let first_frame = rgb565_frame(&mut renderer, &runtime);
-    assert_eq!(renderer.resident_bytes(), 2304);
+    // Board targets compile the 24x24 translucent image to RGB565A8 (3 bytes per pixel).
+    assert_eq!(initial["assets"][0]["kind"], "rgb565a8");
+    assert_eq!(renderer.resident_bytes(), 1728);
     assert_eq!(opens.get(), font_opens + usize::from(storage == "external"));
     if storage == "external" {
         assert_eq!(reads.get(), before);
     } else {
-        assert!(reads.get() >= before + 2304);
+        assert!(reads.get() >= before + 1728);
     }
     let read_after_frame = reads.get();
     let increase = initial["widgets"]
@@ -244,4 +249,77 @@ fn firmware_snapshot_without_assets_initializes_and_renders() {
     let mut invalid = snapshot.clone();
     invalid["type"] = Value::from("asset-index");
     assert!(Renderer::from_snapshot_with_cache_budget(&invalid, 1024 * 1024).is_err());
+}
+
+/// Board targets compile images to the panel's RGB565 format at build time. On
+/// an RGB565 frame they must draw what the runtime-converted RGBA8 image drew.
+/// Every image in the example is scaled. LVGL scales in strips of rows sized by
+/// bytes per pixel (8 rows of ARGB8888 or 10 of RGB565A8 here), and each strip
+/// rounds its source-row step separately, so a few rows inside the images may
+/// sample the neighbouring source row and differ by more than one step;
+/// everything else must match.
+#[test]
+fn panel_format_images_match_rgba8_on_rgb565_frames() {
+    let frame = |target: &str| {
+        let fixture = Fixture::compile_for("examples/assets/main.tsx", "embedded", target);
+        let package = Package::from_reader(std::fs::File::open(&fixture.0).unwrap()).unwrap();
+        let runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
+        let snapshot = snapshot(&runtime);
+        let mut renderer =
+            Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024).unwrap();
+        install_fonts(&mut renderer, &runtime);
+        renderer.set_pixel_format(PixelFormat::Rgb565);
+        renderer.sync(&snapshot).unwrap();
+        let kinds: Vec<_> = snapshot["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|asset| asset["kind"].as_str().unwrap().to_owned())
+            .collect();
+        (kinds, rgb565_frame(&mut renderer, &runtime))
+    };
+    // A translucent chip and an opaque landscape drawn at its size, contained,
+    // covered and stretched.
+    let (rgba_kinds, rgba) = frame("desktop");
+    let (panel_kinds, panel) = frame("uvm-esp32s3-reference");
+    assert_eq!(rgba_kinds, ["rgba8", "rgba8"]);
+    assert_eq!(panel_kinds, ["rgb565a8", "rgb565"]);
+    assert_eq!(rgba.len(), panel.len());
+    let channels = |pixel: &[u8]| {
+        let value = u16::from_le_bytes([pixel[0], pixel[1]]);
+        [value >> 11, (value >> 5) & 63, value & 31]
+    };
+    // Padding 16: the 24px chip drawn 40 wide, then after a 10px gap a row of
+    // three 80x64 landscape boxes 12px apart.
+    let images = [(16, 16, 40, 40), (16, 66, 80 * 3 + 12 * 2, 64)];
+    let inside = |x: usize, y: usize| {
+        images.iter().any(|&(left, top, width, height)| {
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        })
+    };
+    let area: usize = images
+        .iter()
+        .map(|&(_, _, width, height)| width * height)
+        .sum();
+    let (mut differing, mut large) = (0, 0);
+    for (index, (a, b)) in rgba.chunks_exact(2).zip(panel.chunks_exact(2)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let (x, y) = (index % 320, index / 320);
+        assert!(inside(x, y), "pixel {x},{y} outside the images differs");
+        differing += 1;
+        let (a, b) = (channels(a), channels(b));
+        if (0..3).any(|channel| a[channel].abs_diff(b[channel]) > 1) {
+            large += 1;
+        }
+    }
+    assert!(
+        large * 100 <= area,
+        "{large} of {area} image pixels differ by more than one step"
+    );
+    assert!(
+        differing * 4 <= area,
+        "{differing} of {area} image pixels differ"
+    );
 }

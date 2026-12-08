@@ -342,9 +342,25 @@ bounded 64 KiB shared TX queue before draining into the physical transmitter.
 The runtime commits writes only after the callback and its reactive bindings
 complete successfully. GPIO reads and writes use ESP-IDF immediately.
 
-The ST7789 and ILI9341 adapters use ESP-IDF SPI DMA and synchronous LVGL flush consumption.
-LVGL draws RGB565 strips of at most 32 rows; there is no full-screen framebuffer
-allocation. Displays using another controller or I2C must provide another
+The ST7789 and ILI9341 adapters use ESP-IDF SPI DMA. LVGL draws RGB565 strips
+of at most 32 rows on the execution owner, which copies each strip unchanged
+into a frame-sized PSRAM staging buffer (150 KiB at 320×240) and queues it. A
+native `silicts-display` task byte-swaps each strip into the 32-row internal DMA
+buffer and waits for its transfer, so the application keeps running while the
+panel is written. The swap exists because LVGL stores each 16-bit pixel low
+byte first, as the ESP32-S3 does, while these panels read the high byte first:
+pure red `0xF800` is `00 F8` in memory and must be sent as `F8 00`. It applies
+to the finished strip, after text, shapes and images are blended, so it cannot
+move into compiled images. The owner renders the next frame only after the
+previous one has been sent; LVGL keeps collecting the changed areas meanwhile,
+and the display task wakes the owner when it finishes. If one frame's strips
+would overflow the staging buffer, the owner waits for the task to catch up.
+After a failed transfer the task sends nothing more until the display is
+closed, and the next flush returns the error. LVGL itself keeps no full-screen
+framebuffer. While `requestAnimationFrame` callbacks wait, the owner
+starts a frame when the display task is idle and at least 16,667 µs have passed
+since the last one, runs the callbacks, then renders; its idle wait shortens to
+the time left until that frame. Displays using another controller or I2C must provide another
 physical adapter; the current firmware build rejects them. General application
 SPI transfers and I2C read/write/writeRead use separate ESP-IDF adapters with
 bounded synchronous transactions. Bus creation remains static; source helpers
@@ -392,11 +408,14 @@ Use the selected console to click or hit-test the button and then reset the app.
 ## Resources and native libraries
 
 `build --assets embedded` keeps resource bytes inside the package in mapped
-program flash. `build --assets external` writes generated RGBA sidecars, which
-the firmware packer places in the separate `uvm_assets` flash partition. In both
-cases the runtime loads one verified asset on demand, checks its length/checksum,
-and the LVGL renderer maintains a bounded 1 MiB pixel cache. It does not preload
-all resource pixels into RAM. Compiler input PNG paths are never read on-device.
+program flash. `build --assets external` writes generated sidecars, which
+the firmware packer places in the separate `uvm_assets` flash partition. Board
+targets compile images to the panel's RGB565 format (RGB565A8 when an image has
+transparency), so the device never converts pixels; see
+[package v36](spec/package-v36.md). In both cases the runtime loads one verified
+asset on demand, checks its length/checksum, and the LVGL renderer maintains a
+bounded 1 MiB pixel cache that counts stored bytes. It does not preload all
+resource pixels into RAM. Compiler input PNG paths are never read on-device.
 
 The firmware initializes LVGL from the runtime snapshot's asset metadata.
 `Expected metadata-only asset index` in older firmware indicates that the host

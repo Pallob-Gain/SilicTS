@@ -287,7 +287,7 @@ async function publishArtifact(output, artifact) {
 		const metadata = await lstat(assetDirectory);
 		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(`Asset output must be a directory, not a link: ${assetDirectory}`);
 		for (const asset of artifact.assets) {
-			if (!/^assets\/[0-9a-f]{64}\.(rgba8|bin|ttf)$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
+			if (!/^assets\/[0-9a-f]{64}\.(rgba8|rgb565|rgb565a8|bin|ttf)$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
 				throw new Error("Compiler returned an invalid external asset");
 			const file = join(directory, asset.path);
 			if (await existingAsset(file, asset.data)) continue;

@@ -320,7 +320,7 @@ fn object(value: &Value) -> Result<&Rc<RefCell<Object>>> {
         Err("operation requires an object".into())
     }
 }
-fn array_index(key: &str) -> Option<usize> {
+pub(super) fn array_index(key: &str) -> Option<usize> {
     let n = key.parse::<usize>().ok()?;
     (n.to_string() == key && n < u32::MAX as usize).then_some(n)
 }
@@ -328,7 +328,7 @@ fn array_index(key: &str) -> Option<usize> {
 // Canonical numeric array keys never need an allocated intermediate string.
 // Keep non-indices on the ordinary path so its validation and errors remain
 // identical (including fractional, negative and non-finite property keys).
-fn numeric_array_index(key: &Value) -> Option<usize> {
+pub(super) fn numeric_array_index(key: &Value) -> Option<usize> {
     let number = match key {
         Value::Number(number) => *number,
         // Wide f32 integers can use a shorter decimal spelling that differs
@@ -868,6 +868,37 @@ impl Registry {
         self.iterators.clear();
     }
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+        let result = self.dispatch(op, args, other);
+        // Frozen thread data takes its fast paths inside dispatch. Any other
+        // operation on one reaches it only after failing, so ordinary values
+        // pay nothing for it.
+        #[cfg(feature = "threading")]
+        if result.is_err() {
+            if let Some(Value::Frozen(frozen)) = args.first() {
+                return self.frozen_receiver(op, frozen, args, other);
+            }
+        }
+        result
+    }
+    /// Writes to a frozen receiver fail; rare read-only operations without a
+    /// frozen path run on a copy of its first level (nested values stay shared).
+    #[cfg(feature = "threading")]
+    fn frozen_receiver(
+        &mut self,
+        op: usize,
+        frozen: &super::frozen::Frozen,
+        args: &[&Value],
+        other: usize,
+    ) -> Result<Value> {
+        if matches!(op, 2 | 6..=9 | 11 | 15 | 17..=20 | 22 | 24..=26 | 30 | 31 | 45 | 46 | 139) {
+            return Err(super::frozen::READ_ONLY.into());
+        }
+        let copy = frozen.shallow_copy(self, other)?;
+        let mut slots = args.to_vec();
+        slots[0] = &copy;
+        self.dispatch(op, &slots, other)
+    }
+    fn dispatch(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
         if !valid_value_operation(op, args.len()) {
             return Err("invalid ordinary value operation or argument count".into());
         }
@@ -899,6 +930,8 @@ impl Registry {
                     .and_then(Option::as_ref)
                     .cloned()
                     .unwrap_or(Value::Undefined),
+                #[cfg(feature = "threading")]
+                (Value::Frozen(frozen), _) => frozen.get(args[1])?,
                 _ => get(args[0], &key(args[1])?)?,
             },
             2 => self.set(args[0], key(args[1])?, args[2].clone(), other)?,
@@ -906,6 +939,8 @@ impl Registry {
                 (Value::Array(array), Some(index)) => {
                     array.borrow().items.get(index).is_some_and(Option::is_some)
                 }
+                #[cfg(feature = "threading")]
+                (Value::Frozen(frozen), _) => frozen.has(&key(args[1])?),
                 _ => has(args[0], &key(args[1])?)?,
             }),
             4 => {
@@ -946,6 +981,14 @@ impl Registry {
                     a.items.remove(0).unwrap_or(Value::Undefined)
                 }
             }
+            #[cfg(feature = "threading")]
+            10 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
+                let Value::Frozen(frozen) = args[0] else { unreachable!() };
+                let len = frozen.len().unwrap_or(0);
+                let start = relative(args[1], len, 0)?;
+                let end = relative(args[2], len, len)?.max(start);
+                self.copied_array(&frozen.items(start..end), other)?
+            }
             10 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[1], a.items.len(), 0)?;
@@ -973,6 +1016,17 @@ impl Registry {
                 );
                 result
             }
+            #[cfg(feature = "threading")]
+            12 | 13 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
+                let Value::Frozen(frozen) = args[0] else { unreachable!() };
+                let start = relative(args[2], frozen.len().unwrap_or(0), 0)?;
+                let found = frozen.find(args[1], start, op == 13);
+                if op == 12 {
+                    Value::Number(found.map_or(-1.0, |i| i as f64))
+                } else {
+                    Value::Bool(found.is_some())
+                }
+            }
             12 | 13 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[2], a.items.len(), 0)?;
@@ -982,6 +1036,12 @@ impl Registry {
                 } else {
                     Value::Bool(found.is_some())
                 }
+            }
+            #[cfg(feature = "threading")]
+            14 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
+                let Value::Frozen(frozen) = args[0] else { unreachable!() };
+                let separator = if matches!(args[1], Value::Undefined) { "," } else { string(args[1])? };
+                Value::String(frozen.join(separator, 0)?)
             }
             14 => Value::String(join(
                 array(args[0])?,
@@ -1001,6 +1061,17 @@ impl Registry {
                 let mut count = 0;
                 let mut bytes = std::mem::size_of::<Array>();
                 for arg in args {
+                    #[cfg(feature = "threading")]
+                    if let Value::Frozen(frozen) = arg {
+                        if let Some(len) = frozen.len() {
+                            count += len;
+                            bytes += len * VALUE_BYTES + frozen.bytes();
+                            if count > MAX_ITEMS {
+                                return Err("ordinary array exceeds 65536 elements".into());
+                            }
+                            continue;
+                        }
+                    }
                     if let Value::Array(array) = arg {
                         let array = array.borrow();
                         count += array.items.len();
@@ -1024,6 +1095,10 @@ impl Registry {
                 for arg in &args[1..] {
                     match arg {
                         Value::Array(a) => items.extend(a.borrow().items.iter().cloned()),
+                        #[cfg(feature = "threading")]
+                        Value::Frozen(frozen) if frozen.is_array() => {
+                            items.extend(frozen.items(0..frozen.len().unwrap_or(0)))
+                        }
                         v => items.push(Some((*v).clone())),
                     };
                     if items.len() > MAX_ITEMS {
@@ -1336,7 +1411,12 @@ impl Registry {
                 })
             }
             44 => Value::Number(number(args[0])?.powf(number(args[1])?)),
-            47 => Value::Bool(matches!(args[0], Value::Array(_))),
+            47 => Value::Bool(match args[0] {
+                Value::Array(_) => true,
+                #[cfg(feature = "threading")]
+                Value::Frozen(frozen) => frozen.is_array(),
+                _ => false,
+            }),
             48 => Value::Bool(has_own(args[0], &key(args[1])?)?),
             64..=79 => self.string_operation(op, args, other)?,
             96..=115 => math(op, args)?,
@@ -1496,6 +1576,8 @@ fn get(value: &Value, k: &str) -> Result<Value> {
                 Ok(Value::Undefined)
             }
         }
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => Ok(frozen.get_str(k)),
         Value::Null | Value::Undefined => Err("cannot read property of null or undefined".into()),
         _ => Err("property read requires an ordinary object, array, or string".into()),
     }
@@ -1517,6 +1599,8 @@ fn has(value: &Value, k: &str) -> Result<bool> {
                     .and_then(|i| a.items.get(i).map(Option::is_some))
                     .unwrap_or(false))
         }
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => Ok(frozen.has(k)),
         _ => Err("in requires an object or array".into()),
     }
 }
@@ -1528,6 +1612,8 @@ fn has_own(value: &Value, k: &str) -> Result<bool> {
             .iter()
             .any(|property| property.key == k)),
         Value::Array(_) => has(value, k),
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => Ok(frozen.has(k)),
         Value::String(s) => {
             Ok(k == "length" || array_index(k).is_some_and(|i| i < s.encode_utf16().count()))
         }
@@ -1555,6 +1641,9 @@ fn keys(value: &Value) -> Result<Vec<String>> {
         Value::String(s) => (0..s.encode_utf16().count())
             .map(|i| i.to_string())
             .collect(),
+        // Stored in Object.keys order already.
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => return Ok(frozen.keys()),
         _ => return Err("Object.keys requires an object or array".into()),
     };
     #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
@@ -1604,6 +1693,8 @@ fn to_string(value: &Value, depth: usize) -> Result<String> {
         Value::Symbol(_)=>Err("cannot implicitly convert a Symbol to a string".into()),
         Value::Array(a) => join(a, ",", depth),
         Value::Object(_) => Ok("[object Object]".into()),
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => frozen.join(",", depth),
         v => Ok(v.display()),
     }
 }
@@ -2011,6 +2102,9 @@ fn json_value(
             }
         }
         Value::String(v) => super::json_string(out, v),
+        // Acyclic by construction: no seen-set entry is needed.
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => frozen.json(out, depth)?,
         Value::Object(o) => {
             let id = Rc::as_ptr(o) as usize;
             if seen.contains(&id) {

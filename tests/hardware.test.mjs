@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
+import { resolveGuiDefaults } from '../hardware/gui-defaults.mjs';
 
 const target = 'uvm-esp32s3-reference';
 const spi = { kind: 'spi', port: 2, pins: { sck: 12, mosi: 11 } };
@@ -57,7 +58,7 @@ test('Hosyond board retains supplied pins and claims its onboard LCD/touch auxil
 	const display = { driver: 'ili9341', width: 240, height: 320 };
 	const hardware = validateHardwareConfig({ target, display });
 	assert.deepEqual(hardware.buses[0], { kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: 13 }, frequencyHz: 0 });
-	assert.deepEqual(hardware.display.connection, { kind: 'spi', bus: 0, cs: 10, dc: 46, reset: null, frequencyHz: 20000000, mode: 0 });
+	assert.deepEqual(hardware.display.connection, { kind: 'spi', bus: 0, cs: 10, dc: 46, reset: null, frequencyHz: 40000000, mode: 0 });
 	assert.equal(validateHardwareConfig({ target, display: { ...display, width: 320, height: 240 } }).display.width, 320);
 	for (const pin of [45, 16, 15, 18, 17]) {
 		assert.throws(() => validateHardwareConfig({ target, display, gpios: [{ pin, direction: 'output' }] }), /conflicts/);
@@ -70,4 +71,15 @@ test('Hosyond board retains supplied pins and claims its onboard LCD/touch auxil
 	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 4, direction: 'output' }] }).gpios[0].pin, 4, 'Audio pins stay available when no audio binding is linked');
 	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 3, direction: 'output' }] }).gpios[0].pin, 3);
 	assert.equal(validateHardwareConfig({ target, gpios: [{ pin: 45, direction: 'output' }] }).gpios[0].pin, 45, 'Headless apps may manage the backlight explicitly');
+});
+
+test('default display wiring keeps the board clock up to the panel driver limit', () => {
+	const connection = { kind: 'spi', cs: 3, dc: 4, reset: null, frequencyHz: 40000000, mode: 0 };
+	const board = driver => ({ id: 'clock-board', chip: 'esp32s3',
+		defaultDisplay: { driver, bus: { kind: 'spi', port: 2, pins: { sck: 1, mosi: 2, miso: null } }, connection } });
+	const lookup = (kind, id) => ({ id, maxFrequencyHz: id === 'slow' ? 20000000 : 40000000 });
+	assert.equal(resolveGuiDefaults(board('fast'), [], { driver: 'fast' }, null, lookup).display.connection.frequencyHz, 40000000);
+	assert.equal(resolveGuiDefaults(board('slow'), [], { driver: 'slow' }, null, lookup).display.connection.frequencyHz, 20000000);
+	// The board profile itself is not changed.
+	assert.equal(connection.frequencyHz, 40000000);
 });

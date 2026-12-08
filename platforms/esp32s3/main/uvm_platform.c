@@ -7,6 +7,7 @@
 #ifdef UVM_WITH_GUI
 #include "uvm_selected_driver.h"
 #include "uvm_display_orientation.h"
+#include "uvm_owner.h"
 #endif
 #include "uvm_console.h"
 #include <stdbool.h>
@@ -40,6 +41,22 @@ static uint32_t panel_width, panel_height;
 static int panel_bus = -1;
 static bool panel_backlight;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
+/* The owner copies each rendered band into a frame-sized PSRAM stage and
+ * queues it; the display sender byte-swaps it into the DMA buffer and waits
+ * for the SPI transfer, so the execution owner neither swaps pixels nor waits
+ * for the panel. The sender and its queue are created once and outlive
+ * display resets. */
+typedef struct { int32_t x1, y1, x2, y2; uint32_t offset, length; } display_band;
+#define DISPLAY_BAND_SLOTS 32
+#define DISPLAY_SENDER_STACK 3072
+static uint8_t *stage_pixels;
+static size_t stage_capacity, stage_used;
+static QueueHandle_t band_queue;
+static SemaphoreHandle_t band_sent;
+static TaskHandle_t display_sender_task;
+/* The owner counts submitted bands, the sender counts sent ones. */
+static uint32_t bands_submitted, bands_sent;
+static int32_t sender_error;
 #endif
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
 static const esp_partition_t *asset_partition;
@@ -340,7 +357,78 @@ static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data
     return wake == pdTRUE;
 }
 
+/* Send one staged band and wait for its transfer. After a failure nothing more
+ * is sent; the owner reports the error at its next flush. */
+static void display_send_band(const display_band *band) {
+    int32_t error = __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE);
+    if (error == ESP_OK) {
+        /* SPI panels consume big-endian RGB565; LVGL renders native-endian
+         * pixels. Swap two pixels per aligned word (bands start on 4 bytes). */
+        uint8_t *target = __builtin_assume_aligned(transfer_pixels, 4);
+        const uint8_t *source = __builtin_assume_aligned(stage_pixels + band->offset, 4);
+        uint32_t length = band->length;
+        for (uint32_t i = 0; i < length / 4; i++) {
+            uint32_t value;
+            memcpy(&value, source + i * 4, 4);
+            value = ((value & 0xff00ff00u) >> 8) | ((value & 0x00ff00ffu) << 8);
+            memcpy(target + i * 4, &value, 4);
+        }
+        if (length & 2) { target[length - 2] = source[length - 1]; target[length - 1] = source[length - 2]; }
+        xSemaphoreTake(transfer_done, 0);
+        error = esp_lcd_panel_draw_bitmap(panel, band->x1, band->y1, band->x2 + 1, band->y2 + 1, transfer_pixels);
+        if (error == ESP_OK && xSemaphoreTake(transfer_done, pdMS_TO_TICKS(500)) != pdTRUE) error = ESP_ERR_TIMEOUT;
+        if (error != ESP_OK) __atomic_store_n(&sender_error, error, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&bands_sent, 1, __ATOMIC_RELEASE);
+    xSemaphoreGive(band_sent);
+    /* The owner renders the next frame once the panel has caught up. */
+    uvm_owner_notify();
+}
+
+static void display_sender(void *unused) {
+    (void)unused;
+    display_band band;
+    while (true) {
+        if (xQueueReceive(band_queue, &band, portMAX_DELAY) == pdTRUE) display_send_band(&band);
+    }
+}
+
+static bool display_sender_start(void) {
+    static StaticQueue_t queue_storage;
+    static uint8_t queue_items[DISPLAY_BAND_SLOTS * sizeof(display_band)];
+    static StaticSemaphore_t sent_storage;
+    static StaticTask_t task_storage;
+    static StackType_t task_stack[DISPLAY_SENDER_STACK / sizeof(StackType_t)];
+    if (display_sender_task) return true;
+    band_queue = xQueueCreateStatic(DISPLAY_BAND_SLOTS, sizeof(display_band), queue_items, &queue_storage);
+    band_sent = xSemaphoreCreateBinaryStatic(&sent_storage);
+    if (!band_queue || !band_sent) return false;
+    /* Above the owner, so the next band starts as soon as the previous one ends. */
+    display_sender_task = xTaskCreateStatic(display_sender, "silicts-display", DISPLAY_SENDER_STACK / sizeof(StackType_t), NULL, 5, task_stack, &task_storage);
+    return display_sender_task != NULL;
+}
+
+static bool display_idle(void) {
+    return __atomic_load_n(&bands_sent, __ATOMIC_ACQUIRE) == bands_submitted;
+}
+
+/* Every queued band ends within its 500 ms transfer timeout, or is skipped
+ * after a failure, so the wait is bounded by the queue depth. */
+static esp_err_t display_wait_idle(void) {
+    while (!display_idle()) {
+        if (xSemaphoreTake(band_sent, pdMS_TO_TICKS(1000)) != pdTRUE && !display_idle()) return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+int32_t uvm_display_busy(void) {
+    return panel && !display_idle() && __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE) == ESP_OK;
+}
+
 void uvm_display_close(void) {
+    /* The sender reads the panel and the DMA buffer; let it finish first. A
+     * timed-out transfer is drained by panel_io_spi_del below. */
+    if (display_sender_task) display_wait_idle();
     uvm_backlight_close();
     if (panel_backlight) {
         gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 0);
@@ -358,7 +446,9 @@ void uvm_display_close(void) {
     }
     if (transfer_done) { vSemaphoreDelete(transfer_done); transfer_done = NULL; }
     if (transfer_pixels) { heap_caps_free(transfer_pixels); transfer_pixels = NULL; }
-    transfer_capacity = 0;
+    if (stage_pixels) { heap_caps_free(stage_pixels); stage_pixels = NULL; }
+    transfer_capacity = stage_capacity = stage_used = 0;
+    __atomic_store_n(&sender_error, ESP_OK, __ATOMIC_RELEASE);
     panel_width = panel_height = 0;
 }
 
@@ -396,7 +486,11 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
     panel_width = width; panel_height = height;
     transfer_pixels = heap_caps_malloc(transfer_capacity, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     transfer_done = xSemaphoreCreateBinary();
-    if (!transfer_pixels || !transfer_done) { uvm_display_close(); return ESP_ERR_NO_MEM; }
+    /* One whole frame, plus word-alignment padding for every queued band: a
+     * full redraw is queued without waiting for the panel. */
+    stage_capacity = (size_t)width * height * 2 + DISPLAY_BAND_SLOTS * 2;
+    stage_pixels = heap_caps_malloc(stage_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!transfer_pixels || !transfer_done || !stage_pixels || !display_sender_start()) { uvm_display_close(); return ESP_ERR_NO_MEM; }
     spi_bus_config_t bus = { .mosi_io_num = mosi, .miso_io_num = miso, .sclk_io_num = sck, .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = (int)(transfer_capacity < 4096 ? 4096 : transfer_capacity) };
     esp_err_t error = spi_bus_initialize(host, &bus, SPI_DMA_CH_AUTO);
     if (error != ESP_OK) { uvm_display_close(); return error; }
@@ -432,18 +526,33 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
 
 int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint8_t *pixels, uint32_t length) {
     if (!panel || !pixels || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 || x2 >= panel_width || y2 >= panel_height || length > transfer_capacity || length != (uint32_t)(x2 - x1 + 1) * (uint32_t)(y2 - y1 + 1) * 2) return ESP_ERR_INVALID_ARG;
-    /* SPI panels consume big-endian RGB565; LVGL renders native-endian pixels. */
-    for (uint32_t i = 0; i < length; i += 2) { transfer_pixels[i] = pixels[i + 1]; transfer_pixels[i + 1] = pixels[i]; }
-    xSemaphoreTake(transfer_done, 0);
-    esp_err_t error = esp_lcd_panel_draw_bitmap(panel, x1, y1, x2 + 1, y2 + 1, transfer_pixels);
-    if (error == ESP_OK && xSemaphoreTake(transfer_done, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
-    return error;
+    int32_t error = __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE);
+    if (error != ESP_OK) return error;
+    /* Bands of one frame follow each other in the stage, each starting on a
+     * word so both copies move whole words. It restarts once the sender has
+     * caught up, normally at the next frame; a frame of overlapping areas
+     * larger than the panel waits for the sender instead. */
+    size_t offset = (stage_used + 3) & ~(size_t)3;
+    if (display_idle()) offset = 0;
+    else if (offset + length > stage_capacity) {
+        error = display_wait_idle();
+        if (error == ESP_OK) error = __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE);
+        if (error != ESP_OK) return error;
+        offset = 0;
+    }
+    memcpy(stage_pixels + offset, pixels, length);
+    display_band band = { x1, y1, x2, y2, (uint32_t)offset, length };
+    bands_submitted++;
+    if (xQueueSend(band_queue, &band, pdMS_TO_TICKS(1000)) != pdTRUE) { bands_submitted--; return ESP_ERR_TIMEOUT; }
+    stage_used = offset + length;
+    return ESP_OK;
 }
 
 
 #ifdef UVM_PROFILE
 /* Diagnostic only: identical path/buffers on baseline and selected-driver builds.
- * Allocation/setup is outside timing; every flush includes byte swap and DMA completion. */
+ * Allocation/setup is outside timing; every flush includes the stage copy, the
+ * sender's byte swap and DMA completion. */
 int32_t uvm_display_benchmark(uint32_t iterations, uint64_t *metrics) {
     if (!panel || !metrics || iterations < 1 || iterations > 500) return ESP_ERR_INVALID_ARG;
     const uint32_t rows = panel_height < 16 ? panel_height : 16;
@@ -459,6 +568,9 @@ int32_t uvm_display_benchmark(uint32_t iterations, uint64_t *metrics) {
         if (error != ESP_OK) break;
         metrics[0]++;
     }
+    /* Count completed transfers only. */
+    if (error == ESP_OK) error = display_wait_idle();
+    if (error == ESP_OK) error = __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE);
     metrics[2] = (uint64_t)(esp_timer_get_time() - started);
     metrics[1] = metrics[0] * panel_width * rows;
     heap_caps_free(pixels);

@@ -61,7 +61,7 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
 	const path = `assets/${createHash('sha256').update(dimensions).update(pixels).digest('hex')}.rgba8`;
-	assert.deepEqual(artifact.assets[0], { width: 2, height: 1, data: pixels, path, crc32: crc32(pixels) });
+	assert.deepEqual(artifact.assets[0], { format: 'rgba8', width: 2, height: 1, data: pixels, path, crc32: crc32(pixels) });
 	const location = artifact.binary.indexOf(path);
 	assert.ok(location > 0);
 	assert.equal(artifact.binary.readUInt8(location - 13), 1);

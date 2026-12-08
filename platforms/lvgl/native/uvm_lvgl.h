@@ -30,6 +30,9 @@ typedef struct {
     int32_t font_size; uint32_t font_face, font_fallback;
     int32_t align, padding, radius, border_width;
     int32_t value, fit, image_width, image_height;
+    /* image_format: 0 = straight-alpha BGRA8888, 1 = RGB565, 2 = RGB565A8 (the
+     * RGB565 plane, then one alpha byte per pixel), both native endian. */
+    uint32_t image_format;
     const char *text; const uint8_t *pixels;
     const uvm_lvgl_control *control;
 } uvm_lvgl_widget;
@@ -43,11 +46,12 @@ int uvm_lvgl_begin(uvm_lvgl *, uint32_t count);
 int uvm_lvgl_ensure_font(uvm_lvgl *, int32_t size, uint32_t face, uint32_t fallback);
 int uvm_lvgl_measure(uvm_lvgl *, const char *, int32_t size, uint32_t face, uint32_t fallback, int32_t *width, int32_t *height);
 int uvm_lvgl_transfer_canvases(uvm_lvgl *, uvm_lvgl *);
-int uvm_lvgl_canvas_apply(uvm_lvgl *, uint32_t, uint64_t, const uvm_canvas_command *, size_t);
+/* draw=0 is for a hidden canvas: state and path commands apply, pixels stay. */
+int uvm_lvgl_canvas_apply(uvm_lvgl *, uint32_t, uint64_t, const uvm_canvas_command *, size_t, int draw);
 uint64_t uvm_lvgl_canvas_sequence(uvm_lvgl *, uint32_t);
 int uvm_lvgl_upsert(uvm_lvgl *, const uvm_lvgl_widget *);
 /* Update a retained image source without changing layout/style. NULL detaches. */
-int uvm_lvgl_set_image(uvm_lvgl *, uint32_t id, uint32_t width, uint32_t height, const uint8_t *pixels);
+int uvm_lvgl_set_image(uvm_lvgl *, uint32_t id, uint32_t width, uint32_t height, uint32_t format, const uint8_t *pixels);
 /* Retain borrowed immutable RGB565 pixels until replacement or context destruction. */
 int uvm_lvgl_set_video(uvm_lvgl *, uint32_t, uint32_t, uint32_t, const uint8_t *);
 void uvm_lvgl_pointer(uvm_lvgl *, int32_t x, int32_t y, int32_t pressed);

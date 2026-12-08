@@ -46,7 +46,7 @@ For a Hosyond-compatible panel, the relevant display and touch defaults look lik
 		"backlightPin": 45,
 		"orientation": { "mirrorX": true, "mirrorY": false, "colorOrder": "rgb", "invertColor": true },
 		"bus": { "kind": "spi", "port": 2, "pins": { "sck": 12, "mosi": 11, "miso": 13 }, "frequencyHz": 0 },
-		"connection": { "kind": "spi", "cs": 10, "dc": 46, "reset": null, "frequencyHz": 20000000, "mode": 0 }
+		"connection": { "kind": "spi", "cs": 10, "dc": 46, "reset": null, "frequencyHz": 40000000, "mode": 0 }
 	},
 	"defaultTouch": {
 		"driver": "ft6336g",
@@ -57,6 +57,8 @@ For a Hosyond-compatible panel, the relevant display and touch defaults look lik
 ```
 
 This is an excerpt, not a complete board file. Keep the chip, exposed/reserved pins, memory and console settings, and identity from your edited copy.
+
+`connection.frequencyHz` is the panel's SPI clock and sets how long each frame takes to send. Set it to what the board's wiring carries reliably; the ES3C28P runs its ILI9341 at 40 MHz, the driver's limit. When an application uses this default wiring, a clock above the driver's `maxFrequencyHz` is lowered to that limit. An explicit `createDisplay` connection must stay within it.
 
 Display width and height are the final logical viewport dimensions. Touch calibration first swaps raw sensor axes if requested, then mirrors the calibrated axes, then follows display rotation. LCD address-order mirrors and touch-sensor mirrors are independent; do not copy one to the other. See [display and touch configuration](display-touch-guide.md).
 

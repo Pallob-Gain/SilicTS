@@ -23,6 +23,7 @@ import { formatTime } from './time';
 import { drawSpectrum, clearSpectrum } from './canvas';
 import { controlWake } from './control-wake';
 
+const TOTAL_SLOTS: usize = 6;
 // UI callbacks only assign these bounded request states; the playback loop
 // below consumes them between audio chunks (sequential audio operations).
 const playing = state(false);
@@ -40,7 +41,7 @@ const duration = state('0:00');
 const seekable = state(true);
 const volume = state<u8>(60);
 const status = state('Ready — press ▶');
-const slots = stateTuple(['   1. Spinning Wheels', '', '', '', '', '']);
+const slots = stateTuple(new Array(TOTAL_SLOTS).fill(''));
 
 function App() {
 	return <MusicApp playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
@@ -110,12 +111,9 @@ function slotLabel(index: usize): string {
 }
 
 function updateSlots(): void {
-	slots[0].value = slotLabel(0);
-	slots[1].value = slotLabel(1);
-	slots[2].value = slotLabel(2);
-	slots[3].value = slotLabel(3);
-	slots[4].value = slotLabel(4);
-	slots[5].value = slotLabel(5);
+	for (let i: usize = 0; i < TOTAL_SLOTS; i++) {
+		slots[i].value = slotLabel(i);
+	}
 }
 
 function showTrack(): void {

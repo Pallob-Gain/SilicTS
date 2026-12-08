@@ -37,6 +37,7 @@ pub(super) fn images() -> Package {
     package.assets.items.push(Asset {
         width: 1,
         height: 1,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![0, 255, 128, 64],
     });
     package.assets.images = vec![None, None, None, Some(ImageRef { asset: 0, fit: 0 })];
@@ -178,6 +179,7 @@ fn assets_validate_format_dimensions_exact_length_and_reference_shape() {
         package.assets.items[0] = Asset {
             width,
             height,
+            format: super::assets::PixelFormat::Rgba8,
             data: vec![0; length],
         };
         assert!(Package::from_bytes(&encode(&package)).is_err());
@@ -306,6 +308,7 @@ fn asset_count_and_pixel_budget_are_independent_of_executable_budget() {
         .map(|_| Asset {
             width: 1,
             height: 1,
+            format: super::assets::PixelFormat::Rgba8,
             data: vec![0; 4],
         })
         .collect();
@@ -313,6 +316,7 @@ fn asset_count_and_pixel_budget_are_independent_of_executable_budget() {
     package.assets.items.push(Asset {
         width: 1,
         height: 1,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![0; 4],
     });
     assert!(Package::from_bytes(&encode(&package))
@@ -321,6 +325,7 @@ fn asset_count_and_pixel_budget_are_independent_of_executable_budget() {
     package.assets.items = vec![Asset {
         width: 1024,
         height: 1024,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![123; MAX_ASSET_BYTES],
     }];
     let bytes = encode(&package);
@@ -333,6 +338,7 @@ fn asset_count_and_pixel_budget_are_independent_of_executable_budget() {
     package.assets.items.push(Asset {
         width: 1,
         height: 1,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![0; 4],
     });
     assert!(Package::from_bytes(&encode(&package))

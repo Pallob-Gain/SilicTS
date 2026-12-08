@@ -247,6 +247,8 @@ impl values::Registry {
         if mode != 4 {
             match value {
                 Value::Map(_) | Value::Set(_) | Value::Array(_) => {}
+                #[cfg(feature = "threading")]
+                Value::Frozen(frozen) if frozen.is_array() => {}
                 Value::String(_) if matches!(mode, 0 | 2) => {}
                 Value::ByteView(_) | Value::Buffer(_) => {
                     buffers::element_length(value)?;
@@ -367,6 +369,26 @@ impl values::Registry {
                     (None, index, state.next_sequence)
                 }
             }
+            // Elements are read in place; nested containers stay shared.
+            #[cfg(feature = "threading")]
+            Value::Frozen(frozen) => {
+                if index < frozen.len().unwrap_or(0) {
+                    let value = if mode == 1 {
+                        Value::Number(index as f64)
+                    } else {
+                        let item = frozen.item(index);
+                        self.check_growth(item.string_bytes(), other)?;
+                        if mode == 3 {
+                            self.new_array(vec![Some(Value::Number(index as f64)), Some(item)], other)?
+                        } else {
+                            item
+                        }
+                    };
+                    (Some(value), index + 1, state.next_sequence)
+                } else {
+                    (None, index, state.next_sequence)
+                }
+            }
             Value::String(string) => {
                 if let Some(character) = string[index..].chars().next() {
                     self.check_growth(character.len_utf8(), other)?;
@@ -434,6 +456,11 @@ impl values::Registry {
             Value::ByteView(_) | Value::Buffer(_) => {
                 buffers::element_length(value).unwrap_or(0) * (std::mem::size_of::<String>() + 10)
             }
+            #[cfg(feature = "threading")]
+            Value::Frozen(frozen) => {
+                frozen.key_count() * (std::mem::size_of::<String>() + std::mem::size_of::<usize>())
+                    + frozen.bytes()
+            }
             _ => 0,
         };
         self.check_growth(size, other)?;
@@ -486,6 +513,8 @@ impl values::Registry {
                 .unwrap_or(0))
                 .map(|index| index.to_string())
                 .collect(),
+            #[cfg(feature = "threading")]
+            Value::Frozen(frozen) => frozen.keys(),
             _ => Vec::new(),
         };
         Ok(keys)
@@ -642,6 +671,8 @@ impl values::Registry {
             178 => {
                 if matches!(args[0], Value::Object(_) | Value::Array(_)) {
                     Ok(args[0].clone())
+                } else if cfg!(feature = "threading") && args[0].is_frozen() {
+                    Ok(args[0].clone())
                 } else {
                     Err("Map constructor entries must be ordinary objects or arrays".into())
                 }
@@ -704,6 +735,11 @@ fn own_enumerable(value: &Value, key: &str) -> Result<Option<bool>> {
         Value::ByteView(_) | Value::Buffer(_) => numeric_key(key)
             .filter(|index| (*index as usize) < buffers::element_length(value).unwrap_or(0))
             .map(|_| true),
+        // Every stored key is an enumerable data property; length is not.
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) if frozen.is_array() && key == "length" => Some(false),
+        #[cfg(feature = "threading")]
+        Value::Frozen(frozen) => frozen.has(key).then_some(true),
         _ => None,
     })
 }

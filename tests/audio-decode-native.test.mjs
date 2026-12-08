@@ -168,6 +168,8 @@ static void step(void){now+=2000;worker_step();}
 int main(void){
  double value;uvm_native_argument a[3]={num(25)};assert(!uvm_audio_submit(1,(uint8_t*)"silicts.audio.mp3.open",a,1));step();assert(take(1,&value)==4);uvm_audio_acknowledge(1);step();
  a[0]=cap();assert(!uvm_audio_submit(9,(uint8_t*)"silicts.audio.encoded.info.typed",a,1));step();assert(take(9,&value)==6);uvm_audio_acknowledge(9);step();
+ /* Output gain belongs to PCM devices; a decoder handle is refused. */
+ a[0]=cap();a[1]=num(6);assert(!uvm_audio_submit(10,(uint8_t*)"silicts.audio.gain",a,2));step();assert(take(10,&value)==5);uvm_audio_acknowledge(10);step();
  a[0]=cap();a[1]=bytes("ABCD");a[2]=num(1000);room=2;assert(!uvm_audio_submit(2,(uint8_t*)"silicts.audio.encoded.write",a,3));step();assert(consumed==2&&!uvm_audio_completion_size());
  a[1]=bytes("EFGH");assert(!uvm_audio_submit(3,(uint8_t*)"silicts.audio.encoded.write",a,3));
  a[1]=num(1000);assert(!uvm_audio_submit(4,(uint8_t*)"silicts.audio.encoded.finish",a,2));

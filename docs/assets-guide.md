@@ -2,7 +2,7 @@
 
 Fonts also follow `--assets embedded|external`, including the default display fonts. Import a `.ttf` into `style.fontFamily`; see the [font asset guide](font-assets-guide.md) for inheritance, native flash mapping and supported formats. New bootstrap GUI packages use UVM27, superseding the older feature-version examples below.
 
-Web resources use a separate byte-preserving path from display images. Build with `--public-dir DIR` to package CSS, original PNG/SVG files, static HTML, or other regular files under routes relative to that directory. `--assets embedded|external` applies to both paths. Display PNG imports still become RGBA8 pixels; files in the public directory retain their original bytes.
+Web resources use a separate byte-preserving path from display images. Build with `--public-dir DIR` to package CSS, original PNG/SVG files, static HTML, or other regular files under routes relative to that directory. `--assets embedded|external` applies to both paths. Display PNG imports still become decoded pixels; files in the public directory retain their original bytes.
 
 ```sh
 node tools/silicts.mjs build examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm
@@ -14,7 +14,7 @@ External web files use `assets/<sha256>.bin`; their routes and MIME types live i
 
 The remainder of this guide covers retained-display images.
 
-Import a PNG in a bootstrap TypeScript/TSX application and use it as an `Image` source. The compiler decodes referenced PNGs to RGBA8 pixels. Choose whether those pixels are embedded in the `.uvm` package or published in an adjacent `assets/` directory. In either mode, the native simulator reads image pixels on demand and bounds its image cache; it never reopens source PNGs.
+Import a PNG in a bootstrap TypeScript/TSX application and use it as an `Image` source. The compiler decodes referenced PNGs to the target display's pixel format: RGBA8 for desktop builds, and the RGB565 panel format for firmware board targets (see [below](#panel-format-on-boards)). Choose whether those pixels are embedded in the `.uvm` package or published in an adjacent `assets/` directory. In either mode, the native simulator reads image pixels on demand and bounds its image cache; it never reopens source PNGs.
 
 ## Try the example
 
@@ -42,7 +42,7 @@ node tools/silicts.mjs run out/smart-hub.uvm --asset-cache-mib 4
 | `embedded` | The `.uvm` file | Convenient single-file distribution; images increase package size |
 | `external` | The `.uvm` file and adjacent `assets/` directory | Small bytecode package; image files can share content between builds |
 
-External images use UVM8 and generated content-addressed filenames such as `assets/<64-hex-digits>.rgba8`. They contain compiler-validated RGBA pixels, not original PNGs. Keep the generated names and deploy the directory beside the package; lookup is independent of the current working directory. The compiler writes all image files before replacing the package and never deletes unrelated or previous assets. A reused filename must contain the exact expected bytes.
+External images use UVM8 and generated content-addressed filenames such as `assets/<64-hex-digits>.rgba8`, or `.rgb565`/`.rgb565a8` for board targets. They contain compiler-converted pixels, not original PNGs. Keep the generated names and deploy the directory beside the package; lookup is independent of the current working directory. The compiler writes all image files before replacing the package and never deletes unrelated or previous assets. A reused filename must contain the exact expected bytes.
 
 External mode reduces the `.uvm` file size, not total image storage. A future compressed or device-specific format could reduce storage further. Embedded builds keep their feature-selected UVM5/UVM6/UVM7 encoding; choosing external mode without any used images does not force a new format.
 
@@ -50,9 +50,9 @@ External mode reduces the `.uvm` file size, not total image storage. A future co
 
 The file loader scans package checksums in bounded chunks, retains the executable and asset descriptors, and records locations of embedded pixels. External descriptors identify files to read later. Neither the standalone runtime nor native simulator preloads every image at startup.
 
-The shared LVGL renderer requests images that are visible within the display and their parent clips. It converts loaded RGBA pixels in place to straight-alpha BGRA8888 and retains that single buffer. Repeated references share its LVGL image descriptor data. Images for previous pages can stay in a least-recently-used cache until space is needed; hidden images are then evicted and read again when needed.
+The shared LVGL renderer requests images that are visible within the display and their parent clips. It converts loaded RGBA8 pixels in place to straight-alpha BGRA8888, uses board-target RGB565 pixels as stored, and retains that single buffer. Repeated references share its LVGL image descriptor data. Images for previous pages can stay in a least-recently-used cache until space is needed; hidden images are then evicted and read again when needed.
 
-The default cache limit is **4 MiB** of pixel data (four bytes per pixel). Set `--asset-cache-mib N` on `run` for a limit from 1 through 64 MiB. The Runtime inspector shows resident image bytes, image count, and the configured limit. If all images needed by one visible screen exceed that limit, the host reports an error; reduce that screen's image dimensions or raise the cache limit. Reset, panic, disposal, and closing the simulator release cached images.
+The default cache limit is **4 MiB** of stored pixel data: four bytes per pixel for RGBA8, two for RGB565 and three for RGB565A8. Set `--asset-cache-mib N` on `run` for a limit from 1 through 64 MiB. The Runtime inspector shows resident image bytes, image count, and the configured limit. If all images needed by one visible screen exceed that limit, the host reports an error; reduce that screen's image dimensions or raise the cache limit. Reset, panic, disposal, and closing the simulator release cached images.
 
 This is a pixel-cache budget, not total RAM usage: executable state, display drawing buffers, fonts, windowing, and GTK/compositor overhead also consume memory. The loaded image buffer becomes the cached LVGL image data instead of keeping a second decoded copy. `Package::from_bytes` remains an eager API for callers that already hold a whole package in memory. The native file-based launch path uses the streaming loader. The diagnostic bulk `assets` command is also deliberately eager and bounded; normal rendering requests individual assets.
 
@@ -101,7 +101,7 @@ Image styles accept only `width`, `height`, and `backgroundColor`. Explicit dime
 | `cover` | Preserve aspect ratio, center the image, and crop excess pixels to fill the rectangle |
 | `stretch` | Fill the rectangle without preserving aspect ratio |
 
-The desktop renderer uses nearest-neighbor scaling. Transparency comes from straight-alpha RGBA8 pixels and is displayed against the image's background. Preview resizing does not alter the compiled image or its static dimensions. LVGL draws both the desktop and firmware scenes. RGB565 output has lower color precision than the desktop framebuffer; color management is not implemented.
+The desktop renderer uses nearest-neighbor scaling. Transparency comes from straight-alpha pixels (RGBA8, or the RGB565A8 alpha plane) and is displayed against the image's background. Preview resizing does not alter the compiled image or its static dimensions. LVGL draws both the desktop and firmware scenes. RGB565 output has lower color precision than the desktop framebuffer; color management is not implemented.
 
 ## Supported inputs and limits
 
@@ -119,12 +119,18 @@ Source files must be regular files no larger than 8 MiB. Preflight checks the PN
 
 Interlaced PNG, animated PNG, SVG, JPEG, audio, arbitrary raw image imports and URL image sources are unsupported. Convert unsupported image formats to a supported static PNG before importing them. No separate Icon component, animation or tint API is provided; a small PNG uses the same Image widget. TrueType imports use the separate [font asset API](font-assets-guide.md), and application files use [the filesystem API](filesystem-guide.md).
 
-The package allows at most 128 assets and dimensions from 1 through 1024 on each axis. Embedded pixels have a 4 MiB aggregate limit; external catalogs may describe up to 64 MiB. Each image uses exactly `width × height × 4` bytes, regardless of how small its compressed source PNG was. A 320×240 image therefore occupies 307,200 pixel bytes. Image/widget metadata and application code use additional space. These storage limits are separate from the resident cache limit.
+The package allows at most 128 assets and dimensions from 1 through 1024 on each axis. Embedded pixels have a 4 MiB aggregate limit; external catalogs may describe up to 64 MiB. Each desktop image uses exactly `width × height × 4` bytes, regardless of how small its compressed source PNG was; board targets use 2 bytes per pixel for opaque images and 3 for images with transparency. A 320×240 image therefore occupies 307,200 pixel bytes on desktop and 153,600 in an opaque board build. Image/widget metadata and application code use additional space. These storage limits are separate from the resident cache limit.
 
-UVM5–UVM8 package files may be at most 8 MiB, while the header and pre-asset application prefix retain a 1 MiB limit. UVM1–UVM4 retain their 1 MiB file limit. External image bytes are outside the package-file limit. Asset pixels remain RGBA8 in storage; the renderer can flush RGB565 to a physical display. Image compression and zero-copy image flash mapping remain future work; packaged fonts already support direct flash-backed access.
+UVM5–UVM8 package files may be at most 8 MiB, while the header and pre-asset application prefix retain a 1 MiB limit. UVM1–UVM4 retain their 1 MiB file limit. External image bytes are outside the package-file limit. Desktop builds store RGBA8; board targets store the panel format described below. Image compression and zero-copy image flash mapping remain future work; packaged fonts already support direct flash-backed access.
 
 Build-time image errors stop compilation. Runtime package validation checks dimensions, byte counts, asset references, and Image restrictions before executing startup. Each image read checks exact length and checksum before caching. Missing or changed external files report an error when needed, including after cache eviction; metadata inspection can succeed without reading them. Windows and Linux hosts confine external lookup to the generated adjacent directory and reject symlink/reparse-point escapes; other systems require an equivalent provider. CRC detects corruption, not malicious package replacement or authenticity.
 
 LVGL scales each Image instance while drawing, so differently sized copies reuse the same source pixel buffer. Reset reads resources again as needed; the application should treat packaged and external assets as immutable between builds.
 
-See [package v5](spec/package-v5.md) for embedded encoding, [package v8](spec/package-v8.md) for external records and lazy reads, and [the asset storage decision](decisions/0007-asset-storage-and-cache.md) for the design.
+## Panel format on boards
+
+Every firmware display is an RGB565 panel, so a build for a board target converts images at compile time, not on the device. Opaque images become little-endian RGB565 (2 bytes per pixel). Images with any transparency become RGB565A8: the RGB565 plane followed by one alpha byte per pixel. Each channel keeps its top 5, 6 or 5 bits, the same truncation LVGL applies when it draws RGBA8 onto RGB565, so an unscaled opaque image looks the same as before. The device then reads half or three quarters of the bytes, skips the conversion pass and caches the pixels as stored.
+
+These packages use UVM36 (`UVMa`). Desktop builds keep RGBA8 and their earlier format. The GTK simulator can still run a board build: LVGL draws the panel formats directly. See [package v36](spec/package-v36.md) for the encoding.
+
+See [package v5](spec/package-v5.md) for embedded encoding, [package v8](spec/package-v8.md) for external records and lazy reads, [package v36](spec/package-v36.md) for panel-format images, and [the asset storage decision](decisions/0007-asset-storage-and-cache.md) for the design.

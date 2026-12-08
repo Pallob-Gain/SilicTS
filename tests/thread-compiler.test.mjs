@@ -63,5 +63,40 @@ test('mutex callback is synchronous and queue capacity is explicit', () => {
 	assert.throws(() => compile(`import {Mutex} from '@silicts/thread';new Mutex().withLock(async()=>{});`), /Promise/);
 	assert.throws(() => compile(`import {SignalQueue} from '@silicts/thread';SignalQueue.create<number>();`), /Expected 1 arguments/);
 	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>0,{stackSize:4096});`), /stackSize/);
-	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>({value:1}));`), /assignable|properties/);
+	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>new Map<string,number>());`), /assignable/);
+});
+
+test('shared payload types accept plain data, interfaces and tuples but reject functions, Map and class instances', () => {
+	assert.doesNotThrow(() => compile(`import {Thread,Shared,Signal,SignalQueue,Mutex} from '@silicts/thread';
+		interface Track{title:string;tags:string[];added?:Date}
+		const list=new Shared<Track[]>([]);const latest=new Signal<{n:number;track:Track}>();const pairs=SignalQueue.create<[number,string]>({capacity:1});
+		function send(){list.value=[{title:'a',tags:[]}];latest.signal({n:1,track:list.value[0]});pairs.push([1,'x']);}
+		function result(){return {count:list.value.length,when:new Date(0)};}
+		send();Thread.spawn(result);new Mutex().withLock(()=>({any:'local value'}));`));
+	for (const body of [
+		`new Shared<()=>void>(()=>{});`,
+		`new Shared<Map<string,number>>(new Map());`,
+		`class Box{n=1;get(){return this.n;}}new Shared<Box>(new Box());`,
+		`new Signal<{f:()=>void}>().signal({f:()=>{}});`,
+		`SignalQueue.create<Set<number>>({capacity:1}).push(new Set());`,
+	]) assert.throws(() => compile(`import {Shared,Signal,SignalQueue} from '@silicts/thread';${body}`), /assignable/);
+});
+
+test('received thread data is deeply read-only at compile time and can be sent again', () => {
+	const header = `import {Thread,Shared,Signal,SignalQueue} from '@silicts/thread';
+		interface Track{title:string;tags:string[];added?:Date}
+		const list=new Shared<Track[]>([]);const latest=new Signal<Track>();const queue=SignalQueue.create<Track[]>({capacity:1});`;
+	assert.doesNotThrow(() => compile(`${header}
+		queue.push(list.value);latest.signal(list.value[0]);list.update(tracks=>[...tracks,{title:'x',tags:[]}]);
+		const copy=[...list.read()];copy.push({...latest.wait(),tags:['y']});list.value=copy;
+		const local=list.value.map(track=>({...track,title:track.title+'!'}));local[0].title='z';
+		const result=await Thread.spawn(()=>({count:1,names:['a']})).join();console.log(result.names.length,result.count);`));
+	for (const body of [
+		`list.value[0].title='x';`,
+		`list.read().push({title:'x',tags:[]});`,
+		`latest.wait().tags.push('x');`,
+		`queue.pop()[0].tags[0]='x';`,
+		`list.update(tracks=>{tracks.length=0;return tracks;});`,
+		`(await Thread.spawn(()=>({names:['a']})).join()).names.pop();`,
+	]) assert.throws(() => compile(`${header}${body}`), /read-only|readonly/);
 });

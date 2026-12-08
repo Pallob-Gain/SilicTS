@@ -254,7 +254,10 @@ static void c2_alpha(canvas2d *c,int premultiply) {
         c->pixels[i]=(a<<24)|(r<<16)|(g<<8)|b;
     }
 }
-static int c2_apply(canvas2d *c,uint64_t first,const uvm_canvas_command *list,size_t count) {
+/* A hidden canvas (draw=0) applies state and path commands, so a later frame
+ * continues from the same state, but draws nothing: its pixels keep what they
+ * showed when it was hidden. */
+static int c2_apply(canvas2d *c,uint64_t first,const uvm_canvas_command *list,size_t count,int draw) {
     if(!first||count>1024||first>UINT64_MAX-count)return 0;
     if(first>c->sequence+1)return 0;
     size_t skip=c->sequence>=first?(size_t)(c->sequence-first+1):0;
@@ -263,7 +266,7 @@ static int c2_apply(canvas2d *c,uint64_t first,const uvm_canvas_command *list,si
     if(!c2_validate(c,list,count))return 0;
     /* A leading full clear discards every old pixel. Do not walk and convert
      * a bitmap that the next command immediately overwrites. */
-    if(list[0].opcode!=27&&!c2_full_clear(c,list))c2_alpha(c,1);
+    if(draw&&list[0].opcode!=27&&!c2_full_clear(c,list))c2_alpha(c,1);
     int ok=1;
     for(size_t i=0;i<count&&ok;i++){
         const uvm_canvas_command *v=&list[i];const float *a=v->args;unsigned op=v->opcode;
@@ -275,9 +278,9 @@ static int c2_apply(canvas2d *c,uint64_t first,const uvm_canvas_command *list,si
             case 4:case 5:ok=c2_curve(c,a,op==4);break;
             case 6:case 7:ok=c2_arc(c,v);break;
             case 8:ok=c2_rect_path(c->path,c->state.m,a);c2_point(c->state.m,a[0],a[1],&c->x,&c->y);c->start_x=c->x;c->start_y=c->y;c->has_point=1;break;
-            case 9:case 10:{Tvg_Paint *p=tvg_paint_duplicate(c->path);ok=p&&c2_paint(c,p,op==10,v->flags,0);break;}
+            case 9:case 10:{if(!draw)break;Tvg_Paint *p=tvg_paint_duplicate(c->path);ok=p&&c2_paint(c,p,op==10,v->flags,0);break;}
             case 11:case 12:case 13:{
-                if((!a[2]&&!a[3])||(op!=12&&(!a[2]||!a[3])))break;
+                if(!draw||(!a[2]&&!a[3])||(op!=12&&(!a[2]||!a[3])))break;
                 /* Common full-canvas clear needs no temporary mask or raster work. */
                 if(c2_full_clear(c,v)){memset(c->pixels,0,(size_t)c->width*c->height*4);break;}
                 Tvg_Paint *p=tvg_shape_new();if(!p){ok=0;break;}
@@ -298,11 +301,12 @@ static int c2_apply(canvas2d *c,uint64_t first,const uvm_canvas_command *list,si
             case 24:c->state.join=v->flags;break;
             case 25:c->state.miter=a[0];break;
             case 26:{c2_clip *q=calloc(1,sizeof(*q));if(!q){ok=0;break;}q->path=tvg_paint_duplicate(c->path);if(!q->path){free(q);ok=0;break;}tvg_shape_set_fill_rule(q->path,v->flags?TVG_FILL_RULE_EVEN_ODD:TVG_FILL_RULE_WINDING);float bx,by,bw,bh;q->empty=tvg_paint_get_bounds(q->path,&bx,&by,&bw,&bh,false)!=TVG_RESULT_SUCCESS||bw<=0||bh<=0||c2_collinear(q->path);q->refs=1;q->previous=c->state.clip;q->depth=q->previous?q->previous->depth+1:1;c->state.clip=q;break;}
-            case 27:c2_release_states(c);tvg_shape_reset(c->path);c->has_point=c->path_count=0;memset(c->pixels,0,(size_t)c->width*c->height*4);break;
+            case 27:c2_release_states(c);tvg_shape_reset(c->path);c->has_point=c->path_count=0;if(draw)memset(c->pixels,0,(size_t)c->width*c->height*4);break;
         }
         if(op>=1&&op<=8)c->path_count+=(op>=6?5:1);
         if(ok)c->sequence=first+i;
     }
-    c2_alpha(c,0);return ok;
+    if(draw)c2_alpha(c,0);
+    return ok;
 }
 #endif

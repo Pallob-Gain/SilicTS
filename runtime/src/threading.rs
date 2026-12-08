@@ -10,9 +10,17 @@ use std::time::{Duration, Instant};
 
 const MAX_THREADS: usize = 8;
 const MAX_HANDLES: usize = 128;
+// Pending Promise waits (Notify.next, Signal.next, SignalQueue.receive/send) per owner.
+const MAX_WAITS: usize = 256;
 const MAX_DATA: usize = 4096;
 const MAX_SHARED_BYTES: usize = 65536;
 const MAX_GRAPH: usize = 512;
+// Plain data trees sent through Shared, Signal, SignalQueue and worker results.
+const MAX_TREE_NODES: usize = 512;
+const MAX_TREE_DEPTH: usize = 32;
+const MAX_TREE_BYTES: usize = 16 * 1024;
+// Transport and accounting charge for each container, element and field.
+const TREE_NODE_BYTES: usize = 16;
 const WAIT_SLICE: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +49,10 @@ pub(super) enum Operation {
     QueuePush,
     QueuePop,
     QueueClose,
+    NotifyNext,
+    SignalNext,
+    QueueReceive,
+    QueueSend,
 }
 const OPERATIONS: &[(Operation, &str, usize)] = &[
     (Operation::Spawn, "silicts.thread.spawn", 3),
@@ -67,6 +79,11 @@ const OPERATIONS: &[(Operation, &str, usize)] = &[
     (Operation::QueuePush, "silicts.thread.queue.push", 3),
     (Operation::QueuePop, "silicts.thread.queue.pop", 2),
     (Operation::QueueClose, "silicts.thread.queue.close", 1),
+    // Promise forms of the waits above: they never block the calling thread.
+    (Operation::NotifyNext, "silicts.thread.notify.next", 1),
+    (Operation::SignalNext, "silicts.thread.signal.next", 1),
+    (Operation::QueueReceive, "silicts.thread.queue.receive", 1),
+    (Operation::QueueSend, "silicts.thread.queue.send", 2),
 ];
 impl Operation {
     pub fn lookup(name: &str, version: usize) -> Option<Self> {
@@ -105,6 +122,42 @@ enum Data {
     String(String),
     Buffer(Vec<u8>),
     ByteView(Vec<u8>, usize),
+    Date(f64),
+    /// A copied plain array; None keeps a hole.
+    Array(Vec<Option<Data>>),
+    /// A copied plain object's own enumerable data properties, in order.
+    Object(Vec<(String, Data)>),
+    /// Plain arrays/objects frozen once and shared by every receiver.
+    Frozen(super::frozen::Frozen),
+}
+/// Bounds one plain data tree while it is copied out of its owner's managed heap.
+struct Tree {
+    nodes: usize,
+    bytes: usize,
+    path: Vec<usize>,
+}
+impl Tree {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.nodes += 1;
+        self.bytes = self.bytes.saturating_add(bytes + TREE_NODE_BYTES);
+        if self.nodes > MAX_TREE_NODES {
+            return Err("thread data exceeds 512 values".into());
+        }
+        if self.bytes > MAX_TREE_BYTES {
+            return Err("thread data exceeds 16384 bytes".into());
+        }
+        Ok(())
+    }
+    fn enter(&mut self, id: usize, depth: usize) -> Result<()> {
+        if depth >= MAX_TREE_DEPTH {
+            return Err("thread data nesting exceeds 32 levels".into());
+        }
+        if self.path.contains(&id) {
+            return Err("thread data cannot contain a cycle".into());
+        }
+        self.path.push(id);
+        Ok(())
+    }
 }
 impl Data {
     // Immutable package constants are rebuilt for each worker owner. These
@@ -133,7 +186,111 @@ impl Data {
         }
     }
 
+    /// Transfer a scalar, bytes, a Date, or a tree of plain arrays and objects. Arrays and
+    /// objects are frozen once into one immutable block that every receiver reads in place;
+    /// a received block is shared again without copying. Trees holding typed-array views are
+    /// copied instead, because their backing stores belong to each owner's buffer registry.
     fn from_value(value: &Value) -> Result<Self> {
+        if matches!(value, Value::Array(_) | Value::Object(_) | Value::Frozen(_)) {
+            if let Some(frozen) = super::frozen::freeze(value)? {
+                return Ok(Self::Frozen(frozen));
+            }
+        } else if !matches!(value, Value::Date(_)) {
+            return Self::leaf(value);
+        }
+        Self::tree(
+            value,
+            0,
+            &mut Tree {
+                nodes: 0,
+                bytes: 0,
+                path: Vec::new(),
+            },
+        )
+    }
+    fn tree(value: &Value, depth: usize, tree: &mut Tree) -> Result<Self> {
+        match value {
+            Value::Date(time) => {
+                tree.charge(0)?;
+                Ok(Self::Date(**time))
+            }
+            Value::Frozen(frozen) => {
+                tree.charge(frozen.bytes())?;
+                Ok(Self::Frozen(frozen.clone()))
+            }
+            Value::Array(reference) => {
+                tree.enter(Rc::as_ptr(reference) as usize, depth)?;
+                let array = reference.borrow();
+                #[cfg(any(
+                    not(target_os = "espidf"),
+                    feature = "regexp",
+                    feature = "iterator-protocols"
+                ))]
+                if array.named_properties.as_ref().is_some_and(|properties| {
+                    properties.borrow().properties.len() != 0
+                        || properties.borrow().symbol_storage_bytes() != 0
+                }) {
+                    return Err("arrays with named properties cannot cross threads".into());
+                }
+                tree.charge(0)?;
+                let mut items = Vec::with_capacity(array.items.len().min(MAX_TREE_NODES));
+                for item in &array.items {
+                    items.push(match item {
+                        Some(item) => Some(Self::tree(item, depth + 1, tree)?),
+                        None => {
+                            tree.charge(0)?;
+                            None
+                        }
+                    });
+                }
+                tree.path.pop();
+                Ok(Self::Array(items))
+            }
+            Value::Object(reference) => {
+                tree.enter(Rc::as_ptr(reference) as usize, depth)?;
+                let object = reference.borrow();
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                let symbols = object
+                    .symbols
+                    .as_ref()
+                    .is_some_and(|properties| !properties.is_empty());
+                #[cfg(not(any(not(target_os = "espidf"), feature = "iterator-protocols")))]
+                let symbols = false;
+                // Only object literals: a class instance, null-prototype object or
+                // capability wrapper would lose its identity or behavior in a copy.
+                if object.prototype.is_some()
+                    || !object.has_implicit_prototype()
+                    || !object.private.is_empty()
+                    || symbols
+                {
+                    return Err("thread data supports plain objects and arrays, not class instances, Symbol keys or capabilities".into());
+                }
+                tree.charge(0)?;
+                let mut fields = Vec::new();
+                for property in &object.properties {
+                    if property.accessor {
+                        return Err("thread data cannot contain accessor properties".into());
+                    }
+                    if !property.enumerable {
+                        continue;
+                    }
+                    tree.charge(property.key.len())?;
+                    fields.push((
+                        property.key.to_string(),
+                        Self::tree(&property.value, depth + 1, tree)?,
+                    ));
+                }
+                tree.path.pop();
+                Ok(Self::Object(fields))
+            }
+            _ => {
+                let data = Self::leaf(value)?;
+                tree.charge(data.bytes())?;
+                Ok(data)
+            }
+        }
+    }
+    fn leaf(value: &Value) -> Result<Self> {
         let length = match value {
             Value::String(v) => v.len(),
             Value::Buffer(v) => v.len(),
@@ -159,7 +316,7 @@ impl Data {
             Value::ByteView(view) if matches!(view.kind, 1 | 10 | 11..=20) => {
                 Self::ByteView(buffers::bytes(value)?.as_ref().to_vec(), view.kind)
             }
-            _ => return Err("thread data must be a scalar or copied byte buffer".into()),
+            _ => return Err("thread data must be a scalar, copied bytes, a Date, or plain arrays and objects of them".into()),
         };
         if data.bytes() > MAX_DATA {
             return Err("thread data exceeds 4096 bytes".into());
@@ -191,16 +348,50 @@ impl Data {
             Self::Bool(v) => Value::Bool(*v),
             Self::String(v) => Value::String(v.clone()),
             Self::Buffer(v) | Self::ByteView(v, _) => Value::Buffer(Rc::from(v.clone())),
+            Self::Date(time) => Value::Date(Rc::new(*time)),
+            // One atomic increment, whatever the size of the shared block.
+            Self::Frozen(frozen) => Value::Frozen(frozen.clone()),
+            Self::Array(_) | Self::Object(_) => {
+                unreachable!("thread data containers are rebuilt by restore")
+            }
         }
     }
     fn restore(&self, native: &mut NativeState) -> Result<Value> {
-        if let Self::ByteView(bytes, kind) = self {
-            let other = native
-                .retained_storage_bytes()
-                .saturating_sub(native.buffers.storage_bytes());
-            native.buffers.copy_bytes(bytes, *kind, other)
-        } else {
-            Ok(self.value())
+        match self {
+            Self::ByteView(bytes, kind) => {
+                let other = native
+                    .retained_storage_bytes()
+                    .saturating_sub(native.buffers.storage_bytes());
+                native.buffers.copy_bytes(bytes, *kind, other)
+            }
+            // Containers are new ordinary values on the receiving owner, charged to
+            // its managed quota like any other allocation.
+            Self::Array(items) => {
+                let items = items
+                    .iter()
+                    .map(|item| item.as_ref().map(|item| item.restore(native)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                let other = native.non_value_storage_bytes();
+                native.values.new_array(items, other)
+            }
+            Self::Object(fields) => {
+                let other = native.non_value_storage_bytes();
+                let object = native.values.new_object(None, other)?;
+                let Value::Object(reference) = &object else {
+                    unreachable!()
+                };
+                for (key, data) in fields {
+                    let value = data.restore(native)?;
+                    let other = native.non_value_storage_bytes();
+                    native.values.put(
+                        reference,
+                        values::Property::data(key.clone(), value),
+                        other,
+                    )?;
+                }
+                Ok(object)
+            }
+            _ => Ok(self.value()),
         }
     }
     fn bytes(&self) -> usize {
@@ -213,6 +404,21 @@ impl Data {
             Self::RecordLayout(fields) => fields.iter().map(|(key, _)| key.len() + 3).sum(),
             Self::String(v) => v.len(),
             Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
+            Self::Frozen(frozen) => frozen.bytes(),
+            Self::Array(items) => {
+                TREE_NODE_BYTES
+                    + items
+                        .iter()
+                        .map(|item| TREE_NODE_BYTES + item.as_ref().map_or(0, Data::bytes))
+                        .sum::<usize>()
+            }
+            Self::Object(fields) => {
+                TREE_NODE_BYTES
+                    + fields
+                        .iter()
+                        .map(|(key, data)| TREE_NODE_BYTES + key.len() + data.bytes())
+                        .sum::<usize>()
+            }
             _ => 0,
         }
     }
@@ -279,7 +485,14 @@ struct Group {
     log_bytes: AtomicUsize,
     fatal: Mutex<Option<String>>,
     has_fatal: AtomicBool,
+    /// The host's owner wake-up, and how many joins and Promise waits the
+    /// owner has pending: workers wake it only while that count is nonzero.
+    wake: std::sync::OnceLock<Wake>,
+    owner_waits: AtomicUsize,
 }
+/// A host callback that ends the owner's idle wait early. It must be cheap,
+/// must not block, and may run on any thread.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 impl Group {
     fn new() -> Self {
         Self {
@@ -292,6 +505,17 @@ impl Group {
             log_bytes: AtomicUsize::new(0),
             fatal: Mutex::new(None),
             has_fatal: AtomicBool::new(false),
+            wake: std::sync::OnceLock::new(),
+            owner_waits: AtomicUsize::new(0),
+        }
+    }
+    /// Called after any change that can complete an owner join or wait, so
+    /// the owner settles it now instead of at its next idle poll.
+    fn wake_owner(&self) {
+        if self.owner_waits.load(Ordering::Acquire) != 0 {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
         }
     }
     fn resize(&self, old: usize, new: usize) -> Result<()> {
@@ -355,6 +579,7 @@ impl Worker {
         }
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         group.wake_all();
+        group.wake_owner();
     }
     fn done(&self) -> bool {
         self.outcome
@@ -404,6 +629,93 @@ pub(super) struct State {
     control: ExecutionControl,
     children: Vec<Arc<Worker>>,
     joins: Vec<(Arc<Worker>, Rc<RefCell<async_state::Promise>>)>,
+    waits: Vec<Wait>,
+}
+/// A Promise wait (Notify.next, Signal.next, SignalQueue.receive/send) that
+/// could not complete at once. The owner retries it without blocking each
+/// time it polls, in registration order, so waits on one handle settle FIFO.
+struct Wait {
+    handle: Arc<Handle>,
+    kind: WaitKind,
+    promise: Rc<RefCell<async_state::Promise>>,
+}
+enum WaitKind {
+    Notify,
+    Signal,
+    Receive,
+    /// The value to enqueue; it is charged to the shared quota once queued.
+    Send(Option<Data>),
+}
+/// A completed wait: the value received (undefined for notify and send), or
+/// a rejection when the queue was closed.
+type Completion = std::result::Result<Data, &'static str>;
+impl Wait {
+    /// One non-blocking attempt. `None` means keep waiting.
+    fn attempt(&mut self, group: &Group) -> Result<Option<Completion>> {
+        let handle = &self.handle;
+        let mut resource = handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut self.kind {
+            WaitKind::Notify | WaitKind::Signal => {
+                if !resource.pending {
+                    return Ok(None);
+                }
+                resource.pending = false;
+                let data = resource.data.take().unwrap_or(Data::Undefined);
+                group.resize(data.bytes(), 0)?;
+                Ok(Some(Ok(data)))
+            }
+            WaitKind::Receive => {
+                if let Some(data) = resource.queue.pop_front() {
+                    group.resize(data.bytes(), 0)?;
+                    // Room for a blocked or waiting sender.
+                    handle.wake.notify_one();
+                    group.wake_owner();
+                    Ok(Some(Ok(data)))
+                } else if resource.closed {
+                    Ok(Some(Err("SignalQueue is closed")))
+                } else {
+                    Ok(None)
+                }
+            }
+            WaitKind::Send(value) => {
+                if resource.closed {
+                    return Ok(Some(Err("SignalQueue is closed")));
+                }
+                if resource.queue.len() >= resource.capacity {
+                    return Ok(None);
+                }
+                let data = value.take().unwrap_or(Data::Undefined);
+                group.resize(0, data.bytes())?;
+                resource.queue.push_back(data);
+                handle.wake.notify_one();
+                group.wake_owner();
+                Ok(Some(Ok(Data::Undefined)))
+            }
+        }
+    }
+    /// Whether a poll would settle this wait now.
+    fn ready(&self) -> bool {
+        let resource = self.handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        match self.kind {
+            WaitKind::Notify | WaitKind::Signal => resource.pending,
+            WaitKind::Receive => resource.closed || !resource.queue.is_empty(),
+            WaitKind::Send(_) => resource.closed || resource.queue.len() < resource.capacity,
+        }
+    }
+}
+fn settle_wait(
+    native: &mut NativeState,
+    promise: &Rc<RefCell<async_state::Promise>>,
+    completion: Completion,
+) -> Result<()> {
+    match completion {
+        Ok(data) => {
+            let value = data.restore(native)?;
+            async_state::settle(promise, value, false);
+        }
+        Err(message) => async_state::settle(promise, error_value(message.into()), true),
+    }
+    Ok(())
 }
 impl State {
     pub fn storage_bytes(&self) -> usize {
@@ -412,8 +724,11 @@ impl State {
             .map_or(0, |g| g.bytes.load(Ordering::Acquire))
     }
     pub fn pending(&self) -> bool {
+        // A wait nothing can complete (no live worker, nothing queued) must not
+        // keep a headless host alive; live workers already do.
         self.children.iter().any(|w| !w.finished())
             || !self.joins.is_empty()
+            || self.waits.iter().any(Wait::ready)
             || self.owner == 0
                 && self
                     .group
@@ -422,6 +737,14 @@ impl State {
     }
     pub fn worker(&self) -> bool {
         self.current.is_some()
+    }
+    /// Let workers know whether the owner has joins or waits to wake for.
+    fn publish_waits(&self) {
+        if let (0, Some(group)) = (self.owner, &self.group) {
+            group
+                .owner_waits
+                .store(self.joins.len() + self.waits.len(), Ordering::Release);
+        }
     }
     pub fn fatal(&self) -> Option<String> {
         self.group
@@ -626,6 +949,7 @@ impl State {
             }
         }
         self.joins.clear();
+        self.waits.clear();
         self.group = None;
         self.program = None;
     }
@@ -968,6 +1292,13 @@ impl Graph {
 }
 
 impl Runtime {
+    /// Install the host's owner wake-up for this and every later mount.
+    pub fn set_thread_wake(&mut self, wake: Wake) {
+        if let Some(group) = &self.native.threading.group {
+            let _ = group.wake.set(wake.clone());
+        }
+        self.thread_wake = Some(wake);
+    }
     pub(super) fn configure_threads(&mut self) -> Result<()> {
         if !self
             .package
@@ -983,8 +1314,12 @@ impl Runtime {
             .iter()
             .map(Data::from_constant)
             .collect::<Result<_>>()?;
+        let group = Group::new();
+        if let Some(wake) = &self.thread_wake {
+            let _ = group.wake.set(wake.clone());
+        }
         self.native.threading = State {
-            group: Some(Arc::new(Group::new())),
+            group: Some(Arc::new(group)),
             program: Some(Arc::new(Program {
                 identity: self.package.identity,
                 functions: self.package.functions.clone(),
@@ -998,6 +1333,7 @@ impl Runtime {
             owner: 0,
             children: Vec::new(),
             joins: Vec::new(),
+            waits: Vec::new(),
         };
         Ok(())
     }
@@ -1053,6 +1389,29 @@ impl Runtime {
             }
         }
         self.native.threading.joins = remaining;
+        // Promise waits retry in registration order; an unready one keeps its
+        // place. Settling only queues reactions, so none is added meanwhile.
+        let mut waits = std::mem::take(&mut self.native.threading.waits);
+        let mut index = 0;
+        while index < waits.len() {
+            match waits[index].attempt(&group) {
+                Ok(None) => index += 1,
+                Ok(Some(completion)) => {
+                    let wait = waits.remove(index);
+                    if let Err(error) = settle_wait(&mut self.native, &wait.promise, completion) {
+                        self.platform_failure(error, "thread");
+                        return true;
+                    }
+                    changed = true;
+                }
+                Err(error) => {
+                    self.platform_failure(error, "thread");
+                    return true;
+                }
+            }
+        }
+        self.native.threading.waits = waits;
+        self.native.threading.publish_waits();
         self.native.threading.retire_children();
         if self.native.threading.owner == 0 {
             let mut logs = group.logs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1184,6 +1543,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         platform: None,
         #[cfg(not(target_os = "espidf"))]
         host_provider: None,
+        thread_wake: None,
         budget: program.budget,
         control: control.clone(),
         states: Vec::new(),
@@ -1206,6 +1566,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         control: control.clone(),
         children: Vec::new(),
         joins: Vec::new(),
+        waits: Vec::new(),
     };
     let outcome = (|| -> std::result::Result<Data, ExecutionError> {
         let callable = graph.restore(&mut runtime.native)?;
@@ -1342,6 +1703,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             }
             let promise = native.asynchronous.promise()?;
             state.joins.push((worker.clone(), promise.clone()));
+            state.publish_waits();
             Ok(Value::Promise(promise))
         }
         Operation::RequestStop => {
@@ -1456,6 +1818,8 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             }
             resource.pending = true;
             h.wake.notify_one();
+            drop(resource);
+            state.group()?.wake_owner();
             Ok(Value::Undefined)
         }
         Operation::NotifyWait | Operation::SignalWait | Operation::QueuePop => {
@@ -1475,6 +1839,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                     if let Some(data) = resource.queue.pop_front() {
                         group.resize(data.bytes(), 0)?;
                         h.wake.notify_one();
+                        group.wake_owner();
                         break Some(data);
                     }
                     if resource.closed {
@@ -1514,9 +1879,12 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                     return Ok(Value::Bool(false));
                 }
                 if resource.queue.len() < resource.capacity {
-                    state.group()?.resize(0, data.bytes())?;
+                    let group = state.group()?;
+                    group.resize(0, data.bytes())?;
                     resource.queue.push_back(data);
                     h.wake.notify_one();
+                    drop(resource);
+                    group.wake_owner();
                     return Ok(Value::Bool(true));
                 }
                 match state.wait(&h, resource, until)? {
@@ -1529,7 +1897,46 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             let h = state.handle(&args[0], Kind::Queue)?;
             h.resource.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
             h.wake.notify_all();
+            state.group()?.wake_owner();
             Ok(Value::Undefined)
+        }
+        Operation::NotifyNext
+        | Operation::SignalNext
+        | Operation::QueueReceive
+        | Operation::QueueSend => {
+            let group = state.group()?;
+            let (kind, wait) = match op {
+                Operation::NotifyNext => (Kind::Notify, WaitKind::Notify),
+                Operation::SignalNext => (Kind::Signal, WaitKind::Signal),
+                Operation::QueueReceive => (Kind::Queue, WaitKind::Receive),
+                _ => (
+                    Kind::Queue,
+                    WaitKind::Send(Some(Data::from_value(&args[1])?)),
+                ),
+            };
+            let handle = state.handle(&args[0], kind)?;
+            let promise = native.asynchronous.promise()?;
+            let mut wait = Wait {
+                handle,
+                kind: wait,
+                promise: promise.clone(),
+            };
+            // An earlier wait on the same handle goes first.
+            let queued = state
+                .waits
+                .iter()
+                .any(|other| Arc::ptr_eq(&other.handle, &wait.handle));
+            match if queued { None } else { wait.attempt(&group)? } {
+                Some(completion) => settle_wait(native, &promise, completion)?,
+                None => {
+                    if state.waits.len() >= MAX_WAITS {
+                        return Err("pending thread waits exceed 256".into());
+                    }
+                    state.waits.push(wait);
+                    state.publish_waits();
+                }
+            }
+            Ok(Value::Promise(promise))
         }
     }
 }
@@ -1638,6 +2045,149 @@ mod tests {
             )
             .unwrap();
         assert!(Data::from_value(&too_large).is_err());
+    }
+
+    #[test]
+    fn shared_plain_data_trees_freeze_once_and_reject_other_objects() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Data>();
+        let mut source = NativeState::default();
+        let item = |native: &mut NativeState, title: &str, seconds: f64| {
+            let object = native.values.new_object(None, 0).unwrap();
+            let Value::Object(reference) = &object else {
+                unreachable!()
+            };
+            for (key, value) in [
+                ("title", Value::String(title.into())),
+                ("seconds", Value::Number(seconds)),
+                ("missing", Value::Undefined),
+            ] {
+                native
+                    .values
+                    .put(reference, values::Property::data(key.into(), value), 0)
+                    .unwrap();
+            }
+            object
+        };
+        let first = item(&mut source, "One", 61.0);
+        let second = item(&mut source, "Two", 0.5);
+        let bytes = Value::Buffer(Rc::from(vec![1, 2, 3]));
+        let tracks = source
+            .values
+            .new_array(
+                vec![
+                    Some(first.clone()),
+                    None,
+                    Some(second),
+                    Some(Value::Date(Rc::new(86_400_000.0))),
+                    Some(bytes),
+                ],
+                0,
+            )
+            .unwrap();
+        let data = Data::from_value(&tracks).unwrap();
+        assert!(matches!(data, Data::Frozen(_)) && data.bytes() > 0);
+        // Freezing copied the tree once: later source changes are not observed.
+        let Value::Object(reference) = &first else {
+            unreachable!()
+        };
+        source
+            .values
+            .put(reference, values::Property::data("title".into(), Value::String("Changed".into())), 0)
+            .unwrap();
+        // Every receiver shares the same block; receiving copies nothing.
+        let restored = std::thread::spawn(move || {
+            let mut destination = NativeState::default();
+            let received = data.restore(&mut destination).unwrap();
+            let again = data.restore(&mut destination).unwrap();
+            let (Value::Frozen(received), Value::Frozen(again)) = (&received, &again) else {
+                panic!("frozen array expected")
+            };
+            assert!(received.same(again) && received.is_array());
+            let Value::Frozen(first) = received.item(0) else {
+                panic!("frozen object expected")
+            };
+            let fields: Vec<String> = first
+                .keys()
+                .iter()
+                .map(|key| format!("{}={}", key, first.get_str(key).display()))
+                .collect();
+            let date = matches!(received.item(3), Value::Date(time) if *time == 86_400_000.0);
+            let buffer = matches!(received.item(4), Value::Buffer(bytes) if bytes[..] == [1, 2, 3]);
+            let hole = !received.has("1") && received.item(1) == Value::Undefined;
+            (fields.join(","), received.len(), hole, date, buffer)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            restored,
+            (
+                "title=One,seconds=61,missing=undefined".to_string(),
+                Some(5),
+                true,
+                true,
+                true
+            )
+        );
+
+        // A cycle, an accessor, a class-like object and a callable are rejected.
+        let Value::Array(reference) = &tracks else {
+            unreachable!()
+        };
+        reference.borrow_mut().items.push(Some(tracks.clone()));
+        assert!(Data::from_value(&tracks)
+            .unwrap_err()
+            .to_string()
+            .contains("cycle"));
+        reference.borrow_mut().items.pop();
+        let Value::Object(object) = &first else {
+            unreachable!()
+        };
+        let mut getter = values::Property::data("computed".into(), Value::Undefined);
+        getter.accessor = true;
+        source.values.put(object, getter, 0).unwrap();
+        assert!(Data::from_value(&first)
+            .unwrap_err()
+            .to_string()
+            .contains("accessor"));
+        let derived = source
+            .values
+            .new_object(Some(object.clone()), 0)
+            .unwrap();
+        assert!(Data::from_value(&derived)
+            .unwrap_err()
+            .to_string()
+            .contains("plain objects"));
+
+        // Bounds: 32 levels, 512 values and 16 KiB per payload.
+        let mut nested = Value::Number(1.0);
+        for _ in 0..32 {
+            nested = source.values.new_array(vec![Some(nested)], 0).unwrap();
+        }
+        assert!(Data::from_value(&nested).is_ok());
+        for _ in 0..1 {
+            nested = source.values.new_array(vec![Some(nested)], 0).unwrap();
+        }
+        assert!(Data::from_value(&nested)
+            .unwrap_err()
+            .to_string()
+            .contains("32 levels"));
+        let wide = source
+            .values
+            .new_array(vec![Some(Value::Number(0.0)); 600], 0)
+            .unwrap();
+        assert!(Data::from_value(&wide)
+            .unwrap_err()
+            .to_string()
+            .contains("512 values"));
+        let large = source
+            .values
+            .new_array(vec![Some(Value::String("x".repeat(4000))); 5], 0)
+            .unwrap();
+        assert!(Data::from_value(&large)
+            .unwrap_err()
+            .to_string()
+            .contains("16384 bytes"));
     }
 
     #[test]

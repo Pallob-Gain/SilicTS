@@ -97,10 +97,10 @@ test('native widget attributes accept parentheses, Boolean shorthand and JSX tex
 	assert.equal(replies[0].widgets[1].enabled, true);
 });
 
-test('Widgets example compiles board defaults into UVM27 with external artwork and fonts', () => {
+test('Widgets example compiles board defaults into UVM36 with panel-format artwork and external fonts', () => {
 	const artifact = compileFileArtifact(join(root, 'examples/widgets/main.ts'), { target: 'hosyond-esp32s3-2.8cap', assets: 'external' });
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMR');
-	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.rgba8')).length, 2);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMa');
+	assert.equal(artifact.assets.filter(asset => /\.rgb565(a8)?$/.test(asset.path)).length, 2);
 	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);
 	assert.ok(artifact.binary.length < 65536);
 });

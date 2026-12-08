@@ -20,6 +20,11 @@ export interface AudioDevice {
 	/** Wait until earlier writes have played, using bounded native DMA draining. */
 	drain(timeoutMs?: number): Promise<void>;
 	setVolume(percent: number): Promise<void>;
+	/**
+	 * Raise the speaker by 0..24 whole decibels on top of the volume, until changed
+	 * or closed; 0 at open. The codec applies it, so loud samples clip at full scale.
+	 */
+	setOutputGain(decibels: number): Promise<void>;
 	/** Cancel pending I/O and release resources. Repeating a completed close is harmless. */
 	close(): Promise<void>;
 }

@@ -53,6 +53,8 @@ test('GUI alone selects the renderer and physical display without networking', (
 	assert.equal(features.network, false);
 	assert.deepEqual(component.cargoFeatures, ['gui']);
 	assert.ok(component.sources.includes('uvm_panel_ili9341.c'));
+	// The display sender wakes the owner when the panel has caught up.
+	assert.ok(component.sources.includes('uvm_owner.c'));
 	assert.equal(features.displayDriver, 'ili9341');
 	assert.equal(features.touchDriver, null);
 	assert.equal(component.sources.includes('uvm_touch_ft6336.c'), false);
@@ -74,6 +76,8 @@ test('SSR snapshot and event-wakeup storage are omitted from unrelated firmware'
 	assert.equal(ssr.sources.includes('uvm_owner.c'), false);
 	const audio = firmwareComponents({ ...headless, audio: true });
 	assert.equal(audio.sources.includes('uvm_owner.c'), true);
+	// Workers wake the owner for its joins and Promise waits.
+	assert.equal(firmwareComponents({ ...headless, threading: true }).sources.includes('uvm_owner.c'), true);
 	assert.equal(audio.cargoFeatures.includes('ssr'), false);
 	assert.equal(audio.cargoFeatures.includes('native-data'), true);
 });

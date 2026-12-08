@@ -220,7 +220,7 @@ test('finally keeps protected-depth, register and unsupported-source boundaries 
 		assert.equal(result.status, 1); assert.equal(result.replies[0].failure.kind, 'exception');
 		assert.throws(() => compile(nested(count + 1, combined)), /32 nested|protected.*depth/i);
 	}
-	assert.throws(() => compile(`try{}finally{${'console.log(1);'.repeat(300)}}`), /256 registers/);
+	assert.throws(() => compile(`try{}finally{${'console.log(1);'.repeat(300)}}`), /registers after register allocation; the limit is 256/);
 	for (const statement of ['break outer;', 'continue outer;'])
 		assert.throws(() => compile(`while(true){try{}finally{${statement}}}`), /enclosing (?:iteration )?statement|Unknown enclosing label/);
 	assert.throws(() => compile('try{let scoped=1;}finally{console.log(scoped);}'), /Cannot find name/);

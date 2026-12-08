@@ -18,9 +18,14 @@ struct uvm_audio_device {
     i2s_chan_handle_t tx, rx;
     uvm_audio_config config;
     esp_err_t control_error;
-    bool tx_enabled, rx_initialized, rx_enabled, amplifier_owned, codec_enabled, closing;
-    uint32_t rate;
+    bool tx_enabled, rx_initialized, rx_enabled, amplifier_owned, codec_enabled, closing, borrowed;
+    uint32_t rate, volume, gain;
 };
+/* The board's channel pair, created by audio_reserve() at firmware start.
+ * Opens with the same port and pins borrow it and closes return it disabled,
+ * so its DMA rings are allocated once. A rate of 0 means the clock is unknown. */
+typedef struct { i2s_chan_handle_t handle; uint32_t rate; bool initialized; } reserved_channel;
+static struct { uvm_audio_config config; reserved_channel tx, rx; bool borrowed; } reserved;
 static bool control_open(const audio_codec_ctrl_if_t *ctrl) {
     return ((const uvm_audio_device *)ctrl)->i2c != NULL;
 }
@@ -42,15 +47,26 @@ static esp_err_t amplifier(uvm_audio_device *d,bool enable) {
     if(!d->amplifier_owned)return ESP_OK;
     return gpio_set_level((gpio_num_t)d->config.amplifier_pin,enable ? !d->config.amplifier_active_low : d->config.amplifier_active_low);
 }
-static esp_err_t audio_volume(uvm_audio_device *d,uint32_t percent) {
-    if(!d || !d->codec || percent>100)return ESP_ERR_INVALID_ARG;
+static esp_err_t audio_level(uvm_audio_device *d,uint32_t percent,uint32_t gain) {
+    if(!d || !d->codec || percent>100 || gain>UVM_AUDIO_MAX_GAIN_DB)return ESP_ERR_INVALID_ARG;
     if(d->closing)return ESP_ERR_INVALID_STATE;
     if(d->config.data_out<0)return ESP_ERR_NOT_SUPPORTED;
     d->control_error=ESP_OK;
-    /* Codec hardware gain; no PCM conversions, floating mixing, or software DSP. */
-    int error=d->codec->set_vol(d->codec,percent ? ((float)percent-100.0f)*0.5f : -96.0f);
+    /* Codec hardware gain; no PCM conversions, floating mixing, or software DSP.
+     * Volume maps 1..100% to -49.5..0 dB and the output gain adds 0..24 dB. The
+     * DAC register reaches +32 dB, which covers that sum after the pinned
+     * driver's PA/DAC voltage correction (+3.6 dB here). */
+    int error=d->codec->set_vol(d->codec,percent ? ((float)percent-100.0f)*0.5f+(float)gain : -96.0f);
     if(error==ESP_OK)error=d->codec->mute(d->codec,percent==0);
-    return d->control_error!=ESP_OK ? d->control_error : error;
+    if(d->control_error!=ESP_OK)error=d->control_error;
+    if(error==ESP_OK){d->volume=percent;d->gain=gain;}
+    return error;
+}
+static esp_err_t audio_volume(uvm_audio_device *d,uint32_t percent) {
+    return d ? audio_level(d,percent,d->gain) : ESP_ERR_INVALID_ARG;
+}
+static esp_err_t audio_gain(uvm_audio_device *d,uint32_t decibels) {
+    return d ? audio_level(d,d->volume,decibels) : ESP_ERR_INVALID_ARG;
 }
 static esp_err_t audio_close(uvm_audio_device **owner) {
     if(!owner || !*owner)return ESP_OK;
@@ -76,17 +92,21 @@ static esp_err_t audio_close(uvm_audio_device **owner) {
     }
     if(d->tx_enabled){esp_err_t e=i2s_channel_disable(d->tx);if(e==ESP_OK)d->tx_enabled=false;else error=e;}
     if(d->rx_enabled){esp_err_t e=i2s_channel_disable(d->rx);if(e==ESP_OK)d->rx_enabled=false;else error=e;}
-    if(d->tx && !d->tx_enabled){esp_err_t e=i2s_del_channel(d->tx);if(e==ESP_OK)d->tx=NULL;else error=e;}
-    if(d->rx && !d->rx_enabled){esp_err_t e=i2s_del_channel(d->rx);if(e==ESP_OK)d->rx=NULL;else error=e;}
+    if(d->borrowed){
+        /* Return the reserved pair disabled; its DMA rings stay allocated. */
+        if(!d->tx_enabled && !d->rx_enabled){d->tx=d->rx=NULL;d->borrowed=reserved.borrowed=false;}
+    }else{
+        if(d->tx && !d->tx_enabled){esp_err_t e=i2s_del_channel(d->tx);if(e==ESP_OK)d->tx=NULL;else error=e;}
+        if(d->rx && !d->rx_enabled){esp_err_t e=i2s_del_channel(d->rx);if(e==ESP_OK)d->rx=NULL;else error=e;}
+    }
     if(d->i2c){esp_err_t e=uvm_i2c_device_close(d->i2c);if(e==ESP_OK)d->i2c=NULL;else error=e;}
     if(d->tx || d->rx || d->i2c || error!=ESP_OK)return error==ESP_OK?ESP_FAIL:error;
     if(d->amplifier_owned)gpio_reset_pin((gpio_num_t)d->config.amplifier_pin);
     free(d);*owner=NULL;return ESP_OK;
 }
-static i2s_std_config_t audio_bus_config(const uvm_audio_device *d) {
-    const uvm_audio_config *config=&d->config;
+static i2s_std_config_t audio_bus_config(const uvm_audio_config *config,uint32_t rate) {
     i2s_std_config_t bus={
-        .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(d->rate),
+        .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(rate),
         .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO),
         .gpio_cfg={.mclk=config->mclk,.bclk=config->bclk,.ws=config->ws,.dout=config->data_out,.din=config->data_in},
     };
@@ -94,11 +114,75 @@ static i2s_std_config_t audio_bus_config(const uvm_audio_device *d) {
     bus.slot_cfg.slot_mask=I2S_STD_SLOT_LEFT;
     return bus;
 }
+static i2s_chan_config_t audio_channel_config(uint32_t port) {
+    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(port,I2S_ROLE_MASTER);
+    /* Roughly 256 ms of buffered mono 16-bit PCM at 16 kHz (8192 bytes per
+     * direction). The runtime owner thread shares rendering, touch polling and
+     * PCM submission; this depth absorbs a full SPI display flush between
+     * chunk submissions. Each 2048-byte descriptor divides the 4096-byte PCM
+     * chunk limit exactly, avoiding partial DMA descriptors at chunk boundaries. */
+    channel.dma_desc_num=4;channel.dma_frame_num=1024;channel.auto_clear=true;
+    return channel;
+}
+/* Initialize a reserved channel, or bring it to the device rate. Only the clock
+ * depends on the rate: slots, pins and the DMA ring stay as reserved. */
+static esp_err_t reserved_prepare(reserved_channel *c,uint32_t rate) {
+    i2s_std_config_t bus=audio_bus_config(&reserved.config,rate);
+    esp_err_t error;
+    if(!c->initialized){
+        error=i2s_channel_init_std_mode(c->handle,&bus);
+        if(error==ESP_OK){c->initialized=true;c->rate=rate;}
+        return error;
+    }
+    if(c->rate==rate)return ESP_OK;
+    c->rate=0;
+    error=i2s_channel_reconfig_std_clock(c->handle,&bus.clk_cfg);
+    if(error==ESP_OK)c->rate=rate;
+    return error;
+}
+/* A reused TX ring can still hold PCM queued before the previous close (auto
+ * clear only zeroes sent descriptors); overwrite it with silence before enabling. */
+static esp_err_t reserved_silence(i2s_chan_handle_t tx) {
+    static const uint8_t zero[512];
+    size_t loaded;
+    do{esp_err_t error=i2s_channel_preload_data(tx,zero,sizeof(zero),&loaded);if(error!=ESP_OK)return error;}while(loaded);
+    return ESP_OK;
+}
+/* Wi-Fi initialization takes most internal DMA memory, after which a new 8 KiB
+ * TX ring fails with ESP_ERR_NO_MEM. Create the board's channels and the ring
+ * the first open needs while that memory is free, and keep them for the
+ * firmware's lifetime. A duplex board's RX ring is still allocated on first
+ * capture. */
+static esp_err_t audio_reserve(const uvm_audio_config *config) {
+    if(!config || config->mclk<0 || (config->data_out<0 && config->data_in<0))return ESP_ERR_INVALID_ARG;
+    if(reserved.tx.handle || reserved.rx.handle)return ESP_ERR_INVALID_STATE;
+    i2s_chan_config_t channel=audio_channel_config(config->port);
+    esp_err_t error=i2s_new_channel(&channel,config->data_out>=0?&reserved.tx.handle:NULL,config->data_in>=0?&reserved.rx.handle:NULL);
+    if(error==ESP_OK){
+        reserved.config=*config;
+        /* Any supported rate: each open reconfigures the clock. */
+        error=reserved_prepare(reserved.tx.handle?&reserved.tx:&reserved.rx,16000);
+        if(error==ESP_OK)return ESP_OK;
+        if(reserved.tx.handle)(void)i2s_del_channel(reserved.tx.handle);
+        if(reserved.rx.handle)(void)i2s_del_channel(reserved.rx.handle);
+    }
+    memset(&reserved,0,sizeof(reserved));
+    return error;
+}
+/* The reserved pair serves opens that use the same port and pins. On a duplex
+ * board RX is the TX clock's slave, so a capture-only open does not fit and
+ * allocates its own channel (which fails while the port is reserved). */
+static bool reservation_fits(const uvm_audio_config *c) {
+    const uvm_audio_config *r=&reserved.config;
+    return (reserved.tx.handle || reserved.rx.handle) && !reserved.borrowed && c->port==r->port && c->mclk==r->mclk &&
+        c->bclk==r->bclk && c->ws==r->ws && c->data_out==r->data_out && (c->data_in<0 || c->data_in==r->data_in);
+}
 static esp_err_t audio_start_capture(uvm_audio_device *d) {
     if(!d->rx || d->closing)return ESP_ERR_INVALID_STATE;
     if(!d->rx_initialized){
-        i2s_std_config_t bus=audio_bus_config(d);
-        esp_err_t error=i2s_channel_init_std_mode(d->rx,&bus);
+        esp_err_t error;
+        if(d->borrowed)error=reserved_prepare(&reserved.rx,d->rate);
+        else{i2s_std_config_t bus=audio_bus_config(&d->config,d->rate);error=i2s_channel_init_std_mode(d->rx,&bus);}
         if(error!=ESP_OK)return error;
         d->rx_initialized=true;
     }
@@ -126,16 +210,18 @@ static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_
     error=uvm_i2c_device_open(config->control_port,config->sda,config->scl,config->control_hz,config->address,&d->i2c);
     if(error!=ESP_OK)goto failed;
     d->control=(audio_codec_ctrl_if_t){.is_open=control_open,.read_reg=control_read,.write_reg=control_write};
-    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(config->port,I2S_ROLE_MASTER);
-    /* Roughly 256 ms of buffered mono 16-bit PCM at 16 kHz (8192 bytes per
-     * direction). The runtime owner thread shares rendering, touch polling and
-     * PCM submission; this depth absorbs a full SPI display flush between
-     * chunk submissions. Each 2048-byte descriptor divides the 4096-byte PCM
-     * chunk limit exactly, avoiding partial DMA descriptors at chunk boundaries. */
-    channel.dma_desc_num=4;channel.dma_frame_num=1024;channel.auto_clear=true;
-    error=i2s_new_channel(&channel,config->data_out>=0?&d->tx:NULL,config->data_in>=0?&d->rx:NULL);if(error!=ESP_OK)goto failed;
-    i2s_std_config_t bus=audio_bus_config(d);
-    if(d->tx){error=i2s_channel_init_std_mode(d->tx,&bus);if(error!=ESP_OK)goto failed;}
+    if(reservation_fits(config)){
+        d->borrowed=reserved.borrowed=true;
+        d->tx=config->data_out>=0?reserved.tx.handle:NULL;
+        d->rx=config->data_in>=0?reserved.rx.handle:NULL;
+        if(d->tx){error=reserved_prepare(&reserved.tx,rate);if(error==ESP_OK)error=reserved_silence(d->tx);if(error!=ESP_OK)goto failed;}
+        if(d->rx && reserved.rx.initialized){error=reserved_prepare(&reserved.rx,rate);if(error!=ESP_OK)goto failed;d->rx_initialized=true;}
+    }else{
+        i2s_chan_config_t channel=audio_channel_config(config->port);
+        error=i2s_new_channel(&channel,config->data_out>=0?&d->tx:NULL,config->data_in>=0?&d->rx:NULL);if(error!=ESP_OK)goto failed;
+        i2s_std_config_t bus=audio_bus_config(config,rate);
+        if(d->tx){error=i2s_channel_init_std_mode(d->tx,&bus);if(error!=ESP_OK)goto failed;}
+    }
     if(d->tx){error=i2s_channel_enable(d->tx);if(error!=ESP_OK)goto failed;d->tx_enabled=true;}
     /* Reserve the paired RX channel now, but allocate its 8192-byte DMA ring
      * only when capture is requested. Speaker-only PCM on a duplex board must
@@ -187,6 +273,6 @@ static esp_err_t audio_playback_capacity(uvm_audio_device *d,size_t *bytes) {
     return error;
 }
 const uvm_audio_driver *uvm_audio_es8311_driver(void) {
-    static const uvm_audio_driver driver={audio_open,audio_read,audio_write,audio_volume,audio_close,audio_playback_capacity};
+    static const uvm_audio_driver driver={audio_open,audio_read,audio_write,audio_volume,audio_close,audio_playback_capacity,audio_gain,audio_reserve};
     return &driver;
 }

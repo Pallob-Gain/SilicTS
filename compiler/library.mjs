@@ -92,6 +92,8 @@ export class LibraryLanguage {
 		if (this.accessHelpers.has(set)) return this.accessHelpers.get(set);
 		const compiler = this.compiler, fn = compiler.makeFunction(set ? '__set_property' : '__get_property');
 		this.accessHelpers.set(set, fn);
+		// The AOT recognizes this exact helper (aot/src/property.rs), registers included.
+		fn.fixedRegisters = true;
 		const object = fn.register(node), key = fn.register(node), value = set ? fn.register(node) : undefined;
 		compiler.callables.push({ fn: fn.id, arity: set ? 3 : 2 });
 		const accessor = this.op(fn, set ? VALUE.SETTER : VALUE.GETTER, [object, key], node);

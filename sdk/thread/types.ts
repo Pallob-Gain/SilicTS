@@ -1,8 +1,36 @@
 // SilicTS real-thread contracts. Project license not yet selected.
 import type { Buffer } from '@silicts/buffer';
 
-/** Shared payloads are copied at the boundary; ordinary objects are not shared. */
-export type SharedValue = undefined | null | boolean | number | string | Buffer | Uint8Array | PackedArray<NativeNumeric>;
+/** Leaf values a shared payload may contain. Each read of a byte or Date leaf returns its own copy. */
+export type SharedScalar = undefined | null | boolean | number | string | Date | Buffer | Uint8Array | PackedArray<NativeNumeric>;
+/**
+ * Plain data sent across the thread boundary: scalars, bytes and Dates, nested in arrays and plain
+ * objects. Arrays and objects are frozen once into one immutable block that receivers share.
+ */
+export type SharedValue = SharedScalar | readonly SharedValue[] | { readonly [key: string]: SharedValue };
+/**
+ * The plain-data form of T, which T is assignable to when it is shared data, including interfaces,
+ * tuples and received Frozen values. Functions, Map/Set, class instances with methods and
+ * capabilities map to never, so passing them fails to type-check. The runtime also rejects class
+ * instances, accessors and cycles. The sender keeps its own value: sending freezes a snapshot.
+ */
+export type SharedData<T> = T extends SharedScalar ? T
+	: T extends (...args: never[]) => unknown ? never
+	: T extends object ? { readonly [K in keyof T]: SharedData<T[K]> }
+	: never;
+/**
+ * Received thread data. Arrays and plain objects are frozen once when sent; every receiver reads
+ * that one block in place without copying, so they are deeply read-only. To change one, build a
+ * new value (spread or copy the parts you keep) and send or write that. Sending a received value
+ * again shares its block. Byte and Date leaves are returned as fresh copies on each read.
+ */
+export type Frozen<T> = T extends SharedScalar ? T
+	: T extends (...args: never[]) => unknown ? never
+	: T extends object ? { readonly [K in keyof T]: Frozen<T[K]> }
+	: T;
+/** A worker entry's result: void, shared data, or a Promise of either. */
+export type ThreadReturn<T> = T extends PromiseLike<infer R> ? PromiseLike<SharedData<R> | void>
+	: T extends void ? T : SharedData<T>;
 export type ThreadCore = 'auto' | 0 | 1;
 export type ThreadPriority = 0 | 1 | 2;
 export interface ThreadOptions {

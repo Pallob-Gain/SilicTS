@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
+import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
@@ -313,6 +314,7 @@ class Compiler {
 		}
 		if (!app) this.fail(this.sourceFile, 'Expected export function App()');
 		this.component(app);
+		allocateRegisters(this);
 		return encodePackage(this);
 	}
 	component(app) {
@@ -348,8 +350,9 @@ class Compiler {
 			const api = init && ts.isCallExpression(init) ? this.api(init.expression) : undefined;
 			if (!ts.isIdentifier(declaration.name) || !init || !ts.isCallExpression(init) ||
 				!api || !['state', 'stateTuple', 'stateObject'].includes(api.name) || !['@uvm/core', '@uvm/ui'].includes(api.module) ||
-				init.arguments.length !== 1 || (init.typeArguments?.length ?? 0) > 1 || (api.name !== 'state' && init.typeArguments?.length))
-				this.fail(declaration, 'Component declarations must be const name = state(scalarLiteral), stateTuple([...]) or stateObject({...})');
+				init.arguments.length !== (api.name === 'stateTuple' && init.arguments.length === 2 ? 2 : 1) ||
+				(init.typeArguments?.length ?? 0) > 1 || (api.name !== 'state' && init.typeArguments?.length))
+				this.fail(declaration, 'Component declarations must be const name = state(scalarLiteral), stateTuple([...]), stateTuple(length, scalarLiteral) or stateObject({...})');
 			const name = declaration.name.text;
 			if (api.name !== 'state') {
 				this.stateSymbols.set(this.checker.getSymbolAtLocation(declaration.name), this.stateGroup(name, init, api.name));
@@ -364,11 +367,21 @@ class Compiler {
 	/** Fixed-size groups lower to ordinary scalar states; the group itself is compile-time only. */
 	stateGroup(name, call, kind) {
 		const argument = unwrap(call.arguments[0]);
+		const filled = kind === 'stateTuple' && call.arguments.length === 1 ? this.filledArray(argument) : undefined;
+		if (kind === 'stateTuple' && (call.arguments.length === 2 || filled)) {
+			// stateTuple(length, initial) or stateTuple(new Array(length).fill(initial)): length is a
+			// compile-time constant, such as a module const.
+			const [lengthNode, initial] = filled ?? [argument, call.arguments[1]];
+			const length = this.staticValue(lengthNode);
+			if (!Number.isInteger(length) || length < 1 || length > 64)
+				this.fail(lengthNode, 'stateTuple(length, initial) requires a constant integer length from 1 to 64');
+			return new StateGroup('array', Array.from({ length }, (_, index) => this.groupState(`${name}[${index}]`, initial)), null, name);
+		}
 		if (kind === 'stateTuple') {
 			if (!ts.isArrayLiteralExpression(argument) || argument.elements.length < 1 || argument.elements.length > 64 ||
 				argument.elements.some(element => ts.isSpreadElement(element)))
-				this.fail(call, 'stateTuple requires an array literal of 1 to 64 scalar literals');
-			return new StateGroup('array', argument.elements.map((element, index) => this.groupState(`${name}[${index}]`, element)), null);
+				this.fail(call, 'stateTuple requires an array literal of 1 to 64 scalar literals, or stateTuple(length, initial) or stateTuple(new Array(length).fill(initial)) for equal elements');
+			return new StateGroup('array', argument.elements.map((element, index) => this.groupState(`${name}[${index}]`, element)), null, name);
 		}
 		if (!ts.isObjectLiteralExpression(argument) || argument.properties.length < 1 || argument.properties.length > 64)
 			this.fail(call, 'stateObject requires an object literal of 1 to 64 scalar literal fields');
@@ -380,7 +393,22 @@ class Compiler {
 			if (fields.has(key)) this.fail(property, `Duplicate state field ${key}`);
 			fields.set(key, this.groupState(`${name}.${key}`, property.initializer));
 		}
-		return new StateGroup('object', null, fields);
+		return new StateGroup('object', null, fields, name);
+	}
+	/** `tuple.length` of an array state group: a build-time constant. */
+	groupLength(node, context = this.componentContext, states = this.stateSymbols) {
+		if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || node.name.text !== 'length') return;
+		const group = this.components?.group(node.expression, context, states);
+		if (group?.kind === 'array') return group.members.length;
+	}
+	/** `[length, initial]` of `new Array(length).fill(initial)` or `Array(length).fill(initial)`. */
+	filledArray(node) {
+		if (!ts.isCallExpression(node) || node.arguments.length !== 1 || !ts.isPropertyAccessExpression(node.expression) ||
+			node.expression.questionDotToken || node.expression.name.text !== 'fill') return;
+		const array = unwrap(node.expression.expression);
+		if (!(ts.isNewExpression(array) || ts.isCallExpression(array)) || array.arguments?.length !== 1 ||
+			!this.asyncLanguage?.global(array.expression, 'Array')) return;
+		return [array.arguments[0], node.arguments[0]];
 	}
 	groupState(name, node) {
 		const initial = this.literal(node);
@@ -459,6 +487,8 @@ class Compiler {
 			try { asset = this.imageAssets.add(imageSource.file); }
 			catch (error) { this.fail(imageSource.node, `Cannot compile PNG asset: ${error.message}`); }
 			const natural = this.imageAssets.assets[asset];
+			// Panel-format (RGB565/RGB565A8) asset kinds are UVM36.
+			if (natural.format !== 'rgba8') this.minimumVersion = Math.max(this.minimumVersion, 36);
 			let { width, height } = leafStyle;
 			if (width === undefined && height === undefined) { width = natural.width; height = natural.height; }
 			else if (width === undefined) width = Math.max(1, Math.round(height * natural.width / natural.height));
@@ -570,6 +600,8 @@ class BootstrapCompiler extends Compiler {
 		this.target = target;
 		try { this.profile = resolveTarget(target); }
 		catch (error) { this.fail(sourceFile, error.message); }
+		// Every firmware display is an RGB565 panel: compile images to its format.
+		this.imageAssets.panel = this.profile.chip !== 'desktop';
 		this.sourceModules = catalog.sourceModules;
 		this.components = new ComponentTemplates(this, (value, node) => decodeEntities(value, node, this));
 		this.sdk = new BindingRegistry(program, checker, { natives: catalog.natives, resources: RESOURCE_BINDINGS,
@@ -682,6 +714,7 @@ class BootstrapCompiler extends Compiler {
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
 			this.fonts = this.fontAssets.finish(this.widgets);
 		} catch (error) { this.fail(this.sourceFile, error.message); }
+		allocateRegisters(this);
 		return encodePackage(this);
 	}
 	component(declaration) { this.components.render(declaration); }
@@ -767,7 +800,7 @@ class BootstrapCompiler extends Compiler {
 					this.isApiCall(init, '@uvm/ui', 'stateTuple') || this.isApiCall(init, '@uvm/ui', 'stateObject')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if (!this.primitiveLanguage.kind(declaration.name) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
+			} else if ((!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -781,6 +814,19 @@ class BootstrapCompiler extends Compiler {
 				startup.variable(declaration, !!(statement.declarationList.flags & ts.NodeFlags.Const));
 			}
 		}
+	}
+	/**
+	 * A native integer constant with a literal initializer, such as `const SIZE: usize = 6`, folds
+	 * like an untyped const when the literal is exact as a Number: a read loads the Number and
+	 * converts it to the declared type, so it needs no startup register. 64-bit values beyond
+	 * 2^53 and floating types keep their runtime variable.
+	 */
+	exactNativeConstant(declaration) {
+		const kind = this.primitiveLanguage.kind(declaration.name), init = declaration.initializer && unwrap(declaration.initializer);
+		if (!kind || kind > 8 || !init || !(ts.isNumericLiteral(init) || ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(init.operand))) return false;
+		const constant = this.primitiveLanguage.constantValue(init, kind), width = [8, 8, 16, 16, 32, 32, 64, 64][kind - 1];
+		const value = kind % 2 === 0 ? BigInt.asIntN(width, BigInt(constant.bits)) : BigInt(constant.bits);
+		return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER);
 	}
 	staticConfiguration(declaration, seen = new Set()) {
 		if(seen.has(declaration))return true;
@@ -916,7 +962,7 @@ class BootstrapCompiler extends Compiler {
 			if (this.handles.has(symbol)) return this.handles.get(symbol);
 			if (this.staticValues.has(symbol)) return this.staticValues.get(symbol);
 			if (this.stateSymbols.get(this.checker.getSymbolAtLocation(node)) instanceof StateGroup)
-				this.fail(node, 'State groups must be read with a literal index (group[0]), a field (group.name) or a JSX map; they cannot be read as values or indexed at runtime');
+				this.fail(node, 'A state group is not a value: read an element (group[i].value), a field (group.name.value) or group.length, or map it in JSX');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
 			if (this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
@@ -933,6 +979,8 @@ class BootstrapCompiler extends Compiler {
 			} finally { this.readingConstants.delete(symbol); }
 		}
 		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+			const length = this.groupLength(node);
+			if (length !== undefined) return length;
 			const object = this.staticValue(node.expression, probe);
 			if (!object || typeof object !== 'object' || !Object.hasOwn(object, node.name.text))
 				this.fail(node, `Unknown static property or target pin alias ${node.name.text}`);
@@ -1268,8 +1316,9 @@ class FunctionCompiler {
 		this.id = compiler.functions.length; this.name = compiler.constant(name); compiler.functions.push(this);
 	}
 	fail(node, message) { this.compiler.fail(node, message); }
+	// Virtual registers: allocateRegisters maps them to at most 256 after code generation.
 	register(node) {
-		if (this.registers >= 256) this.fail(node, 'Function exceeds the prototype limit of 256 registers');
+		if (this.registers >= MAX_VIRTUAL_REGISTERS) this.fail(node, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
 		return this.registers++;
 	}
 	emit(opcode, a = 0, b = 0, c = 0) {
@@ -1291,6 +1340,54 @@ class FunctionCompiler {
 		return result;
 	}
 	patch(index) { this.instructions[index][3] = this.instructions.length; }
+	/**
+	 * Evaluate a runtime state index. A compound assignment or update reads and then writes the
+	 * same target, and a plain assignment evaluates the index before its value, so a write reuses
+	 * the index evaluated just before it. Reads always evaluate it afresh.
+	 */
+	stateIndex(access, target, reuse = false) {
+		this.stateIndexes ??= new Map();
+		const ready = this.stateIndexes.get(target);
+		this.stateIndexes.delete(target);
+		if (reuse && ready !== undefined) return ready;
+		const index = access.index;
+		this.assertType(index, 'number');
+		const position = this.expression(index);
+		// A native integer index (usize, u8, ...) compares by its Number value.
+		return this.compiler.primitiveLanguage.kind(index) ? this.compiler.libraryLanguage.op(this, VALUE.NUMBER, [position], index, false) : position;
+	}
+	/**
+	 * Read (value undefined) or write one element of a state tuple through a runtime index. Each
+	 * element is an ordinary state, so this compares the index with each position in turn; an
+	 * index that is not an integer within the tuple throws an Error. No runtime group exists.
+	 * A reactive binding cannot throw, so there such an index reads undefined, like an array.
+	 */
+	dynamicState(access, target, value) {
+		if (!this.pure) this.compiler.requireExceptions(target);
+		const position = this.stateIndex(access, target, value !== undefined);
+		// A read leaves its index for the write of a compound assignment that may follow.
+		if (value === undefined) this.stateIndexes.set(target, position);
+		const result = value === undefined ? this.register(target) : undefined;
+		const constant = this.register(target), matches = this.register(target), exits = [];
+		access.group.members.forEach((id, offset) => {
+			this.emit(OP.CONST, constant, this.compiler.constant(offset, target));
+			this.emit(OP.EQ, matches, position, constant);
+			const next = this.emit(OP.JUMP_FALSE, matches);
+			if (value === undefined) this.emit(OP.LOAD_STATE, result, id); else this.emit(OP.STORE_STATE, value, id);
+			exits.push(this.emit(OP.JUMP));
+			this.patch(next);
+		});
+		const last = access.group.members.length - 1;
+		if (this.pure) this.emit(OP.CONST, result, this.compiler.constant(undefined, target));
+		else {
+			this.emit(OP.CONST, constant, this.compiler.constant(`State index is outside ${access.group.name} (0..${last})`, target));
+			const error = this.register(target);
+			this.emit(OP.NEW_ERROR, error, constant);
+			this.emit(OP.THROW, error);
+		}
+		for (const exit of exits) this.patch(exit);
+		return result;
+	}
 	loadConstant(value, node) { const result = this.register(node); this.emit(OP.CONST, result, this.compiler.constant(value, node)); return result; }
 	implicitReturnValue(node) { const value=this.loadConstant(null,node);(this.implicitReturns??=[]).push(this.instructions.length-1);return value; }
 	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile)); }
@@ -1315,9 +1412,13 @@ class FunctionCompiler {
 		this.assertType(node, 'boolean');
 		return this.expression(node);
 	}
+	/** A state id, or `{ group, index }` for a runtime index into a state tuple in ordinary code. */
 	stateId(node) {
 		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === 'value') {
-			if (this.compiler.components) return this.compiler.components.state(node.expression, this.componentContext, this.stateSymbols);
+			if (this.compiler.components) {
+				const dynamic = this.compiler.components.dynamicMember(node.expression, this.componentContext, this.stateSymbols);
+				return dynamic || this.compiler.components.state(node.expression, this.componentContext, this.stateSymbols);
+			}
 			if (ts.isIdentifier(node.expression)) {
 				const id = this.stateSymbols.get(this.compiler.checker.getSymbolAtLocation(node.expression));
 				return typeof id === 'number' ? id : undefined;
@@ -1333,7 +1434,10 @@ class FunctionCompiler {
 		if(collection!==undefined)return collection;
 		const binaryMemory = this.compiler.bufferLanguage?.property(this, node);
 		if (binaryMemory !== undefined) return binaryMemory;
+		const groupLength = this.compiler.groupLength(node, this.componentContext, this.stateSymbols);
+		if (groupLength !== undefined) return this.loadConstant(groupLength, node);
 		const stateId = this.stateId(node);
+		if (typeof stateId === 'object') return this.dynamicState(stateId, node);
 		if (stateId !== undefined) { const result = this.register(node); this.emit(OP.LOAD_STATE, result, stateId); return result; }
 		const prop = this.compiler.components?.prop(node, this.componentContext);
 		if (prop?.kind === 'scalar') return this.loadConstant(prop.value, node);
@@ -1365,6 +1469,7 @@ class FunctionCompiler {
 		if (this.pure) this.fail(node, 'Reactive bindings cannot modify state or local variables');
 		value = this.compiler.primitiveLanguage.boundary(this, node, value);
 		const stateId = this.stateId(node);
+		if (typeof stateId === 'object') { this.dynamicState(stateId, node, value); return; }
 		if (stateId !== undefined) { this.emit(OP.STORE_STATE, value, stateId); return; }
 		const reference=this.compiler.classes?.reference?.(this,node)??this.compiler.libraryLanguage?.reference(this,node);
 		if(reference) {reference.set(value);return;}
@@ -1487,7 +1592,12 @@ class FunctionCompiler {
 			this.compiler.assertRuntimeValue(node.left);
 			const value = this.expression(node.left), result = this.register(node); this.emit(OP.IS_ERROR, result, value); return result;
 		}
-		if (kind === ts.SyntaxKind.EqualsToken) { const value = this.expression(node.right); this.writeTarget(unwrap(node.left), value); return value; }
+		if (kind === ts.SyntaxKind.EqualsToken) {
+			// A runtime state index is evaluated before the assigned value, as in JavaScript.
+			const target = unwrap(node.left), state = this.stateId(target);
+			if (typeof state === 'object') { const position = this.stateIndex(state, target); this.stateIndexes.set(target, position); }
+			const value = this.expression(node.right); this.writeTarget(target, value); return value;
+		}
 		const arithmetic = new Map([[ts.SyntaxKind.PlusToken, OP.ADD], [ts.SyntaxKind.MinusToken, OP.SUB],
 			[ts.SyntaxKind.AsteriskToken, OP.MUL], [ts.SyntaxKind.SlashToken, OP.DIV], [ts.SyntaxKind.PercentToken, OP.MOD]]);
 		const compound = new Map([[ts.SyntaxKind.PlusEqualsToken, OP.ADD], [ts.SyntaxKind.MinusEqualsToken, OP.SUB],

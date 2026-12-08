@@ -11,7 +11,7 @@ const scalar = value => value === null || ['number', 'string', 'boolean'].includ
  * hand-written state declarations and no runtime object is created.
  */
 export class StateGroup {
-	constructor(kind, members, fields) { this.kind = kind; this.members = members; this.fields = fields; }
+	constructor(kind, members, fields, name = 'state group') { this.kind = kind; this.members = members; this.fields = fields; this.name = name; }
 }
 
 /** Expand the retained widget tree at build time, without evaluating application source. */
@@ -41,16 +41,47 @@ export class ComponentTemplates {
 		const prop = this.prop(node, context);
 		if (prop?.kind === 'group') return prop.group;
 	}
+	/**
+	 * The position of `group[index]` when the build can work it out: a literal, a folded constant
+	 * (`COUNT - 1`, `group.length - 1`), a scalar prop or a JSX map index. Such an access costs the
+	 * same as a named state. Undefined means the index is known only at runtime.
+	 */
+	staticIndex(group, index, node, context = this.compiler.componentContext) {
+		index = unwrap(index);
+		const prop = this.prop(index, context);
+		let value;
+		if (ts.isNumericLiteral(index)) value = Number(index.text);
+		else if (prop?.kind === 'scalar') value = prop.value;
+		else if (prop) return undefined;
+		else try { value = this.compiler.staticValue(index, true); } catch { return undefined; }
+		if (!Number.isInteger(value) || value < 0 || value >= group.members.length)
+			this.compiler.fail(node, `State index ${String(value)} is outside ${group.name} (0..${group.members.length - 1})`);
+		return value;
+	}
+	/**
+	 * `group[index]` with an index known only at runtime. Code reads or writes it through a
+	 * bounds-checked branch over the group's states; a reactive binding depends only on the
+	 * element it read and on what the index read.
+	 */
+	dynamicMember(node, context = this.compiler.componentContext, states = this.compiler.stateSymbols) {
+		node = unwrap(node);
+		if (!ts.isElementAccessExpression(node) || node.questionDotToken) return;
+		const group = this.group(node.expression, context, states);
+		if (group?.kind !== 'array') return;
+		const index = unwrap(node.argumentExpression);
+		if (this.staticIndex(group, index, node, context) === undefined) return { group, index, node };
+	}
 	/** Resolves `group[index]` and `group.field` to the element's state id; other nodes yield undefined. */
 	member(node, context, states) {
 		if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
 			const group = this.group(node.expression, context, states);
 			if (!group) return undefined;
-			const index = unwrap(node.argumentExpression);
 			if (group.kind !== 'array') this.compiler.fail(node, 'Only array state groups support index access');
-			if (!ts.isNumericLiteral(index) || !Number.isInteger(Number(index.text)) || Number(index.text) >= group.members.length)
-				this.compiler.fail(node, `State index must be a literal integer from 0 to ${group.members.length - 1}`);
-			return group.members[Number(index.text)];
+			const position = this.staticIndex(group, node.argumentExpression, node, context);
+			// Only a component prop reaches here with a runtime index: props are fixed at build time.
+			if (position === undefined)
+				this.compiler.fail(node, `A component prop needs ${group.name}[index] with a build-time index (a constant, a scalar prop or a map index); pass the whole group and index it inside the component instead`);
+			return group.members[position];
 		}
 		if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text !== 'value') {
 			const group = this.group(node.expression, context, states);

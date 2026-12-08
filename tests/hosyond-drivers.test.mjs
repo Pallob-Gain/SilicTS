@@ -565,7 +565,7 @@ int main(void) {
 `);
 });
 
-const displayImplementation = source => source.slice(source.indexOf('void uvm_display_close('), source.indexOf('#endif /* UVM_WITH_GUI */'));
+const displayImplementation = source => source.slice(source.indexOf('static void display_send_band('), source.indexOf('#endif /* UVM_WITH_GUI */'));
 const displayStubs = common + orientation + String.raw`
 #define UVM_BOARD_BACKLIGHT_PIN 45
 #define SPI2_HOST 2
@@ -573,6 +573,9 @@ const displayStubs = common + orientation + String.raw`
 #define SPI_DMA_CH_AUTO 0
 #define MALLOC_CAP_DMA 1
 #define MALLOC_CAP_INTERNAL 2
+#define MALLOC_CAP_SPIRAM 4
+#define MALLOC_CAP_8BIT 8
+#define portMAX_DELAY 0xffffffffu
 #define LCD_RGB_ELEMENT_ORDER_RGB 0
 #define LCD_RGB_ELEMENT_ORDER_BGR 1
 #define pdTRUE 1
@@ -593,6 +596,43 @@ static size_t transfer_capacity;
 static uint32_t panel_width,panel_height;
 static int panel_bus=-1,panel_pins[6]={-1,-1,-1,-1,-1,-1};
 static bool panel_backlight;
+typedef void *QueueHandle_t;
+typedef void *TaskHandle_t;
+typedef int StaticQueue_t,StaticSemaphore_t,StaticTask_t;
+typedef unsigned StackType_t;
+typedef struct { int32_t x1,y1,x2,y2; uint32_t offset,length; } display_band;
+#define DISPLAY_BAND_SLOTS 32
+#define DISPLAY_SENDER_STACK 3072
+static uint8_t *stage_pixels;
+static size_t stage_capacity,stage_used;
+static QueueHandle_t band_queue;
+static SemaphoreHandle_t band_sent;
+static TaskHandle_t display_sender_task;
+static uint32_t bands_submitted,bands_sent;
+static int32_t sender_error;
+static unsigned owner_notifications,sender_tasks,queued_count,transfer_timeouts,draw_calls;
+static int queue_token,sent_token,task_token,draw_x1,draw_y1,draw_x2,draw_y2;
+static uint8_t drawn[6];
+static display_band queued[32];
+static void uvm_owner_notify(void) { owner_notifications++; }
+static void display_send_band(const display_band *band);
+/* The sender task does not run here; send_next plays it, one band at a time. */
+static void send_next(void) {
+    assert(queued_count);display_band band=queued[0];
+    memmove(queued,queued+1,--queued_count*sizeof(display_band));display_send_band(&band);
+}
+static void *xQueueCreateStatic(unsigned n,unsigned size,uint8_t *items,StaticQueue_t *storage) {
+    assert(n==32&&size==sizeof(display_band)&&items&&storage);return &queue_token;
+}
+static void *xSemaphoreCreateBinaryStatic(StaticSemaphore_t *storage) { assert(storage);return &sent_token; }
+static void *xTaskCreateStatic(void (*entry)(void*),const char *name,unsigned depth,void *arg,unsigned priority,StackType_t *stack,StaticTask_t *storage) {
+    assert(entry&&depth*sizeof(StackType_t)==3072&&priority==5&&!arg&&stack&&storage&&!sender_tasks);sender_tasks++;return &task_token;
+}
+static int xQueueReceive(void *queue,void *item,unsigned ticks) { assert(!"the sender task does not run in this test");return 0; }
+static int xQueueSend(void *queue,const void *item,unsigned ticks) {
+    assert(queue==band_queue&&queued_count<32);memcpy(&queued[queued_count++],item,sizeof(display_band));return pdTRUE;
+}
+static int xSemaphoreGive(void *s) { assert(s==band_sent);return pdTRUE; }
 static unsigned live_allocs,live_sems,live_bus,live_io,live_panel;
 static unsigned mirror_calls,swap_calls,invert_calls,actual_color,actual_mirrors,actual_swap,actual_invert;
 static unsigned setup_stage,fail_stage;
@@ -605,11 +645,17 @@ static void uvm_backlight_close(void) { backlight_closes++; }
 static int configure_step(void) { return ++setup_stage==fail_stage?ESP_FAIL:ESP_OK; }
 static bool valid_pin(uint32_t pin) { return pin<=48&&pin!=19&&pin!=20; }
 static void color_done(void) {}
-static void *heap_caps_malloc(size_t n,unsigned caps) { assert(n&&caps==3);live_allocs++;return malloc(n); }
+static void *heap_caps_malloc(size_t n,unsigned caps) { assert(n&&(caps==3||caps==12));live_allocs++;return malloc(n); }
 static void heap_caps_free(void *p) { assert(p&&live_allocs);live_allocs--;free(p); }
 static void *xSemaphoreCreateBinary(void) { live_sems++;return (void*)4; }
 static void vSemaphoreDelete(void *s) { assert(s&&live_sems);live_sems--; }
-static int xSemaphoreTake(void *s,unsigned ticks) { assert(s);return pdTRUE; }
+static int xSemaphoreTake(void *s,unsigned ticks) {
+    assert(s);
+    /* The owner waits for the sender: let it send the next band. */
+    if(s==band_sent) { if(queued_count)send_next();return pdTRUE; }
+    if(ticks&&transfer_timeouts) { transfer_timeouts--;return 0; }
+    return pdTRUE;
+}
 static int spi_bus_initialize(int host,const spi_bus_config_t *cfg,int dma) {
     assert(host==2&&cfg->sclk_io_num==12);int e=configure_step();if(!e)live_bus++;return e;
 }
@@ -627,7 +673,7 @@ static int uvm_new_panel_ili9341(void *io,const esp_lcd_panel_dev_config_t *cfg,
 #ifdef UVM_DISPLAY_ST7789
 static int esp_lcd_new_panel_st7789(void *io,const esp_lcd_panel_dev_config_t *cfg,void **out) { return create_panel(io,cfg,out); }
 #endif
-static int esp_lcd_panel_del(void *p) { assert(p&&live_panel);live_panel--;return ESP_OK; }
+static int esp_lcd_panel_del(void *p) { assert(p&&live_panel&&!queued_count);live_panel--;return ESP_OK; }
 static int esp_lcd_panel_reset(void *p) { assert(p);return configure_step(); }
 static int esp_lcd_panel_init(void *p) { assert(p);return configure_step(); }
 static int esp_lcd_panel_mirror(void *p,bool x,bool y) { assert(p);mirror_calls++;actual_mirrors=x|(y<<1);return configure_step(); }
@@ -635,14 +681,14 @@ static int esp_lcd_panel_swap_xy(void *p,bool swap) { assert(p);swap_calls++;act
 static int esp_lcd_panel_invert_color(void *p,bool invert) { assert(p);invert_calls++;actual_invert=invert;return configure_step(); }
 static int esp_lcd_panel_disp_on_off(void *p,bool on) { assert(p);return on?configure_step():ESP_OK; }
 static int esp_lcd_panel_draw_bitmap(void *p,int x1,int y1,int x2,int y2,const void *bytes) {
-    assert(p&&x1==0&&y1==0&&x2==3&&y2==1);
-    const uint8_t expected[6]={0xF8,0,0x07,0xE0,0,0x1F};assert(memcmp(bytes,expected,6)==0);return ESP_OK;
+    assert(p&&live_panel&&bytes);draw_calls++;draw_x1=x1;draw_y1=y1;draw_x2=x2;draw_y2=y2;memcpy(drawn,bytes,6);return ESP_OK;
 }
 `;
 test('display setup propagates calibrated orientation and releases failed panel resources', options, () => {
 	check('display-lifecycle-', 'uvm_platform.c', '#define UVM_DISPLAY_ILI9341\n' + selectedHeader('ili9341') + displayStubs, String.raw`
 static void clean(void) {
     assert(!panel&&!panel_io&&!transfer_done&&!transfer_pixels&&!transfer_capacity);
+    assert(!stage_pixels&&!stage_capacity&&!stage_used&&!sender_error&&!queued_count);
     assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel&&!panel_backlight);
     assert(panel_bus==-1);for(unsigned i=0;i<6;i++)assert(panel_pins[i]==-1);
 }
@@ -661,7 +707,33 @@ int main(void) {
     assert(mirror_calls==1&&swap_calls==1&&invert_calls==1);
     assert(uvm_display_set_brightness(42)==ESP_OK&&brightness_calls==1&&last_brightness==42);
     const uint8_t pixels[6]={0,0xF8,0xE0,0x07,0x1F,0};
+    assert(sender_tasks==1&&stage_capacity==320*240*2+32*2);
+    /* A flush queues the band and returns before anything is sent. */
     assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK);
+    assert(draw_calls==0&&queued_count==1&&uvm_display_busy()==1);
+    send_next();
+    const uint8_t expected[6]={0xF8,0,0x07,0xE0,0,0x1F};
+    assert(draw_calls==1&&draw_x1==0&&draw_y1==0&&draw_x2==3&&draw_y2==1&&memcmp(drawn,expected,6)==0);
+    assert(uvm_display_busy()==0&&owner_notifications==1);
+    /* Bands of one frame follow each other on word boundaries in the stage, which restarts once the sender caught up. */
+    assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK&&uvm_display_flush(0,1,2,1,pixels,6)==ESP_OK);
+    assert(queued[0].offset==0&&queued[1].offset==8&&stage_used==14);
+    send_next();assert(memcmp(drawn,expected,6)==0);send_next();assert(memcmp(drawn,expected,6)==0);
+    assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK&&queued[0].offset==0);
+    send_next();
+    /* Areas adding up to more than the panel wait for the sender instead of overwriting the stage. */
+    static uint8_t band[320*32*2];
+    for(unsigned i=0;i<7;i++) assert(uvm_display_flush(0,i*32,319,i*32+31,band,sizeof(band))==ESP_OK);
+    assert(queued_count==7&&stage_used==7*sizeof(band)&&draw_calls==4);
+    assert(uvm_display_flush(0,0,319,31,band,sizeof(band))==ESP_OK);
+    assert(draw_calls==11&&queued_count==1&&queued[0].offset==0&&stage_used==sizeof(band));
+    send_next();
+    /* A timed-out transfer stops the sender and fails the next flush. */
+    transfer_timeouts=1;
+    assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK&&uvm_display_flush(0,1,2,1,pixels,6)==ESP_OK);
+    send_next();send_next();
+    assert(draw_calls==13&&uvm_display_busy()==0);
+    assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_ERR_TIMEOUT&&queued_count==0);
     unsigned old_closes=backlight_closes;
     uvm_display_close();clean();assert(backlight_closes==old_closes+1);
     assert(uvm_display_set_brightness(50)==ESP_ERR_NOT_SUPPORTED&&brightness_calls==1);
@@ -673,7 +745,10 @@ int main(void) {
     mirror_calls=swap_calls=invert_calls=0;
     assert(open_display(-1,0,0,0)==ESP_OK);
     assert(actual_color==LCD_RGB_ELEMENT_ORDER_BGR&&actual_mirrors==0&&actual_swap==1);
+    /* Reopening clears the failure; closing sends queued bands before deleting the panel. */
+    assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK&&queued_count==1);
     assert(invert_calls==0);uvm_display_close();clean();
+    assert(draw_calls==14&&sender_tasks==1);
     return 0;
 }
 `, displayImplementation);
@@ -690,10 +765,10 @@ int main(void) {
     assert(open_driver(excluded)==ESP_ERR_NOT_SUPPORTED);
     assert(!live_allocs&&!live_sems&&!live_bus&&!live_io&&!live_panel&&!steps&&!resets&&!backlight_closes);
     assert(open_driver(SELECTED_DRIVER)==ESP_OK);
-    assert(live_allocs==1&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
+    assert(live_allocs==2&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
     unsigned old_steps=steps,old_setup=setup_stage,old_resets=resets,old_closes=backlight_closes;
     assert(open_driver(excluded)==ESP_ERR_NOT_SUPPORTED);
-    assert(live_allocs==1&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
+    assert(live_allocs==2&&live_sems==1&&live_bus==1&&live_io==1&&live_panel==1);
     assert(steps==old_steps&&setup_stage==old_setup&&resets==old_resets&&backlight_closes==old_closes);
     assert(panel_width==320&&panel_height==240);
     uvm_display_close();

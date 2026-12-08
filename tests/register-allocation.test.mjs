@@ -1,0 +1,194 @@
+// SilicTS register allocation regression tests. Project license not yet selected.
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
+import { execute, runtime, root } from './thread-fixtures.mjs';
+
+const output = join(root, 'out');
+const emitter = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'), 'debug',
+	process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot');
+let directory, sequence = 0;
+before(() => { mkdirSync(output, { recursive: true }); directory = mkdtempSync(join(output, 'register-allocation-')); });
+after(() => { assert.equal(dirname(resolve(directory)), output); rmSync(directory, { recursive: true, force: true }); });
+
+/** Compile with or without allocation, recording each function's register counts. */
+function compile(source, { allocate = true, ...options } = {}) {
+	const previous = { allocation: process.env.SILICTS_REGISTER_ALLOCATION, report: process.env.SILICTS_REGISTER_REPORT };
+	const error = console.error, counts = [];
+	process.env.SILICTS_REGISTER_ALLOCATION = allocate ? '1' : '0';
+	process.env.SILICTS_REGISTER_REPORT = '1';
+	console.error = line => {
+		const match = /^registers (.*): (\d+) virtual, (\d+) allocated$/.exec(line);
+		if (match) counts.push({ name: match[1], virtual: Number(match[2]), allocated: Number(match[3]) }); else error(line);
+	};
+	try {
+		const file = join(directory, `app-${sequence++}.uvm`);
+		const binary = options.entry ? compileFileArtifact(options.entry, { target: options.target }).binary
+			: compileSource(source, { fileName: join(directory, 'main.ts'), target: options.target ?? 'desktop' });
+		writeFileSync(file, binary);
+		return { file, counts };
+	} finally {
+		console.error = error;
+		for (const [key, name] of [['allocation', 'SILICTS_REGISTER_ALLOCATION'], ['report', 'SILICTS_REGISTER_REPORT']])
+			if (previous[key] === undefined) delete process.env[name]; else process.env[name] = previous[key];
+	}
+}
+
+const mixed = `
+function label(n: number): string { return 'n' + n; }
+function joinAll(a: string, b: string, c: string, d: string, e: string): string { return a + b + c + d + e; }
+function* steps(limit: number): Generator<string, string, void> {
+	let text = 'g';
+	for (let i = 0; i < limit; i++) { const part = label(i); text += part; yield text; }
+	return text + '!';
+}
+async function later(value: string): Promise<string> { await Promise.resolve(); return value + '~'; }
+// Each part stays within 256 virtual registers so it also runs unallocated.
+function catching(): void {
+	// Values live across a throw, a catch and a finally.
+	let trace = '';
+	const before = label(1);
+	try {
+		const inside = label(2);
+		trace += inside;
+		if (inside.length > 0) throw new Error(label(3));
+	} catch (error) {
+		trace += error instanceof Error ? error.message : '?';
+	} finally {
+		trace += before;
+	}
+	console.log('try', trace);
+}
+function looping(): void {
+	// Values live across loop iterations and dead temporaries inside them.
+	let words = '';
+	const keep = label(7);
+	for (let i = 0; i < 4; i++) {
+		const a = label(i), b = a + '-', c = b + keep;
+		words += c.length > 0 ? c : a;
+	}
+	console.log('loop', words, keep);
+}
+async function awaiting(): Promise<void> {
+	// Values live across awaits.
+	const held = label(8);
+	const first = await later(label(9));
+	const second = await later(first + held);
+	console.log('await', first, second, held);
+}
+function capturing(): void {
+	// Closures capture values whose registers would otherwise be reused.
+	const prefix = label(10);
+	const make = (suffix: string) => () => prefix + suffix;
+	const f = make(label(11)), g = make(label(12));
+	console.log('closure', f(), g());
+}
+function windows(): void {
+	// Generators keep registers across yields.
+	const results: string[] = [];
+	for (const step of steps(3)) results.push(step);
+	console.log('generator', results.join(','));
+	// Argument windows stay contiguous.
+	console.log('window', joinAll(label(1), label(2), label(3), label(4), label(5)), joinAll('a', label(6), 'c', label(7), 'e'));
+	const record = { name: label(20), size: 3 };
+	const copy = { ...record, name: record.name + '+' };
+	console.log('object', record.name, copy.name, copy.size);
+}
+async function main(): Promise<void> {
+	catching(); looping(); await awaiting(); capturing(); windows();
+	console.log('done');
+}
+main();
+`;
+const mixedLogs = ['try n2n3n1', 'loop n0-n7n1-n7n2-n7n3-n7 n7', 'await n9~ n9~n8~ n8', 'closure n10n11 n10n12',
+	'generator gn0,gn0n1,gn0n1n2', 'window n1n2n3n4n5 an6cn7e', 'object n20 n20+ 3', 'done'];
+
+test('allocated and virtual registers execute identically across catch, loops, await, closures and generators', async () => {
+	const allocated = compile(mixed), virtual = compile(mixed, { allocate: false });
+	for (const name of ['catching', 'looping', 'awaiting', 'capturing', 'windows']) {
+		const counts = allocated.counts.find(item => item.name === name);
+		assert.ok(counts && counts.allocated < counts.virtual, JSON.stringify(counts));
+	}
+	assert.deepEqual((await execute(runtime, [allocated.file])).logs, mixedLogs);
+	assert.deepEqual((await execute(runtime, [virtual.file])).logs, mixedLogs);
+});
+
+test('a function with more than 256 virtual registers compiles after allocation', async () => {
+	// Dynamic temporaries die at the end of each statement and share registers.
+	// Native numeric values keep their own (see compiler/registers.mjs).
+	const lines = Array.from({ length: 100 }, (_, i) => `\ttotal += label('${i}') + ':' + label('x' + total.length);`);
+	const source = `function label(n: string): string { return 'n' + n; }
+function build(): string {
+	let total = '';
+${lines.join('\n')}
+	return total;
+}
+console.log(build().length);
+console.log('done');`;
+	const allocated = compile(source);
+	const build = allocated.counts.find(item => item.name === 'build');
+	assert.ok(build.virtual > 256 && build.allocated <= 32, JSON.stringify(build));
+	let total = '';
+	for (let i = 0; i < 100; i++) total += `n${i}:nx${total.length}`;
+	const expected = total.length;
+	assert.deepEqual((await execute(runtime, [allocated.file])).logs, [String(expected), 'done']);
+	assert.throws(() => compile(source, { allocate: false }), /'build' needs \d+ registers; the limit is 256/);
+});
+
+// The AOT's scalar analyses summarize each register over a whole function, so
+// only always-dynamic values share registers. The emitted native code must not
+// change: the same native register types, runtime calls and IR size per function.
+function shape(file) {
+	const functions = new Map();
+	let current;
+	for (const line of readFileSync(file, 'utf8').split('\n')) {
+		const start = /^define [^@]*@(uvm_aot_[A-Za-z0-9_]+)\(/.exec(line);
+		if (start) { current = { lines: 0, allocas: [], calls: [] }; functions.set(start[1], current); continue; }
+		if (!current) continue;
+		if (line === '}') { current.allocas.sort(); current.calls.sort(); current = undefined; continue; }
+		current.lines++;
+		const alloca = /^\s*%(r|guard_temp_)\d+ = alloca (\S+)/.exec(line);
+		if (alloca) current.allocas.push(alloca[1] + alloca[2]);
+		for (const match of line.matchAll(/@(uvm_aot_[A-Za-z_]+)/g)) current.calls.push(match[1]);
+	}
+	return functions;
+}
+
+const numeric = `
+interface Point { x: number; y: number; }
+function scale(value: number, factor: number): number { return value * factor + 1; }
+function walk(points: Point[]): number {
+	let sum = 0;
+	for (let i = 0; i < points.length; i++) { const p = points[i]; sum += scale(p.x, 2) + p.y; }
+	return sum;
+}
+const bytes = new Uint8Array(8);
+for (let i = 0; i < bytes.length; i++) bytes[i] = i * 3;
+let total = 0;
+for (let i = 0; i < bytes.length; i++) total += bytes[i] % 5;
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+console.log(walk(points), total, label(total));
+function label(n: number): string { return 'n' + n; }
+console.log('done');
+`;
+
+test('register allocation leaves the native code shape unchanged', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
+	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }],
+		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'main.tsx'), target: 'ES3C28P' }]];
+	for (const [name, options] of cases) {
+		const shapes = [true, false].map(allocate => {
+			const { file, counts } = compile(options.source, { allocate, ...options });
+			const ir = `${file}.ll`;
+			const result = spawnSync(emitter, [file, '--emit-llvm', ir], { cwd: root, windowsHide: true, encoding: 'utf8' });
+			assert.equal(result.status, 0, result.stderr);
+			return { functions: shape(ir), registers: counts.reduce((sum, item) => sum + (allocate ? item.allocated : item.virtual), 0) };
+		});
+		assert.ok(shapes[0].registers < shapes[1].registers, `${name}: ${shapes[0].registers} allocated, ${shapes[1].registers} virtual`);
+		assert.deepEqual([...shapes[0].functions.keys()], [...shapes[1].functions.keys()], name);
+		for (const [fn, allocated] of shapes[0].functions)
+			assert.deepEqual(allocated, shapes[1].functions.get(fn), `${name} ${fn}`);
+	}
+});

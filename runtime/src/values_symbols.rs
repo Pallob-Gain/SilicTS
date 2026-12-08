@@ -41,6 +41,8 @@ fn method(value:&Value,key:&Value)->Option<Callable> {
         #[cfg(any(not(target_os="espidf"),feature="generators"))]
         (Value::Generator(_),Value::String(key)) if key=="throw"=>Callable::GeneratorMethod(2),
         (Value::Array(_)|Value::String(_)|Value::Map(_)|Value::Set(_)|Value::ByteView(_)|Value::Buffer(_),Value::Symbol(1))=>Callable::IteratorMethod(1),
+        #[cfg(feature="threading")]
+        (Value::Frozen(frozen),Value::Symbol(1)) if frozen.is_array()=>Callable::IteratorMethod(1),
         _=>return None
     };
     Some(callable)

@@ -44,6 +44,8 @@ struct State {
     decoded_done: bool,
     paused: bool,
     volume: f32,
+    /// Linear factor of the output gain in decibels; samples clip at full scale.
+    gain: f32,
     sample_rate: u32,
     channels: usize,
     encoded_bytes: u64,
@@ -80,6 +82,7 @@ impl Shared {
                 decoded_done: false,
                 paused: false,
                 volume: f32::from(volume) / 100.0,
+                gain: 1.0,
                 sample_rate: if encoded { 0 } else { rate },
                 channels: if encoded { 0 } else { 1 },
                 encoded_bytes: 0,
@@ -240,6 +243,13 @@ impl Output {
             .unwrap_or_else(|e| e.into_inner())
             .volume = f32::from(percent) / 100.0;
     }
+    pub fn gain(&self, decibels: u8) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gain = 10f32.powf(f32::from(decibels) / 20.0);
+    }
     pub fn pause(&self, paused: bool) {
         self.shared
             .state
@@ -319,7 +329,7 @@ fn render<T: cpal::Sample + cpal::FromSample<f32>>(
         written += 1;
         state.starved = false;
         let second = state.pcm.get(1).copied().unwrap_or(first);
-        let sample = (first + (second - first) * state.phase as f32) * state.volume;
+        let sample = (first + (second - first) * state.phase as f32) * state.volume * state.gain;
         frame.fill(T::from_sample(sample.clamp(-1.0, 1.0)));
         state.phase += step;
         while state.phase >= 1.0 && !state.pcm.is_empty() {

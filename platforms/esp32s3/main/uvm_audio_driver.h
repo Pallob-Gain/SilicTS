@@ -19,5 +19,13 @@ typedef struct {
     esp_err_t (*close)(uvm_audio_device **);
     /* Actual allocated TX ring bytes, not an estimate of queued playback. */
     esp_err_t (*playback_capacity)(uvm_audio_device *, size_t *);
+    /* Output gain in whole dB, 0..UVM_AUDIO_MAX_GAIN_DB, added to the volume
+     * until changed or closed. NULL when the codec has no gain above 0 dB. */
+    esp_err_t (*gain)(uvm_audio_device *, uint32_t);
+    /* Called once at firmware start, before GUI and Wi-Fi setup take internal
+     * DMA memory: keep the board's channels and DMA for later opens with the
+     * same configuration. NULL when opens need no reservation. */
+    esp_err_t (*reserve)(const uvm_audio_config *);
 } uvm_audio_driver;
+#define UVM_AUDIO_MAX_GAIN_DB 24
 const uvm_audio_driver *uvm_audio_es8311_driver(void);

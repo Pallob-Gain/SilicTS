@@ -87,6 +87,8 @@ pub(crate) struct Widget {
     pub fit: i32,
     pub image_width: i32,
     pub image_height: i32,
+    /// 0 = straight-alpha BGRA8888, 1 = RGB565, 2 = RGB565A8.
+    pub image_format: u32,
     pub text: *const c_char,
     pub pixels: *const u8,
     pub control: *const Control,
@@ -123,6 +125,7 @@ unsafe extern "C" {
         first: u64,
         commands: *const super::canvas::Command,
         count: usize,
+        draw: i32,
     ) -> i32;
     fn uvm_lvgl_canvas_sequence(ctx: *mut c_void, id: u32) -> u64;
     fn uvm_lvgl_upsert(ctx: *mut c_void, widget: *const Widget) -> i32;
@@ -137,6 +140,7 @@ unsafe extern "C" {
         id: u32,
         width: u32,
         height: u32,
+        format: u32,
         pixels: *const u8,
     ) -> i32;
     fn uvm_lvgl_pointer(ctx: *mut c_void, x: i32, y: i32, pressed: i32);
@@ -203,6 +207,14 @@ impl Display {
     }
 
     pub fn canvas_apply(&self, id: usize, batch: super::canvas::View<'_>) -> Result<(), String> {
+        self.canvas_commands(id, batch, true)
+    }
+    /// Apply a hidden canvas's state and path commands without drawing: its
+    /// pixels keep what they showed when it was hidden.
+    pub fn canvas_apply_hidden(&self, id: usize, batch: super::canvas::View<'_>) -> Result<(), String> {
+        self.canvas_commands(id, batch, false)
+    }
+    fn canvas_commands(&self, id: usize, batch: super::canvas::View<'_>, draw: bool) -> Result<(), String> {
         batch.validate()?;
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         if unsafe {
@@ -212,6 +224,7 @@ impl Display {
                 batch.first_sequence,
                 batch.commands.as_ptr(),
                 batch.commands.len(),
+                i32::from(draw),
             )
         } == 0
         {
@@ -241,12 +254,13 @@ impl Display {
         &self,
         id: usize,
         size: [u32; 2],
+        format: crate::ImageFormat,
         pixels: Option<&[u8]>,
     ) -> Result<(), String> {
         if let Some(pixels) = pixels {
             let expected = (size[0] as usize)
                 .checked_mul(size[1] as usize)
-                .and_then(|count| count.checked_mul(4));
+                .and_then(|count| count.checked_mul(format.bytes_per_pixel()));
             if size.contains(&0) || expected != Some(pixels.len()) {
                 return Err("Invalid native image dimensions or pixel length".into());
             }
@@ -258,6 +272,7 @@ impl Display {
                 id as u32,
                 size[0],
                 size[1],
+                image_format(format),
                 pixels.map_or(std::ptr::null(), |pixels| pixels.as_ptr()),
             )
         } == 0
@@ -530,5 +545,14 @@ impl Drop for Display {
         unsafe {
             uvm_lvgl_destroy(self.handle.as_ptr());
         }
+    }
+}
+
+/// The native image format code for a compiled asset format.
+pub fn image_format(format: crate::ImageFormat) -> u32 {
+    match format {
+        crate::ImageFormat::Rgba8 => 0,
+        crate::ImageFormat::Rgb565 => 1,
+        crate::ImageFormat::Rgb565A8 => 2,
     }
 }

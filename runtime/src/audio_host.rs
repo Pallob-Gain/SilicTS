@@ -16,6 +16,7 @@ struct Device {
     handle: NativeHandle,
     opened_by: OperationId,
     volume: u8,
+    gain: u8,
     encoded: bool,
     encoded_bytes: usize,
     paused: bool,
@@ -239,6 +240,7 @@ impl Service {
                 handle,
                 opened_by: request.id,
                 volume: volume as u8,
+                gain: 0,
                 encoded: encoded_open,
                 encoded_bytes: 0,
                 paused: false,
@@ -256,7 +258,10 @@ impl Service {
         if device.encoded
             && matches!(
                 request.operation,
-                "silicts.audio.read" | "silicts.audio.write" | "silicts.audio.drain"
+                "silicts.audio.read"
+                    | "silicts.audio.write"
+                    | "silicts.audio.drain"
+                    | "silicts.audio.gain"
             )
         {
             return Err(error(
@@ -369,6 +374,15 @@ impl Service {
                     return Err(error("ENOTSUP", "Audio device has no speaker"));
                 }
                 device.volume = volume;
+                Ok(OwnedValue::Null)
+            }
+            "silicts.audio.gain" => {
+                let gain = integer(args.get(1), crate::audio::MAX_OUTPUT_GAIN_DB)? as u8;
+                if config.speaker_channels == 0 {
+                    return Err(error("ENOTSUP", "Audio device has no speaker"));
+                }
+                // The sink keeps the level only for parity; it plays nothing.
+                device.gain = gain;
                 Ok(OwnedValue::Null)
             }
             "silicts.audio.close" => {

@@ -522,6 +522,7 @@ fn v6_retains_embedded_assets_and_old_widget_snapshot_shapes() {
     package.assets.items = vec![Asset {
         width: 1,
         height: 1,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![255, 0, 0, 255],
     }];
     package.assets.images = (0..12).map(|_| None).collect();

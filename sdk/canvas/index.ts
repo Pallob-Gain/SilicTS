@@ -67,12 +67,23 @@ function rgbColor(text: string): {rgb: number; alpha: number} {
 }
 
 function ruleFlag(rule: CanvasFillRule): number {
-	if (rule !== 'nonzero' && rule !== 'evenodd') throw new Error('Unsupported Canvas fill rule');
-	return rule === 'evenodd' ? 1 : 0;
+	// The default rule needs one comparison.
+	if (rule === 'nonzero') return 0;
+	if (rule === 'evenodd') return 1;
+	throw new Error('Unsupported Canvas fill rule');
 }
 // Lazy classes keep an unused import free of native Canvas dependencies.
 let construct: (() => CanvasRef) | undefined;
 function factory(): () => CanvasRef {
+	// The colour last sent to a native context and that context. On the board a
+	// captured variable costs far less to read than a context property, so a
+	// colour that changes pays almost nothing for this check. save leaves the
+	// native colours alone; restore and reset record the colours they return to.
+	// A new context sends its first colours even when they are the defaults.
+	// These live here, not at module level: every module variable takes a
+	// register in the program's startup function, which large apps fill.
+	let fillSent = '', fillOwner: unknown = undefined;
+	let strokeSent = '', strokeOwner: unknown = undefined;
 	// Check every public member while keeping the nominal identity private to this SDK.
 	class Context implements Pick<CanvasRenderingContext2D, keyof CanvasRenderingContext2D> {
 		private values = defaults();
@@ -81,10 +92,21 @@ function factory(): () => CanvasRef {
 		private emit(op: number, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, rgb = 0, flags = 0): void {
 			native.command(this.handle, op, a, b, c, d, e, f, g, h, rgb, flags);
 		}
+		// Assigning the colour this context last sent again sends nothing. A
+		// changed colour calls the native command directly: on the board the
+		// emit method call costs more than the check.
 		get fillStyle(): string { return this.values.fillStyle; }
-		set fillStyle(value: string) { const parsed = color(value); this.emit(19, parsed.alpha, 0, 0, 0, 0, 0, 0, 0, parsed.rgb); this.values.fillStyle = value; }
+		set fillStyle(value: string) {
+			if (value === fillSent && this === fillOwner) return;
+			const parsed = color(value); native.command(this.handle, 19, parsed.alpha, 0, 0, 0, 0, 0, 0, 0, parsed.rgb, 0); this.values.fillStyle = value;
+			fillSent = value; fillOwner = this;
+		}
 		get strokeStyle(): string { return this.values.strokeStyle; }
-		set strokeStyle(value: string) { const parsed = color(value); this.emit(20, parsed.alpha, 0, 0, 0, 0, 0, 0, 0, parsed.rgb); this.values.strokeStyle = value; }
+		set strokeStyle(value: string) {
+			if (value === strokeSent && this === strokeOwner) return;
+			const parsed = color(value); native.command(this.handle, 20, parsed.alpha, 0, 0, 0, 0, 0, 0, 0, parsed.rgb, 0); this.values.strokeStyle = value;
+			strokeSent = value; strokeOwner = this;
+		}
 		get globalAlpha(): number { return this.values.globalAlpha; }
 		set globalAlpha(value: number) { this.emit(21, value); this.values.globalAlpha = value; }
 		get lineWidth(): number { return this.values.lineWidth; }
@@ -131,8 +153,14 @@ function factory(): () => CanvasRef {
 		fill(rule: CanvasFillRule = 'nonzero'): void { this.emit(9, 0, 0, 0, 0, 0, 0, 0, 0, 0, ruleFlag(rule)); }
 		clip(rule: CanvasFillRule = 'nonzero'): void { this.emit(26, 0, 0, 0, 0, 0, 0, 0, 0, 0, ruleFlag(rule)); }
 		save(): void { this.emit(14); this.saved.push({ ...this.values }); }
-		restore(): void { this.emit(15); const saved = this.saved.pop(); if (saved) this.values = saved; }
-		reset(): void { this.emit(27); this.values = defaults(); this.saved = []; }
+		restore(): void {
+			this.emit(15); const saved = this.saved.pop();
+			if (saved) { this.values = saved; fillSent = saved.fillStyle; strokeSent = saved.strokeStyle; fillOwner = strokeOwner = this; }
+		}
+		reset(): void {
+			this.emit(27); this.values = defaults(); this.saved = [];
+			fillSent = strokeSent = '#000000'; fillOwner = strokeOwner = this;
+		}
 		isContextLost(): boolean { return !native.mounted(this.handle); }
 		roundRect(x: number, y: number, width: number, height: number, radius = 0): void {
 			if (!Number.isFinite(radius) || radius < 0) throw new Error('Canvas radius must be nonnegative');

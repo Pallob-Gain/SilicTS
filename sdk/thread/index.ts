@@ -1,7 +1,7 @@
 // SilicTS explicit real threads and synchronized storage. Project license not yet selected.
 import * as native from './native';
-import type { NativeThreadHandle, QueueOptions, SharedValue, ThreadOptions } from './types';
-export type { QueueOptions, SharedValue, ThreadCore, ThreadOptions, ThreadPriority } from './types';
+import type { Frozen, NativeThreadHandle, QueueOptions, SharedData, ThreadOptions, ThreadReturn } from './types';
+export type { Frozen, QueueOptions, SharedData, SharedScalar, SharedValue, ThreadCore, ThreadOptions, ThreadPriority, ThreadReturn } from './types';
 
 function timeout(value: number): number {
 	if (!Number.isFinite(value) || value % 1 !== 0 || value < -1 || value > 2147483647)
@@ -15,14 +15,16 @@ function completed(value: boolean): void {
 /** A running real thread. join() never blocks the caller's async scheduler. */
 export class ThreadResult<T> {
 	constructor(private handle: NativeThreadHandle) {}
-	async join(): Promise<T> { return await native.join(this.handle) as T; }
+	/** The returned arrays and objects arrive frozen: read-only and shared without copying. */
+	async join(): Promise<Frozen<T>> { return await native.join(this.handle) as Frozen<T>; }
 	/** Request cooperative cancellation and wake blocked native waits. */
 	requestStop(): void { native.requestStop(this.handle); }
 }
 
 export class Thread {
 	static readonly Priority = { low: 0 as const, normal: 1 as const, high: 2 as const };
-	static spawn<T extends SharedValue | void | Promise<SharedValue | void>>(callback: () => T, options: ThreadOptions = {}): ThreadResult<Awaited<T>> {
+	/** The result crosses to the joining owner, so it must be plain data (or void). */
+	static spawn<T>(callback: () => T & ThreadReturn<T>, options: ThreadOptions = {}): ThreadResult<Awaited<T>> {
 		const core = options.core === undefined || options.core === 'auto' ? -1 : options.core;
 		const priority = options.priority === undefined ? 1 : options.priority;
 		if (core !== -1 && core !== 0 && core !== 1) throw new Error('Thread core must be auto, 0 or 1');
@@ -40,24 +42,32 @@ export class Thread {
 	static shouldStop(): boolean { return native.shouldStop(); }
 }
 
-/** .value/read/write synchronize individual operations; update protects the whole change. */
-export class Shared<T extends SharedValue> {
+/**
+ * .value/read/write synchronize individual operations; update protects the whole change.
+ * T is plain data (scalars, bytes, Dates, arrays and objects of them). A write freezes one
+ * snapshot that every read shares in place, so reads are cheap and read-only: change a
+ * structure by writing a new value, or by returning one from update().
+ */
+export class Shared<T> {
 	private handle: NativeThreadHandle;
-	constructor(value: T) { this.handle = native.sharedCreate(value); }
-	get value(): T { return this.read(); }
-	set value(value: T) { this.write(value); }
-	read(): T { return native.sharedRead(this.handle) as T; }
-	write(value: T): void { native.sharedWrite(this.handle, value); }
+	constructor(value: SharedData<T>) { this.handle = native.sharedCreate(value); }
+	get value(): Frozen<T> { return this.read(); }
+	set value(value: SharedData<T>) { this.write(value); }
+	read(): Frozen<T> { return native.sharedRead(this.handle) as Frozen<T>; }
+	write(value: SharedData<T>): void { native.sharedWrite(this.handle, value); }
 	/** Synchronous callback only. Returns the newly stored value. */
-	update(callback: (value: T) => T): T {
+	update(callback: (value: Frozen<T>) => SharedData<T>): Frozen<T> {
 		completed(native.sharedLock(this.handle, -1));
 		try {
 			const value = callback(this.read());
 			this.write(value);
-			return value;
+			return value as Frozen<T>;
 		} finally { native.sharedUnlock(this.handle); }
 	}
 }
+
+/** A Promise result maps to never: the lock must not be held across an await. */
+type Synchronous<T> = T extends PromiseLike<unknown> ? never : unknown;
 
 /** Mutexes protect explicitly shared data; an ordinary variable stays thread-local. */
 export class Mutex {
@@ -66,45 +76,64 @@ export class Mutex {
 	lock(timeoutMs = -1): void { completed(native.mutexLock(this.handle, timeout(timeoutMs))); }
 	unlock(): void { native.mutexUnlock(this.handle); }
 	/** Keep the callback synchronous; the lock is released on ordinary throws/returns. */
-	withLock<T extends SharedValue | void>(callback: () => T, timeoutMs = -1): T {
+	withLock<T>(callback: () => T & Synchronous<T>, timeoutMs = -1): T {
 		this.lock(timeoutMs);
 		try { return callback(); } finally { this.unlock(); }
 	}
 }
 
-/** One retained pending notification. Repeated notifications coalesce. */
+/**
+ * One retained pending notification. Repeated notifications coalesce.
+ * wait() blocks its thread; on the main thread use `await next()`, which never blocks.
+ */
 export class Notify {
 	private handle: NativeThreadHandle;
 	constructor() { this.handle = native.notifyCreate(); }
 	notify(): void { native.notify(this.handle); }
 	wait(timeoutMs = -1): void { completed(native.notifyWait(this.handle, timeout(timeoutMs))); }
+	/** Resolves at the next notification, consuming it, while this thread keeps running. */
+	next(): Promise<void> { return native.notifyNext(this.handle); }
 }
 
-/** Latest-value mailbox. signal replaces the unread value; wait consumes it once. */
-export class Signal<T extends SharedValue> {
+/**
+ * Latest-value mailbox. signal replaces the unread value; wait or next consumes it once.
+ * wait() blocks its thread; on the main thread use `await next()`, which never blocks.
+ */
+export class Signal<T> {
 	private handle: NativeThreadHandle;
 	constructor() { this.handle = native.signalCreate(); }
-	signal(value: T): void { native.signal(this.handle, value); }
-	wait(timeoutMs = -1): T {
+	signal(value: SharedData<T>): void { native.signal(this.handle, value); }
+	/** The received value is frozen: read-only and shared without copying. */
+	wait(timeoutMs = -1): Frozen<T> {
 		const result = native.signalWait(this.handle, timeout(timeoutMs));
-		completed(result[0]); return result[1] as T;
+		completed(result[0]); return result[1] as Frozen<T>;
 	}
+	/** Resolves with the next signalled value (frozen) while this thread keeps running. */
+	next(): Promise<Frozen<T>> { return native.signalNext(this.handle) as Promise<Frozen<T>>; }
 }
 
-/** Bounded FIFO. Producers block when full; consumers block when empty. */
-export class SignalQueue<T extends SharedValue> {
+/**
+ * Bounded FIFO. push() blocks when full and pop() when empty. On the main thread
+ * use `await send()` and `await receive()`, which wait without blocking it.
+ */
+export class SignalQueue<T> {
 	private handle: NativeThreadHandle;
 	constructor(options: QueueOptions) {
 		if (!Number.isFinite(options.capacity) || options.capacity % 1 !== 0 || options.capacity < 1 || options.capacity > 256)
 			throw new Error('SignalQueue capacity must be an integer in 1..256');
 		this.handle = native.queueCreate(options.capacity);
 	}
-	static create<T extends SharedValue>(options: QueueOptions): SignalQueue<T> { return new SignalQueue<T>(options); }
-	push(value: T, timeoutMs = -1): void { completed(native.queuePush(this.handle, value, timeout(timeoutMs))); }
-	pop(timeoutMs = -1): T {
+	static create<T>(options: QueueOptions): SignalQueue<T> { return new SignalQueue<T>(options); }
+	push(value: SharedData<T>, timeoutMs = -1): void { completed(native.queuePush(this.handle, value, timeout(timeoutMs))); }
+	/** The received value is frozen: read-only and shared without copying. */
+	pop(timeoutMs = -1): Frozen<T> {
 		const result = native.queuePop(this.handle, timeout(timeoutMs));
-		completed(result[0]); return result[1] as T;
+		completed(result[0]); return result[1] as Frozen<T>;
 	}
+	/** Resolves once the value is queued, waiting for room; rejects if the queue is closed. */
+	send(value: SharedData<T>): Promise<void> { return native.queueSend(this.handle, value); }
+	/** Resolves with the next message (frozen); rejects once the queue is closed and empty. */
+	receive(): Promise<Frozen<T>> { return native.queueReceive(this.handle) as Promise<Frozen<T>>; }
 	/** Wake waiters; remaining queued messages can still be drained. */
 	close(): void { native.queueClose(this.handle); }
 }

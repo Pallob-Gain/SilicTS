@@ -406,6 +406,7 @@ fn audio_simulator_rejects_operations_for_missing_endpoints() {
     );
     for (operation, arguments) in [
         ("silicts.audio.volume", vec![token(&microphone), number(25)]),
+        ("silicts.audio.gain", vec![token(&microphone), number(6)]),
         (
             "silicts.audio.drain",
             vec![token(&microphone), number(1000)],
@@ -458,6 +459,22 @@ fn audio_simulator_rejects_operations_for_missing_endpoints() {
         ),
         Outcome::Resolved(OwnedValue::Null)
     );
+    assert_eq!(
+        outcome(
+            &mut service,
+            &mut state,
+            "silicts.audio.gain",
+            vec![token(&speaker), number(24)]
+        ),
+        Outcome::Resolved(OwnedValue::Null)
+    );
+    for gain in [25.0, 1.5, -1.0] {
+        assert!(
+            matches!(outcome(&mut service, &mut state, "silicts.audio.gain",
+            vec![token(&speaker), OwnedValue::Number(gain)]),
+            Outcome::Rejected(message) if message.starts_with("EINVAL:"))
+        );
+    }
     assert_eq!(
         outcome(
             &mut service,

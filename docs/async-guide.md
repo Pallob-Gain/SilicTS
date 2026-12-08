@@ -48,6 +48,19 @@ const interval = setInterval(() => {
 
 Closures share captured bindings, so the callback above sees and updates the same `ticks` variable. Creating a closure is not equivalent to taking a snapshot of each captured scalar.
 
+`requestAnimationFrame(callback)` runs `callback` once, at the next display frame, with the frame's time in monotonic milliseconds. Use it instead of `setTimeout` for animation: the host starts a frame only after the previous one reached the screen, at most 60 times a second, so an animation never queues frames faster than the display shows them. All callbacks requested before a frame run in that frame, in request order, each followed by its Promise jobs. A callback that requests another frame continues in the next one. `cancelAnimationFrame(id)` cancels a request; frames share the timer limit and identities with `setTimeout`.
+
+```ts
+function step(time: number): void {
+	angle = (time / 1000) % (2 * Math.PI); // Move by elapsed time, not by frame count.
+	draw();
+	if (running) requestAnimationFrame(step);
+}
+requestAnimationFrame(step);
+```
+
+The firmware and the GTK simulator start frames. The headless runtime starts one for each `frame` console command and does not wait for frames, so a program that only animates exits there. Animation frames require [UVM35](spec/package-v35.md).
+
 Reset, Stop, disposal, and panic release scheduled timers, suspended functions, and queued jobs. A previous application mount cannot resume after reset. The simulator keeps GTK responsive on its main thread and runs application segments on its execution worker. Firmware polls scheduled work between hardware/USB service passes. Headless hosts emit additional snapshots when scheduled work produces output or state changes. The CLI streams those snapshots and waits while timers or ready jobs remain; Ctrl+C ends the run. An unresolved Promise without a timer or other event source does not keep a headless process alive.
 
 ## Exceptions and cleanup

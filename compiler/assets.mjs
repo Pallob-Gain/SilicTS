@@ -102,27 +102,48 @@ export function decodePng(data) {
 	return { width: header.width, height: header.height, data: decoded.data };
 }
 
+/**
+ * Convert straight-alpha RGBA8 to the RGB565 panels every firmware display uses,
+ * in LVGL's own layout: little-endian RGB565, then (only when some pixel is not
+ * opaque) one alpha byte per pixel. Channels keep their top 5/6/5 bits, as LVGL
+ * does when it draws RGBA8 onto RGB565, so opaque pixels look identical.
+ */
+export function panelPixels(rgba) {
+	const pixels = rgba.length / 4;
+	let opaque = true;
+	for (let i = 3; i < rgba.length; i += 4) if (rgba[i] !== 255) { opaque = false; break; }
+	const data = Buffer.alloc(pixels * (opaque ? 2 : 3));
+	for (let i = 0; i < pixels; i++) {
+		const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+		data.writeUInt16LE(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3), i * 2);
+		if (!opaque) data[pixels * 2 + i] = rgba[i * 4 + 3];
+	}
+	return { format: opaque ? 'rgb565' : 'rgb565a8', data };
+}
+
 export class ImageAssets {
 	assets = [];
 	paths = new Map();
 	contents = new Map();
 	bytes = 0;
-	constructor(mode = 'embedded') { this.mode = assetMode(mode); }
+	/** panel: emit the RGB565 panel format (firmware targets) instead of RGBA8. */
+	constructor(mode = 'embedded', panel = false) { this.mode = assetMode(mode); this.panel = panel; }
 	add(file) {
 		const canonical = fs.realpathSync(file);
 		if (this.paths.has(canonical)) return this.paths.get(canonical);
-		const decoded = decodePng(readBounded(canonical));
+		const decoded = { format: 'rgba8', ...decodePng(readBounded(canonical)) };
 		const hash = `${decoded.width}x${decoded.height}:` + createHash('sha256').update(decoded.data).digest('hex');
 		let index = this.contents.get(hash);
 		if (index === undefined) {
 			if (this.assets.length >= 128) throw new Error('At most 128 distinct image assets are supported');
+			if (this.panel) Object.assign(decoded, panelPixels(decoded.data));
 			const limit = this.mode === 'external' ? MAX_EXTERNAL_IMAGE_BYTES : MAX_IMAGE_BYTES;
 			if (this.bytes + decoded.data.length > limit) throw new Error(`Decoded image assets exceed ${limit / 1048576} MiB`);
 			if (this.mode === 'external') {
 				const dimensions = Buffer.alloc(4);
 				dimensions.writeUInt16LE(decoded.width); dimensions.writeUInt16LE(decoded.height, 2);
 				const digest = createHash('sha256').update(dimensions).update(decoded.data).digest('hex');
-				decoded.path = `assets/${digest}.rgba8`;
+				decoded.path = `assets/${digest}.${decoded.format}`;
 				decoded.crc32 = crc32(decoded.data);
 			}
 			index = this.assets.length;

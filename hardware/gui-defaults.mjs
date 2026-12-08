@@ -20,7 +20,11 @@ export function resolveGuiDefaults(board, buses, display, touch, lookup = resolv
 			const defaults = board.defaultDisplay;
 			if (!defaults?.bus || lookup('display', defaults.driver).id !== lookup('display', display.driver).id)
 				throw new Error(`Display ${display.driver} requires an explicit connection for ${board.id}`);
-			display.connection = { ...defaults.connection, bus: defaultBus(buses, defaults.bus, 'display') };
+			// The board's wiring sets the clock; the panel driver's limit caps it.
+			const limit = lookup('display', display.driver).maxFrequencyHz;
+			const frequencyHz = defaults.connection?.frequencyHz;
+			display.connection = { ...defaults.connection, bus: defaultBus(buses, defaults.bus, 'display'),
+				...(Number.isInteger(frequencyHz) && Number.isInteger(limit) && limit > 0 && frequencyHz > limit ? { frequencyHz: limit } : {}) };
 		}
 	}
 	if (touch != null) {

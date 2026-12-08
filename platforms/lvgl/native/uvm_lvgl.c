@@ -321,11 +321,11 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         slot->image_fit=v->fit;
         slot->image_target_width=v->width;
         slot->image_target_height=v->height;
-        return uvm_lvgl_set_image(ctx,v->id,(uint32_t)v->image_width,(uint32_t)v->image_height,v->pixels);
+        return uvm_lvgl_set_image(ctx,v->id,(uint32_t)v->image_width,(uint32_t)v->image_height,v->image_format,v->pixels);
     }
     return 1;
 }
-int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,const uint8_t *pixels) {
+int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,uint32_t format,const uint8_t *pixels) {
     if(!ctx || id>=ctx->count) return 0;
     lv_display_set_default(ctx->display);
     widget_slot *slot=&ctx->widgets[id];
@@ -337,15 +337,19 @@ int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,
         }
         return 1;
     }
-    if(!width || !height || width>1024 || height>1024) return 0;
-    int changed=slot->image.data!=pixels || slot->image.header.w!=width || slot->image.header.h!=height;
+    if(!width || !height || width>1024 || height>1024 || format>2) return 0;
+    /* Panel-format assets draw as compiled; RGB565A8 keeps its alpha plane
+     * after the RGB565 plane, at half that plane's stride. */
+    static const lv_color_format_t formats[3]={LV_COLOR_FORMAT_ARGB8888,LV_COLOR_FORMAT_RGB565,LV_COLOR_FORMAT_RGB565A8};
+    static const uint8_t stride_bytes[3]={4,2,2}, pixel_bytes[3]={4,2,3};
+    int changed=slot->image.data!=pixels || slot->image.header.w!=width || slot->image.header.h!=height || slot->image.header.cf!=formats[format];
     if(!changed && !slot->image_geometry_dirty) return 1;
     if(changed) {
         slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
-        slot->image.header.cf=LV_COLOR_FORMAT_ARGB8888;
+        slot->image.header.cf=formats[format];
         slot->image.header.w=width; slot->image.header.h=height;
-        slot->image.header.stride=width*4;
-        slot->image.data_size=width*height*4;
+        slot->image.header.stride=width*stride_bytes[format];
+        slot->image.data_size=width*height*pixel_bytes[format];
         slot->image.data=pixels;
         lv_image_set_src(slot->child,&slot->image);
         lv_image_set_antialias(slot->child,0);
@@ -416,15 +420,15 @@ void uvm_lvgl_present(uvm_lvgl *ctx) {
     lv_display_refr_timer(lv_display_get_refr_timer(ctx->display));
 }
 
-int uvm_lvgl_canvas_apply(uvm_lvgl *ctx,uint32_t id,uint64_t first,const uvm_canvas_command *commands,size_t count) {
+int uvm_lvgl_canvas_apply(uvm_lvgl *ctx,uint32_t id,uint64_t first,const uvm_canvas_command *commands,size_t count,int draw) {
 #if UVM_LVGL_USE_CANVAS2D
     if(!ctx||id>=ctx->count||!ctx->widgets[id].canvas||(!commands&&count))return 0;
     canvas2d *c=ctx->widgets[id].canvas;uint64_t before=c->sequence;
-    if(!c2_apply(c,first,commands,count))return 0;
-    if(c->sequence!=before)lv_obj_invalidate(ctx->widgets[id].obj);
+    if(!c2_apply(c,first,commands,count,draw))return 0;
+    if(draw&&c->sequence!=before)lv_obj_invalidate(ctx->widgets[id].obj);
     return 1;
 #else
-    (void)ctx;(void)id;(void)first;(void)commands;(void)count;return 0;
+    (void)ctx;(void)id;(void)first;(void)commands;(void)count;(void)draw;return 0;
 #endif
 }
 uint64_t uvm_lvgl_canvas_sequence(uvm_lvgl *ctx,uint32_t id) {

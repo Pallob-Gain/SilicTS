@@ -1,5 +1,5 @@
 // uVM prototype. Project license has not yet been selected.
-//! Validated immutable image descriptors and bounded on-demand RGBA reads.
+//! Validated immutable image descriptors and bounded on-demand pixel reads.
 
 use super::{crc32, json_string, PackageRead, Reader, Result, Widget};
 use std::cell::RefCell;
@@ -35,6 +35,38 @@ pub trait ExternalAssetSource {
     }
 }
 
+/// Compiled image pixel layout. RGBA8 is straight-alpha bytes (UVM5+). UVM36
+/// adds the panel's own RGB565 (little-endian) and RGB565A8 (the RGB565 plane
+/// followed by one alpha byte per pixel), so firmware draws without converting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Rgb565,
+    Rgb565A8,
+}
+
+impl PixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8 => 4,
+            Self::Rgb565 => 2,
+            Self::Rgb565A8 => 3,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "rgba8",
+            Self::Rgb565 => "rgb565",
+            Self::Rgb565A8 => "rgb565a8",
+        }
+    }
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Rgba8, Self::Rgb565, Self::Rgb565A8]
+            .into_iter()
+            .find(|format| format.name() == name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetStorage {
     Embedded,
@@ -46,6 +78,7 @@ pub struct AssetDescriptor {
     pub id: usize,
     pub width: usize,
     pub height: usize,
+    pub format: PixelFormat,
     pub byte_length: usize,
     pub storage: AssetStorage,
 }
@@ -54,6 +87,7 @@ pub struct AssetDescriptor {
 pub(super) struct Asset {
     pub width: usize,
     pub height: usize,
+    pub format: PixelFormat,
     // Only the backwards-compatible from_bytes loader retains embedded data.
     pub data: Vec<u8>,
 }
@@ -96,13 +130,24 @@ impl fmt::Debug for Assets {
     }
 }
 
-pub fn valid_external_path(path: &str) -> bool {
-    path.len() == 77
-        && path.starts_with("assets/")
-        && path.ends_with(".rgba8")
-        && path.as_bytes()[7..71]
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+/// The pixel format a generated `assets/<64 lowercase hex>.<format>` image path
+/// names (`rgba8`, `rgb565` or `rgb565a8`), or `None` for any other path.
+fn external_path_format(path: &str) -> Option<PixelFormat> {
+    let name = path.strip_prefix("assets/")?;
+    let (digest, extension) = name.split_at_checked(64)?;
+    if !digest
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    PixelFormat::from_name(extension.strip_prefix('.')?)
+}
+
+impl Asset {
+    fn byte_length(&self) -> usize {
+        self.width * self.height * self.format.bytes_per_pixel()
+    }
 }
 
 impl Assets {
@@ -113,8 +158,16 @@ impl Assets {
         let mut external_total = 0;
         let mut total = 0;
         for _ in 0..reader.count(MAX_ASSETS, "assets")? {
+            // Bit 0 selects external storage; UVM36 adds pixel formats above it.
             let kind = reader.u8()?;
-            if kind > 1 || (kind == 1 && version < 8) {
+            let format = match kind >> 1 {
+                0 => PixelFormat::Rgba8,
+                1 if version >= 36 => PixelFormat::Rgb565,
+                2 if version >= 36 => PixelFormat::Rgb565A8,
+                _ => return Err("unsupported asset kind".into()),
+            };
+            let external = kind & 1 == 1;
+            if external && version < 8 {
                 return Err("unsupported asset kind".into());
             }
             let width = reader.u16()?;
@@ -125,27 +178,34 @@ impl Assets {
             }
             let expected = width
                 .checked_mul(height)
-                .and_then(|pixels| pixels.checked_mul(4))
+                .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
                 .ok_or("asset dimensions overflow")?;
             if length != expected {
-                return Err("RGBA8 asset byte length must equal width * height * 4".into());
+                return Err(match format {
+                    PixelFormat::Rgba8 => "RGBA8 asset byte length must equal width * height * 4",
+                    PixelFormat::Rgb565 => "RGB565 asset byte length must equal width * height * 2",
+                    PixelFormat::Rgb565A8 => {
+                        "RGB565A8 asset byte length must equal width * height * 3"
+                    }
+                }
+                .into());
             }
             if length > MAX_EXTERNAL_ASSET_BYTES - total {
                 return Err("total asset pixels exceed 64 MiB".into());
             }
             total += length;
-            let (data, location) = if kind == 1 {
+            let (data, location) = if external {
                 if length > MAX_EXTERNAL_ASSET_BYTES - external_total {
                     return Err("external assets exceed 64 MiB".into());
                 }
                 external_total += length;
                 let path_length = reader.u32()?;
-                if path_length != 77 {
+                if path_length != 71 + 1 + format.name().len() {
                     return Err("invalid external asset path".into());
                 }
                 let path = String::from_utf8(reader.bytes(path_length)?)
                     .map_err(|_| "invalid external asset path")?;
-                if !valid_external_path(&path) {
+                if external_path_format(&path) != Some(format) {
                     return Err("invalid external asset path".into());
                 }
                 let checksum = reader.u32()? as u32;
@@ -166,6 +226,7 @@ impl Assets {
             items.push(Asset {
                 width,
                 height,
+                format,
                 data,
             });
             locations.push(location);
@@ -207,7 +268,8 @@ impl Assets {
                 id,
                 width: asset.width,
                 height: asset.height,
-                byte_length: asset.width * asset.height * 4,
+                format: asset.format,
+                byte_length: asset.byte_length(),
                 storage: match self.locations.get(id).and_then(Option::as_ref) {
                     Some(Location::External { path, checksum }) => AssetStorage::External {
                         path: path.clone(),
@@ -221,7 +283,7 @@ impl Assets {
 
     pub fn load(&self, id: usize) -> Result<Vec<u8>> {
         let asset = self.items.get(id).ok_or("invalid asset ID")?;
-        let length = asset.width * asset.height * 4;
+        let length = asset.byte_length();
         match self.locations.get(id).and_then(Option::as_ref) {
             Some(Location::Embedded { offset, checksum }) => {
                 let source = self
@@ -274,10 +336,11 @@ impl Assets {
         let asset = &self.items[id];
         let _ = write!(
             output,
-            "{{\"id\":{id},\"kind\":\"rgba8\",\"width\":{},\"height\":{},\"byteLength\":{}",
+            "{{\"id\":{id},\"kind\":\"{}\",\"width\":{},\"height\":{},\"byteLength\":{}",
+            asset.format.name(),
             asset.width,
             asset.height,
-            asset.width * asset.height * 4
+            asset.byte_length()
         );
         if let Some(Location::External { path, checksum }) =
             self.locations.get(id).and_then(Option::as_ref)
@@ -305,12 +368,7 @@ impl Assets {
             return Err("invalid asset ID".into());
         }
         if id.is_none()
-            && self
-                .items
-                .iter()
-                .map(|asset| asset.width * asset.height * 4)
-                .sum::<usize>()
-                > MAX_ASSET_BYTES
+            && self.items.iter().map(Asset::byte_length).sum::<usize>() > MAX_ASSET_BYTES
         {
             return Err("bulk assets exceed 4 MiB; request one asset ID at a time".into());
         }

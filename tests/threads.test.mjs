@@ -39,6 +39,56 @@ test('a worker owns timers and Promise ordering and join never blocks the main o
 	assert.deepEqual(result.logs, ['worker 3 main timer true', 'done']);
 });
 
+test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, objects and interfaces', async () => {
+	const result = await run(`
+		interface Track { title: string; seconds: number; tags: string[]; added?: Date }
+		const playlist=new Shared<Track[]>([{title:'One',seconds:61,tags:['a']}]);
+		const latest=new Signal<{index:number;track:Track}>();
+		const queue=SignalQueue.create<[number,string][]>({capacity:2});
+		const echo=SignalQueue.create<Track[]>({capacity:1});
+		function work(){
+			const tracks=playlist.update(list=>[...list,{title:'Two',seconds:2,tags:[],added:new Date(86400000)}]);
+			latest.signal({index:1,track:tracks[1]});
+			queue.push([[1,'x'],[2,'y']]);
+			echo.push(playlist.value);
+			return {count:tracks.length,first:tracks[0].tags[0]};
+		}
+		function report(summary:{count:number;first:string}){
+			const list=playlist.value;
+			const signalled=latest.wait(1000);const pairs=queue.pop(1000);
+			console.log(summary.count,summary.first,list[0].title,list[1].added!.getTime(),
+				signalled.index,signalled.track.title,pairs[1][1],pairs.length);
+			let seconds=0;for(const track of list){seconds+=track.seconds;}
+			const renamed=list.map(track=>({...track,title:track.title+'!'}));renamed[0].tags=['b'];
+			console.log('reads',seconds,Object.keys(list[1]).join(),'title' in list[0],Array.isArray(list),
+				list.indexOf(list[1]),list[0].tags.includes('a'),list.slice(1)[0].title,renamed[0].title,renamed[0].tags[0],list[0].tags[0]);
+			console.log('json',JSON.stringify(pairs),String(list[0].tags),list.length);
+			console.log('shared',playlist.value===list,echo.pop(1000)===list,list[0]===list[0]);
+			const local=[...list];local.push({title:'Three',seconds:3,tags:[]});
+			playlist.write(local);console.log('written',playlist.value.length,list.length,playlist.value[1]===list[1]);
+		}
+		report(await Thread.spawn(work).join());
+		console.log('done');`);
+	assert.deepEqual(result.logs, [
+		'2 a One 86400000 1 Two y 2',
+		'reads 63 title,seconds,tags,added true true 1 true Two One! b a',
+		'json [[1,"x"],[2,"y"]] a 2',
+		'shared true true true',
+		'written 3 2 true',
+		'done',
+	]);
+});
+
+test('received thread data rejects writes forced past its read-only types', async () => {
+	const result = await run(`
+		const playlist=new Shared<{title:string}[]>([{title:'One'}]);
+		const track=playlist.value[0] as {title:string};
+		try{track.title='Changed';}catch(error){console.log('must not catch');}
+		console.log('must not run');`, {fault:true});
+	assert.match(result.snapshots.at(-1).failure.message, /read-only/);
+	assert.ok(!result.logs.includes('must not catch'));
+});
+
 test('Shared value, read, write and atomic update preserve cross-thread increments', async () => {
 	const result = await run(`
 		const total=new Shared<number>(0);total.value=1;total.write(total.read()+1);
@@ -88,6 +138,34 @@ test('Notify coalesces permits and Signal keeps the latest unread value', async 
 		const worker=Thread.spawn(()=>{Thread.sleep(5);signal.signal(3);notify.notify();});
 		notify.wait(1000);console.log('worker signal',signal.wait(0));await worker.join();console.log('done');`);
 	assert.deepEqual(result.logs, ['notification consumed', 'latest 2', 'signal consumed', 'worker signal 3', 'done']);
+});
+
+test('Promise waits notify, signal, send and receive on the main thread without blocking it', async () => {
+	const result = await run(`
+		const queue=SignalQueue.create<{n:number}>({capacity:1});
+		const replies=SignalQueue.create<number>({capacity:4});
+		const notify=new Notify();const signal=new Signal<string>();
+		let ticks=0;const interval=setInterval(()=>{ticks++;},1);
+		const worker=Thread.spawn(()=>{
+			Thread.sleep(20);notify.notify();Thread.sleep(5);signal.signal('ready');
+			let sum=0;for(let i=0;i<3;i++){sum+=queue.pop(1000).n;}
+			for(let i=1;i<=3;i++){replies.push(i*10);}
+			replies.close();return sum;
+		});
+		await notify.next();console.log('notified while main ran',ticks>0);
+		console.log('signal',await signal.next());
+		// Capacity 1: later sends wait for the worker without blocking this thread.
+		await queue.send({n:1});await queue.send({n:2});await queue.send({n:3});
+		const first=replies.receive();const second=replies.receive();
+		console.log('ordered',await first,await second,await replies.receive());
+		try{await replies.receive();}catch(error){console.log('receive',String(error));}
+		try{await replies.send(1);}catch(error){console.log('send',String(error));}
+		console.log('sum',await worker.join());clearInterval(interval);
+		// Values that are already available settle at once.
+		notify.notify();await notify.next();signal.signal('again');console.log('immediate',await signal.next());
+		console.log('done');`);
+	assert.deepEqual(result.logs, ['notified while main ran true', 'signal ready', 'ordered 10 20 30',
+		'receive Error: SignalQueue is closed', 'send Error: SignalQueue is closed', 'sum 6', 'immediate again', 'done']);
 });
 
 test('uncaught worker exception rejects join after async finally', async () => {

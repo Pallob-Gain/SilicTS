@@ -84,6 +84,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | Document | Contents |
 | --- | --- |
 | [AOT native ABI v8](spec/aot-abi-v8.md) | Packed scalar records, bounded native call chains and generator continuations |
+| [UVM35 animation frames](spec/package-v35.md) | `requestAnimationFrame` timer mode, frame scheduling and host frame pacing |
+| [UVM36 panel-format images](spec/package-v36.md) | `UVMa` magic, compile-time RGB565/RGB565A8 image assets for board targets |
 | [UVM34 native libraries](spec/package-v34.md) | Packed records/callbacks, custom iterators, generators and RegExp string APIs |
 | [AOT native ABI v7](spec/aot-abi-v7.md) | Guarded scalar field and packed-read results, native continuation after failed guards, exact boundaries and strict budgets |
 | [AOT native ABI v6](spec/aot-abi-v6.md) | Historical compact-record field-call contract retained by v7 |

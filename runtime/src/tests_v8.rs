@@ -86,6 +86,7 @@ fn streamed_embedded_pixels_are_not_retained_and_reads_detect_changed_source() {
     fixture.assets.items[0] = Asset {
         width: 1024,
         height: 1024,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![42; MAX_ASSET_BYTES],
     };
     let bytes = Rc::new(RefCell::new(encode(&fixture)));
@@ -172,6 +173,10 @@ fn unsafe_external_paths_unsupported_versions_and_malformed_tables_are_rejected(
         format!("assets/{}.rgba8", "a".repeat(63)),
         format!("assets/{}.rgba8", "a".repeat(65)),
         format!("assets/{}.rgba8", "\0".repeat(64)),
+        // The extension must name the asset's own pixel format.
+        format!("assets/{}.rgb565", "a".repeat(64)),
+        format!("assets/{}.rgb565a8", "a".repeat(64)),
+        format!("assets/{}.rgb888", "a".repeat(64)),
     ] {
         let mut package = external();
         if let Some(Location::External { path, .. }) = &mut package.assets.locations[0] {
@@ -208,6 +213,7 @@ fn external_and_mixed_manifests_enforce_total_and_embedded_limits_without_pixels
         package.assets.items.push(Asset {
             width: 1024,
             height: 1024,
+            format: super::assets::PixelFormat::Rgba8,
             data: Vec::new(),
         });
         package.assets.locations.push(Some(Location::External {
@@ -228,6 +234,7 @@ fn external_and_mixed_manifests_enforce_total_and_embedded_limits_without_pixels
     package.assets.items.push(Asset {
         width: 1,
         height: 1,
+        format: super::assets::PixelFormat::Rgba8,
         data: vec![0; 4],
     });
     package.assets.locations.push(None);
@@ -240,6 +247,7 @@ fn external_and_mixed_manifests_enforce_total_and_embedded_limits_without_pixels
         package.assets.items.push(Asset {
             width: 1024,
             height: 513,
+            format: super::assets::PixelFormat::Rgba8,
             data: vec![0; 1024 * 513 * 4],
         });
         package.assets.locations.push(None);
