@@ -10,6 +10,7 @@
 #include "uvm_network_http.h"
 #include "uvm_network_request.h"
 #include "uvm_network_memory.h"
+#include "uvm_network_socket.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -572,7 +573,6 @@ static esp_err_t http_handler(httpd_req_t *req) {
     unlock();return ESP_OK;
 }
 static esp_err_t http_socket_open(httpd_handle_t server,int fd) {
-    (void)server;
     /* IDF sends headers and chunk framing in several small writes. Let those
      * bytes leave immediately instead of waiting for Nagle/delayed ACKs. */
     int enabled=1;
@@ -586,6 +586,7 @@ static esp_err_t http_socket_open(httpd_handle_t server,int fd) {
         errno=saved;
     }
     /* TCP_NODELAY failure alone must not reject a working connection. */
+    uvm_http_send_install(server,fd);
 #ifdef UVM_WITH_WEBSOCKET
     return uvm_ws_observer_install(server,fd);
 #else

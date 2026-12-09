@@ -55,23 +55,109 @@ static void warning(const char *tag,const char *format,int error) {
 #define ESP_LOGW(tag,format,error) warning(tag,format,error)
 #define close(...) (closed++,-1)
 #define shutdown(...) (shutdowns++,-1)
+static unsigned installs;
+static void uvm_http_send_install(httpd_handle_t server,int fd){(void)server;assert(fd==42);installs++;}
 ` + callback + String.raw`
 int main(void) {
     assert(http_socket_open(NULL,42)==ESP_OK);
-    assert(options==1 && warnings==0 && closed==0 && shutdowns==0);
+    assert(options==1 && warnings==0 && closed==0 && shutdowns==0 && installs==1);
     option_failure=true;
     assert(http_socket_open(NULL,42)==ESP_OK);
     assert(options==2 && warnings==1 && errno==EACCES && closed==0 && shutdowns==0);
+    assert(installs==2); /* The quiet send is installed even without TCP_NODELAY. */
     assert(http_socket_open(NULL,42)==ESP_OK);
     assert(options==3 && warnings==1 && errno==EACCES); /* At most one warning per boot. */
     option_failure=false;
     assert(http_socket_open(NULL,42)==ESP_OK);
-    assert(options==4 && warnings==1 && closed==0 && shutdowns==0);
+    assert(options==4 && warnings==1 && closed==0 && shutdowns==0 && installs==4);
     return 0;
 }
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'socket.exe' : 'socket');
 		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', join(directory, 'socket.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+		assert.equal(build.error, undefined);
+		assert.equal(build.status, 0, build.stdout + build.stderr);
+		const result = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
+		assert.equal(result.error, undefined);
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+	} finally {
+		assert.equal(dirname(directory), output);
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test('ESP HTTP sends log peer resets at debug level, keep IDF result codes and leave TLS sends alone', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 30000,
+}, () => {
+	assert.ok(!missing, missing);
+	const output = join(root, 'out');
+	mkdirSync(output, { recursive: true });
+	const directory = mkdtempSync(join(output, 'network-send-test-'));
+	try {
+		const header = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_socket.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+		writeFileSync(join(directory, 'send.c'), String.raw`
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <errno.h>
+#include <string.h>
+typedef void *httpd_handle_t;
+typedef int esp_err_t;
+typedef int (*httpd_send_func_t)(httpd_handle_t,int,const char*,size_t,int);
+struct sock_db {httpd_send_func_t send_fn;};
+#define HTTPD_SOCK_ERR_FAIL -1
+#define HTTPD_SOCK_ERR_INVALID -2
+#define HTTPD_SOCK_ERR_TIMEOUT -3
+static unsigned sends, warnings, debugs;
+static int result, failure, logged;
+static int socket_send(int fd,const char *buffer,size_t length,int flags) {
+    assert(fd==7 && buffer && length==4 && flags==0);
+    sends++;
+    if(result<0)errno=failure;
+    return result;
+}
+static void log_line(unsigned *count,const char *tag,const char *format,int error) {
+    assert(!strcmp(tag,"silicts-http") && strstr(format,"errno"));
+    (*count)++;logged=error;
+    errno=EIO; /* Console writes must not change the socket classification. */
+}
+#define send socket_send
+#define ESP_LOGW(tag,format,error) log_line(&warnings,tag,format,error)
+#define ESP_LOGD(tag,format,error) log_line(&debugs,tag,format,error)
+static int httpd_default_send(httpd_handle_t server,int fd,const char *buffer,size_t length,int flags){(void)server;(void)fd;(void)buffer;(void)length;(void)flags;return 0;}
+static int tls_send(httpd_handle_t server,int fd,const char *buffer,size_t length,int flags){(void)server;(void)fd;(void)buffer;(void)length;(void)flags;return 0;}
+static struct sock_db session, *current;
+static struct sock_db *httpd_sess_get(httpd_handle_t server,int fd){(void)server;assert(fd==7);return current;}
+static esp_err_t httpd_sess_set_send_override(httpd_handle_t server,int fd,httpd_send_func_t fn){(void)server;assert(fd==7 && current);current->send_fn=fn;return 0;}
+` + header + String.raw`
+static void expect(int error,int status,unsigned warned,unsigned debugged) {
+    result=-1;failure=error;
+    assert(uvm_http_plain_send(NULL,7,"data",4,0)==status);
+    assert(errno==error && warnings==warned && debugs==debugged && logged==error);
+}
+int main(void) {
+    result=4;assert(uvm_http_plain_send(NULL,7,"data",4,0)==4);
+    assert(sends==1 && warnings==0 && debugs==0);
+    assert(uvm_http_plain_send(NULL,7,NULL,4,0)==HTTPD_SOCK_ERR_INVALID);assert(sends==1);
+    /* A browser that cancelled a request or left the page: debug only. */
+    expect(ECONNRESET,HTTPD_SOCK_ERR_FAIL,0,1);
+    expect(EPIPE,HTTPD_SOCK_ERR_FAIL,0,2);
+    /* Everything else keeps IDF's warning and result code. */
+    expect(EAGAIN,HTTPD_SOCK_ERR_TIMEOUT,1,2);
+    expect(EINTR,HTTPD_SOCK_ERR_TIMEOUT,2,2);
+    expect(EBADF,HTTPD_SOCK_ERR_INVALID,3,2);
+    expect(ENOTCONN,HTTPD_SOCK_ERR_FAIL,4,2);
+    expect(ETIMEDOUT,HTTPD_SOCK_ERR_FAIL,5,2);
+    /* Only the plaintext default is replaced; HTTPS keeps its encrypting send. */
+    current=&session;session.send_fn=httpd_default_send;uvm_http_send_install(NULL,7);assert(session.send_fn==uvm_http_plain_send);
+    session.send_fn=tls_send;uvm_http_send_install(NULL,7);assert(session.send_fn==tls_send);
+    current=NULL;uvm_http_send_install(NULL,7);
+    return 0;
+}
+`);
+		const executable = join(directory, process.platform === 'win32' ? 'send.exe' : 'send');
+		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', join(directory, 'send.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined);
 		assert.equal(build.status, 0, build.stdout + build.stderr);
 		const result = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });

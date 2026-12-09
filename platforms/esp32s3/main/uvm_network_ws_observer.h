@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_http_server.h"
 #include "esp_httpd_priv.h"
+#include "uvm_network_socket.h"
 
 typedef struct {
     httpd_recv_func_t receive;
@@ -32,13 +33,16 @@ static int uvm_ws_plain_receive(httpd_handle_t server,int fd,char *buffer,size_t
     if(saved==EAGAIN || saved==EWOULDBLOCK || saved==EINTR)return HTTPD_SOCK_ERR_TIMEOUT;
     /* Completing an intentionally shut-down async request returns it to IDF,
      * which may receive once more before closing the session. lwIP reports
-     * ENOTCONN for that expected local shutdown; actual peer resets still log. */
+     * ENOTCONN for that expected local shutdown. */
     bool expected_close=false;
     if(saved==ENOTCONN) {
         const uvm_ws_request_line *line=httpd_sess_get_ctx(server,fd);
         expected_close=line && atomic_load_explicit(&line->local_shutdown,memory_order_acquire);
     }
-    if(!expected_close)ESP_LOGW("silicts-ws","socket receive failed (errno %d)",saved);
+    /* A peer reset is an ordinary disconnect (a cancelled request, a closed
+     * tab), so it logs at debug level; other failures still warn. */
+    if(uvm_socket_peer_gone(saved))ESP_LOGD("silicts-ws","peer closed the connection (errno %d)",saved);
+    else if(!expected_close)ESP_LOGW("silicts-ws","socket receive failed (errno %d)",saved);
     /* Console writes can change errno. Classify the original socket error. */
     errno=saved;
     switch(saved) {

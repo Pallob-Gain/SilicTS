@@ -10,6 +10,13 @@ const json=join(root,'.cache/esp/esp-idf/components/json/cJSON');
 const mbed=join(root,'.cache/esp/esp-idf/components/mbedtls/mbedtls');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 const options={timeout:30000,skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false};
+// The observer header with includes removed, after the socket header's peer-reset check it uses.
+function observerSource() {
+	const socket=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_socket.h'),'utf8');
+	const peerGone=socket.match(/static inline bool uvm_socket_peer_gone\([\s\S]*?\r?\n\}/)?.[0];
+	assert.ok(peerGone,'uvm_socket_peer_gone must stay a standalone check');
+	return peerGone+'\n'+readFileSync(join(root,'platforms/esp32s3/main/uvm_network_ws_observer.h'),'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm,'');
+}
 function run(source,extra=[],setup=()=>{}) {
 	assert.ok(clang,missing);mkdirSync(output,{recursive:true});const directory=mkdtempSync(join(output,'websocket-native-'));
 	try{setup(directory);const input=join(directory,'test.c'),exe=join(directory,process.platform==='win32'?'test.exe':'test');writeFileSync(input,source);
@@ -54,7 +61,7 @@ int main(void) {
 `);
 });
 test('ESP WebSocket observer preserves TLS delegation and handles fragmented/pipelined request versions',options,()=>{
-	const header=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_ws_observer.h'),'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm,'');
+	const header=observerSource();
 	run(String.raw`
 #include <assert.h>
 #include <stdbool.h>
@@ -74,6 +81,7 @@ typedef struct {void *aux;} httpd_req_t;
 #define HTTPD_SOCK_ERR_TIMEOUT -3
 #define MSG_PEEK 2
 #define ESP_LOGW(...) assert(!"custom transport unexpectedly used plain socket logging")
+#define ESP_LOGD(...) assert(!"custom transport unexpectedly used plain socket logging")
 static int recv(int fd,char *buffer,size_t capacity,int flags){(void)fd;(void)buffer;(void)capacity;(void)flags;assert(!"custom transport bypassed");return -1;}
 static int httpd_default_recv(httpd_handle_t server,int fd,char *buffer,size_t capacity,int flags){(void)server;return recv(fd,buffer,capacity,flags);}
 #define ESP_OK 0
@@ -102,7 +110,7 @@ assert(calls==6);httpd_sess_set_ctx(&session,7,NULL,NULL);return 0;}
 `);
 });
 test('ESP WebSocket idle receives stay quiet while genuine faults and TLS callbacks remain intact',options,()=>{
-	const header=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_ws_observer.h'),'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm,'');
+	const header=observerSource();
 	run(String.raw`
 #include <assert.h>
 #include <errno.h>
@@ -125,7 +133,7 @@ typedef struct {void *aux;} httpd_req_t;
 #define ESP_FAIL -1
 #define ESP_ERR_NO_MEM -2
 static sock_db session;
-static unsigned reads,warnings,custom_reads;
+static unsigned reads,warnings,debugs,custom_reads;
 static int received,receive_error,last_flags,logged_error,custom_result;
 static char *expected_buffer;static size_t expected_capacity;
 static int recv(int fd,char *buffer,size_t capacity,int flags) {
@@ -140,6 +148,11 @@ static void log_warning(const char *tag,const char *format,int error) {
     errno=EIO; /* Disconnected console writes must not change socket classification. */
 }
 #define ESP_LOGW(tag,format,error) log_warning(tag,format,error)
+static void log_debug(const char *tag,const char *format,int error) {
+    assert(!strcmp(tag,"silicts-ws"));assert(strstr(format,"errno"));debugs++;logged_error=error;
+    errno=EIO;
+}
+#define ESP_LOGD(tag,format,error) log_debug(tag,format,error)
 static int httpd_default_recv(httpd_handle_t server,int fd,char *buffer,size_t capacity,int flags){(void)server;(void)fd;(void)buffer;(void)capacity;(void)flags;assert(!"default callback must not retry recv or log expected waits");return -1;}
 static int tls_receive(httpd_handle_t server,int fd,char *buffer,size_t capacity,int flags){assert(server==&session&&fd==7&&buffer==expected_buffer&&capacity==expected_capacity&&flags==MSG_PEEK);custom_reads++;return custom_result;}
 static sock_db *httpd_sess_get(httpd_handle_t server,int fd){assert(server==&session&&fd==7);return &session;}
@@ -163,29 +176,34 @@ int main(void) {
         assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_INVALID);
         assert(reads==301+i && warnings==1+i && logged_error==receive_error && errno==receive_error);
     }
+    // A peer reset (a cancelled request or a closed tab) is an ordinary
+    // disconnect: same failure status, logged at debug level only.
     receive_error=ECONNRESET;
     assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_FAIL);
-    assert(reads==305 && warnings==5 && logged_error==ECONNRESET && errno==ECONNRESET);
-    received=0;assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==0);assert(reads==306 && warnings==5);
+    assert(reads==305 && warnings==4 && debugs==1 && logged_error==ECONNRESET && errno==ECONNRESET);
+    received=0;assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==0);assert(reads==306 && warnings==4 && debugs==1);
     received=4;assert(session.recv_fn(&session,7,buffer,sizeof(buffer),MSG_PEEK)==4);
     assert(last_flags==MSG_PEEK && !memcmp(buffer,"data",4));
     assert(((uvm_ws_request_line *)session.ctx)->length==0); /* A peek must not consume request observation. */
     assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==4);
-    assert(last_flags==0 && reads==308 && warnings==5 && ((uvm_ws_request_line *)session.ctx)->length==4);
-    assert(session.recv_fn(&session,7,NULL,sizeof(buffer),0)==HTTPD_SOCK_ERR_INVALID);assert(reads==308 && warnings==5);
+    assert(last_flags==0 && reads==308 && warnings==4 && ((uvm_ws_request_line *)session.ctx)->length==4);
+    assert(session.recv_fn(&session,7,NULL,sizeof(buffer),0)==HTTPD_SOCK_ERR_INVALID);assert(reads==308 && warnings==4);
     // An unrequested disconnection still warns. Only our explicit shutdown
     // explains ENOTCONN; the marker must survive HTTP async completion/rearm.
     received=-1;receive_error=ENOTCONN;
     assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_FAIL);
-    assert(reads==309&&warnings==6&&logged_error==ENOTCONN&&errno==ENOTCONN);
+    assert(reads==309&&warnings==5&&logged_error==ENOTCONN&&errno==ENOTCONN);
     struct httpd_req_aux aux={&session};httpd_req_t request={&aux};
     uvm_ws_observer_shutdown(&request);uvm_ws_observer_arm(&request);
     assert(atomic_load(&((uvm_ws_request_line *)session.ctx)->local_shutdown));
     assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_FAIL);
-    assert(reads==310&&warnings==6&&errno==ENOTCONN);
+    assert(reads==310&&warnings==5&&errno==ENOTCONN);
     receive_error=ECONNRESET;
     assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_FAIL);
-    assert(reads==311&&warnings==7&&logged_error==ECONNRESET&&errno==ECONNRESET);
+    assert(reads==311&&warnings==5&&debugs==2&&logged_error==ECONNRESET&&errno==ECONNRESET);
+    receive_error=EPIPE;
+    assert(session.recv_fn(&session,7,buffer,sizeof(buffer),0)==HTTPD_SOCK_ERR_FAIL);
+    assert(reads==312&&warnings==5&&debugs==3&&logged_error==EPIPE&&errno==EPIPE);
     httpd_sess_set_ctx(&session,7,NULL,NULL);
     session.recv_fn=tls_receive;assert(uvm_ws_observer_install(&session,7)==ESP_OK);
     assert(!atomic_load(&((uvm_ws_request_line *)session.ctx)->local_shutdown));
@@ -193,7 +211,7 @@ int main(void) {
     const int tls_results[]={-0x6900,-0x6880,-0x004c,0,4};
     for(unsigned i=0;i<sizeof(tls_results)/sizeof(tls_results[0]);i++) {
         custom_result=tls_results[i];assert(session.recv_fn(&session,7,buffer,sizeof(buffer),MSG_PEEK)==custom_result);
-        assert(custom_reads==i+1 && reads==311 && warnings==7);
+        assert(custom_reads==i+1 && reads==312 && warnings==5 && debugs==3);
     }
     httpd_sess_set_ctx(&session,7,NULL,NULL);return 0;
 }

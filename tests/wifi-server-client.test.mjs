@@ -131,7 +131,8 @@ test('lost command acknowledgements are not replayed; reconnect uses HTTP until 
 	const socket = page.sockets[1];
 	socket.open();
 	socket.message({ type: 'status', ...status, requests: 12 });
-	assert.equal(page.calls[0].options.signal.aborted, true, 'A fresh push supersedes the older HTTP read');
+	// Aborting a response in flight makes the browser reset the device's connection.
+	assert.equal(page.calls[0].options.signal.aborted, false, 'A fresh push supersedes the older HTTP read without aborting it');
 	page.calls[0].respond({ ...status, led: false, requests: 1 }); await settle();
 	oldSocket.message({ type: 'status', ...status, led: false, requests: 2 });
 	oldSocket.message({ type: 'ack', id: 1, ...status, led: false });
@@ -324,6 +325,8 @@ test('hidden pages stop polling and stale responses cannot overwrite a restored 
 	assert.equal(page.get('requests-value').textContent, '4');
 	page.runTimer(5000);
 	page.document.hidden = true; page.document.emit('visibilitychange');
-	page.calls[2].respond(status); await settle();
+	assert.equal(page.calls[2].options.signal.aborted, false, 'Hiding the page lets the read finish instead of resetting the connection');
+	page.calls[2].respond({ ...status, requests: 99 }); await settle();
+	assert.equal(page.get('requests-value').textContent, '4', 'A read that finishes while hidden is ignored');
 	assert.equal(page.timers.size, 0, 'in-flight completion does not restart hidden polling');
 });

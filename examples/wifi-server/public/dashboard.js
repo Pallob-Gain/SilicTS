@@ -77,13 +77,17 @@
 		render();
 		schedule();
 	}
-	function cancelOperation() {
+	// Stop tracking the active request. Aborting a response that is still
+	// arriving makes the browser reset its connection, so only a departing
+	// page aborts; otherwise the late reply is read and ignored, and the
+	// connection stays open for the next request.
+	function cancelOperation(abort) {
 		const operation = active;
 		active = null;
 		state.pending = false;
 		if (operation) {
 			clearTimeout(operation.timeout);
-			operation.controller?.abort();
+			if (abort) operation.controller?.abort();
 		}
 	}
 	function closeChannel() {
@@ -134,7 +138,7 @@
 			const operation = active;
 			if (next.type === 'ack' && (!operation?.write || operation.socket !== socket || operation.id !== next.id)) return;
 			// A pushed snapshot supersedes an older HTTP read; HTTP mutations still need their own response.
-			if (operation && !operation.write && operation.controller) cancelOperation();
+			if (operation && !operation.write && operation.controller) cancelOperation(false);
 			live = true;
 			clearPoll();
 			watchChannel(socket);
@@ -196,7 +200,7 @@
 		} catch { finish(operation, true); }
 	}
 
-	function suspend() { clearPoll(); cancelOperation(); closeChannel(); render(); }
+	function suspend(leaving) { clearPoll(); cancelOperation(leaving); closeChannel(); render(); }
 	function resume() {
 		if (stopped || document.hidden) return;
 		connectChannel();
@@ -205,8 +209,8 @@
 	}
 	form.addEventListener('submit', event => { event.preventDefault(); request(true); });
 	refresh.addEventListener('click', event => { event.preventDefault(); request(false); });
-	document.addEventListener('visibilitychange', () => { if (document.hidden) suspend(); else resume(); });
-	window.addEventListener('pagehide', () => { stopped = true; suspend(); });
+	document.addEventListener('visibilitychange', () => { if (document.hidden) suspend(false); else resume(); });
+	window.addEventListener('pagehide', () => { stopped = true; suspend(true); });
 	window.addEventListener('pageshow', event => { if (event.persisted) { stopped = false; resume(); } });
 	render();
 	connectChannel();
