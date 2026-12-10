@@ -4,23 +4,9 @@
 static unsigned transport_connections(void) {
     return count_kind(TCP_SOCKET)+count_kind(TLS_SOCKET)+count_kind(UDP_SOCKET)+count_kind(RESOURCE_HTTP_REQUEST)+count_kind(WS_SOCKET);
 }
-#if defined(UVM_WITH_TLS) || defined(UVM_WITH_UDP)
-static void transport_info(job_t *j,resource_t *r,bool peer) {
-    struct sockaddr_in address;socklen_t length=sizeof(address);char ip[INET_ADDRSTRLEN];
-    cJSON *info=cJSON_CreateObject();
-    if(getsockname(r->fd,(struct sockaddr *)&address,&length)==0) {
-        inet_ntop(AF_INET,&address.sin_addr,ip,sizeof(ip));cJSON_AddStringToObject(info,"address",ip);cJSON_AddNumberToObject(info,"port",ntohs(address.sin_port));
-    }
-    length=sizeof(address);
-    if(peer && getpeername(r->fd,(struct sockaddr *)&address,&length)==0) {
-        inet_ntop(AF_INET,&address.sin_addr,ip,sizeof(ip));cJSON_AddStringToObject(info,"remoteAddress",ip);cJSON_AddNumberToObject(info,"remotePort",ntohs(address.sin_port));
-    }
-    json_result(j,info);
-}
-#endif
 #ifdef UVM_WITH_UDP
-static void udp_operation(job_t *j,const char *op) {
-    if(!strcmp(op,"bind")) {
+static void udp_operation(job_t *j,int op) {
+    if(op==UVM_NET_UDP_BIND) {
         const char *host=text_arg(j,0);double port=number_arg(j,1);struct sockaddr_in address={.sin_family=AF_INET};
         if(!host||inet_pton(AF_INET,host,&address.sin_addr)!=1||!integer(port,0,65535)){fail(j,"UDP bind requires an IPv4 address and port 0..65535");return;}
         if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
@@ -31,9 +17,9 @@ static void udp_operation(job_t *j,const char *op) {
         r->fd=fd;handle_result(j,r);return;
     }
     resource_t *r=handle(j,UDP_SOCKET);if(!r)return;
-    if(!strcmp(op,"close")){release(r);void_result(j);return;}
-    if(!strcmp(op,"info")){transport_info(j,r,false);return;}
-    bool receiving=!strcmp(op,"receive"),sending=!strcmp(op,"send");
+    if(op==UVM_NET_UDP_CLOSE){release(r);void_result(j);return;}
+    if(op==UVM_NET_UDP_INFO){socket_info(j,r,false);return;}
+    bool receiving=op==UVM_NET_UDP_RECEIVE,sending=op==UVM_NET_UDP_SEND;
     if(!receiving&&!sending){fail(j,"Unknown UDP operation");return;}
     if(j->phase==0){deadline(j,receiving?2:4,0);if(j->phase==-1)return;j->phase=1;}
     if(receiving) {
@@ -55,39 +41,33 @@ static void udp_operation(job_t *j,const char *op) {
     }
     if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){fail_errno(j,"UDP I/O");return;}
     if(expired(j))fail(j,"UDP operation timed out");
+    else wait_socket(j,r->fd,sending);
 }
 #endif
 
 #ifdef UVM_WITH_TLS
-/* cJSON strings do not retain decoded lengths. Reject active JSON NUL escapes
- * before parsing so a peer name or key cannot be truncated during validation.
- * Escaped backslashes remain ordinary text ("\\\\u0000" is not a NUL). */
-static bool tls_json_has_nul(const char *raw) {
-    for(const char *cursor=raw;*cursor;cursor++) {
-        if(*cursor!='\\')continue;
-        if(!*++cursor)break;
-        if(*cursor=='u'&&!strncmp(cursor+1,"0000",4))return true;
-    }
-    return false;
-}
-static cJSON *tls_configuration(job_t *j,bool server) {
-    const char *raw=text_arg(j,2);
-    if(!raw||strlen(raw)>12288){fail(j,"TLS configuration exceeds 12288 bytes");return NULL;}
-    if(tls_json_has_nul(raw)){fail(j,"TLS configuration cannot contain NUL characters");return NULL;}
-    cJSON *config=cJSON_Parse(raw);if(!cJSON_IsObject(config)){cJSON_Delete(config);fail(j,"Invalid TLS configuration");return NULL;}
-    const cJSON *field;
-    cJSON_ArrayForEach(field,config) {
-        bool known=server?(!strcmp(field->string,"certificate")||!strcmp(field->string,"privateKey")):(!strcmp(field->string,"ca")||!strcmp(field->string,"serverName"));
-        if(!known||!cJSON_IsString(field)||strlen(field->valuestring)>8192){cJSON_Delete(config);fail(j,"Invalid TLS configuration field");return NULL;}
-    }
-    const cJSON *certificate=cJSON_GetObjectItemCaseSensitive(config,server?"certificate":"ca");
-    const cJSON *key=server?cJSON_GetObjectItemCaseSensitive(config,"privateKey"):NULL;
-    if(!cJSON_IsString(certificate)||!*certificate->valuestring||(server&&(!cJSON_IsString(key)||!*key->valuestring))){cJSON_Delete(config);fail(j,"TLS requires certificate trust or server identity");return NULL;}
+/* Typed arguments 2 and 3 are certificate/privateKey for servers and
+ * ca/serverName for clients. The resource owns one "first\0second\0" copy
+ * because ESP-TLS keeps the pointers. Submission already rejected NULs. */
+static char *tls_configuration(job_t *j,bool server) {
+    const char *first=text_arg(j,2),*second=text_arg(j,3);
+    if(!first||!second){fail(j,"Invalid TLS configuration");return NULL;}
+    size_t a=strlen(first),b=strlen(second);
+    if(a>8192||b>8192||a+b>12288){fail(j,"TLS configuration exceeds 12288 bytes");return NULL;}
+    if(!a||(server&&!b)){fail(j,"TLS requires certificate trust or server identity");return NULL;}
+    char *config=malloc(a+b+2);
+    if(!config){fail(j,"TLS configuration allocation failed");return NULL;}
+    memcpy(config,first,a+1);memcpy(config+a+1,second,b+1);
     return config;
 }
+static const char *tls_second(const char *config) { return config+strlen(config)+1; }
+static char *tls_config_copy(const char *config) {
+    size_t size=strlen(config)+1;size+=strlen(config+size)+1;
+    char *copy=malloc(size);if(copy)memcpy(copy,config,size);
+    return copy;
+}
 static void tls_server_config(resource_t *r) {
-    const char *certificate=cJSON_GetObjectItemCaseSensitive(r->tls_config,"certificate")->valuestring;
-    const char *key=cJSON_GetObjectItemCaseSensitive(r->tls_config,"privateKey")->valuestring;
+    const char *certificate=r->tls_config,*key=tls_second(r->tls_config);
     r->tls_server=(esp_tls_cfg_server_t){.servercert_buf=(const unsigned char *)certificate,.servercert_bytes=strlen(certificate)+1,
         .serverkey_buf=(const unsigned char *)key,.serverkey_bytes=strlen(key)+1,.tls_handshake_timeout_ms=5000};
 }
@@ -101,78 +81,100 @@ esp_err_t tls_http_start(job_t *j,resource_t *r,httpd_config_t *http) {
     r->secure=true;return httpd_ssl_start(&r->server,&cfg);
 }
 static bool tls_pending(int status) { return status==ESP_TLS_ERR_SSL_WANT_READ||status==ESP_TLS_ERR_SSL_WANT_WRITE; }
-static void tls_operation(job_t *j,const char *op) {
-    if(!strcmp(op,"setTime")) {
+/* mbedTLS reports which direction a pending operation needs. */
+static void tls_wait(job_t *j,resource_t *r,int status) { wait_socket(j,r->fd,status==ESP_TLS_ERR_SSL_WANT_WRITE); }
+static void tls_operation(job_t *j,int op) {
+    if(op==UVM_NET_TLS_SET_TIME) {
         double milliseconds=number_arg(j,0);
         if(!isfinite(milliseconds)||milliseconds<1577836800000.0||milliseconds>4102444800000.0||floor(milliseconds)!=milliseconds){fail(j,"TLS time must be Unix milliseconds in 2020..2100");return;}
         struct timeval time={.tv_sec=(time_t)(milliseconds/1000),.tv_usec=((long long)milliseconds%1000)*1000};
         if(settimeofday(&time,NULL))fail_errno(j,"TLS clock update");else void_result(j);return;
     }
-    if(!strcmp(op,"httpListen")){listen_http(j);return;}
-    if(!strcmp(op,"listen")) {
-        cJSON *config=tls_configuration(j,true);if(!config)return;
+    if(op==UVM_NET_TLS_HTTP_LISTEN){listen_http(j);return;}
+    if(op==UVM_NET_TLS_LISTEN) {
+        char *config=tls_configuration(j,true);if(!config)return;
         tcp_listen(j);resource_t *r=j->created?by_id(j->created):NULL;
-        if(!r){cJSON_Delete(config);return;}
+        if(!r){free(config);return;}
         free(j->output);j->output=NULL;j->output_len=0;j->phase=0;r->kind=TLS_LISTENER;r->tls_config=config;r->secure=true;tls_server_config(r);handle_result(j,r);return;
     }
-    if(!strcmp(op,"connect")) {
+    if(op==UVM_NET_TLS_CONNECT) {
         if(j->phase==0) {
             const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
             if(!network_hostname(host,literal)||!integer(port,1,65535)){fail(j,"TLS connect requires an IPv4 address or ASCII hostname and port 1..65535");return;}
             if(time(NULL)<1577836800){fail(j,"TLS requires a valid clock; call tls.setTime with trusted Unix time before connecting");return;}
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
-            deadline(j,3,5000);if(j->phase==-1)return;if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
+            deadline(j,4,5000);if(j->phase==-1)return;if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
             j->phase=2;
         }
         if(j->phase==2) {
             if(lookup_ipv4(j,text_arg(j,0))!=1)return;
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
-            cJSON *config=tls_configuration(j,false);if(!config)return;
+            char *config=tls_configuration(j,false);if(!config)return;
             /* ESP-TLS receives a literal socket address; keep the original name
              * separately for both certificate verification and TLS SNI. The
              * resource owns this copy after the connect job is disposed. */
-            const cJSON *name=cJSON_GetObjectItemCaseSensitive(config,"serverName");
-            if(!name)name=cJSON_AddStringToObject(config,"serverName",text_arg(j,0));
-            char literal[16];
-            if(!name||!network_hostname(name->valuestring,literal)){cJSON_Delete(config);fail(j,"Invalid TLS serverName");return;}
-            resource_t *r=allocate(TLS_SOCKET);if(!r){cJSON_Delete(config);fail(j,"Network resource capacity reached");return;}
+            if(!*tls_second(config)) {
+                const char *host=text_arg(j,0);size_t ca=strlen(config),length=strlen(host);
+                char *named=realloc(config,ca+length+2);
+                if(!named){free(config);fail(j,"TLS configuration allocation failed");return;}
+                config=named;memcpy(config+ca+1,host,length+1);
+            }
+            const char *name=tls_second(config);char literal[16];
+            if(!network_hostname(name,literal)){free(config);fail(j,"Invalid TLS serverName");return;}
+            resource_t *r=allocate(TLS_SOCKET);if(!r){free(config);fail(j,"Network resource capacity reached");return;}
             r->tls_config=config;r->secure=true;r->tls=esp_tls_init();
             if(!r->tls){release(r);fail(j,"TLS session allocation failed");return;}
-            const cJSON *ca=cJSON_GetObjectItemCaseSensitive(config,"ca");
-            r->tls_client=(esp_tls_cfg_t){.cacert_buf=(const unsigned char *)ca->valuestring,.cacert_bytes=strlen(ca->valuestring)+1,
-                .common_name=name->valuestring,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
+            r->tls_client=(esp_tls_cfg_t){.cacert_buf=(const unsigned char *)config,.cacert_bytes=strlen(config)+1,
+                .common_name=name,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
             j->created=r->id;j->phase=1;
         }
         resource_t *r=by_id(j->created);if(!r){fail(j,"TLS connection closed");return;}
         if(expired(j)){release(r);j->created=0;fail(j,"TLS connect timed out");return;}
+        esp_tls_conn_state_t state=ESP_TLS_INIT;esp_tls_get_conn_state(r->tls,&state);
+        /* The first call opens the socket and waits in ESP-TLS's own select()
+         * for the TCP connection, which it cannot resume after a timeout. Let
+         * it wait until the deadline outside the resources lock, counted as
+         * blocked so the pool can grow. Only this job touches the unpublished
+         * resource; reset waits for running workers. */
+        bool connecting=state==ESP_TLS_INIT;
+        if(connecting) {
+            int64_t left=j->deadline-now_ms();r->tls_client.timeout_ms=(int)(left<1?1:left);
+            portENTER_CRITICAL(&job_mux);workers_blocked++;portEXIT_CRITICAL(&job_mux);unlock();
+        }
         const char *host=j->resolved_host;int status=esp_tls_conn_new_async(host,strlen(host),(int)number_arg(j,1),&r->tls_client,r->tls);
+        if(connecting){portENTER_CRITICAL(&job_mux);workers_blocked--;portEXIT_CRITICAL(&job_mux);lock();}
         esp_tls_get_conn_sockfd(r->tls,&r->fd);
         if(status==1&&!expired(j)){handle_result(j,r);return;}
-        if(status<0||expired(j)){release(r);j->created=0;fail(j,"TLS handshake or certificate verification failed or timed out");}return;
+        if(status<0||expired(j)){release(r);j->created=0;fail(j,"TLS handshake or certificate verification failed or timed out");return;}
+        esp_tls_get_conn_state(r->tls,&state);
+        if(state!=ESP_TLS_HANDSHAKE){release(r);j->created=0;fail(j,"TLS connect timed out");return;}
+        /* ESP-TLS hides whether the handshake waits to read or to write.
+         * Reading is the usual case; a 10 ms cap covers a full send buffer. */
+        wait_socket(j,r->fd,false);j->wake_at=now_ms()+10;return;
     }
     resource_t *r;
-    if(!strcmp(op,"accept")&&j->created)r=by_id(j->created);
-    else r=handle(j,!strcmp(op,"accept")?TLS_LISTENER:!strcmp(op,"info")||!strcmp(op,"close")?0:TLS_SOCKET);
+    if(op==UVM_NET_TLS_ACCEPT&&j->created)r=by_id(j->created);
+    else r=handle(j,op==UVM_NET_TLS_ACCEPT?TLS_LISTENER:op==UVM_NET_TLS_INFO||op==UVM_NET_TLS_CLOSE?0:TLS_SOCKET);
     if(!r){if(j->phase!=-1)fail(j,"TLS connection closed");return;}
     if(r->kind!=TLS_LISTENER&&r->kind!=TLS_SOCKET){fail(j,"Expected TLS handle");return;}
-    if(!strcmp(op,"close")){
+    if(op==UVM_NET_TLS_CLOSE){
         if(r->kind==TLS_SOCKET && r->tls && !r->tls_writer) {
             r->tls_closing=true;
             if(j->phase==0){j->deadline=now_ms()+5000;j->phase=1;}
             int status=mbedtls_ssl_close_notify(esp_tls_get_ssl_context(r->tls));
-            if(tls_pending(status)&&!expired(j))return;
+            if(tls_pending(status)&&!expired(j)){tls_wait(j,r,status);return;}
         }
         release(r);void_result(j);return;
     }
-    if(!strcmp(op,"info")){transport_info(j,r,r->kind==TLS_SOCKET);return;}
-    if(j->phase==0){deadline(j,!strcmp(op,"accept")?1:2,0);if(j->phase==-1)return;j->phase=1;}
-    if(!strcmp(op,"accept")) {
+    if(op==UVM_NET_TLS_INFO){socket_info(j,r,r->kind==TLS_SOCKET);return;}
+    if(j->phase==0){deadline(j,op==UVM_NET_TLS_ACCEPT?1:2,0);if(j->phase==-1)return;j->phase=1;}
+    if(op==UVM_NET_TLS_ACCEPT) {
         if(!j->created) {
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
-            int fd=accept(r->fd,NULL,NULL);if(fd<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)fail_errno(j,"TLS accept");else if(expired(j))fail(j,"TLS accept timed out");return;}
+            int fd=accept(r->fd,NULL,NULL);if(fd<0){if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)fail_errno(j,"TLS accept");else if(expired(j))fail(j,"TLS accept timed out");else wait_socket(j,r->fd,false);return;}
             if(fcntl(fd,F_SETFL,O_NONBLOCK)<0){close(fd);fail_errno(j,"TLS accept setup");return;}
             resource_t *child=allocate(TLS_SOCKET);if(!child){close(fd);fail(j,"Network resource capacity reached");return;}
-            child->fd=fd;child->parent=r->id;child->secure=true;child->tls_server_side=true;child->tls_config=cJSON_Duplicate(r->tls_config,true);child->tls=esp_tls_init();
+            child->fd=fd;child->parent=r->id;child->secure=true;child->tls_server_side=true;child->tls_config=tls_config_copy(r->tls_config);child->tls=esp_tls_init();
             if(!child->tls_config||!child->tls){release(child);fail(j,"TLS accept allocation failed");return;}
             tls_server_config(child);
             esp_err_t status=esp_tls_server_session_init(&child->tls_server,fd,child->tls);
@@ -181,9 +183,10 @@ static void tls_operation(job_t *j,const char *op) {
         }
         int status=esp_tls_server_session_continue_async(r->tls);
         if(status==0){r->parent=0;handle_result(j,r);return;}
-        if(!tls_pending(status)||expired(j)){release(r);j->created=0;fail(j,"TLS server handshake failed or timed out");}return;
+        if(!tls_pending(status)||expired(j)){release(r);j->created=0;fail(j,"TLS server handshake failed or timed out");return;}
+        tls_wait(j,r,status);return;
     }
-    bool reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
+    bool reading=op==UVM_NET_TLS_READ,writing=op==UVM_NET_TLS_WRITE;
     if(!reading&&!writing){fail(j,"Unknown TLS operation");return;}
     if(r->tls_closing){fail(j,"TLS socket is closing");return;}
     if(writing&&!j->input_len){j->number=0;result(j,RESULT_NUMBER,NULL,0);return;}
@@ -206,34 +209,35 @@ static void tls_operation(job_t *j,const char *op) {
     free(bytes);
     if(!tls_pending(count)){release(r);fail(j,"TLS I/O failed");}
     else if(expired(j)){if(writing)release(r);fail(j,"TLS I/O timed out");}
+    else tls_wait(j,r,count);
 }
 #endif
 
 #ifdef UVM_WITH_WEBSOCKET
 #include "uvm_network_ws_io.h"
-static void ws_operation(job_t *j,const char *op) {
-    bool upgrade=!strcmp(op,"upgrade"),reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
+static void ws_operation(job_t *j,int op) {
+    bool upgrade=op==UVM_NET_WS_UPGRADE,reading=op==UVM_NET_WS_READ,writing=op==UVM_NET_WS_WRITE;
     resource_t *r=handle(j,upgrade?RESOURCE_HTTP_REQUEST:WS_SOCKET);if(!r)return;
-    if(!strcmp(op,"close")){if(r->owner.busy){uvm_http_interrupt(&r->owner,interrupt_request);return;}release(r);void_result(j);return;}
+    if(op==UVM_NET_WS_CLOSE){if(r->owner.busy){uvm_http_interrupt(&r->owner,interrupt_request);return;}release(r);void_result(j);return;}
     if(upgrade) {
         if(r->owner.busy)return;
         if(r->response_started||r->body_left){fail(j,"WebSocket upgrade requires an unused body-free request");return;}
-        const cJSON *metadata=r->metadata;const cJSON *headers=cJSON_GetObjectItemCaseSensitive(metadata,"headers"),*method=cJSON_GetObjectItemCaseSensitive(metadata,"method");
-        char wire[512];int count=uvm_ws_handshake(cJSON_IsString(method)?method->valuestring:"",r->http11,headers,r->body_left,text_arg(j,1),wire,sizeof(wire));
+        char wire[512];int count=uvm_ws_handshake(http_method_str(r->method),r->http11,r->request_headers,r->request_headers_count,r->body_left,text_arg(j,1),wire,sizeof(wire));
         if(count<0){fail(j,"Invalid WebSocket upgrade request");return;}
         httpd_req_t *request=uvm_http_acquire(&r->owner);if(!request){fail(j,"HTTP request is closing");return;}
-        unlock();int offset=0;while(offset<count){int n=httpd_send(request,wire+offset,count-offset);if(n<=0)break;offset+=n;}lock();uvm_http_return(&r->owner);
+        unlock();int offset=0;while(offset<count){int n=httpd_send(request,wire+offset,count-offset);if(n<=0)break;offset+=n;}lock();return_owner(&r->owner);
         if(offset!=count||r->owner.closing){release_request(r,true);fail(j,"WebSocket upgrade write failed");return;}
         r->kind=WS_SOCKET;r->response_started=true;handle_result(j,r);return;
     }
     if(!reading&&!writing){fail(j,"Unknown WebSocket operation");return;}
     if(j->phase==0){deadline(j,2,0);if(j->phase==-1)return;j->phase=1;}
     if(expired(j)){if(writing)release_request(r,true);fail(j,"WebSocket I/O timed out");return;}
-    /* Reserve a pending writer before checking the current I/O owner. An idle
-     * read holds that owner for up to 50 ms; repeatedly reacquiring it could
-     * otherwise starve a server push until its deadline. The existing reader
-     * may finish, but its next poll yields to the reserved writer.
-     * HTTPS retains one owner and the same write buffer on WANT_READ/WRITE. */
+    /* Reserve a pending writer before checking the current I/O owner, so
+     * repeated reads cannot starve a server push until its deadline. The
+     * existing reader may finish, but its next attempt yields to the reserved
+     * writer. HTTPS retains one owner and the same write buffer on
+     * WANT_READ/WRITE. An attempt holds the owner for at most 1 ms; then the
+     * job sleeps on the socket without it. */
     if(writing){if(r->ws_writer&&r->ws_writer!=j->token)return;r->ws_writer=j->token;}
     else if(r->ws_writer)return;
     if(r->owner.busy)return;
@@ -241,15 +245,15 @@ static void ws_operation(job_t *j,const char *op) {
     if(reading&&!integer(limit,1,CHUNK)){fail(j,"WebSocket read size must be 1..4096");return;}
     uint8_t *bytes=reading?payload_allocate((size_t)limit):NULL;if(reading&&!bytes){fail(j,"WebSocket read allocation failed");return;}
     httpd_req_t *request=uvm_http_acquire(&r->owner);if(!request){free(bytes);fail(j,"WebSocket is closing");return;}
-    int64_t remaining=j->deadline?j->deadline-now_ms():50;if(remaining>50)remaining=50;if(remaining<1)remaining=1;
-    struct timeval timeout={.tv_sec=0,.tv_usec=remaining*1000};setsockopt(httpd_req_to_sockfd(request),SOL_SOCKET,reading?SO_RCVTIMEO:SO_SNDTIMEO,&timeout,sizeof(timeout));
+    int fd=httpd_req_to_sockfd(request);
+    struct timeval timeout={.tv_sec=0,.tv_usec=1000};setsockopt(fd,SOL_SOCKET,reading?SO_RCVTIMEO:SO_SNDTIMEO,&timeout,sizeof(timeout));
     portENTER_CRITICAL(&job_mux);workers_blocked++;portEXIT_CRITICAL(&job_mux);
     unlock();int count=reading?uvm_ws_stream_read(request,(char *)bytes,(size_t)limit):httpd_send(request,(const char *)j->input,j->input_len);
     portENTER_CRITICAL(&job_mux);workers_blocked--;portEXIT_CRITICAL(&job_mux);
-    lock();uvm_http_return(&r->owner);
+    lock();return_owner(&r->owner);
     if(r->owner.closing){free(bytes);release_request(r,true);fail(j,"WebSocket closed");return;}
     if(count>=0){if(reading)result_owned(j,RESULT_BUFFER,bytes,count);else{r->ws_writer=0;j->number=count;result(j,RESULT_NUMBER,NULL,0);}return;}
-    free(bytes);if(uvm_ws_io_pending(count)&&!expired(j))return;
+    free(bytes);if(uvm_ws_io_pending(count)&&!expired(j)){wait_socket(j,fd,uvm_ws_io_wants_write(count,writing));return;}
     release_request(r,true);fail(j,"WebSocket I/O failed or timed out");
 }
 #endif

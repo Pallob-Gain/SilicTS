@@ -114,6 +114,8 @@ fn application(throws: bool) -> Package {
     package
 }
 
+// Injects simulated GPIO input.
+#[cfg(feature = "simulation")]
 #[test]
 fn hardware_reads_are_physical_and_serial_commits_once_after_success() {
     let state = Rc::new(RefCell::new(Observations::default()));

@@ -46,13 +46,25 @@ declare module '@uvm/ui' {
 	export interface FontSource { readonly __silictsFontSource: unique symbol }
 	/** One face serves both weights; a distinct bold face falls back to normal. */
 	export type FontFamily = FontSource | { normal: FontSource; bold?: FontSource };
+	/**
+	 * A color string (#rgb, #rgba, #rrggbb, #rrggbbaa or a supported name), or a
+	 * 0xRRGGBBAA number. Reactive colors must be string literals (also through
+	 * `?:`) or numbers; packages store resolved RGBA bytes either way.
+	 */
+	export type ColorValue = string | number;
+	/**
+	 * Any property except fontFamily may be reactive, for example
+	 * `{ color: on.value ? 'red' : 'white' }`: its binding re-runs when the states it
+	 * reads change and updates only that typed property. Enumerated properties accept
+	 * literals or strings (an unknown string is a fatal binding error).
+	 */
 	export interface Style {
 		flex?: number;
 		flexDirection?: 'row' | 'column';
 		alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
 		justifyContent?: 'flex-start' | 'center' | 'flex-end';
-		backgroundColor?: string;
-		color?: string;
+		backgroundColor?: ColorValue;
+		color?: ColorValue;
 		/** Font size in logical display pixels, 0..256 (0 renders as 1), independent of desktop DPI. */
 		fontSize?: number;
 		/** Static imported face/family, inherited by descendant text and controls. */
@@ -65,7 +77,7 @@ declare module '@uvm/ui' {
 		borderRadius?: number;
 		/** Integer border thickness, 0..16; View and Button only. */
 		borderWidth?: number;
-		borderColor?: string;
+		borderColor?: ColorValue;
 		/** View, Text and Button; inherited by descendants of a View. */
 		fontWeight?: 'normal' | 'bold';
 		/** Text and Button only. */
@@ -80,7 +92,7 @@ declare module '@uvm/ui' {
 		/** Integer logical pixels, 1..1024. Omit one axis to preserve source aspect ratio. */
 		width?: number;
 		height?: number;
-		backgroundColor?: string;
+		backgroundColor?: ColorValue;
 	}
 	/** Compile a static PNG import into the package; pixels use nearest-neighbor scaling. */
 	export function Image(props: { source: ImageSource; fit?: 'contain' | 'cover' | 'stretch'; style?: ImageStyle }): JSX.Element;
@@ -89,9 +101,9 @@ declare module '@uvm/ui' {
 		width?: number;
 		height?: number;
 		/** Filled portion. */
-		color?: string;
+		color?: ColorValue;
 		/** Unfilled track. */
-		backgroundColor?: string;
+		backgroundColor?: ColorValue;
 	}
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
 	export function Progress(props: { value: number; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;

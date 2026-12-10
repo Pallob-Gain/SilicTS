@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -22,9 +23,9 @@ function legacy(source) { return source.replaceAll('@silicts/', '@uvm/').replace
 function execute(binary) {
 	const input = join(directory, 'app.uvm');
 	writeFileSync(input, binary);
-	const result = spawnSync(runtime, [input], { cwd: root, encoding: 'utf8', input: 'quit\n', timeout: 10000, windowsHide: true });
+	const result = spawnSync(runtime, [input], { cwd: root, encoding: 'latin1', input: 'quit\n', timeout: 10000, windowsHide: true });
 	assert.equal(result.status, 0, result.stderr);
-	const snapshot = JSON.parse(result.stdout.trim());
+	const snapshot = decodeOutput(result.stdout)[0];
 	assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
 	return snapshot;
 }
@@ -47,14 +48,11 @@ console.log(enabled.value,bytes.length,bytes[0],timer.getMicroseconds()>=0);`;
 	assert.deepEqual(execute(binary).logs, ['true 3 2 true']);
 });
 
-test('SilicTS display/UI imports preserve retained widgets and legacy direct TSX packages', () => {
+test('SilicTS display/UI imports preserve retained widgets; direct App.tsx entries are rejected', () => {
 	const body = `export function App(){const count=state(2);return <View><Text>{count.value}</Text></View>;}`;
 	const direct = `import {View,Text,state} from '@silicts/ui';${body}`;
 	const directOptions = { fileName: join(directory, 'app.tsx') };
-	const directBinary = compile(direct, directOptions);
-	assert.deepEqual(directBinary, compile(legacy(direct), directOptions));
-	assert.equal(directBinary.toString('ascii', 0, 4), 'UVM1');
-	assert.equal(execute(directBinary).widgets[1].text, '2');
+	for (const entry of [direct, legacy(direct)]) assert.throws(() => compile(entry, directOptions), /main\.ts bootstrap/);
 	const source = `import {View,Text,state,render} from '@silicts/ui';
 import {createDisplay} from '@silicts/display';
 const display=createDisplay({driver:'virtual',width:320,height:240});

@@ -57,8 +57,10 @@ Send `profile` through the serial console after the workload completes. It repor
 - Per-function calls, resumed execution segments, inclusive active elapsed
   microseconds, and maximum observed managed call depth.
 
-`profile reset` clears timing and optional touch counters. Ordinary firmware still supports the
-memory/stack report and explains that function timing is disabled.
+`profile reset` clears timing and optional touch counters. Production firmware reads no
+console input, so `profile` needs a build that reads console commands: `--profile`,
+`--test-mode` or `UVM_TOUCH_PROFILE=1`. Without `--profile`, the report covers memory
+and stack and says that function timing is disabled.
 
 Timing instrumentation is compiled in **only** with `--profile`. Clock reads and
 counter updates add overhead; use a normal build for final performance numbers.

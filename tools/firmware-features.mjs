@@ -32,6 +32,22 @@ export function firmwareTouchProfileSources(selectedTouch, environment = process
 	return selectedTouch.native.sources.map(file => path.resolve(selectedTouch.driver.baseDirectory, file));
 }
 
+/**
+ * The diagnostic Cargo features a firmware build selects, and whether it reads
+ * console commands. Each of these features selects the firmware's
+ * console-input feature, and the builder passes the matching UVM_CONSOLE_INPUT
+ * C define only then. Console snapshot/click/change/input/touch/serial
+ * injection exists only with test-mode. Production firmware selects none and
+ * reads no console input.
+ */
+export function firmwareConsoleFeatures({ profile = false, testMode = false } = {}, touchProfileSources = []) {
+	const features = [];
+	if (profile) features.push('profiling');
+	if (testMode) features.push('test-mode');
+	if (touchProfileSources.length) features.push('touch-profiling');
+	return { features, consoleInput: features.length > 0 };
+}
+
 const peripheralComponents = Object.freeze({
 	adc: 'esp_adc',
 	'gpio-interrupt': 'esp_driver_gpio',
@@ -117,10 +133,9 @@ export function firmwareNetworkSelection(features) {
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
 export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
-	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c'];
-	// The owner wakes for native completions; the display sender is one in every GUI build,
-	// and workers wake it when they complete one of its joins or Promise waits.
-	if (features.gui || features.touchDriver || features.audio || features.network || features.filesystem || features.threading) sources.push('uvm_owner.c');
+	// The execution owner sleeps until woken: console, UART and GPIO interrupts,
+	// display transfers, touch, native completions and worker threads all wake it.
+	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c', 'uvm_owner.c'];
 	// Both supported boards require PSRAM even for headless applications. Without
 	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
 	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
@@ -149,7 +164,8 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	const looseCoercion = valueOperations.includes(131) || valueOperations.includes(133);
 	if (valueOperations.includes(130) || looseCoercion) cargoFeatures.push('loose-equality');
 	if (looseCoercion) cargoFeatures.push('loose-coercion');
-	if (features.audio || features.network || features.filesystem) cargoFeatures.push('native-data');
+	// Typed native metadata: async device replies and synchronous resource info.
+	if (features.audio || features.network || features.filesystem || nativeImports.some(binding => binding.name === 'uvm.resource.info')) cargoFeatures.push('native-data');
 	// SSR does not require a network or display. Select its native snapshot engine
 	// from verified reachable imports without changing older manifest schemas.
 	if (nativeImports.some(binding => binding.name === 'silicts.ssr.snapshot')) cargoFeatures.push('ssr');
@@ -188,13 +204,13 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	}
 	if (features.network) {
 		sources.push('uvm_network.c', 'uvm_network_http.c', 'uvm_network_request.c');
-		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip', 'json');
+		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip');
 	}
 	if (features.network && firmwareNetworkSelection(features).tcp) defines.push('UVM_WITH_TCP');
 	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
 	if (features.filesystem) {
 		sources.push('uvm_filesystem.c');
-		requires.push('fatfs', 'json');
+		requires.push('fatfs');
 		for (const driver of features.filesystemDrivers ?? []) {
 			if (!['flash', 'sdmmc', 'sdspi'].includes(driver)) throw new Error(`Unsupported ESP32 filesystem backend: ${driver}`);
 			defines.push(`UVM_FS_${driver.toUpperCase()}`);

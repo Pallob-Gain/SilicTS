@@ -100,7 +100,8 @@ The build target supplies default drivers and wiring. Desktop uses virtual devic
 the reference board uses ST7789 and an inactive touch handle; Hosyond uses ILI9341
 and FT6336G. Explicit driver and bus configuration remain available. Use
 `createTouch({ driver: 'none' })`, or omit `touch` from `createDisplay`, to disable physical
-touch in new packages. Simulator mouse/console input still works.
+touch in new packages. Simulator mouse input, and console touch injection in the
+simulator or `--test-mode` firmware, still work.
 
 Optional `rotation` selects 0, 90, 180, or 270 clockwise degrees; touch coordinates
 follow automatically. Width/height describe the final logical viewport. Panel
@@ -183,7 +184,7 @@ The output directory contains `firmware.elf`, `firmware.bin`, the bootloader and
 
 Select the application console when building firmware with `--console uart|usb|none`:
 
-| Option | Logs and interactive console commands |
+| Option | Logs (console commands only in test and profiling builds) |
 | --- | --- |
 | `uart` (default) | UART0, TX GPIO43 / RX GPIO44, 115200 baud, 8N1 |
 | `usb` | Native USB Serial/JTAG, matching the earlier USB-console behavior |
@@ -253,7 +254,7 @@ node tools/silicts.mjs run out/counter.uvm --display 240x240
 node tools/silicts.mjs run out/counter.uvm --headless --click 3 --click 3 --click 4
 ```
 
-Headless mode emits JSON snapshots with widget IDs, state values, changed properties, executed-instruction counts, and active subscription counts. In the supplied counter, buttons 3, 4, and 5 are Increase, Decrease, and Reset. The command above produces count values 0, 1, 2, and 1, including the initial snapshot.
+Headless mode prints each snapshot as one JSON line, decoded by the CLI from the runtime's binary frames ([host protocol v1](docs/spec/host-protocol-v1.md)): widget IDs, state values, changed properties, executed-instruction counts, and active subscription counts. In the supplied counter, buttons 3, 4, and 5 are Increase, Decrease, and Reset. The command above produces count values 0, 1, 2, and 1, including the initial snapshot.
 
 For a display-free GPIO application:
 

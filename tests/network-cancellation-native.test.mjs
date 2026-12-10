@@ -14,7 +14,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 	assert.ok(clang, missing);
 	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
 	const transports = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
-	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('static void worker('));
+	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('static bool http_wakeup_pending('));
 	const workerStart = native.indexOf('            abandon_dns(j->token);', native.indexOf('static void worker('));
 	const workerCancellation = native.slice(workerStart, native.indexOf('\n        } else {', workerStart));
 	const websocket = transports.slice(transports.indexOf('static void ws_operation('));
@@ -30,6 +30,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #include <string.h>
 #include "uvm_network_request.h"
 #include "uvm_native_transport.h"
+#include "uvm_network_ops.h"
 #define RESOURCES 4
 #define HTTP_SERVER 3
 #define RESOURCE_HTTP_REQUEST 4
@@ -37,6 +38,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #define WS_SOCKET 8
 #define CHUNK 4096
 #define READY 1
+#define WAITING 5
 #define RESULT_NUMBER 1
 #define RESULT_BUFFER 3
 #define SOL_SOCKET 1
@@ -46,7 +48,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #define portEXIT_CRITICAL(value) ((void)0)
 struct timeval { long tv_sec,tv_usec; };
 typedef int httpd_req_t;
-typedef struct { uint64_t token,created; const char *operation; uvm_native_arguments *args; unsigned char *input,*output; size_t input_len; int phase,state; int64_t deadline; double number; bool failed,done; } job_t;
+typedef struct { uint64_t token,created; int op; uvm_native_arguments *args; unsigned char *input,*output; size_t input_len; int phase,state; int64_t deadline,wake_at; double number; bool failed,done,cancel_wait; } job_t;
 typedef struct { int kind; uint64_t id,parent,ws_writer; uvm_http_owner owner; } resource_t;
 static resource_t resources[RESOURCES];
 static unsigned workers_active,workers_blocked,interrupts,releases,writes,freed_buffers;
@@ -91,19 +93,23 @@ static int httpd_send(httpd_req_t *request,const char *bytes,size_t length){
     retry_buffer=(const unsigned char *)bytes;retry_length=length;return -2;
 }
 static bool uvm_ws_io_pending(int status){return status==-2;}
+static bool uvm_ws_io_wants_write(int status,bool writing){assert(status==-2);return writing;}
+static void return_owner(uvm_http_owner *owner){uvm_http_return(owner);}
+static unsigned waits;
+static void wait_socket(job_t *job,int fd,bool writing){assert(job&&fd==1&&writing);waits++;}
 ` + cancellation + String.raw`
 static void cancel_poll(job_t *j){workers_active=1;
 ` + workerCancellation + String.raw`
     assert(!workers_active);
 }
-static void io_operation(job_t *j,resource_t *r,const char *op){
-    bool reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
+static void io_operation(job_t *j,resource_t *r,int op){
+    bool reading=op==UVM_NET_WS_READ,writing=op==UVM_NET_WS_WRITE;
 ` + io + String.raw`
 }
-static job_t make_job(uint64_t token,const char *operation,const uvm_native_handle *id){
+static job_t make_job(uint64_t token,int operation,const uvm_native_handle *id){
     uvm_native_argument values[2]={{0},{.tag=UVM_NATIVE_BUFFER,.length=3,.value.bytes=(const uint8_t *)"abc"}};
     if(id){values[0].tag=UVM_NATIVE_HANDLE;values[0].value.handle=*id;}
-    job_t job={.token=token,.operation=operation};
+    job_t job={.token=token,.op=operation};
     job.args=uvm_native_copy_arguments(values,2,16384,16384,malloc,&job.input,&job.input_len);
     assert(job.args);tracked_buffer=(unsigned char *)job.args;
     return job;
@@ -111,15 +117,16 @@ static job_t make_job(uint64_t token,const char *operation,const uvm_native_hand
 int main(void){
     int session; uvm_native_handle id={.id=1,.kind=WS_SOCKET,.generation=1};
     resources[0]=(resource_t){.kind=WS_SOCKET,.id=1,.owner={.request=&session}};
-    job_t write=make_job(10,"silicts.ws.write",&id);
-    io_operation(&write,&resources[0],"write");
-    assert(writes==1&&resources[0].ws_writer==10&&!write.done&&!write.failed);
+    job_t write=make_job(10,UVM_NET_WS_WRITE,&id);
+    io_operation(&write,&resources[0],UVM_NET_WS_WRITE);
+    assert(writes==1&&waits==1&&resources[0].ws_writer==10&&!write.done&&!write.failed);
     assert(retry_buffer==write.input&&!freed_buffers);
     // A separate read now owns the native request outside the resource mutex.
     assert(uvm_http_acquire(&resources[0].owner)==&session);
     cancel_poll(&write);
     assert(resources[0].owner.busy&&resources[0].owner.closing&&interrupts==1);
-    assert(write.token==10&&write.state==READY&&!freed_buffers&&!memcmp(write.input,"abc",3));
+    /* The retained job sleeps until a wake or its bounded retry, instead of spinning as READY. */
+    assert(write.token==10&&write.state==WAITING&&write.cancel_wait&&write.wake_at==1002&&!freed_buffers&&!memcmp(write.input,"abc",3));
     cancel_poll(&write);assert(interrupts==1&&!freed_buffers&&write.input==retry_buffer);
     // The interrupted I/O returns and takes the real adapter's closing branch.
     uvm_http_return(&resources[0].owner);release_request(&resources[0],true);
@@ -129,14 +136,14 @@ int main(void){
     // request is busy; the listener is never stopped beneath that request.
     resources[0]=(resource_t){.kind=HTTP_SERVER,.id=2};
     resources[1]=(resource_t){.kind=WS_SOCKET,.id=3,.parent=2,.owner={.request=&session,.busy=true}};
-    job_t listen=make_job(11,"silicts.tls.httpListen",NULL);listen.created=2;
+    job_t listen=make_job(11,UVM_NET_TLS_HTTP_LISTEN,NULL);listen.created=2;
     cancel_poll(&listen);assert(listen.token==11&&freed_buffers==1&&resources[1].owner.closing);
     uvm_http_return(&resources[1].owner);cancel_poll(&listen);
     assert(!listen.token&&freed_buffers==2&&!resources[0].kind&&!resources[1].kind);
     // A cancelled TLS close must release the session, not leave tls_closing
     // blocking all later I/O on an otherwise owned live handle.
     resources[0]=(resource_t){.kind=TLS_SOCKET,.id=4};id.id=4;id.kind=TLS_SOCKET;
-    job_t closing=make_job(12,"silicts.tls.close",&id);cancel_poll(&closing);
+    job_t closing=make_job(12,UVM_NET_TLS_CLOSE,&id);cancel_poll(&closing);
     assert(!closing.token&&freed_buffers==3&&!resources[0].kind);
     assert(releases==4&&!workers_blocked);
     return 0;

@@ -24,8 +24,8 @@ pub enum OwnedData {
     Object(Vec<(String, OwnedData)>),
 }
 impl OwnedData {
-    /// Legacy import compatibility only. Current metadata imports return Data.
-    #[cfg(any(not(target_os = "espidf"), feature = "native-data"))]
+    /// Test-only JSON rendering of typed metadata; no import returns JSON text.
+    #[cfg(test)]
     pub fn legacy_json(&self) -> String {
         fn write(data: &OwnedData, out: &mut String) {
             match data {
@@ -128,7 +128,7 @@ impl OwnedData {
         (bytes <= MAX_PAYLOAD_BYTES).then_some(bytes)
     }
     #[cfg(any(not(target_os = "espidf"), feature = "native-data"))]
-    pub(super) fn into_managed(
+    pub(crate) fn into_managed(
         self,
         registry: &mut crate::values::Registry,
         other: usize,
@@ -387,7 +387,7 @@ mod tests {
                     status().metadata().into_managed(&mut registry, 0).unwrap()
                 } else {
                     registry
-                        .operation(129, &[&Value::String(status().json())], 0)
+                        .operation(129, &[&Value::String(status().metadata().legacy_json())], 0)
                         .unwrap()
                 };
                 std::hint::black_box(result);
@@ -397,7 +397,7 @@ mod tests {
                 status().metadata().into_managed(&mut registry, 0).unwrap()
             } else {
                 registry
-                    .operation(129, &[&Value::String(status().json())], 0)
+                    .operation(129, &[&Value::String(status().metadata().legacy_json())], 0)
                     .unwrap()
             };
             output.push(registry.operation(128, &[&result], 0).unwrap());

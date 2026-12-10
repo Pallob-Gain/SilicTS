@@ -11,11 +11,11 @@ builtin-fonts = []
 profiling = []
 external-native = []
 
-[dependencies]
-serde_json = "1"
-
 [build-dependencies]
 cc = "=1.2.60"
 
+# Hosts mount typed widget views (host_view.rs) and never parse JSON; the
+# renderer's own unit tests describe fixture scenes as JSON.
 [dev-dependencies]
+serde_json = "1"
 uvm-runtime = { path = "../../runtime" }

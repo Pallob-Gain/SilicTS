@@ -13,8 +13,10 @@ export const SDK_MODULES = Object.freeze({
 	'@uvm/websocket': source('../websocket/index.ts'),
 	'@uvm/https': source('../https/index.ts'),
 });
+// Value results are typed native data (version 2). Wi-Fi start, TLS setup and
+// HTTP response headers take typed arguments; their JSON forms are gone.
 const definitions = [
-	['wifiStart', 'wifi.start', ['string'], 'value'],
+	['wifiStart', 'wifi.start', ['string', 'string', 'string', 'number', 'number', 'number', 'string'], 'value', 3],
 	['wifiStop', 'wifi.stop', [], 'void'],
 	['wifiWait', 'wifi.wait', ['number'], 'value'],
 	['netInfo', 'net.info', [], 'value'],
@@ -30,7 +32,7 @@ const definitions = [
 	['httpNext', 'http.next', ['networkHandle', 'number'], 'networkHandle'],
 	['httpInfo', 'http.info', ['networkHandle'], 'value'],
 	['httpBody', 'http.body', ['networkHandle', 'number', 'number'], 'buffer'],
-	['httpRespondStart', 'http.respondStart', ['networkHandle', 'number', 'string'], 'void'],
+	['httpRespondStart', 'http.respondStart', ['networkHandle', 'number', 'string'], 'void', 2],
 	['httpWrite', 'http.write', ['networkHandle', 'buffer', 'number'], 'number'],
 	['httpFinish', 'http.finish', ['networkHandle'], 'void'],
 	['httpClose', 'http.close', ['networkHandle'], 'void'],
@@ -40,20 +42,20 @@ const definitions = [
 	['udpInfo', 'udp.info', ['networkHandle'], 'value'],
 	['udpClose', 'udp.close', ['networkHandle'], 'void'],
 	['tlsSetTime', 'tls.setTime', ['number'], 'void'],
-	['tlsListen', 'tls.listen', ['string', 'number', 'string'], 'networkHandle'],
-	['tlsConnect', 'tls.connect', ['string', 'number', 'string', 'number'], 'networkHandle'],
+	['tlsListen', 'tls.listen', ['string', 'number', 'string', 'string'], 'networkHandle', 2],
+	['tlsConnect', 'tls.connect', ['string', 'number', 'string', 'string', 'number'], 'networkHandle', 2],
 	['tlsAccept', 'tls.accept', ['networkHandle', 'number'], 'networkHandle'],
 	['tlsRead', 'tls.read', ['networkHandle', 'number', 'number'], 'buffer'],
 	['tlsWrite', 'tls.write', ['networkHandle', 'buffer', 'number'], 'number'],
 	['tlsInfo', 'tls.info', ['networkHandle'], 'value'],
 	['tlsClose', 'tls.close', ['networkHandle'], 'void'],
-	['tlsHttpListen', 'tls.httpListen', ['string', 'number', 'string'], 'networkHandle'],
+	['tlsHttpListen', 'tls.httpListen', ['string', 'number', 'string', 'string'], 'networkHandle', 2],
 	['wsUpgrade', 'ws.upgrade', ['networkHandle', 'string'], 'networkHandle'],
 	['wsRead', 'ws.read', ['networkHandle', 'number', 'number'], 'buffer'],
 	['wsWrite', 'ws.write', ['networkHandle', 'buffer', 'number'], 'number'],
 	['wsClose', 'ws.close', ['networkHandle'], 'void'],
 ];
-export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
-	source: native, export: name, id: 'silicts.' + id, version: result === 'value' ? 2 : 1, minimumVersion: 15,
+export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result, version]) => ({
+	source: native, export: name, id: 'silicts.' + id, version: version ?? (result === 'value' ? 2 : 1), minimumVersion: 15,
 	parameters, result, asynchronous: true, effect: 'network', handles,
 })));

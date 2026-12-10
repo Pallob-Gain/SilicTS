@@ -7,6 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {join, resolve} from 'node:path';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const source=await readFile(join(root,'examples/music/canvas.ts'),'utf8');
@@ -93,9 +94,9 @@ ${[0, 5, 10].map(start => `function part${start}():void{${frames.slice(start, st
 part0();part5();part10();`;
 	const input=join(directory,'app.uvm');await writeFile(input,compileSource(geometrySource(source)+body,{fileName:join(directory,'main.ts'),target:'desktop'}));
 	const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
-	const result=spawnSync(runtime,[input,'--budget','5000000'],{cwd:root,windowsHide:true,encoding:'utf8',input:'quit\n',timeout:30000,maxBuffer:4*1024*1024});
+	const result=spawnSync(runtime,[input,'--budget','5000000'],{cwd:root,windowsHide:true,encoding:'latin1',input:'quit\n',timeout:30000,maxBuffer:4*1024*1024});
 	assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);
-	const snapshot=JSON.parse(result.stdout.trim());assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));
+	const snapshot=decodeOutput(result.stdout)[0];assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));
 	const ring=new Ring();
 	assert.deepEqual(snapshot.logs,frames.map(frame=>ring.frameWith(frame)));
 });

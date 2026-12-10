@@ -19,13 +19,18 @@ pub struct WidgetView<'a> {
     pub parent: Option<usize>,
     pub kind: &'static str,
     pub text: &'a str,
-    pub style: &'a str,
+    /// Compiled UVM37 style record (docs/spec/package-v37.md), validated at load.
+    pub style: &'a [u8],
+    /// Changes whenever a reactive style binding rewrites `style`; 0 means
+    /// the compiled record. Hosts re-resolve styles only when it differs.
+    pub style_revision: u32,
     pub visible: Option<bool>,
     pub enabled: bool,
     pub clickable: bool,
     pub value: WidgetValue<'a>,
     pub variant: Option<&'static str>,
-    pub config: Option<&'a str>,
+    /// Compiled UVM37 native-control configuration record, validated at load.
+    pub config: Option<&'a [u8]>,
     pub font_family: Option<usize>,
     pub asset: Option<usize>,
     pub fit: Option<&'static str>,
@@ -47,16 +52,132 @@ pub struct FailureView<'a> {
     pub phase: &'static str,
 }
 
+/// A typed input event delivered by a local host. Firmware uses these
+/// directly; text commands remain for the simulator protocol and test mode.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostInput<'a> {
+    /// A Button tap.
+    Click(usize),
+    /// A Slider value from 0 to 100.
+    Change { widget: usize, value: f64 },
+    /// A native control's typed value (Switch, Checkbox, Dropdown, input text).
+    Input { widget: usize, value: InputValue },
+    /// Bytes received on a declared UART port: 1..=256 per event.
+    Serial { port: usize, bytes: &'a [u8] },
+}
+
+/// The value a native control reports.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputValue {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// A desktop simulator's bench control, injected in place of a physical
+/// signal. Firmware never constructs these: its GPIO, ADC and counters are
+/// real hardware, so it builds without the `simulation` feature.
+#[cfg(feature = "simulation")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimulatedInput {
+    /// Drive a declared input GPIO high or low.
+    Gpio { pin: usize, high: bool },
+    /// A raw 12-bit ADC sample on a declared ADC pin.
+    Adc { pin: usize, raw: usize },
+    /// A pulse-counter total on a declared PCNT pin.
+    Pcnt { pin: usize, count: usize },
+    /// Signed x4 quadrature edges on an encoder's phase-A pin.
+    Encoder { pin: usize, edges: i32 },
+    /// Loop an output pin back to an input pin, or an encoder generator to an
+    /// encoder.
+    Wire { output: usize, input: usize, encoder: bool },
+    /// Remove a loopback from an output pin.
+    Unwire { output: usize, encoder: bool },
+}
+
 /// A command completed without encoding a full application snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommandResult {
     Updated,
-    /// Explicit diagnostic asset queries still return their protocol response.
-    Reply(String),
+    /// Explicit diagnostic asset queries return their binary reply frame.
+    Reply(Vec<u8>),
     Quit,
 }
 
 impl Runtime {
+    /// Deliver one typed input event on the owner, with the same checks and
+    /// boundary handling as the equivalent text command but without
+    /// formatting or parsing it. `Ok` means the host should refresh.
+    pub fn host_input(&mut self, input: HostInput<'_>) -> super::Result<()> {
+        self.poll_system();
+        self.poll_encoders();
+        self.clear_command();
+        match input {
+            HostInput::Click(widget) => self.click(widget),
+            HostInput::Change { widget, value } => self.change(widget, value),
+            HostInput::Input { widget, value } => self.input_value(
+                widget,
+                match value {
+                    InputValue::Bool(value) => super::Value::Bool(value),
+                    InputValue::Number(value) => super::Value::Number(value),
+                    InputValue::Text(value) => super::Value::String(value),
+                },
+            ),
+            HostInput::Serial { port, bytes } => self.serial_bytes(port, bytes),
+        }
+    }
+
+    /// Apply one simulator bench control, with the same checks as the
+    /// equivalent text command but without formatting or parsing it.
+    #[cfg(feature = "simulation")]
+    pub fn simulate(&mut self, input: SimulatedInput) -> super::Result<()> {
+        self.poll_system();
+        self.poll_encoders();
+        self.clear_command();
+        match input {
+            SimulatedInput::Gpio { pin, high } => self.set_input(pin, high),
+            SimulatedInput::Adc { pin, raw } => self.peripheral_command("adc", pin, Some(raw)),
+            SimulatedInput::Pcnt { pin, count } => {
+                self.peripheral_command("pcnt", pin, Some(count))
+            }
+            SimulatedInput::Encoder { pin, edges } => self.encoder_input(pin, edges),
+            SimulatedInput::Wire {
+                output,
+                input,
+                encoder,
+            } => self.peripheral_command(
+                if encoder { "encoder-wire" } else { "wire" },
+                output,
+                Some(input),
+            ),
+            SimulatedInput::Unwire { output, encoder } => self.peripheral_command(
+                if encoder { "encoder-unwire" } else { "unwire" },
+                output,
+                None,
+            ),
+        }
+    }
+
+    /// Remount the application, as the `reset` command does, without the text
+    /// command parser. Hosts must remount their widgets afterwards.
+    pub fn host_reset(&mut self) {
+        self.poll_system();
+        self.poll_encoders();
+        self.clear_command();
+        self.reset();
+    }
+
+    /// Release the application and clear any failure, as the `dispose`
+    /// command does, without the text command parser.
+    pub fn host_dispose(&mut self) {
+        self.poll_system();
+        self.poll_encoders();
+        self.clear_command();
+        self.release();
+        self.faulted = false;
+        self.failure = None;
+    }
+
     /// Logs from the last completed boundary, in their original order. Reading
     /// does not consume them; the next event/command clears them as before.
     pub fn host_logs(&self) -> impl ExactSizeIterator<Item = LogView<'_>> {
@@ -81,8 +202,9 @@ impl Runtime {
         })
     }
 
-    /// Structure, style, configuration and asset/font references are immutable
-    /// between mount/reset. Only text, visibility, enabled and value can change.
+    /// Structure, configuration and asset/font references are immutable between
+    /// mount/reset. Text, visibility, enabled and value can change, and so can
+    /// a style when a reactive binding bumps its `style_revision`.
     /// Disposing/faulting clears the scene. Hosts must remount after reset.
     pub fn host_widgets(&self) -> impl ExactSizeIterator<Item = WidgetView<'_>> {
         self.widgets.iter().enumerate().map(|(id, widget)| {
@@ -106,7 +228,8 @@ impl Runtime {
                 parent: widget.parent,
                 kind: widgets::NAMES[widget.kind as usize],
                 text: &widget.text,
-                style: &widget.style,
+                style: widget.style.bytes(),
+                style_revision: widget.style_revision,
                 visible: widget.visible,
                 enabled: widget.enabled,
                 // Buttons were always clickable in the snapshot renderer; their
@@ -122,7 +245,7 @@ impl Runtime {
                 config: widget
                     .control
                     .as_ref()
-                    .map(|control| control.config.as_str()),
+                    .map(|control| &*control.config),
                 font_family: self
                     .package
                     .assets
@@ -151,8 +274,8 @@ mod tests {
     }
 
     #[test]
-    fn host_command_path_preserves_json_protocol_and_state_boundaries() {
-        let mut json_runtime = runtime(0);
+    fn host_command_path_preserves_frame_protocol_and_state_boundaries() {
+        let mut frame_runtime = runtime(0);
         let mut typed_runtime = runtime(0);
         for command in [
             "snapshot",
@@ -173,20 +296,58 @@ mod tests {
             "snapshot",
             "quit",
         ] {
-            let expected = json_runtime.command(command);
+            let expected = frame_runtime.command_frame(command);
             let actual = match typed_runtime.command_without_snapshot(command) {
-                Ok(CommandResult::Updated) => Some(typed_runtime.snapshot_json().unwrap()),
+                Ok(CommandResult::Updated) => Some(typed_runtime.snapshot_frame()),
                 Ok(CommandResult::Reply(reply)) => Some(reply),
                 Ok(CommandResult::Quit) => None,
-                Err(error) => Some(crate::error_json(&error)),
+                Err(error) => Some(crate::protocol::error_frame(&error)),
             };
             assert_eq!(expected, actual, "{command}");
             assert_eq!(
-                json_runtime.snapshot_json().unwrap(),
-                typed_runtime.snapshot_json().unwrap(),
+                frame_runtime.snapshot_frame(),
+                typed_runtime.snapshot_frame(),
                 "state after {command}"
             );
         }
+    }
+
+    #[test]
+    fn typed_host_input_matches_text_commands() {
+        let mut text = runtime(0);
+        let mut typed = runtime(0);
+        let cases = [
+            ("click 2", HostInput::Click(2)),
+            ("click 2", HostInput::Click(2)),
+            ("click 1", HostInput::Click(1)),
+            ("click 99", HostInput::Click(99)),
+            ("change 2 10", HostInput::Change { widget: 2, value: 10.0 }),
+            (
+                "input 0 true",
+                HostInput::Input { widget: 0, value: InputValue::Bool(true) },
+            ),
+            (
+                "input 2 text a",
+                HostInput::Input { widget: 2, value: InputValue::Text("a".into()) },
+            ),
+            ("serial 0 ff", HostInput::Serial { port: 0, bytes: &[0xff] }),
+        ];
+        let run = |text: &mut Runtime, typed: &mut Runtime| {
+            for (command, input) in cases.clone() {
+                let expected = text.command_without_snapshot(command).map(|_| ());
+                assert_eq!(expected, typed.host_input(input), "{command}");
+                assert_eq!(
+                    text.snapshot_json().unwrap(),
+                    typed.snapshot_json().unwrap(),
+                    "state after {command}"
+                );
+            }
+        };
+        run(&mut text, &mut typed);
+        for runtime in [&mut text, &mut typed] {
+            runtime.command_without_snapshot("dispose").unwrap();
+        }
+        run(&mut text, &mut typed);
     }
 
     #[test]

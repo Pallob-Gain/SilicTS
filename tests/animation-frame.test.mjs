@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const output = join(root, 'out');
@@ -39,11 +40,11 @@ console.log('started');
 const expected = [['started'], ['step 1 later', 'second', 'microtask'], ['step 2 later'], ['step 3 later'], []];
 
 function logs(executable, input) {
-	const result = spawnSync(executable, input, { cwd: root, windowsHide: true, encoding: 'utf8',
+	const result = spawnSync(executable, input, { cwd: root, windowsHide: true, encoding: 'latin1',
 		input: 'frame\nframe\nframe\nframe\nquit\n', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr);
-	const snapshots = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	const snapshots = decodeOutput(result.stdout);
 	for (const snapshot of snapshots) assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
 	return snapshots.map(snapshot => snapshot.logs);
 }
@@ -78,7 +79,7 @@ test('UVM34 packages cannot request animation frames', () => {
 		older.writeUInt32LE(crc32(older.subarray(16)), 12);
 		const file = join(directory, 'older.uvm');
 		writeFileSync(file, older);
-		const result = spawnSync(runtime, [file, '--inspect'], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 15000 });
+		const result = spawnSync(runtime, [file, '--inspect'], { cwd: root, windowsHide: true, encoding: 'latin1', timeout: 15000 });
 		assert.notEqual(result.status, 0, result.stdout);
 		assert.match(result.stderr, /invalid|instruction/i);
 	});

@@ -7,6 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -28,12 +29,12 @@ function execute(binary, commands = [], inspect = false) {
 	const file = join(temporary, `${sequence++}.uvm`);
 	writeFileSync(file, binary);
 	const result = spawnSync(runtime, [file, ...(inspect ? ['--inspect'] : [])], {
-		cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024,
+		cwd: root, encoding: 'latin1', timeout: 10000, windowsHide: true,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024,
 	});
 	assert.equal(result.error, undefined);
 	assert.equal(result.status, 0, result.stderr || result.stdout);
-	return result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	return decodeReplies(runtime, file, result.stdout);
 }
 
 test('SDK constructor aliases and named reexports preserve existing package bytes and UART callbacks', () => {
@@ -51,7 +52,7 @@ test('SDK constructor aliases and named reexports preserve existing package byte
 		'exports.ts': `export {spi as spiAlias,i2c as i2cAlias,uart as uartAlias} from '@uvm/hardware';export {createDisplay as displayAlias} from '@uvm/display';`,
 	});
 	assert.deepEqual(aliased, original);
-	assert.equal(original.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(original.toString('ascii', 0, 4), 'UVMb');
 	const replies = execute(aliased, ['serial 1 00ff80c3a9', 'reset']);
 	assert.deepEqual(replies[0].application.buses, [
 		{ kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: null }, frequencyHz: 0 },
@@ -77,7 +78,7 @@ test('source constructor namespaces configure an I2C display and independent leg
 		'setup.ts': `import {openI2c,openUart} from '@uvm/hardware';import {createDisplay} from '@uvm/display';
 			export const setup={i2c:openI2c,uart:openUart,display:createDisplay};`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	const replies = execute(binary, ['serial 2 ff']);
 	assert.deepEqual(replies[0].application.display.connection, { kind: 'i2c', bus: 0, address: 60, reset: null });
 	assert.deepEqual(replies[1].serialTx, [{ port: 2, data: 'ff' }]);

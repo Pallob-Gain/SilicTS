@@ -1,4 +1,5 @@
 // SilicTS immutable packaged font ownership. Project license not yet selected.
+#[cfg(test)]
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub(crate) struct FontSet {
     pub default: usize,
     // Native font descriptors borrow these allocations until Display is destroyed.
     _owners: Vec<Box<dyn AsRef<[u8]>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     packaged: bool,
 }
 impl FontSet {
@@ -92,6 +94,7 @@ impl FontSet {
         let face = if bold { family.bold } else { family.normal };
         (face as u32, family.normal as u32)
     }
+    #[cfg(test)]
     pub(crate) fn check_snapshot(&self, snapshot: &Value) -> Result<(), String> {
         let Some(value) = snapshot.get("fonts") else {
             return Ok(());

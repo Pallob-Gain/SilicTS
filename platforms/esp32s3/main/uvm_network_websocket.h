@@ -6,7 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
-#include "cJSON.h"
+#include "uvm_network_http.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/base64.h"
 
@@ -19,9 +19,9 @@ static bool uvm_ws_equal_fold(const char *left,const char *right,size_t length) 
     for(size_t i=0;i<length;i++)if(tolower((unsigned char)left[i])!=tolower((unsigned char)right[i]))return false;
     return true;
 }
-static const char *uvm_ws_header(const cJSON *headers,const char *name) {
-    const cJSON *value=cJSON_GetObjectItemCaseSensitive(headers,name);
-    return cJSON_IsString(value)?value->valuestring:"";
+static const char *uvm_ws_header(const char *headers,unsigned count,const char *name) {
+    const char *value=uvm_http_header(headers,count,name);
+    return value?value:"";
 }
 /* Require well-formed comma-separated tokens; match uses HTTP case folding
  * for Connection and exact matching for application subprotocols. */
@@ -43,16 +43,16 @@ static bool uvm_ws_tokens(const char *list,const char *wanted,bool fold,bool for
 }
 /* Returns the complete 101 response length, or -1. Input headers must already
  * have passed the HTTP parser's duplicate/header-size/framing checks. */
-static int uvm_ws_handshake(const char *method,bool http11,const cJSON *headers,size_t body_length,
+static int uvm_ws_handshake(const char *method,bool http11,const char *headers,unsigned count,size_t body_length,
     const char *protocol,char *output,size_t capacity) {
-    const char *key=uvm_ws_header(headers,"sec-websocket-key");
-    const char *offered=uvm_ws_header(headers,"sec-websocket-protocol");
-    const char *upgrade=uvm_ws_header(headers,"upgrade");
-    if(!method || strcmp(method,"GET") || !http11 || body_length || !*uvm_ws_header(headers,"host") ||
+    const char *key=uvm_ws_header(headers,count,"sec-websocket-key");
+    const char *offered=uvm_ws_header(headers,count,"sec-websocket-protocol");
+    const char *upgrade=uvm_ws_header(headers,count,"upgrade");
+    if(!method || strcmp(method,"GET") || !http11 || body_length || !*uvm_ws_header(headers,count,"host") ||
        strlen(upgrade)!=9 || !uvm_ws_equal_fold(upgrade,"websocket",9) ||
-       !uvm_ws_tokens(uvm_ws_header(headers,"connection"),"upgrade",true,true) ||
-       strcmp(uvm_ws_header(headers,"sec-websocket-version"),"13") || strlen(key)!=24 ||
-       cJSON_GetObjectItemCaseSensitive(headers,"transfer-encoding") || !protocol || !output)return -1;
+       !uvm_ws_tokens(uvm_ws_header(headers,count,"connection"),"upgrade",true,true) ||
+       strcmp(uvm_ws_header(headers,count,"sec-websocket-version"),"13") || strlen(key)!=24 ||
+       uvm_http_header(headers,count,"transfer-encoding") || !protocol || !output)return -1;
     if(*offered) {
         /* Validate every offered token even when selecting no protocol. */
         const char *at=offered;

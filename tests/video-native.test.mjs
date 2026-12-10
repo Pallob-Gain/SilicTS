@@ -4,7 +4,7 @@ import{mkdirSync,mkdtempSync,writeFileSync}from'node:fs';import{join,resolve}fro
 const root=resolve(import.meta.dirname,'..');
 test('JPEG native worker bounds frames, owns input, leases double buffers, cancels and retires storage',()=>{
  const dir=mkdtempSync(join(root,'out/video-native-'));mkdirSync(join(dir,'freertos'));
- writeFileSync(join(dir,'freertos/FreeRTOS.h'),'#pragma once\n#include <stdint.h>\ntypedef int portMUX_TYPE;typedef void* TaskHandle_t;\n#define portMUX_INITIALIZER_UNLOCKED 0\n#define portENTER_CRITICAL(p) ((void)p)\n#define portEXIT_CRITICAL(p) ((void)p)\n#define pdTRUE 1\n#define pdPASS 1\n#define portMAX_DELAY 0xffffffff\n');
+ writeFileSync(join(dir,'freertos/FreeRTOS.h'),'#pragma once\n#include <stdint.h>\ntypedef int portMUX_TYPE;typedef void* TaskHandle_t;typedef int BaseType_t;\n#define portMUX_INITIALIZER_UNLOCKED 0\n#define portENTER_CRITICAL(p) ((void)p)\n#define portEXIT_CRITICAL(p) ((void)p)\n#define pdTRUE 1\n#define pdPASS 1\n#define portMAX_DELAY 0xffffffff\n');
  writeFileSync(join(dir,'freertos/task.h'),'#pragma once\nint xTaskCreate(void(*fn)(void*),const char*,unsigned,void*,unsigned,TaskHandle_t*);void xTaskNotifyGive(TaskHandle_t);void ulTaskNotifyTake(int,unsigned);\n');
  writeFileSync(join(dir,'esp_heap_caps.h'),'#pragma once\n#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n#define heap_caps_malloc(n,c) malloc(n)\n#define heap_caps_aligned_alloc(a,n,c) malloc(n)\n#define heap_caps_free(p) free(p)\n');
  writeFileSync(join(dir,'esp_jpeg_dec.h'),`#pragma once
@@ -22,7 +22,8 @@ int jpeg_dec_open(jpeg_dec_config_t*,jpeg_dec_handle_t*);int jpeg_dec_parse_head
  writeFileSync(join(dir,'test.c'),String.raw`
 #include <assert.h>
 #include "uvm_video.c"
-static int decodes,fail_decode,cancel_decode;
+static int decodes,fail_decode,cancel_decode,owner_wakes;
+void uvm_owner_notify(void){owner_wakes++;}
 int xTaskCreate(void(*f)(void*),const char*n,unsigned size,void*p,unsigned priority,TaskHandle_t*h){assert(size==8192);*h=(void*)1;return 1;}
 void xTaskNotifyGive(TaskHandle_t h){}void ulTaskNotifyTake(int a,unsigned b){}
 int jpeg_dec_open(jpeg_dec_config_t*c,jpeg_dec_handle_t*h){assert(c->output_type==JPEG_PIXEL_FORMAT_RGB565_LE);*h=(void*)1;return 0;}
@@ -33,13 +34,13 @@ int jpeg_dec_close(jpeg_dec_handle_t d){return 0;}
 static uint8_t jpeg[]={255,216,255,224,0,6,42,255,217,42,255,192,0,11,8,0,16,0,32,1,1,17,0,255,218,0,8,1,1,0,0,63,0,42,255,217};
 int main(void){
  uint64_t token;uint32_t widget,width,height,slot,first,second;const uint8_t*pixels;char error[128];
- assert(!uvm_video_submit(1,3,32,16,jpeg,sizeof(jpeg)));assert(job.data!=jpeg);jpeg[0]=0;worker_step();jpeg[0]=255;
+ assert(!uvm_video_submit(1,3,32,16,jpeg,sizeof(jpeg)));assert(job.data!=jpeg);jpeg[0]=0;worker_step();jpeg[0]=255;assert(owner_wakes==1);
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);assert(token==1&&widget==3&&width==32&&height==16&&pixels[0]==1);first=slot;assert(frames[first].leased);
  assert(!uvm_video_submit(2,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);second=slot;assert(second!=first&&pixels[0]==2);
  assert(!uvm_video_submit(3,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(!job.done);uvm_video_release(first);worker_step();assert(job.done);uvm_video_cancel(3);worker_step();assert(!job.token);
  fail_decode=1;assert(!uvm_video_submit(4,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==-1);assert(strstr(error,"decoding failed"));fail_decode=0;
  jpeg[11]=194;assert(!uvm_video_submit(5,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==-1);assert(strstr(error,"baseline"));jpeg[11]=192;
- cancel_decode=1;assert(!uvm_video_submit(6,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(!job.token);cancel_decode=0;
+ int wakes=owner_wakes;cancel_decode=1;assert(!uvm_video_submit(6,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(!job.token&&owner_wakes==wakes);cancel_decode=0;
  assert(uvm_video_submit(7,3,640,480,jpeg,sizeof(jpeg))==-1);assert(uvm_video_submit(7,3,32,16,jpeg,61441)==-1);
  assert(uvm_video_shutdown()==1);worker_step();assert(!frames[first].pixels&&frames[second].pixels);uvm_video_release(second);assert(!frames[second].pixels);assert(uvm_video_ready()==1);
  assert(!uvm_video_submit(8,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);uvm_video_release(slot);uvm_video_shutdown();worker_step();return 0;

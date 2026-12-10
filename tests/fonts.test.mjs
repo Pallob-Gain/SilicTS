@@ -28,7 +28,8 @@ function compile(style = '', { body = '<Text>Readable</Text>', prefix = '', impo
 	{ fileName: join(temporary, 'main.tsx'), ...options });
 }
 function fonts(bytes) {
-	let offset = packageSections(bytes).fonts;
+	const sections = packageSections(bytes);
+	let offset = sections.fonts;
 	const u8 = () => bytes.readUInt8(offset++);
 	const u16 = () => { const n = bytes.readUInt16LE(offset); offset += 2; return n; };
 	const u32 = () => { const n = bytes.readUInt32LE(offset); offset += 4; return n; };
@@ -41,22 +42,22 @@ function fonts(bytes) {
 	});
 	const families = Array.from({ length: u16() }, () => ({ normal: u16(), bold: u16() }));
 	const defaultFamily = u16(), refs = Array.from({ length: u16() }, () => ({ widget: u16(), family: u16() }));
-	assert.equal(offset, bytes.length);
+	// UVM28+ GUI packages follow the font tables with the audio section.
+	assert.equal(offset, sections.audio ?? bytes.length);
 	return { faces, families, defaultFamily, refs };
 }
 
-test('GUI27 carries current default faces while headless26 and legacy1 stay compatible', () => {
+test('GUI37 carries current default faces while headless26 and legacy1 stay compatible', () => {
 	const result = compile();
-	assert.equal(result.binary.subarray(0, 4).toString(), 'UVMR');
-	assert.equal(result.binary.readUInt16LE(4), 27); assert.equal(result.binary.readUInt16LE(6), 27);
+	assert.equal(result.binary.subarray(0, 4).toString(), 'UVMb');
+	assert.equal(result.binary.readUInt16LE(4), 37); assert.equal(result.binary.readUInt16LE(6), 37);
 	const metadata = fonts(result.binary);
 	assert.deepEqual(metadata.faces.map(face => face.data), [regular, bold]);
 	assert.deepEqual(metadata.families, [{ normal: 0, bold: 1 }]);
 	assert.equal(metadata.defaultFamily, 0); assert.deepEqual(metadata.refs, []); assert.deepEqual(result.assets, []);
 	const headless = compileSourceArtifact(`import unused from './missing.ttf'; console.log('No display');`, { fileName: join(temporary, 'main.ts'), assets: 'external' });
 	assert.equal(headless.binary.subarray(0, 4).toString(), 'UVMQ'); assert.deepEqual(headless.assets, []);
-	const legacy = compileSourceArtifact(`import {View,Text} from '@silicts/ui';export function App(){return <View><Text>Legacy</Text></View>;}`);
-	assert.equal(legacy.binary.subarray(0, 4).toString(), 'UVM1');
+	assert.throws(() => compileSourceArtifact(`import {View,Text} from '@silicts/ui';export function App(){return <View><Text>Legacy</Text></View>;}`), /main\.ts bootstrap/);
 });
 
 test('root custom single-face family excludes default bold and is inherited without repeated references', () => {

@@ -28,6 +28,7 @@ import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries } from './libraries.mjs';
+import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, PURE_CLASSES, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 
@@ -102,13 +103,11 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const sourceFile = program.getSourceFile(fileName);
 	const legacy = !isHtmlSource(source) && fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
-	if (legacy && target !== undefined) throw new Error('Build targets require a main.ts bootstrap; legacy App.tsx packages use UVM1');
-	const CompilerType = legacy ? Compiler : BootstrapCompiler;
-	const compiler = new CompilerType(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
+	if (legacy) throw new Error(`${fileName}: an entry that exports App is a component module; compile its main.ts bootstrap, which calls render(App, { display }). Direct App.tsx packages (UVM1) are no longer produced`);
+	const compiler = new BootstrapCompiler(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
-		if (legacy) throw new Error('Public resources require a main.ts bootstrap');
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
@@ -168,15 +167,12 @@ class Compiler {
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	requireExceptions(node) {
-		if (!(this instanceof BootstrapCompiler)) this.fail(node, 'Exceptions and console.error require a main.ts bootstrap entry; legacy direct App.tsx uses UVM1');
 		this.minimumVersion = Math.max(this.minimumVersion, 4);
 	}
 	requireImages(node) {
-		if (!(this instanceof BootstrapCompiler)) this.fail(node, 'Image assets require a main.ts bootstrap entry; legacy direct App.tsx uses UVM1');
 		this.minimumVersion = Math.max(this.minimumVersion, this.imageAssets.mode === 'external' ? 8 : 5);
 	}
 	requireRichWidgets(node) {
-		if (!(this instanceof BootstrapCompiler)) this.fail(node, 'Visibility, Progress and extended styles require a main.ts bootstrap entry; legacy direct App.tsx uses UVM1');
 		this.minimumVersion = Math.max(this.minimumVersion, 6);
 	}
 	checkBindingCount(node) {
@@ -286,8 +282,6 @@ class Compiler {
 		for (const statement of this.sourceFile.statements) {
 			if (ts.isImportDeclaration(statement)) {
 				const clause = statement.importClause;
-				if (ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.ttf'))
-					this.fail(statement, 'Font assets require a main.ts bootstrap entry; legacy direct App.tsx uses UVM1');
 				if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.some(item => (item.propertyName ?? item.name).text === 'Progress'))
 					this.requireRichWidgets(statement);
 				if ((ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.png')) ||
@@ -432,7 +426,8 @@ class Compiler {
 		if (kind === 5) { this.requireRichWidgets(node); this.minimumVersion = Math.max(this.minimumVersion, 18); }
 		if (this.widgets.length >= 4096) this.fail(node, 'At most 4096 widgets are supported');
 		const id = this.widgets.length;
-		const widget = { kind, parent, text: this.constant(''), style: this.constant('{}') };
+		const widget = { kind, parent, text: this.constant('') };
+		this.setStyle(widget, {});
 		this.widgets.push(widget);
 		let imageSource, imageFit = 'contain', leafStyle = {}, progressVariant = 'bar';
 		const seen = new Set();
@@ -456,8 +451,8 @@ class Compiler {
 			const value = unwrap(attribute.initializer.expression);
 			if (name === 'style') {
 				const style = this.style(value, kind, id);
-				if (kind >= 3) leafStyle = JSON.parse(style);
-				else widget.style = this.constant(style, value);
+				if (kind >= 3) leafStyle = style;
+				else this.setStyle(widget, style, value);
 			} else if (kind === 3 && name === 'source') {
 				const source = this.staticValue(value);
 				if (!source?.[assetBrand]) this.fail(value, 'Image source must be a static PNG import or const alias');
@@ -494,15 +489,15 @@ class Compiler {
 			else if (width === undefined) width = Math.max(1, Math.round(height * natural.width / natural.height));
 			else if (height === undefined) height = Math.max(1, Math.round(width * natural.height / natural.width));
 			if (width > 1024 || height > 1024) this.fail(node, 'Inferred Image dimensions exceed 1024 pixels; specify both width and height');
-			widget.style = this.constant(JSON.stringify({ ...leafStyle, width, height }), node);
+			this.setStyle(widget, { ...leafStyle, width, height }, node);
 			this.imageRefs.push({ widget: id, asset, fit: ['contain', 'cover', 'stretch'].indexOf(imageFit) });
 		} else if (kind === 4 || kind === 5) {
 			if (!seen.has('value')) this.fail(node, `${api.name} requires a numeric value`);
 			if (!['bar', 'ring'].includes(progressVariant)) this.fail(node, 'Progress variant must be bar or ring');
 			if (children.some(child => !(ts.isJsxText(child) && !jsxText(child.text)) && !(ts.isJsxExpression(child) && !child.expression)))
 				this.fail(node, `${api.name} cannot contain children`);
-			widget.style = this.constant(JSON.stringify({ width: progressVariant === 'bar' ? 160 : 96,
-				height: kind === 5 ? 24 : progressVariant === 'bar' ? 12 : 96, ...leafStyle }), node);
+			this.setStyle(widget, { width: progressVariant === 'bar' ? 160 : 96,
+				height: kind === 5 ? 24 : progressVariant === 'bar' ? 12 : 96, ...leafStyle }, node);
 			this.progress.push({ widget: id, variant: progressVariant === 'bar' ? 0 : 1 });
 		} else if (kind === 0) {
 			for (const child of children) {
@@ -533,9 +528,10 @@ class Compiler {
 		}
 	}
 	style(node, kind, widget) {
-		if (!ts.isObjectLiteralExpression(node)) this.fail(node, 'Style must be a static object literal');
+		if (!ts.isObjectLiteralExpression(node)) this.fail(node, 'Style must be an object literal');
 		const style = Object.create(null);
-		const keys = new Set();
+		const keys = new Set(), dynamic = [];
+		Object.defineProperty(style, DYNAMIC_STYLE, { value: dynamic });
 		for (const property of node.properties) {
 			if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)))
 				this.fail(property, 'Style supports literal properties only');
@@ -554,7 +550,15 @@ class Compiler {
 				this.fail(property, `${key} is only supported on View containers`);
 			if (keys.has(key)) this.fail(property, `Duplicate style property ${key}`);
 			keys.add(key);
-			const value = this.staticValue ? this.staticValue(property.initializer) : this.literal(property.initializer);
+			// Values that are not static become typed reactive bindings (UVM37
+			// property codes 17..32); static values stay in the compiled record.
+			const known = key === 'fontFamily' || widget === undefined || !this.staticValue ? undefined : this.probeStatic(property.initializer);
+			if (key !== 'fontFamily' && widget !== undefined && this.staticValue && !known) {
+				this.styleBinding(property.initializer, widget, key, kind);
+				dynamic.push(key);
+				continue;
+			}
+			const value = known ? known.value : this.staticValue ? this.staticValue(property.initializer) : this.literal(property.initializer);
 			if (key === 'fontFamily') {
 				if (!this.fontAssets || widget === undefined) this.fail(property, 'Font assets require a main.ts bootstrap entry');
 				try { this.fontAssets.refs.push({ widget, family: this.fontAssets.family(value) }); }
@@ -573,9 +577,84 @@ class Compiler {
 				this.fail(property, 'Style dimensions must be finite and nonnegative, up to 4096');
 			if (['color', 'backgroundColor', 'borderColor'].includes(key) && (typeof value !== 'string' || [...value].length > 64))
 				this.fail(property, 'Colors must be strings of at most 64 characters');
+			// Packages carry resolved RGBA colors and numeric dimensions.
+			if (['color', 'backgroundColor', 'borderColor'].includes(key)) {
+				try { resolveColor(value); } catch (error) { this.fail(property, error.message); }
+			} else if (!['flexDirection', 'alignItems', 'justifyContent', 'fontWeight', 'textAlign'].includes(key) && typeof value !== 'number')
+				this.fail(property, `Style ${key} must be a number`);
+			else if (key === 'flexDirection' && !['row', 'column'].includes(value)) this.fail(property, 'flexDirection supports row or column');
+			else if (key === 'alignItems' && !['flex-start', 'center', 'flex-end', 'stretch'].includes(value)) this.fail(property, 'alignItems supports flex-start, center, flex-end or stretch');
+			else if (key === 'justifyContent' && !['flex-start', 'center', 'flex-end'].includes(value)) this.fail(property, 'justifyContent supports flex-start, center or flex-end');
 			style[key] = value;
 		}
-		return JSON.stringify(style);
+		return style;
+	}
+	probeStatic(node) {
+		try { return { value: this.staticValue(node, true) }; } catch { return undefined; }
+	}
+	/**
+	 * Compile a reactive style property: the binding returns a typed number
+	 * (dimension, 0xRRGGBBAA color or choice index) that the runtime validates
+	 * and writes into the widget's binary style record.
+	 */
+	styleBinding(node, widget, key, kind) {
+		this.requireRichWidgets(node);
+		const fn = new FunctionCompiler(this, `style_${key}_${widget}`, true);
+		fn.emit(OP.RETURN, this.styleValue(fn, node, key, kind)); fn.finish(false);
+		this.propertyBindings.push({ widget, property: styleBindingCode(key), fn: fn.id });
+		this.checkBindingCount(node);
+	}
+	styleValue(fn, node, key, kind) {
+		node = unwrap(node);
+		if (ts.isConditionalExpression(node)) {
+			const condition = fn.condition(node.condition), result = fn.register(node);
+			const branch = fn.emit(OP.JUMP_FALSE, condition);
+			fn.emit(OP.MOVE, result, this.styleValue(fn, node.whenTrue, key, kind));
+			const end = fn.emit(OP.JUMP); fn.patch(branch);
+			fn.emit(OP.MOVE, result, this.styleValue(fn, node.whenFalse, key, kind)); fn.patch(end);
+			return result;
+		}
+		// Literal leaves (including const string references) resolve at compile time.
+		let known = this.probeStatic(node);
+		if (!known && (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node))) {
+			const type = this.checker.getTypeAtLocation(node);
+			if (type.isStringLiteral()) known = { value: type.value };
+		}
+		if (known) {
+			if (kind >= 3 && ['width', 'height'].includes(key) && (!Number.isInteger(known.value) || known.value < 1 || known.value > 1024))
+				this.fail(node, `${['Image', 'Progress', 'Slider'][kind - 3]} dimensions must be integer logical pixels from 1 to 1024`);
+			try { return fn.loadConstant(styleCode(key, known.value), node); } catch (error) { this.fail(node, error.message); }
+		}
+		const choices = STYLE_CHOICES[key];
+		if (!choices) {
+			// Dimensions are numbers; colors are 0xRRGGBBAA numbers (string colors must be literals).
+			if (['color', 'backgroundColor', 'borderColor'].includes(key) && !this.isNumberTyped(node))
+				this.fail(node, `Reactive ${key} must be a color string literal or a 0xRRGGBBAA number`);
+			fn.assertType(node, 'number');
+			return fn.expression(node);
+		}
+		// A string expression selects a choice by strict comparison; anything
+		// else yields an invalid index the runtime rejects as a binding error.
+		fn.assertType(node, 'string');
+		const value = fn.expression(node), result = fn.register(node), ends = [];
+		for (const [index, choice] of choices.entries()) {
+			const equal = fn.register(node);
+			fn.emit(OP.EQ, equal, value, fn.loadConstant(choice, node));
+			const next = fn.emit(OP.JUMP_FALSE, equal);
+			fn.emit(OP.MOVE, result, fn.loadConstant(index, node));
+			ends.push(fn.emit(OP.JUMP)); fn.patch(next);
+		}
+		fn.emit(OP.MOVE, result, fn.loadConstant(255, node));
+		for (const end of ends) fn.patch(end);
+		return result;
+	}
+	isNumberTyped(node) {
+		const type = this.checker.getTypeAtLocation(node);
+		return (type.isUnion() ? type.types : [type]).every(item => item.flags & ts.TypeFlags.NumberLike);
+	}
+	// Widgets carry a binary UVM37 style record; no JSON style form exists.
+	setStyle(widget, style, node) {
+		try { widget.styleRecord = encodeStyle(style); } catch (error) { this.fail(node, error.message); }
 	}
 }
 

@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { collectionCases } from './collection-fixtures.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const marker = 'collection fixture done';
@@ -22,7 +23,7 @@ async function execute(executable, args = []) {
 		const timeout = setTimeout(() => { child.kill(); reject(new Error(`Collection execution timed out: ${stderr}`)); }, 20000);
 		child.once('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', data => { stderr += data; });
-		child.stdout.on('data', data => {
+		replyLines(child.stdout).on('data', data => {
 			pending += data; let end;
 			while ((end = pending.indexOf('\n')) >= 0) {
 				const line = pending.slice(0, end).trim(); pending = pending.slice(end + 1); if (!line) continue;

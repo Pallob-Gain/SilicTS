@@ -8,6 +8,7 @@ import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot } from './aot.mjs';
+import { decodeOutput } from './protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const suffix = process.platform === 'win32' ? '.exe' : '.native';
@@ -39,10 +40,10 @@ function parse(args) {
 }
 
 function execute(executable, args) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1',
 		input: 'quit\n', timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
 	if (result.error || result.status !== 0) throw new Error(result.error?.message ?? result.stderr ?? 'benchmark failed');
-	return JSON.parse(result.stdout.trim());
+	return decodeOutput(result.stdout)[0];
 }
 
 function summarize(values) {

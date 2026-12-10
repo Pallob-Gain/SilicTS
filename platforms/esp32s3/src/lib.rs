@@ -3,7 +3,6 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    fmt::Write as _,
     io::{self, Read},
     rc::Rc,
 };
@@ -166,22 +165,26 @@ extern "C" {
     fn uvm_asset_unmap(handle: u32);
     #[cfg(uvm_audio)]
     fn uvm_audio_prepare() -> i32;
+    /// Test and profiling builds only: production firmware reads no console input.
+    #[cfg(feature = "console-input")]
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
+    #[cfg(feature = "test-mode")]
+    fn uvm_console_write(bytes: *const u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
     fn uvm_wall_time_ms() -> f64;
     fn uvm_monotonic_us() -> f64;
+    /// Only the console `profile` command reads it.
+    #[cfg(any(feature = "profiling", feature = "touch-profiling", feature = "test-mode"))]
     fn uvm_memory_profile(values: *mut u32);
     fn uvm_watchdog_start(timeout_ms: u32) -> i32;
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
-    #[cfg(not(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
-    fn uvm_delay(ms: u32);
-    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
     fn uvm_owner_initialize();
-    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
-    fn uvm_owner_wait(ms: u32);
+    /// Sleep until notified or for at most `microseconds`; see uvm_owner_events.h.
+    fn uvm_owner_sleep(microseconds: u32);
     #[cfg(feature = "threading")]
     fn uvm_owner_notify();
+    #[cfg(feature = "console-input")]
     fn uvm_reboot();
 }
 fn checked(code: i32, operation: &str) -> Result<(), String> {
@@ -215,9 +218,24 @@ struct OwnerProfile {
     present: OwnerPhase,
 }
 const TX_LIMIT: usize = 65536;
+/// UART output without a completion wakeup is retried this often while queued.
+const TX_RETRY_MICROS: u64 = 1_000;
+/// Longest owner sleep. Every source wakes the owner or names its own retry
+/// time; this only bounds the delay a missed wakeup could cause.
+const IDLE_LIMIT_MICROS: u64 = 1_000_000;
 /// Shortest time between animation frames: at most 60 a second.
 #[cfg(feature = "gui")]
 const FRAME_MICROS: f64 = 16_667.0;
+/// Microseconds from now until a monotonic deadline, 0 when it has passed.
+#[cfg(feature = "gui")]
+fn micros_until(deadline: f64) -> u64 {
+    let remaining = deadline - unsafe { uvm_monotonic_us() };
+    if remaining > 0.0 {
+        remaining.ceil() as u64
+    } else {
+        0
+    }
+}
 #[derive(Default)]
 struct Device {
     #[cfg(feature = "touch-profiling")]
@@ -238,12 +256,44 @@ struct Device {
     display: Option<(u32, u32)>,
     generation: u64,
 }
+impl Device {
+    /// Native completions left over by a bounded turn, or waiting for room
+    /// in the runtime's queue: the owner serves them without sleeping.
+    fn backlog(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut backlog = false;
+        #[cfg(uvm_audio)]
+        {
+            backlog |= self.audio.backlog();
+        }
+        #[cfg(uvm_video)]
+        {
+            backlog |= self.video.backlog();
+        }
+        #[cfg(uvm_filesystem)]
+        {
+            backlog |= self.filesystem.backlog();
+        }
+        #[cfg(uvm_network)]
+        {
+            backlog |= self.network.backlog();
+        }
+        backlog
+    }
+}
+/// Console command lines (reset, dispose, reboot and the build's diagnostics).
+/// Only test and profiling builds read console input; production firmware has
+/// no command reader at all.
+#[cfg(feature = "console-input")]
 #[derive(Default)]
 struct Console {
     line: Vec<u8>,
     overflow: bool,
     pending: VecDeque<String>,
+    /// The last read filled its buffer, so more input may be waiting.
+    more: bool,
 }
+#[cfg(feature = "console-input")]
 impl Console {
     fn poll(&mut self, control: &ExecutionControl) -> Result<(), String> {
         let mut bytes = [0u8; 256];
@@ -251,6 +301,7 @@ impl Console {
         if count < 0 {
             return Err("Console read failed".into());
         }
+        self.more = count as usize == bytes.len();
         for byte in &bytes[..count as usize] {
             if *byte == b'\n' || *byte == b'\r' {
                 if self.overflow {
@@ -308,19 +359,20 @@ fn drain_tx(device: &mut Device) -> Result<(), String> {
     Ok(())
 }
 const ASYNC_CHECKPOINT_INTERVAL_US: f64 = 10_000.0;
+/// Console commands, and the control a reset, dispose or reboot command
+/// cancels running execution with. Production firmware has none.
+#[cfg(feature = "console-input")]
+type ConsoleInput = (ExecutionControl, Rc<RefCell<Console>>);
+#[cfg(not(feature = "console-input"))]
+type ConsoleInput = ();
 struct Hardware(
     Rc<RefCell<Device>>,
-    ExecutionControl,
-    Rc<RefCell<Console>>,
+    ConsoleInput,
     f64, // Last completed OS cooperation, using the hardware monotonic clock.
 );
 impl Hardware {
-    fn new(
-        device: Rc<RefCell<Device>>,
-        control: ExecutionControl,
-        console: Rc<RefCell<Console>>,
-    ) -> Self {
-        Self(device, control, console, unsafe { uvm_monotonic_us() })
+    fn new(device: Rc<RefCell<Device>>, console: ConsoleInput) -> Self {
+        Self(device, console, unsafe { uvm_monotonic_us() })
     }
 }
 impl PlatformHardware for Hardware {
@@ -781,16 +833,23 @@ impl PlatformHardware for Hardware {
     }
     fn scheduler_yield(&mut self) -> Result<(), String> {
         drain_tx(&mut self.0.borrow_mut())?;
-        self.2.borrow_mut().poll(&self.1)?;
+        // Test and profiling builds read console commands here, so a reset,
+        // dispose or reboot cancels a long-running callback. Production
+        // firmware has no console input to read.
+        #[cfg(feature = "console-input")]
+        {
+            let (control, console) = &self.1;
+            console.borrow_mut().poll(control)?;
+        }
         unsafe { uvm_scheduler_yield() };
-        self.3 = unsafe { uvm_monotonic_us() };
+        self.2 = unsafe { uvm_monotonic_us() };
         Ok(())
     }
     fn async_checkpoint(&mut self) -> Result<(), String> {
         // Called only between completed async jobs. This permits the RTOS idle
         // task to run without preempting synchronous JS or dispatching another
         // JS callback/native completion. Explicit watchdog feeding is separate.
-        if unsafe { uvm_monotonic_us() } - self.3 >= ASYNC_CHECKPOINT_INTERVAL_US {
+        if unsafe { uvm_monotonic_us() } - self.2 >= ASYNC_CHECKPOINT_INTERVAL_US {
             self.scheduler_yield()?;
         }
         Ok(())
@@ -1011,6 +1070,8 @@ fn widget_state<'a>(
     WidgetState {
         id: widget.id,
         text: widget.text,
+        style: widget.style,
+        style_revision: widget.style_revision,
         visible: widget.visible,
         enabled: widget.enabled,
         clickable: widget.clickable,
@@ -1116,7 +1177,6 @@ fn refresh_widgets(
                 state: widget_state(widget, &canvas),
                 parent: widget.parent,
                 kind: widget.kind,
-                style: widget.style,
                 config: widget.config,
                 variant: widget.variant,
                 font_family: widget.font_family,
@@ -1171,6 +1231,8 @@ fn present(runtime: &Runtime, renderer: &mut Renderer, _device: &Rc<RefCell<Devi
     _device.borrow_mut().owner_profile.present.record(started);
     result
 }
+/// One console command line. Only test and profiling builds read console input.
+#[cfg(feature = "console-input")]
 fn command(
     runtime: &mut Runtime,
     control: &ExecutionControl,
@@ -1220,6 +1282,7 @@ fn command(
         }
         return;
     }
+    #[cfg(any(feature = "profiling", feature = "touch-profiling", feature = "test-mode"))]
     if line == "profile reset" {
         runtime.reset_profile();
         #[cfg(feature = "touch-profiling")]
@@ -1231,6 +1294,7 @@ fn command(
         println!("console.info: Profile counters reset");
         return;
     }
+    #[cfg(any(feature = "profiling", feature = "touch-profiling", feature = "test-mode"))]
     if line == "profile" {
         let memory = runtime.memory_statistics();
         let profile = runtime.profile_snapshot();
@@ -1283,10 +1347,11 @@ fn command(
         }
         return;
     }
-    #[cfg(feature = "gui")]
-    let mut mapped = String::new();
-    #[cfg(feature = "gui")]
-    let line = if let Some(position) = line.strip_prefix("touch ") {
+    // Hardware never reaches this parser: touch, native controls and UART
+    // bytes are delivered to the runtime as typed events. Test builds add
+    // console commands that inject the same events for automated board tests.
+    #[cfg(all(feature = "gui", feature = "test-mode"))]
+    if let Some(position) = line.strip_prefix("touch ") {
         let values: Vec<_> = position.split_whitespace().collect();
         if values.len() != 2 {
             println!("console.error: touch expects x y");
@@ -1298,11 +1363,9 @@ fn command(
         let Some(id) = renderer.as_ref().and_then(|(_, r)| r.hit_test(x, y)) else {
             return;
         };
-        write!(mapped, "click {id}").unwrap();
-        &mapped
-    } else {
-        line
-    };
+        deliver(runtime, device, renderer, uvm_runtime::host_view::HostInput::Click(id));
+        return;
+    }
     if line == "reboot" {
         unsafe {
             uvm_reboot();
@@ -1320,48 +1383,132 @@ fn command(
             renderer.cancel_pointer();
         }
     }
-    if !(line == "reset"
-        || line == "dispose"
-        || line == "snapshot"
-        || line.starts_with("click ")
+    // Lifecycle commands are typed calls: ordinary firmware links neither the
+    // runtime's text command parser nor the host protocol encoder.
+    if line == "reset" || line == "dispose" {
+        if line == "reset" {
+            runtime.host_reset();
+        } else {
+            runtime.host_dispose();
+        }
+        refresh_or_dispose(runtime, device, renderer);
+        return;
+    }
+    #[cfg(feature = "test-mode")]
+    test_command(runtime, device, renderer, line);
+    // Profiling builds read console input only for their diagnostics.
+    #[cfg(not(feature = "test-mode"))]
+    println!("console.error: supported commands: reset, dispose, reboot, profile, profile reset; input commands need firmware built with --test-mode");
+}
+/// `--test-mode` only: injected input commands with binary host-protocol
+/// replies (docs/spec/host-protocol-v1.md). `snapshot` and rejected commands
+/// reply with a frame; accepted input refreshes the display without one.
+#[cfg(feature = "test-mode")]
+fn test_command(
+    runtime: &mut Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+    line: &str,
+) {
+    use uvm_runtime::host_view::CommandResult;
+    use uvm_runtime::protocol::error_frame;
+    if line == "snapshot" {
+        write_frame(&runtime.snapshot_frame());
+        return;
+    }
+    let injected = line.starts_with("click ")
         || line.starts_with("change ")
         || line.starts_with("input ")
-        || line.starts_with("serial "))
-    {
-        println!("console.error: supported commands: reset, dispose, snapshot, profile, profile reset, click ID, change ID VALUE, input ID JSON, touch X Y, reboot");
+        || line.starts_with("serial ");
+    if !injected {
+        write_frame(&error_frame(
+            "supported commands: reset, dispose, reboot, profile, profile reset, snapshot, click ID, change ID VALUE, input ID true|false|NUMBER|text TEXT|hex UTF8HEX, touch X Y, serial PORT HEX",
+        ));
         return;
     }
-    if line == "snapshot" {
-        if let Some(snapshot) = runtime.command(line) {
-            println!("{snapshot}");
-        }
-        return;
-    }
-    use uvm_runtime::host_view::CommandResult;
     match runtime.command_without_snapshot(line) {
-        Ok(CommandResult::Updated) => {
-            if let Err(error) = refresh(runtime, device, renderer) {
-                println!("console.error: Renderer failure: {error}");
-                let _ = runtime.command_without_snapshot("dispose");
-                *renderer = None;
-            }
-        }
-        Err(error) => {
-            // Keep the console error's existing JSON string escaping. This small
-            // explicit error is not a serialized application snapshot.
-            // Rejected commands and input events (for example a tap resolving
-            // to a hidden, disabled, or stale widget) are a documented,
-            // recoverable outcome. Log them like the desktop simulator does
-            // and keep the application running; fatal VM failures already
-            // surface through faulted snapshots and host failure reporting.
-            println!("console.error: {}", serde_json::to_string(&error).unwrap());
-        }
-        Ok(CommandResult::Reply(reply)) => println!("{reply}"),
+        Ok(CommandResult::Updated) => refresh_or_dispose(runtime, device, renderer),
+        Ok(CommandResult::Reply(reply)) => write_frame(&reply),
         Ok(CommandResult::Quit) => {}
+        Err(error) => write_frame(&error_frame(&error)),
     }
 }
+/// Deliver one typed hardware input event and refresh, as a command would.
+fn deliver(
+    runtime: &mut Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+    input: uvm_runtime::host_view::HostInput<'_>,
+) {
+    match runtime.host_input(input) {
+        Ok(()) => refresh_or_dispose(runtime, device, renderer),
+        Err(error) => report_rejected(&error),
+    }
+}
+/// Map a renderer control event to the runtime's typed input.
+#[cfg(feature = "gui")]
+fn control_input(event: uvm_lvgl::InputEvent) -> uvm_runtime::host_view::HostInput<'static> {
+    use uvm_lvgl::{InputEvent, NativeValue};
+    use uvm_runtime::host_view::{HostInput, InputValue};
+    match event {
+        InputEvent::Click(widget) => HostInput::Click(widget),
+        InputEvent::Change { widget, value } => HostInput::Change {
+            widget,
+            value: value.into(),
+        },
+        InputEvent::Native { widget, value } => HostInput::Input {
+            widget,
+            value: match value {
+                NativeValue::Bool(value) => InputValue::Bool(value),
+                NativeValue::Number(value) => InputValue::Number(value.into()),
+                NativeValue::Text(value) => InputValue::Text(value),
+            },
+        },
+    }
+}
+fn refresh_or_dispose(
+    runtime: &mut Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+) {
+    if let Err(error) = refresh(runtime, device, renderer) {
+        println!("console.error: Renderer failure: {error}");
+        runtime.host_dispose();
+        *renderer = None;
+    }
+}
+/// Write one binary host-protocol frame (docs/spec/host-protocol-v1.md) to
+/// the console, after any pending text, without line-ending conversion.
+#[cfg(feature = "test-mode")]
+fn write_frame(frame: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    unsafe {
+        uvm_console_write(frame.as_ptr(), frame.len() as u32);
+    }
+}
+/// Rejected commands and input events (for example a tap resolving to a
+/// hidden, disabled, or stale widget) are a documented, recoverable outcome.
+/// Log them as a quoted string and keep the application running; fatal VM
+/// failures surface through host failure reports.
+fn report_rejected(error: &str) {
+    let mut quoted = String::with_capacity(error.len() + 2);
+    quoted.push('"');
+    for character in error.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            value if value < '\u{20}' => quoted.push_str(&format!("\\u{:04x}", value as u32)),
+            value => quoted.push(value),
+        }
+    }
+    quoted.push('"');
+    println!("console.error: {quoted}");
+}
 fn run() -> Result<(), String> {
-    #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
     unsafe { uvm_owner_initialize(); }
     #[cfg(uvm_video)]
     video::prepare()?;
@@ -1381,17 +1528,18 @@ fn run() -> Result<(), String> {
     let (mut package, compiled) = (application::package()?, None);
     package.set_asset_source(Box::new(FlashAssets::default()));
     let device = Rc::new(RefCell::new(Device::default()));
-    let console = Rc::new(RefCell::new(Console::default()));
     let control = ExecutionControl::default();
+    #[cfg(feature = "console-input")]
+    let console = Rc::new(RefCell::new(Console::default()));
+    #[cfg(feature = "console-input")]
+    let console_input = (control.clone(), console.clone());
+    #[cfg(not(feature = "console-input"))]
+    let console_input = ();
     let mut runtime = Runtime::new_platform_controlled(
         package,
         DEFAULT_BUDGET,
         compiled,
-        Box::new(Hardware::new(
-            device.clone(),
-            control.clone(),
-            console.clone(),
-        )),
+        Box::new(Hardware::new(device.clone(), console_input)),
         control.clone(),
     )?;
     // Workers wake the owner when they complete one of its joins or Promise
@@ -1401,7 +1549,7 @@ fn run() -> Result<(), String> {
     let mut renderer = None;
     if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
         println!("console.error: Renderer failure: {error}");
-        let _ = runtime.command_without_snapshot("dispose");
+        runtime.host_dispose();
         renderer = None;
     }
     let mut bytes = [0u8; 256];
@@ -1409,15 +1557,22 @@ fn run() -> Result<(), String> {
     #[cfg(feature = "gui")]
     let mut frame_started = 0.0f64;
     loop {
+        // A bounded batch this turn left input or completions waiting: serve
+        // them on the next turn without sleeping.
+        let mut more = false;
+        // When LVGL last ran its timers; its next timer is relative to this.
+        #[cfg(feature = "gui")]
+        let mut lvgl_prepared = 0.0f64;
         #[cfg(feature = "gui")]
         {
             // Advance LVGL timers on the execution owner even when there is
             // no touch sample. Presentation happens once at the end of this
             // loop, after application, UART and console events are applied.
             if let Some((_, scene)) = renderer.as_mut() {
+                lvgl_prepared = unsafe { uvm_monotonic_us() };
                 if let Err(error) = scene.prepare() {
                     println!("console.error: Renderer failure: {error}");
-                    let _ = runtime.command_without_snapshot("dispose");
+                    runtime.host_dispose();
                     renderer = None;
                 }
             }
@@ -1425,53 +1580,47 @@ fn run() -> Result<(), String> {
             {
                 // Acquisition runs in the selected native driver. Drain a bounded
                 // event batch so short down/up pairs survive a busy owner turn.
+                let mut samples = 0;
                 for _ in 0..16 {
                     let (mut x, mut y) = (0u32, 0u32);
                     match unsafe { uvm_touch_poll(&mut x, &mut y) } {
                         phase @ 1..=3 => {
+                            samples += 1;
                             let event = renderer.as_mut().and_then(|(_, renderer)| match phase {
                                 1 => renderer.pointer_down(x.into(), y.into()),
                                 2 => renderer.pointer_move(x.into(), y.into()),
                                 _ => renderer.pointer_up(x.into(), y.into()),
                             });
                             if let Some(event) = event {
-                                command(
-                                    &mut runtime,
-                                    &control,
-                                    &device,
-                                    &mut renderer,
-                                    &event.command(),
-                                );
+                                deliver(&mut runtime, &device, &mut renderer, control_input(event));
                             }
                         }
                         -1 => {
                             println!("console.error: Touch acquisition or queue failed; reset required");
-                            let _ = runtime.command_without_snapshot("dispose");
+                            runtime.host_dispose();
                             renderer = None;
                             break;
                         }
                         _ => break,
                     }
                 }
+                more |= samples == 16;
             }
             // Timers and pointer input may both enqueue native control
             // events. Deliver them outside renderer/driver borrows, with a
             // bounded batch so UART, console and the scheduler still progress.
-            for _ in 0..32 {
+            let mut events = 0;
+            while events < 32 {
                 let Some(event) = renderer
                     .as_mut()
                     .and_then(|(_, renderer)| renderer.poll_native_event())
                 else {
                     break;
                 };
-                command(
-                    &mut runtime,
-                    &control,
-                    &device,
-                    &mut renderer,
-                    &event.command(),
-                );
+                events += 1;
+                deliver(&mut runtime, &device, &mut renderer, control_input(event));
             }
+            more |= events == 32;
         }
         #[cfg(feature = "touch-profiling")]
         let poll_started = unsafe { uvm_monotonic_us() } as u64;
@@ -1481,14 +1630,14 @@ fn run() -> Result<(), String> {
         if polled {
             if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
                 println!("console.error: Renderer failure: {error}");
-                let _ = runtime.command_without_snapshot("dispose");
+                runtime.host_dispose();
                 renderer = None;
             }
         }
         let transmitted = drain_tx(&mut device.borrow_mut());
         if let Err(error) = transmitted {
             println!("console.error: {error}");
-            let _ = runtime.command_without_snapshot("dispose");
+            runtime.host_dispose();
             renderer = None;
         }
         let ports = device.borrow().ports.clone();
@@ -1500,24 +1649,37 @@ fn run() -> Result<(), String> {
                 unsafe { uvm_uart_read(port.into(), bytes.as_mut_ptr(), bytes.len() as u32) };
             if received < 0 {
                 println!("console.error: UART{port} receiver failed; reset required");
-                let _ = runtime.command_without_snapshot("dispose");
+                runtime.host_dispose();
                 renderer = None;
                 break;
             }
+            // A full read may leave more buffered.
+            more |= received as usize == bytes.len();
             if received > 0 {
-                let mut event = format!("serial {port} ");
-                for byte in &bytes[..received as usize] {
-                    write!(event, "{byte:02x}").unwrap();
-                }
-                command(&mut runtime, &control, &device, &mut renderer, &event);
+                // Hand the received bytes straight to the runtime.
+                deliver(
+                    &mut runtime,
+                    &device,
+                    &mut renderer,
+                    uvm_runtime::host_view::HostInput::Serial {
+                        port: port.into(),
+                        bytes: &bytes[..received as usize],
+                    },
+                );
             }
         }
-        console.borrow_mut().poll(&control)?;
-        for _ in 0..16 {
-            let Some(line) = console.borrow_mut().pending.pop_front() else {
-                break;
-            };
-            command(&mut runtime, &control, &device, &mut renderer, &line);
+        // Test and profiling builds: console input wakes the owner and reads
+        // are skipped until it arrives. Production firmware reads none.
+        #[cfg(feature = "console-input")]
+        {
+            console.borrow_mut().poll(&control)?;
+            for _ in 0..16 {
+                let Some(line) = console.borrow_mut().pending.pop_front() else {
+                    break;
+                };
+                command(&mut runtime, &control, &device, &mut renderer, &line);
+            }
+            more |= console.borrow().more || !console.borrow().pending.is_empty();
         }
         // Animation frames follow the display: callbacks run once the panel has
         // taken the previous frame, at most 60 times a second, and their
@@ -1533,7 +1695,7 @@ fn run() -> Result<(), String> {
                 if runtime.animation_frame() {
                     if let Err(error) = refresh(&mut runtime, &device, &mut renderer) {
                         println!("console.error: Renderer failure: {error}");
-                        let _ = runtime.command_without_snapshot("dispose");
+                        runtime.host_dispose();
                         renderer = None;
                     }
                 }
@@ -1549,29 +1711,56 @@ fn run() -> Result<(), String> {
             let ready = unsafe { uvm_display_busy() } == 0;
             if let Err(error) = ready.then(|| present(&runtime, scene, &device)).unwrap_or(Ok(())) {
                 println!("console.error: Renderer failure: {error}");
-                let _ = runtime.command_without_snapshot("dispose");
+                runtime.host_dispose();
                 renderer = None;
             }
         }
-        // Wake in time for a requested animation frame; the display task wakes
-        // the owner itself when the panel has caught up.
-        #[cfg(feature = "gui")]
-        let wait = if runtime.has_animation_frames() {
-            let remaining = FRAME_MICROS - (unsafe { uvm_monotonic_us() } - frame_started);
-            (remaining / 1000.).ceil().clamp(1., 5.) as u32
-        } else {
-            5
-        };
-        #[cfg(not(feature = "gui"))]
-        let wait = 5;
-        unsafe {
-            #[cfg(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem))]
-            uvm_owner_wait(wait);
-            #[cfg(not(any(feature = "gui", feature = "threading", uvm_touch, uvm_audio, uvm_network, uvm_filesystem)))]
-            uvm_delay(wait);
+        // Sleep until the earliest of: the runtime's next timer, LVGL's next
+        // timer and the next animation frame. Display transfers, touch, GPIO
+        // interrupts, UART input (and console input in test and profiling
+        // builds), native completions and worker threads wake the owner
+        // sooner. Nothing is polled on a fixed period.
+        let mut wait = runtime
+            .idle_timeout()
+            .map(|timeout| timeout.as_nanos().div_ceil(1000).min(u128::from(u64::MAX)) as u64);
+        let mut sooner = |micros: u64| wait = Some(wait.map_or(micros, |wait| wait.min(micros)));
+        // Native service backlogs drain only while the runtime polls them.
+        if more || runtime.is_live() && device.borrow().backlog() {
+            sooner(0);
         }
+        // Queued UART output has no completion wakeup.
+        if device.borrow().tx.iter().any(|queue| !queue.is_empty()) {
+            sooner(TX_RETRY_MICROS);
+        }
+        #[cfg(feature = "gui")]
+        if let Some((_, scene)) = renderer.as_ref() {
+            let next = scene.next_timer();
+            if next != u32::MAX {
+                sooner(micros_until(lvgl_prepared + f64::from(next) * 1000.0));
+            }
+            // A busy panel wakes the owner itself once it has caught up.
+            if runtime.has_animation_frames() && unsafe { uvm_display_busy() } == 0 {
+                sooner(micros_until(frame_started + FRAME_MICROS));
+            }
+        }
+        let wait = wait.map_or(IDLE_LIMIT_MICROS, |wait| wait.min(IDLE_LIMIT_MICROS));
+        unsafe { uvm_owner_sleep(wait as u32) };
     }
 }
+/// The console commands this build accepts, for the boot banner. Only test
+/// and profiling builds read console input; input commands exist only in
+/// `--test-mode` builds.
+#[cfg(feature = "console-input")]
+#[no_mangle]
+pub extern "C" fn uvm_console_commands() -> *const core::ffi::c_char {
+    let commands: &'static [u8] = if cfg!(feature = "test-mode") {
+        b"reset, dispose, reboot, profile, profile reset, snapshot, click ID, change ID VALUE, input ID true|false|NUMBER|text TEXT|hex UTF8HEX, touch X Y, serial PORT HEX\0"
+    } else {
+        b"reset, dispose, reboot, profile, profile reset\0"
+    };
+    commands.as_ptr().cast()
+}
+
 #[no_mangle]
 pub extern "C" fn uvm_firmware_main() {
     if let Err(error) = run() {

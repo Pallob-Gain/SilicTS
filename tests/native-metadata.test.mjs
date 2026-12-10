@@ -27,7 +27,13 @@ function run(command, args) {
 	return p.stdout;
 }
 
-test('native metadata writer matches legacy values and its bounded descriptor decodes without JSON', {
+function slice(source, start, end) {
+	const from = source.indexOf(start), to = source.indexOf(end, from);
+	assert.ok(from >= 0 && to > from, `${start} must precede ${end}`);
+	return source.slice(from, to);
+}
+
+test('HTTP request metadata is written as a bounded typed descriptor without JSON', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 }, () => {
 	assert.ok(clang, missing);
@@ -35,42 +41,48 @@ test('native metadata writer matches legacy values and its bounded descriptor de
 	const dir = mkdtempSync(join(root, 'out', 'native-metadata-'));
 	try {
 		const source = readFileSync(join(includes, 'uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
-		const helpers = source.slice(source.indexOf('static void data_value('), source.indexOf('static void deadline('));
-		assert.ok(helpers.includes('metadata_result') && helpers.includes('metadata_json_size'));
+		assert.doesNotMatch(source, /cJSON/);
+		const helpers = slice(source, 'static void data_result(', 'static void deadline(');
+		const writer = slice(source, 'static void request_metadata(', 'static void handle_result(');
+		// The admission bound is still the escaped JSON size of the old reply, so
+		// accepted requests are unchanged; the device never builds that text.
+		const value = '\b\f\n\r\t\u0001\\"é';
+		const escaped = Buffer.byteLength(JSON.stringify({ method: 'GET', path: '/a"b', headers: { 'x-test': value } }));
 		writeFileSync(join(dir, 'test.c'), String.raw`
 #include <assert.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "cJSON.h"
 #include "uvm_native_data.h"
 #define CHUNK 4096
-#define RESULT_STRING 2
 #define RESULT_DATA 6
-typedef struct {bool typed;int kind;uint8_t *bytes;size_t length;} job_t;
-static void result(job_t*j,int kind,const void*bytes,size_t n){free(j->bytes);j->kind=kind;j->bytes=malloc(n+1);assert(j->bytes);memcpy(j->bytes,bytes,n);j->bytes[n]=0;j->length=n;}
-static void fail(job_t*j,const char*message){result(j,5,message,strlen(message));}
-` + helpers + String.raw`
-int main(int argc,char**argv){assert(argc==2);job_t legacy={0},typed={.typed=true};
- cJSON *metadata=cJSON_CreateObject();cJSON_AddStringToObject(metadata,"path","/a\"b");cJSON *headers=cJSON_AddObjectToObject(metadata,"headers");cJSON_AddStringToObject(headers,"x-test","\b\f\n\r\t\1\\\"\xc3\xa9");
- char *json=cJSON_PrintUnformatted(metadata);assert(json&&metadata_json_size(metadata,0)==strlen(json));free(json);
- metadata_result(&legacy,metadata);metadata_result(&typed,metadata);assert(legacy.kind==2&&typed.kind==6&&typed.length>4&&!memcmp(typed.bytes,"UMD\1",4));
- FILE *file=fopen(argv[1],"wb");assert(file);assert(fwrite(typed.bytes,1,typed.length,file)==typed.length);fclose(file);
- json_result(&legacy,cJSON_Duplicate(metadata,true));assert(legacy.kind==2);cJSON_Delete(metadata);free(legacy.bytes);free(typed.bytes);
- uvm_data_writer w=uvm_data_begin();uint8_t bytes[16384]={0};uvm_data_raw(&w,bytes,sizeof(bytes));assert(w.failed&&w.length==4&&w.capacity<=16384);free(w.bytes);
+typedef struct {int result_kind;uint8_t *output;size_t output_len;} job_t;
+typedef struct {int method;char *request_headers;unsigned request_headers_count;} resource_t;
+static void result_owned(job_t*j,int kind,uint8_t*bytes,size_t n){j->result_kind=kind;j->output=bytes;j->output_len=n;}
+static void fail(job_t*j,const char*message){(void)message;j->result_kind=5;}
+static const char *http_method_str(int method){assert(method==1);return "GET";}
+` + helpers + writer + String.raw`
+int main(int argc,char**argv){assert(argc==2);
+ static char block[]="/a\"b\0x-test\0\b\f\n\r\t\1\\\"\xc3\xa9";
+ assert(request_metadata_size("GET",block,1)==${escaped});
+ assert(request_metadata_size("GET",block,0)==strlen("{\"method\":\"GET\",\"path\":\"/a\\\"b\",\"headers\":{}}"));
+ resource_t r={.method=1,.request_headers=block,.request_headers_count=1};job_t typed={0};
+ request_metadata(&typed,&r);assert(typed.result_kind==RESULT_DATA&&typed.output_len>4&&!memcmp(typed.output,"UMD\1",4));
+ FILE *file=fopen(argv[1],"wb");assert(file);assert(fwrite(typed.output,1,typed.output_len,file)==typed.output_len);fclose(file);free(typed.output);
+ uvm_data_writer w=uvm_data_begin();uint8_t bytes[16384]={0};uvm_data_raw(&w,bytes,sizeof(bytes));assert(w.failed&&w.length==4&&w.capacity<=16384);
+ job_t failed={0};data_result(&failed,&w);assert(failed.result_kind==5&&!failed.output);
  w=uvm_data_begin();uvm_data_number(&w,0.0/0.0);assert(w.failed);free(w.bytes);
  return 0;}
 `);
-		const json = join(root, '.cache/esp/esp-idf/components/json/cJSON');
 		const binary = join(dir, 'writer' + (process.platform === 'win32' ? '.exe' : ''));
-		run(clang, ['-std=c11', '-O2', '-I', includes, '-I', json, join(dir, 'test.c'), join(json, 'cJSON.c'), '-o', binary]);
+		run(clang, ['-std=c11', '-O2', '-I', includes, join(dir, 'test.c'), '-o', binary]);
 		const data = join(dir, 'metadata.bin');
 		run(binary, [data]);
 		writeFileSync(join(dir, 'reader.rs'), String.raw`
 use uvm_runtime::native_async::OwnedData;
 fn main(){let bytes=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
- let value=OwnedData::decode_native(&bytes).unwrap();assert_eq!(value,OwnedData::Object(vec![("path".into(),OwnedData::String("/a\"b".into())),("headers".into(),OwnedData::Object(vec![("x-test".into(),OwnedData::String("\u{8}\u{c}\n\r\t\u{1}\\\"\u{e9}".into()))]))]));
+ let value=OwnedData::decode_native(&bytes).unwrap();assert_eq!(value,OwnedData::Object(vec![("method".into(),OwnedData::String("GET".into())),("path".into(),OwnedData::String("/a\"b".into())),("headers".into(),OwnedData::Object(vec![("x-test".into(),OwnedData::String("\u{8}\u{c}\n\r\t\u{1}\\\"\u{e9}".into()))]))]));
  for n in 0..bytes.len(){assert!(OwnedData::decode_native(&bytes[..n]).is_err());}
 }
 `);

@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -45,10 +46,10 @@ test('headless EOF keeps an interval alive until its callback clears it', () => 
 	const input = compile(`let count=0;const interval=setInterval(()=>{
 		count++;console.log(count);if(count===3)clearInterval(interval);
 	},5);`);
-	const result = spawnSync(runtime, [input], { cwd: root, input: '', encoding: 'utf8', timeout: 10000, windowsHide: true });
+	const result = spawnSync(runtime, [input], { cwd: root, input: '', encoding: 'latin1', timeout: 10000, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(snapshots(result.stdout).flatMap(reply => reply.logs), ['1', '2', '3']);
+	assert.deepEqual(decodeOutput(result.stdout).flatMap(reply => reply.logs), ['1', '2', '3']);
 });
 
 async function recover(command) {
@@ -61,7 +62,7 @@ async function recover(command) {
 		await new Promise((resolveRun, reject) => {
 			const deadline = setTimeout(() => { child.kill(); reject(new Error(`Async recovery timed out: ${stderr}`)); }, 10000);
 			child.stderr.on('data', chunk => { stderr += chunk; });
-			child.stdout.on('data', chunk => {
+			replyLines(child.stdout).on('data', chunk => {
 				buffer += chunk;
 				let newline;
 				while ((newline = buffer.indexOf('\n')) >= 0) {

@@ -10,6 +10,7 @@ import {compileSource} from '../compiler/index.mjs';
 import {crc32} from '../compiler/bytecode.mjs';
 import {collectionCases} from './collection-fixtures.mjs';
 import {packageSections} from './package-sections.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 let temporary,sequence=0;
@@ -18,7 +19,7 @@ after(()=>{if(temporary){assert.equal(dirname(resolve(temporary)),output);rmSync
 for(const fixture of collectionCases)test(fixture.name,async()=>{
 	const source=fixture.source+`\nconsole.log('collection fixture done');`;
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
-	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
+	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding: 'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
 	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),Math.max(26,fixture.version));
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
@@ -27,7 +28,7 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	await new Promise((resolve,reject)=>{
 		const timeout=setTimeout(()=>{child.kill();reject(new Error(`Execution timed out: ${logs.join('\n')}\n${stderr}`));},15000);
 		child.on('error',error=>{clearTimeout(timeout);reject(error);});child.stderr.on('data',chunk=>stderr+=chunk);
-		child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
+		replyLines(child.stdout).on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
 			try{const reply=JSON.parse(line);assert.equal(reply.faulted,false,line);logs.push(...reply.logs);if(reply.logs.includes('collection fixture done')){complete=true;child.stdin.end('quit\n');}}
 			catch(error){clearTimeout(timeout);child.kill();reject(error);}
 		}});
@@ -61,9 +62,9 @@ test('Map and Set validate callbacks even when empty and retain fatal operand po
 	for(const constructor of ['new Map()','new Map([[1,2]])','new Set()','new Set([1])']) {
 		const source=`try{${constructor}.forEach(123 as any);console.log('unexpected');}catch(error){console.log('unexpected catch');}finally{console.log('unexpected finally');}`;
 		const file=join(temporary,`invalid-${sequence++}.uvm`);writeFileSync(file,compileSource(source,{fileName:join(temporary,'main.ts')}));
-		const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
+		const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 		assert.equal(result.status,1,result.stderr||result.stdout);
-		const snapshot=JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);assert.equal(snapshot.faulted,true);
+		const snapshot=decodeOutput(result.stdout)[0];assert.equal(snapshot.faulted,true);
 		assert.deepEqual(snapshot.logs,[]);assert.match(snapshot.failure.message,/callable|callback|function/i);
 	}
 });
@@ -74,13 +75,13 @@ test('collection instructions cannot be loaded by changing only the package vers
 	const legacyEnd=packageSections(binary).resources;
 	binary.write('UVMD',0,'ascii');binary.writeUInt16LE(13,4);binary.writeUInt16LE(13,6);
 	const file=join(temporary,'downgraded.uvm');writeFileSync(file,binary);
-	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
+	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 	assert.equal(result.status,1,result.stderr||result.stdout);assert.match(result.stderr,/trailing payload bytes/i);
 	// Remove newer sections too, so validation reaches the version-gated collection opcode.
 	const legacy=Buffer.from(binary.subarray(0,legacyEnd));
 	legacy.writeUInt32LE(legacy.length-16,8);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);
 	writeFileSync(file,legacy);
-	const checked=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
+	const checked=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 	assert.equal(checked.status,1,checked.stderr||checked.stdout);assert.match(checked.stderr,/invalid instruction|collection.*(?:UVM14|version 14)/i);
 });
 
@@ -92,9 +93,9 @@ test('imported aliases and namespace reads share one named function identity',()
 	const fileName=join(temporary,'main.ts'),binary=compileSource(source,{fileName,files:{'key.ts':module}}),file=join(temporary,'aliases.uvm');writeFileSync(file,binary);
 	writeFileSync(join(temporary,'key.mjs'),ts.transpileModule(module,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
 	writeFileSync(join(temporary,'aliases.mjs'),ts.transpileModule(source.replaceAll("'./key'","'./key.mjs'"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
-	const oracle=spawnSync(process.execPath,[join(temporary,'aliases.mjs')],{encoding:'utf8',windowsHide:true,timeout:10000});assert.equal(oracle.status,0,oracle.stderr);
-	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);
-	assert.deepEqual(JSON.parse(result.stdout.trim().split(/\r?\n/)[0]).logs,oracle.stdout.trimEnd().split(/\r?\n/));
+	const oracle=spawnSync(process.execPath,[join(temporary,'aliases.mjs')],{encoding: 'utf8',windowsHide:true,timeout:10000});assert.equal(oracle.status,0,oracle.stderr);
+	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);
+	assert.deepEqual(decodeOutput(result.stdout)[0].logs,oracle.stdout.trimEnd().split(/\r?\n/));
 });
 
 test('collection brand checks remain pure inside reactive helper expressions',()=>{
@@ -103,6 +104,6 @@ test('collection brand checks remain pure inside reactive helper expressions',()
 		function label(value:unknown):string{return value instanceof Map?'map':value instanceof Set?'set':'scalar';}
 		function Screen(){return <View><Text>{label(count.value)}</Text></View>;}render(Screen,{display});`;
 	const file=join(temporary,'pure-brands.uvm');writeFileSync(file,compileSource(source,{fileName:join(temporary,'main.tsx')}));
-	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);
-	const snapshot=JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);assert.equal(snapshot.faulted,false);assert.equal(snapshot.widgets[1].text,'scalar');
+	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);
+	const snapshot=decodeOutput(result.stdout)[0];assert.equal(snapshot.faulted,false);assert.equal(snapshot.widgets[1].text,'scalar');
 });

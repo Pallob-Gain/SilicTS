@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -21,10 +22,10 @@ function compile(source, files = {}, options = {}) {
 function execute(binary, commands = [], args = []) {
 	const file = join(temporary, `${sequence++}.uvm`);
 	writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeOutput(result.stdout) };
 }
 function healthy(result) {
 	assert.equal(result.status, 0, result.stderr);
@@ -126,7 +127,7 @@ test('imported loop helpers remain pure and preserve reactive dependencies', () 
 		render(Screen,{display});`, {
 		'logic.ts': `export function sum(limit:number):number{let sum=0;for(let index=0;index<limit;index++){if(index===1)continue;if(index===5)break;sum+=index;}return sum;}`,
 	}, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	const result = execute(binary, ['click 2', 'reset']);
 	healthy(result);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ['5', '9', '5']);

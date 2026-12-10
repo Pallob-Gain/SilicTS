@@ -1,5 +1,7 @@
 // uVM binary contract fixtures. Project license not yet selected.
 // Independent fixture encoder: deliberately permits invalid references/opcodes.
+import { createBoardPolicy } from '../hardware/catalog.mjs';
+import { FontAssets } from '../compiler/fonts.mjs';
 export function crc32(bytes) {
 	let crc = 0xffffffff;
 	for (const byte of bytes) {
@@ -39,4 +41,17 @@ export function fixture({ constants = [null, "root", "{}"], states = [], functio
 	header.write("UVM1"); header.writeUInt16LE(1, 4); header.writeUInt16LE(1, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
+}
+
+/**
+ * Upgrade a hand-assembled program with widgets into a valid UVM37 GUI package
+ * description for encodePackage: a 64x64 virtual display, the desktop board
+ * policy, the default font table and empty compiled style records.
+ */
+export function guiFixture(program) {
+	const application = { peripherals: [], uarts: [], ...program.application };
+	application.display = { driver: 'virtual', width: 64, height: 64, connection: null, rotation: 0, mirrorX: false, mirrorY: false, colorOrder: 'rgb', invertColor: false, ...application.display };
+	application.boardPolicy = createBoardPolicy('desktop', application);
+	const widgets = program.widgets.map(widget => ({ styleRecord: Buffer.from([0]), ...widget }));
+	return { resources: [], gpioCallbacks: [], ...program, application, widgets, fonts: new FontAssets().finish(widgets) };
 }

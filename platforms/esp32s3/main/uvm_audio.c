@@ -20,7 +20,8 @@
 #define AUDIO_HANDLE 18
 #define AUDIO_IO_SLICE_MS 20
 
-typedef enum { AUDIO_OPEN, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_ENCODED_INFO_TYPED } audio_operation;
+/* Codes follow AUDIO_OPERATIONS in platforms/esp32s3/src/audio.rs (index + 1). */
+typedef enum { AUDIO_OPEN=1, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_OPERATION_END } audio_operation;
 typedef struct {
     uint64_t token, created_handle;
     audio_operation operation;
@@ -148,14 +149,10 @@ static void encoded_operation(audio_job *j){
     if(!valid_handle(j))return;
     if(!decoder){fail(j,"EINVAL","Compressed operation used with a PCM handle");return;}
     esp_err_t status=ESP_OK;
-    if(j->operation==AUDIO_ENCODED_INFO_TYPED){
+    if(j->operation==AUDIO_ENCODED_INFO){
         j->output=malloc(sizeof(uvm_audio_status));if(!j->output){fail(j,"ENOMEM","Audio status allocation failed");return;}
         status=uvm_audio_decode_snapshot(decoder,(uvm_audio_status *)j->output);
         if(status==ESP_OK){j->kind=6;j->output_length=sizeof(uvm_audio_status);}
-    }else if(j->operation==AUDIO_ENCODED_INFO){
-        j->output=malloc(768);if(!j->output){fail(j,"ENOMEM","Audio info allocation failed");return;}
-        status=uvm_audio_decode_info(decoder,(char *)j->output,768);
-        if(status==ESP_OK){j->kind=2;j->output_length=strlen((char *)j->output);}
     }else if(j->operation==AUDIO_ENCODED_PAUSE){
         const uvm_native_argument *argument=uvm_native_arg(j->arguments,1);
         if(!argument || argument->tag!=UVM_NATIVE_BOOLEAN){fail(j,"EINVAL","Audio pause requires a boolean");return;}
@@ -293,29 +290,24 @@ static void worker_loop(void *unused){
         ulTaskNotifyTake(pdTRUE,wait);
     }}
 }
-static bool parse_operation(const uint8_t *name,audio_operation *operation,uint32_t *count){
-    if(!name)return false;
-    const char *names[]={"silicts.audio.open","silicts.audio.read","silicts.audio.write","silicts.audio.volume","silicts.audio.close","silicts.audio.drain"};
-    const uint32_t counts[]={3,3,3,2,1,2};
-    for(int n=0;n<6;n++)if(!strcmp((const char *)name,names[n])){*operation=(audio_operation)n;*count=counts[n];return true;}
-    if(!strcmp((const char *)name,"silicts.audio.gain")){*operation=AUDIO_GAIN;*count=2;return true;}
-#if UVM_AUDIO_MP3
-    if(!strcmp((const char *)name,"silicts.audio.mp3.open")){*operation=AUDIO_MP3_OPEN;*count=1;return true;}
+/* Argument counts by code; unlinked codecs reject their codes. */
+static bool parse_operation(uint32_t code,audio_operation *operation,uint32_t *count){
+    static const uint8_t counts[AUDIO_OPERATION_END]={0,3,3,3,2,1,2,2,1,1,3,2,1,2};
+    if(!code||code>=AUDIO_OPERATION_END)return false;
+#if !UVM_AUDIO_MP3
+    if(code==AUDIO_MP3_OPEN)return false;
 #endif
-#if UVM_AUDIO_AAC
-    if(!strcmp((const char *)name,"silicts.audio.aac.open")){*operation=AUDIO_AAC_OPEN;*count=1;return true;}
+#if !UVM_AUDIO_AAC
+    if(code==AUDIO_AAC_OPEN)return false;
 #endif
-#if UVM_AUDIO_DECODE
-    if(!strcmp((const char *)name,"silicts.audio.encoded.info.typed")){*operation=AUDIO_ENCODED_INFO_TYPED;*count=1;return true;}
-    const char *encoded_names[]={"silicts.audio.encoded.write","silicts.audio.encoded.finish","silicts.audio.encoded.info","silicts.audio.encoded.pause"};
-    const uint32_t encoded_counts[]={3,2,1,2};
-    for(int n=0;n<4;n++)if(!strcmp((const char *)name,encoded_names[n])){*operation=(audio_operation)(AUDIO_ENCODED_WRITE+n);*count=encoded_counts[n];return true;}
+#if !UVM_AUDIO_DECODE
+    if(code>=AUDIO_ENCODED_WRITE)return false;
 #endif
-    return false;
+    *operation=(audio_operation)code;*count=counts[code];return true;
 }
-int uvm_audio_submit(uint64_t token,const uint8_t *name,const uvm_native_argument *arguments,uint32_t count){
+int uvm_audio_submit(uint64_t token,uint32_t code,const uvm_native_argument *arguments,uint32_t count){
     audio_operation operation;uint32_t required;
-    if(!token||!parse_operation(name,&operation,&required)||count!=required)return -1;
+    if(!token||!parse_operation(code,&operation,&required)||count!=required)return -1;
     if(!driver)driver=UVM_AUDIO_SELECTED_DRIVER();
     if(!driver)return -1;
     if(!worker&&xTaskCreate(worker_loop,"silicts-audio",6144,NULL,5,&worker)!=pdPASS)return -1;

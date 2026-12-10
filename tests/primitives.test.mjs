@@ -9,6 +9,7 @@ import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { root, runtime, execute } from './thread-fixtures.mjs';
 import { arithmetic, arithmeticLogs, boundaries, boundaryLogs, shared, sharedLogs } from './primitive-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 mkdirSync(join(root,'out'),{recursive:true});
 const directory=mkdtempSync(join(root,'out','primitives-'));
@@ -57,9 +58,9 @@ test('typed UI state wraps through clicks and restores its exact kind on reset',
 			<Button onClick={()=>{count.value++;}}>Increment</Button></View>;}`},
 	});
 	writeFileSync(input,bytes);
-	const result=spawnSync(runtime,[input],{cwd:root,windowsHide:true,encoding:'utf8',input:'click 2\nreset\nquit\n',timeout:15000});
+	const result=spawnSync(runtime,[input],{cwd:root,windowsHide:true,encoding:'latin1',input:'click 2\nreset\nquit\n',timeout:15000});
 	assert.equal(result.status,0,result.stderr);
-	const snapshots=result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
+	const snapshots=decodeOutput(result.stdout);
 	assert.ok(snapshots.every(snapshot=>!snapshot.faulted),result.stdout);
 	assert.deepEqual(snapshots.slice(0,3).map(snapshot=>snapshot.widgets.find(widget=>widget.kind==='Text').text),['255','0','255']);
 });

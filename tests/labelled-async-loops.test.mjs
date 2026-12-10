@@ -7,7 +7,9 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
+import {compileApp} from './bootstrap.mjs';
 import {cases,marker} from './labelled-async-loops-fixtures.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 let temporary,sequence=0;
@@ -17,7 +19,7 @@ for(const fixture of cases)test(fixture.name,async()=>{
 	const source=fixture.source+`
 console.log('${marker}');`;
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
-	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
+	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding: 'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
 	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),Math.max(26,fixture.version??0));
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
@@ -26,7 +28,7 @@ console.log('${marker}');`;
 	await new Promise((resolve,reject)=>{
 		const timeout=setTimeout(()=>{child.kill();reject(new Error(`Execution timed out: ${logs.join('\n')}\n${stderr}`));},15000);
 		child.once('error',error=>{clearTimeout(timeout);reject(error);});child.stderr.on('data',chunk=>stderr+=chunk);
-		child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
+		replyLines(child.stdout).on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
 			try{const reply=JSON.parse(line);assert.equal(reply.faulted,false,line);logs.push(...reply.logs);if(reply.logs.includes(marker)){if(++runs===1)child.stdin.write('reset\n');else if(runs===2)child.stdin.write('dispose\nreset\n');else child.stdin.end('quit\n');}}
 			catch(error){clearTimeout(timeout);child.kill();reject(error);}
 		}});
@@ -55,7 +57,7 @@ test('disposal cancels a pending for-await value without resuming stale finalize
 	await new Promise((resolve,reject)=>{
 		const timeout=setTimeout(()=>{child.kill();reject(new Error('Pending iteration did not terminate: '+stderr));},10000);
 		child.once('error',error=>{clearTimeout(timeout);reject(error);});child.stderr.on('data',chunk=>stderr+=chunk);
-		child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
+		replyLines(child.stdout).on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
 			try{const snapshot=JSON.parse(line);assert.equal(snapshot.faulted,false,line);logs.push(...snapshot.logs);
 				if(snapshot.logs.includes('pending')&&++starts===1)child.stdin.write('dispose\nreset\n');
 				if(snapshot.logs.includes(marker)){complete=true;child.stdin.end('quit\n');}
@@ -66,7 +68,7 @@ test('disposal cancels a pending for-await value without resuming stale finalize
 	assert.deepEqual(logs,['pending','pending','resumed 7','cleanup',marker]);
 });
 
-test('legacy direct TSX handlers retain scalar loops and labelled exits in UVM1',()=>{
+test('TSX handlers retain scalar loops and labelled exits',()=>{
 	const source=`import {View,Text,Button,state} from '@uvm/ui';
 export function App(){const count=state(0);return <View><Text>{count.value}</Text><Button onClick={()=>{
 	let total=0;
@@ -76,11 +78,11 @@ export function App(){const count=state(0);return <View><Text>{count.value}</Tex
 	stop:{total+=5;break stop;total+=100;}
 	count.value=total;
 }}>Run</Button></View>;}`;
-	const file=join(temporary,'legacy-loops.uvm'),binary=compileSource(source,{fileName:join(temporary,'app.tsx')});
-	assert.equal(binary.readUInt16LE(4),1);writeFileSync(file,binary);
-	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'click 2\nquit\n',encoding:'utf8',timeout:10000});
+	const file=join(temporary,'tsx-loops.uvm'),binary=compileApp(source,{fileName:join(temporary,'main.ts')});
+	assert.equal(binary.readUInt16LE(4),37);writeFileSync(file,binary);
+	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'click 2\nquit\n',encoding:'latin1',timeout:10000});
 	assert.equal(result.status,0,result.stderr);
-	const replies=result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+	const replies=decodeOutput(result.stdout);
 	assert.ok(replies.every(reply=>!reply.faulted),result.stdout);
 	assert.deepEqual(replies.at(-1).states,[{id:0,name:'count',value:40}]);
 });

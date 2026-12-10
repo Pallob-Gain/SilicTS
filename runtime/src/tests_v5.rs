@@ -32,6 +32,7 @@ pub(super) fn images() -> Package {
         parent: Some(0),
         text: "".into(),
         style: "{}".into(),
+        style_revision: 0,
     });
     package.events.push(None);
     package.assets.items.push(Asset {
@@ -108,6 +109,7 @@ fn reused_assets_and_all_fits_reference_one_immutable_pixel_buffer() {
             parent: Some(0),
             text: "".into(),
             style: "{}".into(),
+            style_revision: 0,
         });
         package.events.push(None);
         package.assets.images.push(Some(ImageRef { asset: 0, fit }));
@@ -264,6 +266,7 @@ fn images_cannot_have_text_bindings_click_handlers_or_children() {
         parent: Some(3),
         text: "".into(),
         style: "{}".into(),
+        style_revision: 0,
     });
     package.events.push(None);
     assert!(Package::from_bytes(&encode(&package))

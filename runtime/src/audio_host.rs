@@ -80,11 +80,11 @@ impl Service {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if !((request.version == 1)
-            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
-            || !super::BINDINGS.iter().any(|b| {
-                b.name == request.operation && b.parameters.len() == request.arguments.len()
-            })
+        if !super::BINDINGS.iter().any(|b| {
+            b.name == request.operation
+                && b.version == request.version
+                && b.parameters.len() == request.arguments.len()
+        })
         {
             return Err(StartError::Rejected(error(
                 "EINVAL",
@@ -328,11 +328,7 @@ impl Service {
                     levels: [0; 8],
                     error: String::new(),
                 };
-                Ok(if request.version == 2 {
-                    OwnedValue::Data(info.metadata())
-                } else {
-                    OwnedValue::String(info.json())
-                })
+                Ok(OwnedValue::Data(info.metadata()))
             }
             "silicts.audio.read" => {
                 let count = integer(args.get(1), MAX_CHUNK as u32)? as usize;

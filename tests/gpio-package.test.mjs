@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodePackage, crc32, OP } from '../compiler/bytecode.mjs';
+import { guiFixture } from './package-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -140,7 +141,7 @@ test('UVMC native effects remain forbidden directly and transitively in reactive
 			program.functions[2].instructions = [[OP.CALL, 0, 3, 0], [OP.RETURN, 0, 0, 0]];
 		} else program.functions[2] = native;
 		program.bindings = [{ widget: 1, fn: 2 }];
-		rejects(program, /binding/i);
+		rejects(guiFixture(program), /binding/i);
 	}
 });
 

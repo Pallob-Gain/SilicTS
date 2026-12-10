@@ -2,14 +2,13 @@
 // Project license not selected. The C worker never receives managed VM values.
 use crate::native_transport::{decode_handle, Argument, Arguments};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::CString;
 use uvm_runtime::native_async::{
     CompletionSender, OperationId, Outcome, OwnedValue, Request, SendErrorKind, StartError,
 };
 extern "C" {
     fn uvm_filesystem_submit(
         token: u64,
-        operation: *const u8,
+        operation: u32,
         arguments: *const Argument,
         count: u32,
     ) -> i32;
@@ -19,18 +18,36 @@ extern "C" {
         token: *mut u64,
         kind: *mut i32,
         number: *mut f64,
-        bytes: *mut u8,
-        capacity: u32,
+        bytes: *mut *const u8,
         length: *mut u32,
     ) -> i32;
     fn uvm_filesystem_shutdown() -> i32;
     fn uvm_filesystem_ready() -> i32;
 }
+/// Binding names in the C worker's order: index + 1 is the operation code.
+pub(crate) const FILESYSTEM_OPERATIONS: &[&str] = &[
+    "silicts.fs.mount",
+    "silicts.fs.unmount",
+    "silicts.fs.format",
+    "silicts.fs.open",
+    "silicts.fs.read",
+    "silicts.fs.write",
+    "silicts.fs.sync",
+    "silicts.fs.close",
+    "silicts.fs.stat",
+    "silicts.fs.readdir",
+    "silicts.fs.mkdir",
+    "silicts.fs.unlink",
+    "silicts.fs.rmdir",
+    "silicts.fs.rename",
+];
 #[derive(Default)]
 pub struct Filesystem {
     next: u64,
     pending: BTreeMap<u64, (OperationId, CompletionSender)>,
     retry: VecDeque<(u64, CompletionSender, Outcome)>,
+    /// The last poll stopped at its batch limit.
+    more: bool,
 }
 impl Filesystem {
     pub fn ready(&self) -> bool {
@@ -41,11 +58,14 @@ impl Filesystem {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if !(request.version == 1
-            || request.version == 2
-                && matches!(request.operation, "silicts.fs.stat" | "silicts.fs.readdir"))
-            || self.pending.len() >= 16
-        {
+        // The package loader already matched the binding and its version.
+        let operation = FILESYSTEM_OPERATIONS
+            .iter()
+            .position(|name| *name == request.operation)
+            .ok_or_else(|| StartError::Trap("Unknown filesystem operation".into()))?
+            as u32
+            + 1;
+        if self.pending.len() >= 16 {
             return Err(StartError::Rejected(
                 "EBUSY: filesystem request capacity reached".into(),
             ));
@@ -55,13 +75,6 @@ impl Filesystem {
                 StartError::Rejected(message) => StartError::Rejected(format!("EINVAL: {message}")),
                 error => error,
             })?;
-        let name = if request.version == 2 {
-            format!("{}.typed", request.operation)
-        } else {
-            request.operation.to_owned()
-        };
-        let operation = CString::new(name)
-            .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
             .checked_add(1)
@@ -70,7 +83,7 @@ impl Filesystem {
         if unsafe {
             uvm_filesystem_submit(
                 token,
-                operation.as_ptr().cast(),
+                operation,
                 arguments.as_ptr(),
                 arguments.len(),
             )
@@ -119,40 +132,48 @@ impl Filesystem {
         }
         Ok(())
     }
+    /// True while completions may remain after one bounded owner turn, or
+    /// wait for room in the runtime's queue: the owner polls again at once.
+    pub fn backlog(&self) -> bool {
+        self.more || !self.retry.is_empty()
+    }
     pub fn poll(&mut self) -> Result<(), String> {
         if self.pending.is_empty() {
+            self.more = false;
             return Ok(());
         }
         for _ in 0..self.retry.len() {
             let (token, sender, outcome) = self.retry.pop_front().unwrap();
             self.deliver(token, sender, outcome)?;
         }
-        let mut bytes = vec![0u8; 16384];
+        self.more = true;
         for _ in 0..16 {
             let (mut token, mut kind, mut number, mut length) = (0, 0, 0.0, 0);
+            let mut pointer: *const u8 = std::ptr::null();
             let status = unsafe {
-                uvm_filesystem_next(
-                    &mut token,
-                    &mut kind,
-                    &mut number,
-                    bytes.as_mut_ptr(),
-                    bytes.len() as u32,
-                    &mut length,
-                )
+                uvm_filesystem_next(&mut token, &mut kind, &mut number, &mut pointer, &mut length)
             };
             if status == 0 {
+                self.more = false;
                 break;
             }
-            if status != 1 || length as usize > bytes.len() {
+            if status != 1 || length > 16384 || (length != 0 && pointer.is_null()) {
                 return Err("Filesystem completion transport invariant failed".into());
             }
             let Some((_, sender)) = self.pending.get(&token).cloned() else {
                 unsafe { uvm_filesystem_cancel(token) };
                 continue;
             };
-            let data = &bytes[..length as usize];
+            // Borrowed until this token is acknowledged or cancelled below; each
+            // result is copied once into its owned value.
+            let data: &[u8] = if length == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(pointer, length as usize) }
+            };
             let text = || {
-                String::from_utf8(data.to_vec())
+                std::str::from_utf8(data)
+                    .map(str::to_owned)
                     .map_err(|_| "Filesystem returned invalid UTF-8".to_string())
             };
             let outcome = match kind {
@@ -187,6 +208,7 @@ impl Filesystem {
         }
         self.pending.clear();
         self.retry.clear();
+        self.more = false;
         if unsafe { uvm_filesystem_shutdown() } != 0 {
             println!("console.error: Filesystem cleanup still pending; storage will remain unavailable until it completes");
         }

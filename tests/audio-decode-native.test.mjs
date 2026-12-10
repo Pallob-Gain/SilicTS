@@ -79,18 +79,18 @@ int main(void){
  uint8_t data[417*80];for(unsigned i=0;i<80;i++)memcpy(data+i*417,mp3,417);
  /* Fragment headers and frames across unrelated source packet boundaries. */
  for(size_t i=0;i<sizeof(data);){size_t take=137;if(take>sizeof(data)-i)take=sizeof(data)-i;assert(uvm_audio_decode_write(s,data+i,take,&n,1000,NULL,NULL)==ESP_OK&&n==take);i+=take;}
- assert(writes==0);char info[768];assert(uvm_audio_decode_info(s,info,sizeof(info))==ESP_OK&&strstr(info,"paused"));
+ assert(writes==0);uvm_audio_status info;assert(uvm_audio_decode_snapshot(s,&info)==ESP_OK&&info.state==2);
  assert(uvm_audio_decode_volume(s,20,NULL,NULL)==ESP_OK);
  assert(uvm_audio_decode_pause(s,false,NULL,NULL)==ESP_OK);
  assert(uvm_audio_decode_finish(s,5000,NULL,NULL)==ESP_OK);
  assert(s->decoded==1152*80&&s->submitted==s->decoded&&s->channels==2&&s->sample_rate==44100&&s->ended&&opens==1);
- assert(uvm_audio_decode_info(s,info,sizeof(info))==ESP_OK&&strstr(info,"\"levels\":[0,0,0,0,0,0,0,0]"));
+ assert(uvm_audio_decode_snapshot(s,&info)==ESP_OK);for(int i=0;i<8;i++)assert(info.levels[i]==0);
  assert(uvm_audio_decode_close(&s)==ESP_OK&&!s&&closes==1);
  /* AAC-LC is separately selected; a short file starts at EOF belowprebuffer. */
  assert(uvm_audio_decode_open(2,&drv,&config,25,&s)==ESP_OK&&created==1);
  assert(uvm_audio_decode_write(s,aac,sizeof(aac),&n,1,NULL,NULL)==ESP_OK&&n==12);
  assert(uvm_audio_decode_finish(s,5000,NULL,NULL)==ESP_OK&&s->decoded==1024);
- assert(uvm_audio_decode_info(s,info,sizeof(info))==ESP_OK&&strstr(info,"\"levels\":[50,50,50,50,50,50,50,50]"));
+ assert(uvm_audio_decode_snapshot(s,&info)==ESP_OK);for(int i=0;i<8;i++)assert(info.levels[i]==50);
  close_fail=true;assert(uvm_audio_decode_close(&s)==ESP_FAIL&&s);close_fail=false;assert(uvm_audio_decode_close(&s)==ESP_OK&&!s);
  /* Full paused ring applies backpressure. Cancellation/close need no producer. */
  assert(uvm_audio_decode_open(1,&drv,&config,30,&s)==ESP_OK);assert(uvm_audio_decode_pause(s,true,NULL,NULL)==ESP_OK);
@@ -107,14 +107,14 @@ int main(void){
  assert(uvm_audio_decode_close(&s)==ESP_OK&&!s);
  /* EOF with partial frame is a terminal error, not endlesswaiting. */
  assert(uvm_audio_decode_open(1,&drv,&config,30,&s)==ESP_OK);assert(uvm_audio_decode_write(s,mp3,4,&n,1,NULL,NULL)==ESP_OK);
- assert(uvm_audio_decode_finish(s,1000,NULL,NULL)==ESP_FAIL);assert(uvm_audio_decode_info(s,info,sizeof(info))==ESP_OK&&strstr(info,"Truncated compressed"));assert(uvm_audio_decode_close(&s)==ESP_OK&&!s);
+ assert(uvm_audio_decode_finish(s,1000,NULL,NULL)==ESP_FAIL);assert(uvm_audio_decode_snapshot(s,&info)==ESP_OK&&info.state==4&&strstr(info.error,"Truncated compressed"));assert(uvm_audio_decode_close(&s)==ESP_OK&&!s);
  /* Malformed input is bounded and yields every 256 skipped bytes, so the
   * decoder cannot starve lower-priority work while searching the 64 KiB limit. */
  LONG delays_before=InterlockedCompareExchange(&worker_delays,0,0);
  assert(uvm_audio_decode_open(1,&drv,&config,30,&s)==ESP_OK);
  for(unsigned i=0;i<17;i++)assert(uvm_audio_decode_write(s,zeros,sizeof(zeros),&n,2000,NULL,NULL)==ESP_OK&&n==sizeof(zeros));
  assert(uvm_audio_decode_finish(s,5000,NULL,NULL)==ESP_FAIL);
- assert(uvm_audio_decode_info(s,info,sizeof(info))==ESP_OK&&strstr(info,"sync search exceeded"));
+ assert(uvm_audio_decode_snapshot(s,&info)==ESP_OK&&strstr(info.error,"sync search exceeded"));
  assert(InterlockedCompareExchange(&worker_delays,0,0)-delays_before>=256);
  assert(uvm_audio_decode_close(&s)==ESP_OK&&!s);
  return 0;
@@ -157,7 +157,6 @@ esp_err_t uvm_audio_decode_write(uvm_audio_decoder*s,const uint8_t*bytes,size_t 
 }
 esp_err_t uvm_audio_decode_finish(uvm_audio_decoder*s,uint32_t timeout,uvm_audio_cancel_fn cancel,void*context){assert(s&&!timeout&&!cancel(context));finished++;return ESP_ERR_TIMEOUT;}
 esp_err_t uvm_audio_decode_snapshot(uvm_audio_decoder*s,uvm_audio_status*out){assert(s);*out=(uvm_audio_status){.abi=1,.state=0,.buffered_bytes=4};return ESP_OK;}
-esp_err_t uvm_audio_decode_info(uvm_audio_decoder*s,char*out,size_t n){assert(s&&n>=512);memcpy(out,"{}",3);return ESP_OK;}
 esp_err_t uvm_audio_decode_pause(uvm_audio_decoder*s,bool pause,uvm_audio_cancel_fn cancel,void*context){assert(s&&!cancel(context));s->paused=pause;return ESP_OK;}
 esp_err_t uvm_audio_decode_volume(uvm_audio_decoder*s,unsigned volume,uvm_audio_cancel_fn cancel,void*context){assert(s&&volume<=100&&!cancel(context));return ESP_OK;}
 static uvm_native_argument num(double n){uvm_native_argument a={.tag=UVM_NATIVE_NUMBER,.value.number=n};return a;}
@@ -166,20 +165,20 @@ static uvm_native_argument bytes(const char*p){uvm_native_argument a={.tag=UVM_N
 static int take(uint64_t expected,double*value){uint8_t b[4096];uint32_t n;uint64_t t;int k;assert(uvm_audio_next(&t,&k,value,b,sizeof(b),&n)==1&&t==expected);return k;}
 static void step(void){now+=2000;worker_step();}
 int main(void){
- double value;uvm_native_argument a[3]={num(25)};assert(!uvm_audio_submit(1,(uint8_t*)"silicts.audio.mp3.open",a,1));step();assert(take(1,&value)==4);uvm_audio_acknowledge(1);step();
- a[0]=cap();assert(!uvm_audio_submit(9,(uint8_t*)"silicts.audio.encoded.info.typed",a,1));step();assert(take(9,&value)==6);uvm_audio_acknowledge(9);step();
+ double value;uvm_native_argument a[3]={num(25)};assert(!uvm_audio_submit(1,AUDIO_MP3_OPEN,a,1));step();assert(take(1,&value)==4);uvm_audio_acknowledge(1);step();
+ a[0]=cap();assert(!uvm_audio_submit(9,AUDIO_ENCODED_INFO,a,1));step();assert(take(9,&value)==6);uvm_audio_acknowledge(9);step();
  /* Output gain belongs to PCM devices; a decoder handle is refused. */
- a[0]=cap();a[1]=num(6);assert(!uvm_audio_submit(10,(uint8_t*)"silicts.audio.gain",a,2));step();assert(take(10,&value)==5);uvm_audio_acknowledge(10);step();
- a[0]=cap();a[1]=bytes("ABCD");a[2]=num(1000);room=2;assert(!uvm_audio_submit(2,(uint8_t*)"silicts.audio.encoded.write",a,3));step();assert(consumed==2&&!uvm_audio_completion_size());
- a[1]=bytes("EFGH");assert(!uvm_audio_submit(3,(uint8_t*)"silicts.audio.encoded.write",a,3));
- a[1]=num(1000);assert(!uvm_audio_submit(4,(uint8_t*)"silicts.audio.encoded.finish",a,2));
- assert(!uvm_audio_submit(5,(uint8_t*)"silicts.audio.encoded.info",a,1));
+ a[0]=cap();a[1]=num(6);assert(!uvm_audio_submit(10,AUDIO_GAIN,a,2));step();assert(take(10,&value)==5);uvm_audio_acknowledge(10);step();
+ a[0]=cap();a[1]=bytes("ABCD");a[2]=num(1000);room=2;assert(!uvm_audio_submit(2,AUDIO_ENCODED_WRITE,a,3));step();assert(consumed==2&&!uvm_audio_completion_size());
+ a[1]=bytes("EFGH");assert(!uvm_audio_submit(3,AUDIO_ENCODED_WRITE,a,3));
+ a[1]=num(1000);assert(!uvm_audio_submit(4,AUDIO_ENCODED_FINISH,a,2));
+ assert(!uvm_audio_submit(5,AUDIO_ENCODED_INFO,a,1));
  /* The old write retries once; its deferred turn lets info through. Later
   * writes/finish stay ordered behind it, so byte packets cannot interleave. */
- step();worker_step();assert(take(5,&value)==2&&consumed==2&&finished==0);uvm_audio_acknowledge(5);
- a[1]=(uvm_native_argument){.tag=UVM_NATIVE_BOOLEAN,.value.boolean=1};assert(!uvm_audio_submit(6,(uint8_t*)"silicts.audio.encoded.pause",a,2));step();worker_step();assert(take(6,&value)==0&&decoder->paused);uvm_audio_acknowledge(6);
+ step();worker_step();assert(take(5,&value)==6&&consumed==2&&finished==0);uvm_audio_acknowledge(5);
+ a[1]=(uvm_native_argument){.tag=UVM_NATIVE_BOOLEAN,.value.boolean=1};assert(!uvm_audio_submit(6,AUDIO_ENCODED_PAUSE,a,2));step();worker_step();assert(take(6,&value)==0&&decoder->paused);uvm_audio_acknowledge(6);
  room=6;step();assert(take(2,&value)==1&&value==4);uvm_audio_acknowledge(2);step();assert(take(3,&value)==1&&value==4&&!memcmp(result,"ABCDEFGH",8));uvm_audio_acknowledge(3);step();assert(finished>0&&!uvm_audio_completion_size());
- assert(!uvm_audio_submit(7,(uint8_t*)"silicts.audio.close",a,1));step();assert(take(4,&value)==5);uvm_audio_acknowledge(4);step();assert(take(7,&value)==0&&closed==1&&!decoder);uvm_audio_acknowledge(7);step();
+ assert(!uvm_audio_submit(7,AUDIO_CLOSE,a,1));step();assert(take(4,&value)==5);uvm_audio_acknowledge(4);step();assert(take(7,&value)==0&&closed==1&&!decoder);uvm_audio_acknowledge(7);step();
  return 0;
 }
 `);

@@ -2,14 +2,13 @@
 // Project license not selected. The C worker never receives managed VM values.
 use crate::native_transport::{decode_handle, Argument, Arguments};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::CString;
 use uvm_runtime::native_async::{
     CompletionSender, OperationId, Outcome, OwnedValue, Request, SendErrorKind, StartError,
 };
 extern "C" {
     fn uvm_audio_submit(
         token: u64,
-        operation: *const u8,
+        operation: u32,
         arguments: *const Argument,
         count: u32,
     ) -> i32;
@@ -27,12 +26,30 @@ extern "C" {
     fn uvm_audio_shutdown() -> i32;
     fn uvm_audio_ready() -> i32;
 }
+/// Binding names in the C worker's order: index + 1 is the operation code.
+pub(crate) const AUDIO_OPERATIONS: &[&str] = &[
+    "silicts.audio.open",
+    "silicts.audio.read",
+    "silicts.audio.write",
+    "silicts.audio.volume",
+    "silicts.audio.close",
+    "silicts.audio.drain",
+    "silicts.audio.gain",
+    "silicts.audio.mp3.open",
+    "silicts.audio.aac.open",
+    "silicts.audio.encoded.write",
+    "silicts.audio.encoded.finish",
+    "silicts.audio.encoded.info",
+    "silicts.audio.encoded.pause",
+];
 #[derive(Default)]
 pub struct Audio {
     next: u64,
     scratch: Vec<u8>,
     pending: BTreeMap<u64, (OperationId, CompletionSender)>,
     retry: VecDeque<(u64, CompletionSender, Outcome)>,
+    /// The last poll stopped at its batch limit.
+    more: bool,
 }
 impl Audio {
     pub fn ready(&self) -> bool {
@@ -43,10 +60,14 @@ impl Audio {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if !((request.version == 1)
-            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
-            || self.pending.len() >= 8
-        {
+        // The package loader already matched the binding and its version.
+        let operation = AUDIO_OPERATIONS
+            .iter()
+            .position(|name| *name == request.operation)
+            .ok_or_else(|| StartError::Trap("Unknown audio operation".into()))?
+            as u32
+            + 1;
+        if self.pending.len() >= 8 {
             return Err(StartError::Rejected(
                 "EBUSY: audio request capacity reached".into(),
             ));
@@ -55,12 +76,6 @@ impl Audio {
             StartError::Rejected(message) => StartError::Rejected(format!("EINVAL: {message}")),
             error => error,
         })?;
-        let operation = CString::new(if request.version == 2 {
-            "silicts.audio.encoded.info.typed"
-        } else {
-            request.operation
-        })
-        .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
             .checked_add(1)
@@ -69,7 +84,7 @@ impl Audio {
         if unsafe {
             uvm_audio_submit(
                 token,
-                operation.as_ptr().cast(),
+                operation,
                 arguments.as_ptr(),
                 arguments.len(),
             )
@@ -118,17 +133,25 @@ impl Audio {
         }
         Ok(())
     }
+    /// True while completions may remain after one bounded owner turn, or
+    /// wait for room in the runtime's queue: the owner polls again at once.
+    pub fn backlog(&self) -> bool {
+        self.more || !self.retry.is_empty()
+    }
     pub fn poll(&mut self) -> Result<(), String> {
         if self.pending.is_empty() {
+            self.more = false;
             return Ok(());
         }
         for _ in 0..self.retry.len() {
             let (token, sender, outcome) = self.retry.pop_front().unwrap();
             self.deliver(token, sender, outcome)?;
         }
+        self.more = true;
         for _ in 0..8 {
             let required = unsafe { uvm_audio_completion_size() };
             if required == 0 {
+                self.more = false;
                 break;
             }
             if required > 4097 {
@@ -194,6 +217,7 @@ impl Audio {
         }
         self.pending.clear();
         self.retry.clear();
+        self.more = false;
         self.scratch = Vec::new();
         let complete = unsafe { uvm_audio_shutdown() } == 0;
         if !complete {

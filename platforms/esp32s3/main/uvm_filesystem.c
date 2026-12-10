@@ -18,7 +18,6 @@
 #include "freertos/task.h"
 #include "esp_vfs_fat.h"
 #include "esp_timer.h"
-#include "cJSON.h"
 #include "uvm_native_transport.h"
 #ifdef UVM_FS_SDSPI
 #include "driver/spi_master.h"
@@ -33,13 +32,16 @@
 #define FS_CHUNK 4096
 #define FS_FILE_LIMIT (16*1024*1024)
 #define FS_RESULT_LIMIT 16384
+/* Codes follow FILESYSTEM_OPERATIONS in platforms/esp32s3/src/filesystem.rs. */
+enum { FS_MOUNT=1, FS_UNMOUNT, FS_FORMAT, FS_OPEN, FS_READ, FS_WRITE, FS_SYNC, FS_CLOSE,
+       FS_STAT, FS_READDIR, FS_MKDIR, FS_UNLINK, FS_RMDIR, FS_RENAME, FS_OPERATION_END };
 typedef struct { const char *name,*partition; unsigned kind,port,width,frequency; int pins[10]; } fs_config_t;
 #include "uvm_fs_config.h"
 typedef struct { bool mounted,spi_owned,poisoned; wl_handle_t wl; sdmmc_card_t *card; } fs_drive_t;
 typedef struct { int fd,drive; uint64_t id; bool used,readable,writable,append; char path[258]; } fs_file_t;
 typedef struct {
     /* input aliases the owned arguments allocation until worker cleanup. */
-    uint64_t token; char *operation; uvm_native_arguments *arguments; uint8_t *input; size_t input_length;
+    uint64_t token; int op; uvm_native_arguments *arguments; uint8_t *input; size_t input_length;
     bool busy,done,delivered,cancelled,acknowledged; int kind; double number;
     uint8_t *output;size_t output_length;uint64_t created_file;int created_mount;
 } fs_job_t;
@@ -66,7 +68,6 @@ static const uvm_native_argument *argument(fs_job_t *j,int index){return uvm_nat
 static const char *text(fs_job_t *j,int index){return uvm_native_text(argument(j,index));}
 static double number(fs_job_t *j,int index){return uvm_native_number(argument(j,index));}
 static bool integer(double value,double minimum,double maximum){return isfinite(value)&&floor(value)==value&&value>=minimum&&value<=maximum;}
-static void json_result(fs_job_t *j,int kind,cJSON *value){if(!value){fail(j,"ENOMEM","filesystem JSON allocation failed");return;}char *s=cJSON_PrintUnformatted(value);cJSON_Delete(value);if(!s){fail(j,"ENOMEM","filesystem JSON allocation failed");return;}result(j,kind,s,strlen(s));free(s);}
 static int drive_index(const char *name){if(!name)return -1;for(int n=0;n<UVM_FS_DRIVE_COUNT;n++)if(!strcmp(name,uvm_fs_config[n].name))return n;return -1;}
 static bool reserved_name(const char *s,size_t count){
     char name[129];size_t n=0;while(n<count&&s[n]!='.'){name[n]=(char)toupper((unsigned char)s[n]);n++;}name[n]=0;
@@ -203,34 +204,31 @@ static void file_io(fs_job_t *j,bool writing) {
         errno=saved;if(count<0)fail_errno(j,"file read failed");else result(j,3,bytes,count);free(bytes);
     }
 }
-static void inspect(fs_job_t *j,bool listing,bool typed) {
+/* Typed metadata only; no JSON text is built on the device. */
+static void inspect(fs_job_t *j,bool listing) {
     char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
     if(!listing){struct stat s;if(stat(name,&s)!=0){fail_errno(j,"stat failed");return;}
-        if(typed){uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,4);
-            uvm_data_field_number(&w,"size",S_ISDIR(s.st_mode)?0:(double)s.st_size);uvm_data_field_number(&w,"mtimeMs",(double)s.st_mtime*1000);
-            uvm_data_field_bool(&w,"isFile",S_ISREG(s.st_mode));uvm_data_field_bool(&w,"isDirectory",S_ISDIR(s.st_mode));
-            if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);free(w.bytes);return;}
-        cJSON *v=cJSON_CreateObject();if(v&&(!cJSON_AddNumberToObject(v,"size",S_ISDIR(s.st_mode)?0:s.st_size)||!cJSON_AddNumberToObject(v,"mtimeMs",(double)s.st_mtime*1000)||!cJSON_AddBoolToObject(v,"isFile",S_ISREG(s.st_mode))||!cJSON_AddBoolToObject(v,"isDirectory",S_ISDIR(s.st_mode)))){cJSON_Delete(v);v=NULL;}json_result(j,2,v);return;}
+        uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,4);
+        uvm_data_field_number(&w,"size",S_ISDIR(s.st_mode)?0:(double)s.st_size);uvm_data_field_number(&w,"mtimeMs",(double)s.st_mtime*1000);
+        uvm_data_field_bool(&w,"isFile",S_ISREG(s.st_mode));uvm_data_field_bool(&w,"isDirectory",S_ISDIR(s.st_mode));
+        if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);free(w.bytes);return;}
     DIR *dir=opendir(name);if(!dir){fail_errno(j,"readdir failed");return;}
-    cJSON *v=typed?NULL:cJSON_CreateArray();uvm_data_writer w={0};
-    if(typed){w=uvm_data_begin();uvm_data_array(&w,0);}else if(!v){closedir(dir);fail(j,"ENOMEM","directory result allocation failed");return;}
+    uvm_data_writer w=uvm_data_begin();uvm_data_array(&w,0);
     unsigned count=0;size_t bytes=2;struct dirent *entry;
     while(true){errno=0;entry=readdir(dir);if(!entry){if(errno){fail_errno(j,"readdir failed");goto listing_done;}break;}if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
         bytes+=strlen(entry->d_name)*6+3;if(++count>64||bytes>FS_RESULT_LIMIT){fail(j,"EFBIG","directory listing exceeds its bound");goto listing_done;}
-        if(typed){uvm_data_string(&w,entry->d_name);if(w.failed){fail(j,"ENOMEM","directory result allocation failed");goto listing_done;}}
-        else if(!cJSON_AddItemToArray(v,cJSON_CreateString(entry->d_name))){fail(j,"ENOMEM","directory result allocation failed");goto listing_done;}}
-    if(typed){uint16_t entries=(uint16_t)count;if(!w.failed)memcpy(w.bytes+5,&entries,2);if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);}
-    else {json_result(j,2,v);v=NULL;}
+        uvm_data_string(&w,entry->d_name);if(w.failed){fail(j,"ENOMEM","directory result allocation failed");goto listing_done;}}
+    {uint16_t entries=(uint16_t)count;if(!w.failed)memcpy(w.bytes+5,&entries,2);if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);}
 listing_done:
-    closedir(dir);cJSON_Delete(v);free(w.bytes);
+    closedir(dir);free(w.bytes);
 }
 static void execute(fs_job_t *j) {
-    const char *op=j->operation+11; /* silicts.fs. */
-    if(!strcmp(op,"mount")||!strcmp(op,"unmount")||!strcmp(op,"format")){
+    int op=j->op;
+    if(op==FS_MOUNT||op==FS_UNMOUNT||op==FS_FORMAT){
         int n=drive_index(text(j,0));if(n<0){fail(j,"ENODEV","unknown filesystem drive");return;}
-        if(!strcmp(op,"mount")){mount_drive(j,n);return;}
+        if(op==FS_MOUNT){mount_drive(j,n);return;}
         for(int f=0;f<FS_FILES;f++)if(files[f].used&&files[f].drive==n){fail(j,"EBUSY","close files before unmounting or formatting");return;}
-        if(!strcmp(op,"unmount")){if(!drives[n].mounted)fail(j,"ENODEV","filesystem drive is not mounted");else if(unmount_drive(n)!=ESP_OK)fail(j,"EIO","unmount failed");return;}
+        if(op==FS_UNMOUNT){if(!drives[n].mounted)fail(j,"ENODEV","filesystem drive is not mounted");else if(unmount_drive(n)!=ESP_OK)fail(j,"EIO","unmount failed");return;}
         if(uvm_fs_config[n].kind!=1){fail(j,"ENOTSUP","only internal flash formatting is supported");return;}
         if(drives[n].mounted){fail(j,"EBUSY","unmount before formatting");return;}
 #ifdef UVM_FS_FLASH
@@ -238,31 +236,29 @@ static void execute(fs_job_t *j) {
 #else
         fail(j,"ENOTSUP","flash formatting is not linked");
 #endif
-    }else if(!strcmp(op,"open"))open_file(j);
-    else if(!strcmp(op,"read"))file_io(j,false);
-    else if(!strcmp(op,"write"))file_io(j,true);
-    else if(!strcmp(op,"close")||!strcmp(op,"sync")){
+    }else if(op==FS_OPEN)open_file(j);
+    else if(op==FS_READ)file_io(j,false);
+    else if(op==FS_WRITE)file_io(j,true);
+    else if(op==FS_CLOSE||op==FS_SYNC){
         fs_file_t *f=file_handle(j);if(!f)return;
-        if(!strcmp(op,"sync")){if(fsync(f->fd)!=0)fail_errno(j,"sync failed");}
+        if(op==FS_SYNC){if(fsync(f->fd)!=0)fail_errno(j,"sync failed");}
         else {int fd=f->fd;f->used=false;if(close(fd)!=0)fail_errno(j,"close failed");}
-    }else if(!strcmp(op,"stat"))inspect(j,false,false);
-    else if(!strcmp(op,"readdir"))inspect(j,true,false);
-    else if(!strcmp(op,"stat.typed"))inspect(j,false,true);
-    else if(!strcmp(op,"readdir.typed"))inspect(j,true,true);
+    }else if(op==FS_STAT)inspect(j,false);
+    else if(op==FS_READDIR)inspect(j,true);
     else {
         char name[258],destination[258];int drive,other;if(!path(j,text(j,0),name,&drive))return;
         if(root_path(name)){fail(j,"EBUSY","cannot modify a drive root");return;}
         int status;
-        if(!strcmp(op,"mkdir"))status=mkdir(name,0777);
-        else if(!strcmp(op,"unlink")||!strcmp(op,"rmdir")){
+        if(op==FS_MKDIR)status=mkdir(name,0777);
+        else if(op==FS_UNLINK||op==FS_RMDIR){
             if(affected_file(name)){fail(j,"EBUSY","close affected files before removal");return;}
             struct stat entry;if(stat(name,&entry)!=0){fail_errno(j,"filesystem entry unavailable");return;}
             bool directory=S_ISDIR(entry.st_mode);
-            if(!strcmp(op,"unlink")&&directory){fail(j,"EISDIR","unlink requires a file");return;}
-            if(!strcmp(op,"rmdir")&&!directory){fail(j,"ENOTDIR","rmdir requires a directory");return;}
+            if(op==FS_UNLINK&&directory){fail(j,"EISDIR","unlink requires a file");return;}
+            if(op==FS_RMDIR&&!directory){fail(j,"ENOTDIR","rmdir requires a directory");return;}
             status=directory?rmdir(name):unlink(name);
         }
-        else if(!strcmp(op,"rename")){
+        else if(op==FS_RENAME){
             if(!path(j,text(j,1),destination,&other))return;
             if(other!=drive){fail(j,"EXDEV","rename cannot cross drives");return;}
             if(root_path(destination)){fail(j,"EBUSY","cannot replace a drive root");return;}
@@ -276,7 +272,7 @@ static void execute(fs_job_t *j) {
         if(status!=0)fail_errno(j,"filesystem mutation failed");
     }
 }
-static void free_job(fs_job_t *j){free(j->arguments);free(j->operation);free(j->output);free(j);}
+static void free_job(fs_job_t *j){free(j->arguments);free(j->output);free(j);}
 static void rollback(fs_job_t *j){
     if(j->created_file)for(int n=0;n<FS_FILES;n++)if(files[n].used&&files[n].id==j->created_file){close(files[n].fd);files[n].used=false;}
     if(j->created_mount>=0){
@@ -302,21 +298,23 @@ static void worker_loop(void *unused) {
         else ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
     }
 }
-int uvm_filesystem_submit(uint64_t token,const uint8_t *operation,const uvm_native_argument *arguments,uint32_t count) {
-    if(!operation||strncmp((const char*)operation,"silicts.fs.",11)||strlen((const char*)operation)>40)return -1;
+int uvm_filesystem_submit(uint64_t token,uint32_t operation,const uvm_native_argument *arguments,uint32_t count) {
+    if(!operation||operation>=FS_OPERATION_END)return -1;
     if(!worker&&xTaskCreate(worker_loop,"silicts-fs",6144,NULL,5,&worker)!=pdPASS)return -1;
     fs_job_t *j=calloc(1,sizeof(*j));if(!j)return -1;j->token=token;j->created_mount=-1;
-    j->operation=strdup((const char*)operation);
+    j->op=(int)operation;
     j->arguments=uvm_native_copy_arguments(arguments,count,256,8192,malloc,&j->input,&j->input_length);
-    if(!j->operation||!j->arguments){free_job(j);return -1;}
+    if(!j->arguments){free_job(j);return -1;}
     bool stored=false;portENTER_CRITICAL(&fs_mux);if(!stopping)for(int n=0;n<FS_JOBS;n++)if(!jobs[n]){jobs[n]=j;stored=true;break;}portEXIT_CRITICAL(&fs_mux);
     if(!stored)free_job(j);else xTaskNotifyGive(worker);return stored?0:-1;
 }
 void uvm_filesystem_cancel(uint64_t token){portENTER_CRITICAL(&fs_mux);for(int n=0;n<FS_JOBS;n++)if(jobs[n]&&jobs[n]->token==token)jobs[n]->cancelled=true;portEXIT_CRITICAL(&fs_mux);if(worker)xTaskNotifyGive(worker);}
 void uvm_filesystem_acknowledge(uint64_t token){portENTER_CRITICAL(&fs_mux);for(int n=0;n<FS_JOBS;n++)if(jobs[n]&&jobs[n]->token==token)jobs[n]->acknowledged=true;portEXIT_CRITICAL(&fs_mux);if(worker)xTaskNotifyGive(worker);}
-int uvm_filesystem_next(uint64_t *token,int *kind,double *number,uint8_t *bytes,uint32_t capacity,uint32_t *length){
+/* Lends a completion's bytes; the worker frees them only after this token is
+ * acknowledged or cancelled, so nothing is copied inside the critical section. */
+int uvm_filesystem_next(uint64_t *token,int *kind,double *number,const uint8_t **bytes,uint32_t *length){
     int status=0;portENTER_CRITICAL(&fs_mux);for(int n=0;n<FS_JOBS;n++){fs_job_t *j=jobs[n];if(!j||!j->done||j->delivered||j->cancelled||j->acknowledged)continue;
-        if(j->output_length>capacity){status=-1;break;}*token=j->token;*kind=j->kind;*number=j->number;*length=j->output_length;if(j->output_length)memcpy(bytes,j->output,j->output_length);j->delivered=true;status=1;break;}
+        *token=j->token;*kind=j->kind;*number=j->number;*length=j->output_length;*bytes=j->output;j->delivered=true;status=1;break;}
     portEXIT_CRITICAL(&fs_mux);return status;
 }
 int uvm_filesystem_ready(void){portENTER_CRITICAL(&fs_mux);bool ready=!stopping;portEXIT_CRITICAL(&fs_mux);return ready?1:0;}

@@ -80,7 +80,7 @@ npm.cmd run upload:binary -- --directory out/native-library-device --port COM46
 
 Replace `COM46` with the board's current port. `npm.cmd run upload:nlib` is the shortcut currently configured for COM46. Pass the firmware directory so the uploader uses the manifest's bootloader, partition-table, and application offsets together.
 
-After upload, open the native USB serial port in your serial monitor (115200 baud, 8N1). Reset the board, or send the firmware console command `reset`, to run startup again. Expected application messages are:
+After upload, open the native USB serial port in your serial monitor (115200 baud, 8N1). Reset the board to run startup again (firmware built with `--test-mode` or `--profile` also accepts the console command `reset`). Expected application messages are:
 
 ```text
 console.log: Native sum: 42

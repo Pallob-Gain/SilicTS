@@ -6,11 +6,42 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use uvm_lvgl::InputEvent;
+use uvm_runtime::host_view::SimulatedInput;
+use uvm_runtime::protocol::Snapshot;
 use uvm_runtime::{ExecutionControl, Runtime};
+
+/// Work for the execution owner. The window sends typed actions, as firmware
+/// delivers typed hardware events; text commands remain for tests and tools.
+pub(super) enum Action {
+    Reset,
+    Dispose,
+    /// A renderer control event.
+    Control(InputEvent),
+    /// Bytes from a bridged serial port, 1..=256.
+    Serial { port: usize, bytes: Vec<u8> },
+    /// A bench control standing in for a physical signal.
+    Simulate(SimulatedInput),
+    /// A console command (docs/spec/host-protocol-v1.md).
+    Command(String),
+}
+
+impl Action {
+    fn label(&self) -> String {
+        match self {
+            Self::Reset => "reset".into(),
+            Self::Dispose => "dispose".into(),
+            Self::Control(_) => "input".into(),
+            Self::Serial { .. } => "serial".into(),
+            Self::Simulate(_) => "simulate".into(),
+            Self::Command(command) => command.clone(),
+        }
+    }
+}
 
 struct Request {
     generation: u64,
-    command: String,
+    action: Action,
     control: ExecutionControl,
 }
 
@@ -26,7 +57,9 @@ struct Mailbox {
 pub(super) struct Reply {
     pub generation: u64,
     pub command: String,
-    pub result: Result<String, String>,
+    /// The typed snapshot after the work, or an error. It crosses threads as
+    /// owned data, without encoding.
+    pub result: Result<Snapshot, String>,
 }
 
 pub(super) struct Worker {
@@ -110,8 +143,19 @@ impl Worker {
         Ok(())
     }
 
+    /// Reset and dispose become typed lifecycle actions; other text is a
+    /// console command for tests and tools.
     pub fn command(&mut self, command: &str) -> Result<(), String> {
-        let interrupt = matches!(command, "reset" | "dispose");
+        self.send(match command {
+            "reset" => Action::Reset,
+            "dispose" => Action::Dispose,
+            _ => Action::Command(command.into()),
+        })
+    }
+
+    /// Deliver one typed action on the execution owner.
+    pub fn send(&mut self, action: Action) -> Result<(), String> {
+        let interrupt = matches!(action, Action::Reset | Action::Dispose);
         if self.busy && !interrupt {
             return Err("Application is busy; wait for completion or use Stop/Reset".into());
         }
@@ -126,13 +170,13 @@ impl Worker {
             // installed only after the worker has unwound the old execution.
             mailbox.control.cancel();
         }
-        if command == "reset" {
+        if matches!(action, Action::Reset) {
             mailbox.control = ExecutionControl::default();
         }
         self.generation = self.generation.wrapping_add(1);
         mailbox.pending = Some(Request {
             generation: self.generation,
-            command: command.into(),
+            action,
             control: mailbox.control.clone(),
         });
         self.busy = true;
@@ -210,6 +254,31 @@ fn reply(shared: &Shared, send: &mpsc::SyncSender<Reply>, mut reply: Reply) -> b
     }
 }
 
+fn payload(runtime: &Runtime) -> Result<Snapshot, String> {
+    Ok(runtime.snapshot())
+}
+
+/// The typed runtime input for a renderer event, as firmware converts it.
+pub(super) fn control_input(event: InputEvent) -> uvm_runtime::host_view::HostInput<'static> {
+    use uvm_lvgl::NativeValue;
+    use uvm_runtime::host_view::{HostInput, InputValue};
+    match event {
+        InputEvent::Click(widget) => HostInput::Click(widget),
+        InputEvent::Change { widget, value } => HostInput::Change {
+            widget,
+            value: value.into(),
+        },
+        InputEvent::Native { widget, value } => HostInput::Input {
+            widget,
+            value: match value {
+                NativeValue::Bool(value) => InputValue::Bool(value),
+                NativeValue::Number(value) => InputValue::Number(value.into()),
+                NativeValue::Text(value) => InputValue::Text(value),
+            },
+        },
+    }
+}
+
 fn run(
     path: PathBuf,
     budget: u64,
@@ -276,7 +345,7 @@ fn run(
         Reply {
             generation,
             command: "startup".into(),
-            result: runtime.snapshot_json(),
+            result: payload(&runtime),
         },
     ) {
         return;
@@ -336,24 +405,44 @@ fn run(
         }
         if let Some(request) = request {
             generation = request.generation;
-            if request.command == "reset" {
+            let command = request.action.label();
+            if matches!(request.action, Action::Reset) {
                 runtime.set_execution_control(request.control);
             }
             let result = if runtime.is_faulted()
-                && !matches!(request.command.as_str(), "reset" | "dispose")
+                && !matches!(request.action, Action::Reset | Action::Dispose)
             {
                 // A watchdog may expire between the UI's last poll and this
                 // command. Deliver its diagnostic with the current generation
                 // instead of replacing it with a generic disposed-state error.
-                runtime.snapshot_json()
+                payload(&runtime)
             } else {
-                let result = runtime
-                    .command(&request.command)
-                    .ok_or_else(|| "Runtime session ended".into());
+                use uvm_runtime::host_view::{CommandResult, HostInput};
+                let result = match request.action {
+                    Action::Reset => {
+                        runtime.host_reset();
+                        Ok(())
+                    }
+                    Action::Dispose => {
+                        runtime.host_dispose();
+                        Ok(())
+                    }
+                    Action::Control(event) => runtime.host_input(control_input(event)),
+                    Action::Serial { port, bytes } => runtime.host_input(HostInput::Serial {
+                        port,
+                        bytes: &bytes,
+                    }),
+                    Action::Simulate(input) => runtime.simulate(input),
+                    Action::Command(command) => match runtime.command_without_snapshot(&command) {
+                        Ok(CommandResult::Quit) => Err("Runtime session ended".into()),
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    },
+                };
                 if runtime.is_faulted() {
-                    runtime.snapshot_json()
+                    payload(&runtime)
                 } else {
-                    result
+                    result.and_then(|()| payload(&runtime))
                 }
             };
             if !reply(
@@ -361,7 +450,7 @@ fn run(
                 &send,
                 Reply {
                     generation,
-                    command: request.command,
+                    command,
                     result,
                 },
             ) {
@@ -375,7 +464,7 @@ fn run(
                 Reply {
                     generation,
                     command: "events".into(),
-                    result: runtime.snapshot_json(),
+                    result: payload(&runtime),
                 },
             )
         {
@@ -392,7 +481,7 @@ fn run(
                     Reply {
                         generation,
                         command: "events".into(),
-                        result: runtime.snapshot_json(),
+                        result: payload(&runtime),
                     },
                 )
             {
@@ -401,7 +490,7 @@ fn run(
         }
     }
     // Disposal is performed on the owner thread, after active code unwinds.
-    let _ = runtime.command("dispose");
+    runtime.host_dispose();
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAot, buildAot } from "./aot.mjs";
 import { validateSourceMap } from "./aot-debug.mjs";
+import { FrameReader } from "./protocol.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -18,7 +19,7 @@ function help() {
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
-                         [--opt 0|1|2|3|s|z] [--profile]
+                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
@@ -45,6 +46,9 @@ Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB
 Firmware defaults: core debug level info, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
 Firmware --opt selects application LLVM optimization (default 2); s/z favor smaller code.
 Firmware --profile enables optional function timing; console profile reports timings, memory and stack.
+Firmware --test-mode adds console snapshot, click, change, input, touch and serial commands for automated
+board tests. Production firmware reads no console input; only --test-mode, --profile and
+UVM_TOUCH_PROFILE=1 builds accept reset, dispose and reboot.
 build writes a package-hashed .uvm.map.json sidecar; firmware retains TS line metadata in its ELF.
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
@@ -189,27 +193,21 @@ function checkedProcess(command, args, options = {}) {
 async function runHeadless(executable, args, clicks) {
 	await new Promise((resolveRun, reject) => {
 		const child = spawn(executable, args, { cwd: root, windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
-		let pending = "";
 		const interrupt = () => child.kill("SIGINT");
 		process.once("SIGINT", interrupt);
-		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", chunk => {
-			process.stdout.write(chunk);
-			pending += chunk;
-			let newline;
-			while ((newline = pending.indexOf("\n")) >= 0) {
-				const line = pending.slice(0, newline).trim();
-				pending = pending.slice(newline + 1);
-				if (!line) continue;
-				try {
-					const reply = JSON.parse(line);
-					if (reply.type === "error" || reply.faulted === true) process.exitCode = 1;
-				} catch { child.kill(); reject(new Error("Runtime returned invalid JSON")); }
-			}
-			if (pending.length > 16 * 1024 * 1024) {
-				child.kill(); reject(new Error("Runtime snapshot exceeds 16 MiB"));
-			}
+		// The runtime replies with binary frames; print each decoded reply as
+		// one JSON line for people reading the terminal.
+		const replies = new FrameReader({
+			onFrame: reply => {
+				if (reply.type === "error" || reply.faulted === true) process.exitCode = 1;
+				process.stdout.write(`${JSON.stringify(reply)}\n`);
+			},
+			onText: line => process.stdout.write(`${line}\n`),
 		});
+		child.stdout.on("data", chunk => {
+			try { replies.push(chunk); } catch (error) { child.kill(); reject(error); }
+		});
+		child.stdout.on("end", () => replies.end());
 		child.on("error", reject);
 		child.on("close", (code, signal) => {
 			process.removeListener("SIGINT", interrupt);

@@ -584,3 +584,36 @@ fn legacy_snapshots_include_empty_serial_fields_without_uart_metadata() {
     assert!(success(&mut runtime, "snapshot").contains("\"serial\":[],\"serialTx\":[]"));
     assert!(error(&mut runtime, "serial 1 00").contains("declared UART"));
 }
+
+#[test]
+fn typed_serial_bytes_match_the_hex_command() {
+    use crate::host_view::HostInput;
+    let mut text = mounted(&serial_package());
+    let mut typed = mounted(&serial_package());
+    let compare = |text: &mut Runtime, typed: &mut Runtime, command: &str, bytes: &[u8]| {
+        let expected = text.command_without_snapshot(command).map(|_| ());
+        let actual = typed.host_input(HostInput::Serial { port: 1, bytes });
+        assert_eq!(expected, actual, "{command}");
+        assert_eq!(text.native.serial[0].rx, typed.native.serial[0].rx, "{command}");
+    };
+    compare(&mut text, &mut typed, "serial 1 010203", &[1, 2, 3]);
+    let chunk = format!("serial 1 {}", "a5".repeat(256));
+    for _ in 0..15 {
+        compare(&mut text, &mut typed, &chunk, &[0xa5; 256]);
+    }
+    // The whole chunk is checked against the FIFO before it changes.
+    compare(&mut text, &mut typed, &chunk, &[0xa5; 256]);
+    assert!(typed
+        .host_input(HostInput::Serial { port: 1, bytes: &[0; 257] })
+        .unwrap_err()
+        .contains("1..256 bytes"));
+    assert!(typed
+        .host_input(HostInput::Serial { port: 1, bytes: &[] })
+        .unwrap_err()
+        .contains("1..256 bytes"));
+    assert_eq!(
+        typed.host_input(HostInput::Serial { port: 2, bytes: &[0] }),
+        text.command_without_snapshot("serial 2 00").map(|_| ())
+    );
+    assert!(!typed.faulted, "rejected input does not fault the application");
+}

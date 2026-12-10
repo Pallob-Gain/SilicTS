@@ -7,6 +7,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 let temporary,sequence=0;
@@ -24,7 +25,7 @@ async function compare(source){
 	await new Promise((resolve,reject)=>{
 		const timeout=setTimeout(()=>{child.kill();reject(new Error(`Timed out: ${logs.join('\n')}\n${stderr}`));},15000);
 		child.on('error',error=>{clearTimeout(timeout);reject(error);});child.stderr.on('data',chunk=>stderr+=chunk);
-		child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
+		replyLines(child.stdout).on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end).trim();pending=pending.slice(end+1);if(!line)continue;
 			try{const reply=JSON.parse(line);assert.equal(reply.faulted,false,line);logs.push(...reply.logs);if(reply.logs.includes('done')){complete=true;child.stdin.end('quit\n');}}
 			catch(error){clearTimeout(timeout);child.kill();reject(error);}
 		}});

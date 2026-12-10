@@ -1,4 +1,5 @@
 // SilicTS bounded persistent Canvas2D bridge. Project license not yet selected.
+#[cfg(test)]
 use serde_json::Value;
 
 #[repr(C)]
@@ -52,14 +53,9 @@ impl View<'_> {
             commands: self.commands.to_vec(),
         })
     }
-    pub(crate) fn json(self) -> Result<Value, String> {
-        self.validate()?;
-        Ok(
-            serde_json::json!({"firstSequence":self.first_sequence,"commands":self.commands.iter().map(|c|serde_json::json!({"opcode":c.opcode,"flags":c.flags,"args":c.args,"color":c.color})).collect::<Vec<_>>() }),
-        )
-    }
 }
 impl Batch {
+    #[cfg(test)]
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let first_sequence = value["firstSequence"]
             .as_u64()
@@ -468,6 +464,8 @@ mod tests {
             WidgetState {
                 id: 0,
                 text: "",
+                style: &[0],
+                style_revision: 0,
                 visible: None,
                 enabled: true,
                 clickable: false,
@@ -476,6 +474,8 @@ mod tests {
             WidgetState {
                 id: 1,
                 text: "",
+                style: &[0],
+                style_revision: 0,
                 visible: None,
                 enabled: true,
                 clickable: false,
@@ -529,9 +529,15 @@ mod tests {
     }
     #[test]
     fn legacy_canvas_rejects_out_of_bounds_commands_before_native_casts() {
-        let config = json!({"capacity":1});
-        let good = json!([[1, 0, 0, 20, 20, 0, 0xff0000, 3]]);
-        assert!(crate::controls::validate("Canvas", &config, &good).is_ok());
+        use crate::records::{ControlConfig, ControlValue};
+        let config = ControlConfig {
+            capacity: 1,
+            ..ControlConfig::default()
+        };
+        let good = vec![vec![1., 0., 0., 20., 20., 0., 0xff0000 as f64, 3.]];
+        assert!(
+            crate::controls::validate("Canvas", &config, &ControlValue::Rows(good.clone())).is_ok()
+        );
         for (column, value) in [
             (0, 4.),
             (0, 1.5),
@@ -543,8 +549,8 @@ mod tests {
             (7, 1.5),
         ] {
             let mut bad = good.clone();
-            bad[0][column] = json!(value);
-            assert!(crate::controls::validate("Canvas", &config, &bad).is_err());
+            bad[0][column] = value;
+            assert!(crate::controls::validate("Canvas", &config, &ControlValue::Rows(bad)).is_err());
         }
     }
     #[test]

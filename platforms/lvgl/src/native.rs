@@ -132,6 +132,7 @@ unsafe extern "C" {
     fn uvm_lvgl_set_flush(ctx: *mut c_void, flush: Flush, user: *mut c_void);
     fn uvm_lvgl_render(ctx: *mut c_void);
     fn uvm_lvgl_prepare(ctx: *mut c_void) -> u32;
+    fn lv_timer_get_time_until_next() -> u32;
     fn uvm_lvgl_update_layout(ctx: *mut c_void);
     fn uvm_lvgl_needs_redraw(ctx: *mut c_void) -> i32;
     fn uvm_lvgl_present(ctx: *mut c_void);
@@ -152,6 +153,7 @@ unsafe extern "C" {
         number: *mut i32,
         text: *mut c_char,
         capacity: usize,
+        length: *mut usize,
     ) -> i32;
     fn uvm_lvgl_set_video(ctx:*mut c_void,id:u32,width:u32,height:u32,pixels:*const u8)->i32;
     fn uvm_lvgl_rect(
@@ -241,6 +243,10 @@ impl Display {
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         Ok(unsafe { uvm_lvgl_prepare(self.handle.as_ptr()) })
     }
+    pub fn next_timer(&self) -> u32 {
+        let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe { lv_timer_get_time_until_next() }
+    }
     pub fn update_layout(&self) -> Result<(), String> {
         let _guard = LVGL.lock().map_err(|_| "LVGL lock poisoned")?;
         unsafe { uvm_lvgl_update_layout(self.handle.as_ptr()) };
@@ -299,45 +305,61 @@ impl Display {
         }
     }
     pub fn poll_event(&self) -> Option<super::InputEvent> {
+        use super::{InputEvent, NativeValue};
         let _guard = LVGL.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut id, mut kind, mut number) = (0, 0, 0);
-        let mut text = vec![0u8; 4097];
-        if unsafe {
+        let (mut id, mut kind, mut number, mut length) = (0, 0, 0, 0usize);
+        // Ask without a buffer first: most events carry no text, so the common
+        // path (including an empty queue) allocates nothing.
+        let mut text = Vec::new();
+        let mut status = unsafe {
             uvm_lvgl_poll_event(
                 self.handle.as_ptr(),
                 &mut id,
                 &mut kind,
                 &mut number,
-                text.as_mut_ptr().cast(),
-                text.len(),
+                std::ptr::null_mut(),
+                0,
+                &mut length,
             )
-        } != 1
-        {
+        };
+        if status == 2 {
+            // The queue bounds each text to 4096 bytes before it is stored.
+            text = vec![0u8; length + 1];
+            status = unsafe {
+                uvm_lvgl_poll_event(
+                    self.handle.as_ptr(),
+                    &mut id,
+                    &mut kind,
+                    &mut number,
+                    text.as_mut_ptr().cast(),
+                    text.len(),
+                    &mut length,
+                )
+            };
+            text.truncate(length);
+        }
+        if status != 1 {
             return None;
         }
         let widget = id as usize;
         Some(match kind {
-            1 => super::InputEvent::Click(widget),
-            2 => super::InputEvent::Change {
+            1 => InputEvent::Click(widget),
+            2 => InputEvent::Change {
                 widget,
                 value: number.clamp(0, 100) as u8,
             },
-            3 => super::InputEvent::Native {
+            3 => InputEvent::Native {
                 widget,
-                payload: (number != 0).to_string(),
+                value: NativeValue::Bool(number != 0),
             },
-            4 => super::InputEvent::Native {
+            4 => InputEvent::Native {
                 widget,
-                payload: number.to_string(),
+                value: NativeValue::Number(number),
             },
-            5 => {
-                text.truncate(text.iter().position(|c| *c == 0).unwrap_or(text.len()));
-                let value = String::from_utf8(text).ok()?;
-                super::InputEvent::Native {
-                    widget,
-                    payload: serde_json::to_string(&value).ok()?,
-                }
-            }
+            5 => InputEvent::Native {
+                widget,
+                value: NativeValue::Text(String::from_utf8(text).ok()?),
+            },
             _ => return None,
         })
     }

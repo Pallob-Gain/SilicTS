@@ -45,10 +45,8 @@ export class Server {
 	async close(): Promise<void> { if (!this.closed) { this.closed = true; await native.tlsClose(this.handle); } }
 }
 export async function listen(options: ListenOptions): Promise<Server> {
-	return new Server(await native.tlsListen(options.host ?? '0.0.0.0', options.port,
-		JSON.stringify({ certificate: options.certificate, privateKey: options.privateKey })));
+	return new Server(await native.tlsListen(options.host ?? '0.0.0.0', options.port, options.certificate, options.privateKey));
 }
 export async function connect(options: ConnectOptions): Promise<Socket> {
-	return new Socket(await native.tlsConnect(options.host, options.port,
-		JSON.stringify({ ca: options.ca, serverName: options.serverName ?? options.host }), options.timeoutMs ?? 5000));
+	return new Socket(await native.tlsConnect(options.host, options.port, options.ca, options.serverName ?? options.host, options.timeoutMs ?? 5000));
 }

@@ -1,9 +1,10 @@
 // uVM in-process desktop session. Project license not yet selected.
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use uvm_runtime::protocol::{Failure, LOG_LEVELS, Scalar, Snapshot};
 use uvm_runtime::{MAX_PACKAGE_BYTES, MAX_SERIAL_TX_BYTES, Package, Runtime};
 
 #[path = "../../common/asset_files.rs"]
@@ -41,9 +42,15 @@ pub struct Session {
     asset_package: Option<Package>,
     snapshot_generation: u64,
     canvas_acknowledged: BTreeMap<usize, (u64, u64)>,
-    pub snapshot: Value,
+    /// The latest typed snapshot, handed over by the execution owner.
+    pub snapshot: Snapshot,
+    /// Increments whenever the runtime mounts a new scene (startup, reset,
+    /// dispose); renderers remount then, exactly as firmware does.
+    pub scene: u64,
+    /// Static package description (application wiring, assets, fonts), read
+    /// once from the package; snapshots never repeat it.
     pub description: Value,
-    pub assets: Value,
+    pub application: Value,
     pub logs: VecDeque<LogEntry>,
     pending_tx: Vec<(u8, Vec<u8>)>,
     log_chars: usize,
@@ -56,10 +63,9 @@ impl Session {
         let package = load_package(path)?;
         let description: Value =
             serde_json::from_str(&package.description_json()).map_err(|error| error.to_string())?;
-        let assets = json!({"type":"asset-index", "assets": description["assets"]});
+        let application = description["application"].clone();
         let runtime = Runtime::new(package, budget)?;
-        let snapshot =
-            serde_json::from_str(&runtime.snapshot_json()?).map_err(|error| error.to_string())?;
+        let snapshot = runtime.snapshot();
         let mut session = Self {
             runtime: Some(runtime),
             worker: None,
@@ -67,9 +73,10 @@ impl Session {
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
             frame_started: std::time::Instant::now(),
-            snapshot: Value::Null,
+            snapshot: Snapshot::default(),
+            scene: 1,
             description,
-            assets,
+            application,
             logs: VecDeque::new(),
             pending_tx: Vec::new(),
             log_chars: 0,
@@ -92,11 +99,7 @@ impl Session {
         let metadata = package.description_json();
         let description: Value =
             serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
-        let assets = json!({"type":"asset-index", "assets": description["assets"]});
-        let snapshot = json!({"type":"snapshot", "application":description["application"],
-            "assets":description["assets"], "states":[], "widgets":[], "updates":[],
-            "gpio":[], "serial":[], "serialTx":[], "logs":[], "logLevels":[],
-            "faulted":false, "disposed":false, "failure":null, "metrics":{}});
+        let application = description["application"].clone();
         let worker = worker::Worker::start_with_audio(path.to_owned(), budget, metadata, audio)?;
         Ok(Self {
             runtime: None,
@@ -105,9 +108,10 @@ impl Session {
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
             frame_started: std::time::Instant::now(),
-            snapshot,
+            snapshot: Snapshot::default(),
+            scene: 0,
             description,
-            assets,
+            application,
             logs: VecDeque::new(),
             pending_tx: Vec::new(),
             log_chars: 0,
@@ -128,10 +132,8 @@ impl Session {
                 self.frame_started = std::time::Instant::now();
             }
             if runtime.poll_events() || (frame && runtime.animation_frame()) {
-                let snapshot = runtime.snapshot_json()?;
-                self.accept_reply(
-                    serde_json::from_str(&snapshot).map_err(|error| error.to_string())?,
-                )?;
+                let snapshot = runtime.snapshot();
+                self.accept(snapshot)?;
                 return Ok(Some("events".into()));
             }
             return Ok(None);
@@ -142,9 +144,10 @@ impl Session {
         let Some(reply) = worker.poll()? else {
             return Ok(None);
         };
-        let value: Value =
-            serde_json::from_str(&reply.result?).map_err(|error| error.to_string())?;
-        self.accept_reply(value)?;
+        self.accept(reply.result?)?;
+        if matches!(reply.command.as_str(), "startup" | "reset" | "dispose") {
+            self.scene += 1;
+        }
         self.snapshot_generation = reply.generation;
         Ok(Some(reply.command))
     }
@@ -153,30 +156,23 @@ impl Session {
     /// JSON metadata; call this after a successful native update or paint.
     pub fn acknowledge_canvases(&mut self, renderer: &uvm_lvgl::Renderer) -> Result<(), String> {
         let mut applied = Vec::new();
-        if let Some(widgets) = self.snapshot["widgets"].as_array() {
-            for widget in widgets {
-                if widget["kind"] != "Canvas" || widget["config"]["mode"] != "2d" {
-                    continue;
-                }
-                let Some(id) = widget["id"]
-                    .as_u64()
-                    .and_then(|id| usize::try_from(id).ok())
-                else {
-                    continue;
-                };
-                let through = renderer.canvas_sequence(id);
-                if through == 0
-                    || self
-                        .canvas_acknowledged
-                        .get(&id)
-                        .is_some_and(|&(generation, previous)| {
-                            generation == self.snapshot_generation && previous >= through
-                        })
-                {
-                    continue;
-                }
-                applied.push((id, through));
+        for (id, widget) in self.snapshot.widgets.iter().enumerate() {
+            // Context canvases carry pending 2D command batches.
+            if !matches!(widget.control, Some((_, Scalar::Canvas { .. }))) {
+                continue;
             }
+            let through = renderer.canvas_sequence(id);
+            if through == 0
+                || self
+                    .canvas_acknowledged
+                    .get(&id)
+                    .is_some_and(|&(generation, previous)| {
+                        generation == self.snapshot_generation && previous >= through
+                    })
+            {
+                continue;
+            }
+            applied.push((id, through));
         }
         if applied.is_empty() {
             return Ok(());
@@ -200,8 +196,48 @@ impl Session {
             worker.close();
         }
         if let Some(runtime) = &mut self.runtime {
-            runtime.command("dispose");
+            runtime.host_dispose();
         }
+    }
+
+    /// Deliver one typed renderer event, as firmware delivers hardware input.
+    pub fn input(&mut self, event: uvm_lvgl::InputEvent) -> Result<(), String> {
+        self.act(worker::Action::Control(event))
+    }
+
+    /// Deliver bytes from a bridged serial port (1..=256), as firmware
+    /// delivers UART receive events.
+    pub fn serial(&mut self, port: usize, bytes: Vec<u8>) -> Result<(), String> {
+        self.act(worker::Action::Serial { port, bytes })
+    }
+
+    /// Apply a bench control that stands in for a physical signal.
+    pub fn simulate(&mut self, input: uvm_runtime::host_view::SimulatedInput) -> Result<(), String> {
+        self.act(worker::Action::Simulate(input))
+    }
+
+    /// Typed work: sent to the worker, or applied to an in-process runtime.
+    fn act(&mut self, action: worker::Action) -> Result<(), String> {
+        if let Some(worker) = &mut self.worker {
+            return worker.send(action);
+        }
+        let runtime = self.runtime.as_mut().ok_or("Runtime session ended")?;
+        let result = match action {
+            worker::Action::Control(event) => runtime.host_input(worker::control_input(event)),
+            worker::Action::Serial { port, bytes } => {
+                runtime.host_input(uvm_runtime::host_view::HostInput::Serial {
+                    port,
+                    bytes: &bytes,
+                })
+            }
+            worker::Action::Simulate(input) => runtime.simulate(input),
+            _ => Err("Lifecycle and text commands go through Session::command".into()),
+        };
+        let snapshot = runtime.snapshot();
+        if !runtime.is_faulted() {
+            result?;
+        }
+        self.accept(snapshot)
     }
 
     pub fn command(&mut self, command: &str) -> Result<(), String> {
@@ -226,35 +262,73 @@ impl Session {
             }
             return Ok(());
         }
-        let reply = self
-            .runtime
-            .as_mut()
-            .ok_or("Runtime session ended")?
-            .command(command)
-            .ok_or("Runtime session ended")?;
-        let reply: Value = serde_json::from_str(&reply).map_err(|error| error.to_string())?;
+        use uvm_runtime::host_view::CommandResult;
+        let runtime = self.runtime.as_mut().ok_or("Runtime session ended")?;
+        match command {
+            // Lifecycle is typed, as in firmware; other text is a console
+            // command for tests and tools.
+            "reset" => runtime.host_reset(),
+            "dispose" => runtime.host_dispose(),
+            _ => match runtime.command_without_snapshot(command) {
+                Ok(CommandResult::Quit) => return Err("Runtime session ended".into()),
+                Ok(_) => {}
+                Err(error) if !runtime.is_faulted() => return Err(error),
+                Err(_) => {}
+            },
+        }
+        let snapshot = runtime.snapshot();
         if command == "reset" {
             self.clear_logs();
             self.pending_tx.clear();
         }
-        self.accept_reply(reply)
-    }
-
-    fn accept_reply(&mut self, reply: Value) -> Result<(), String> {
-        if reply["type"] == "error" {
-            return Err(reply["message"]
-                .as_str()
-                .unwrap_or("Runtime rejected command")
-                .into());
+        if matches!(command, "reset" | "dispose") {
+            self.scene += 1;
         }
-        self.accept(reply)
+        self.accept(snapshot)
     }
 
     pub fn is_faulted(&self) -> bool {
-        self.snapshot["faulted"] == true
+        self.snapshot.faulted
     }
     pub fn is_disposed(&self) -> bool {
-        self.snapshot["disposed"] == true
+        self.snapshot.disposed
+    }
+    /// The live state of one declared GPIO pin.
+    pub fn gpio(&self, pin: u64) -> Option<&uvm_runtime::protocol::Gpio> {
+        self.snapshot.gpio.iter().find(|gpio| u64::from(gpio.pin) == pin)
+    }
+    /// Human-readable failure, or "none".
+    pub fn failure_text(&self) -> String {
+        self.snapshot
+            .failure
+            .as_ref()
+            .map_or_else(|| "none".into(), ToString::to_string)
+    }
+    /// Immutable asset metadata of the verified package (no pixels).
+    pub fn package_assets(&self) -> Vec<uvm_runtime::AssetDescriptor> {
+        match (&self.asset_package, &self.runtime) {
+            (Some(package), _) => package.asset_descriptors(),
+            (None, Some(runtime)) => runtime.asset_descriptors(),
+            (None, None) => Vec::new(),
+        }
+    }
+    /// Lazy image metadata for the renderer, from the verified package.
+    pub fn asset_descriptors(&self) -> Vec<uvm_lvgl::host_view::AssetDescriptor> {
+        self.package_assets()
+            .into_iter()
+            .map(|asset| uvm_lvgl::host_view::AssetDescriptor {
+                id: asset.id,
+                width: asset.width,
+                height: asset.height,
+                format: match asset.format {
+                    uvm_runtime::PixelFormat::Rgba8 => uvm_lvgl::ImageFormat::Rgba8,
+                    uvm_runtime::PixelFormat::Rgb565 => uvm_lvgl::ImageFormat::Rgb565,
+                    uvm_runtime::PixelFormat::Rgb565A8 => uvm_lvgl::ImageFormat::Rgb565A8,
+                },
+                byte_length: asset.byte_length,
+                external: matches!(asset.storage, uvm_runtime::AssetStorage::External { .. }),
+            })
+            .collect()
     }
     pub fn take_serial_tx(&mut self) -> Vec<(u8, Vec<u8>)> {
         std::mem::take(&mut self.pending_tx)
@@ -345,18 +419,17 @@ impl Session {
         }
     }
 
-    fn append_failure(&mut self, failure: &Value) {
-        let description = if failure["kind"] == "runtime" {
+    fn append_failure(&mut self, failure: &Failure) {
+        let description = if failure.kind == "runtime" {
             "Runtime error"
-        } else if failure["name"] == "Error" {
+        } else if failure.name == "Error" {
             "Uncaught Error"
         } else {
             "Uncaught throw"
         };
         let prefix = format!("PANIC: {description}: ");
-        let function: String = failure["function"]
-            .as_str()
-            .unwrap_or("unknown")
+        let function: String = failure
+            .function
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -365,16 +438,14 @@ impl Session {
             .collect();
         let context: String = format!(
             "\n  in {} ({})",
-            function,
-            failure["phase"].as_str().unwrap_or("unknown")
+            function, failure.phase
         )
         .chars()
         .take(256)
         .collect();
         let available = MAX_LOG_CHARS - prefix.chars().count() - context.chars().count() - 2;
-        let message: String = failure["message"]
-            .as_str()
-            .unwrap_or("Application failed")
+        let message: String = failure
+            .message
             .chars()
             .take(available)
             .collect();
@@ -389,11 +460,16 @@ impl Session {
         self.append_log("error", &format!("{prefix}{message}{context}"));
     }
 
-    fn accept(&mut self, snapshot: Value) -> Result<(), String> {
-        if snapshot["type"] != "snapshot" {
-            return Err("Runtime did not return a snapshot".into());
+    fn accept(&mut self, snapshot: Snapshot) -> Result<(), String> {
+        if snapshot.serial.len() > 3 || snapshot.logs.len() > MAX_LOG_LINES {
+            return Err("Invalid runtime serial or log metadata".into());
         }
-        let outputs = decode_tx(&snapshot)?;
+        let outputs: Vec<(u8, Vec<u8>)> = snapshot
+            .serial
+            .iter()
+            .filter(|serial| !serial.tx.is_empty())
+            .map(|serial| (serial.port, serial.tx.clone()))
+            .collect();
         let total: usize = self
             .pending_tx
             .iter()
@@ -406,34 +482,26 @@ impl Session {
                 "Pending serial output exceeds 65536 bytes; drain output between commands".into(),
             );
         }
-        if snapshot["disposed"] == true || snapshot["faulted"] == true {
+        if snapshot.disposed || snapshot.faulted {
             self.pending_tx.clear();
         } else {
             self.pending_tx.extend(outputs);
         }
-        let logs = snapshot["logs"]
-            .as_array()
-            .ok_or("Snapshot is missing logs")?;
-        let levels = snapshot["logLevels"]
-            .as_array()
-            .ok_or("Snapshot is missing log levels")?;
-        if logs.len() != levels.len() || logs.len() > MAX_LOG_LINES {
-            return Err("Invalid runtime log metadata".into());
+        for log in &snapshot.logs {
+            let level = LOG_LEVELS.get(log.level as usize).copied().unwrap_or("log");
+            self.append_log(level, &log.text);
         }
-        for (entry, level) in logs.iter().zip(levels) {
-            self.append_log(
-                level.as_str().ok_or("Invalid log level")?,
-                entry.as_str().ok_or("Invalid log entry")?,
-            );
-        }
-        let failure = &snapshot["failure"];
-        if snapshot["faulted"] == true && failure != &self.snapshot["failure"] {
-            self.append_failure(failure);
+        if snapshot.faulted && snapshot.failure != self.snapshot.failure {
+            if let Some(failure) = &snapshot.failure {
+                self.append_failure(failure);
+            }
         }
         self.snapshot = snapshot;
         Ok(())
     }
 }
+
+
 
 fn load_package(path: &Path) -> Result<Package, String> {
     // Reject devices/FIFOs before opening; reads retain pixels in the file and
@@ -452,41 +520,6 @@ fn load_package(path: &Path) -> Result<Package, String> {
     package.set_filesystem_source(path)?;
     package.set_asset_source(Box::new(asset_files::AssetFiles::new(path)?));
     Ok(package)
-}
-
-fn decode_tx(snapshot: &Value) -> Result<Vec<(u8, Vec<u8>)>, String> {
-    let records = snapshot["serialTx"]
-        .as_array()
-        .ok_or("Missing serial output")?;
-    let mut outputs = Vec::new();
-    let mut total = 0;
-    if records.len() > 3 {
-        return Err("Too many serial outputs".into());
-    }
-    for record in records {
-        let port = record["port"]
-            .as_u64()
-            .filter(|value| *value <= 2)
-            .ok_or("Invalid serial port")? as u8;
-        let text = record["data"].as_str().ok_or("Invalid serial bytes")?;
-        if text.len() % 2 != 0
-            || text.len() > MAX_SERIAL_TX_BYTES * 2
-            || !text.bytes().all(|value| value.is_ascii_hexdigit())
-        {
-            return Err("Invalid serial output encoding".into());
-        }
-        let bytes = text
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect::<Vec<_>>();
-        total += bytes.len();
-        if total > MAX_SERIAL_TX_BYTES {
-            return Err("Serial output exceeds 65536 bytes".into());
-        }
-        outputs.push((port, bytes));
-    }
-    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -625,10 +658,10 @@ mod tests {
             8, 0, 1, 255, 255,
         ];
         let package = Package::from_bytes(&bytes).unwrap();
-        let description = serde_json::from_str(&package.description_json()).unwrap();
-        let assets = json!({"type":"asset-index", "assets":[]});
+        let description: Value = serde_json::from_str(&package.description_json()).unwrap();
+        let application = description["application"].clone();
         let runtime = Runtime::new(package, uvm_runtime::DEFAULT_BUDGET).unwrap();
-        let snapshot = serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap();
+        let snapshot = runtime.snapshot();
         let mut session = Session {
             runtime: Some(runtime),
             worker: None,
@@ -636,9 +669,10 @@ mod tests {
             snapshot_generation: 0,
             canvas_acknowledged: BTreeMap::new(),
             frame_started: std::time::Instant::now(),
-            snapshot: Value::Null,
+            snapshot: Snapshot::default(),
+            scene: 1,
             description,
-            assets,
+            application,
             logs: VecDeque::new(),
             pending_tx: Vec::new(),
             log_chars: 0,
@@ -687,7 +721,6 @@ mod tests {
     #[test]
     fn command_logs_and_serial_output_are_consumed_once_and_reset_is_fresh() {
         let mut session = session();
-        let assets = session.assets.clone();
         assert_eq!(session.logs[0].text, "boot");
         assert_eq!(session.take_serial_tx(), [(1, b"hello".to_vec())]);
         assert!(session.take_serial_tx().is_empty());
@@ -695,7 +728,6 @@ mod tests {
         session.command("snapshot").unwrap();
         assert_eq!(session.logs.len(), 1);
         assert!(session.take_serial_tx().is_empty());
-        assert_eq!(session.assets, assets);
 
         let snapshot = session.snapshot.clone();
         for invalid in ["quit", "snapshot\nreset", "gpio 0 1", "serial 9 ff"] {
@@ -746,14 +778,19 @@ mod tests {
                 session.append_log("log", "old log");
             }
             let mut snapshot = session.snapshot.clone();
-            snapshot["logs"] = serde_json::json!([]);
-            snapshot["logLevels"] = serde_json::json!([]);
-            snapshot["serialTx"] = serde_json::json!([]);
-            snapshot["faulted"] = true.into();
-            snapshot["disposed"] = true.into();
-            snapshot["failure"] = serde_json::json!({
-                "kind":kind,"name":name,"message":message,
-                "function":"click handler","phase":"click","pc":1
+            snapshot.logs.clear();
+            for serial in &mut snapshot.serial {
+                serial.tx.clear();
+            }
+            snapshot.faulted = true;
+            snapshot.disposed = true;
+            snapshot.failure = Some(Failure {
+                kind: kind.to_string(),
+                name: name.to_string(),
+                message: message.to_string(),
+                function: "click handler".into(),
+                phase: "click".into(),
+                pc: 1,
             });
             session.accept(snapshot.clone()).unwrap();
             let panic = session

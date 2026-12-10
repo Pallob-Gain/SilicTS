@@ -10,6 +10,7 @@ import { buildAot, findClang } from '../tools/aot.mjs';
 import { bindLibrary, nativeRegistryForProject, prepareNativeBuild, versionMatches } from '../tools/libraries.mjs';
 import { declarations, nativeType } from '../tools/bindgen.mjs';
 import ts from 'typescript';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
@@ -136,7 +137,7 @@ test('bind CLI forwards repeatable deployment targets and rejects unknown target
 	try {
 		const args = [path.join(root, 'tools/silicts.mjs'), 'bind', 'sample.h', '--name', 'sample', '--source', 'sample.cpp', '--clang', clang];
 		const execute = extra => spawnSync(process.execPath, [...args, ...extra], {
-			cwd: directory, encoding: 'utf8', timeout: 30000, windowsHide: true,
+			cwd: directory, encoding: 'latin1', timeout: 30000, windowsHide: true,
 		});
 		const manifestPath = path.join(directory, '.uvm/libraries/sample/binding.json');
 		const defaultResult = execute([]);
@@ -204,21 +205,21 @@ console.log('calls',increment(1),increment(2),length('native'),positive(-1),byte
 dispose(); console.log('explicit dispose',increment(4));`;
 		const input=path.join(directory,'sample.uvm');fs.writeFileSync(input,compileSource(source,{fileName:path.join(directory,'main.ts'),target:'desktop'}));
 		const app=await buildAot({input,output:path.join(directory,process.platform==='win32'?'sample.exe':'sample.native'),clang,projectRoot:directory},{quiet:true});
-		const result=spawnSync(app.output,[],{input:'reset\ndispose\nreset\nquit\n',encoding:'utf8',windowsHide:true,timeout:10000});
+		const result=spawnSync(app.output,[],{input:'reset\ndispose\nreset\nquit\n',encoding:'latin1',windowsHide:true,timeout:10000});
 		assert.equal(result.status,0,result.stderr);
-		const snapshots=result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+		const snapshots=decodeOutput(result.stdout);
 		assert.deepEqual(snapshots[0].logs,['calls 1 3 6 false 255','explicit dispose 4']);
 		assert.deepEqual(snapshots[1].logs,snapshots[0].logs);
 		assert.equal(snapshots[2].disposed,true);
 		assert.deepEqual(snapshots[3].logs,snapshots[0].logs);
 		assert.equal(snapshots[3].faulted,false);
-		const unavailable=spawnSync(app.runtime,[input,'--inspect'],{encoding:'utf8',windowsHide:true,timeout:10000});
+		const unavailable=spawnSync(app.runtime,[input,'--inspect'],{encoding:'latin1',windowsHide:true,timeout:10000});
 		assert.notEqual(unavailable.status,0);
 		assert.match(unavailable.stderr,/unsupported native import/);
 		const badInput=path.join(directory,'range.uvm');fs.writeFileSync(badInput,compileSource(`import {byte} from '@uvm-libs/sample'; try { console.log(byte(256)); } catch(error) { console.log('caught'); } finally {console.log('finally');}`,{fileName:path.join(directory,'range.ts'),target:'desktop'}));
 		const bad=await buildAot({input:badInput,output:path.join(directory,process.platform==='win32'?'range.exe':'range.native'),clang,projectRoot:directory},{quiet:true,build:false});
-		const failed=spawnSync(bad.output,[],{input:'quit\n',encoding:'utf8',windowsHide:true,timeout:10000});
-		const panic=JSON.parse(failed.stdout.trim());assert.equal(panic.faulted,true);assert.match(panic.failure.message,/integer argument is out of range/);assert.ok(!panic.logs.includes('caught'));assert.ok(!panic.logs.includes('finally'));
+		const failed=spawnSync(bad.output,[],{input:'quit\n',encoding:'latin1',windowsHide:true,timeout:10000});
+		const panic=decodeOutput(failed.stdout)[0];assert.equal(panic.faulted,true);assert.match(panic.failure.message,/integer argument is out of range/);assert.ok(!panic.logs.includes('caught'));assert.ok(!panic.logs.includes('finally'));
 	}finally{
 		assert.equal(path.dirname(directory),path.join(root,'out'));
 		fs.rmSync(directory,{recursive:true,force:true});

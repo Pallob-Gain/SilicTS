@@ -1,7 +1,7 @@
 // SilicTS retained presentation regressions. Project license not yet selected.
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use uvm_lvgl::{Area, InputEvent, PixelFormat, Point, Renderer};
+use uvm_lvgl::{Area, InputEvent, NativeValue, PixelFormat, Point, Renderer};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -170,7 +170,7 @@ fn small_control_callback_flushes_only_changed_pixels() {
         down.or(up),
         Some(InputEvent::Native {
             widget: 1,
-            payload: "true".into(),
+            value: NativeValue::Bool(true),
         })
     );
     // The application callback accepts the native observation and returns an
@@ -220,7 +220,7 @@ fn unchanged_controlled_checkbox_snapshot_reverts_the_native_observation() {
     let center = renderer.native_rect(1).unwrap().center();
     let expected = Some(InputEvent::Native {
         widget: 1,
-        payload: "true".into(),
+        value: NativeValue::Bool(true),
     });
     let down = renderer.pointer_down(center.x, center.y);
     let up = renderer.pointer_up(center.x, center.y);
@@ -269,7 +269,7 @@ fn unchanged_controlled_tab_snapshot_restores_the_application_selection() {
     let point = Point::new(tabs.min.x + tabs.width() * 0.75, tabs.min.y + 20.0);
     let expected = Some(InputEvent::Native {
         widget: 1,
-        payload: "1".into(),
+        value: NativeValue::Number(1),
     });
     let down = renderer.pointer_down(point.x, point.y);
     let up = renderer.pointer_up(point.x, point.y);
@@ -402,14 +402,20 @@ fn scrolling_and_kinetic_ticks_load_newly_visible_images_without_snapshot_update
     let position = renderer.native_rect(3);
     let before_tick = panel.pixels.clone();
 
+    // LVGL animations are process-global: a test running in parallel may
+    // advance this inertia from its own prepare(). Always present at least
+    // once so the moved area this display has invalidated is still flushed.
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut kinetic_bytes = 0;
-    while Instant::now() < deadline && renderer.native_rect(3) == position {
+    loop {
         std::thread::sleep(Duration::from_millis(25));
         renderer.prepare().unwrap();
         kinetic_bytes += panel
             .present(&mut renderer, |_| panic!("resident image was reloaded"))
             .bytes;
+        if renderer.native_rect(3) != position || Instant::now() >= deadline {
+            break;
+        }
     }
     assert_ne!(
         renderer.native_rect(3),

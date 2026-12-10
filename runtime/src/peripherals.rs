@@ -237,6 +237,8 @@ struct Status {
     running: bool,
     direction: i32,
     last_us: u64,
+    /// Quadrature phase of a simulated generator or encoder input.
+    #[cfg(feature = "simulation")]
     phase: u8,
     overflow: bool,
 }
@@ -250,14 +252,17 @@ pub(super) struct State {
     last_event: Vec<Option<u64>>,
     queue: VecDeque<(usize, usize, bool)>,
     pub event_level: Option<bool>,
+    #[cfg(feature = "simulation")]
     wires: Vec<(usize, usize)>,
     levels: Vec<Option<bool>>,
     defer_next: bool,
+    #[cfg(feature = "simulation")]
     encoder_notification_us: u64,
 }
 impl State {
     // A complete positive cycle is 00 -> 10 -> 11 -> 01 -> 00.
     // Aggregate edges instead of scheduling one host callback per pulse.
+    #[cfg(feature = "simulation")]
     fn encoder_edges(&mut self, id: usize, edges: i64) {
         let status = &mut self.status[id];
         status.phase = (i64::from(status.phase) + edges.rem_euclid(4)).rem_euclid(4) as u8;
@@ -269,6 +274,7 @@ impl State {
         status.count = count.clamp(-limit, limit) as i32;
         status.overflow = count <= -limit || count >= limit;
     }
+    #[cfg(feature = "simulation")]
     fn generator_edges(&mut self, id: usize, edges: i64) {
         let output = &self.resources[id];
         let a = output.pin;
@@ -294,6 +300,7 @@ impl State {
             }
         }
     }
+    #[cfg(feature = "simulation")]
     fn advance_generators(&mut self, now_us: u64) -> bool {
         let mut changed = false;
         for id in 0..self.resources.len() {
@@ -314,6 +321,11 @@ impl State {
         }
         changed
     }
+    #[cfg(not(feature = "simulation"))]
+    fn generator_idle(&mut self, id: usize) {
+        self.status[id].running = false;
+    }
+    #[cfg(feature = "simulation")]
     fn generator_idle(&mut self, id: usize) {
         // The physical stop disables A then B, each returning low. This can
         // add edges or undo a partial edge; it never promises a whole cycle.
@@ -438,6 +450,55 @@ impl State {
     pub fn running_generator(&self) -> bool {
         self.status.iter().any(|status| status.running)
     }
+    /// Typed snapshot section: live status of each declared peripheral, with
+    /// only the fields its kind reports, and the simulated loopback wires.
+    pub fn snapshot(&self) -> (Vec<crate::protocol::Peripheral>, Vec<(u16, u16)>) {
+        let peripherals = self
+            .resources
+            .iter()
+            .zip(&self.status)
+            .map(|(p, s)| {
+                let mut status = crate::protocol::Peripheral {
+                    kind: p.kind,
+                    pin: p.pin as u16,
+                    pin_b: p.pin_b.map(|pin| pin as u16),
+                    ..Default::default()
+                };
+                match p.kind {
+                    0 => status.raw = s.raw,
+                    1 | 3 => status.duty = s.duty,
+                    2 | 5 => {
+                        status.count = s.count;
+                        status.overflow = p.kind == 5 && s.overflow;
+                    }
+                    4 => {
+                        status.transmissions = s.transmissions;
+                        status.symbol_count = s.symbols as u32;
+                        status.duration_us = s.duration_us;
+                    }
+                    6 => {
+                        status.running = s.running;
+                        status.direction = s.direction;
+                        status.frequency = p.frequency as u32;
+                        status.transmissions = s.transmissions;
+                        status.duration_us = s.duration_us;
+                    }
+                    _ => {}
+                }
+                status
+            })
+            .collect();
+        #[cfg(feature = "simulation")]
+        let wires = self
+            .wires
+            .iter()
+            .map(|&(output, input)| (output as u16, input as u16))
+            .collect();
+        #[cfg(not(feature = "simulation"))]
+        let wires = Vec::new();
+        (peripherals, wires)
+    }
+    #[cfg(test)]
     pub fn json(&self, output: &mut String) {
         output.push_str(",\"peripherals\":[");
         for (id, (p, s)) in self.resources.iter().zip(&self.status).enumerate() {
@@ -482,6 +543,8 @@ impl State {
             output.push('}');
         }
         output.push_str("],\"wires\":[");
+        // Loopback wires exist only in simulator builds.
+        #[cfg(feature = "simulation")]
         for (id, (output_pin, input_pin)) in self.wires.iter().enumerate() {
             if id > 0 {
                 output.push(',');
@@ -581,14 +644,16 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
         _ => unreachable!(),
     };
     let id = native.peripherals.index(args[0], kinds)?;
+    #[cfg(feature = "simulation")]
     let now = if native.platform.is_none() {
-        native.monotonic_us()? as u64
+        let now = native.monotonic_us()? as u64;
+        native.peripherals.advance_generators(now);
+        now
     } else {
         0
     };
-    if native.platform.is_none() {
-        native.peripherals.advance_generators(now);
-    }
+    #[cfg(not(feature = "simulation"))]
+    let now = 0;
     match op {
         Operation::AdcRead => {
             if let Some(platform) = &native.platform {
@@ -670,6 +735,7 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
                         direction as i32,
                     )?;
                 } else {
+                    #[cfg(feature = "simulation")]
                     native
                         .peripherals
                         .generator_edges(id, cycles as i64 * 4 * direction as i64);
@@ -700,6 +766,7 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
             let data = super::buffers::bytes(args[1])?;
             let bytes = data.as_ref();
             let frequency = native.peripherals.resources[id].frequency;
+            #[cfg_attr(not(feature = "simulation"), allow(unused_variables))]
             let (ticks, transitions) = validate_rmt(bytes)?;
             if ticks > frequency as u64 {
                 return Err("RMT transmission exceeds one second".into());
@@ -707,41 +774,8 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
             if let Some(platform) = &native.platform {
                 platform.borrow_mut().rmt_transmit(id as u16, bytes)?;
             } else {
-                let pin = native.peripherals.resources[id].pin;
-                for (_, input) in native
-                    .peripherals
-                    .wires
-                    .iter()
-                    .filter(|(output, _)| *output == pin)
-                {
-                    let target = native
-                        .peripherals
-                        .resources
-                        .iter()
-                        .position(|p| p.kind == 2 && p.pin == *input)
-                        .unwrap();
-                    let edge = native.peripherals.resources[target].resolution;
-                    let mut stable = false;
-                    let mut count = 0;
-                    for (level, duration) in &transitions {
-                        if (*duration as u64 * 1_000_000_000 / frequency as u64)
-                            < native.peripherals.resources[target].filter_ns as u64
-                        {
-                            continue;
-                        }
-                        if *level != stable {
-                            if edge == 3 || edge == if *level { 1 } else { 2 } {
-                                count += 1;
-                            }
-                            stable = *level;
-                        }
-                    }
-                    native.peripherals.status[target].count = native.peripherals.status[target]
-                        .count
-                        .checked_add(count as i32)
-                        .filter(|count| *count < 32767)
-                        .ok_or("PCNT count reached 32767; clear before overflow")?;
-                }
+                #[cfg(feature = "simulation")]
+                rmt_loopback(native, id, frequency, &transitions)?;
             }
             let status = &mut native.peripherals.status[id];
             status.transmissions = status
@@ -754,6 +788,47 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
         }
         _ => unreachable!(),
     }
+}
+
+/// Count a simulated RMT transmission on the PCNT inputs wired to its pin.
+#[cfg(feature = "simulation")]
+fn rmt_loopback(
+    native: &mut NativeState,
+    id: usize,
+    frequency: usize,
+    transitions: &[(bool, u32)],
+) -> Result<()> {
+    let pin = native.peripherals.resources[id].pin;
+    let peripherals = &mut native.peripherals;
+    for (_, input) in peripherals.wires.iter().filter(|(output, _)| *output == pin) {
+        let target = peripherals
+            .resources
+            .iter()
+            .position(|p| p.kind == 2 && p.pin == *input)
+            .unwrap();
+        let edge = peripherals.resources[target].resolution;
+        let mut stable = false;
+        let mut count = 0;
+        for (level, duration) in transitions {
+            if (*duration as u64 * 1_000_000_000 / frequency as u64)
+                < peripherals.resources[target].filter_ns as u64
+            {
+                continue;
+            }
+            if *level != stable {
+                if edge == 3 || edge == if *level { 1 } else { 2 } {
+                    count += 1;
+                }
+                stable = *level;
+            }
+        }
+        peripherals.status[target].count = peripherals.status[target]
+            .count
+            .checked_add(count as i32)
+            .filter(|count| *count < 32767)
+            .ok_or("PCNT count reached 32767; clear before overflow")?;
+    }
+    Ok(())
 }
 fn validate_rmt(bytes: &[u8]) -> Result<(u64, Vec<(bool, u32)>)> {
     if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() > 1024 {
@@ -785,6 +860,21 @@ fn validate_rmt(bytes: &[u8]) -> Result<(u64, Vec<(bool, u32)>)> {
 }
 
 impl Runtime {
+    /// Physical encoders count in hardware; only the simulator advances them.
+    #[cfg(not(feature = "simulation"))]
+    pub(super) fn poll_encoders(&mut self) -> bool {
+        false
+    }
+    #[cfg(not(feature = "simulation"))]
+    pub(super) fn simulated_generators(&self) -> bool {
+        false
+    }
+    /// A simulated encoder generator advances with time, not with an event.
+    #[cfg(feature = "simulation")]
+    pub(super) fn simulated_generators(&self) -> bool {
+        self.native.platform.is_none() && self.native.peripherals.running_generator()
+    }
+    #[cfg(feature = "simulation")]
     pub(super) fn poll_encoders(&mut self) -> bool {
         if self.disposed || self.faulted || self.native.platform.is_some() {
             return false;
@@ -806,6 +896,7 @@ impl Runtime {
             Err(_) => false,
         }
     }
+    #[cfg(feature = "simulation")]
     pub(super) fn encoder_input(&mut self, pin: usize, edges: i32) -> Result<()> {
         if self.platform.is_some() {
             return Err("physical encoders must be driven by connected hardware".into());
@@ -883,6 +974,7 @@ impl Runtime {
             self.native.peripherals.event_level = None;
         }
     }
+    #[cfg(feature = "simulation")]
     pub(super) fn peripheral_command(
         &mut self,
         verb: &str,
@@ -984,7 +1076,8 @@ impl Runtime {
     }
 }
 
-#[cfg(test)]
+// These tests drive peripherals through the simulator's injected inputs.
+#[cfg(all(test, feature = "simulation"))]
 mod tests {
     use super::*;
     use crate::hardware::Gpio;

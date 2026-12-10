@@ -7,13 +7,14 @@ import { spawnSync, spawn } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { root } from './thread-fixtures.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 function run(executable, args = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8', input: 'quit\n', timeout: 20000 });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1', input: 'quit\n', timeout: 20000 });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { status: result.status, stderr: result.stderr, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { status: result.status, stderr: result.stderr, replies: decodeOutput(result.stdout) };
 }
 async function observe(executable, args) {
 	const child = spawn(executable, args, { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -24,7 +25,7 @@ async function observe(executable, args) {
 			const timeout = setTimeout(() => { child.kill(); reject(new Error(`Record async fixture timed out: ${stderr}`)); }, 15000);
 			child.once('error', error => { clearTimeout(timeout); reject(error); });
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				buffer += bytes;
 				let newline;
 				while ((newline = buffer.indexOf('\n')) >= 0) {

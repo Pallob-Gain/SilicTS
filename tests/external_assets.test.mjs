@@ -12,6 +12,7 @@ import { ImageAssets } from '../compiler/assets.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { validateSourceMap } from '../tools/aot-debug.mjs';
 import { packageSections } from './package-sections.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -31,10 +32,10 @@ function source(images = '<Image source={logo}/>', imports = '') {
 function fixture() { const dir = directory(), file = join(dir, 'main.tsx'); png(join(dir, 'logo.png')); writeFileSync(file, source()); return { dir, file }; }
 function cli(args) { return spawnSync(process.execPath, [join(root, 'tools/silicts.mjs'), ...args], { cwd: temporary, encoding: 'utf8', timeout: 15000 }); }
 function execute(file, commands = [], args = []) {
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 16 * 1024 * 1024 });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 16 * 1024 * 1024 });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 function deploy(file) {
 	const destination = directory(), packageFile = join(destination, 'app.uvm');
@@ -52,11 +53,11 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.deepEqual(embeddedArtifact.assets, []);
 	validateSourceMap(embeddedArtifact.sourceMap, embedded);
 	assert.deepEqual(compileFileArtifact(file), embeddedArtifact);
-	assert.equal(embedded.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(embedded.toString('ascii', 0, 4), 'UVMb');
 	const artifact = compileFileArtifact(file, { assets: 'external' });
 	validateSourceMap(artifact.sourceMap, artifact.binary);
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMR');
-	assert.equal(artifact.binary.readUInt16LE(4), 27); assert.equal(artifact.binary.readUInt16LE(6), 27);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(artifact.binary.readUInt16LE(4), 37); assert.equal(artifact.binary.readUInt16LE(6), 37);
 	assert.equal(artifact.assets.length, 3);
 	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
@@ -124,7 +125,7 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMR');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMb');
 	validateSourceMap(JSON.parse(readFileSync(`${packageFile}.map.json`, 'utf8')), readFileSync(packageFile));
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });

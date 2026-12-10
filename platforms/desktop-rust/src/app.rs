@@ -10,6 +10,8 @@ use crate::{
 };
 use gtk::{glib, prelude::*};
 use serde_json::{json, Value};
+use uvm_runtime::host_view::SimulatedInput;
+use uvm_runtime::protocol::{Snapshot, WidgetRecord};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -119,7 +121,7 @@ pub struct Simulator {
     serial_cursor: u8,
     frames: usize,
     started: Instant,
-    smoke_initial: Value,
+    smoke_initial: Snapshot,
     smoke_phase: usize,
     smoke_action: String,
     focused_button: Option<usize>,
@@ -135,7 +137,7 @@ pub struct Simulator {
 impl Simulator {
     fn new(options: Options) -> Result<Self, String> {
         let mut session = Session::load_async_with_audio(&options.package, options.budget, options.audio.clone())?;
-        let application = session.snapshot["application"].clone();
+        let application = session.application.clone();
         let settings_path = settings::path_for(&options.package);
         let saved = match if options.smoke {
             Ok(None)
@@ -155,11 +157,11 @@ impl Simulator {
             options.display,
         )?;
         let mut renderer = Renderer::with_cache_budget(
-            &session.assets,
+            session.asset_descriptors(),
             options.asset_cache_mib as usize * 1024 * 1024,
         )?;
         session.install_fonts(&mut renderer)?;
-        renderer.sync(&session.snapshot)?;
+        renderer.sync(&session.snapshot, session.scene)?;
         let descriptors = application["uarts"].as_array().cloned().unwrap_or_default();
         let mut rows = BTreeMap::new();
         for descriptor in &descriptors {
@@ -324,7 +326,10 @@ impl Simulator {
 
     fn completed(&mut self, command: &str) -> Result<(), String> {
         let healthy = self.healthy();
-        let updated = self.renderer.sync(&self.session.snapshot).and_then(|()| {
+        let updated = self
+            .renderer
+            .sync(&self.session.snapshot, self.session.scene)
+            .and_then(|()| {
             if let Some(preview) = &self.preview {
                 self.renderer.apply_staged_canvas(preview.width, preview.height, healthy)?;
                 self.session.acknowledge_canvases(&self.renderer)?;
@@ -353,6 +358,42 @@ impl Simulator {
         }
     }
 
+    /// Deliver a renderer event typed, as firmware delivers hardware input.
+    fn submit_input(&mut self, event: InputEvent) {
+        if let Err(error) = self.session.input(event) {
+            self.session.append_log("error", &error);
+            self.message = error;
+        }
+    }
+
+    /// Apply a typed bench control (GPIO level, ADC, counters, loopbacks).
+    pub(crate) fn submit_simulated(&mut self, input: SimulatedInput) {
+        if let Err(error) = self.session.simulate(input) {
+            self.session.append_log("error", &error);
+            self.message = error;
+        }
+    }
+
+    /// Whether a snapshot section differs from the smoke test's initial one.
+    /// Style revisions are global counters, so widgets compare without them.
+    fn smoke_changed(&self, key: &str) -> bool {
+        let (now, initial) = (&self.session.snapshot, &self.smoke_initial);
+        let widget = |widget: &WidgetRecord| WidgetRecord {
+            style_revision: 0,
+            ..widget.clone()
+        };
+        match key {
+            "states" => now.states != initial.states,
+            "widgets" => !now.widgets.iter().map(widget).eq(initial.widgets.iter().map(widget)),
+            "gpio" => now.gpio != initial.gpio,
+            "peripherals" => now.peripherals != initial.peripherals,
+            "wires" => now.wires != initial.wires,
+            "logs" => now.logs != initial.logs,
+            "displayBrightness" => now.display_brightness != initial.display_brightness,
+            _ => true,
+        }
+    }
+
     fn pointer_event(&mut self, event: Option<InputEvent>) {
         if self.renderer.uses_native_input() {
             if let Some(event) = event {
@@ -378,7 +419,7 @@ impl Simulator {
             if let InputEvent::Click(id) = &event {
                 self.focused_button = Some(*id);
             }
-            self.submit(&event.command());
+            self.submit_input(event);
         }
     }
 
@@ -418,7 +459,7 @@ impl Simulator {
             self.renderer.cancel_pointer();
         } else if !self.session.is_busy() {
             if let Some(event) = self.pending_native.pop_front() {
-                self.submit(&event.command());
+                self.submit_input(event);
                 return;
             }
             if let Some(event) = self.pending_pointer.take() {
@@ -427,7 +468,7 @@ impl Simulator {
                         return;
                     }
                 }
-                self.submit(&event.command());
+                self.submit_input(event);
             }
         }
     }
@@ -449,9 +490,11 @@ impl Simulator {
             if let Some(bridge) = self.serial.get(&port).and_then(|row| row.bridge.as_ref()) {
                 let bytes = bridge.take_input();
                 if !bytes.is_empty() {
-                    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                     self.serial_cursor = (port + 1) % 3;
-                    self.submit(&format!("serial {port} {hex}"));
+                    if let Err(error) = self.session.serial(port as usize, bytes) {
+                        self.session.append_log("error", &error);
+                        self.message = error;
+                    }
                     break;
                 }
             }
@@ -521,9 +564,7 @@ impl Simulator {
                 preview.width,
                 preview.height,
                 healthy,
-                self.session.snapshot["displayBrightness"]
-                    .as_f64()
-                    .unwrap_or(100.0),
+                self.session.snapshot.display_brightness.unwrap_or(100.0),
                 |id| self.session.load_asset(id),
             )
             .and_then(|()| self.session.acknowledge_canvases(&self.renderer))
@@ -555,16 +596,14 @@ impl Simulator {
             }
             return Err(format!(
                 "Smoke application is not healthy: {}",
-                self.session.snapshot["failure"]
+                self.session.failure_text()
             ));
         }
         if self.smoke_phase == 0 {
-            let declarations = self.session.snapshot["application"]["peripherals"].as_array();
+            let declarations = self.session.application["peripherals"].as_array();
             if ["encoder", "encoder-generator"].iter().all(|kind| {
                 declarations.is_some_and(|items| items.iter().any(|p| p["kind"] == *kind))
-            }) && self.session.snapshot["gpio"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|p| p["direction"] == "input"))
+            }) && self.session.snapshot.gpio.iter().any(|gpio| gpio.is_input())
             {
                 self.smoke_action = "encoders".into();
                 self.smoke_phase = 1;
@@ -572,9 +611,7 @@ impl Simulator {
             }
             if ["adc", "pcnt", "rmt"].iter().all(|kind| {
                 declarations.is_some_and(|items| items.iter().any(|p| p["kind"] == *kind))
-            }) && self.session.snapshot["gpio"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|p| p["direction"] == "input"))
+            }) && self.session.snapshot.gpio.iter().any(|gpio| gpio.is_input())
             {
                 self.smoke_action = "peripherals".into();
                 self.smoke_phase = 1;
@@ -602,12 +639,9 @@ impl Simulator {
             } else if !self.renderer.visible_buttons().is_empty() {
                 self.smoke_action = "button".into();
             } else if let Some((&port, _)) = self.serial.first_key_value() {
-                self.command(&format!("serial {port} 75564d00ff"))?;
+                self.session.serial(port as usize, vec![0x75, 0x56, 0x4d, 0x00, 0xff])?;
                 self.smoke_action = "serial".into();
-            } else if self.session.snapshot["gpio"]
-                .as_array()
-                .is_some_and(|levels| levels.iter().any(|level| level["direction"] == "input"))
-            {
+            } else if self.session.snapshot.gpio.iter().any(|gpio| gpio.is_input()) {
                 self.smoke_action = "gpio".into();
             } else {
                 self.smoke_action = "mount".into();
@@ -616,20 +650,17 @@ impl Simulator {
             return Ok(None);
         }
         if self.smoke_action == "encoders" {
-            let values = self.session.snapshot["peripherals"]
-                .as_array()
-                .ok_or("Missing encoder snapshot")?;
-            let count = values
+            let count = self
+                .session
+                .snapshot
+                .peripherals
                 .iter()
-                .find(|p| p["kind"] == "encoder")
-                .ok_or("Missing encoder input")?["count"]
-                .as_i64()
-                .unwrap_or(0);
+                .find(|p| p.kind == 5)
+                .ok_or("Missing encoder input")?
+                .count;
             match self.smoke_phase {
                 1 if count != 4 => return Err("GTK signed encoder input was not applied".into()),
-                2 if self.session.snapshot["wires"]
-                    .as_array()
-                    .is_none_or(|wires| wires.len() != 2) =>
+                2 if self.session.snapshot.wires.len() != 2 =>
                 {
                     return Err("GTK paired encoder loopback was not connected".into());
                 }
@@ -638,7 +669,7 @@ impl Simulator {
                 }
                 4 => {
                     for key in ["states", "widgets", "gpio", "peripherals", "wires"] {
-                        if self.session.snapshot[key] != self.smoke_initial[key] {
+                        if self.smoke_changed(key) {
                             return Err(format!("GTK reset did not restore {key}"));
                         }
                     }
@@ -652,39 +683,35 @@ impl Simulator {
             return Ok(None);
         }
         if self.smoke_action == "peripherals" {
-            let values = self.session.snapshot["peripherals"]
-                .as_array()
-                .ok_or("Missing peripheral snapshot")?;
+            let values = self.session.snapshot.peripherals.clone();
             let find = |kind: &str| {
                 values
                     .iter()
-                    .find(|p| p["kind"] == kind)
+                    .find(|p| uvm_runtime::protocol::PERIPHERAL_KINDS[p.kind as usize] == kind)
                     .ok_or_else(|| format!("Missing {kind} snapshot"))
             };
             match self.smoke_phase {
-                1 if find("adc")?["raw"] != 2048 => {
+                1 if find("adc")?.raw != 2048 => {
                     return Err("GTK ADC input was not applied".into());
                 }
-                2 if find("pcnt")?["count"] != 5 => {
+                2 if find("pcnt")?.count != 5 => {
                     return Err("GTK pulse injection was not applied".into());
                 }
-                3 if !self.session.snapshot["wires"]
-                    .as_array()
-                    .is_some_and(|wires| !wires.is_empty()) =>
+                3 if self.session.snapshot.wires.is_empty() =>
                 {
                     return Err("GTK RMT loopback was not connected".into());
                 }
                 4 => {
-                    if find("rmt")?["transmissions"].as_u64().unwrap_or(0) == 0 {
+                    if find("rmt")?.transmissions == 0 {
                         return Ok(None);
                     }
-                    if find("pcnt")?["count"].as_i64().unwrap_or(0) <= 0 {
+                    if find("pcnt")?.count <= 0 {
                         return Err("RMT loopback did not reach the pulse counter".into());
                     }
                 }
                 5 => {
                     for key in ["states", "widgets", "gpio", "peripherals", "wires"] {
-                        if self.session.snapshot[key] != self.smoke_initial[key] {
+                        if self.smoke_changed(key) {
                             return Err(format!("GTK reset did not restore {key}"));
                         }
                     }
@@ -705,7 +732,8 @@ impl Simulator {
                 .ok_or("Smoke slider disappeared")?;
             if self.smoke_phase <= 4 {
                 let expected = [0, 100, 50, 0][self.smoke_phase - 1];
-                if self.session.snapshot["widgets"][id]["value"].as_f64() != Some(expected as f64) {
+                let value = self.session.snapshot.widgets.get(id).and_then(|w| w.progress).map(|p| p.1);
+                if value != Some(f64::from(expected)) {
                     return Err(format!(
                         "GTK slider phase {} did not apply value {expected}",
                         self.smoke_phase
@@ -715,7 +743,7 @@ impl Simulator {
                 return Ok(None);
             }
             for key in ["states", "widgets", "gpio", "displayBrightness"] {
-                if self.session.snapshot[key] != self.smoke_initial[key] {
+                if self.smoke_changed(key) {
                     return Err(format!("GTK slider reset did not restore {key}"));
                 }
             }
@@ -728,27 +756,22 @@ impl Simulator {
         if self.smoke_phase == 1 {
             if self.smoke_action == "serial" {
                 let port = *self.serial.first_key_value().unwrap().0;
-                let echoed = self.session.snapshot["serialTx"]
-                    .as_array()
-                    .is_some_and(|tx| {
-                        tx.iter().any(|record| {
-                            record["port"].as_u64() == Some(port as u64)
-                                && record["data"] == "75564d00ff"
-                        })
-                    });
+                let echoed = self.session.snapshot.serial.iter().any(|serial| {
+                    serial.port == port && serial.tx == [0x75, 0x56, 0x4d, 0x00, 0xff]
+                });
                 if !echoed {
                     return Err("Smoke serial callback did not echo binary bytes".into());
                 }
             }
             if self.smoke_action == "button"
-                && self.session.snapshot["widgets"] == self.smoke_initial["widgets"]
-                && self.session.snapshot["states"] == self.smoke_initial["states"]
-                && self.session.snapshot["logs"] == self.smoke_initial["logs"]
+                && !self.smoke_changed("widgets")
+                && !self.smoke_changed("states")
+                && !self.smoke_changed("logs")
             {
                 return Err("GTK button signal did not change VM state, widgets, or logs".into());
             }
             if self.smoke_action == "gpio"
-                && self.session.snapshot["gpio"] == self.smoke_initial["gpio"]
+                && !self.smoke_changed("gpio")
             {
                 return Err("GTK GPIO button signal was not acknowledged".into());
             }
@@ -756,7 +779,7 @@ impl Simulator {
             return Ok(None);
         }
         for key in ["states", "widgets", "gpio"] {
-            if self.session.snapshot[key] != self.smoke_initial[key] {
+            if self.smoke_changed(key) {
                 return Err(format!("GTK reset button did not restore initial {key}"));
             }
         }
@@ -947,7 +970,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     ) = {
         let state = model.borrow();
         (
-            state.session.snapshot["application"].clone(),
+            state.session.application.clone(),
             state.preview.is_some(),
             state.width.clone(),
             state.height.clone(),
@@ -1080,7 +1103,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             state.message = settings::save(
                 &state.settings_path,
                 preview,
-                &state.session.snapshot["application"],
+                &state.session.application,
             )
             .map_or_else(|e| e, |_| "Preview saved".into());
         }
@@ -1088,7 +1111,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     saved_row.append(&save);
     let package = gtk::Button::with_label("Package preview");
     button_action(&package, model, |state| {
-        match settings::resolve(&state.session.snapshot["application"], None, None, None) {
+        match settings::resolve(&state.session.application, None, None, None) {
             Ok(preview) => {
                 state.preview = preview;
                 if let Some(p) = &state.preview {
@@ -1264,7 +1287,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
                 .or_else(|| buttons.first().copied())
             {
                 state.focused_button = Some(id);
-                state.submit(&format!("click {id}"));
+                state.submit_input(InputEvent::Click(id));
                 return glib::Propagation::Stop;
             }
         }
@@ -1299,18 +1322,14 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             if !state.healthy() {
                 return;
             }
-            let gpio = state.session.snapshot["gpio"]
-                .as_array()
-                .and_then(|levels| {
-                    levels
-                        .iter()
-                        .find(|level| level["pin"].as_u64() == Some(pin))
-                });
-            let Some(gpio) = gpio.filter(|gpio| gpio["direction"] == "input") else {
+            let Some(gpio) = state.session.gpio(pin).filter(|gpio| gpio.is_input()) else {
                 return;
             };
-            let value = gpio["value"].as_bool().unwrap_or(false);
-            state.submit(&format!("gpio {pin} {}", u8::from(!value)));
+            let high = !gpio.value;
+            state.submit_simulated(SimulatedInput::Gpio {
+                pin: pin as usize,
+                high,
+            });
         });
         row.append(&button);
         let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1557,7 +1576,7 @@ impl Widgets {
                 if state.session.is_faulted() {
                     return Err(format!(
                         "Async application faulted: {}",
-                        state.session.snapshot["failure"]
+                        state.session.failure_text()
                     ));
                 }
                 if state.session.is_busy()
@@ -1597,13 +1616,16 @@ impl Widgets {
             } else if state.session.is_busy() || !state.session.is_faulted() {
                 Action::Wait
             } else {
-                if !state.session.snapshot["failure"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("watchdog"))
+                if !state
+                    .session
+                    .snapshot
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.message.contains("watchdog"))
                 {
                     return Err(format!(
                         "Expected watchdog timeout: {}",
-                        state.session.snapshot["failure"]
+                        state.session.failure_text()
                     ));
                 }
                 if phase.get() == 0 {
@@ -1660,20 +1682,16 @@ impl Widgets {
             if state.session.is_faulted() {
                 return Err(format!(
                     "GPIO mode smoke faulted: {}",
-                    state.session.snapshot["failure"]
+                    state.session.failure_text()
                 ));
             }
-            let gpio = state.session.snapshot["gpio"].as_array().and_then(|gpios| {
-                gpios
-                    .iter()
-                    .find(|gpio| gpio["pin"].as_u64() == Some(pin.pin))
-            });
+            let gpio = state.session.gpio(pin.pin).copied();
             if state.frames < 3 || state.session.is_busy() || gpio.is_none() {
                 Action::Wait
             } else {
                 let gpio = gpio.unwrap();
-                let mode = gpio["mode"].as_str().unwrap_or("");
-                let input = gpio["direction"] == "input";
+                let mode = gpio.mode_name();
+                let input = gpio.is_input();
                 // The diagnostic runs before refresh, so wait for the next GTK
                 // frame when the worker has just reported a mode transition.
                 let refreshed = pin.input.get() == input
@@ -1685,10 +1703,10 @@ impl Widgets {
                     match phase.get() {
                         0 if mode == "output" => Action::Advance,
                         1 if mode == "input-pullup" => Action::Click,
-                        2 if gpio["value"] == false => Action::Advance,
+                        2 if !gpio.value => Action::Advance,
                         3 if mode == "output" => Action::Advance,
                         4 if mode == "input-pulldown" => Action::Reset,
-                        5 if mode == "output" && gpio["value"] == true => Action::Done,
+                        5 if mode == "output" && gpio.value => Action::Done,
                         _ => Action::Wait,
                     }
                 }
@@ -1916,9 +1934,7 @@ impl Widgets {
             });
             let mut runtime = format!(
                 "Widgets: {}\nImage cache: {} / {} bytes\nResident: {} / {} packaged images\n\nVisible images load on demand. The cache counts image pixels; total process memory is higher.\n",
-                state.session.snapshot["widgets"]
-                    .as_array()
-                    .map_or(0, Vec::len),
+                state.session.snapshot.widgets.len(),
                 state.renderer.resident_bytes(),
                 state.renderer.cache_budget(),
                 state.renderer.texture_count(),
@@ -1932,35 +1948,29 @@ impl Widgets {
                     f64::from(preview.width) * f64::from(preview.height) * 2.0 / 1024.0
                 ));
             }
-            for key in ["metrics", "states", "failure"] {
-                if !state.session.snapshot[key].is_null() {
-                    runtime.push_str(&format!(
-                        "\n{key}\n{}\n",
-                        serde_json::to_string_pretty(&state.session.snapshot[key])
-                            .unwrap_or_default()
-                    ));
+            let snapshot = &state.session.snapshot;
+            runtime.push_str(&format!(
+                "\nmetrics\ninstructions: {}\nbindings evaluated: {}\nsubscriptions: {}\n",
+                snapshot.instructions, snapshot.bindings_evaluated, snapshot.subscriptions
+            ));
+            if !snapshot.states.is_empty() {
+                runtime.push_str("\nstates\n");
+                for (name, value) in &snapshot.states {
+                    runtime.push_str(&format!("{name} = {value}\n"));
                 }
+            }
+            if let Some(failure) = &snapshot.failure {
+                runtime.push_str(&format!("\nfailure\n{failure}\n"));
             }
             let pins = self
                 .pins
                 .iter()
                 .map(|pin| {
-                    let gpio = state.session.snapshot["gpio"]
-                        .as_array()
-                        .and_then(|levels| {
-                            levels
-                                .iter()
-                                .find(|level| level["pin"].as_u64() == Some(pin.pin))
-                        });
-                    let value = gpio
-                        .and_then(|gpio| gpio["value"].as_bool())
-                        .filter(|_| healthy);
-                    let input = gpio.is_some_and(|gpio| gpio["direction"] == "input");
+                    let gpio = state.session.gpio(pin.pin);
+                    let value = gpio.map(|gpio| gpio.value).filter(|_| healthy);
+                    let input = gpio.is_some_and(|gpio| gpio.is_input());
                     let mode = gpio
-                        .and_then(|gpio| {
-                            gpio["mode"].as_str().or_else(|| gpio["direction"].as_str())
-                        })
-                        .unwrap_or("unavailable")
+                        .map_or("unavailable", |gpio| gpio.mode_name())
                         .to_owned();
                     (value, input, mode)
                 })

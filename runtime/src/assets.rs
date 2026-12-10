@@ -363,6 +363,44 @@ impl Assets {
         output.push(']');
     }
 
+    /// Binary asset reply payload (docs/spec/host-protocol-v1.md): a count,
+    /// then per asset its id, format code, size, storage and raw bytes.
+    pub fn encode_data(&self, id: Option<usize>, out: &mut crate::protocol::Writer<'_>) -> Result<()> {
+        if id.is_some_and(|id| id >= self.items.len()) {
+            return Err("invalid asset ID".into());
+        }
+        if id.is_none()
+            && self.items.iter().map(Asset::byte_length).sum::<usize>() > MAX_ASSET_BYTES
+        {
+            return Err("bulk assets exceed 4 MiB; request one asset ID at a time".into());
+        }
+        let indices = id.map_or(0..self.items.len(), |id| id..id + 1);
+        out.count(indices.len());
+        for id in indices {
+            let bytes = self.load(id)?;
+            let asset = &self.items[id];
+            out.u16(id as u16);
+            out.u8(match asset.format {
+                PixelFormat::Rgba8 => 0,
+                PixelFormat::Rgb565 => 1,
+                PixelFormat::Rgb565A8 => 2,
+            });
+            out.u16(asset.width as u16);
+            out.u16(asset.height as u16);
+            match self.locations.get(id).and_then(Option::as_ref) {
+                Some(Location::External { path, checksum }) => {
+                    out.u8(1);
+                    out.name(path);
+                    out.u32(*checksum);
+                }
+                _ => out.u8(0),
+            }
+            out.bytes(&bytes);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn data_json(&self, id: Option<usize>) -> Result<String> {
         if id.is_some_and(|id| id >= self.items.len()) {
             return Err("invalid asset ID".into());
@@ -393,6 +431,7 @@ impl Assets {
     }
 }
 
+#[cfg(test)]
 fn base64(output: &mut String, bytes: &[u8]) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for chunk in bytes.chunks(3) {

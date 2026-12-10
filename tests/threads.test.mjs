@@ -168,6 +168,17 @@ test('Promise waits notify, signal, send and receive on the main thread without 
 		'receive Error: SignalQueue is closed', 'send Error: SignalQueue is closed', 'sum 6', 'immediate again', 'done']);
 });
 
+test('owner waits on one queue settle in registration order', async () => {
+	// The send waits behind the first receive; once it fills the queue, that
+	// earlier receive takes the value, not the receive registered after it.
+	const result = await run(`
+		const queue=SignalQueue.create<number>({capacity:1});
+		const first=queue.receive();const sent=queue.send(7);const second=queue.receive();
+		await sent;await queue.send(8);
+		console.log('received',await first,await second);console.log('done');`);
+	assert.deepEqual(result.logs, ['received 7 8', 'done']);
+});
+
 test('uncaught worker exception rejects join after async finally', async () => {
 	const result = await run(`
 		const finished=new Shared<boolean>(false);

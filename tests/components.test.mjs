@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -24,11 +25,11 @@ function compile(app, files = {}) {
 }
 function run(binary, commands = []) {
 	const file = join(directory, `${sequence++}.uvm`); writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file], { cwd: root, input: commands.map(command => `${command}\n`).join(''),
-		encoding: 'utf8', timeout: 10000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+	const result = spawnSync(runtime, [file], { cwd: root, input: Buffer.from(commands.map(command => `${command}\n`).join('')),
+		encoding: 'latin1', timeout: 10000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr);
-	const snapshots = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	const snapshots = decodeOutput(result.stdout);
 	assert.ok(snapshots.every(snapshot => !snapshot.faulted && snapshot.type === 'snapshot'), result.stdout);
 	return snapshots;
 }
@@ -43,10 +44,10 @@ test('imported components forward shared state and static scalar props without w
 			export function Readout(props:{count:State<number>}){return <ValueText count={props.count}/>;}`,
 		'value.tsx': `import {Text,type State} from '@uvm/ui';export function ValueText(props:{count:State<number>}){return <Text>{props.count.value}</Text>;}`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	const initial = run(binary)[0];
 	assert.deepEqual(initial.widgets.map(widget => widget.kind), ['View', 'View', 'Button', 'Text', 'Text']);
-	assert.equal(JSON.parse(initial.widgets[1].style).width, 120);
+	assert.equal(initial.widgets[1].style.width, 120);
 	const clicked = run(binary, ['click 2']).at(-1);
 	assert.deepEqual(clicked.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text), ['1', '1']);
 });
@@ -198,9 +199,9 @@ test('runtime state tuple indexes agree in LLVM O2 and the interpreter', { timeo
 	const binary = compile(indexedTuples), input = join(directory, 'indexed.uvm'); writeFileSync(input, binary);
 	const [button, far] = run(binary)[0].widgets.filter(widget => widget.kind === 'Button').map(widget => widget.id);
 	const built = await buildAot({ input, output: join(directory, process.platform === 'win32' ? 'indexed.exe' : 'indexed.native'), clang, opt: '2' }, { quiet: true });
-	const actual = spawnSync(built.output, [], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 20000, input: `click ${button}\nclick ${far}\nquit\n`, maxBuffer: 8 * 1024 * 1024 });
+	const actual = spawnSync(built.output, [], { cwd: root, encoding: 'latin1', windowsHide: true, timeout: 20000, input: `click ${button}\nclick ${far}\nquit\n`, maxBuffer: 8 * 1024 * 1024 });
 	assert.equal(actual.status, 0, actual.stderr);
-	const native = actual.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+	const native = decodeOutput(actual.stdout);
 	assert.deepEqual(native.map(texts), run(binary, [`click ${button}`, `click ${far}`]).map(texts));
 });
 

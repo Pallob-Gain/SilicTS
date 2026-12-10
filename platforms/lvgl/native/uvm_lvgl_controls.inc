@@ -494,15 +494,18 @@ void uvm_lvgl_cancel_pointer(uvm_lvgl *ctx) {
     ctx->pressed=0; lv_indev_reset(ctx->pointer,NULL);
     clear_events(ctx);
 }
-int uvm_lvgl_poll_event(uvm_lvgl *ctx,uint32_t *id,uint32_t *kind,int32_t *number,char *text,size_t capacity) {
+/* Returns 0 when empty, 1 when the head event was taken, or 2 when its text
+ * needs a larger buffer: *length then holds the text bytes and the event stays
+ * queued, so callers allocate only for text events. */
+int uvm_lvgl_poll_event(uvm_lvgl *ctx,uint32_t *id,uint32_t *kind,int32_t *number,char *text,size_t capacity,size_t *length) {
     if(!ctx || !ctx->event_count) return 0;
     input_event event=ctx->events[0];
-    size_t length=event.text?strlen(event.text):0;
-    if(length>=capacity) return -1;
+    size_t size=event.text?strlen(event.text):0;
+    *length=size;
+    if(event.text && size>=capacity) return 2;
     *id=event.id; *kind=event.kind; *number=event.number;
-    if(length) memcpy(text,event.text,length);
-    text[length]=0;
-    if(event.text) ctx->event_bytes-=(uint32_t)(length+1);
+    if(event.text) { memcpy(text,event.text,size); text[size]=0; }
+    if(event.text) ctx->event_bytes-=(uint32_t)(size+1);
     free(event.text);
     memmove(ctx->events,ctx->events+1,(--ctx->event_count)*sizeof(input_event));
     memset(ctx->events+ctx->event_count,0,sizeof(input_event));

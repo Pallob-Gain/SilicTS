@@ -7,13 +7,14 @@ import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { root } from './thread-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 function run(executable, args = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8', input: 'quit\n', timeout: 20000 });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1', input: 'quit\n', timeout: 20000 });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { status: result.status, stderr: result.stderr, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { status: result.status, stderr: result.stderr, replies: decodeOutput(result.stdout) };
 }
 
 test('native scalar calls preserve direct, dynamic and Array.map semantics', {

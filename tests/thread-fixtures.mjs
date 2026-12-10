@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -61,7 +62,7 @@ export async function execute(executable, args, { reset = false, fault = false, 
 		function fail(error) { clearTimeout(timeout); child.kill(); reject(error); }
 		child.on('error', fail);
 		child.stderr.on('data', bytes => { stderr += bytes; });
-		child.stdout.on('data', bytes => {
+		replyLines(child.stdout).on('data', bytes => {
 			pending += bytes;
 			let end;
 			while ((end = pending.indexOf('\n')) >= 0) {

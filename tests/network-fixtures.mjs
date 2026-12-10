@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { request } from 'node:http';
 import { connect } from 'node:net';
+import { replyLines } from '../tools/protocol.mjs';
 
 export const tcpSource = `import { listen } from '@silicts/tcp';
 const server = await listen({host:'127.0.0.1',port:0});
@@ -60,7 +61,7 @@ export function startHost(executable, args, cwd) {
 	let pending = '', stderr = '', failure;
 	function fail(error) { failure ??= error; for (const waiter of waiters.splice(0)) waiter.reject(error); }
 	child.stderr.on('data', chunk => { stderr += chunk; });
-	child.stdout.on('data', chunk => {
+	replyLines(child.stdout).on('data', chunk => {
 		pending += chunk;
 		let end;
 		while ((end = pending.indexOf('\n')) >= 0) {

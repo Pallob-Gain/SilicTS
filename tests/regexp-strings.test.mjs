@@ -11,12 +11,13 @@ import {buildAot,findClang} from '../tools/aot.mjs';
 import {firmwareFeatures,firmwareComponents} from '../tools/firmware-features.mjs';
 import {root,runtime} from './thread-fixtures.mjs';
 import {regexpStringCases} from './regexp-string-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 let directory,sequence=0;
 before(()=>{mkdirSync(join(root,'out'),{recursive:true});directory=mkdtempSync(join(root,'out','regexp-strings-'));});
 function oracle(source){const logs=[];runInNewContext(ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,{console:{log:(...args)=>logs.push(args.map(String).join(' '))}},{timeout:10000});return logs;}
 function compile(source){const id=sequence++,input=join(directory,`${id}.uvm`);const binary=compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'});writeFileSync(input,binary);return {input,binary};}
-function run(executable,args=[]){const result=spawnSync(executable,args,{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:30000});assert.equal(result.error,undefined,result.error?.message);return {status:result.status,stderr:result.stderr,replies:result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line))};}
+function run(executable,args=[]){const result=spawnSync(executable,args,{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:30000});assert.equal(result.error,undefined,result.error?.message);return {status:result.status,stderr:result.stderr,replies:decodeOutput(result.stdout)};}
 function logs(result){assert.equal(result.status,0,result.stderr||JSON.stringify(result.replies));assert.ok(result.replies.every(reply=>!reply.faulted),JSON.stringify(result.replies));return result.replies.flatMap(reply=>reply.logs??[]);}
 for(const fixture of regexpStringCases)test(`RegExp string interpreter: ${fixture.name}`,()=>{const app=compile(fixture.source);assert.equal(app.binary.toString('ascii',0,4),'UVMY');assert.deepEqual(logs(run(runtime,[app.input])),oracle(fixture.source));});
 test('RegExp strings reject dynamic patterns and async callbacks',()=>{

@@ -7,6 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -26,18 +28,18 @@ function compile(children, locals = 'const brightness=state(100);', scope = '@si
 }
 function execute(binary, commands = []) {
 	const file = join(temporary, `${sequence++}.uvm`); writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024 });
+	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'latin1', windowsHide: true, timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 const controls = `<Slider value={brightness.value} onChange={value=>{setBrightness(value);brightness.value=value;}}/>
 	<Text>{brightness.value}</Text>`;
 
 test('Slider delivers numeric changes and brightness tracks state through reset', () => {
 	const binary = compile(controls);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
-	assert.equal(binary.readUInt16LE(4), 27);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(binary.readUInt16LE(4), 37);
 	assert.deepEqual(compile(controls, undefined, '@uvm'), binary);
 	const { status, stderr, replies } = execute(binary, ['change 1 25', 'change 1 0', 'change 1 100', 'reset']);
 	assert.equal(status, 0, stderr);
@@ -102,7 +104,8 @@ test('Slider packages cannot be relabeled as UVM17', () => {
 	binary.writeUInt32LE(crc32(binary.subarray(16)), 12);
 	const result = execute(binary);
 	assert.notEqual(result.status, 0);
-	assert.match(result.stderr, /widget|Slider|version/i);
+	// UVM37 inline style records no longer parse as the UVM17 constant-reference layout.
+	assert.match(result.stderr, /widget|Slider|version|constant/i);
 });
 
 test('async Slider callbacks retain separate mutable parameter captures across await', async () => {
@@ -120,7 +123,7 @@ test('async Slider callbacks retain separate mutable parameter captures across a
 		const timeout = setTimeout(() => { child.kill(); reject(new Error(`Slider callback timed out: ${stderr}`)); }, 10000);
 		child.once('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', value => { stderr += value; });
-		child.stdout.on('data', value => {
+		replyLines(child.stdout).on('data', value => {
 			pending += value;
 			let end;
 			while ((end = pending.indexOf('\n')) >= 0) {

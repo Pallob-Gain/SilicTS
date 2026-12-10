@@ -12,6 +12,7 @@ import {compileRegExp} from '../compiler/regexp.mjs';
 import {buildAot,findClang} from '../tools/aot.mjs';
 import {root,runtime} from './thread-fixtures.mjs';
 import {regexpCases} from './regexp-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 let directory,sequence=0;
 before(()=>{mkdirSync(join(root,'out'),{recursive:true});directory=mkdtempSync(join(root,'out','regexp-'));});
 function oracle(source){
@@ -26,9 +27,9 @@ function compile(source){
 	return {id,input,binary};
 }
 function run(executable,args=[]){
-	const result=spawnSync(executable,args,{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:30000});
+	const result=spawnSync(executable,args,{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:30000});
 	assert.equal(result.error,undefined,result.error?.message);
-	return {status:result.status,stderr:result.stderr,replies:result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line))};
+	return {status:result.status,stderr:result.stderr,replies:decodeOutput(result.stdout)};
 }
 function logs(result){
 	assert.equal(result.status,0,result.stderr||JSON.stringify(result.replies));
@@ -52,7 +53,7 @@ test('unused RegExp helpers preserve the previous package and corrupt programs a
 	const offset=app.binary.indexOf(Buffer.from('RXP1'));assert.ok(offset>16);
 	const bad=Buffer.from(app.binary);bad[offset+6]=255;bad.writeUInt32LE(crc32(bad.subarray(16)),12);
 	const file=join(directory,'bad-regexp.uvm');writeFileSync(file,bad);
-	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'utf8',timeout:10000});
+	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 	assert.notEqual(result.status,0);assert.match(result.stderr+result.stdout,/RegExp.*(metadata|bound|target)/i);
 });
 test('RegExp execution never silently substitutes replacement characters for lone-surrogate captures',()=>{

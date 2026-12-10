@@ -8,18 +8,19 @@ import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { jsonCases } from './json-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 function execute(executable, args = []) {
 	const result = spawnSync(executable, [...args, '--budget', '8000000'], {
-		cwd: root, windowsHide: true, encoding: 'utf8', timeout: 60000,
+		cwd: root, windowsHide: true, encoding: 'latin1', timeout: 60000,
 		input: 'reset\ndispose\nreset\nquit\n', maxBuffer: 8 * 1024 * 1024,
 	});
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stdout + '\n' + result.stderr);
-	return result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	return decodeOutput(result.stdout);
 }
 
 test('LLVM recoverable JSON preserves parsing, errors, limits, and cleanup at O0/O2', {

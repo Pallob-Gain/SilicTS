@@ -16,7 +16,8 @@ objects and firmware must be rebuilt for [AOT ABI7](spec/aot-abi-v7.md).
   64-bit indices retain their existing conversion/error behavior.
 - Decoder, network and filesystem metadata use versioned typed replies. The
   decoder status is a fixed scalar C record; variable metadata uses bounded
-  native descriptors and fresh owner-thread records. Older JSON bindings work.
+  native descriptors and fresh owner-thread records. The older JSON bindings were
+  removed with UVM37.
 - SSR creates isolated in-memory snapshots before any asynchronous writes.
   JSON-compatible normalization and equivalent byte/depth/value limits remain;
   it no longer constructs and reparses a whole JSON document. Explicit user
@@ -24,12 +25,17 @@ objects and firmware must be rebuilt for [AOT ABI7](spec/aot-abi-v7.md).
 - Bounded snapshot/metadata construction avoids repeated heap-accounting scans.
   Map/Set iterator continuation uses binary search over insertion sequence IDs;
   key lookup remains linear and no hash index was added.
-- Completed touch acquisition and native audio/network/filesystem work signal an
-  owner wakeup. The wait retains a scheduler block and a five-millisecond service
-  deadline for sources without notifications. This does not preempt synchronous
-  application code or execute callbacks on hardware workers.
+- Completed touch acquisition, native audio/network/filesystem/video work,
+  worker threads, GPIO edges and application UART input (and console input in
+  test and profiling builds) signal an owner wakeup. The
+  owner sleeps until its next runtime timer, LVGL timer or animation frame, or
+  until such a wakeup (`uvm_owner_sleep`, `uvm_owner_events.h`); sources without
+  a notification retry after 1 ms, and idle sleeps are capped at 1 s. It still
+  blocks for one tick after 20 ms without sleeping across one, so the idle task
+  runs. This does not preempt synchronous application code or execute callbacks
+  on hardware workers.
 - MCU snapshot/metadata engines are selected only for their users. Unrelated
-  arithmetic firmware omits those engines and owner-wakeup storage.
+  arithmetic firmware omits those engines.
 
 Objects still contain contiguous **tagged values**, not unboxed C structs. Raw
 buffer pointers do not span callbacks or suspension. Arbitrary call specialization,

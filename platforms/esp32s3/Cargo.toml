@@ -13,8 +13,14 @@ default = []
 fixed-aot = ["uvm-runtime/fixed-aot"]
 gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
 canvas2d = ["gui", "uvm-runtime/canvas2d"]
+# Console command input (reset, dispose, reboot and diagnostics). Only test and
+# profiling builds read the console; production firmware reads no input.
+console-input = []
 # Owner-loop/touch diagnostics without managed function instrumentation.
-touch-profiling = ["gui"]
+touch-profiling = ["gui", "console-input"]
+# Console snapshot/click/change/input/touch/serial commands for automated board
+# tests.
+test-mode = ["console-input"]
 legacy-fonts = ["uvm-lvgl/builtin-fonts"]
 threading = ["uvm-runtime/threading"]
 ssr = ["uvm-runtime/ssr"]
@@ -28,12 +34,11 @@ generators = ["iterator-protocols", "uvm-runtime/generators"]
 numeric-updates = ["uvm-runtime/numeric-updates"]
 loose-equality = ["uvm-runtime/loose-equality"]
 loose-coercion = ["loose-equality", "uvm-runtime/loose-coercion"]
-profiling = ["uvm-runtime/profiling", "uvm-lvgl?/profiling"]
+profiling = ["uvm-runtime/profiling", "uvm-lvgl?/profiling", "console-input"]
 
 [dependencies]
 uvm-runtime = { path = "../../runtime", default-features = false }
 uvm-lvgl = { path = "../lvgl", default-features = false, features = ["external-native"], optional = true }
-serde_json = "1"
 
 [workspace]
 

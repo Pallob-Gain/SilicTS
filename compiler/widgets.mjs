@@ -6,6 +6,7 @@ import { CANVAS_REF_SOURCE } from '../sdk/canvas/bindings.mjs';
 import { VIDEO_REF_SOURCE } from '../sdk/video/bindings.mjs';
 import { OP } from './bytecode.mjs';
 import { WIDGET_DEFINITIONS, WIDGET_STYLE_KEYS, CONTAINER_STYLE_KEYS } from '../sdk/widgets/bindings.mjs';
+import { DYNAMIC_STYLE, encodeConfig } from './widget-records.mjs';
 
 // References are ordinary SDK objects. Only their static attachment is intrinsic.
 export function canvasReference(compiler, node) {
@@ -45,7 +46,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 	if (parent === 65535) compiler.fail(node, 'Native widgets require a root View');
 	if (definition.kind === 15 && compiler.widgets[parent]?.kind !== 14) compiler.fail(node, 'Tab must be a direct child of TabView');
 	const id = compiler.widgets.length;
-	const widget = { kind: definition.kind, parent, text: compiler.constant(''), style: compiler.constant('{}') };
+	const widget = { kind: definition.kind, parent, text: compiler.constant('') };
 	compiler.widgets.push(widget);
 	const config = { ...definition.defaults }, seen = new Set();
 	let style = definition.size ?? {}, chartData, reference, suppliedStyle = {};
@@ -57,10 +58,11 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 		const value = unwrapValue(attribute.initializer && ts.isJsxExpression(attribute.initializer) ? attribute.initializer.expression : attribute.initializer);
 		if (name === 'style') {
 			if (!value) compiler.fail(attribute, 'style requires a static object');
-			const supplied = JSON.parse(compiler.style(value, 0, id));
+			const supplied = compiler.style(value, 0, id);
 			suppliedStyle = supplied;
 			const keys = definition.container ? CONTAINER_STYLE_KEYS : WIDGET_STYLE_KEYS;
-			for (const key of Object.keys(supplied)) if (!keys.includes(key)) compiler.fail(value, `${api.name} does not support style property ${key}`);
+			for (const key of [...Object.keys(supplied), ...supplied[DYNAMIC_STYLE]]) if (!keys.includes(key)) compiler.fail(value, `${api.name} does not support style property ${key}`);
+			if (definition.reference && supplied[DYNAMIC_STYLE].some(key => key === 'width' || key === 'height')) compiler.fail(value, `${api.name} width and height must be static`);
 			style = { ...style, ...supplied };
 		} else if (name === 'ref' && definition.reference) {
 			if (!value || !(reference = canvasReference(compiler, value))) compiler.fail(attribute, 'Canvas ref must be a module-level const created by createCanvasRef() or createRef<CanvasElement>()');
@@ -109,10 +111,10 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 		if (!rows || rows.some(columns => columns === undefined)) compiler.fail(chartData, 'Reactive widget data requires nested array literals');
 		try { definition.dataCheck(config, rows); } catch (error) { compiler.fail(chartData, error.message); }
 	}
-	const encoded = JSON.stringify(config);
-	if (Buffer.byteLength(encoded, 'utf8') > 8192) compiler.fail(node, 'Native widget configuration exceeds 8192 UTF-8 bytes');
+	let encoded;
+	try { encoded = encodeConfig(definition.kind, config); } catch (error) { compiler.fail(node, error.message); }
 	compiler.nativeWidgets.push({ widget: id, config: encoded });
-	widget.style = compiler.constant(JSON.stringify(style), node);
+	compiler.setStyle(widget, style, node);
 	const children = ts.isJsxElement(node) ? node.children : [];
 	for (const child of children) {
 		if (ts.isJsxText(child) && !child.text.trim() || ts.isJsxExpression(child) && !child.expression) continue;

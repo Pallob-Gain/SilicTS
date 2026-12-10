@@ -145,19 +145,32 @@ impl Assets {
         output.push(']');
     }
 
-    pub(super) fn resource_info(&self, route: &str) -> String {
-        let mut output = String::new();
-        if let Some((id, item)) = self
+    /// Typed metadata for an exact public route; Null when absent.
+    pub(super) fn resource_info(&self, route: &str) -> crate::native_async::OwnedData {
+        use crate::native_async::OwnedData;
+        let Some((id, item)) = self
             .resources
             .iter()
             .enumerate()
             .find(|(_, item)| item.route == route)
-        {
-            item.json(id, &mut output);
-        } else {
-            output.push_str("null");
+        else {
+            return OwnedData::Null;
+        };
+        let mut fields = vec![
+            ("id".into(), OwnedData::Number(id as f64)),
+            ("route".into(), OwnedData::String(item.route.clone())),
+            ("mime".into(), OwnedData::String(item.mime.clone())),
+            ("byteLength".into(), OwnedData::Number(item.length as f64)),
+            ("checksum".into(), OwnedData::Number(item.checksum as f64)),
+            (
+                "storage".into(),
+                OwnedData::String(if item.path.is_some() { "external" } else { "embedded" }.into()),
+            ),
+        ];
+        if let Some(path) = &item.path {
+            fields.push(("path".into(), OwnedData::String(path.clone())));
         }
-        output
+        OwnedData::Object(fields)
     }
 
     pub(super) fn invalidate_resources(&self) {
@@ -353,7 +366,7 @@ mod tests {
             })),
             ..Assets::default()
         };
-        assert!(assets.resource_info("/app.css").contains("70000"));
+        assert!(assets.resource_info("/app.css").legacy_json().contains("70000"));
         assert_eq!(opens.get(), 0);
         assert_eq!(
             assets.read_resource(0, 8000, 4096).unwrap(),
@@ -369,7 +382,10 @@ mod tests {
         assert!(assets.read_resource(0, 0, 4097).is_err());
         assert!(assets.read_resource(0, 70001, 1).is_err());
         assert!(assets.read_resource(1, 0, 1).is_err());
-        assert_eq!(assets.resource_info("/missing"), "null");
+        assert_eq!(
+            assets.resource_info("/missing"),
+            crate::native_async::OwnedData::Null
+        );
         assets.invalidate_resources();
         assets.read_resource(0, 0, 1).unwrap();
         assert_eq!(opens.get(), 5);

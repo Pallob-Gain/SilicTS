@@ -115,6 +115,6 @@ node tools/upload-firmware.mjs --directory out/widgets-device --port COM46
 python tools/benchmark-display.py --port COM46 --samples 9 --iterations 100 --output out/display-benchmark.json
 ```
 
-Use a Python environment with `pyserial`; the firmware toolchain environment includes it. The diagnostic temporarily draws test strips, then resets the application. It records individual samples and a final snapshot in the specified JSON output. Compare the same clocks, dimensions, driver code and compiler settings.
+Use a Python environment with `pyserial`; the firmware toolchain environment includes it. The diagnostic temporarily draws test strips, then resets the application. It records individual samples and the profile report after that reset in the specified JSON output. Compare the same clocks, dimensions, driver code and compiler settings.
 
 After measuring, build and upload again without `--profile` to restore normal firmware. The `display-benchmark` command is compiled out of that build. Separate native Cargo target directories can be selected with `UVM_FIRMWARE_CARGO_TARGET_DIR` when comparing isolated source checkouts that share a toolchain cache.

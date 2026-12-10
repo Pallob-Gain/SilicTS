@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { execute } from './thread-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const output = join(root, 'out');
@@ -22,11 +23,11 @@ function run(body) {
 	try {
 		const input = join(directory, 'app.uvm');
 		writeFileSync(input, compileSource(body, { fileName: join(directory, 'main.ts'), target: 'desktop', files: { 'echo.ts': echo } }));
-		const result = spawnSync(runtime, [input, '--budget', '20000000'], { cwd: root, windowsHide: true, encoding: 'utf8',
+		const result = spawnSync(runtime, [input, '--budget', '20000000'], { cwd: root, windowsHide: true, encoding: 'latin1',
 			input: 'quit\n', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
 		assert.equal(result.error, undefined, result.error?.message);
 		assert.equal(result.status, 0, result.stderr);
-		const snapshots = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+		const snapshots = decodeOutput(result.stdout);
 		for (const snapshot of snapshots) assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
 		return snapshots.flatMap(snapshot => snapshot.logs);
 	} finally {

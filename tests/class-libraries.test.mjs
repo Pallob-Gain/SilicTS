@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(import.meta.dirname, '..'), output = join(root, 'out');
 const runtime = join(root, 'target/debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
@@ -18,9 +19,9 @@ function compare(source, files = {}) {
 	const fileName = join(temporary, `case-${sequence++}.ts`), binary = compileSource(source, { fileName, files });
 	assert.equal(binary.subarray(0, 4).toString(), 'UVMQ');
 	const packageName = `${fileName}.uvm`; writeFileSync(packageName, binary);
-	const actual = spawnSync(runtime, [packageName], { cwd: root, input: 'quit\n', encoding: 'utf8', timeout: 10000, windowsHide: true });
+	const actual = spawnSync(runtime, [packageName], { cwd: root, input: 'quit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
 	assert.equal(actual.error, undefined); assert.equal(actual.status, 0, actual.stderr || actual.stdout);
-	const snapshot = JSON.parse(actual.stdout.trim().split(/\r?\n/)[0]);
+	const snapshot = decodeOutput(actual.stdout)[0];
 	assert.equal(snapshot.faulted, false, actual.stdout);
 	if (Object.keys(files).length) return snapshot.logs;
 	const javascript = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, useDefineForClassFields: true } }).outputText;

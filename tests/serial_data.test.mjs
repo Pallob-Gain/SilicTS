@@ -9,6 +9,7 @@ import { PNG } from 'pngjs';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -20,10 +21,10 @@ before(() => { mkdirSync(output, { recursive: true }); temporary = mkdtempSync(j
 after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output); rmSync(temporary, { recursive: true, force: true }); } });
 function execute(binary, commands = [], args = []) {
 	const file = join(temporary, `${sequence++}.uvm`); writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024 });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 const sent = (snapshot, port = 1) => snapshot.serialTx.filter(record => record.port === port).map(record => record.data).join('');
 function healthy(result) {
@@ -205,7 +206,7 @@ test('onData composes with retained widgets, Progress, PNG assets and exception 
 			<Progress value={count.value}/><Image source={icon}/><Text>{count.value}</Text>
 			<Button onClick={()=>count.value++}>Increment</Button></View></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	const result = execute(binary, ['serial 1 0020ff', 'click 5', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].widgets[2].value, 3); assert.equal(result.replies[1].widgets[4].text, '3');

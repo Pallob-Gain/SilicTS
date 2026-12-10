@@ -114,6 +114,8 @@ static BaseType_t xQueueSend(QueueHandle_t queue, const void *value, unsigned wa
 static BaseType_t xQueueSendFromISR(QueueHandle_t queue, const void *value, BaseType_t *awakened) {
     return xQueueSend(queue, value, 0);
 }
+static unsigned owner_wakes;
+static void uvm_owner_notify_from_isr(BaseType_t *awakened) { ++owner_wakes; *awakened = pdTRUE; }
 static UBaseType_t uxQueueMessagesWaiting(QueueHandle_t queue) { return queue->count; }
 static BaseType_t xQueueReceive(QueueHandle_t queue, void *value, unsigned wait) {
     if (!queue->count) return pdFALSE;
@@ -154,6 +156,9 @@ int main(void) {
     assert(uvm_gpio_interrupt_open(7, 2) == ESP_OK);
     assert(installs == installed);
     emit(6); emit(7); emit(6);
+    assert(owner_wakes == 3); /* Each edge wakes the owner to dispatch it. */
+    /* An edge racing with detachment neither queues nor wakes. */
+    interrupt_pins[6] = false; emit(6); assert(owner_wakes == 3); interrupt_pins[6] = true;
     assert(uvm_gpio_interrupt_remove(6) == ESP_OK);
     uint32_t pin, level; uint64_t timestamp;
     assert(uvm_gpio_interrupt_next(&pin, &level, &timestamp) == 1);
@@ -195,7 +200,9 @@ int main(void) {
         touch_close(); clean();
     }
     assert(uvm_gpio_interrupt_open(6, 1) == ESP_OK);
+    owner_wakes = 0;
     for (unsigned i = 0; i <= GPIO_QUEUE_LENGTH; ++i) emit(6);
+    assert(owner_wakes == GPIO_QUEUE_LENGTH + 1); /* An overflow wakes it to report. */
     assert(uvm_gpio_interrupt_next(&pin, &level, &timestamp) == -1);
     uvm_gpio_interrupt_close_all(); clean();
     assert(uvm_gpio_interrupt_open(6, 1) == ESP_OK); emit(6);

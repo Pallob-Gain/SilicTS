@@ -1,6 +1,7 @@
 // SilicTS firmware capability selection. Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
@@ -64,20 +65,18 @@ test('GUI alone selects the renderer and physical display without networking', (
 	assert.equal(component.requires.includes('esp_wifi'), false);
 });
 
-test('SSR snapshot and event-wakeup storage are omitted from unrelated firmware', () => {
+test('SSR snapshot is omitted from unrelated firmware; every build has the event-driven owner wait', () => {
 	const headless = firmwareFeatures({ application: { display: null }, nativeImports: [] });
 	const plain = firmwareComponents(headless);
-	assert.equal(plain.sources.includes('uvm_owner.c'), false);
+	// Console, UART and GPIO interrupts wake even a headless owner.
+	assert.equal(plain.sources.includes('uvm_owner.c'), true);
 	assert.equal(plain.cargoFeatures.includes('ssr'), false);
 	assert.equal(plain.cargoFeatures.includes('native-data'), false);
 	const ssr = firmwareComponents(headless, { nativeImports: [{ name: 'silicts.ssr.snapshot', version: 1 }] });
 	assert.deepEqual(ssr.cargoFeatures, ['ssr']);
 	assert.equal(ssr.requires.includes('esp_http_server'), false);
-	assert.equal(ssr.sources.includes('uvm_owner.c'), false);
+	assert.equal(ssr.sources.filter(source => source === 'uvm_owner.c').length, 1);
 	const audio = firmwareComponents({ ...headless, audio: true });
-	assert.equal(audio.sources.includes('uvm_owner.c'), true);
-	// Workers wake the owner for its joins and Promise waits.
-	assert.equal(firmwareComponents({ ...headless, threading: true }).sources.includes('uvm_owner.c'), true);
 	assert.equal(audio.cargoFeatures.includes('ssr'), false);
 	assert.equal(audio.cargoFeatures.includes('native-data'), true);
 });
@@ -291,4 +290,19 @@ test('dynamic numeric updates select scalar conversion without unrelated languag
 	assert.deepEqual(firmwareComponents(headless, { valueOperations: [130, 139] }).cargoFeatures, ['numeric-updates', 'loose-equality']);
 	assert.deepEqual(firmwareComponents(headless, { valueOperations: [131, 139] }).cargoFeatures, ['numeric-updates', 'loose-equality', 'loose-coercion']);
 	assert.throws(() => firmwareComponents(headless, { languageFeatures: ['numeric-updates'] }), /Invalid firmware language feature selection/);
+});
+
+test('firmware never selects runtime simulation inputs, in ordinary or test-mode builds', () => {
+	const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+	const firmware = read('platforms/esp32s3/Cargo.toml');
+	// Simulated GPIO/ADC/PCNT inputs, encoder edges, generators and loopback
+	// wires belong to desktop hosts; the board's peripherals are real.
+	assert.match(read('runtime/Cargo.toml'), /^default = \[[^\]]*"simulation"[^\]]*\]\r?$/m);
+	assert.match(firmware, /^uvm-runtime = \{[^}\n]*default-features = false[^}\n]*\}\r?$/m);
+	assert.doesNotMatch(firmware, /simulation/);
+	// The renderer links the runtime only for its own unit tests, so feature
+	// unification cannot restore the runtime defaults in firmware.
+	const renderer = read('platforms/lvgl/Cargo.toml');
+	assert.match(renderer.slice(renderer.indexOf('[dev-dependencies]')), /^uvm-runtime = /m);
+	assert.doesNotMatch(renderer.slice(0, renderer.indexOf('[dev-dependencies]')), /uvm-runtime/);
 });

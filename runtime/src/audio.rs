@@ -1,5 +1,5 @@
 // SilicTS bounded PCM audio contracts. Project license not selected.
-use crate::native::Type::{Boolean, Buffer, Data, Handle, Number, String as Text, Void};
+use crate::native::Type::{Boolean, Buffer, Data, Handle, Number, Void};
 use crate::native_async::Binding;
 use crate::{add_string_storage, Reader, Result};
 
@@ -23,7 +23,7 @@ pub static BINDINGS: &[Binding] = &[
         Number
     ),
     binding!("silicts.audio.encoded.finish", [Handle, Number], Void),
-    binding!("silicts.audio.encoded.info", [Handle], Text),
+    // Typed decoder status; the JSON-text version 1 is gone.
     Binding {
         name: "silicts.audio.encoded.info",
         version: 2,
@@ -86,13 +86,6 @@ impl DecoderInfo {
             ),
             ("error".into(), D::String(self.error)),
         ])
-    }
-    /// Legacy version-one package compatibility; new SDK calls never use JSON.
-    pub fn json(&self) -> String {
-        let mut error = String::new();
-        crate::json_string(&mut error, &self.error);
-        format!("{{\"state\":\"{}\",\"sampleRate\":{},\"channels\":{},\"encodedBytes\":{},\"decodedFrames\":{},\"playedFrames\":{},\"bufferedBytes\":{},\"underruns\":{},\"stackFree\":{},\"levels\":{:?},\"error\":{error}}}",
-            self.state,self.sample_rate,self.channels,self.encoded_bytes,self.decoded_frames,self.played_frames,self.buffered_bytes,self.underruns,self.stack_free,self.levels)
     }
 }
 

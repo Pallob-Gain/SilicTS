@@ -7,6 +7,9 @@ import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileFile, compileSource } from "../compiler/index.mjs";
 import { fixture } from "./package-fixtures.mjs";
+import { compileApp } from "./bootstrap.mjs";
+import { instructionOffset, packageSections, patchInstruction, withChecksum } from "./package-sections.mjs";
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
@@ -16,7 +19,7 @@ let sequence = 0;
 
 before(() => {
 	if (!existsSync(runtime)) {
-		const result = spawnSync("cargo", ["build", "-p", "uvm-runtime"], { cwd: root, encoding: "utf8", timeout: 120000 });
+		const result = spawnSync("cargo", ["build", "-p", "uvm-runtime"], { cwd: root, encoding: "latin1", timeout: 120000 });
 		assert.equal(result.status, 0, result.stderr || result.error?.message);
 	}
 	mkdirSync(join(root, "out"), { recursive: true });
@@ -28,14 +31,14 @@ function run(binary, commands = [], budget) {
 	const path = join(temporary, `fixture-${sequence++}.uvm`);
 	writeFileSync(path, binary);
 	const result = spawnSync(runtime, [path, ...(budget ? ["--budget", String(budget)] : [])], {
-		cwd: root, encoding: "utf8", input: [...commands, "quit", ""].join("\n"), timeout: 10000, maxBuffer: 8 * 1024 * 1024,
+		cwd: root, encoding: "latin1", input: Buffer.from([...commands, "quit", ""].join("\n")), timeout: 10000, maxBuffer: 8 * 1024 * 1024,
 	});
 	assert.equal(result.error, undefined, result.error?.message);
-	return { ...result, replies: result.stdout.trim() ? result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line)) : [] };
+	return { ...result, replies: decodeOutput(result.stdout) };
 }
 
 test("real TSX counter executes compiled binary with retained widgets and two targeted updates", () => {
-	const result = run(compileFile(join(root, "examples/counter/app.tsx")), ["click 3", "click 3", "click 4", "click 5"]);
+	const result = run(compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "click 3", "click 4", "click 5"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies.length, 5);
 	assert.deepEqual(result.replies.map(reply => reply.states[0].value), [0, 1, 2, 1, 0]);
@@ -51,7 +54,7 @@ test("real TSX counter executes compiled binary with retained widgets and two ta
 });
 
 test("reset, disposal, and remount do not accumulate subscriptions", () => {
-	const result = run(compileFile(join(root, "examples/counter/app.tsx")), ["click 3", "reset", "dispose", "snapshot", "click 3", "reset", "click 3"]);
+	const result = run(compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "reset", "dispose", "snapshot", "click 3", "reset", "click 3"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[2].states[0].value, 0);
 	assert.equal(result.replies[3].disposed, true);
@@ -72,7 +75,7 @@ export function App() {
  <Button onClick={() => { left.value++; left.value++; }}>Left</Button>
  <Button onClick={() => right.value++}>Right</Button></View>;
 }`;
-	const result = run(compileSource(source), ["click 3", "click 2", "click 3", "click 4"]);
+	const result = run(compileApp(source), ["click 3", "click 2", "click 3", "click 4"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ["1", "3", "10", "10", "11"]);
 	assert.deepEqual(result.replies.map(reply => reply.metrics.bindingsEvaluated), [1, 1, 1, 0, 1]);
@@ -84,7 +87,7 @@ test("non-counter source changes reach bytecode execution", () => {
 	const source = `import { View, Text, Button, state } from "@uvm/ui";
 export function App() { const level = state(2.5); return <View><Text>Level: {level.value}</Text>
 <Button onClick={() => level.value = level.value * 2}>Double</Button></View>; }`;
-	const result = run(compileSource(source), ["click 2", "click 2"]);
+	const result = run(compileApp(source), ["click 2", "click 2"]);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ["Level: 2.5", "Level: 5", "Level: 10"]);
 });
 
@@ -93,15 +96,24 @@ test("state writes preserve negative zero and suppress repeated NaN updates", ()
 export function App() { const value = state(0); return <View><Text>{1 / value.value}</Text>
 <Button onClick={() => value.value = -0}>Negative zero</Button>
 <Button onClick={() => value.value = 0 / 0}>NaN</Button></View>; }`;
-	const result = run(compileSource(source), ["click 2", "click 3", "click 3"]);
+	const result = run(compileApp(source), ["click 2", "click 3", "click 3"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ["Infinity", "-Infinity", "NaN", "NaN"]);
 	assert.deepEqual(result.replies.map(reply => reply.metrics.bindingsEvaluated), [1, 1, 1, 0]);
 });
 
-test("loader rejects corrupt, truncated, oversized and incompatible packages", () => {
-	const valid = fixture();
+const handlerApp = `import { View, Button, state } from "@uvm/ui";
+export function App() { const count = state(0); return <View><Button onClick={() => { count.value = 1; }}>Set</Button></View>; }`;
+// Function index of the Button handler: the events table names it.
+function handlerFunction(bytes) { const { events } = packageSections(bytes); return bytes.readUInt16LE(events + 4); }
+
+test("loader rejects corrupt, truncated, oversized, incompatible and pre-UVM37 GUI packages", () => {
+	const valid = compileApp(handlerApp);
 	assert.equal(run(valid).status, 0);
+	// Pre-UVM37 GUI packages described widget styles as JSON text; no host reads them now.
+	const legacy = run(fixture());
+	assert.notEqual(legacy.status, 0);
+	assert.match(legacy.stderr, /before UVM37 are no longer supported/);
 	const badVersion = Buffer.from(valid); badVersion.writeUInt16LE(99, 4);
 	const badAbi = Buffer.from(valid); badAbi.writeUInt16LE(99, 6);
 	const corrupt = Buffer.from(valid); corrupt[corrupt.length - 1] ^= 1;
@@ -113,24 +125,25 @@ test("loader rejects corrupt, truncated, oversized and incompatible packages", (
 });
 
 test("verifier rejects invalid instructions, jumps, register reads and widget references even with valid checksums", () => {
+	const valid = compileApp(handlerApp), handler = handlerFunction(valid);
 	const candidates = [
-		fixture({ functions: [{ code: [[255]] }] }),
-		fixture({ functions: [{ code: [[16, 0]] }] }),
-		fixture({ functions: [{ code: [[0, 2, 0], [16, 2]] }] }),
-		fixture({ functions: [{ code: [[14, 0, 0, 999]] }] }),
-		fixture({ functions: [{ code: [[0, 0, 0]] }] }),
-		fixture({ widgets: [{ kind: 0, parent: 0, text: 1, style: 2 }] }),
-		fixture({ functions: [{ code: [[0, 0, 99], [16, 0]] }] }),
-	];
+		[255],
+		[0, 200, 0],
+		[14, 0, 0, 999],
+		[0, 0, 65000],
+	].map(instruction => patchInstruction(valid, handler, 0, instruction));
+	const last = valid.readUInt32LE(instructionOffset(valid, handler) - 4) - 1;
+	candidates.push(patchInstruction(valid, handler, last, [0, 0, 0]));
+	const selfParent = withChecksum(Buffer.from(valid));
+	selfParent.writeUInt16LE(0, packageSections(valid).widgets + 3);
+	candidates.push(withChecksum(selfParent));
+	assert.equal(run(valid).status, 0);
 	for (const bytes of candidates) assert.notEqual(run(bytes).status, 0);
 });
 
 test("instruction budget stops valid cyclic bytecode and reset recovers the app", () => {
-	const binary = fixture({
-		functions: [{ code: [[14, 0, 0, 0]] }],
-		widgets: [{ kind: 0, parent: 65535, text: 1, style: 2 }, { kind: 2, parent: 0, text: 1, style: 2 }],
-		events: [[1, 0]],
-	});
+	const binary = compileApp(`import { View, Button } from "@uvm/ui";
+export function App() { return <View><Button onClick={() => { while (true) {} }}>Spin</Button></View>; }`);
 	const result = run(binary, ["click 1", "click 1", "snapshot", "reset"], 20);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].type, "snapshot");
@@ -148,9 +161,10 @@ test("instruction budget stops valid cyclic bytecode and reset recovers the app"
 
 test("native CLI runs compiled packages headlessly and rejects invalid options", () => {
 	const path = join(temporary, "counter.uvm");
-	writeFileSync(path, compileFile(join(root, "examples/counter/app.tsx")));
+	writeFileSync(path, compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }));
 	const result = spawnSync(process.execPath, ["tools/silicts.mjs", "run", path, "--runtime", runtime, "--headless", "--click", "3"], { cwd: root, encoding: "utf8", timeout: 10000 });
 	assert.equal(result.status, 0, result.stderr);
+	// The CLI prints each decoded binary reply as one JSON line for people.
 	assert.equal(JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1)).states[0].value, 1);
 	const invalid = spawnSync(process.execPath, ["tools/silicts.mjs", "run", path, "--headless", "--budget", "-2"], { cwd: root, encoding: "utf8" });
 	assert.notEqual(invalid.status, 0);

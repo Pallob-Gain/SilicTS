@@ -329,16 +329,6 @@ esp_err_t uvm_audio_decode_snapshot(uvm_audio_decoder *s,uvm_audio_status *statu
     portEXIT_CRITICAL(&s->mux);status->error[sizeof(status->error)-1]=0;
     return ESP_OK;
 }
-esp_err_t uvm_audio_decode_info(uvm_audio_decoder *s,char *text,size_t size){
-    if(!text||size<512)return ESP_ERR_INVALID_ARG;
-    uvm_audio_status v;esp_err_t err=uvm_audio_decode_snapshot(s,&v);if(err!=ESP_OK)return err;
-    const char *states[]={"buffering","playing","paused","ended","error"};
-    unsigned long long accepted=((uint64_t)v.encoded_hi<<32)|v.encoded_lo;
-    unsigned long long decoded=((uint64_t)v.decoded_hi<<32)|v.decoded_lo;
-    unsigned long long played=((uint64_t)v.played_hi<<32)|v.played_lo;
-    int n=snprintf(text,size,"{\"state\":\"%s\",\"sampleRate\":%u,\"channels\":%u,\"encodedBytes\":%llu,\"decodedFrames\":%llu,\"playedFrames\":%llu,\"bufferedBytes\":%u,\"underruns\":%u,\"stackFree\":%u,\"levels\":[%u,%u,%u,%u,%u,%u,%u,%u],\"error\":\"%s\"}",states[v.state], (unsigned)v.sample_rate, (unsigned)v.channels,accepted,decoded,played, (unsigned)v.buffered_bytes, (unsigned)v.underruns, (unsigned)v.stack_free, (unsigned)v.levels[0], (unsigned)v.levels[1], (unsigned)v.levels[2], (unsigned)v.levels[3], (unsigned)v.levels[4], (unsigned)v.levels[5], (unsigned)v.levels[6], (unsigned)v.levels[7],v.error);
-    return n>=0&&(size_t)n<size?ESP_OK:ESP_ERR_INVALID_SIZE;
-}
 
 esp_err_t uvm_audio_decode_close(uvm_audio_decoder **owner){
     if(!owner||!*owner)return ESP_OK;

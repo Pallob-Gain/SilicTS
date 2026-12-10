@@ -68,9 +68,10 @@ The getter calls can also supply static style values and calculations, for examp
 `style={{ width: display.getWidth() - 40, height: display.getHeight() - 80 }}`.
 Scalar `const` aliases, arithmetic, comparisons, and conditional expressions can
 select layout values during compilation. The [Smart Hub example](smart-hub-guide.md)
-uses these expressions to adapt its cards to the compiled display size. Styles
-remain static; state changes and simulator window resizing do not recompute them.
-Runtime-dependent values and arbitrary helper calls are not valid static styles.
+uses these expressions to adapt its cards to the compiled display size. Display
+metadata is fixed at compile time, so simulator window resizing does not recompute
+it. Values that depend on application state compile to typed reactive style
+bindings instead (see the [application guide](application-guide.md)).
 
 The [display example](../examples/display/app.tsx) imports the shared handle to
 describe the compiled display and uses the selected target's chip identifier:
@@ -236,7 +237,8 @@ Omitting `touch`, including `createDisplay()` on a board with complete defaults,
 disabled. Display creation alone no longer starts a touch controller. Disabled
 touch claims no pins or I2C controller, so the application can use those resources
 separately. `driver: 'virtual'` is desktop-only. Simulator mouse clicks and explicit
-console hit-test injection remain available even when physical touch is disabled.
+console hit-test injection (`touch X Y` in the simulator or `--test-mode` firmware)
+remain available even when physical touch is disabled.
 
 ## Explicit wiring
 

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -15,11 +16,11 @@ let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
 function execute(executable, args = [], commands = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
-		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1',
+		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined, result.error?.message);
 	return { status: result.status, stderr: result.stderr,
-		snapshots: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+		snapshots: decodeOutput(result.stdout) };
 }
 
 async function observeCompletion(executable, args = []) {
@@ -32,7 +33,7 @@ async function observeCompletion(executable, args = []) {
 			const timeout = setTimeout(() => { child.kill(); reject(new Error(`Buffer async host timed out: ${stderr}`)); }, 15000);
 			child.on('error', error => { clearTimeout(timeout); reject(error); });
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				pending += bytes;
 				let newline;
 				while ((newline = pending.indexOf('\n')) !== -1) {

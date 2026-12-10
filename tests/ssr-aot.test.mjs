@@ -9,6 +9,7 @@ import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { app, heading, main, expected, fastWriterChecks } from './ssr-fixtures.mjs';
 import { coalescingChecks } from './ssr-coalescing-fixture.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
@@ -21,7 +22,7 @@ async function observe(executable, args = []) {
 		const timeout = setTimeout(() => { process.kill(); reject(new Error('SSR host timed out: ' + stderr + logs.join('\n'))); }, 45000);
 		process.once('error', error => { clearTimeout(timeout); reject(error); });
 		process.stderr.on('data', data => { stderr += data; });
-		process.stdout.on('data', data => {
+		replyLines(process.stdout).on('data', data => {
 			buffer += data;
 			let index;
 			while ((index = buffer.indexOf('\n')) >= 0) {

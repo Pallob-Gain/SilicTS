@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
 import { encodePackage, OP } from '../compiler/bytecode.mjs';
 import { findClang, parseAot, buildAot } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -16,11 +17,13 @@ let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
 function processResult(executable, args = [], commands = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
-		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1',
+		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined, result.error?.message);
+	// Replies are binary frames; `--inspect` prints the package description as JSON.
+	const frames = decodeOutput(result.stdout);
 	return { status: result.status, stdout: result.stdout, stderr: result.stderr,
-		replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+		replies: frames.length ? frames : frames.text.filter(line => line.trim()).map(line => JSON.parse(line)) };
 }
 
 test('AOT command rejects ambiguous or unsupported options', () => {
@@ -75,7 +78,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
 				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
 			});
-			assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
@@ -83,7 +86,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			assert.deepEqual(description.application.boardPolicy.drivers.map(driver => driver.id),
 				[description.application.display.driver, description.application.touch.driver]);
 			const result = equal(app, ['click 2', 'reset']);
-			assert.equal('boardPolicy' in result.replies[0].application, false);
+			assert.equal('application' in result.replies[0], false, 'snapshots carry no static package metadata');
 			assert.equal(result.replies[1].widgets[1].text, '1');
 			assert.equal(result.replies[2].widgets[1].text, '0');
 		});
@@ -97,7 +100,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Chart series={[{name:'A',color:'#2196f3',points:[10,20]}]} data={[[10,point.value]]}/>
 					<Button onClick={()=>point.value=60}>Update</Button><Text>{text.value}</Text></View>;}`, { fileName: join(directory, 'widgets.tsx'), target: 'desktop' });
 			const app = await compile(binary);
-			const result = equal(app, ['input 1 "Hello"', 'input 2 true', 'click 4', 'input 1 42', 'reset']);
+			const result = equal(app, ['input 1 text Hello', 'input 2 true', 'click 4', 'input 1 42', 'reset']);
 			assert.equal(result.replies[1].widgets[1].value, 'Hello');
 			assert.equal(result.replies[2].widgets[2].value, true);
 			assert.deepEqual(result.replies[3].widgets[3].value, [[10,60]]);
@@ -137,10 +140,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			}
 		});
 
-		await t.test('legacy UVM1 UI and UVM3 serial callbacks retain native execution compatibility', async () => {
-			const legacy = compileFileArtifact(join(root, 'examples', 'counter', 'app.tsx'));
-			assert.equal(legacy.binary.toString('ascii', 0, 4), 'UVM1');
-			assert.equal(equal(await compile(legacy.binary), ['click 3', 'click 4', 'reset']).status, 0);
+		await t.test('UVM3 serial callbacks retain native execution compatibility', async () => {
 			// Current bootstrap compilation emits UVM26. Build a genuine UVM3
 			// fixture so this test continues exercising the legacy loader/AOT path.
 			const serial = encodePackage({

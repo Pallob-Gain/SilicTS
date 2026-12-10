@@ -10,6 +10,7 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
 import { resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
 import { nativeSimulatorStub } from './native_simulator_stub.mjs';
+import { decodeReplies, packageMetadata } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -30,19 +31,19 @@ function save(binary) {
 }
 function execute(binary, commands = [], args = []) {
 	const file = save(binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 const sent = (snapshot, port = 1) => snapshot.serialTx.filter(record => record.port === port).map(record => record.data).join('');
 function cli(file, args = []) {
 	return spawnSync(process.execPath, ['tools/silicts.mjs', 'run', file, '--runtime', runtime, ...args], {
-		cwd: root, encoding: 'utf8', timeout: 10000,
+		cwd: root, encoding: 'latin1', timeout: 10000,
 		env: { ...process.env, UVM_PYTHON: join(temporary, 'python-does-not-exist'), UVM_SIMULATOR: simulator },
 	});
 }
 
-test('UART bootstrap packages include board policy while legacy direct TSX remains UVM1', () => {
+test('UART bootstrap packages include board policy while direct App.tsx entries are rejected', () => {
 	const binary = compile(prelude);
 	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(binary.readUInt16LE(4), 26);
@@ -55,9 +56,7 @@ test('UART bootstrap packages include board policy while legacy direct TSX remai
 	const withoutUart = compile('console.log("without UART");');
 	assert.equal(withoutUart.toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(Object.hasOwn(execute(withoutUart).replies[0].application, 'uarts'), false);
-	const v1 = compileSource(`import {View} from '@uvm/ui'; export function App(){return <View/>;}`, { fileName: 'app.tsx' });
-	assert.equal(v1.toString('ascii', 0, 4), 'UVM1');
-	assert.equal(execute(v1).status, 0);
+	assert.throws(() => compileSource(`import {View} from '@uvm/ui'; export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
 test('display-free UART applications open the serial simulator by default and retain explicit headless execution', () => {
@@ -69,7 +68,7 @@ test('display-free UART applications open the serial simulator by default and re
 	const headless = cli(file, ['--headless']);
 	assert.equal(headless.status, 0, headless.stderr);
 	const snapshot = JSON.parse(headless.stdout);
-	assert.equal(snapshot.application.display, null);
+	assert.equal(packageMetadata(runtime, file).application.display, null);
 	assert.equal(sent(snapshot), Buffer.from('Ready').toString('hex'));
 });
 

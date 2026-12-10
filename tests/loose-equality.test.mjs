@@ -10,6 +10,7 @@ import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 import { looseEqualityCases, nativeEqualityCase } from './loose-equality-fixtures.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 let directory, sequence = 0;
 before(() => {
@@ -29,9 +30,9 @@ function compile(source) {
 	return { input, binary, id };
 }
 function run(executable, args = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'utf8', timeout: 30000 });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 30000 });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { status: result.status, stderr: result.stderr, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { status: result.status, stderr: result.stderr, replies: decodeOutput(result.stdout) };
 }
 function logs(result) {
 	assert.equal(result.status, 0, result.stderr);
@@ -52,7 +53,7 @@ test('loose equality has a version gate and strict-only programs retain their ea
 	const downgraded = Buffer.from(app.binary);
 	downgraded.write('UVMV', 0); downgraded.writeUInt16LE(31, 4); downgraded.writeUInt16LE(31, 6);
 	const file = join(directory, 'invalid-v31.uvm'); writeFileSync(file, downgraded);
-	const result = spawnSync(runtime, [file], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'utf8', timeout: 10000 });
+	const result = spawnSync(runtime, [file], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 10000 });
 	assert.equal(result.error, undefined);
 	assert.notEqual(result.status, 0);
 	assert.match(result.stderr + result.stdout, /invalid instruction/);
@@ -63,7 +64,7 @@ test('loose equality has a version gate and strict-only programs retain their ea
 test('proven scalar UI equality is pure while asserted mutable values cannot invoke coercion in bindings', () => {
 	const prefix = `import {createDisplay} from '@silicts/display';import {render,View,Text,state} from '@silicts/ui';`;
 	const app = compile(prefix + `function App(){const count=state(0);return <View style={{width:(1 as any)=='1'?120:80}}><Text>{count.value==0?'zero':'nonzero'}</Text><Text>{count.value!=null?'present':'absent'}</Text></View>;}render(App,{display:createDisplay()});`);
-	assert.equal(app.binary.readUInt16LE(4), 32);
+	assert.equal(app.binary.readUInt16LE(4), 37);
 	const result = run(runtime, [app.input]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.ok(result.replies.every(reply => !reply.faulted), JSON.stringify(result.replies));
@@ -84,7 +85,7 @@ async function observe(executable, args) {
 			const timeout = setTimeout(() => { child.kill(); reject(new Error(`Loose equality async timed out: ${stderr}`)); }, 15000);
 			child.once('error', error => { clearTimeout(timeout); reject(error); });
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				buffer += bytes;
 				let end;
 				while ((end = buffer.indexOf('\n')) >= 0) {

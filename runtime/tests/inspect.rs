@@ -100,8 +100,15 @@ fn inspect_cli_validates_metadata_without_startup_gpio_writes_or_logs() {
         .unwrap();
     assert!(!execute.status.success());
     assert!(execute.stderr.is_empty());
-    let snapshot = String::from_utf8(execute.stdout).unwrap();
-    assert!(snapshot.contains("\"faulted\":true"));
-    assert!(snapshot.contains("budget exhausted"));
-    assert!(snapshot.contains("\"logs\":[\"startup executed\"]"));
+    // One binary SNAPSHOT frame: magic, type, length, payload, CRC.
+    let frame = execute.stdout;
+    assert_eq!(&frame[..3], &[0x00, 0x55, uvm_runtime::protocol::SNAPSHOT]);
+    let length = u32::from_le_bytes(frame[3..7].try_into().unwrap()) as usize;
+    assert_eq!(frame.len(), 11 + length);
+    let snapshot = uvm_runtime::protocol::Snapshot::decode(&frame[7..7 + length]).unwrap();
+    assert!(snapshot.faulted);
+    let failure = snapshot.failure.unwrap();
+    assert!(failure.message.contains("budget exhausted"), "{failure}");
+    assert_eq!(snapshot.logs.len(), 1);
+    assert_eq!(snapshot.logs[0].text, "startup executed");
 }

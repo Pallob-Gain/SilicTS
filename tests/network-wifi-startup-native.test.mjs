@@ -27,7 +27,7 @@ test('ESP station retries only ended attempts within the original startup deadli
 typedef int esp_err_t;
 typedef int esp_event_base_t;
 typedef struct { uint8_t reason; } wifi_event_sta_disconnected_t;
-typedef struct { uint64_t token; int64_t deadline; bool cancelled,failed,done; char error[128]; } job_t;
+typedef struct { uint64_t token; int64_t deadline,wake_at; bool cancelled,failed,done; char error[128]; } job_t;
 #define ESP_OK 0
 #define WIFI_EVENT 1
 #define IP_EVENT 2
@@ -57,8 +57,9 @@ static bool cancelled(job_t *j){assert(!critical);return j->cancelled||resetting
 static void push_wifi_event(const char *state){assert(!critical&&state);events++;}
 static void fail(job_t *j,const char *message){assert(!critical);j->failed=true;snprintf(j->error,sizeof(j->error),"%s",message);}
 static void fail_esp(job_t *j,const char *operation,esp_err_t err){assert(err);fail(j,operation);}
-static void *network_info(void){assert(!critical&&wifi_connected);return wifi_interface;}
-static void json_result(job_t *j,void *info){assert(!critical&&info);j->done=true;}
+static void network_info(job_t *j,const char *event){assert(!critical&&wifi_connected&&!event&&wifi_interface);j->done=true;}
+static unsigned wakes; /* Events without a state change still wake sleeping workers. */
+static void wake_workers(void){assert(!critical);wakes++;}
 static void esp_event_handler_instance_unregister(esp_event_base_t base,int32_t event,void *instance){assert(!critical&&instance);assert(base==WIFI_EVENT||base==IP_EVENT);assert(event==ESP_EVENT_ANY_ID||event==IP_EVENT_STA_GOT_IP);assert(!wifi_starting&&!wifi_retry_pending);unregistered++;}
 static void esp_wifi_stop(void){assert(!critical&&!wifi_starting&&!wifi_retry_pending);stops++;}
 static void esp_wifi_deinit(void){assert(!critical);deinits++;}
@@ -82,10 +83,11 @@ int main(void){
     clock_ms=3000;quiet(&j);assert(!wifi_retry_pending&&!j.done&&!j.failed);
     disconnected(203);assert(wifi_retry_pending&&wifi_retry_at==3250&&wifi_last_reason==203);
     clock_ms=3100;disconnected(203);assert(wifi_retry_at==3250); // Duplicate event cannot extend backoff.
-    clock_ms=3249;quiet(&j);clock_ms=3250;poll_wifi_start(&j);
+    clock_ms=3249;quiet(&j);assert(j.wake_at==3250); /* The worker sleeps until the reserved retry. */
+    clock_ms=3250;poll_wifi_start(&j);
     assert(connects==1&&wifi_attempts==2&&!wifi_retry_pending&&j.deadline==15000);
     clock_ms=4000;quiet(&j); // A retry in progress must not be restarted each worker poll.
-    disconnected(203);assert(wifi_retry_at==4500);clock_ms=4499;quiet(&j);clock_ms=4500;poll_wifi_start(&j);
+    disconnected(203);assert(wifi_retry_at==4500);clock_ms=4499;quiet(&j);assert(j.wake_at==4500);clock_ms=4500;poll_wifi_start(&j);
     assert(connects==2&&wifi_attempts==3);
     disconnected(203);assert(wifi_retry_at==5500);clock_ms=5500;poll_wifi_start(&j);
     disconnected(203);assert(wifi_retry_at==7500);clock_ms=7500;poll_wifi_start(&j);

@@ -7,6 +7,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -22,10 +24,10 @@ function compile(source, files = {}, options = {}) {
 function execute(binary, commands = [], args = []) {
 	const file = join(temporary, `${sequence++}.uvm`);
 	writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 15000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 15000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 function healthy(result) {
 	assert.equal(result.status, 0, result.stderr);
@@ -100,7 +102,6 @@ test('armed watchdog expires while the headless host is idle without another com
 	writeFileSync(file, compile(`${system}watchdog.start({timeoutMs:100});console.log('armed');`));
 	const child = spawn(runtime, [file], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 	t.after(() => { if (child.exitCode === null) child.kill(); });
-	child.stdout.setEncoding('utf8');
 	child.stderr.setEncoding('utf8');
 	let pending = '', stderr = '';
 	const snapshots = [];
@@ -108,7 +109,7 @@ test('armed watchdog expires while the headless host is idle without another com
 		const timeout = setTimeout(() => { child.kill(); reject(new Error('Idle watchdog did not emit a fatal snapshot')); }, 7000);
 		child.on('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', chunk => { stderr += chunk; });
-		child.stdout.on('data', chunk => {
+		replyLines(child.stdout).on('data', chunk => {
 			pending += chunk;
 			for (let newline; (newline = pending.indexOf('\n')) >= 0;) {
 				const line = pending.slice(0, newline).trim();

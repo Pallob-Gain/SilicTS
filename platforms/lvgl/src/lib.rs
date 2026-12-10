@@ -11,6 +11,11 @@ pub mod host_view;
 mod native;
 #[cfg(test)]
 mod video_tests;
+#[cfg(test)]
+mod incremental_tests;
+// Fixture-scene tests name the crate as integration tests would.
+#[cfg(test)]
+extern crate self as uvm_lvgl;
 pub use fonts::FontFamily;
 use std::rc::Rc;
 #[cfg(feature = "profiling")]
@@ -18,6 +23,9 @@ mod profiling;
 pub use native::{Area, PixelFormat};
 #[cfg(feature = "profiling")]
 pub use profiling::{CanvasBenchmark, TextBenchmark};
+mod records;
+use records::{ControlConfig, ControlValue, StyleProps};
+#[cfg(test)]
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,16 +160,15 @@ const MAX_WIDGETS: usize = 4096;
 pub enum InputEvent {
     Click(usize),
     Change { widget: usize, value: u8 },
-    Native { widget: usize, payload: String },
+    Native { widget: usize, value: NativeValue },
 }
-impl InputEvent {
-    pub fn command(self) -> String {
-        match self {
-            Self::Click(widget) => format!("click {widget}"),
-            Self::Change { widget, value } => format!("change {widget} {value}"),
-            Self::Native { widget, payload } => format!("input {widget} {payload}"),
-        }
-    }
+
+/// The typed value a native control reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeValue {
+    Bool(bool),
+    Number(i32),
+    Text(String),
 }
 
 #[derive(Clone, Copy)]
@@ -232,34 +239,22 @@ struct Style {
     explicit_background: bool,
 }
 impl Style {
-    // Called only after parse_style and the kind-specific checks have succeeded.
-    fn from_validated(value: &Value) -> Self {
-        fn alignment(value: &Value, key: &str) -> Alignment {
-            match word(value, key, "flex-start") {
-                "center" => Alignment::Center,
-                "flex-end" => Alignment::End,
-                "stretch" => Alignment::Stretch,
-                _ => Alignment::Start,
-            }
-        }
+    // Called only after record decoding and the kind-specific checks have succeeded.
+    fn from_validated(style: &StyleProps) -> Self {
         Self {
-            width: value.get("width").and_then(Value::as_f64),
-            height: value.get("height").and_then(Value::as_f64),
-            flex: number(value, "flex", 0.0),
-            padding: number(value, "padding", 0.0),
-            gap: number(value, "gap", 0.0),
-            border_radius: number(value, "borderRadius", 0.0),
-            border_width: number(value, "borderWidth", 0.0),
-            row: word(value, "flexDirection", "column") == "row",
-            align_items: alignment(value, "alignItems"),
-            justify_content: alignment(value, "justifyContent"),
-            text_align: match word(value, "textAlign", "center") {
-                "left" => 1,
-                "right" => 2,
-                _ => 0,
-            },
-            explicit_color: value.get("color").is_some(),
-            explicit_background: value.get("backgroundColor").is_some(),
+            width: style.width,
+            height: style.height,
+            flex: style.flex.unwrap_or(0.0),
+            padding: style.padding.unwrap_or(0.0),
+            gap: style.gap.unwrap_or(0.0),
+            border_radius: style.border_radius.unwrap_or(0.0),
+            border_width: style.border_width.unwrap_or(0.0),
+            row: style.row.unwrap_or(false),
+            align_items: style.align_items.unwrap_or(Alignment::Start),
+            justify_content: style.justify_content.unwrap_or(Alignment::Start),
+            text_align: style.text_align.unwrap_or(0),
+            explicit_color: style.color.is_some(),
+            explicit_background: style.background.is_some(),
         }
     }
 }
@@ -271,12 +266,14 @@ struct Node {
     kind: String,
     text: String,
     style: Style,
+    /// Host style revision this node was resolved from (0: compiled record).
+    style_revision: u32,
     visible: bool,
     interactive: bool,
     value: f64,
-    control_value: Value,
+    control_value: ControlValue,
     canvas_pending: Option<canvas::Batch>,
-    config: Value,
+    config: ControlConfig,
     enabled: bool,
     variant: String,
     asset: Option<usize>,
@@ -290,14 +287,133 @@ struct Node {
     border: Color,
 }
 
-fn number(style: &Value, key: &str, default: f64) -> f64 {
-    style.get(key).and_then(Value::as_f64).unwrap_or(default)
+/// Values a node inherits from its parent's resolved style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Inherited {
+    color: Color,
+    background: Color,
+    font_size: f64,
+    bold: bool,
 }
 
-fn word<'a>(value: &'a Value, key: &str, default: &'a str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or(default)
+/// A node's style resolved from its own record and its parent's inherited values.
+#[derive(Clone, Debug, PartialEq)]
+struct Resolved {
+    style: Style,
+    font_size: f64,
+    bold: bool,
+    color: Color,
+    background: Color,
+    border: Color,
 }
 
+impl Node {
+    fn inherited(&self) -> Inherited {
+        Inherited {
+            color: self.color,
+            background: self.background,
+            font_size: self.font_size,
+            bold: self.bold,
+        }
+    }
+    /// Store a re-resolved style; returns whether anything visible changed.
+    fn apply(&mut self, resolved: Resolved) -> bool {
+        let changed = self.style != resolved.style
+            || self.font_size != resolved.font_size
+            || self.bold != resolved.bold
+            || self.color != resolved.color
+            || self.background != resolved.background
+            || self.border != resolved.border;
+        if changed {
+            self.style = resolved.style;
+            self.font_size = resolved.font_size;
+            self.bold = resolved.bold;
+            self.color = resolved.color;
+            self.background = resolved.background;
+            self.border = resolved.border;
+        }
+        changed
+    }
+}
+
+impl Resolved {
+    fn inherited(&self) -> Inherited {
+        Inherited {
+            color: self.color,
+            background: self.background,
+            font_size: self.font_size,
+            bold: self.bold,
+        }
+    }
+}
+
+/// Validate a widget's style for its kind and resolve inherited values. Shared
+/// by mounts and by reactive style updates, which re-resolve the changed node
+/// and its descendants.
+fn resolve_style(
+    kind: &str,
+    style: &StyleProps,
+    parent: Option<Inherited>,
+) -> Result<Resolved, String> {
+    let native = controls::kind(kind).is_some();
+    if !controls::container(kind) && style.has_container_keys() {
+        return Err("Only View supports container styles".into());
+    }
+    if !matches!(kind, "View" | "Button") && !native && style.has_border_keys() {
+        return Err("Only View and Button support borders".into());
+    }
+    if matches!(kind, "Image" | "Progress" | "Slider") {
+        if !style.leaf_only(kind != "Image") {
+            return Err(format!("Unsupported {kind} style"));
+        }
+        for n in [style.width, style.height].into_iter().flatten() {
+            if n.fract() != 0.0 || !(1.0..=1024.0).contains(&n) {
+                return Err(format!("Invalid {kind} size"));
+            }
+        }
+    }
+    let color = style
+        .color
+        .unwrap_or(parent.map_or(Color::rgb(234, 242, 247), |n| n.color));
+    let background = style.background.unwrap_or(if kind == "Button" {
+        Color::rgb(40, 66, 88)
+    } else {
+        parent.map_or(Color::rgb(16, 24, 32), |n| n.background)
+    });
+    Ok(Resolved {
+        style: Style::from_validated(style),
+        font_size: style
+            .font_size
+            .unwrap_or(parent.map_or(16.0, |n| n.font_size))
+            .max(1.0),
+        bold: style.bold.unwrap_or(parent.is_some_and(|n| n.bold)),
+        color,
+        background,
+        border: style.border.unwrap_or(color),
+    })
+}
+
+/// One decoded widget: from compiled records (firmware) or a desktop snapshot.
+struct NodeInput<'a> {
+    id: usize,
+    parent: Option<usize>,
+    kind: &'a str,
+    text: &'a str,
+    style: StyleProps,
+    style_revision: u32,
+    visible: Option<bool>,
+    enabled: Option<bool>,
+    clickable: Option<bool>,
+    config: Option<ControlConfig>,
+    value: Option<ControlValue>,
+    canvas: Option<canvas::Batch>,
+    variant: Option<&'a str>,
+    font_family: Option<usize>,
+    asset: Option<usize>,
+    fit: Option<&'a str>,
+}
+
+#[cfg(test)]
 fn color(value: &str) -> Result<Color, String> {
     if let Some(hex) = value.strip_prefix('#') {
         let expanded = match hex.len() {
@@ -349,41 +465,7 @@ fn color(value: &str) -> Result<Color, String> {
     })
 }
 
-fn parse_style(text: &str) -> Result<Value, String> {
-    let style: Value =
-        serde_json::from_str(text).map_err(|e| format!("Invalid widget style: {e}"))?;
-    let entries = style.as_object().ok_or("Widget style must be an object")?;
-    for (key, value) in entries {
-        match key.as_str() {
-            "flex" | "fontSize" | "padding" | "gap" | "width" | "height" | "borderRadius"
-            | "borderWidth" => {
-                let n = value.as_f64().ok_or("Style dimension must be numeric")?;
-                if key == "fontSize" && n > 256.0 {
-                    return Err("Font size must be within 0..256".into());
-                }
-                if !n.is_finite() || !(0.0..=4096.0).contains(&n) {
-                    return Err("Style dimension must be within 0..4096".into());
-                }
-            }
-            "backgroundColor" | "color" | "borderColor" => {
-                color(value.as_str().ok_or("Style color must be text")?)?;
-            }
-            "flexDirection" if matches!(value.as_str(), Some("row" | "column")) => {}
-            "alignItems"
-                if matches!(
-                    value.as_str(),
-                    Some("flex-start" | "center" | "flex-end" | "stretch")
-                ) => {}
-            "justifyContent"
-                if matches!(value.as_str(), Some("flex-start" | "center" | "flex-end")) => {}
-            "fontWeight" if matches!(value.as_str(), Some("normal" | "bold")) => {}
-            "textAlign" if matches!(value.as_str(), Some("left" | "center" | "right")) => {}
-            _ => return Err(format!("Unsupported widget style {key}")),
-        }
-    }
-    Ok(style)
-}
-
+#[cfg(test)]
 fn decode_assets(reply: &Value) -> Result<BTreeMap<usize, Asset>, String> {
     if reply["type"] != "asset-index" {
         return Err("Expected metadata-only asset index".into());
@@ -391,6 +473,7 @@ fn decode_assets(reply: &Value) -> Result<BTreeMap<usize, Asset>, String> {
     decode_asset_records(&reply["assets"])
 }
 
+#[cfg(test)]
 fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, String> {
     let records = records.as_array().ok_or("Assets must be an array")?;
     if records.len() > 128 {
@@ -511,8 +594,7 @@ impl Renderer {
             .get(id)
             .filter(|n| n.kind == "Video")
             .ok_or("Invalid Video target")?;
-        if node.config["width"].as_u64() != Some(width as u64)
-            || node.config["height"].as_u64() != Some(height as u64)
+        if node.config.width != width || node.config.height != height
             || owner.as_ref().as_ref().len() != width as usize * height as usize * 2
         {
             return Err("Video frame dimensions disagree with its surface".into());
@@ -547,16 +629,19 @@ impl Renderer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn new(assets: &Value) -> Result<Self, String> {
         Self::with_cache_budget(assets, DEFAULT_CACHE_BYTES)
     }
 
+    #[cfg(test)]
     pub fn with_cache_budget(assets: &Value, cache_bytes: usize) -> Result<Self, String> {
         Self::with_decoded_assets(decode_assets(assets)?, cache_bytes)
     }
 
     /// Initialize from a runtime snapshot's metadata. Asset pixels remain lazy;
     /// the snapshot's `assets` array is not an `asset-index` protocol response.
+    #[cfg(test)]
     pub fn from_snapshot_with_cache_budget(
         snapshot: &Value,
         cache_bytes: usize,
@@ -932,6 +1017,9 @@ impl Renderer {
         true
     }
 
+    /// Mount a desktop JSON snapshot. Firmware mounts compiled records through
+    /// `host_view::mount_widgets` and never builds this JSON tree.
+    #[cfg(test)]
     pub fn sync(&mut self, snapshot: &Value) -> Result<(), String> {
         self.fonts.check_snapshot(snapshot)?;
         let records = snapshot["widgets"]
@@ -950,224 +1038,223 @@ impl Renderer {
             } else {
                 Some(record["parent"].as_u64().ok_or("Invalid parent")? as usize)
             };
-            if id == 0 && parent.is_some()
-                || id > 0 && parent.is_none()
-                || parent.is_some_and(|p| p >= id || !controls::container(&nodes[p].kind))
-            {
-                return Err("Widget parent must be an earlier View with one root".into());
-            }
-            let kind = record["kind"]
-                .as_str()
-                .filter(|kind| {
-                    matches!(
-                        *kind,
-                        "View" | "Text" | "Button" | "Image" | "Progress" | "Slider"
-                    ) || controls::kind(kind).is_some()
-                })
-                .ok_or("Invalid widget kind")?
-                .to_owned();
-            if id == 0 && kind != "View" {
-                return Err("Root widget must be a View".into());
-            }
-            let style = parse_style(record["style"].as_str().ok_or("Missing widget style")?)?;
-            let keys = style.as_object().unwrap();
-            if !controls::container(&kind)
-                && ["gap", "flexDirection", "alignItems", "justifyContent"]
-                    .iter()
-                    .any(|key| keys.contains_key(*key))
-            {
-                return Err("Only View supports container styles".into());
-            }
-            if !matches!(kind.as_str(), "View" | "Button")
-                && controls::kind(&kind).is_none()
-                && ["borderRadius", "borderWidth", "borderColor"]
-                    .iter()
-                    .any(|key| keys.contains_key(*key))
-            {
-                return Err("Only View and Button support borders".into());
-            }
-            for (key, maximum) in [("borderRadius", 128.0), ("borderWidth", 16.0)] {
-                if let Some(n) = style.get(key).and_then(Value::as_f64) {
-                    if n.fract() != 0.0 || n > maximum {
-                        return Err(format!("Invalid {key}"));
-                    }
-                }
-            }
-            if matches!(kind.as_str(), "Image" | "Progress" | "Slider") {
-                for key in keys.keys() {
-                    if !matches!(key.as_str(), "width" | "height" | "backgroundColor")
-                        && !(matches!(kind.as_str(), "Progress" | "Slider") && key == "color")
-                    {
-                        return Err(format!("Unsupported {kind} style {key}"));
-                    }
-                }
-                for key in ["width", "height"] {
-                    if let Some(n) = style.get(key).and_then(Value::as_f64) {
-                        if n.fract() != 0.0 || !(1.0..=1024.0).contains(&n) {
-                            return Err(format!("Invalid {kind} {key}"));
-                        }
-                    }
-                }
-            }
-            let text = record["text"]
-                .as_str()
-                .filter(|s| s.len() <= 65536)
-                .ok_or("Invalid widget text")?
-                .to_owned();
-            if matches!(kind.as_str(), "Image" | "Progress" | "Slider") && !text.is_empty() {
-                return Err("Image, Progress and Slider cannot contain text".into());
-            }
-            if kind != "Image" && (record.get("asset").is_some() || record.get("fit").is_some()) {
-                return Err("Only Image can reference an image asset".into());
-            }
-            if !matches!(kind.as_str(), "Progress" | "Slider")
-                && controls::kind(&kind).is_none()
-                && (record.get("value").is_some() || record.get("variant").is_some())
-            {
-                return Err("Only Progress and Slider can have value and variant".into());
-            }
-            let visible = if let Some(value) = record.get("visible") {
-                if (kind != "View" && controls::kind(&kind).is_none()) || id == 0 {
-                    return Err("Only non-root Views have visibility".into());
-                }
-                value.as_bool().ok_or("Visibility must be Boolean")?
-            } else {
-                true
+            let kind = record["kind"].as_str().ok_or("Invalid widget kind")?;
+            let flag = |key: &str, message: &'static str| {
+                record
+                    .get(key)
+                    .map(|v| v.as_bool().ok_or(message))
+                    .transpose()
             };
-            let ancestor = parent.map(|p| &nodes[p]);
-            let enabled = record
-                .get("enabled")
-                .map(|v| v.as_bool().ok_or("Enabled must be Boolean"))
-                .transpose()?
-                .unwrap_or(true)
-                && ancestor.is_none_or(|n| n.enabled);
-            let interactive = record
-                .get("clickable")
-                .map(|value| value.as_bool().ok_or("Clickable must be Boolean"))
-                .transpose()?
-                .unwrap_or(kind == "Button" || controls::kind(&kind).is_some())
-                && enabled;
-            let config = record.get("config").cloned().unwrap_or(Value::Null);
-            let control_value = record.get("value").cloned().unwrap_or(Value::Null);
-            if controls::kind(&kind).is_some() {
-                controls::validate(&kind, &config, &control_value)?;
-            }
-            if (kind == "Tab" && ancestor.is_none_or(|n| n.kind != "TabView"))
-                || ancestor.is_some_and(|n| n.kind == "TabView" && kind != "Tab")
-            {
-                return Err("TabView children must be Tabs".into());
-            }
-            let inherited_color = ancestor.map_or(Color::rgb(234, 242, 247), |n| n.color);
-            let inherited_background = ancestor.map_or(Color::rgb(16, 24, 32), |n| n.background);
-            let foreground = style
-                .get("color")
-                .map(|v| color(v.as_str().unwrap()))
-                .transpose()?
-                .unwrap_or(inherited_color);
-            let background = style
-                .get("backgroundColor")
-                .map(|v| color(v.as_str().unwrap()))
-                .transpose()?
-                .unwrap_or(if kind == "Button" {
-                    Color::rgb(40, 66, 88)
-                } else {
-                    inherited_background
-                });
-            let border = style
-                .get("borderColor")
-                .map(|v| color(v.as_str().unwrap()))
-                .transpose()?
-                .unwrap_or(foreground);
-            let font_size =
-                number(&style, "fontSize", ancestor.map_or(16.0, |n| n.font_size)).max(1.0);
-            let font_family = record
-                .get("fontFamily")
-                .map(|v| {
-                    v.as_u64()
-                        .and_then(|id| usize::try_from(id).ok())
-                        .filter(|id| *id < self.fonts.families.len())
-                        .ok_or("Invalid widget font family")
-                })
-                .transpose()?
-                .unwrap_or_else(|| ancestor.map_or(self.fonts.default, |n| n.font_family));
-            let bold = word(
-                &style,
-                "fontWeight",
-                if ancestor.is_some_and(|n| n.bold) {
-                    "bold"
-                } else {
-                    "normal"
-                },
-            ) == "bold";
-            let asset = if kind == "Image" {
-                let id = record["asset"].as_u64().ok_or("Invalid Image reference")? as usize;
-                if !self.assets.contains_key(&id) {
-                    return Err("Image references a missing asset".into());
-                }
-                Some(id)
+            let config = if controls::kind(kind).is_some() {
+                Some(records::json::config(
+                    kind,
+                    record.get("config").unwrap_or(&Value::Null),
+                )?)
             } else {
                 None
             };
-            let fit = word(record, "fit", "contain").to_owned();
-            if asset.is_some() && !matches!(fit.as_str(), "contain" | "cover" | "stretch") {
-                return Err("Invalid Image fit".into());
-            }
-            let value = if matches!(kind.as_str(), "Progress" | "Slider") {
-                record["value"]
-                    .as_f64()
-                    .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
-                    .ok_or("Invalid Progress or Slider value")? as f64
-            } else {
-                0.0
+            // Canvas 2D commands are a typed batch, never a retained value.
+            let (value, canvas) = match record.get("value") {
+                None => (None, None),
+                Some(value) if config.as_ref().is_some_and(|c| c.context) => (
+                    Some(ControlValue::Null),
+                    (!value.is_null())
+                        .then(|| canvas::Batch::parse(value))
+                        .transpose()?,
+                ),
+                Some(value) => (Some(records::json::value(value)?), None),
             };
-            let variant = word(record, "variant", "bar").to_owned();
-            if kind == "Progress" && !matches!(variant.as_str(), "bar" | "ring") {
-                return Err("Invalid Progress variant".into());
-            }
-            if kind == "Slider" && variant != "bar" {
-                return Err("Slider only supports the bar variant".into());
-            }
-            nodes.push(Node {
+            let input = NodeInput {
                 id,
                 parent,
-                kind: kind.clone(),
-                text,
-                style: Style::from_validated(&style),
-                visible,
-                interactive,
-                value,
-                canvas_pending: if kind == "Canvas"
-                    && config["mode"] == "2d"
-                    && !control_value.is_null()
-                {
-                    Some(canvas::Batch::parse(&control_value)?)
-                } else {
-                    None
-                },
-                control_value,
+                kind,
+                text: record["text"].as_str().ok_or("Invalid widget text")?,
+                style: records::json::style(
+                    record["style"].as_str().ok_or("Missing widget style")?,
+                )?,
+                style_revision: 0,
+                visible: flag("visible", "Visibility must be Boolean")?,
+                enabled: flag("enabled", "Enabled must be Boolean")?,
+                clickable: flag("clickable", "Clickable must be Boolean")?,
                 config,
-                enabled,
-                variant,
-                asset,
-                fit,
-                children: Vec::new(),
-                font_size,
-                font_family,
-                bold,
-                color: foreground,
-                background,
-                border,
-            });
-            if let Some(parent) = parent {
-                nodes[parent].children.push(id);
-            }
+                value,
+                canvas,
+                variant: record
+                    .get("variant")
+                    .map(|v| v.as_str().ok_or("Invalid widget variant"))
+                    .transpose()?,
+                font_family: record
+                    .get("fontFamily")
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|id| usize::try_from(id).ok())
+                            .ok_or("Invalid widget font family")
+                    })
+                    .transpose()?,
+                asset: record
+                    .get("asset")
+                    .map(|v| v.as_u64().map(|n| n as usize).ok_or("Invalid Image reference"))
+                    .transpose()?,
+                fit: record
+                    .get("fit")
+                    .map(|v| v.as_str().ok_or("Invalid Image fit"))
+                    .transpose()?,
+            };
+            self.push_node(&mut nodes, input)?;
         }
+        self.install_nodes(nodes)
+    }
+
+    /// Validate one decoded widget against its earlier ancestors and append it.
+    /// Shared by compiled-record mounts and desktop snapshots.
+    fn push_node(&self, nodes: &mut Vec<Node>, input: NodeInput<'_>) -> Result<(), String> {
+        let NodeInput {
+            id,
+            parent,
+            kind,
+            text,
+            style,
+            style_revision,
+            visible,
+            enabled,
+            clickable,
+            config,
+            value,
+            canvas,
+            variant,
+            font_family,
+            asset,
+            fit,
+        } = input;
+        if id != nodes.len() {
+            return Err("Widgets must have consecutive IDs".into());
+        }
+        if id == 0 && parent.is_some()
+            || id > 0 && parent.is_none()
+            || parent.is_some_and(|p| p >= id || !controls::container(&nodes[p].kind))
+        {
+            return Err("Widget parent must be an earlier View with one root".into());
+        }
+        let native = controls::kind(kind).is_some();
+        if !native
+            && !matches!(
+                kind,
+                "View" | "Text" | "Button" | "Image" | "Progress" | "Slider"
+            )
+        {
+            return Err("Invalid widget kind".into());
+        }
+        if id == 0 && kind != "View" {
+            return Err("Root widget must be a View".into());
+        }
+        let ancestor = parent.map(|p| &nodes[p]);
+        let resolved = resolve_style(kind, &style, ancestor.map(Node::inherited))?;
+        if text.len() > 65536 {
+            return Err("Invalid widget text".into());
+        }
+        if matches!(kind, "Image" | "Progress" | "Slider") && !text.is_empty() {
+            return Err("Image, Progress and Slider cannot contain text".into());
+        }
+        if kind != "Image" && (asset.is_some() || fit.is_some()) {
+            return Err("Only Image can reference an image asset".into());
+        }
+        if !matches!(kind, "Progress" | "Slider") && !native && (value.is_some() || variant.is_some())
+        {
+            return Err("Only Progress and Slider can have value and variant".into());
+        }
+        if visible.is_some() && ((kind != "View" && !native) || id == 0) {
+            return Err("Only non-root Views have visibility".into());
+        }
+        let enabled = enabled.unwrap_or(true) && ancestor.is_none_or(|n| n.enabled);
+        let interactive = clickable.unwrap_or(kind == "Button" || native) && enabled;
+        if native && config.is_none() {
+            return Err("Native widget config must be an object".into());
+        }
+        let config = config.unwrap_or_default();
+        let control_value = value.unwrap_or(ControlValue::Null);
+        if native {
+            controls::validate(kind, &config, &control_value)?;
+        }
+        if canvas.is_some() && !(kind == "Canvas" && config.context) {
+            return Err("Canvas commands require a 2D Canvas".into());
+        }
+        if (kind == "Tab" && ancestor.is_none_or(|n| n.kind != "TabView"))
+            || ancestor.is_some_and(|n| n.kind == "TabView" && kind != "Tab")
+        {
+            return Err("TabView children must be Tabs".into());
+        }
+        let font_family = match font_family {
+            Some(family) if family < self.fonts.families.len() => family,
+            Some(_) => return Err("Invalid widget font family".into()),
+            None => ancestor.map_or(self.fonts.default, |n| n.font_family),
+        };
+        let asset = if kind == "Image" {
+            let id = asset.ok_or("Invalid Image reference")?;
+            if !self.assets.contains_key(&id) {
+                return Err("Image references a missing asset".into());
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let fit = fit.unwrap_or("contain");
+        if asset.is_some() && !matches!(fit, "contain" | "cover" | "stretch") {
+            return Err("Invalid Image fit".into());
+        }
+        let level = if matches!(kind, "Progress" | "Slider") {
+            control_value
+                .number()
+                .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+                .ok_or("Invalid Progress or Slider value")?
+        } else {
+            0.0
+        };
+        let variant = variant.unwrap_or("bar");
+        if kind == "Progress" && !matches!(variant, "bar" | "ring") {
+            return Err("Invalid Progress variant".into());
+        }
+        if kind == "Slider" && variant != "bar" {
+            return Err("Slider only supports the bar variant".into());
+        }
+        nodes.push(Node {
+            id,
+            parent,
+            kind: kind.to_owned(),
+            text: text.to_owned(),
+            style: resolved.style,
+            style_revision,
+            visible: visible.unwrap_or(true),
+            interactive,
+            value: level,
+            control_value,
+            canvas_pending: canvas,
+            config,
+            enabled,
+            variant: variant.to_owned(),
+            asset,
+            fit: fit.to_owned(),
+            children: Vec::new(),
+            font_size: resolved.font_size,
+            font_family,
+            bold: resolved.bold,
+            color: resolved.color,
+            background: resolved.background,
+            border: resolved.border,
+        });
+        if let Some(parent) = parent {
+            nodes[parent].children.push(id);
+        }
+        Ok(())
+    }
+
+    /// Replace the retained scene after every widget validated successfully.
+    fn install_nodes(&mut self, nodes: Vec<Node>) -> Result<(), String> {
         for node in &nodes {
             if node.kind == "TabView"
                 && node
                     .control_value
-                    .as_u64()
-                    .is_none_or(|value| value as usize >= node.children.len())
+                    .index()
+                    .is_none_or(|value| value >= node.children.len())
             {
                 return Err("TabView selection is outside its tabs".into());
             }
@@ -1566,6 +1653,16 @@ impl Renderer {
         self.display
             .as_ref()
             .map_or(Ok(u32::MAX), native::Display::prepare)
+    }
+
+    /// Milliseconds from the last `prepare` until LVGL's next timer (an
+    /// animation, scroll inertia, a cursor blink or a refresh); 0 when a timer
+    /// was created, resumed or made ready since, so prepare runs again at
+    /// once; `u32::MAX` when none runs. Hosts sleep at most this long.
+    pub fn next_timer(&self) -> u32 {
+        self.display
+            .as_ref()
+            .map_or(u32::MAX, native::Display::next_timer)
     }
 
     /// Present only regions invalidated by LVGL. Call prepare before this so
@@ -2246,14 +2343,6 @@ mod tests {
             None,
             "Release ends capture"
         );
-        assert_eq!(
-            InputEvent::Change {
-                widget: 2,
-                value: 50
-            }
-            .command(),
-            "change 2 50"
-        );
     }
 
     #[test]
@@ -2473,7 +2562,7 @@ mod tests {
             down.or(up),
             Some(InputEvent::Native {
                 widget: 1,
-                payload: "true".into()
+                value: NativeValue::Bool(true)
             })
         );
     }

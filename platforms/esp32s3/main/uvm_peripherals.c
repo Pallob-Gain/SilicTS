@@ -3,6 +3,7 @@
  * owner task. These drivers expose the subset documented by the uVM SDK. */
 #include "uvm_peripherals.h"
 #include "uvm_platform.h"
+#include "uvm_owner_events.h"
 #include "uvm_board_config.h"
 #include <stdbool.h>
 #include <math.h>
@@ -126,10 +127,14 @@ static void gpio_edge(void *argument) {
     /* A reused native-library ISR service may execute on another core. Keep
      * the queue alive through enqueue while reset atomically detaches it. */
     portENTER_CRITICAL_ISR(&event_lock);
-    if (interrupt_pins[pin] && gpio_events && xQueueSendFromISR(gpio_events, &event, &awakened) != pdTRUE) {
+    bool live = interrupt_pins[pin] && gpio_events;
+    if (live && xQueueSendFromISR(gpio_events, &event, &awakened) != pdTRUE) {
         gpio_overflow = true;
     }
     portEXIT_CRITICAL_ISR(&event_lock);
+    /* The owner dispatches the callback (or reports the overflow) now, not at
+     * its next deadline. */
+    if (live) uvm_owner_notify_from_isr(&awakened);
     if (awakened) portYIELD_FROM_ISR();
 }
 

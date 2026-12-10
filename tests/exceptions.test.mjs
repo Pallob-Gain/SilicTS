@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -21,9 +22,9 @@ after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output)
 function execute(binary, commands = [], args = []) {
 	const file = join(temporary, `${sequence++}.uvm`);
 	writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 function gui(body, prefix = '') {
 	return compile(`import {View,Button,render} from '@uvm/ui'; import {createDisplay} from '@uvm/display';
@@ -37,13 +38,13 @@ function healthy(result) {
 	assert.ok(result.replies.every(reply => reply.type === 'snapshot' && reply.faulted === false && reply.failure === null));
 }
 
-test('bootstrap errors, scalars and UART retain board policy while direct TSX retains UVM1', () => {
+test('bootstrap errors, scalars and UART retain board policy while direct App.tsx entries are rejected', () => {
 	assert.equal(compile('console.error("diagnostic");').toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile('const error=new Error(); console.log(error);').toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile(uart).toString('ascii', 0, 4), 'UVMQ');
 	const legacy = `import {View} from '@uvm/ui'; export function App(){return <View/>;}`;
-	assert.equal(compile(legacy, { fileName: 'app.tsx' }).toString('ascii', 0, 4), 'UVM1');
+	assert.throws(() => compile(legacy, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
 test('strict unknown catch values support nested catch, rethrow and Error narrowing', () => {
@@ -119,7 +120,7 @@ test('unsupported exception constructs, values and legacy use fail at the source
 		[`import {state} from '@uvm/core'; const error=state(new Error());`, /No overload/],
 	]) assert.throws(() => compile(source), pattern);
 	for (const body of [`throw new Error('legacy');`, `try{}catch{}`, `console.error('legacy');`]) {
-		assert.throws(() => compile(`import {View,Button} from '@uvm/ui'; export function App(){return <View><Button onClick={()=>{${body}}}>Run</Button></View>;}`, { fileName: 'app.tsx' }), /require a main\.ts bootstrap/);
+		assert.throws(() => compile(`import {View,Button} from '@uvm/ui'; export function App(){return <View><Button onClick={()=>{${body}}}>Run</Button></View>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 	}
 	assert.throws(() => compile(`import {View,Text,render} from '@uvm/ui'; import {createDisplay} from '@uvm/display'; const display=createDisplay({driver:'virtual',width:320,height:240}); function Screen(){return <View><Text>{new Error('binding')}</Text></View>;} render(Screen,{display});`, { fileName: 'main.tsx' }), /bindings cannot construct/);
 });

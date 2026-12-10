@@ -1,7 +1,8 @@
 /* SilicTS owned asynchronous audio transport. Project license not selected. */
 #pragma once
 #include "uvm_native_transport.h"
-int uvm_audio_submit(uint64_t token, const uint8_t *operation, const uvm_native_argument *arguments, uint32_t count);
+/* operation is an AUDIO_OPERATIONS code (index + 1), never a name. */
+int uvm_audio_submit(uint64_t token, uint32_t operation, const uvm_native_argument *arguments, uint32_t count);
 void uvm_audio_cancel(uint64_t token);
 void uvm_audio_acknowledge(uint64_t token);
 /* Zero means none; otherwise one plus the required byte capacity. */

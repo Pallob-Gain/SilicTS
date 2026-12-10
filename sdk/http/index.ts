@@ -112,9 +112,12 @@ export class Response {
 	private async start(): Promise<void> {
 		if (this.ended) throw new Error('HTTP response is finished');
 		if (!this.started) {
-			const json = JSON.stringify(this.headers);
-			if (Buffer.byteLength(json) > 4096) throw new Error('Response headers exceed 4 KiB');
-			await native.httpRespondStart(this.handle, this.code, json);
+			// setHeader already rejected control characters, so each value fits one line.
+			let lines = '';
+			const names = Object.keys(this.headers);
+			for (let index = 0; index < names.length; index++) lines += names[index] + ': ' + this.headers[names[index]] + '\r\n';
+			if (Buffer.byteLength(lines) > 4096) throw new Error('Response headers exceed 4 KiB');
+			await native.httpRespondStart(this.handle, this.code, lines);
 			this.started = true;
 		}
 	}

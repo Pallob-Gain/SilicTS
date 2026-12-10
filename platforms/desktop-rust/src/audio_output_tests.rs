@@ -205,8 +205,7 @@ fn decoder_produces_nonzero_pcm_for_mp3_and_adts_aac() {
         let mut samples = vec![0.0f32; PCM_CAPACITY];
         render(&mut samples, 1, rate, &output.shared);
         assert!(output.drain(true).unwrap());
-        let info: serde_json::Value = serde_json::from_str(&output.info()).unwrap();
-        assert_eq!(info["state"], "ended");
+        assert_eq!(output.snapshot().state, "ended");
     }
 }
 

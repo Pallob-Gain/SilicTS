@@ -114,6 +114,8 @@ fn reference_display() -> Package {
     package
 }
 
+// Injects simulated GPIO input.
+#[cfg(feature = "simulation")]
 #[test]
 fn startup_runs_without_widgets_and_gpio_resources_reset_and_dispose() {
     let mut runtime =
@@ -268,6 +270,8 @@ fn native_write_type_checked_and_log_limits_bound_startup() {
     );
 }
 
+// Injects simulated GPIO input.
+#[cfg(feature = "simulation")]
 #[test]
 fn gpio_read_after_input_injection_executes_in_an_event() {
     let mut package = display_package();

@@ -1,7 +1,6 @@
 // SilicTS ESP networking owner-thread bridge. Project license not yet selected.
 use crate::native_transport::{decode_handle, Argument, Arguments};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::CString;
 use uvm_runtime::native_async::{
     CompletionSender, OperationId, Outcome, OwnedValue, Request, SendErrorKind, StartError,
 };
@@ -9,7 +8,7 @@ use uvm_runtime::native_async::{
 extern "C" {
     fn uvm_network_submit(
         token: u64,
-        operation: *const u8,
+        operation: u32,
         arguments: *const Argument,
         count: u32,
     ) -> i32;
@@ -19,18 +18,62 @@ extern "C" {
         token: *mut u64,
         kind: *mut i32,
         number: *mut f64,
-        bytes: *mut u8,
-        capacity: u32,
+        bytes: *mut *const u8,
         length: *mut u32,
     ) -> i32;
     fn uvm_network_shutdown() -> i32;
 }
+
+/// Binding names in uvm_network_ops.h order: index + 1 is the operation code,
+/// so workers switch on a number instead of comparing names.
+pub(crate) const OPERATIONS: &[&str] = &[
+    "silicts.wifi.start",
+    "silicts.wifi.stop",
+    "silicts.wifi.wait",
+    "silicts.net.info",
+    "silicts.net.lookup",
+    "silicts.tcp.listen",
+    "silicts.tcp.accept",
+    "silicts.tcp.connect",
+    "silicts.tcp.read",
+    "silicts.tcp.write",
+    "silicts.tcp.close",
+    "silicts.tcp.info",
+    "silicts.http.listen",
+    "silicts.http.next",
+    "silicts.http.info",
+    "silicts.http.body",
+    "silicts.http.respondStart",
+    "silicts.http.write",
+    "silicts.http.finish",
+    "silicts.http.close",
+    "silicts.udp.bind",
+    "silicts.udp.receive",
+    "silicts.udp.send",
+    "silicts.udp.info",
+    "silicts.udp.close",
+    "silicts.tls.setTime",
+    "silicts.tls.listen",
+    "silicts.tls.connect",
+    "silicts.tls.accept",
+    "silicts.tls.read",
+    "silicts.tls.write",
+    "silicts.tls.info",
+    "silicts.tls.close",
+    "silicts.tls.httpListen",
+    "silicts.ws.upgrade",
+    "silicts.ws.read",
+    "silicts.ws.write",
+    "silicts.ws.close",
+];
 
 #[derive(Default)]
 pub struct Network {
     next: u64,
     pending: BTreeMap<u64, (OperationId, CompletionSender)>,
     retry: VecDeque<(u64, CompletionSender, Outcome)>,
+    /// The last poll stopped at its batch limit.
+    more: bool,
 }
 impl Network {
     pub fn start(
@@ -38,32 +81,19 @@ impl Network {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if !(request.version == 1
-            || request.version == 2
-                && matches!(
-                    request.operation,
-                    "silicts.wifi.start"
-                        | "silicts.wifi.wait"
-                        | "silicts.net.info"
-                        | "silicts.tcp.info"
-                        | "silicts.udp.info"
-                        | "silicts.tls.info"
-                        | "silicts.http.info"
-                ))
-            || self.pending.len() >= 32
-        {
+        // The package loader already matched the binding and its version.
+        let operation = OPERATIONS
+            .iter()
+            .position(|name| *name == request.operation)
+            .ok_or_else(|| StartError::Trap("Unknown ESP network operation".into()))?
+            as u32
+            + 1;
+        if self.pending.len() >= 32 {
             return Err(StartError::Rejected(
                 "ESP networking request capacity reached".into(),
             ));
         }
         let arguments = Arguments::new(&request.arguments, 16384, 16384)?;
-        let name = if request.version == 2 {
-            format!("{}.typed", request.operation)
-        } else {
-            request.operation.to_owned()
-        };
-        let operation = CString::new(name)
-            .map_err(|_| StartError::Trap("Invalid native operation name".into()))?;
         self.next = self
             .next
             .checked_add(1)
@@ -72,7 +102,7 @@ impl Network {
         let status = unsafe {
             uvm_network_submit(
                 token,
-                operation.as_ptr().cast(),
+                operation,
                 arguments.as_ptr(),
                 arguments.len(),
             )
@@ -124,41 +154,50 @@ impl Network {
         Ok(())
     }
 
+    /// True while completions may remain after one bounded owner turn, or
+    /// wait for room in the runtime's queue: the owner polls again at once.
+    pub fn backlog(&self) -> bool {
+        self.more || !self.retry.is_empty()
+    }
     pub fn poll(&mut self) -> Result<(), String> {
         if self.pending.is_empty() {
+            self.more = false;
             return Ok(());
         }
         for _ in 0..self.retry.len() {
             let (token, sender, outcome) = self.retry.pop_front().unwrap();
             self.deliver(token, sender, outcome)?;
         }
+        self.more = true;
         for _ in 0..16 {
             let (mut token, mut kind, mut number, mut length) = (0, 0, 0.0, 0);
-            // UDP adds an eight-byte peer/truncation envelope to a bounded datagram.
-            let mut bytes = [0u8; 4104];
+            let mut pointer: *const u8 = std::ptr::null();
             let status = unsafe {
-                uvm_network_next(
-                    &mut token,
-                    &mut kind,
-                    &mut number,
-                    bytes.as_mut_ptr(),
-                    bytes.len() as u32,
-                    &mut length,
-                )
+                uvm_network_next(&mut token, &mut kind, &mut number, &mut pointer, &mut length)
             };
             if status == 0 {
+                self.more = false;
                 break;
             }
-            if status != 1 || length as usize > bytes.len() {
+            // UDP adds an eight-byte peer/truncation envelope to a bounded datagram;
+            // metadata is bounded by the native data writer.
+            if status != 1 || length > 16384 || (length != 0 && pointer.is_null()) {
                 return Err("ESP networking completion transport invariant failed".into());
             }
             let Some((_, sender)) = self.pending.get(&token).cloned() else {
                 unsafe { uvm_network_cancel(token) };
                 continue;
             };
-            let bytes = &bytes[..length as usize];
+            // Borrowed until this token is acknowledged or cancelled below; each
+            // result is copied once into its owned value.
+            let bytes: &[u8] = if length == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(pointer, length as usize) }
+            };
             let text = || {
-                String::from_utf8(bytes.to_vec())
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
                     .map_err(|_| "ESP networking returned invalid UTF-8".to_string())
             };
             let outcome = match kind {
@@ -194,6 +233,7 @@ impl Network {
         }
         self.pending.clear();
         self.retry.clear();
+        self.more = false;
         if unsafe { uvm_network_shutdown() } != 0 {
             println!("console.error: Network cleanup timed out; reboot required before restarting networking");
         }

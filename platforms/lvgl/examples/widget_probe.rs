@@ -5,6 +5,8 @@ use uvm_lvgl::{InputEvent, Point, Renderer};
 use uvm_runtime::{Package, Runtime};
 #[path = "../../common/asset_files.rs"]
 mod asset_files;
+#[path = "../tests/support/scene.rs"]
+mod scene;
 static DIMENSIONS: OnceLock<(u32, u32)> = OnceLock::new();
 fn frame(r: &mut Renderer, vm: &Runtime, file: Option<&Path>) -> Result<(), String> {
     let (width, height) = *DIMENSIONS.get().unwrap();
@@ -40,13 +42,12 @@ fn frame(r: &mut Renderer, vm: &Runtime, file: Option<&Path>) -> Result<(), Stri
 }
 fn send(e: Option<InputEvent>, r: &mut Renderer, vm: &mut Runtime) -> Result<(), String> {
     if let Some(e) = e {
-        let command = e.command();
-        let response: Value = serde_json::from_str(&vm.command(&command).ok_or("no response")?)
-            .map_err(|e| e.to_string())?;
-        if response["type"] == "error" || response["faulted"] == true {
-            return Err(format!("{command}: {response}"));
+        let event = format!("{e:?}");
+        scene::deliver(vm, e).map_err(|error| format!("{event}: {error}"))?;
+        if let Some(failure) = vm.host_failure() {
+            return Err(format!("{event}: {}: {}", failure.name, failure.message));
         }
-        r.sync(&response)?;
+        scene::sync(r, vm)?;
     }
     Ok(())
 }
@@ -96,29 +97,8 @@ fn main() -> Result<(), String> {
         .ok_or("package display height missing")? as u32;
     DIMENSIONS.set((width, height)).unwrap();
     let mut vm = Runtime::new(p, 0)?;
-    let s: Value = serde_json::from_str(&vm.snapshot_json()?).map_err(|e| e.to_string())?;
-    let mut r = Renderer::from_snapshot_with_cache_budget(&s, 4 * 1024 * 1024)?;
-    if let Some(default) = vm.default_font_family() {
-        let fonts = vm
-            .font_descriptors()
-            .iter()
-            .map(|f| {
-                vm.load_font(f.id)
-                    .map(|font| Box::new(font) as Box<dyn AsRef<[u8]>>)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let families = vm
-            .font_families()
-            .iter()
-            .map(|f| uvm_lvgl::FontFamily {
-                normal: f.normal,
-                bold: f.bold,
-            })
-            .collect();
-        // Runtime validation establishes the supported TTF profile and stable ownership.
-        unsafe { r.install_fonts(fonts, families, default)? };
-    }
-    r.sync(&s)?;
+    let mut r = scene::renderer(&vm, 4 * 1024 * 1024);
+    scene::mount(&mut r, &vm)?;
     frame(&mut r, &vm, Some(&out.join("profile.bmp")))?;
     for (x, name) in [
         (width as f64 * 0.5, "analytics"),
@@ -130,14 +110,7 @@ fn main() -> Result<(), String> {
         frame(&mut r, &vm, Some(&out.join(format!("{name}-scrolled.bmp"))))?;
     }
     click(&mut r, &mut vm, Point::new(width as f64 * 0.16, 22.0))?;
-    let id = s["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["kind"] == "TextInput")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap() as usize;
+    let id = scene::widget(&vm, Some("TextInput"), None);
     let mut found = None;
     for _ in 0..12 {
         if let Some(rect) = r.hit_rect(id) {

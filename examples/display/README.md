@@ -63,7 +63,7 @@ export const touch = createTouch();
 export const display = createDisplay({ width: 240, height: 320, rotation: 0, touch });
 ```
 
-Touch coordinates follow the display automatically. The root layout fills the viewport. This landscape example uses 296-pixel rows and a 296-pixel slider inside 12-pixel padding; for portrait, change those widths to 216. The footer picks up the compiled geometry automatically. Use `createTouch({ driver: 'none' })`, or omit the display's `touch` option, to leave physical touch disabled in a newly compiled package. Geometry and rotation defaults belong to this onboard display; selecting a different driver or custom wiring requires explicit dimensions. Simulator mouse and console input remain available. See the [display/touch guide](../../docs/display-touch-guide.md).
+Touch coordinates follow the display automatically. The root layout fills the viewport. This landscape example uses 296-pixel rows and a 296-pixel slider inside 12-pixel padding; for portrait, change those widths to 216. The footer picks up the compiled geometry automatically. Use `createTouch({ driver: 'none' })`, or omit the display's `touch` option, to leave physical touch disabled in a newly compiled package. Geometry and rotation defaults belong to this onboard display; selecting a different driver or custom wiring requires explicit dimensions. Simulator mouse input, and console touch injection in the simulator or `--test-mode` firmware, remain available. See the [display/touch guide](../../docs/display-touch-guide.md).
 
 The board defaults contain panel mounting and color settings separately from application rotation. For hardware verification, expect a dark background, upright white text, RGB swatches in that order, and both buttons responding inside their visible bounds. Repeat with all four rotations, rebuilding each time. Color polarity and mounting still require confirmation on the actual board revision; rotating the application does not fix incorrect colors. Rebuild older firmware to apply the new calibration metadata.
 
@@ -95,7 +95,7 @@ At 0%, the backlight is off while touch remains active; reset recovers full
 brightness. The simulator dims only the display preview, leaving its reset and
 console controls usable. This example now requires [UVM18](../../docs/spec/package-v18.md).
 
-Touch startup failure fails application setup and releases initialized resources. A later I2C read failure disposes the application and leaves the console reset path available. Reset/disposal releases the configured touch bus, panel, DMA buffer, and backlight. Older pre-UVM16 Hosyond packages retain implicit onboard touch; rebuilt source must create and pass the touch handle to retain it.
+Touch startup failure fails application setup and releases initialized resources. A later I2C read failure disposes the application; a board reset restarts it (test-mode and profiling builds also accept the console `reset` command). Reset/disposal releases the configured touch bus, panel, DMA buffer, and backlight. Older pre-UVM16 Hosyond packages retain implicit onboard touch; rebuilt source must create and pass the touch handle to retain it.
 
 The profile includes aliases for the documented SDIO, battery ADC, RGB LED data, and amplifier-enable pins. These aliases do **not** implement SD card, battery-voltage calibration, WS2812, ES8311 audio, microphone, or charging-control drivers. No unspecified audio pins were inferred. The BOOT pin remains reserved.
 

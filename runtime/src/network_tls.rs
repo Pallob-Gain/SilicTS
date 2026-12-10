@@ -1,5 +1,4 @@
 // SilicTS nonblocking desktop TLS transport. Project license not selected.
-use super::http::{self, Scalar};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
@@ -21,30 +20,19 @@ impl rustls::time_provider::TimeProvider for Clock {
         ))
     }
 }
-fn configuration(
-    json: &str,
-    keys: &[&str],
-) -> Result<std::collections::BTreeMap<String, Scalar>, String> {
-    if json.len() > 12288 {
+/// Typed PEM/name strings, bounded like the firmware: each at most 8 KiB and
+/// both together at most 12 KiB. Submission already rejected NUL bytes.
+fn configuration(first: &str, second: &str) -> Result<(), String> {
+    if first.len() > 8192 || second.len() > 8192 || first.len() + second.len() > 12288 {
         return Err("TLS configuration exceeds 12288 bytes".into());
     }
-    let values = http::parse_object_with_limit(json, 12288)?;
-    for (key, value) in &values {
-        if !keys.contains(&key.as_str())
-            || !matches!(value, Scalar::Text(s) if !s.contains('\0') && s.len() <= 8192)
-        {
-            return Err(format!("Invalid TLS configuration field {key}"));
-        }
-    }
-    Ok(values)
+    Ok(())
 }
-fn required<'a>(
-    values: &'a std::collections::BTreeMap<String, Scalar>,
-    key: &str,
-) -> Result<&'a str, String> {
-    match values.get(key) {
-        Some(Scalar::Text(s)) if !s.is_empty() => Ok(s),
-        _ => Err(format!("TLS requires {key}")),
+fn required<'a>(value: &'a str, key: &str) -> Result<&'a str, String> {
+    if value.is_empty() {
+        Err(format!("TLS requires {key}"))
+    } else {
+        Ok(value)
     }
 }
 fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -56,10 +44,10 @@ fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     }
     Ok(certs)
 }
-pub(super) fn server_config(json: &str) -> Result<Arc<ServerConfig>, String> {
-    let values = configuration(json, &["certificate", "privateKey"])?;
-    let certs = certificates(required(&values, "certificate")?)?;
-    let key = PrivateKeyDer::from_pem_slice(required(&values, "privateKey")?.as_bytes())
+pub(super) fn server_config(certificate: &str, key: &str) -> Result<Arc<ServerConfig>, String> {
+    configuration(certificate, key)?;
+    let certs = certificates(required(certificate, "certificate")?)?;
+    let key = PrivateKeyDer::from_pem_slice(required(key, "privateKey")?.as_bytes())
         .map_err(|_| "Invalid TLS private key PEM")?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -72,21 +60,24 @@ pub(super) fn server_config(json: &str) -> Result<Arc<ServerConfig>, String> {
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
+/// An empty server name verifies the connection host.
 pub(super) fn client_config(
-    json: &str,
+    ca: &str,
+    server_name: &str,
     host: &str,
     clock: Option<&Clock>,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>), String> {
-    let values = configuration(json, &["ca", "serverName"])?;
+    configuration(ca, server_name)?;
     let mut roots = RootCertStore::empty();
-    for certificate in certificates(required(&values, "ca")?)? {
+    for certificate in certificates(required(ca, "ca")?)? {
         roots
             .add(certificate)
             .map_err(|_| "Invalid TLS CA certificate")?;
     }
-    let name = match values.get("serverName") {
-        Some(Scalar::Text(value)) => value.as_str(),
-        _ => host,
+    let name = if server_name.is_empty() {
+        host
+    } else {
+        server_name
     };
     // Validate identity independently of the resolved destination. In particular,
     // never reinterpret alternate numeric IP forms as a DNS certificate name.

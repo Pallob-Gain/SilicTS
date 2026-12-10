@@ -8,6 +8,7 @@ fn widget(kind: u8, parent: Option<usize>) -> Widget {
         parent,
         text: String::new(),
         style: "{}".into(),
+        style_revision: 0,
         visible: None,
         progress: None,
         enabled: true,
@@ -86,7 +87,7 @@ fn native_controls_dispatch_owned_typed_events_and_reset() {
             6,
             Value::String("old".into()),
             TEXT,
-            r#""new name""#,
+            "text new name",
             Value::String("new name".into()),
         ),
         (7, Value::Bool(false), "{}", "true", Value::Bool(true)),
@@ -102,7 +103,7 @@ fn native_controls_dispatch_owned_typed_events_and_reset() {
             10,
             Value::String("2000-01-01".into()),
             DATE,
-            r#""2024-02-29""#,
+            "text 2024-02-29",
             Value::String("2024-02-29".into()),
         ),
     ] {
@@ -255,7 +256,7 @@ fn descriptors_and_callback_metadata_are_strictly_validated() {
         (12, r#"{"minimum":100,"maximum":0,"label":""}"#),
         (13, r#"{"direction":"diagonal"}"#),
     ] {
-        assert!(widgets::parse(kind, config.into()).is_err());
+        assert!(widgets::parse_json(kind, config.into()).is_err());
     }
 }
 
@@ -389,7 +390,7 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
     assert!(Package::from_bytes(&bytes(&p, &configs))
         .unwrap_err()
         .contains("configuration storage limit"));
-    let chart = widgets::parse(11, CHART.into()).unwrap();
+    let chart = widgets::parse_json(11, CHART.into()).unwrap();
     let array = |numbers: Vec<f64>| {
         Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
             items: numbers
@@ -403,21 +404,21 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
     assert!(chart.value(11, &array(vec![1.0; 257])).is_err());
     assert!(chart.value(11, &array(vec![f64::NAN])).is_err());
     assert!(chart.value(11, &array(vec![f64::INFINITY])).is_err());
-    let input = widgets::parse(6, TEXT.into()).unwrap();
+    let input = widgets::parse_json(6, TEXT.into()).unwrap();
     assert!(input.value(6, &Value::String("é".repeat(12))).is_ok());
     assert!(input.value(6, &Value::String("é".repeat(13))).is_err());
 }
 
 #[test]
 fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
-    assert!(widgets::parse(16, r#"{"capacity":0}"#.into())
+    assert!(widgets::parse_json(16, r#"{"capacity":0}"#.into())
         .unwrap_err()
         .contains("capacity"));
-    assert!(widgets::parse(16, r#"{"capacity":65}"#.into())
+    assert!(widgets::parse_json(16, r#"{"capacity":65}"#.into())
         .unwrap_err()
         .contains("capacity"));
-    assert!(widgets::parse(16, r#"{"capacity":4,"extra":1}"#.into()).is_err());
-    let canvas = widgets::parse(16, r#"{"capacity":2}"#.into()).unwrap();
+    assert!(widgets::parse_json(16, r#"{"capacity":4,"extra":1}"#.into()).is_err());
+    let canvas = widgets::parse_json(16, r#"{"capacity":2}"#.into()).unwrap();
     let numbers = |numbers: Vec<f64>| {
         Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
             items: numbers

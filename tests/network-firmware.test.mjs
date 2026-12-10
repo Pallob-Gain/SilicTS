@@ -1,17 +1,15 @@
 // SilicTS ESP HTTP parser boundary tests. Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const json = join(root, '.cache/esp/esp-idf/components/json/cJSON');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
-const missingEspSource = !existsSync(join(json, 'cJSON.c')) && 'Pinned ESP-IDF cJSON source is not cached';
 
 test('ESP HTTP sockets enable TCP_NODELAY without changing ownership on option failure', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
@@ -286,7 +284,7 @@ int main(void) {
 });
 
 test('ESP HTTP wakeup retries preserve ownership, Wi-Fi policy validates, and framing stays bounded', {
-	skip: missingEspSource || (missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false),
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 30000,
 }, () => {
 	assert.ok(!missing, missing);
@@ -300,6 +298,7 @@ test('ESP HTTP wakeup retries preserve ownership, Wi-Fi policy validates, and fr
 		assert.ok(wakeup && powerSave, 'Native wakeup and station policy implementations must be available for injection');
 		writeFileSync(join(directory, 'harness.c'), String.raw`
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 #include "uvm_network_http.h"
 #include "uvm_network_request.h"
@@ -351,9 +350,8 @@ static void wakeup_policy(void) {
     assert(!pending_http_wakeup[0] && pending_http_wakeup[1]==&second_server_token); /* No duplicate loses the other listener's slot. */
     queue_failure=false;retry_http_wakeup();assert(!pending_http_wakeup[0] && !pending_http_wakeup[1]);
 }
-static void station_policy(const char *json,bool ap,int expected) {
-    cJSON *config=cJSON_Parse(json);assert(config);
-    assert(station_power_save(config,ap)==expected);cJSON_Delete(config);
+static void station_policy(const char *value,bool ap,int expected) {
+    assert(station_power_save(value,ap)==expected);
 }
 static unsigned interrupted, completed;
 static int request;
@@ -380,63 +378,68 @@ static void ownership(void) {
     uvm_http_interrupt(&owner,interrupt_request); /* Queued/unstarted disposal. */
     assert(uvm_http_dispose(&owner,complete_owned_request)); assert(completed==3);
 }
-static void framing(const char *json, unsigned length, int expected) {
-    cJSON *headers=cJSON_Parse(json); assert(headers);
-    assert(uvm_http_validate_request(headers,length)==expected); cJSON_Delete(headers);
-}
+/* Header blocks: the path, then "name\0value\0" pairs. */
+#define framing(block,count,length,expected) assert(uvm_http_validate_request(block,count,length)==(expected))
 int main(void) {
     wakeup_policy();
-    station_policy("{}",false,WIFI_PS_MIN_MODEM);
-    station_policy("{}",true,WIFI_PS_MIN_MODEM);
-    station_policy("{\"powerSave\":\"minimum\"}",false,WIFI_PS_MIN_MODEM);
-    station_policy("{\"powerSave\":\"none\"}",false,WIFI_PS_NONE);
-    station_policy("{\"powerSave\":\"none\"}",true,-1);
-    station_policy("{\"powerSave\":\"maximum\"}",false,-1);
-    station_policy("{\"powerSave\":null}",false,-1);
-    station_policy("{\"powerSave\":false}",false,-1);
+    station_policy("",false,WIFI_PS_MIN_MODEM); /* Empty selects the default. */
+    station_policy("",true,WIFI_PS_MIN_MODEM);
+    station_policy("minimum",false,WIFI_PS_MIN_MODEM);
+    station_policy("none",false,WIFI_PS_NONE);
+    station_policy("none",true,-1);
+    station_policy("minimum",true,-1);
+    station_policy("maximum",false,-1);
+    station_policy(NULL,false,-1);
     ownership();
     const char input[]="Host: 192.168.4.1\0\0Content-Length: 4\0\0X-Example: \tvalue \t\0";
-    cJSON *headers=uvm_http_copy_headers(input,sizeof(input),3); assert(headers);
-    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(headers,"x-example")->valuestring,"value"));
-    assert(uvm_http_validate_request(headers,4)==0); cJSON_Delete(headers);
+    unsigned pairs=0;
+    char *headers=uvm_http_copy_headers("/form",input,sizeof(input),3,&pairs); assert(headers&&pairs==3);
+    assert(!strcmp(headers,"/form")&&!strcmp(uvm_http_header(headers,pairs,"x-example"),"value"));
+    assert(!uvm_http_header(headers,pairs,"X-Example")); /* Names are stored lowercase. */
+    assert(uvm_http_validate_request(headers,pairs,4)==0); free(headers);
     const char duplicate[]="Host: one\0hOsT: two\0";
-    assert(!uvm_http_copy_headers(duplicate,sizeof(duplicate),2));
+    assert(!uvm_http_copy_headers("/",duplicate,sizeof(duplicate),2,&pairs)&&!pairs);
     const char malformed[]="Host: one\0Bad Name: value\0";
-    assert(!uvm_http_copy_headers(malformed,sizeof(malformed),2));
+    assert(!uvm_http_copy_headers("/",malformed,sizeof(malformed),2,&pairs));
     const char injection[]="Host: one\0X-Test: two\r\nInjected: bad\0";
-    assert(!uvm_http_copy_headers(injection,sizeof(injection),2));
+    assert(!uvm_http_copy_headers("/",injection,sizeof(injection),2,&pairs));
     const char truncated[]={'H','o','s','t',':','x'};
-    assert(!uvm_http_copy_headers(truncated,sizeof(truncated),1));
-    assert(!uvm_http_copy_headers(input,4098,3));
-    assert(!uvm_http_copy_headers(input,sizeof(input),65));
-    assert(!uvm_http_copy_headers(input,sizeof(input),4));
-    framing("{\"host\":\"device\"}",0,0);
-    framing("{}",0,400);
-    framing("{\"host\":\"\"}",0,400);
-    framing("{\"host\":\"device\"}",1,400);
-    framing("{\"host\":\"device\",\"content-length\":\"16384\"}",16384,0);
-    framing("{\"host\":\"device\",\"content-length\":\"16385\"}",16385,413);
-    framing("{\"host\":\"device\",\"content-length\":\"1, 1\"}",1,400);
-    framing("{\"host\":\"device\",\"content-length\":\"+1\"}",1,400);
-    framing("{\"host\":\"device\",\"content-length\":\"4\"}",3,400);
-    framing("{\"host\":\"device\",\"content-length\":\"999999999999999999999\"}",0,413);
-    framing("{\"host\":\"device\",\"transfer-encoding\":\"chunked\"}",0,501);
-    framing("{\"host\":\"device\",\"transfer-encoding\":\"chunked\",\"content-length\":\"0\"}",0,400);
+    assert(!uvm_http_copy_headers("/",truncated,sizeof(truncated),1,&pairs));
+    assert(!uvm_http_copy_headers("/",input,4098,3,&pairs));
+    assert(!uvm_http_copy_headers("/",input,sizeof(input),65,&pairs));
+    assert(!uvm_http_copy_headers("/",input,sizeof(input),4,&pairs));
+    framing("/\0host\0device",1,0,0);
+    framing("/",0,0,400);
+    framing("/\0host\0",1,0,400);
+    framing("/\0host\0device",1,1,400);
+    framing("/\0host\0device\0content-length\0" "16384",2,16384,0);
+    framing("/\0host\0device\0content-length\0" "16385",2,16385,413);
+    framing("/\0host\0device\0content-length\0" "1, 1",2,1,400);
+    framing("/\0host\0device\0content-length\0+1",2,1,400);
+    framing("/\0host\0device\0content-length\0" "4",2,3,400);
+    framing("/\0host\0device\0content-length\0" "999999999999999999999",2,0,413);
+    framing("/\0host\0device\0transfer-encoding\0chunked",2,0,501);
+    framing("/\0host\0device\0transfer-encoding\0chunked\0content-length\0" "0",3,0,400);
     char output[256];
-    headers=cJSON_Parse("{\"content-type\":\"text/html\"}");
-    assert(uvm_http_empty_response("200 OK",headers,output,sizeof(output))>0);
+    char response[]="200 OK\0content-type: text/html\r\n";
+    assert(uvm_http_split_response_headers(response+7)==1);
+    assert(uvm_http_empty_response(response,1,output,sizeof(output))>0);
     assert(!strcmp(output,"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n"));
     assert(!strstr(output,"Content-Length") && !strstr(output,"Transfer-Encoding"));
-    assert(uvm_http_empty_response("204 No Content",headers,output,8)==-1);
-    cJSON_Delete(headers);
+    assert(uvm_http_empty_response(response,1,output,8)==-1);
+    char reserved[]="Content-Length: 4\r\n",split[]="x: a\rb\r\n",bare[]="x:a\r\n",unterminated[]="x: a";
+    assert(uvm_http_split_response_headers(reserved)==-1&&uvm_http_split_response_headers(split)==-1);
+    assert(uvm_http_split_response_headers(bare)==-1&&uvm_http_split_response_headers(unterminated)==-1);
+    char many[33*8+1];for(int n=0;n<33;n++)memcpy(many+n*8,"x-a: b\r\n",8);many[33*8]=0;
+    assert(uvm_http_split_response_headers(many)==-1);
     return 0;
 }
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'headers.exe' : 'headers');
-		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', json,
+		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror',
 			'-I', join(root, 'platforms/esp32s3/main'), join(root, 'platforms/esp32s3/main/uvm_network_http.c'),
 			join(root, 'platforms/esp32s3/main/uvm_network_request.c'),
-			join(json, 'cJSON.c'), join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+			join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined);
 		assert.equal(build.status, 0, build.stdout + build.stderr);
 		const result = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });

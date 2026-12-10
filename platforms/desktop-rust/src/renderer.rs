@@ -2,11 +2,48 @@
 // GTK owns the window and blits pixels; application widgets are drawn exclusively by LVGL.
 use crate::viewport::{Zoom, valid_device_scale};
 use gtk::cairo;
-use serde_json::Value;
+use uvm_lvgl::host_view::{AssetDescriptor, WidgetDescriptor, WidgetState, WidgetValue as RenderValue};
 pub use uvm_lvgl::{DEFAULT_CACHE_BYTES, InputEvent, MAX_CACHE_BYTES, Point, Rect};
+use uvm_runtime::host_view::{WidgetValue, WidgetView};
+use uvm_runtime::protocol::Snapshot;
+
+type CanvasBatch = (usize, u64, Vec<uvm_lvgl::canvas::Command>);
+
+/// The renderer state of one runtime widget view; firmware maps
+/// `Runtime::host_widgets` with the same function.
+fn widget_state<'a>(widget: WidgetView<'a>, canvas: &'a [CanvasBatch]) -> WidgetState<'a> {
+    WidgetState {
+        id: widget.id,
+        text: widget.text,
+        style: widget.style,
+        style_revision: widget.style_revision,
+        visible: widget.visible,
+        enabled: widget.enabled,
+        clickable: widget.clickable,
+        value: match widget.value {
+            WidgetValue::None => RenderValue::None,
+            WidgetValue::Bool(value) => RenderValue::Bool(value),
+            WidgetValue::Number(value) => RenderValue::Number(value),
+            WidgetValue::Text(value) => RenderValue::Text(value),
+            WidgetValue::Chart(value) => RenderValue::Chart(value),
+            WidgetValue::Canvas(_) => {
+                let (_, first_sequence, commands) = canvas
+                    .iter()
+                    .find(|(id, _, _)| *id == widget.id)
+                    .expect("collected Canvas batch");
+                RenderValue::Canvas(uvm_lvgl::canvas::View {
+                    first_sequence: *first_sequence,
+                    commands,
+                })
+            }
+        },
+    }
+}
 
 pub struct Renderer {
     scene: uvm_lvgl::Renderer,
+    /// Runtime scene generation and widget count currently mounted.
+    mounted: Option<(u64, usize)>,
     surface: Option<cairo::ImageSurface>,
     pub zoom: Zoom,
     device_scale: f64,
@@ -16,15 +53,46 @@ pub struct Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    /// Mount typed widgets with compiled UVM37 style records
+    /// (docs/spec/package-v37.md): id 1 width, 2 height, 10 backgroundColor.
+    fn mount(renderer: &mut Renderer, widgets: &[(&'static str, Option<usize>, &[u8], bool)]) {
+        renderer
+            .mount_widgets(widgets.iter().enumerate().map(|(id, (kind, parent, style, clickable))| {
+                WidgetDescriptor {
+                    state: WidgetState {
+                        id,
+                        text: "",
+                        style,
+                        style_revision: 0,
+                        visible: None,
+                        enabled: true,
+                        clickable: *clickable,
+                        value: RenderValue::None,
+                    },
+                    parent: *parent,
+                    kind,
+                    config: None,
+                    variant: None,
+                    font_family: None,
+                    asset: None,
+                    fit: None,
+                }
+            }))
+            .unwrap();
+    }
+    const WHITE: &[u8] = &[1, 10, 0xff, 0xff, 0xff, 0xff];
 
     #[test]
     fn cairo_preserves_device_pixels_and_one_pixel_features_on_hidpi() {
-        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
-        renderer.sync(&json!({"widgets":[
-            {"id":0,"parent":null,"kind":"View","text":"","style":"{\"backgroundColor\":\"#ffffff\"}"},
-            {"id":1,"parent":0,"kind":"View","text":"","style":"{\"width\":1,\"height\":30,\"backgroundColor\":\"#ff0000\"}"}
-        ]})).unwrap();
+        let mut renderer = Renderer::new(Vec::new()).unwrap();
+        mount(
+            &mut renderer,
+            &[
+                ("View", None, WHITE, false),
+                ("View", Some(0), &[3, 1, 1, 0, 2, 30, 0, 10, 0xff, 0, 0, 0xff], false),
+            ],
+        );
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             renderer.set_device_scale(dpi);
             for (zoom, factor) in [(Zoom::Native, 1), (Zoom::Double, 2), (Zoom::Quadruple, 4)] {
@@ -68,11 +136,11 @@ mod tests {
 
     #[test]
     fn brightness_dims_only_application_viewport_and_keeps_input() {
-        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
-        renderer.sync(&json!({"widgets":[
-            {"id":0,"parent":null,"kind":"View","text":"","style":"{\"backgroundColor\":\"#ffffff\"}"},
-            {"id":1,"parent":0,"kind":"Button","text":"","style":"{\"width\":8,\"height\":8}","clickable":true}
-        ]})).unwrap();
+        let mut renderer = Renderer::new(Vec::new()).unwrap();
+        mount(
+            &mut renderer,
+            &[("View", None, WHITE, false), ("Button", Some(0), &[2, 1, 8, 0, 2, 8, 0], true)],
+        );
         let mut samples = Vec::new();
         for brightness in [100.0, 50.0, 0.0] {
             let mut target = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 20).unwrap();
@@ -122,12 +190,13 @@ impl std::ops::DerefMut for Renderer {
     }
 }
 impl Renderer {
-    pub fn new(assets: &Value) -> Result<Self, String> {
+    pub fn new(assets: Vec<AssetDescriptor>) -> Result<Self, String> {
         Self::with_cache_budget(assets, DEFAULT_CACHE_BYTES)
     }
-    pub fn with_cache_budget(assets: &Value, bytes: usize) -> Result<Self, String> {
+    pub fn with_cache_budget(assets: Vec<AssetDescriptor>, bytes: usize) -> Result<Self, String> {
         Ok(Self {
-            scene: uvm_lvgl::Renderer::with_cache_budget(assets, bytes)?,
+            scene: uvm_lvgl::Renderer::with_asset_descriptors(assets, bytes)?,
+            mounted: None,
             surface: None,
             zoom: Zoom::Native,
             device_scale: 1.0,
@@ -145,7 +214,54 @@ impl Renderer {
     }
     pub fn clear(&mut self) {
         self.scene.clear();
+        self.mounted = None;
         self.surface = None;
+    }
+    /// Mount a new runtime scene or apply typed updates to the mounted one,
+    /// exactly as firmware does: compiled style/configuration records are
+    /// decoded at mount and again only for styles whose revision changed.
+    pub fn sync(&mut self, snapshot: &Snapshot, scene: u64) -> Result<(), String> {
+        let canvas: Vec<CanvasBatch> = snapshot
+            .widget_views()
+            .filter_map(|widget| match widget.value {
+                WidgetValue::Canvas(view) => Some((
+                    widget.id,
+                    view.first_sequence,
+                    view.commands
+                        .iter()
+                        .map(|command| uvm_lvgl::canvas::Command {
+                            opcode: command.opcode,
+                            flags: command.flags,
+                            args: command.args,
+                            color: command.color,
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let key = (scene, snapshot.widgets.len());
+        if self.mounted != Some(key) {
+            self.mounted = None;
+            self.scene.mount_widgets(snapshot.widget_views().map(|widget| WidgetDescriptor {
+                state: widget_state(widget, &canvas),
+                parent: widget.parent,
+                kind: widget.kind,
+                config: widget.config,
+                variant: widget.variant,
+                font_family: widget.font_family,
+                asset: widget.asset,
+                fit: widget.fit,
+            }))?;
+            self.mounted = Some(key);
+        } else {
+            self.scene.sync_widget_values(
+                snapshot
+                    .widget_views()
+                    .map(|widget| widget_state(widget, &canvas)),
+            )?;
+        }
+        Ok(())
     }
     /// Apply incremental Canvas commands even when GTK has no paint callback
     /// (for example a minimized window). No framebuffer flush or application

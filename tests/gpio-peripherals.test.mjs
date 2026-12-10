@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -32,11 +33,11 @@ function compile(text = source) {
 	writeFileSync(file, binary); return file;
 }
 function execute(file, commands = [], executable = runtime, native = false) {
-	const result = spawnSync(executable, native ? [] : [file], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 15000,
-		input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(executable, native ? [] : [file], { cwd: root, windowsHide: true, encoding: 'latin1', timeout: 15000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.doesNotMatch(result.stderr, /panicked at|stack backtrace/);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeOutput(result.stdout) };
 }
 const peripheral = (snapshot, kind) => snapshot.peripherals.find(p => p.kind === kind);
 const commands = ['adc 1 2048', 'pcnt 15 5', 'wire 16 15', 'gpio 6 0', 'gpio 6 0', 'gpio 6 1', 'unwire 16', 'gpio 6 0', 'reset', 'dispose'];

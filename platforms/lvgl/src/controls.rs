@@ -1,6 +1,6 @@
-// SilicTS bounded snapshot-to-LVGL control data. Project license not yet selected.
-use super::{Node, color, native};
-use serde_json::Value;
+// SilicTS bounded typed-control to LVGL data. Project license not yet selected.
+use super::records::{ControlConfig, ControlValue};
+use super::{Node, native};
 use std::ffi::CString;
 
 pub(super) fn container(kind: &str) -> bool {
@@ -23,139 +23,63 @@ pub(super) fn kind(kind: &str) -> Option<u32> {
         _ => return None,
     })
 }
-fn integer(value: &Value, fallback: i32) -> i32 {
-    value.as_f64().unwrap_or(fallback as f64).round() as i32
-}
-fn text(value: &Value) -> &str {
-    value.as_str().unwrap_or("")
+
+fn valid_date(text: &str, low: f64, high: f64) -> bool {
+    let date = text
+        .split('-')
+        .filter_map(|s| s.parse::<i32>().ok())
+        .collect::<Vec<_>>();
+    text.len() == 10
+        && date.len() == 3
+        && (low..=high).contains(&(date[0] as f64))
+        && (1..=12).contains(&date[1])
+        && (1..=31).contains(&date[2])
 }
 
-pub(super) fn validate(kind: &str, config: &Value, value: &Value) -> Result<(), String> {
-    if !config.is_object() {
-        return Err("Native widget config must be an object".into());
-    }
-    for key in ["placeholder", "label", "title"] {
-        if let Some(v) = config.get(key) {
-            if v.as_str()
-                .is_none_or(|s| s.len() > 4096 || s.contains('\0'))
-            {
-                return Err(format!("Invalid native widget {key}"));
-            }
+/// Validate a retained value against its already-validated configuration.
+/// Canvas 2D context commands travel separately as typed batches.
+pub(super) fn validate(kind: &str, config: &ControlConfig, value: &ControlValue) -> Result<(), String> {
+    let valid = match (kind, value) {
+        ("TextInput", ControlValue::Text(s)) => {
+            s.len() <= 4096 && !s.contains('\0') && s.chars().count() <= config.max_length as usize
         }
-    }
-    let valid = match kind {
-        "TextInput" => {
-            let max = config["maxLength"].as_u64().unwrap_or(256);
-            (1..=1024).contains(&max)
-                && value.as_str().is_some_and(|s| {
-                    s.len() <= 4096 && !s.contains('\0') && s.chars().count() <= max as usize
+        ("Switch" | "Checkbox", ControlValue::Bool(_)) => true,
+        ("Dropdown", value) => value.index().is_some_and(|v| v < config.option_count),
+        ("Calendar", ControlValue::Text(s)) => valid_date(s, config.minimum, config.maximum),
+        ("Chart", ControlValue::Rows(rows)) => {
+            rows.len() == config.colors.len()
+                && rows.iter().all(|points| {
+                    (1..=256).contains(&points.len()) && points.iter().all(|p| p.is_finite())
                 })
         }
-        "Switch" | "Checkbox" => value.is_boolean(),
-        "Dropdown" => config["options"].as_array().is_some_and(|list| {
-            (1..=32).contains(&list.len())
-                && list.iter().all(|s| {
-                    s.as_str()
-                        .is_some_and(|s| s.len() <= 1024 && !s.contains(['\0', '\n']))
+        ("Gauge", ControlValue::Number(n)) => {
+            n.is_finite() && *n >= config.minimum && *n <= config.maximum
+        }
+        ("Canvas", ControlValue::Null) => true,
+        ("Canvas", ControlValue::Rows(rows)) if !config.context => {
+            rows.len() <= config.capacity as usize
+                && rows.iter().all(|command| {
+                    command.len() == 8
+                        && command.iter().all(|n| n.is_finite())
+                        && command[0].fract() == 0.0
+                        && (0.0..=3.0).contains(&command[0])
+                        && command[1..6].iter().all(|n| n.abs() <= 4096.0)
+                        && command[6].fract() == 0.0
+                        && (0.0..=16777215.0).contains(&command[6])
+                        && command[7].fract() == 0.0
+                        && (0.0..=256.0).contains(&command[7])
                 })
-                && value.as_u64().is_some_and(|v| (v as usize) < list.len())
-        }),
-        "Calendar" => {
-            let low = integer(&config["minYear"], 1900);
-            let high = integer(&config["maxYear"], 2100);
-            let date = text(value)
-                .split('-')
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect::<Vec<_>>();
-            (1900..=2100).contains(&low)
-                && (low..=2100).contains(&high)
-                && text(value).len() == 10
-                && date.len() == 3
-                && (low..=high).contains(&date[0])
-                && (1..=12).contains(&date[1])
-                && (1..=31).contains(&date[2])
         }
-        "Chart" => config["series"].as_array().is_some_and(|series| {
-            (1..=8).contains(&series.len())
-                && series.iter().all(|s| color(text(&s["color"])).is_ok())
-                && value.as_array().is_some_and(|rows| {
-                    rows.len() == series.len()
-                        && rows.iter().all(|row| {
-                            row.as_array().is_some_and(|points| {
-                                (1..=256).contains(&points.len())
-                                    && points
-                                        .iter()
-                                        .all(|p| p.as_f64().is_some_and(f64::is_finite))
-                            })
-                        })
-                })
-        }),
-        "Gauge" => value.as_f64().is_some_and(|n| {
-            n.is_finite()
-                && n >= config["minimum"].as_f64().unwrap_or(0.0)
-                && n <= config["maximum"].as_f64().unwrap_or(100.0)
-        }),
-        "Canvas" if config["mode"] == "2d" => {
-            let valid = config["capacity"]
-                .as_u64()
-                .is_some_and(|n| (1..=1024).contains(&n))
-                && config["width"]
-                    .as_u64()
-                    .is_some_and(|n| (1..=1024).contains(&n))
-                && config["height"]
-                    .as_u64()
-                    .is_some_and(|n| (1..=1024).contains(&n));
-            valid && (value.is_null() || super::canvas::Batch::parse(value).is_ok())
-        }
-        "Canvas" => {
-            let capacity = config["capacity"].as_u64().unwrap_or(32);
-            (1..=64).contains(&capacity)
-                && (value.is_null()
-                    || value.as_array().is_some_and(|rows| {
-                        rows.len() <= capacity as usize
-                            && rows.iter().all(|row| {
-                                row.as_array().is_some_and(|command| {
-                                    command.len() == 8
-                                        && command
-                                            .iter()
-                                            .all(|n| n.as_f64().is_some_and(f64::is_finite))
-                                        && command[0].as_f64().is_some_and(|n| {
-                                            n.fract() == 0.0 && (0.0..=3.0).contains(&n)
-                                        })
-                                        && command[1..6]
-                                            .iter()
-                                            .all(|n| n.as_f64().is_some_and(|n| n.abs() <= 4096.0))
-                                        && command[6].as_f64().is_some_and(|n| {
-                                            n.fract() == 0.0 && (0.0..=16777215.0).contains(&n)
-                                        })
-                                        && command[7].as_f64().is_some_and(|n| {
-                                            n.fract() == 0.0 && (0.0..=256.0).contains(&n)
-                                        })
-                                })
-                            })
-                    }))
-        }
-        "Video" => { let w=config["width"].as_u64().unwrap_or(0);let h=config["height"].as_u64().unwrap_or(0); w>0&&w<=640&&h>0&&h<=480&&w*h<=153600&&value.is_null() },
-        "TabView" => value.as_u64().is_some_and(|v| v < 4096),
-        "ScrollView" | "Tab" => true,
+        ("Video", ControlValue::Null) => true,
+        ("TabView", value) => value.index().is_some_and(|v| v < 4096),
+        ("ScrollView" | "Tab", _) => true,
         _ => false,
     };
-    if !valid {
-        return Err(format!("Invalid {kind} configuration or value"));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("Invalid {kind} configuration or value"))
     }
-    if matches!(kind, "Chart" | "Gauge") {
-        let low = config["minimum"].as_f64().unwrap_or(0.0);
-        let high = config["maximum"].as_f64().unwrap_or(100.0);
-        if !low.is_finite()
-            || !high.is_finite()
-            || low >= high
-            || low.abs() > 1_000_000_000.0
-            || high.abs() > 1_000_000_000.0
-        {
-            return Err("Invalid native widget range".into());
-        }
-    }
-    Ok(())
 }
 
 pub(super) struct Data {
@@ -170,22 +94,17 @@ pub(super) struct Data {
 impl Data {
     pub fn new(node: &Node, native_input: bool, enabled: bool) -> Self {
         let config = &node.config;
+        let value = &node.control_value;
+        let gauge = node.kind == "Gauge";
         let mut result = Self {
-            value: native::string(&if node.kind == "Gauge" {
-                node.control_value.to_string()
+            value: native::string(&if gauge {
+                value.number().map_or_else(String::new, |n| n.to_string())
             } else {
-                text(&node.control_value).to_owned()
+                value.text().to_owned()
             }),
-            placeholder: native::string(text(&config["placeholder"])),
-            options: native::string(
-                &config["options"]
-                    .as_array()
-                    .map(|v| v.iter().map(text).collect::<Vec<_>>().join("\n"))
-                    .unwrap_or_default(),
-            ),
-            label: native::string(text(
-                &config[if node.kind == "Tab" { "title" } else { "label" }],
-            )),
+            placeholder: native::string(&config.placeholder),
+            options: native::string(&config.options),
+            label: native::string(&config.label),
             points: Vec::new(),
             colors: Vec::new(),
             raw: native::Control {
@@ -196,44 +115,25 @@ impl Data {
                 placeholder: std::ptr::null(),
                 options: std::ptr::null(),
                 label: std::ptr::null(),
-                max_length: integer(&config["maxLength"], 256),
-                password: i32::from(config["password"].as_bool().unwrap_or(false)),
-                keyboard: i32::from(config["keyboard"].as_bool().unwrap_or(true)),
-                minimum: integer(
-                    &config[if node.kind == "Calendar" {
-                        "minYear"
-                    } else {
-                        "minimum"
-                    }],
-                    if node.kind == "Calendar" { 1900 } else { 0 },
-                ),
-                maximum: integer(
-                    &config[if node.kind == "Calendar" {
-                        "maxYear"
-                    } else {
-                        "maximum"
-                    }],
-                    if node.kind == "Calendar" { 2100 } else { 100 },
-                ),
-                selected: if node.control_value.is_boolean() {
-                    i32::from(node.control_value.as_bool().unwrap())
-                } else {
-                    integer(&node.control_value, 0)
-                },
-                variant: i32::from(config["variant"] == "bar"),
-                direction: match text(&config["direction"]) {
-                    "horizontal" => 1,
-                    "both" => 2,
+                max_length: config.max_length as i32,
+                password: i32::from(config.password),
+                keyboard: i32::from(config.keyboard),
+                minimum: config.minimum.round() as i32,
+                maximum: config.maximum.round() as i32,
+                selected: match value {
+                    ControlValue::Bool(v) => i32::from(*v),
+                    ControlValue::Number(n) => n.round() as i32,
                     _ => 0,
                 },
+                variant: i32::from(config.bar),
+                direction: config.direction as i32,
                 series_count: 0,
                 point_count: 0,
                 points: std::ptr::null(),
                 series_colors: std::ptr::null(),
             },
         };
-        let minimum = config["minimum"].as_f64().unwrap_or(0.0);
-        let maximum = config["maximum"].as_f64().unwrap_or(100.0);
+        let (minimum, maximum) = (config.minimum, config.maximum);
         let normalized = |n: f64| {
             (((n - minimum) / (maximum - minimum)) * 10000.0)
                 .clamp(-1_000_000.0, 1_000_000.0)
@@ -242,44 +142,30 @@ impl Data {
         if matches!(node.kind.as_str(), "Chart" | "Gauge") {
             result.raw.minimum = 0;
             result.raw.maximum = 10000;
-            if node.kind == "Gauge" {
-                result.raw.selected = normalized(node.control_value.as_f64().unwrap());
+            if gauge {
+                result.raw.selected = normalized(value.number().unwrap_or(minimum));
             }
         }
-        if node.kind == "Chart" {
-            let rows = node.control_value.as_array().unwrap();
-            let count = rows
-                .iter()
-                .map(|r| r.as_array().unwrap().len())
-                .max()
-                .unwrap_or(1);
+        if let ("Chart", ControlValue::Rows(rows)) = (node.kind.as_str(), value) {
+            let count = rows.iter().map(Vec::len).max().unwrap_or(1);
             for row in rows {
-                let row = row.as_array().unwrap();
-                result.points.extend((0..count).map(|i| {
-                    row.get(i)
-                        .map_or(i32::MAX, |n| normalized(n.as_f64().unwrap()))
-                }));
+                result
+                    .points
+                    .extend((0..count).map(|i| row.get(i).map_or(i32::MAX, |n| normalized(*n))));
             }
-            result.colors = config["series"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| color(text(&s["color"])).unwrap().argb())
-                .collect();
+            result.colors = config.colors.iter().map(|c| c.argb()).collect();
             result.raw.series_count = rows.len() as u32;
             result.raw.point_count = count as u32;
         }
-        if node.kind == "Canvas" && config["mode"] == "2d" {
+        if node.kind == "Canvas" && config.context {
             result.raw.variant = 2;
-            result.raw.minimum = integer(&config["width"], 160);
-            result.raw.maximum = integer(&config["height"], 160);
-        }
-        if node.kind == "Canvas" && config["mode"] != "2d" {
+            result.raw.minimum = config.width as i32;
+            result.raw.maximum = config.height as i32;
+        } else if node.kind == "Canvas" {
             // Raw bounded drawing commands: rows of 8 integers, not normalized.
-            if let Some(rows) = node.control_value.as_array() {
+            if let ControlValue::Rows(rows) = value {
                 for row in rows {
-                    let row = row.as_array().unwrap();
-                    result.points.extend(row.iter().map(|n| integer(n, 0)));
+                    result.points.extend(row.iter().map(|n| n.round() as i32));
                 }
                 result.raw.series_count = rows.len() as u32;
                 result.raw.point_count = 8;

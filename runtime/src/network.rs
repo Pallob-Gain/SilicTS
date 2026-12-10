@@ -20,95 +20,71 @@ pub const MAX_HEADERS: usize = 4096;
 pub const MAX_BODY: usize = 16384;
 
 macro_rules! binding {
-    ($name:literal, [$($parameter:expr),*], $result:expr) => {
-        Binding { name: $name, version: 1, parameters: &[$($parameter),*], result: $result }
+    ($name:literal, $version:literal, [$($parameter:expr),*], $result:expr) => {
+        Binding { name: $name, version: $version, parameters: &[$($parameter),*], result: $result }
     };
 }
+/// One version per operation. Metadata results are typed native data (v2);
+/// Wi-Fi, TLS and HTTP response setup take typed arguments, never JSON. The
+/// earlier JSON forms are intentionally not accepted.
 pub static BINDINGS: &[Binding] = &[
-    binding!("silicts.wifi.start", [Text], Text),
-    Binding {
-        name: "silicts.wifi.start",
-        version: 2,
-        parameters: &[Text],
-        result: Data,
-    },
-    binding!("silicts.wifi.stop", [], Void),
-    binding!("silicts.wifi.wait", [Number], Text),
-    Binding {
-        name: "silicts.wifi.wait",
-        version: 2,
-        parameters: &[Number],
-        result: Data,
-    },
-    binding!("silicts.net.info", [], Text),
-    Binding {
-        name: "silicts.net.info",
-        version: 2,
-        parameters: &[],
-        result: Data,
-    },
-    binding!("silicts.net.lookup", [Text, Number], Text),
-    binding!("silicts.tcp.listen", [Text, Number], Handle),
-    binding!("silicts.tcp.accept", [Handle, Number], Handle),
-    binding!("silicts.tcp.connect", [Text, Number, Number], Handle),
-    binding!("silicts.tcp.read", [Handle, Number, Number], Buffer),
-    binding!("silicts.tcp.write", [Handle, Buffer, Number], Number),
-    binding!("silicts.tcp.close", [Handle], Void),
-    binding!("silicts.tcp.info", [Handle], Text),
-    Binding {
-        name: "silicts.tcp.info",
-        version: 2,
-        parameters: &[Handle],
-        result: Data,
-    },
-    binding!("silicts.http.listen", [Text, Number], Handle),
-    binding!("silicts.http.next", [Handle, Number], Handle),
-    binding!("silicts.http.info", [Handle], Text),
-    Binding {
-        name: "silicts.http.info",
-        version: 2,
-        parameters: &[Handle],
-        result: Data,
-    },
-    binding!("silicts.http.body", [Handle, Number, Number], Buffer),
-    binding!("silicts.http.respondStart", [Handle, Number, Text], Void),
-    binding!("silicts.http.write", [Handle, Buffer, Number], Number),
-    binding!("silicts.http.finish", [Handle], Void),
-    binding!("silicts.http.close", [Handle], Void),
-    binding!("silicts.udp.bind", [Text, Number], Handle),
-    binding!("silicts.udp.receive", [Handle, Number, Number], Buffer),
+    // mode, ssid, password, channel, maxClients, timeoutMs, powerSave ("" = default)
+    binding!(
+        "silicts.wifi.start",
+        3,
+        [Text, Text, Text, Number, Number, Number, Text],
+        Data
+    ),
+    binding!("silicts.wifi.stop", 1, [], Void),
+    binding!("silicts.wifi.wait", 2, [Number], Data),
+    binding!("silicts.net.info", 2, [], Data),
+    binding!("silicts.net.lookup", 1, [Text, Number], Text),
+    binding!("silicts.tcp.listen", 1, [Text, Number], Handle),
+    binding!("silicts.tcp.accept", 1, [Handle, Number], Handle),
+    binding!("silicts.tcp.connect", 1, [Text, Number, Number], Handle),
+    binding!("silicts.tcp.read", 1, [Handle, Number, Number], Buffer),
+    binding!("silicts.tcp.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.tcp.close", 1, [Handle], Void),
+    binding!("silicts.tcp.info", 2, [Handle], Data),
+    binding!("silicts.http.listen", 1, [Text, Number], Handle),
+    binding!("silicts.http.next", 1, [Handle, Number], Handle),
+    binding!("silicts.http.info", 2, [Handle], Data),
+    binding!("silicts.http.body", 1, [Handle, Number, Number], Buffer),
+    // Headers are CRLF-terminated "name: value" lines.
+    binding!("silicts.http.respondStart", 2, [Handle, Number, Text], Void),
+    binding!("silicts.http.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.http.finish", 1, [Handle], Void),
+    binding!("silicts.http.close", 1, [Handle], Void),
+    binding!("silicts.udp.bind", 1, [Text, Number], Handle),
+    binding!("silicts.udp.receive", 1, [Handle, Number, Number], Buffer),
     binding!(
         "silicts.udp.send",
+        1,
         [Handle, Text, Number, Buffer, Number],
         Number
     ),
-    binding!("silicts.udp.info", [Handle], Text),
-    Binding {
-        name: "silicts.udp.info",
-        version: 2,
-        parameters: &[Handle],
-        result: Data,
-    },
-    binding!("silicts.udp.close", [Handle], Void),
-    binding!("silicts.tls.setTime", [Number], Void),
-    binding!("silicts.tls.listen", [Text, Number, Text], Handle),
-    binding!("silicts.tls.connect", [Text, Number, Text, Number], Handle),
-    binding!("silicts.tls.accept", [Handle, Number], Handle),
-    binding!("silicts.tls.read", [Handle, Number, Number], Buffer),
-    binding!("silicts.tls.write", [Handle, Buffer, Number], Number),
-    binding!("silicts.tls.close", [Handle], Void),
-    binding!("silicts.tls.info", [Handle], Text),
-    Binding {
-        name: "silicts.tls.info",
-        version: 2,
-        parameters: &[Handle],
-        result: Data,
-    },
-    binding!("silicts.tls.httpListen", [Text, Number, Text], Handle),
-    binding!("silicts.ws.upgrade", [Handle, Text], Handle),
-    binding!("silicts.ws.read", [Handle, Number, Number], Buffer),
-    binding!("silicts.ws.write", [Handle, Buffer, Number], Number),
-    binding!("silicts.ws.close", [Handle], Void),
+    binding!("silicts.udp.info", 2, [Handle], Data),
+    binding!("silicts.udp.close", 1, [Handle], Void),
+    binding!("silicts.tls.setTime", 1, [Number], Void),
+    // host, port, certificate PEM, private key PEM
+    binding!("silicts.tls.listen", 2, [Text, Number, Text, Text], Handle),
+    // host, port, CA PEM, serverName ("" = host), timeoutMs
+    binding!(
+        "silicts.tls.connect",
+        2,
+        [Text, Number, Text, Text, Number],
+        Handle
+    ),
+    binding!("silicts.tls.accept", 1, [Handle, Number], Handle),
+    binding!("silicts.tls.read", 1, [Handle, Number, Number], Buffer),
+    binding!("silicts.tls.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.tls.close", 1, [Handle], Void),
+    binding!("silicts.tls.info", 2, [Handle], Data),
+    binding!("silicts.tls.httpListen", 2, [Text, Number, Text, Text], Handle),
+    binding!("silicts.ws.upgrade", 1, [Handle, Text], Handle),
+    binding!("silicts.ws.read", 1, [Handle, Number, Number], Buffer),
+    binding!("silicts.ws.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.ws.close", 1, [Handle], Void),
 ];
 
 #[cfg(not(target_os = "espidf"))]

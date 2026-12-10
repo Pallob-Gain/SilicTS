@@ -38,6 +38,7 @@ pub(super) fn slider_package() -> Package {
         parent,
         text: String::new(),
         style: "{}".into(),
+        style_revision: 0,
         visible: None,
         progress: None,
         enabled: true,

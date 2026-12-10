@@ -299,6 +299,16 @@ impl State {
     pub(super) fn pending(&self) -> bool {
         !self.pending.is_empty()
     }
+    /// True while delivered completions wait for the owner, including those
+    /// left over after one bounded host turn.
+    pub(super) fn has_completions(&self) -> bool {
+        !self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .completions
+            .is_empty()
+    }
     pub(super) fn storage_bytes(&self) -> usize {
         self.request_bytes + self.queue.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }

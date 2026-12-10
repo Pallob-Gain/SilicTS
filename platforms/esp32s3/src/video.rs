@@ -116,6 +116,11 @@ impl Video {
             self.ready = None;
         }
     }
+    /// True while a decoded frame's completion waits for room in the
+    /// runtime's queue: the owner polls again at once.
+    pub fn backlog(&self) -> bool {
+        self.ready.is_some()
+    }
     pub fn poll(&mut self) -> Result<(), String> {
         if let Some(outcome) = self.ready.take() {
             if let Some((_, _, sender)) = &self.pending {

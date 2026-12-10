@@ -53,7 +53,7 @@ Chart series must have equal point counts. The optional reactive `data` property
 nested array literals containing pure numeric expressions, for example
 `data={[[10, 20, sample.value]]}`. It must keep the configured series and point counts.
 Mutable array reads, spreads, holes, hardware effects, and indirect calls remain
-unsupported in bindings. Descriptor JSON is bounded to 8192 bytes per control and
+unsupported in bindings. Compiled descriptor records ([UVM37](spec/package-v37.md)) are bounded to 8192 bytes per control and
 128 KiB total, so the aggregate limits may be reached before the point-count limits.
 
 ## Native implementation and ownership
@@ -87,9 +87,12 @@ visible image working set, so scrolling can load images lazily without repeatedl
 reloading resident assets. The [renderer guide](../platforms/lvgl/README.md)
 documents the host interface and transfer-byte regression tests.
 
-The desktop protocol also accepts `input ID JSON`, with a Boolean, number, or quoted
-string matching the target control. It rejects invalid values and input targeting
-hidden or disabled controls. Existing `click` and slider `change` commands remain.
+Hosts deliver native control input to the runtime typed. Console testers use
+`input ID true|false`, `input ID NUMBER`, `input ID text REST` (the rest of the
+line, verbatim) or `input ID hex UTF8HEX` for text with surrounding spaces or
+control characters; see [host protocol v1](spec/host-protocol-v1.md). The runtime rejects values that do not
+match the control and input targeting hidden or disabled controls. Existing
+`click` and slider `change` commands remain.
 
 GUI is an optional firmware capability. Headless packages do not link the SilicTS
 LVGL renderer or its fonts. GUI-enabled firmware currently includes the shared set

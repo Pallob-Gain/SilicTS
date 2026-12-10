@@ -77,10 +77,14 @@ The default, `uart`, uses UART0 at 115200 baud, 8 data bits, no parity, one stop
 bit, TX GPIO43 and RX GPIO44. Connect a 3.3 V USB-to-UART adapter with TX/RX crossed
 and a common ground. These pins and UART0 are reserved while this console is selected.
 `--console usb` uses the ESP32-S3 hardware USB Serial/JTAG CDC interface on the
-native USB connector. Both modes provide logs and the existing `snapshot`,
-`reset`, `dispose`, `click ID`, `change ID VALUE`, `touch X Y`, and `reboot` commands. They install
-only the selected console driver; console input is nonblocking and bounded.
-Physical serial diagnostic commands are limited to 1023 UTF-8 bytes per line.
+native USB connector. Both modes carry logs and install only the selected
+console driver. Production firmware reads no console input: received bytes are
+discarded. Only builds made with `--test-mode`, `--profile` or `UVM_TOUCH_PROFILE=1`
+read console commands. Profiling builds accept `profile`, `profile reset`,
+`reset`, `dispose` and `reboot`; `--test-mode` adds `snapshot`, `click ID`,
+`change ID VALUE`, `input ID ...`, `touch X Y` and `serial PORT HEX` (see
+[test mode](../../docs/firmware-guide.md#test-mode)). In those builds console
+input is nonblocking and bounded, at most 1023 UTF-8 bytes per line.
 Native widget events bypass that console queue and use the widget payload limits;
 long text entered through the touch keyboard is not truncated to the console limit.
 
@@ -134,15 +138,18 @@ Reads seek directly to the requested flash offset and copy a bounded chunk;
 loading a page does not preload the complete resource directory into RAM.
 
 Execution has no default total-instruction cap. `scheduler.yield()` drains a
-bounded UART transmit batch, polls up to 256 selected-console bytes, then blocks the
-application task for at least one FreeRTOS tick. This gives lower-priority tasks
-time to run; it does not feed the application watchdog. Up to 16 complete console
+bounded UART transmit batch, then blocks the application task for at least one
+FreeRTOS tick. This gives lower-priority tasks time to run; it does not feed the
+application watchdog. In builds that read console commands (test and profiling
+builds), a yield also reads up to 256 console bytes, and up to 16 complete
 commands may wait while an application runs. Reset, dispose, and reboot take
 priority over queued commands and cancel execution at the next checked VM/AOT
 instruction after a yield. Their handlers run after execution unwinds, never
 reentrantly inside application code. Display updates and application callbacks
 remain committed at command boundaries. Applications that never yield cannot
-process console recovery commands until they return or the platform watchdog acts.
+process console recovery commands until they return or the platform watchdog
+acts. Production firmware has no console recovery commands; restart it with a
+board reset.
 
 ESP-IDF's automatic task-watchdog initialization and idle-task subscriptions
 remain enabled with the reference 10-second timeout. Importing the SDK watchdog

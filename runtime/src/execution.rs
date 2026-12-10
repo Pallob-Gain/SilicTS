@@ -838,6 +838,21 @@ impl Machine<'_> {
                     let other = *live_strings + register_strings + suspended_strings
                         + native.non_value_storage_bytes();
                     Some(native.values.snapshot(slots[0], other)?)
+                } else if import == native::Import::ResourceInfo {
+                    if count != 1 {
+                        return Err("native call argument count mismatch".into());
+                    }
+                    let Value::String(route) = slots[0] else {
+                        return Err("resource route must be a string".into());
+                    };
+                    let other = *live_strings + register_strings + suspended_strings
+                        + native.non_value_storage_bytes();
+                    // Firmware links typed native data only when a package imports it.
+                    #[cfg(any(not(target_os = "espidf"), feature = "native-data"))]
+                    let info = self.assets.resource_info(route).into_managed(&mut native.values, other)?;
+                    #[cfg(all(target_os = "espidf", not(feature = "native-data")))]
+                    let info: Value = Err::<Value, String>(format!("resource info for {route} requires native-data ({other} bytes in use)"))?;
+                    Some(info)
                 } else if import == native::Import::ResourceReadOwned {
                     let bytes = native::read_resource(&slots[..count], self.assets)?;
                     // Native reads own at most one bounded chunk while pending
@@ -1511,11 +1526,12 @@ mod accounting_tests {
                 parent: None,
                 text: String::new(),
                 style: "{}".into(),
+                style_revision: 0,
                 visible: None,
                 progress: None,
                 enabled: true,
                 control: Some(
-                    widgets::parse(
+                    widgets::parse_json(
                         16,
                         r#"{"mode":"2d","width":32,"height":32,"capacity":4}"#.into(),
                     )

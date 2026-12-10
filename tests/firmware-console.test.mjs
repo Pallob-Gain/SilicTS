@@ -7,6 +7,7 @@ import { parseFirmware } from '../tools/firmware.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from '../tools/firmware-boards.mjs';
 import { firmwareBoardSdkconfig, mergeFirmwareSdkconfig, validateFirmwareBuildConfig } from '../tools/firmware-config.mjs';
 import { validateFirmwareHardware } from '../tools/firmware-validation.mjs';
+import { firmwareConsoleFeatures } from '../tools/firmware-features.mjs';
 
 const targets = ['uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'];
 const modes = ['uart', 'usb', 'none'];
@@ -35,6 +36,76 @@ test('firmware parsing rejects missing, invalid and repeated console selections'
 		['--console=usb'], ['--target', 'desktop'], ['--target', 'missing-board'],
 		['--target', targets[0], '--target', targets[1]],
 	]) assert.throws(() => parseFirmware(['out/app.uvm', ...args]), /console|Repeated|firmware target/, args.join(' '));
+});
+
+test('firmware --test-mode is opt-in, needs a console and cannot repeat', () => {
+	assert.equal(parseFirmware(['out/app.uvm']).testMode, false);
+	assert.equal(parseFirmware(['out/app.uvm', '--test-mode']).testMode, true);
+	assert.equal(parseFirmware(['out/app.uvm', '--test-mode', '--console', 'usb']).testMode, true);
+	assert.throws(() => parseFirmware(['out/app.uvm', '--test-mode', '--console', 'none']), /--test-mode needs a console/);
+	assert.throws(() => parseFirmware(['out/app.uvm', '--test-mode', '--test-mode']), /Repeated --test-mode/);
+});
+
+test('normal firmware delivers hardware input typed and keeps console injection in test mode', async () => {
+	const host = await readFile(new URL('../platforms/esp32s3/src/lib.rs', import.meta.url), 'utf8');
+	const manifest = await readFile(new URL('../platforms/esp32s3/Cargo.toml', import.meta.url), 'utf8');
+	assert.match(manifest, /^test-mode = \["console-input"\]\r?$/m);
+	assert.doesNotMatch(manifest, /serde_json/, 'the firmware host encodes no JSON');
+	// Touch, native controls and UART bytes never format text commands.
+	assert.doesNotMatch(host, /event\.command\(\)/);
+	assert.doesNotMatch(host, /format!\("serial /);
+	assert.match(host, /HostInput::Serial \{/);
+	assert.equal(host.match(/deliver\(&mut runtime, &device, &mut renderer, control_input\(event\)\)/g)?.length, 2);
+	// Lifecycle commands are typed calls. The text command parser, snapshots
+	// and touch injection compile only into test builds.
+	assert.match(host, /runtime\.host_reset\(\);/);
+	assert.match(host, /runtime\.host_dispose\(\);/);
+	assert.doesNotMatch(host, /command_without_snapshot\("(?:reset|dispose)"\)/);
+	assert.match(host, /#\[cfg\(feature = "test-mode"\)\]\r?\n\s*test_command\(runtime, device, renderer, line\);/);
+	const tester = host.match(/#\[cfg\(feature = "test-mode"\)\]\r?\nfn test_command\([\s\S]*?\r?\n\}\r?\n/)?.[0];
+	assert.ok(tester, 'the test-mode command handler is compiled only into test builds');
+	assert.match(tester, /if line == "snapshot"/);
+	assert.match(tester, /runtime\.command_without_snapshot\(line\)/);
+	assert.equal(host.split('command_without_snapshot(').length - 1, 1, 'only test_command uses the text parser');
+	assert.match(host, /#\[cfg\(all\(feature = "gui", feature = "test-mode"\)\)\]\r?\n\s*if let Some\(position\) = line\.strip_prefix\("touch "\)/);
+});
+
+test('production firmware reads no console input; only test and profiling builds read commands', async () => {
+	const host = await readFile(new URL('../platforms/esp32s3/src/lib.rs', import.meta.url), 'utf8');
+	const manifest = await readFile(new URL('../platforms/esp32s3/Cargo.toml', import.meta.url), 'utf8');
+	const driver = await readFile(new URL('../platforms/esp32s3/main/uvm_console.c', import.meta.url), 'utf8');
+	const platform = await readFile(new URL('../platforms/esp32s3/main/uvm_platform.c', import.meta.url), 'utf8');
+	const builder = await readFile(new URL('../tools/firmware.mjs', import.meta.url), 'utf8');
+	// Only test and profiling features select console input; nothing is on by default.
+	assert.match(manifest, /^default = \[\]\r?$/m);
+	assert.match(manifest, /^console-input = \[\]\r?$/m);
+	const selecting = manifest.split(/\r?\n/).filter(line => line.includes('"console-input"')).map(line => line.split(' =')[0]);
+	assert.deepEqual(selecting.sort(), ['profiling', 'test-mode', 'touch-profiling']);
+	// The reader, command handler, banner and console reboot are gated.
+	for (const item of [/fn uvm_console_read\(/, /fn uvm_reboot\(\);/, /struct Console \{/, /impl Console \{/, /fn command\(/, /pub extern "C" fn uvm_console_commands\(/]) {
+		const at = host.search(item);
+		assert.ok(at > 0, String(item));
+		assert.match(host.slice(0, at), /#\[cfg\(feature = "console-input"\)\](?:\r?\n[^\r\n]*){1,3}$/, `${item} is compiled only with console input`);
+	}
+	assert.equal(host.split('uvm_console_read(').length - 1, 2, 'one declaration and one read');
+	assert.equal(host.split('uvm_reboot(').length - 1, 2, 'one declaration and one command');
+	// The C console registers no input hook and defines no reader without it.
+	const input = /#ifdef UVM_CONSOLE_INPUT\r?\n(?:(?!#endif)[\s\S])*?/;
+	assert.match(driver, new RegExp(input.source + 'usb_serial_jtag_set_select_notif_callback\\(console_input\\)'));
+	assert.match(driver, new RegExp(input.source + 'uart_set_select_notif_callback\\(port, console_input\\)'));
+	assert.match(driver, /#ifdef UVM_CONSOLE_INPUT\r?\nint32_t uvm_console_read\(/);
+	assert.match(platform, /#ifdef UVM_CONSOLE_INPUT\r?\n\s*if \(console\) printf\("SilicTS ESP32-S3 firmware: %s console ready \(%s\)\\n", console, uvm_console_commands\(\)\);/);
+	// The builder selects the Cargo features and the C define from one helper.
+	for (const [options, sources, features] of [
+		[{}, [], []],
+		[{ testMode: true }, [], ['test-mode']],
+		[{ profile: true }, [], ['profiling']],
+		[{}, ['uvm_touch_ft6336.c'], ['touch-profiling']],
+		[{ profile: true, testMode: true }, ['uvm_touch_ft6336.c'], ['profiling', 'test-mode', 'touch-profiling']],
+	]) assert.deepEqual(firmwareConsoleFeatures(options, sources), { features, consoleInput: features.length > 0 });
+	assert.match(builder, /firmwareConsoleFeatures\(options,\s*touchProfileSources\)/);
+	assert.match(builder, /if\s*\(\s*consoleInput\s*\)\s*component\.defines\.push\(\s*'UVM_CONSOLE_INPUT'\s*\)/);
+	assert.match(builder, /manifest\.consoleInput\s*=\s*consoleInput/);
 });
 
 test('board console defaults expose UART0 while generated headers retain board wiring', () => {
@@ -142,4 +213,16 @@ test('native pin and UART0 claims obey console selection on both boards', () => 
 		assert.throws(() => validateFirmwareHardware(description, claims), /conflicts/);
 		for (const mode of ['usb', 'none']) assert.doesNotThrow(() => validateFirmwareHardware(description, claims, mode));
 	}
+});
+
+test('application UART input wakes the owner and is read only after it arrives', async () => {
+	const platform = await readFile(new URL('../platforms/esp32s3/main/uvm_platform.c', import.meta.url), 'utf8');
+	// The driver's interrupt hook ignores write space, marks the port and wakes the owner.
+	assert.match(platform, /static void IRAM_ATTR uart_wake\(uart_port_t port, uart_select_notif_t notification, BaseType_t \*woken\) \{\r?\n\s*if \(notification == UART_SELECT_WRITE_NOTIF \|\| port < 0 \|\| port > 2\) return;\r?\n\s*uart_input\[port\] = true;\r?\n\s*uvm_owner_notify_from_isr\(woken\);\r?\n\}/);
+	assert.match(platform, /uart_input\[port\] = true;[^]*?uart_set_select_notif_callback\(\(uart_port_t\)port, uart_wake\);/);
+	// A read happens only after input; a full read may leave more, so it re-arms.
+	assert.match(platform, /if \(!uart_input\[port\]\) return 0;\r?\n\s*\/\*[^*]*\*\/\r?\n\s*uart_input\[port\] = false;\r?\n\s*int count = uart_read_bytes\(\(uart_port_t\)port, bytes, length, 0\);/);
+	assert.match(platform, /if \(count < 0 \|\| \(uint32_t\)count == length\) uart_input\[port\] = true;/);
+	// Closing a port forgets its pending input.
+	assert.match(platform, /uart_driver_delete\(\(uart_port_t\)port\);\r?\n\s*uart_input\[port\] = false;/);
 });

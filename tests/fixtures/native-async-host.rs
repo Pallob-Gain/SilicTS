@@ -1,6 +1,7 @@
 // SilicTS deterministic native provider for real LLVM/interpreter comparisons.
 // No project license selected. No sockets, physical devices, or worker-per-call.
 use std::cell::RefCell;
+use std::io::Write;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use uvm_runtime::{
@@ -63,17 +64,17 @@ pub fn embedded_main(factory: fn() -> Result<(Package, CompiledProgram), String>
     )
     .unwrap();
     assert!(runtime.has_pending_events());
-    println!("{}", runtime.snapshot_json().unwrap());
+    emit(&runtime);
     if args.iter().any(|arg| arg == "--reset") {
         let old = provider.borrow().pending[0].1.clone();
-        runtime.command("reset").unwrap();
+        runtime.command_frame("reset").unwrap();
         assert_eq!(
             old.complete(Outcome::Rejected("stale".into()))
                 .unwrap_err()
                 .kind,
             SendErrorKind::Closed
         );
-        println!("{}", runtime.snapshot_json().unwrap());
+        emit(&runtime);
     }
     let mut turns = 0;
     while runtime.has_pending_events() {
@@ -118,13 +119,20 @@ pub fn embedded_main(factory: fn() -> Result<(Package, CompiledProgram), String>
             }
         }
         if runtime.poll_events() {
-            println!("{}", runtime.snapshot_json().unwrap());
+            emit(&runtime);
         }
     }
     assert_eq!(
         runtime.is_faulted(),
         args.iter().any(|arg| arg == "--fault")
     );
-    runtime.command("dispose").unwrap();
+    runtime.command_frame("dispose").unwrap();
     assert!(provider.borrow().pending.is_empty());
+}
+
+/// Write one binary snapshot frame (docs/spec/host-protocol-v1.md).
+fn emit(runtime: &Runtime) {
+    let mut output = std::io::stdout().lock();
+    output.write_all(&runtime.snapshot_frame()).unwrap();
+    output.flush().unwrap();
 }

@@ -16,3 +16,13 @@ static bool uvm_ws_io_pending(int status) {
 #endif
     return false;
 }
+
+/* The socket readiness a pending WebSocket operation waits for. */
+static bool uvm_ws_io_wants_write(int status,bool writing) {
+#ifdef UVM_WITH_TLS
+    if(status==ESP_TLS_ERR_SSL_WANT_READ)return false;
+    if(status==ESP_TLS_ERR_SSL_WANT_WRITE)return true;
+#endif
+    (void)status;
+    return writing;
+}

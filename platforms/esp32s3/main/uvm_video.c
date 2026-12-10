@@ -3,6 +3,7 @@
  * while decoding may use the other. All LVGL calls remain on that owner task.
  * Project license not selected. */
 #include "uvm_video.h"
+#include "uvm_owner_events.h"
 #include "esp_jpeg_dec.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -77,6 +78,8 @@ static void worker_step(void){
   portENTER_CRITICAL(&mux);frame->busy=false;job.busy=false;job.done=true;job.slot=index;memcpy(job.error,error,sizeof(error));bool cancel=job.cancelled||stopping;discarded=NULL;
   if(cancel){discarded=job.data;memset(&job,0,sizeof(job));}
   portEXIT_CRITICAL(&mux);free(discarded);retire_free_frames();
+  /* The owner presents the frame and settles the decode now. */
+  if(!cancel)uvm_owner_notify();
 }
 static void loop(void *unused){(void)unused;for(;;){ulTaskNotifyTake(pdTRUE,portMAX_DELAY);worker_step();}}
 int uvm_video_prepare(void){if(worker)return 0;return xTaskCreate(loop,"silicts-jpeg",8192,NULL,3,&worker)==pdPASS?0:-1;}

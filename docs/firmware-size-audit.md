@@ -498,9 +498,10 @@ The remaining proposal areas below are follow-up work, not completed optimizatio
   Unicode, worker-transfer and native-boundary measurements. Existing records and
   arrays already share reference-counted storage; a blanket representation change
   is not included in this pass.
-- Deadline/notification-driven waits could reduce async latency, but must prevent
-  lost wakeups and preserve timer/microtask ordering, UART/touch service and real
-  RTOS blocking for the idle watchdog. Simply deleting sleep calls is unsafe.
+- Deadline/notification-driven owner waits are now implemented (see the
+  firmware guide's async section): they keep wakeups from being lost, preserve
+  timer/microtask ordering and UART/touch service, and still block for a tick
+  for the idle watchdog.
 - The toolchains use different compiler families/versions for Rust, LLVM AOT and
   ESP-IDF C. Cross-language LTO is not a single compatible switch. Rust-only ThinLTO
   remains a separate controlled size/speed/stack experiment.

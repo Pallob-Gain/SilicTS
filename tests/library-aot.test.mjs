@@ -8,17 +8,18 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
 function execute(executable, args = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1',
 		timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: 'reset\ndispose\nreset\nquit\n' });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr);
-	return result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	return decodeOutput(result.stdout);
 }
 
 async function executeAsync(executable, args = []) {
@@ -28,7 +29,7 @@ async function executeAsync(executable, args = []) {
 		const timeout = setTimeout(() => { child.kill(); reject(new Error(`Async AOT test timed out: ${stderr}`)); }, 20000);
 		child.once('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', data => { stderr += data; });
-		child.stdout.on('data', data => {
+		replyLines(child.stdout).on('data', data => {
 			buffer += data; let end;
 			while ((end = buffer.indexOf('\n')) >= 0) {
 				const line = buffer.slice(0, end).trim(); buffer = buffer.slice(end + 1); if (!line) continue;

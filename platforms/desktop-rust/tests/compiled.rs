@@ -1,9 +1,9 @@
 // uVM native simulator journeys through compiled packages. Project license not selected.
 use gtk::cairo::{Context, Format, ImageSurface};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use uvm_runtime::protocol::{Scalar, WidgetRecord};
 use uvm_simulator::{renderer::Renderer, session::Session, viewport::Zoom};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -135,17 +135,52 @@ impl Drop for Fixture {
     }
 }
 
-fn state<'a>(session: &'a Session, name: &str) -> &'a Value {
-    &session.snapshot["states"]
-        .as_array()
-        .unwrap()
+fn state(session: &Session, name: &str) -> Scalar {
+    session
+        .snapshot
+        .states
         .iter()
-        .find(|value| value["name"] == name)
-        .unwrap()["value"]
+        .find(|(state, _)| state == name)
+        .unwrap()
+        .1
+        .clone()
+}
+
+fn number(value: f64) -> Scalar {
+    Scalar::Number(value)
+}
+
+/// A slider/progress or numeric control value.
+fn widget_value(session: &Session, id: usize) -> f64 {
+    let widget = &session.snapshot.widgets[id];
+    match (&widget.progress, &widget.control) {
+        (Some((_, value)), _) => *value,
+        (None, Some((_, Scalar::Number(value)))) => *value,
+        _ => panic!("widget {id} has no numeric value"),
+    }
+}
+
+/// Widgets with their IDs (the snapshot lists widgets in ID order).
+fn widgets(session: &Session) -> impl Iterator<Item = (usize, &WidgetRecord)> {
+    session.snapshot.widgets.iter().enumerate()
+}
+
+fn display_size(session: &Session) -> (u32, u32) {
+    let display = &session.application["display"];
+    (
+        display["width"].as_u64().unwrap() as u32,
+        display["height"].as_u64().unwrap() as u32,
+    )
+}
+
+fn new_renderer(session: &Session) -> Renderer {
+    let mut renderer = Renderer::new(session.asset_descriptors()).unwrap();
+    session.install_fonts(&mut renderer).unwrap();
+    renderer
 }
 
 fn paint(renderer: &mut Renderer, session: &Session, size: (u32, u32)) {
-    renderer.sync(&session.snapshot).unwrap();
+    renderer.sync(&session.snapshot, session.scene).unwrap();
     draw(renderer, size, true, |id| session.load_asset(id));
 }
 
@@ -153,41 +188,39 @@ fn paint(renderer: &mut Renderer, session: &Session, size: (u32, u32)) {
 fn hosyond_slider_drags_update_brightness_without_clipping_controls() {
     let fixture = Fixture::compile("examples/display/main.ts", "hosyond-esp32s3-2.8cap");
     let mut session = fixture.session();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let mut renderer = new_renderer(&session);
     paint(&mut renderer, &session, (320, 240));
-    for widget in session.snapshot["widgets"].as_array().unwrap() {
-        let id = widget["id"].as_u64().unwrap() as usize;
+    for (id, widget) in widgets(&session) {
         let rect = renderer.node_rect(id).unwrap();
         assert!(
             rect.min.x >= 0.0 && rect.min.y >= 0.0 && rect.max.x <= 320.0 && rect.max.y <= 240.0,
             "Widget {id} {} falls outside the display: {rect:?}",
-            widget["kind"]
+            widget.kind_name()
         );
     }
-    assert_eq!(session.snapshot["displayBrightness"], 100);
+    assert_eq!(session.snapshot.display_brightness, Some(100.0));
     let slider = renderer.visible_sliders()[0];
     let rect = renderer.hit_rect(slider).unwrap();
     let event = renderer.pointer_down(rect.min.x, rect.center().y).unwrap();
-    session.command(&event.command()).unwrap();
-    assert_eq!(session.snapshot["widgets"][slider]["value"], 0);
-    assert_eq!(session.snapshot["displayBrightness"], 0);
+    session.input(event).unwrap();
+    assert_eq!(widget_value(&session, slider), 0.0);
+    assert_eq!(session.snapshot.display_brightness, Some(0.0));
     paint(&mut renderer, &session, (320, 240));
     let event = renderer
         .pointer_move(rect.max.x + 100.0, rect.center().y)
         .unwrap();
-    session.command(&event.command()).unwrap();
-    assert_eq!(session.snapshot["widgets"][slider]["value"], 100);
-    assert_eq!(session.snapshot["displayBrightness"], 100);
+    session.input(event).unwrap();
+    assert_eq!(widget_value(&session, slider), 100.0);
+    assert_eq!(session.snapshot.display_brightness, Some(100.0));
     paint(&mut renderer, &session, (320, 240));
     let midpoint = rect.center().x - renderer.scale * 0.5;
     let event = renderer.pointer_up(midpoint, rect.center().y).unwrap();
-    session.command(&event.command()).unwrap();
-    assert_eq!(session.snapshot["widgets"][slider]["value"], 50);
-    assert_eq!(session.snapshot["displayBrightness"], 50);
+    session.input(event).unwrap();
+    assert_eq!(widget_value(&session, slider), 50.0);
+    assert_eq!(session.snapshot.display_brightness, Some(50.0));
     assert!(renderer.pointer_move(rect.min.x, rect.center().y).is_none());
     session.command("reset").unwrap();
-    assert_eq!(session.snapshot["displayBrightness"], 100);
+    assert_eq!(session.snapshot.display_brightness, Some(100.0));
 }
 
 fn draw(
@@ -236,33 +269,18 @@ fn draw(
     );
 }
 
-fn has_text(widget: &Value, text: &str) -> bool {
-    widget["text"]
-        .as_str()
-        .is_some_and(|label| label.split_whitespace().eq(text.split_whitespace()))
+fn has_text(widget: &WidgetRecord, text: &str) -> bool {
+    widget.text.split_whitespace().eq(text.split_whitespace())
 }
 
 fn button_hit(session: &Session, renderer: &mut Renderer, text: &str) -> usize {
-    let display = &session.snapshot["application"]["display"];
-    let size = (
-        display["width"].as_u64().unwrap() as u32,
-        display["height"].as_u64().unwrap() as u32,
-    );
-    paint(renderer, session, size);
-    let id = session.snapshot["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|widget| {
-            widget["kind"] == "Button"
-                && has_text(widget, text)
-                && renderer.is_visible(widget["id"].as_u64().unwrap() as usize)
+    paint(renderer, session, display_size(session));
+    let id = widgets(session)
+        .find(|(id, widget)| {
+            widget.kind_name() == "Button" && has_text(widget, text) && renderer.is_visible(*id)
         })
         .unwrap_or_else(|| panic!("No visible button {text:?}"))
-        .get("id")
-        .unwrap()
-        .as_u64()
-        .unwrap() as usize;
+        .0;
     let position = renderer.hit_rect(id).unwrap().center();
     assert_eq!(
         renderer.hit_test(position.x, position.y),
@@ -275,15 +293,14 @@ fn button_hit(session: &Session, renderer: &mut Renderer, text: &str) -> usize {
 fn click(session: &mut Session, renderer: &mut Renderer, text: &str) {
     let id = button_hit(session, renderer, text);
     session.command(&format!("click {id}")).unwrap();
-    assert_ne!(session.snapshot["faulted"], true);
+    assert!(!session.snapshot.faulted, "{}", session.failure_text());
 }
 
 #[test]
 fn counter_and_gpio_execute_inside_native_session() {
     let fixture = Fixture::compile("examples/counter/main.ts", "uvm-esp32s3-reference");
     let mut session = fixture.session();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let mut renderer = new_renderer(&session);
     let button = button_hit(&session, &mut renderer, "Increase");
     let position = renderer.hit_rect(button).unwrap().center();
     assert_eq!(renderer.hit_test(-1.0, -1.0), None);
@@ -295,16 +312,16 @@ fn counter_and_gpio_execute_inside_native_session() {
     let clicked = renderer.hit_test(position.x, position.y).unwrap();
     assert_eq!(clicked, button);
     session.command(&format!("click {clicked}")).unwrap();
-    assert_eq!(state(&session, "count"), 1);
+    assert_eq!(state(&session, "count"), number(1.0));
     assert!(
-        session.snapshot["widgets"]
-            .as_array()
-            .unwrap()
+        session
+            .snapshot
+            .widgets
             .iter()
-            .any(|widget| widget["text"] == "Double: 2")
+            .any(|widget| widget.text == "Double: 2")
     );
     session.command("reset").unwrap();
-    assert_eq!(state(&session, "count"), 0);
+    assert_eq!(state(&session, "count"), number(0.0));
     for (width, height) in [(320, 240), (240, 240)] {
         paint(&mut renderer, &session, (width, height));
         let buttons = renderer.visible_buttons();
@@ -325,14 +342,13 @@ fn counter_and_gpio_execute_inside_native_session() {
 
     let fixture = Fixture::compile("examples/peripherals/main.tsx", "uvm-esp32s3-reference");
     let mut session = fixture.session();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let mut renderer = new_renderer(&session);
     session.command("gpio 6 0").unwrap();
     click(&mut session, &mut renderer, "Read input and drive LED");
-    assert_eq!(state(&session, "output"), false);
+    assert_eq!(state(&session, "output"), Scalar::Bool(false));
     session.command("gpio 6 1").unwrap();
     click(&mut session, &mut renderer, "Read input and drive LED");
-    assert_eq!(state(&session, "output"), true);
+    assert_eq!(state(&session, "output"), Scalar::Bool(true));
     assert!(
         session.command("gpio 7 0").is_err(),
         "Output pins cannot be toggled by the host"
@@ -343,8 +359,7 @@ fn counter_and_gpio_execute_inside_native_session() {
 fn native_session_keeps_console_panic_and_reset_behavior() {
     let fixture = Fixture::compile("examples/exceptions/main.tsx", "desktop");
     let mut session = fixture.session();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let mut renderer = new_renderer(&session);
     click(&mut session, &mut renderer, "Catch an error");
     assert!(
         session
@@ -358,7 +373,7 @@ fn native_session_keeps_console_panic_and_reset_behavior() {
     );
     let id = button_hit(&session, &mut renderer, "Throw uncaught error");
     session.command(&format!("click {id}")).unwrap();
-    assert_eq!(session.snapshot["faulted"], true);
+    assert!(session.snapshot.faulted);
     assert!(
         session
             .logs
@@ -380,8 +395,8 @@ fn native_session_keeps_console_panic_and_reset_behavior() {
         "Finally output must appear before the host panic diagnostic"
     );
     session.command("reset").unwrap();
-    assert_eq!(session.snapshot["faulted"], false);
-    assert_eq!(state(&session, "status"), "Ready");
+    assert!(!session.snapshot.faulted);
+    assert_eq!(state(&session, "status"), Scalar::Text("Ready".into()));
     paint(&mut renderer, &session, (320, 240));
 }
 
@@ -398,10 +413,10 @@ fn native_serial_session_delivers_binary_buffers_and_consumes_output_once() {
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     session.command(&format!("serial 1 {hex}")).unwrap();
     assert_eq!(session.take_serial_tx(), vec![(1, bytes)]);
-    assert_eq!(session.snapshot["serial"][0]["rxPending"], 0);
+    assert_eq!(session.snapshot.serial[0].rx_pending, 0);
     assert!(session.take_serial_tx().is_empty());
     session.command("dispose").unwrap();
-    assert!(session.snapshot["serial"].as_array().unwrap().is_empty());
+    assert!(session.snapshot.serial.is_empty());
     session.command("reset").unwrap();
     assert_eq!(
         session.take_serial_tx(),
@@ -414,12 +429,10 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
     for size in [(320, 240), (240, 320), (480, 320), (800, 480)] {
         let fixture = Fixture::smart_hub(size, "external");
         let mut session = fixture.session();
-        assert_eq!(session.snapshot["application"]["display"]["width"], size.0);
-        assert_eq!(session.snapshot["application"]["display"]["height"], size.1);
-        let mut renderer = Renderer::new(&session.assets).unwrap();
-        session.install_fonts(&mut renderer).unwrap();
-        let assets = session.assets.clone();
-        let initial = session.snapshot["states"].clone();
+        assert_eq!(display_size(&session), size);
+        let mut renderer = new_renderer(&session);
+        let assets = session.package_assets();
+        let initial = session.snapshot.states.clone();
         assert_smart_hub_page(&mut renderer, &session, size, 0);
         for (label, page) in [
             ("Manage charging →", 1),
@@ -428,45 +441,42 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
             ("Find your comfort →", 4),
         ] {
             click(&mut session, &mut renderer, label);
-            assert_eq!(state(&session, "page"), page);
+            assert_eq!(state(&session, "page"), number(f64::from(page)));
             assert_smart_hub_page(&mut renderer, &session, size, page);
             match page {
                 1 => {
                     click(&mut session, &mut renderer, "Start charging");
                     click(&mut session, &mut renderer, "Advance 15 min →");
-                    assert_eq!(state(&session, "battery"), 67);
+                    assert_eq!(state(&session, "battery"), number(67.0));
                 }
                 2 => {
                     click(&mut session, &mut renderer, "Turn lights off");
                     click(&mut session, &mut renderer, "Unlock door");
                     click(&mut session, &mut renderer, "Play music");
-                    assert_eq!(state(&session, "lights"), false);
-                    assert_eq!(state(&session, "locked"), false);
-                    assert_eq!(state(&session, "music"), true);
+                    assert_eq!(state(&session, "lights"), Scalar::Bool(false));
+                    assert_eq!(state(&session, "locked"), Scalar::Bool(false));
+                    assert_eq!(state(&session, "music"), Scalar::Bool(true));
                 }
                 3 => {
                     click(&mut session, &mut renderer, "This week");
-                    assert_eq!(state(&session, "period"), 1);
+                    assert_eq!(state(&session, "period"), number(1.0));
                 }
                 4 => {
                     click(&mut session, &mut renderer, "+");
-                    assert_eq!(state(&session, "temperature"), 230);
+                    assert_eq!(state(&session, "temperature"), number(230.0));
                     click(&mut session, &mut renderer, "−");
-                    assert_eq!(state(&session, "temperature"), 225);
+                    assert_eq!(state(&session, "temperature"), number(225.0));
                     click(&mut session, &mut renderer, "Switch to comfort mode");
-                    assert_eq!(state(&session, "eco"), false);
+                    assert_eq!(state(&session, "eco"), Scalar::Bool(false));
                 }
                 _ => unreachable!(),
             }
             assert_smart_hub_page(&mut renderer, &session, size, page);
             click(&mut session, &mut renderer, "← Overview");
             paint(&mut renderer, &session, size);
-            let hidden: Vec<_> = session.snapshot["widgets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|widget| has_text(widget, "Advance 15 min →"))
-                .map(|widget| widget["id"].as_u64().unwrap() as usize)
+            let hidden: Vec<_> = widgets(&session)
+                .filter(|(_, widget)| has_text(widget, "Advance 15 min →"))
+                .map(|(id, _)| id)
                 .collect();
             assert!(!hidden.is_empty());
             for id in hidden {
@@ -474,11 +484,11 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
                 assert!(renderer.hit_rect(id).is_none());
                 assert!(session.command(&format!("click {id}")).is_err());
             }
-            assert_eq!(session.assets, assets);
+            assert_eq!(session.package_assets(), assets);
         }
-        assert_eq!(state(&session, "battery"), 67);
+        assert_eq!(state(&session, "battery"), number(67.0));
         session.command("reset").unwrap();
-        assert_eq!(session.snapshot["states"], initial);
+        assert_eq!(session.snapshot.states, initial);
         paint(&mut renderer, &session, size);
     }
 }
@@ -486,8 +496,7 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
 fn assert_smart_hub_page(renderer: &mut Renderer, session: &Session, size: (u32, u32), page: i32) {
     paint(renderer, session, size);
     save_smart_hub_preview(renderer, session, size, page);
-    for widget in session.snapshot["widgets"].as_array().unwrap() {
-        let id = widget["id"].as_u64().unwrap() as usize;
+    for (id, widget) in widgets(session) {
         if !renderer.is_visible(id) {
             continue;
         }
@@ -498,10 +507,10 @@ fn assert_smart_hub_page(renderer: &mut Renderer, session: &Session, size: (u32,
                 && rect.max.x <= size.0 as f64 + 0.1
                 && rect.max.y <= size.1 as f64 + 0.1,
             "Smart Hub {size:?} page {page}: widget {id} {} {:?} outside display: {rect:?}",
-            widget["kind"],
-            widget["text"],
+            widget.kind_name(),
+            widget.text,
         );
-        if widget["kind"] == "Button" {
+        if widget.kind_name() == "Button" {
             let hit = renderer
                 .hit_rect(id)
                 .expect("visible button has a hit area");
@@ -509,7 +518,7 @@ fn assert_smart_hub_page(renderer: &mut Renderer, session: &Session, size: (u32,
                 renderer.hit_test(hit.center().x, hit.center().y),
                 Some(id),
                 "Smart Hub {size:?} page {page}: {} must be reachable",
-                widget["text"]
+                widget.text
             );
         }
     }
@@ -566,32 +575,21 @@ fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnos
     let result = Session::load(&fixture.0, uvm_runtime::DEFAULT_BUDGET);
     std::fs::rename(&parked, &assets_directory).unwrap();
     let mut session = result.unwrap();
-    let records = session.assets["assets"].as_array().unwrap();
+    let records = session.package_assets();
     assert!(records.len() >= 7);
     assert!(
         records
             .iter()
-            .all(|asset| asset["storage"] == "external" && asset.get("data").is_none())
+            .all(|asset| matches!(asset.storage, uvm_runtime::AssetStorage::External { .. }))
     );
-    assert!(session.assets.to_string().len() < 4096);
-    let total: usize = records
-        .iter()
-        .map(|asset| asset["byteLength"].as_u64().unwrap() as usize)
-        .sum();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let total: usize = records.iter().map(|asset| asset.byte_length).sum();
+    let mut renderer = new_renderer(&session);
     assert_eq!(renderer.texture_count(), 0);
     assert_eq!(renderer.resident_bytes(), 0);
-    renderer.sync(&session.snapshot).unwrap();
-    let visible: std::collections::BTreeSet<_> = session.snapshot["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|widget| {
-            widget["kind"] == "Image"
-                && renderer.is_visible(widget["id"].as_u64().unwrap() as usize)
-        })
-        .map(|widget| widget["asset"].as_u64().unwrap() as usize)
+    renderer.sync(&session.snapshot, session.scene).unwrap();
+    let visible: std::collections::BTreeSet<_> = widgets(&session)
+        .filter(|(id, widget)| widget.kind_name() == "Image" && renderer.is_visible(*id))
+        .map(|(_, widget)| widget.image.unwrap().0)
         .collect();
     assert!(
         visible.len() < records.len(),
@@ -599,10 +597,13 @@ fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnos
     );
     let hidden = records
         .iter()
-        .find(|asset| !visible.contains(&(asset["id"].as_u64().unwrap() as usize)))
+        .find(|asset| !visible.contains(&asset.id))
         .unwrap();
-    let hidden_id = hidden["id"].as_u64().unwrap() as usize;
-    let hidden_path = directory.join(hidden["path"].as_str().unwrap());
+    let hidden_id = hidden.id;
+    let uvm_runtime::AssetStorage::External { path, .. } = &hidden.storage else {
+        unreachable!()
+    };
+    let hidden_path = directory.join(path);
     let hidden_bytes = std::fs::read(&hidden_path).unwrap();
     std::fs::remove_file(&hidden_path).unwrap();
 
@@ -636,11 +637,11 @@ fn external_assets_are_metadata_only_until_visible_and_reads_preserve_vm_diagnos
     assert!(renderer.texture_count() > visible.len());
     session.command("reset").unwrap();
     renderer.clear();
-    renderer.sync(&session.snapshot).unwrap();
+    renderer.sync(&session.snapshot, session.scene).unwrap();
     assert_eq!(renderer.resident_bytes(), 0);
     paint(&mut renderer, &session, (800, 480));
     session.command("dispose").unwrap();
-    renderer.sync(&session.snapshot).unwrap();
+    renderer.sync(&session.snapshot, session.scene).unwrap();
     assert_eq!(renderer.texture_count(), 0);
     assert_eq!(renderer.resident_bytes(), 0);
 }
@@ -682,13 +683,12 @@ fn background_canvas_updates_are_acknowledged_without_gtk_paint_callbacks() {
     std::fs::remove_file(&entry).unwrap();
     std::fs::remove_dir(&directory).unwrap();
     let mut session = Session::load_async(&fixture.0, 0).unwrap();
-    let mut renderer = Renderer::new(&session.assets).unwrap();
-    session.install_fonts(&mut renderer).unwrap();
+    let mut renderer = new_renderer(&session);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if session.poll().unwrap().is_some() {
-            assert!(!session.is_faulted(), "{}", session.snapshot["failure"]);
-            renderer.sync(&session.snapshot).unwrap();
+            assert!(!session.is_faulted(), "{}", session.failure_text());
+            renderer.sync(&session.snapshot, session.scene).unwrap();
             // This deliberately never calls paint: a minimized GTK window must
             // consume incremental drawing commands without a redraw callback.
             renderer.apply_staged_canvas(64, 64, true).unwrap();
@@ -699,7 +699,7 @@ fn background_canvas_updates_are_acknowledged_without_gtk_paint_callbacks() {
         }
         assert!(
             Instant::now() < deadline,
-            "background Canvas did not finish: {}",
+            "background Canvas did not finish: {:?}",
             session.snapshot
         );
         std::thread::sleep(Duration::from_millis(1));
@@ -718,13 +718,17 @@ fn background_canvas_updates_are_acknowledged_without_gtk_paint_callbacks() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(
-        session.snapshot["widgets"][1]["value"]["commands"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
-    assert_eq!(session.snapshot["widgets"][1]["value"]["firstSequence"], 26);
+    let Some((
+        _,
+        Scalar::Canvas {
+            first_sequence,
+            commands,
+        },
+    )) = &session.snapshot.widgets[1].control
+    else {
+        panic!("Canvas value");
+    };
+    assert!(commands.is_empty());
+    assert_eq!(*first_sequence, 26);
     session.close();
 }

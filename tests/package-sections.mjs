@@ -1,6 +1,7 @@
 // SilicTS test-only offsets for mutating one documented package section.
 // Project license not selected. This is not an execution-time package parser.
 import assert from 'node:assert/strict';
+import { crc32 } from '../compiler/bytecode.mjs';
 export function packageSections(bytes) {
 	const version = bytes.readUInt16LE(4), sections = {};
 	let offset = 16;
@@ -24,8 +25,20 @@ export function packageSections(bytes) {
 		else assert.ok(tag === 0 || tag === 4, `Unknown constant tag ${tag}`);
 	}
 	table('states', 4);
+	sections.functions = offset;
 	for (let count = u16(); count > 0; count--) { offset += 4; const instructions = u32(); offset += instructions * 8; }
-	table('widgets', 7); table('bindings', 4); table('events', 4);
+	if (version >= 37) {
+		// UVM37 widget: kind, parent, text, then an inline compiled style record.
+		sections.widgets = offset;
+		for (let count = u16(); count > 0; count--) {
+			offset += 5;
+			for (let entries = u8(); entries > 0; entries--) {
+				const tag = u8(), id = tag & 0x7f;
+				offset += id <= 8 ? (tag & 0x80 ? 8 : 2) : id <= 11 ? 4 : 1;
+			}
+		}
+	} else table('widgets', 7);
+	table('bindings', 4); table('events', 4);
 	if (version >= 2) {
 		offset += 2; string(); string(); string(); table('buses', 12); table('gpios', 5);
 		if (u8()) { string(); offset += 4; const connection = u8(); offset += connection === 1 ? 13 : connection === 2 ? 5 : 0; }
@@ -48,7 +61,10 @@ export function packageSections(bytes) {
 	}
 	if (version >= 16) { sections.touch = offset; if (u8()) { string(); if (u8()) offset += 7; } }
 	if (version >= 17) { sections.displayOrientation = offset; if (u8()) offset += 6; }
-	if (version >= 19) for (let count = u16(); count > 0; count--) { offset += 2; string(); }
+	if (version >= 19) {
+		sections.nativeWidgets = offset;
+		for (let count = u16(); count > 0; count--) { offset += 2; if (version >= 37) { const length = u16(); offset += length; } else string(); }
+	}
 	if (version >= 20) { sections.touchFlags = offset; offset++; }
 	if (version >= 21) {
 		sections.drives = offset;
@@ -92,4 +108,32 @@ export function packageSections(bytes) {
 	assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
 	assert.ok(offset <= bytes.length, 'Section offsets must stay inside the package');
 	return sections;
+}
+
+/** Byte offset of one function's first instruction (8 bytes each). */
+export function instructionOffset(bytes, index) {
+	let offset = packageSections(bytes).functions;
+	const count = bytes.readUInt16LE(offset); offset += 2;
+	assert.ok(index < count, 'Function index is inside the table');
+	for (let current = 0; ; current++) {
+		const instructions = bytes.readUInt32LE(offset + 4);
+		if (current === index) return offset + 8;
+		offset += 8 + instructions * 8;
+	}
+}
+
+/** Copy a package, overwrite one instruction, and keep its checksum valid. */
+export function patchInstruction(bytes, index, pc, [opcode, a = 0, b = 0, c = 0]) {
+	const patched = Buffer.from(bytes);
+	const offset = instructionOffset(patched, index) + pc * 8;
+	patched.writeUInt8(opcode, offset); patched.writeUInt8(a, offset + 1);
+	patched.writeUInt16LE(b, offset + 2); patched.writeUInt32LE(c, offset + 4);
+	return withChecksum(patched);
+}
+
+/** Recompute the header length and CRC after a test mutation. */
+export function withChecksum(bytes) {
+	bytes.writeUInt32LE(bytes.length - 16, 8);
+	bytes.writeUInt32LE(crc32(bytes.subarray(16)), 12);
+	return bytes;
 }

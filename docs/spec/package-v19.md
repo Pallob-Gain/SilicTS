@@ -16,6 +16,8 @@ repeat descriptorCount times:
     u8[utf8ByteLength] configurationJson
 ```
 
+[UVM37](package-v37.md) replaces each JSON document with a binary record of the same normalized fields and a u16 length; firmware reads only that form.
+
 All integers are little endian. Counts are limited to 4,096 descriptors, each JSON document to 8,192 bytes, and their combined UTF-8 storage to 128 KiB. The reader checks lengths before allocating. Every native widget has exactly one descriptor. Descriptors targeting earlier widget kinds, unknown kinds, duplicate IDs, missing descriptors, malformed JSON, unknown configuration fields, and invalid field types are rejected.
 
 | ID | Kind | Required normalized configuration |

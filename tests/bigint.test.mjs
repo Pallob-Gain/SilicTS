@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 let directory, sequence = 0;
 before(() => { mkdirSync(join(root, 'out'), { recursive: true }); directory = mkdtempSync(join(root, 'out', 'bigint-')); });
@@ -24,9 +25,9 @@ function compile(source) {
 	writeFileSync(input, binary); return { input, binary, id };
 }
 function run(executable, args = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'utf8', timeout: 30000 });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 30000 });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { status: result.status, stderr: result.stderr, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { status: result.status, stderr: result.stderr, replies: decodeOutput(result.stdout) };
 }
 function logs(result) {
 	assert.equal(result.status, 0, result.stderr);
@@ -126,7 +127,7 @@ test('BigInt literals and operations are versioned and bounded during compilatio
 	const app = compile('console.log(1n);');
 	const old = Buffer.from(app.binary); old.write('UVMW', 0); old.writeUInt16LE(32, 4); old.writeUInt16LE(32, 6);
 	const path = join(directory, 'forged-old.uvm'); writeFileSync(path, old);
-	const result = spawnSync(runtime, [path], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'utf8', timeout: 10000 });
+	const result = spawnSync(runtime, [path], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 10000 });
 	assert.notEqual(result.status, 0); assert.match(result.stderr + result.stdout, /constant|version|BigInt/i);
 	assert.ok(compile('console.log(1+2);').binary.readUInt16LE(4) < 33);
 });

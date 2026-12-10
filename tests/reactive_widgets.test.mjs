@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -23,23 +24,23 @@ function compile(children, { rootStyle = '', rootProps = '', imports = '', prefi
 }
 function execute(binary, commands = []) {
 	const file = join(temporary, `${sequence++}.uvm`); writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'utf8', timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024 });
+	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'latin1', timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 const version = bytes => bytes.toString('ascii', 0, 4);
 
-test('bootstrap GUI features include board policy while legacy direct TSX remains UVM1', () => {
+test('bootstrap GUI features include board policy while direct App.tsx entries are rejected', () => {
 	for (const [children, options] of [
 		['<View visible={true}/>', {}], ['<Progress value={0}/>', {}],
 		['', { rootStyle: "{borderRadius:12,borderWidth:1,borderColor:'#123456'}" }],
 		['<Text style={{fontWeight:"bold",textAlign:"right"}}>text</Text>', {}],
-	]) assert.equal(version(compile(children, options)), 'UVMR');
-	assert.equal(version(compile('<Text>ordinary</Text>')), 'UVMR');
-	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), 'UVMR');
-	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), 'UVMR');
-	assert.equal(version(compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' })), 'UVM1');
+	]) assert.equal(version(compile(children, options)), 'UVMb');
+	assert.equal(version(compile('<Text>ordinary</Text>')), 'UVMb');
+	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), 'UVMb');
+	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), 'UVMb');
+	assert.throws(() => compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
 test('new widget source types, static options, placement and pure bindings are enforced', () => {
@@ -106,12 +107,12 @@ test('Progress defaults and static card styles survive the binary runtime bounda
 		<Button style={{borderRadius:128,borderWidth:16,borderColor:'navy',fontWeight:'normal',textAlign:'center'}}>Start</Button>
 		<Text style={{fontWeight:'bold',textAlign:'right'}}>Ready</Text>`, { rootStyle: "{borderRadius:0,borderWidth:0,borderColor:'#fff',fontWeight:'bold'}" }));
 	assert.equal(status, 0, stderr);
-	assert.deepEqual(snapshot.widgets.slice(1, 3).map(widget => [widget.kind, widget.variant, widget.value, JSON.parse(widget.style)]), [
+	assert.deepEqual(snapshot.widgets.slice(1, 3).map(widget => [widget.kind, widget.variant, widget.value, widget.style]), [
 		['Progress', 'bar', 0, { width: 160, height: 12 }],
 		['Progress', 'ring', 100, { width: 120, height: 96, color: '#62d4b2', backgroundColor: '#243544' }],
 	]);
-	assert.equal(JSON.parse(snapshot.widgets[3].style).borderRadius, 128);
-	assert.equal(JSON.parse(snapshot.widgets[4].style).textAlign, 'right');
+	assert.equal(snapshot.widgets[3].style.borderRadius, 128);
+	assert.equal(snapshot.widgets[4].style.textAlign, 'right');
 });
 
 test('conditional numeric bindings track active state and suppress unchanged progress updates', () => {
@@ -151,7 +152,7 @@ test('UVM17 combines embedded images, visibility, Progress, errors and UART call
 		prefix: `const charge=state(10);const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});
 			serial.onReadable(()=>{let byte=serial.read();while(byte!==null){serial.write(byte);charge.value=byte%101;byte=serial.read();}});`,
 	});
-	assert.equal(version(binary), 'UVMR');
+	assert.equal(version(binary), 'UVMb');
 	const result = execute(binary, ['click 4', 'serial 1 ff', 'assets']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies[1].logs, ['Error: notice']); assert.deepEqual(result.replies[1].logLevels, ['error']);

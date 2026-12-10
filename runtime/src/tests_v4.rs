@@ -260,6 +260,8 @@ fn panic_resources() -> Package {
     package
 }
 
+// Injects simulated GPIO input.
+#[cfg(feature = "simulation")]
 #[test]
 fn startup_panic_keeps_diagnostics_and_metadata_but_releases_resources() {
     let mut runtime = mount(&panic_resources());
@@ -317,6 +319,7 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                     parent: None,
                     text: "".into(),
                     style: "{}".into(),
+                    style_revision: 0,
                 },
                 Widget {
                     visible: None,
@@ -327,6 +330,7 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                     parent: Some(0),
                     text: "".into(),
                     style: "{}".into(),
+                    style_revision: 0,
                 },
             ];
             package.events = vec![None, Some(1)];
@@ -670,6 +674,7 @@ fn binding_result_limit_reports_actual_early_return_location() {
             parent: Some(0),
             text: "".into(),
             style: "{}".into(),
+            style_revision: 0,
         });
         package.bindings.push(Binding {
             property: Property::Text,

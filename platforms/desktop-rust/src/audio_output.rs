@@ -285,10 +285,6 @@ impl Output {
             error: state.failure.clone().unwrap_or_default(),
         }
     }
-    #[cfg(test)]
-    pub fn info(&self) -> String {
-        self.snapshot().json()
-    }
 }
 impl Drop for Output {
     fn drop(&mut self) {

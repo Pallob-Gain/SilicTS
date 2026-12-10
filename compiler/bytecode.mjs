@@ -185,20 +185,24 @@ export function encodePackage(program) {
 			writer.u8(opcode); writer.u8(a); writer.u16(b); writer.u32(c);
 		}
 	}
+	const touchOrientation = program.application?.touch?.orientation;
+	const touchFlags = Number(touchOrientation?.mirrorX === true)
+		| (Number(touchOrientation?.mirrorY === true) << 1)
+		| (Number(touchOrientation?.swapXY === true) << 2);
+	// Every GUI package carries compiled binary widget style/configuration records (UVM37).
+	if (program.widgets.length && !program.application) throw new Error('GUI packages require an application bootstrap');
+	const version = Math.max(program.minimumVersion ?? 1, program.widgets.length ? 37 : 1, program.application?.audio ? 28 : 1, program.application?.boardPolicy ? 26 : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
+		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	writer.u16(program.widgets.length);
 	for (const widget of program.widgets) {
-		writer.u8(widget.kind); writer.u16(widget.parent); writer.u16(widget.text); writer.u16(widget.style);
+		writer.u8(widget.kind); writer.u16(widget.parent); writer.u16(widget.text);
+		if (!Buffer.isBuffer(widget.styleRecord) || widget.styleRecord.length > 145) throw new Error('UVM37 widgets require a compiled style record');
+		writer.parts.push(widget.styleRecord);
 	}
 	for (const list of [program.bindings, program.events]) {
 		writer.u16(list.length);
 		for (const entry of list) { writer.u16(entry.widget); writer.u16(entry.fn); }
 	}
-	const touchOrientation = program.application?.touch?.orientation;
-	const touchFlags = Number(touchOrientation?.mirrorX === true)
-		| (Number(touchOrientation?.mirrorY === true) << 1)
-		| (Number(touchOrientation?.swapXY === true) << 2);
-	const version = Math.max(program.minimumVersion ?? 1, program.widgets.some(widget => widget.kind === 16) ? 29 : 1, program.application?.audio ? 28 : 1, program.application?.boardPolicy ? (program.widgets.length ? 27 : 26) : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
-		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	if (version >= 2) {
 		const { target, chip, revision, buses, gpios, display } = program.application;
 		writer.u16(program.startup);
@@ -352,9 +356,10 @@ export function encodePackage(program) {
 	}
 	if (version >= 19) {
 		const descriptors = program.nativeWidgets ?? [];
-		if (descriptors.reduce((total, item) => total + Buffer.byteLength(item.config, 'utf8'), 0) > 131072) throw new Error('Native widget configurations exceed 128 KiB');
+		if (descriptors.length && version < 37 || descriptors.some(item => !Buffer.isBuffer(item.config) || item.config.length > 8192)) throw new Error('Native widgets require compiled UVM37 configuration records');
+		if (descriptors.reduce((total, item) => total + item.config.length, 0) > 131072) throw new Error('Native widget configurations exceed 128 KiB');
 		writer.u16(descriptors.length);
-		for (const item of descriptors) { writer.u16(item.widget); writer.string(item.config); }
+		for (const item of descriptors) { writer.u16(item.widget); writer.u16(item.config.length); writer.parts.push(item.config); }
 	}
 	if (version >= 20) writer.u8(touchFlags);
 	if (version >= 21) {
@@ -395,7 +400,7 @@ export function encodePackage(program) {
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 37 ? 'UVMb' : version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

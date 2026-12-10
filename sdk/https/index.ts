@@ -7,6 +7,5 @@ export interface ListenOptions extends ServerOptions { host?: string; port: numb
 /** TLS wraps the same bounded HTTP request/response and WebSocket upgrade APIs. */
 export async function listen(options: ListenOptions): Promise<Server> {
 	if (!Number.isFinite(options.port) || options.port % 1 !== 0 || options.port < 0 || options.port > 65535) throw new Error('Invalid HTTPS port');
-	return new Server(await native.tlsHttpListen(options.host ?? '0.0.0.0', options.port,
-		JSON.stringify({ certificate: options.certificate, privateKey: options.privateKey })));
+	return new Server(await native.tlsHttpListen(options.host ?? '0.0.0.0', options.port, options.certificate, options.privateKey));
 }

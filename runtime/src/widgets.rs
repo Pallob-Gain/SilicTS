@@ -1,5 +1,8 @@
 // SilicTS bounded native controls. Project license not yet selected.
-use super::{json_string, Property, Result, Value, Widget};
+#[cfg(test)]
+use super::json_string;
+use super::{Property, Result, Value, Widget};
+#[cfg(test)]
 use std::fmt::Write;
 
 pub(super) const MAX_CONFIG_BYTES: usize = 8192;
@@ -45,6 +48,7 @@ impl Data {
             _ => 0,
         }
     }
+    #[cfg(test)]
     pub fn json(&self, out: &mut String) {
         match self {
             Self::None | Self::Canvas => out.push_str("null"),
@@ -76,7 +80,8 @@ impl Data {
 
 #[derive(Clone, Debug)]
 pub(super) struct Control {
-    pub config: String,
+    /// Compiled UVM37 configuration record handed unchanged to hosts.
+    pub config: Box<[u8]>,
     pub data: Data,
     pub minimum: f64,
     pub maximum: f64,
@@ -88,6 +93,17 @@ pub(super) fn interactive(kind: u8) -> bool {
 }
 pub(super) fn container(kind: u8) -> bool {
     matches!(kind, 0 | 13..=16)
+}
+/// Whether a reactive style binding may target style property `id` on this
+/// widget kind. Mirrors the renderer's mount rules for static records.
+pub(super) fn style_binding(kind: u8, id: u8) -> bool {
+    match id {
+        5 | 12..=14 => container(kind),
+        7 | 8 | 11 => matches!(kind, 0 | 2) || kind >= 6,
+        _ if kind == 3 => matches!(id, 1 | 2 | 10),
+        _ if matches!(kind, 4 | 5) => matches!(id, 1 | 2 | 9 | 10),
+        _ => (1..=16).contains(&id),
+    }
 }
 pub(super) fn property(kind: u8) -> Option<Property> {
     match kind {
@@ -101,48 +117,16 @@ pub(super) fn property(kind: u8) -> Option<Property> {
     }
 }
 
+/// Decode one compiled UVM37 configuration record (validated once at load).
 #[cfg(feature = "native-widgets")]
-pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
-    use serde_json::{Map, Value as Json};
-    fn object<'a>(value: &'a Json, keys: &[&str]) -> Result<&'a Map<String, Json>> {
-        let map = value
-            .as_object()
-            .ok_or("native widget config must be an object")?;
-        if map.keys().any(|key| !keys.contains(&key.as_str())) {
-            return Err("unknown native widget config property".into());
-        }
-        Ok(map)
-    }
-    fn text(map: &Map<String, Json>, key: &str, max: usize) -> Result<String> {
-        let value = map
-            .get(key)
-            .and_then(Json::as_str)
-            .ok_or_else(|| format!("invalid native widget {key}"))?;
-        if value.len() > max || value.contains('\0') {
-            return Err(format!(
-                "native widget {key} exceeds its text limit or contains NUL"
-            ));
-        }
-        Ok(value.to_owned())
-    }
-    fn number(map: &Map<String, Json>, key: &str) -> Result<f64> {
-        map.get(key)
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| format!("invalid native widget {key}"))
-    }
-    fn boolean(map: &Map<String, Json>, key: &str) -> Result<bool> {
-        map.get(key)
-            .and_then(Json::as_bool)
-            .ok_or_else(|| format!("invalid native widget {key}"))
-    }
+pub(super) fn parse(kind: u8, config: &[u8]) -> Result<Control> {
+    use super::widget_records::Cursor;
     if config.len() > MAX_CONFIG_BYTES {
         return Err("native widget configuration exceeds 8192 bytes".into());
     }
-    let json: Json =
-        serde_json::from_str(&config).map_err(|_| "invalid native widget configuration JSON")?;
+    let mut input = Cursor::new(config);
     let mut control = Control {
-        config: String::new(),
+        config: config.into(),
         data: Data::None,
         minimum: 0.0,
         maximum: 0.0,
@@ -150,51 +134,40 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
     };
     match kind {
         6 => {
-            let map = object(&json, &["placeholder", "maxLength", "password", "keyboard"])?;
-            text(map, "placeholder", 1024)?;
-            let max = number(map, "maxLength")?;
-            if max.fract() != 0.0 || !(1.0..=1024.0).contains(&max) {
+            input.text(1024, "placeholder")?;
+            let max = input.u16()?;
+            if !(1..=1024).contains(&max) {
                 return Err("TextInput maxLength must be 1..1024".into());
             }
-            boolean(map, "password")?;
-            boolean(map, "keyboard")?;
+            if input.u8()? & !3 != 0 {
+                return Err("invalid TextInput flags".into());
+            }
             control.count = max as usize;
             control.data = Data::Text(String::new());
         }
-        7 => {
-            object(&json, &[])?;
-            control.data = Data::Bool(false);
-        }
+        7 => control.data = Data::Bool(false),
         8 => {
-            let map = object(&json, &["label"])?;
-            text(map, "label", 1024)?;
+            input.text(1024, "label")?;
             control.data = Data::Bool(false);
         }
         9 => {
-            let map = object(&json, &["options"])?;
-            let options = map
-                .get("options")
-                .and_then(Json::as_array)
-                .ok_or("Dropdown options must be an array")?;
-            if options.is_empty() || options.len() > 32 {
+            let count = input.u8()? as usize;
+            if !(1..=32).contains(&count) {
                 return Err("Dropdown requires 1..32 options".into());
             }
-            for option in options {
-                let option = option.as_str().ok_or("Dropdown options must be strings")?;
-                if option.is_empty() || option.len() > 256 || option.contains(['\0', '\n', '\r']) {
+            for _ in 0..count {
+                let option = input.text(256, "option")?;
+                if option.is_empty() || option.contains(['\n', '\r']) {
                     return Err("invalid Dropdown option".into());
                 }
             }
-            control.count = options.len();
+            control.count = count;
             control.data = Data::Number(0.0);
         }
         10 => {
-            let map = object(&json, &["minYear", "maxYear"])?;
-            control.minimum = number(map, "minYear")?;
-            control.maximum = number(map, "maxYear")?;
-            if control.minimum.fract() != 0.0
-                || control.maximum.fract() != 0.0
-                || control.minimum < 1900.0
+            control.minimum = input.u16()? as f64;
+            control.maximum = input.u16()? as f64;
+            if control.minimum < 1900.0
                 || control.maximum > 2100.0
                 || control.minimum > control.maximum
             {
@@ -203,16 +176,11 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
             control.data = Data::Text(format!("{:04}-01-01", control.minimum as u32));
         }
         11 | 12 => {
-            let map = object(
-                &json,
-                if kind == 11 {
-                    &["variant", "minimum", "maximum", "series"]
-                } else {
-                    &["minimum", "maximum", "label"]
-                },
-            )?;
-            control.minimum = number(map, "minimum")?;
-            control.maximum = number(map, "maximum")?;
+            if kind == 11 && input.u8()? > 1 {
+                return Err("Chart variant must be line or bar".into());
+            }
+            control.minimum = input.f64()?;
+            control.maximum = input.f64()?;
             if control.minimum >= control.maximum
                 || control.minimum < -1_000_000_000.0
                 || control.maximum > 1_000_000_000.0
@@ -220,47 +188,24 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
                 return Err("Chart/Gauge range must be increasing and within -1e9..1e9".into());
             }
             if kind == 12 {
-                text(map, "label", 256)?;
+                input.text(256, "label")?;
                 control.data = Data::Number(control.minimum);
             } else {
-                if !matches!(
-                    map.get("variant").and_then(Json::as_str),
-                    Some("line" | "bar")
-                ) {
-                    return Err("Chart variant must be line or bar".into());
-                }
-                let series = map
-                    .get("series")
-                    .and_then(Json::as_array)
-                    .ok_or("Chart series must be an array")?;
-                if series.is_empty() || series.len() > 8 {
+                let count = input.u8()? as usize;
+                if !(1..=8).contains(&count) {
                     return Err("Chart requires 1..8 series".into());
                 }
-                let mut data = Vec::new();
-                for series in series {
-                    let map = object(series, &["name", "color", "points"])?;
-                    text(map, "name", 128)?;
-                    let color = text(map, "color", 7)?;
-                    if color.len() != 7
-                        || !color.starts_with('#')
-                        || !color[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        return Err("Chart color must be #RRGGBB".into());
-                    }
-                    let points = map
-                        .get("points")
-                        .and_then(Json::as_array)
-                        .ok_or("Chart points must be an array")?;
-                    if points.is_empty() || points.len() > 256 {
+                let mut data = Vec::with_capacity(count);
+                for _ in 0..count {
+                    input.text(128, "series name")?;
+                    input.rgb()?;
+                    let points = input.u16()? as usize;
+                    if !(1..=256).contains(&points) {
                         return Err("Chart requires 1..256 points per series".into());
                     }
-                    let mut values = Vec::new();
-                    for point in points {
-                        let point = point
-                            .as_f64()
-                            .filter(|n| n.is_finite())
-                            .ok_or("Chart points must be finite numbers")?;
-                        values.push(point);
+                    let mut values = Vec::with_capacity(points);
+                    for _ in 0..points {
+                        values.push(input.f64()?);
                     }
                     data.push(values);
                 }
@@ -269,40 +214,32 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
             }
         }
         13 => {
-            let map = object(&json, &["direction"])?;
-            if !matches!(
-                map.get("direction").and_then(Json::as_str),
-                Some("vertical" | "horizontal" | "both")
-            ) {
+            if input.u8()? > 2 {
                 return Err("invalid ScrollView direction".into());
             }
         }
-        14 => {
-            object(&json, &[])?;
-            control.data = Data::Number(0.0);
-        }
+        14 => control.data = Data::Number(0.0),
         15 => {
-            let map = object(&json, &["title"])?;
-            if text(map, "title", 128)?.is_empty() {
+            if input.text(128, "title")?.is_empty() {
                 return Err("Tab title must not be empty".into());
             }
         }
         16 => {
-            let map = object(&json, &["capacity", "mode", "width", "height"])?;
-            let context = match map.get("mode").and_then(Json::as_str) {
-                Some("2d") => true,
-                None if !map.contains_key("mode") => false,
+            let context = match input.u8()? {
+                0 => false,
+                1 => true,
                 _ => return Err("invalid Canvas mode".into()),
             };
+            let capacity = input.u16()? as usize;
             if context {
                 if !cfg!(feature = "canvas2d") {
                     return Err("Canvas 2d support is disabled in this runtime".into());
                 }
-                control.minimum = number(map, "width")?;
-                control.maximum = number(map, "height")?;
+                control.minimum = input.u16()? as f64;
+                control.maximum = input.u16()? as f64;
                 if [control.minimum, control.maximum]
                     .iter()
-                    .any(|n| n.fract() != 0.0 || !(1.0..=1024.0).contains(n))
+                    .any(|n| !(1.0..=1024.0).contains(n))
                     || control.minimum * control.maximum > 524288.0
                 {
                     return Err(
@@ -310,19 +247,16 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
                             .into(),
                     );
                 }
-            } else if map.contains_key("width") || map.contains_key("height") {
-                return Err("Canvas bitmap dimensions require 2d mode".into());
             }
-            let capacity = number(map, "capacity")?;
             let max = if context {
-                super::canvas::MAX_COMMANDS as f64
+                super::canvas::MAX_COMMANDS
             } else {
-                64.0
+                64
             };
-            if capacity.fract() != 0.0 || !(1.0..=max).contains(&capacity) {
+            if !(1..=max).contains(&capacity) {
                 return Err(format!("Canvas capacity must be 1..{max} commands"));
             }
-            control.count = capacity as usize;
+            control.count = capacity;
             control.data = if context {
                 Data::Canvas
             } else {
@@ -330,19 +264,29 @@ pub(super) fn parse(kind: u8, config: String) -> Result<Control> {
             };
         }
         17 => {
-            let map = object(&json, &["width", "height"])?;
-            control.minimum = number(map,"width")?;
-            control.maximum = number(map,"height")?;
-            if control.minimum.fract()!=0.0 || control.maximum.fract()!=0.0 || !(1.0..=640.0).contains(&control.minimum) || !(1.0..=480.0).contains(&control.maximum) || control.minimum*control.maximum>153600.0 { return Err("Invalid Video dimensions".into()); }
+            control.minimum = input.u16()? as f64;
+            control.maximum = input.u16()? as f64;
+            if !(1.0..=640.0).contains(&control.minimum)
+                || !(1.0..=480.0).contains(&control.maximum)
+                || control.minimum * control.maximum > 153600.0
+            {
+                return Err("Invalid Video dimensions".into());
+            }
         }
         _ => return Err("native widget descriptor targets an invalid widget".into()),
     }
-    control.config = config;
+    input.finish()?;
     Ok(control)
 }
 
+/// Pre-UVM37 JSON configuration; unit-test fixtures only.
+#[cfg(all(test, feature = "native-widgets"))]
+pub(super) fn parse_json(kind: u8, config: String) -> Result<Control> {
+    parse(kind, &super::widget_records::legacy::config(kind, &config)?)
+}
+
 #[cfg(not(feature = "native-widgets"))]
-pub(super) fn parse(_kind: u8, _config: String) -> Result<Control> {
+pub(super) fn parse(_kind: u8, _config: &[u8]) -> Result<Control> {
     Err("native widget support is disabled in this runtime".into())
 }
 
@@ -552,19 +496,48 @@ fn valid_date(value: &str, min: u32, max: u32) -> bool {
 }
 
 #[cfg(feature = "native-widgets")]
-pub(super) fn input(json: &str) -> Result<Value> {
-    if json.len() > 8192 {
+pub(super) fn input(text: &str) -> Result<Value> {
+    // Typed console syntax (no JSON): true | false | a finite number |
+    // text REST-OF-LINE | hex UTF8-HEX (for text containing line breaks).
+    if text.len() > 16384 {
         return Err("native input exceeds 8192 bytes".into());
     }
-    match serde_json::from_str(json).map_err(|_| "invalid native input JSON")? {
-        serde_json::Value::Bool(v) => Ok(Value::Bool(v)),
-        serde_json::Value::Number(v) => v
-            .as_f64()
-            .filter(|n| n.is_finite())
+    let text = text
+        .trim_start_matches([' ', '\t'])
+        .trim_end_matches(['\r', '\n']);
+    if let Some(rest) = text
+        .strip_prefix("text")
+        .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+    {
+        return Ok(Value::String(rest.strip_prefix(' ').unwrap_or(rest).into()));
+    }
+    if let Some(hex) = text.strip_prefix("hex ") {
+        let hex = hex.trim();
+        if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("native input hex must contain whole bytes".into());
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        return String::from_utf8(bytes)
+            .map(|text| Value::String(text.into()))
+            .map_err(|_| "native input hex must be UTF-8 text".into());
+    }
+    match text.trim_end() {
+        "true" => Ok(Value::Bool(true)),
+        "false" => Ok(Value::Bool(false)),
+        number => number
+            .parse::<f64>()
+            .ok()
+            .filter(|n| {
+                n.is_finite()
+                    && number.bytes().all(|byte| {
+                        byte.is_ascii_digit() || matches!(byte, b'-' | b'.' | b'e' | b'E' | b'+')
+                    })
+            })
             .map(Value::Number)
-            .ok_or("invalid input number".into()),
-        serde_json::Value::String(v) => Ok(Value::String(v)),
-        _ => Err("native input must be a boolean, number or string".into()),
+            .ok_or("native input must be true, false, a number, text ... or hex ...".into()),
     }
 }
 #[cfg(not(feature = "native-widgets"))]

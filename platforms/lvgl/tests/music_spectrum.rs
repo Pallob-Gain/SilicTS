@@ -1,9 +1,11 @@
 // SilicTS Music spectrum composition regression. Project license not selected.
 // Compile the real Player/Canvas modules, then inspect native RGB565 output.
-use serde_json::Value;
 use std::{fs, io::BufReader, path::Path, process::Command};
 use uvm_lvgl::{PixelFormat, Renderer};
 use uvm_runtime::{Package, Runtime};
+
+#[path = "support/scene.rs"]
+mod scene;
 
 fn run(command: &mut Command) {
     #[cfg(windows)]
@@ -133,63 +135,21 @@ drawSpectrum(levels);
     let package = Package::from_reader(BufReader::new(fs::File::open(package).unwrap())).unwrap();
     let mut runtime = Runtime::new(package, 0).unwrap();
     settle(&mut runtime);
-    let mut snapshot: Value = serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap();
-    assert_ne!(snapshot["faulted"], true, "{}", snapshot["failure"]);
-    let mut renderer =
-        Renderer::from_snapshot_with_cache_budget(&snapshot, 4 * 1024 * 1024).unwrap();
-    if let Some(default) = runtime.default_font_family() {
-        let fonts = runtime
-            .font_descriptors()
-            .iter()
-            .map(|font| {
-                runtime
-                    .load_font(font.id)
-                    .map(|owner| Box::new(owner) as Box<dyn AsRef<[u8]>>)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let families = runtime
-            .font_families()
-            .iter()
-            .map(|font| uvm_lvgl::FontFamily {
-                normal: font.normal,
-                bold: font.bold,
-            })
-            .collect();
-        // Runtime validates the exact immutable bytes retained by the renderer.
-        unsafe {
-            renderer.install_fonts(fonts, families, default).unwrap();
-        }
-    }
+    assert!(!runtime.is_faulted(), "{:?}", runtime.host_failure());
+    let mut renderer = scene::renderer(&runtime, 4 * 1024 * 1024);
     renderer.set_pixel_format(PixelFormat::Rgb565);
-    let canvas = snapshot["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["kind"] == "Canvas")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap() as usize;
-    let advance = snapshot["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["text"] == "Next test cover")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    let cancel = snapshot["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["text"] == "Cancel test frame")
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    scene::mount(&mut renderer, &runtime).unwrap();
+    let canvas = scene::widget(&runtime, Some("Canvas"), None);
+    let advance = scene::widget(&runtime, None, Some("Next test cover"));
+    let cancel = scene::widget(&runtime, None, Some("Cancel test frame"));
+    let pending = |runtime: &Runtime| match runtime.host_widgets().nth(canvas).unwrap().value {
+        uvm_runtime::host_view::WidgetValue::Canvas(view) => view.commands.len(),
+        _ => panic!("Canvas value"),
+    };
     let mut baseline = Vec::new();
     let mut active_outer_pixels = 0;
     for sample in 0..4 {
-        renderer.sync(&snapshot).unwrap();
+        scene::sync(&mut renderer, &runtime).unwrap();
         let pixels = render(&mut renderer, &runtime);
         if sample == 0 {
             baseline = pixels.clone();
@@ -242,26 +202,25 @@ drawSpectrum(levels);
             .acknowledge_canvas(canvas, renderer.canvas_sequence(canvas))
             .unwrap();
         if sample != 3 {
-            snapshot = serde_json::from_str(&runtime.command(&format!("click {advance}")).unwrap())
+            runtime
+                .command_without_snapshot(&format!("click {advance}"))
                 .unwrap();
-            assert_ne!(snapshot["faulted"], true, "{}", snapshot["failure"]);
+            assert!(!runtime.is_faulted(), "{:?}", runtime.host_failure());
             assert_eq!(
-                snapshot["widgets"][canvas]["value"]["commands"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
+                pending(&runtime),
                 0,
                 "a yielded partial frame must not submit Canvas geometry"
             );
             settle(&mut runtime);
-            snapshot = serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap();
-            assert_ne!(snapshot["faulted"], true, "{}", snapshot["failure"]);
+            assert!(!runtime.is_faulted(), "{:?}", runtime.host_failure());
         }
     }
     // A pause/clear during the first chunk publishes cached silence immediately.
     // Later continuations of the cancelled frame may not publish stale bars.
-    snapshot = serde_json::from_str(&runtime.command(&format!("click {cancel}")).unwrap()).unwrap();
-    renderer.sync(&snapshot).unwrap();
+    runtime
+        .command_without_snapshot(&format!("click {cancel}"))
+        .unwrap();
+    scene::sync(&mut renderer, &runtime).unwrap();
     let cleared = render(&mut renderer, &runtime);
     let bounds = renderer.native_rect(canvas).unwrap();
     for y in bounds.min.y as usize..bounds.max.y as usize {
@@ -278,16 +237,13 @@ drawSpectrum(levels);
         .acknowledge_canvas(canvas, cleared_sequence)
         .unwrap();
     settle(&mut runtime);
-    snapshot = serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap();
-    assert_ne!(snapshot["faulted"], true, "{}", snapshot["failure"]);
-    assert!(
-        snapshot["widgets"][canvas]["value"]["commands"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
+    assert!(!runtime.is_faulted(), "{:?}", runtime.host_failure());
+    assert_eq!(
+        pending(&runtime),
+        0,
         "cancelled continuation published stale geometry"
     );
-    renderer.sync(&snapshot).unwrap();
+    scene::sync(&mut renderer, &runtime).unwrap();
     assert_eq!(render(&mut renderer, &runtime), cleared);
     assert_eq!(renderer.canvas_sequence(canvas), cleared_sequence);
     assert!(

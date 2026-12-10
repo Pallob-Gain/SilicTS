@@ -68,6 +68,7 @@ static void dns_complete(const char *name,const ip_addr_t *address,void *context
     if(address&&IP_IS_V4(address))query->address=*address;
     query->success=address&&IP_IS_V4(address);query->done=true;
     portEXIT_CRITICAL(&job_mux);
+    wake_workers(); /* The lookup job sleeps until this answer arrives. */
 }
 static void dns_start(void *context) {
     dns_query_t *query=context;ip_addr_t address;

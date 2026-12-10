@@ -486,7 +486,9 @@ struct Group {
     fatal: Mutex<Option<String>>,
     has_fatal: AtomicBool,
     /// The host's owner wake-up, and how many joins and Promise waits the
-    /// owner has pending: workers wake it only while that count is nonzero.
+    /// owner has pending. Workers wake it for their changes while that count
+    /// is nonzero, and always for a log line, a fatal failure or a worker's
+    /// exit.
     wake: std::sync::OnceLock<Wake>,
     owner_waits: AtomicUsize,
 }
@@ -510,12 +512,16 @@ impl Group {
         }
     }
     /// Called after any change that can complete an owner join or wait, so
-    /// the owner settles it now instead of at its next idle poll.
+    /// the owner settles it now instead of at its next idle poll. A fatal
+    /// worker failure always wakes it: the owner faults the application.
     fn wake_owner(&self) {
-        if self.owner_waits.load(Ordering::Acquire) != 0 {
-            if let Some(wake) = self.wake.get() {
-                wake();
-            }
+        if self.owner_waits.load(Ordering::Acquire) != 0 || self.has_fatal.load(Ordering::Acquire) {
+            self.wake_now();
+        }
+    }
+    fn wake_now(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
         }
     }
     fn resize(&self, old: usize, new: usize) -> Result<()> {
@@ -536,6 +542,9 @@ impl Group {
         }
         self.log_bytes.fetch_add(text.len(), Ordering::AcqRel);
         logs.push_back((level, text));
+        drop(logs);
+        // The owner prints worker output; hosts may sleep until woken.
+        self.wake_now();
         Ok(())
     }
     fn wake_all(&self) {
@@ -579,7 +588,10 @@ impl Worker {
         }
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         group.wake_all();
-        group.wake_owner();
+        // Wake the owner once for every exit, not only for its joins and
+        // waits: its poll reaps the finished thread and reports an unjoined
+        // worker's failure.
+        group.wake_now();
     }
     fn done(&self) -> bool {
         self.outcome
@@ -734,6 +746,24 @@ impl State {
                     .group
                     .as_ref()
                     .is_some_and(|g| !g.logs.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+    /// True while the owner must poll again without a wake: a finished
+    /// worker's OS thread is still exiting before its join can settle, or
+    /// before it can be reaped.
+    pub fn owner_retry(&self) -> bool {
+        self.joins.iter().any(|(worker, _)| worker.done())
+            || self.children.iter().any(|worker| worker.done() && !worker.finished())
+    }
+    /// True while a registered wait can settle now, or worker output or a
+    /// fatal worker failure waits for the owner. A wait queued behind an
+    /// earlier one on the same handle gets no wake of its own.
+    pub fn owner_ready(&self) -> bool {
+        self.waits.iter().any(Wait::ready)
+            || self.owner == 0
+                && self.group.as_ref().is_some_and(|g| {
+                    g.has_fatal.load(Ordering::Acquire)
+                        || !g.logs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                })
     }
     pub fn worker(&self) -> bool {
         self.current.is_some()
@@ -1398,6 +1428,14 @@ impl Runtime {
                 Ok(None) => index += 1,
                 Ok(Some(completion)) => {
                     let wait = waits.remove(index);
+                    // A settlement can make an earlier, skipped wait on the
+                    // same handle ready (a send fills the queue a receive
+                    // waits on): retry from that handle's first remaining
+                    // wait, so each handle settles in registration order.
+                    index = waits[..index]
+                        .iter()
+                        .position(|other| Arc::ptr_eq(&other.handle, &wait.handle))
+                        .unwrap_or(index);
                     if let Err(error) = settle_wait(&mut self.native, &wait.promise, completion) {
                         self.platform_failure(error, "thread");
                         return true;
@@ -1550,6 +1588,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         widgets: Vec::new(),
         dependencies: Vec::new(),
         updates: Vec::new(),
+        style_revision: 0,
         metrics: Metrics::default(),
         disposed: false,
         faulted: false,
@@ -1954,6 +1993,85 @@ impl NativeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_owner_wait_is_ready_work_without_a_wake() {
+        // A send queued behind a pending receive on the same SignalQueue gets
+        // no wake of its own, so an idle host must see it as ready work.
+        let queue = Arc::new(Handle {
+            group: Weak::new(),
+            kind: Kind::Queue,
+            resource: Mutex::new(Resource {
+                capacity: 1,
+                ..Resource::default()
+            }),
+            wake: Condvar::new(),
+            worker: None,
+        });
+        let mut scheduler = async_state::Scheduler::default();
+        let mut state = State::default();
+        state.waits.push(Wait {
+            handle: queue.clone(),
+            kind: WaitKind::Receive,
+            promise: scheduler.promise().unwrap(),
+        });
+        assert!(!state.owner_ready());
+        state.waits.push(Wait {
+            handle: queue.clone(),
+            kind: WaitKind::Send(Some(Data::Undefined)),
+            promise: scheduler.promise().unwrap(),
+        });
+        assert!(state.owner_ready());
+    }
+
+    #[test]
+    fn a_finished_worker_wakes_the_owner_and_is_retried_until_reaped() {
+        let group = Arc::new(Group::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let _ = group.wake.set(Arc::new(move || {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }));
+        let (release, exit) = std::sync::mpsc::channel::<()>();
+        let worker = Arc::new(Worker {
+            id: 1,
+            stop: AtomicBool::new(false),
+            control: ExecutionControl::default(),
+            outcome: Mutex::new(None),
+            native: Mutex::new(Some(std::thread::spawn(move || {
+                let _ = exit.recv();
+            }))),
+            observed: AtomicBool::new(false),
+            group: Arc::downgrade(&group),
+            outcome_bytes: AtomicUsize::new(0),
+        });
+        let mut state = State::default();
+        state.children.push(worker.clone());
+        assert!(!state.owner_retry());
+        // The owner has no joins or waits, yet the exit still wakes it once.
+        worker.finish(Outcome::Stopped, &group);
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        // Until its OS thread has exited and been reaped, the owner retries.
+        assert!(state.owner_retry());
+        release.send(()).unwrap();
+        while !worker
+            .native
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            std::thread::yield_now();
+        }
+        worker.reap();
+        assert!(!state.owner_retry());
+        // Worker output is ready work for the owner and wakes it too.
+        state.group = Some(group.clone());
+        assert!(!state.owner_ready());
+        group.log("info", "x".into()).unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 2);
+        assert!(state.owner_ready());
+    }
 
     #[test]
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]

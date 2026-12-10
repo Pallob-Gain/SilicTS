@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -25,7 +26,7 @@ async function run(source, { fault = false, reset = false, budget, commands = []
 		const timeout = setTimeout(() => { child.kill(); reject(new Error(`Async execution timed out: ${stderr}\n${logs.join('\n')}`)); }, 10000);
 		child.on('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', value => { stderr += value; });
-		child.stdout.on('data', value => {
+		replyLines(child.stdout).on('data', value => {
 			pending += value;
 			let end;
 			while ((end = pending.indexOf('\n')) >= 0) {
@@ -64,7 +65,8 @@ test('UVM26 policy preserves immediate synchronous startup failure and GPIO clea
 	assert.equal(result.snapshots[0].faulted, true);
 	assert.deepEqual(result.snapshots[0].gpio, []);
 	assert.deepEqual(result.snapshots[0].logs, ['cleanup']);
-	assert.equal('boardPolicy' in result.snapshots[0].application, false);
+	// Snapshots carry no static package metadata (host protocol v1), so no board policy.
+	assert.equal('application' in result.snapshots[0], false);
 });
 
 test('UVM26 policy preserves top-level await and explicit async Promise ordering', async () => {

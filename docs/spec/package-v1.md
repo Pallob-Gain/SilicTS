@@ -56,9 +56,9 @@ Bindings collect LOAD_STATE dependencies on evaluation. Events run before a sing
 
 ## Desktop process protocol
 
-Rust binary: `uvm-runtime PACKAGE [--budget N]`. It verifies and mounts the package, writes one JSON snapshot line to stdout, then accepts line-oriented commands on stdin. Diagnostics go to stderr. No prompts or logging on stdout. Flush each reply. Command lines have a bounded length. EOF exits. An invalid package exits nonzero without a success snapshot.
+Rust binary: `uvm-runtime PACKAGE [--budget N]`. It verifies and mounts the package, writes one snapshot (originally a JSON line, now a binary frame) to stdout, then accepts line-oriented commands on stdin. Diagnostics go to stderr. No prompts or logging on stdout. Flush each reply. Command lines have a bounded length. EOF exits. An invalid package exits nonzero without a success snapshot.
 
-Commands: `click WIDGET_ID`, `snapshot`, `reset`, `dispose`, `quit`. Each command except quit emits exactly one JSON line. Invalid commands reply with an error but do not execute application code. click on a non-Button or Button without a handler is an error. After dispose, snapshot works with an empty widget list; click fails; reset remounts. quit exits normally without a reply.
+Commands: `click WIDGET_ID`, `snapshot`, `reset`, `dispose`, `quit`. Each command except quit emits exactly one reply (originally a JSON line; current runtimes write binary frames, see [host protocol v1](host-protocol-v1.md)). Invalid commands reply with an error but do not execute application code. click on a non-Button or Button without a handler is an error. After dispose, snapshot works with an empty widget list; click fails; reset remounts. quit exits normally without a reply.
 
 Snapshot shape (initial reply and every successful command):
 

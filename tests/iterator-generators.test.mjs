@@ -6,6 +6,7 @@ import {resolve,join} from 'node:path';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
 import {cases} from './iterator-generators-fixtures.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 const root=resolve(import.meta.dirname,'..'),output=join(root,'out','iterator-generators');mkdirSync(output,{recursive:true});
 const runtime=join(root,process.env.CARGO_TARGET_DIR??'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 for(const [index,fixture] of cases.entries())test(fixture.name,async()=>{
@@ -15,6 +16,6 @@ for(const [index,fixture] of cases.entries())test(fixture.name,async()=>{
  const package_=compileSource(source,{fileName:join(output,`case-${index}.ts`)}),file=join(output,`case-${index}.uvm`);writeFileSync(file,package_);
  const logs=[];let pending='',stderr='';const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
  await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{child.kill();reject(new Error('Timeout '+logs.join('|')+stderr));},10000);
- child.on('error',reject);child.stderr.on('data',chunk=>stderr+=chunk);child.stdout.on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(!line.trim())continue;try{const snapshot=JSON.parse(line);assert.equal(snapshot.faulted,false,line);logs.push(...snapshot.logs);if(snapshot.logs.includes(marker))child.stdin.end('quit\n');}catch(error){clearTimeout(timeout);child.kill();reject(error);}}});child.on('close',code=>{clearTimeout(timeout);try{assert.equal(code,0,stderr);resolve();}catch(error){reject(error);}});});
+ child.on('error',reject);child.stderr.on('data',chunk=>stderr+=chunk);replyLines(child.stdout).on('data',chunk=>{pending+=chunk;let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(!line.trim())continue;try{const snapshot=JSON.parse(line);assert.equal(snapshot.faulted,false,line);logs.push(...snapshot.logs);if(snapshot.logs.includes(marker))child.stdin.end('quit\n');}catch(error){clearTimeout(timeout);child.kill();reject(error);}}});child.on('close',code=>{clearTimeout(timeout);try{assert.equal(code,0,stderr);resolve();}catch(error){reject(error);}});});
  assert.deepEqual(logs,oracle.stdout.trimEnd().split(/\r?\n/));
 });

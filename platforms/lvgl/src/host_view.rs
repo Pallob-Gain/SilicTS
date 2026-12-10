@@ -1,8 +1,12 @@
 // SilicTS typed owner-thread renderer bridge. Project license not yet selected.
-//! Static scene metadata is validated once at mount. Subsequent updates carry
-//! only borrowed dynamic values; they never encode or parse a JSON snapshot.
-use super::{Asset, DEFAULT_CACHE_BYTES, MAX_CACHE_BYTES, MAX_WIDGETS, Renderer, controls};
-use serde_json::{Value, json};
+//! Static scene metadata arrives as compiled UVM37 style/configuration records
+//! and is decoded once at mount. Updates carry only borrowed typed values; this
+//! path never builds, encodes or parses JSON.
+use super::records::{ControlConfig, ControlValue, StyleProps};
+use super::{
+    Asset, DEFAULT_CACHE_BYTES, Inherited, MAX_CACHE_BYTES, MAX_WIDGETS, NodeInput, Renderer,
+    Resolved, controls, resolve_style,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,48 +30,32 @@ pub enum WidgetValue<'a> {
 }
 
 impl WidgetValue<'_> {
-    fn matches(self, value: &Value) -> bool {
-        match self {
-            Self::Canvas(_) => false,
-            Self::None => value.is_null(),
-            Self::Bool(v) => value.as_bool() == Some(v),
-            Self::Number(v) => v.is_finite() && value.as_f64() == Some(v),
-            Self::Text(v) => value.as_str() == Some(v),
-            Self::Chart(rows) => value.as_array().is_some_and(|other| {
-                rows.len() == other.len()
-                    && rows.iter().zip(other).all(|(row, other)| {
-                        other.as_array().is_some_and(|other| {
-                            row.len() == other.len()
-                                && row
-                                    .iter()
-                                    .zip(other)
-                                    .all(|(v, other)| v.is_finite() && other.as_f64() == Some(*v))
-                        })
+    fn matches(self, value: &ControlValue) -> bool {
+        match (self, value) {
+            (Self::None, ControlValue::Null) => true,
+            (Self::Bool(v), ControlValue::Bool(old)) => v == *old,
+            (Self::Number(v), ControlValue::Number(old)) => v.is_finite() && v == *old,
+            (Self::Text(v), ControlValue::Text(old)) => v == old,
+            (Self::Chart(rows), ControlValue::Rows(old)) => {
+                rows.len() == old.len()
+                    && rows.iter().zip(old).all(|(row, old)| {
+                        row.len() == old.len()
+                            && row.iter().zip(old).all(|(v, old)| v.is_finite() && v == old)
                     })
-            }),
+            }
+            _ => false,
         }
     }
 
-    fn json(self) -> Result<Value, String> {
+    /// Owned retained value. Canvas batches are handled by the caller.
+    fn typed(self) -> Result<ControlValue, String> {
         Ok(match self {
-            Self::Canvas(batch) => batch.json()?,
-            Self::None => Value::Null,
-            Self::Bool(value) => Value::Bool(value),
-            Self::Number(value) if value.is_finite() => {
-                // The snapshot writes integral f64 values as JSON integers.
-                // Preserve that representation for selected-tab/dropdown checks.
-                if value.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&value) {
-                    Value::from(value as u64)
-                } else if value.fract() == 0.0
-                    && (-9_223_372_036_854_775_808.0..0.0).contains(&value)
-                {
-                    Value::from(value as i64)
-                } else {
-                    Value::from(value)
-                }
-            }
+            Self::Canvas(_) => return Err("Canvas commands require a 2D Canvas".into()),
+            Self::None => ControlValue::Null,
+            Self::Bool(value) => ControlValue::Bool(value),
+            Self::Number(value) if value.is_finite() => ControlValue::Number(value),
             Self::Number(_) => return Err("Widget value must be finite".into()),
-            Self::Text(value) if value.len() <= 65536 => Value::from(value),
+            Self::Text(value) if value.len() <= 65536 => ControlValue::Text(value.to_owned()),
             Self::Text(_) => return Err("Invalid widget text".into()),
             Self::Chart(rows) => {
                 // Chart series (up to 8) and Canvas command lists (up to 64) share this
@@ -79,11 +67,7 @@ impl WidgetValue<'_> {
                 {
                     return Err("Invalid Chart data".into());
                 }
-                Value::Array(
-                    rows.iter()
-                        .map(|row| Value::Array(row.iter().copied().map(Value::from).collect()))
-                        .collect(),
-                )
+                ControlValue::Rows(rows.to_vec())
             }
         })
     }
@@ -93,6 +77,12 @@ impl WidgetValue<'_> {
 pub struct WidgetState<'a> {
     pub id: usize,
     pub text: &'a str,
+    /// Compiled UVM37 style record (docs/spec/package-v37.md), including any
+    /// values written by reactive style bindings.
+    pub style: &'a [u8],
+    /// Changes whenever reactive style bindings rewrite `style`; updates
+    /// re-decode the record only when it differs from the mounted revision.
+    pub style_revision: u32,
     pub visible: Option<bool>,
     pub enabled: bool,
     pub clickable: bool,
@@ -104,8 +94,8 @@ pub struct WidgetDescriptor<'a> {
     pub state: WidgetState<'a>,
     pub parent: Option<usize>,
     pub kind: &'a str,
-    pub style: &'a str,
-    pub config: Option<&'a str>,
+    /// Compiled UVM37 native-control configuration record.
+    pub config: Option<&'a [u8]>,
     pub variant: Option<&'a str>,
     pub font_family: Option<usize>,
     pub asset: Option<usize>,
@@ -152,58 +142,65 @@ impl Renderer {
         Self::with_decoded_assets(assets, cache_bytes)
     }
 
-    /// Mount a typed immutable scene using the same validation as the diagnostic
-    /// snapshot path. Styles/configuration are parsed only here, never on updates.
-    /// Install validated font owners before mounting any packaged font references.
+    /// Mount a typed immutable scene. Compiled style/configuration records are
+    /// decoded only here, never on updates. Install validated font owners before
+    /// mounting any packaged font references.
     pub fn mount_widgets<'a>(
         &mut self,
         widgets: impl IntoIterator<Item = WidgetDescriptor<'a>>,
     ) -> Result<(), String> {
-        let mut records = Vec::new();
+        let mut nodes = Vec::new();
         for widget in widgets {
-            if records.len() >= MAX_WIDGETS {
+            if nodes.len() >= MAX_WIDGETS {
                 return Err("Too many renderer widgets".into());
             }
             let state = widget.state;
-            let mut record = json!({
-                "id":state.id, "parent":widget.parent, "kind":widget.kind,
-                "text":state.text, "style":widget.style, "enabled":state.enabled,
-                "clickable":state.clickable,
-            });
-            if let Some(visible) = state.visible {
-                record["visible"] = visible.into();
-            }
-            if controls::kind(widget.kind).is_some() || matches!(widget.kind, "Progress" | "Slider")
-            {
-                record["value"] = state.value.json()?;
-            } else if !matches!(state.value, WidgetValue::None) {
-                return Err("Only native controls, Progress and Slider have values".into());
-            }
-            if let Some(config) = widget.config {
-                if config.len() > 8192 {
-                    return Err("Native widget configuration exceeds 8192 bytes".into());
+            let native = controls::kind(widget.kind).is_some();
+            let config = widget
+                .config
+                .map(|record| {
+                    if record.len() > 8192 {
+                        return Err("Native widget configuration exceeds 8192 bytes".to_string());
+                    }
+                    ControlConfig::decode(widget.kind, record)
+                })
+                .transpose()?;
+            let (value, canvas) = if native || matches!(widget.kind, "Progress" | "Slider") {
+                match state.value {
+                    WidgetValue::Canvas(view) => (Some(ControlValue::Null), Some(view.owned()?)),
+                    value => (Some(value.typed()?), None),
                 }
-                record["config"] = serde_json::from_str(config)
-                    .map_err(|error| format!("Invalid widget config: {error}"))?;
-            }
-            if let Some(variant) = widget.variant {
-                record["variant"] = variant.into();
-            }
-            if let Some(family) = widget.font_family {
-                record["fontFamily"] = family.into();
-            }
-            if let Some(asset) = widget.asset {
-                record["asset"] = asset.into();
-            }
-            if let Some(fit) = widget.fit {
-                record["fit"] = fit.into();
-            }
-            records.push(record);
+            } else if matches!(state.value, WidgetValue::None) {
+                (None, None)
+            } else {
+                return Err("Only native controls, Progress and Slider have values".into());
+            };
+            let input = NodeInput {
+                id: state.id,
+                parent: widget.parent,
+                kind: widget.kind,
+                text: state.text,
+                style: StyleProps::decode(state.style)?,
+                style_revision: state.style_revision,
+                visible: state.visible,
+                enabled: Some(state.enabled),
+                clickable: Some(state.clickable),
+                config,
+                value,
+                canvas,
+                variant: widget.variant,
+                font_family: widget.font_family,
+                asset: widget.asset,
+                fit: widget.fit,
+            };
+            self.push_node(&mut nodes, input)?;
         }
-        self.sync(&json!({"widgets":records}))
+        self.install_nodes(nodes)
     }
 
-    /// Update a mounted scene without re-parsing its static styles/configuration.
+    /// Update a mounted scene without re-decoding its static configuration.
+    /// Styles are re-decoded only for widgets whose style revision changed;
+    /// their descendants re-resolve inherited colors, font size and weight.
     /// Validate the complete update before mutating retained nodes, so invalid or
     /// stale input cannot partially replace a scene or disturb native focus/scroll.
     pub fn sync_widget_values<'a>(
@@ -217,8 +214,11 @@ impl Renderer {
             enabled: bool,
             interactive: bool,
             value: f64,
-            control: Option<Value>,
+            control: Option<ControlValue>,
             canvas: Option<super::canvas::Batch>,
+            restyle: Option<(u32, Resolved)>,
+            /// New inherited values for descendants when they changed.
+            inherit: Option<Inherited>,
         }
         let mut updates: Vec<Update<'a>> = Vec::with_capacity(self.nodes.len());
         for (id, state) in widgets.into_iter().enumerate() {
@@ -241,6 +241,19 @@ impl Renderer {
                 return Err("Only non-root Views have visibility".into());
             }
             let enabled = state.enabled && node.parent.is_none_or(|parent| updates[parent].enabled);
+            let parent_inherit = node.parent.and_then(|parent| updates[parent].inherit);
+            let (restyle, inherit) =
+                if state.style_revision != node.style_revision || parent_inherit.is_some() {
+                    let props = StyleProps::decode(state.style)?;
+                    let parent = parent_inherit
+                        .or_else(|| node.parent.map(|parent| self.nodes[parent].inherited()));
+                    let resolved = resolve_style(&node.kind, &props, parent)?;
+                    let inherited = resolved.inherited();
+                    let inherit = (inherited != node.inherited()).then_some(inherited);
+                    (Some((state.style_revision, resolved)), inherit)
+                } else {
+                    (None, None)
+                };
             let interactive = state.clickable && enabled;
             let value = if matches!(node.kind.as_str(), "Progress" | "Slider") {
                 let WidgetValue::Number(value) = state.value else {
@@ -254,7 +267,7 @@ impl Renderer {
                 0.0
             };
             let canvas = if let WidgetValue::Canvas(batch) = state.value {
-                if node.kind != "Canvas" || node.config["mode"] != "2d" {
+                if node.kind != "Canvas" || !node.config.context {
                     return Err("Canvas commands require a 2D Canvas".into());
                 }
                 Some(batch.owned()?)
@@ -264,16 +277,18 @@ impl Renderer {
             let control = if canvas.is_some() || state.value.matches(&node.control_value) {
                 None
             } else {
-                let value = state.value.json()?;
+                let value = state.value.typed()?;
                 if controls::kind(&node.kind).is_some() {
                     controls::validate(&node.kind, &node.config, &value)?;
-                } else if !matches!(node.kind.as_str(), "Progress" | "Slider") && !value.is_null() {
+                } else if !matches!(node.kind.as_str(), "Progress" | "Slider")
+                    && value != ControlValue::Null
+                {
                     return Err("Only native controls, Progress and Slider have values".into());
                 }
                 if node.kind == "TabView"
                     && value
-                        .as_u64()
-                        .is_none_or(|value| value as usize >= node.children.len())
+                        .index()
+                        .is_none_or(|value| value >= node.children.len())
                 {
                     return Err("TabView selection is outside its tabs".into());
                 }
@@ -288,6 +303,8 @@ impl Renderer {
                 value,
                 control,
                 canvas,
+                restyle,
+                inherit,
             });
         }
         if updates.len() != self.nodes.len() {
@@ -295,7 +312,12 @@ impl Renderer {
         }
         for update in updates {
             let node = &mut self.nodes[update.id];
-            let changed = node.text != update.text
+            let restyled = update.restyle.is_some_and(|(revision, resolved)| {
+                node.style_revision = revision;
+                node.apply(resolved)
+            });
+            let changed = restyled
+                || node.text != update.text
                 || node.visible != update.visible
                 || node.enabled != update.enabled
                 || node.interactive != update.interactive
@@ -338,11 +360,15 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::fixtures::{config as record, style};
+    use serde_json::json;
 
     fn state<'a>(id: usize, text: &'a str, value: WidgetValue<'a>) -> WidgetState<'a> {
         WidgetState {
             id,
             text,
+            style: &[0],
+            style_revision: 0,
             visible: None,
             enabled: true,
             clickable: true,
@@ -358,13 +384,16 @@ mod tests {
             parent: if state.id == 0 { None } else { Some(0) },
             state,
             kind,
-            style: "{}",
-            config,
+            config: config.map(|config| record(kind, config)),
             variant: None,
             font_family: None,
             asset: None,
             fit: None,
         }
+    }
+    fn with_style<'a>(json: &str, mut widget: WidgetDescriptor<'a>) -> WidgetDescriptor<'a> {
+        widget.state.style = style(json);
+        widget
     }
     fn empty() -> Renderer {
         Renderer::with_asset_descriptors([], DEFAULT_CACHE_BYTES).unwrap()
@@ -468,16 +497,69 @@ mod tests {
     }
 
     #[test]
+    fn style_revisions_restyle_the_node_and_inheriting_descendants_only() {
+        let mut renderer = empty();
+        let (white, red, green) = (
+            style(r##"{"color":"#ffffff"}"##),
+            style(r##"{"color":"#ff0000","fontSize":20}"##),
+            style(r##"{"color":"#00ff00"}"##),
+        );
+        let scene = |root: &'static [u8], revision| {
+            [
+                WidgetState {
+                    style: root,
+                    style_revision: revision,
+                    ..state(0, "", WidgetValue::None)
+                },
+                state(1, "inherits", WidgetValue::None),
+                WidgetState {
+                    style: green,
+                    ..state(2, "own color", WidgetValue::None)
+                },
+            ]
+        };
+        renderer
+            .mount_widgets(scene(white, 0).map(|state| WidgetDescriptor {
+                state,
+                ..descriptor(state, if state.id == 0 { "View" } else { "Text" }, None)
+            }))
+            .unwrap();
+        renderer.update(160, 100, true).unwrap();
+        // An unchanged revision is not re-decoded, even if the bytes differ.
+        renderer.sync_widget_values(scene(red, 0)).unwrap();
+        assert_eq!(renderer.dirty_nodes, [false; 3]);
+        renderer.sync_widget_values(scene(red, 7)).unwrap();
+        assert_eq!(renderer.dirty_nodes, [true, true, true]);
+        let rgb = crate::Color::rgb;
+        assert_eq!(renderer.nodes[0].color, rgb(255, 0, 0));
+        assert_eq!(renderer.nodes[1].color, rgb(255, 0, 0));
+        assert_eq!(renderer.nodes[1].font_size, 20.0);
+        // The explicit child color is kept; only the inherited font size changed.
+        assert_eq!(renderer.nodes[2].color, rgb(0, 255, 0));
+        assert_eq!(renderer.nodes[2].font_size, 20.0);
+        renderer.update(160, 100, true).unwrap();
+        renderer.sync_widget_values(scene(red, 7)).unwrap();
+        assert_eq!(renderer.dirty_nodes, [false; 3]);
+        // Kind rules apply to reactive records before anything is mutated.
+        let invalid = style(r#"{"borderWidth":2}"#);
+        let mut states = scene(red, 7);
+        states[1] = WidgetState {
+            style: invalid,
+            style_revision: 8,
+            ..states[1]
+        };
+        assert!(renderer.sync_widget_values(states).is_err());
+        assert_eq!(renderer.nodes[1].style_revision, 0);
+    }
+
+    #[test]
     fn unchanged_async_updates_reuse_layout_and_preserve_input_until_values_change() {
         let mut renderer = empty();
         renderer
             .mount_widgets([
                 descriptor(state(0, "", WidgetValue::None), "View", None),
                 descriptor(state(1, "before", WidgetValue::None), "Text", None),
-                WidgetDescriptor {
-                    style: r#"{"width":60,"height":30}"#,
-                    ..descriptor(state(2, "Tap", WidgetValue::None), "Button", None)
-                },
+                with_style(r#"{"width":60,"height":30}"#, descriptor(state(2, "Tap", WidgetValue::None), "Button", None)),
             ])
             .unwrap();
         renderer.update(160, 100, true).unwrap();
@@ -606,18 +688,12 @@ mod tests {
         let mut renderer = empty();
         renderer
             .mount_widgets([
-                WidgetDescriptor {
-                    style: r##"{"width":16,"height":16,"backgroundColor":"#000000"}"##,
-                    ..descriptor(state(0, "", WidgetValue::None), "View", None)
-                },
-                WidgetDescriptor {
-                    style: r#"{"width":16,"height":16}"#,
-                    ..descriptor(
+                with_style(r##"{"width":16,"height":16,"backgroundColor":"#000000"}"##, descriptor(state(0, "", WidgetValue::None), "View", None)),
+                with_style(r#"{"width":16,"height":16}"#, descriptor(
                         state(1, "", WidgetValue::None),
                         "Canvas",
                         Some(r#"{"mode":"2d","width":16,"height":16,"capacity":32}"#),
-                    )
-                },
+                    )),
             ])
             .unwrap();
         renderer.update(16, 16, true).unwrap();
@@ -698,18 +774,12 @@ mod tests {
         renderer.set_pixel_format(crate::PixelFormat::Rgb565);
         renderer
             .mount_widgets([
-                WidgetDescriptor {
-                    style: r#"{"width":32,"height":16}"#,
-                    ..descriptor(state(0, "", WidgetValue::None), "View", None)
-                },
-                WidgetDescriptor {
-                    style: r#"{"width":32,"height":16}"#,
-                    ..descriptor(
+                with_style(r#"{"width":32,"height":16}"#, descriptor(state(0, "", WidgetValue::None), "View", None)),
+                with_style(r#"{"width":32,"height":16}"#, descriptor(
                         state(1, "", WidgetValue::None),
                         "Video",
                         Some(r#"{"width":32,"height":16}"#),
-                    )
-                },
+                    )),
             ])
             .unwrap();
         renderer.update(32, 16, true).unwrap();
@@ -752,8 +822,7 @@ mod tests {
         let mut renderer = empty();
         renderer.mount_widgets([
             descriptor(state(0,"",WidgetValue::None),"View",None),
-            WidgetDescriptor { style:r#"{"width":240,"height":40}"#,
-                ..descriptor(state(1,"",WidgetValue::Text("")),"TextInput",Some(r#"{"placeholder":"Name","maxLength":16,"password":false,"keyboard":true}"#)) },
+            with_style(r#"{"width":240,"height":40}"#, descriptor(state(1,"",WidgetValue::Text("")),"TextInput",Some(r#"{"placeholder":"Name","maxLength":16,"password":false,"keyboard":true}"#))),
         ]).unwrap();
         renderer.update(320, 240, true).unwrap();
         let point = renderer.native_rect(1).unwrap().center();

@@ -9,6 +9,8 @@ import { deflateSync } from 'node:zlib';
 import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { crc32, encodePackage } from '../compiler/bytecode.mjs';
 import { decodePng, ImageAssets, panelPixels } from '../compiler/assets.mjs';
+import { createBoardPolicy } from '../hardware/catalog.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -48,11 +50,11 @@ function compile(children = '<Image source={logo}/>', { imports = '', prefix = '
 }
 function execute(binary, commands = [], options = {}) {
 	const file = asset(`${sequence++}.uvm`, binary);
-	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'utf8', timeout: 10000,
-		maxBuffer: 16 * 1024 * 1024, input: [...commands, 'quit', ''].join('\n'), ...options });
+	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'latin1', timeout: 10000,
+		maxBuffer: 16 * 1024 * 1024, input: Buffer.from([...commands, 'quit', ''].join('\n')), ...options });
 	assert.equal(result.error, undefined);
 	assert.equal(result.status, 0, result.stderr);
-	return result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+	return decodeReplies(runtime, file, result.stdout);
 }
 
 test('every supported PNG color type and bit depth normalizes to straight RGBA8', () => {
@@ -131,12 +133,12 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 	const binary = compileSource(`import {render} from '@uvm/ui'; import {createDisplay} from '@uvm/display';
 		import {Screen} from './screen'; const display=createDisplay({driver:'virtual',width:320,height:240});render(Screen,{display});`,
 	{ fileName: join(temporary, 'main.ts'), files: { 'screen.tsx': component } });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	for (const name of ['logo.png', 'other.png', 'same.png']) rmSync(join(temporary, name));
 	const [mounted, reply, clicked, reset, again] = execute(binary, ['assets', 'click 5', 'reset', 'assets'], { cwd: output });
 	assert.equal(mounted.faulted, false);
 	assert.deepEqual(mounted.assets.map(({ width, height }) => [width, height]), [[2, 1], [1, 2]]);
-	assert.deepEqual(mounted.widgets.slice(1, 4).map(({ kind, asset, fit, style }) => [kind, asset, fit, JSON.parse(style).width, JSON.parse(style).height]),
+	assert.deepEqual(mounted.widgets.slice(1, 4).map(({ kind, asset, fit, style }) => [kind, asset, fit, style.width, style.height]),
 		[['Image', 0, 'contain', 2, 1], ['Image', 1, 'cover', 8, 16], ['Image', 0, 'stretch', 12, 6]]);
 	assert.equal(reply.type, 'assets'); assert.deepEqual(reply, again);
 	assert.deepEqual(reply.assets.map(item => Buffer.from(item.data, 'base64')), [redGreen, blueWhite]);
@@ -177,7 +179,7 @@ test('GUI packages retain UART callbacks and exception handlers compiled after a
 		imports: `import {uart} from '@uvm/hardware';`,
 		prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});serial.onReadable(()=>{let value=serial.read();while(value!==null){serial.write(value);value=serial.read();}});`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
 	const replies = execute(binary, ['click 2', 'serial 1 00ff80', 'assets']);
 	assert.equal(replies[1].faulted, false);
 	assert.deepEqual(replies[1].logs, ['Error: click']); assert.deepEqual(replies[1].logLevels, ['error']);
@@ -208,7 +210,7 @@ test('panel conversion keeps LVGL RGB565 truncation and adds an alpha plane only
 	assert.deepEqual([panel.assets[0].format, panel.bytes], ['rgb565', 4]);
 });
 
-test('board targets compile images to RGB565 panel data in UVM36 while desktop keeps RGBA8', () => {
+test('board targets compile images to RGB565 panel data in UVM37 GUI packages while desktop keeps RGBA8', () => {
 	asset('logo.png', rgba(2, 1, redGreen));
 	asset('opaque.png', rgba(1, 2, Buffer.from([0x87, 0x45, 0x23, 255, 255, 255, 255, 255])));
 	const source = `import {View,Image,render} from '@silicts/ui'; import {createDisplay} from '@silicts/display';
@@ -217,11 +219,11 @@ test('board targets compile images to RGB565 panel data in UVM36 while desktop k
 		function Screen(){return <View><Image source={logo}/><Image source={opaque}/></View>;} render(Screen,{display});`;
 	const fileName = join(temporary, 'panel.tsx'), target = 'uvm-esp32s3-reference';
 	const desktop = compileSource(source, { fileName });
-	assert.equal(desktop.toString('ascii', 0, 4), 'UVMR');
+	assert.equal(desktop.toString('ascii', 0, 4), 'UVMb');
 	assert.deepEqual(execute(desktop)[0].assets.map(({ kind, byteLength }) => [kind, byteLength]), [['rgba8', 8], ['rgba8', 8]]);
 	const board = compileSource(source, { fileName, target });
-	assert.equal(board.toString('ascii', 0, 4), 'UVMa');
-	assert.deepEqual([board.readUInt16LE(4), board.readUInt16LE(6)], [36, 36]);
+	assert.equal(board.toString('ascii', 0, 4), 'UVMb');
+	assert.deepEqual([board.readUInt16LE(4), board.readUInt16LE(6)], [37, 37]);
 	const pixels = [[0x00, 0xf8, 0xe0, 0x07, 255, 128], [0x24, 0x82, 0xff, 0xff]];
 	const [mounted, reply] = execute(board, ['assets']);
 	assert.equal(mounted.faulted, false);
@@ -237,15 +239,23 @@ test('board targets compile images to RGB565 panel data in UVM36 while desktop k
 	for (const item of artifact.assets) writeFileSync(join(temporary, item.path), item.data);
 	const [, externalReply] = execute(artifact.binary, ['assets']);
 	assert.deepEqual(externalReply.assets.map(item => [...Buffer.from(item.data, 'base64')]), pixels);
-	// Packages older than UVM36 cannot carry panel formats.
-	const older = Buffer.from(board);
-	older.write('UVMZ', 0, 'ascii'); older.writeUInt16LE(35, 4); older.writeUInt16LE(35, 6);
-	const rejected = spawnSync(runtime, [asset(`${sequence++}.uvm`, older)], { cwd: root, encoding: 'utf8', timeout: 10000, input: 'quit\n' });
-	assert.notEqual(rejected.status, 0);
-	assert.match(rejected.stdout + rejected.stderr, /unsupported asset kind/);
+	// Packages older than UVM36 cannot carry panel formats. GUI packages are
+	// UVM37 with an incompatible widget layout, so relabel a headless v36 one.
 	const program = { minimumVersion: 35, constants: [], states: [], functions: [], widgets: [], bindings: [], events: [], handlers: [], startup: 0,
 		application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null },
 		assets: [{ width: 1, height: 1, format: 'rgb565', data: Buffer.alloc(2) }], imageRefs: [] };
+	const application = { ...program.application, peripherals: [], uarts: [] };
+	application.boardPolicy = createBoardPolicy('desktop', application);
+	// Startup is CONST r0 <- null; RETURN r0.
+	const older = encodePackage({ ...program, constants: ['startup', null], functions: [{ name: 0, registers: 1, instructions: [[0, 0, 1, 0], [16, 0, 0, 0]] }],
+		minimumVersion: 36, application, propertyBindings: [], progress: [], dataCallbacks: [], callables: [], nativeImports: [], resources: [], gpioCallbacks: [] });
+	assert.equal(older.readUInt16LE(4), 36);
+	const [accepted] = execute(older, ['assets']);
+	assert.deepEqual(accepted.assets.map(({ kind, byteLength }) => [kind, byteLength]), [['rgb565', 2]]);
+	older.write('UVMZ', 0, 'ascii'); older.writeUInt16LE(35, 4); older.writeUInt16LE(35, 6);
+	const rejected = spawnSync(runtime, [asset(`${sequence++}.uvm`, older)], { cwd: root, encoding: 'latin1', timeout: 10000, input: 'quit\n' });
+	assert.notEqual(rejected.status, 0);
+	assert.match(rejected.stdout + rejected.stderr, /unsupported asset kind/);
 	assert.throws(() => encodePackage(program), /require UVM36/);
 	program.assets[0].format = 'rgb888';
 	assert.throws(() => encodePackage(program), /Unsupported image asset format rgb888/);

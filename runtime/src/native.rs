@@ -354,7 +354,7 @@ impl Import {
     }
     pub fn version(self) -> u16 {
         match self {
-            Self::ResourceReadOwned => 2,
+            Self::ResourceInfo | Self::ResourceReadOwned => 2,
             Self::External(binding) => binding.version,
             Self::Async(binding) => binding.version,
             _ => 1,
@@ -497,7 +497,8 @@ pub(super) fn read_imports(
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
             ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
-            ("uvm.resource.info", 1) => Import::ResourceInfo,
+            // Version 2 returns typed metadata; the JSON-string version is gone.
+            ("uvm.resource.info", 2) => Import::ResourceInfo,
             ("uvm.resource.read", 1) => Import::ResourceRead,
             ("uvm.resource.read", 2) => Import::ResourceReadOwned,
             #[cfg(feature = "threading")]
@@ -637,10 +638,7 @@ pub(super) fn invoke(
             return Ok(Value::Null);
         }
         Import::ResourceInfo => {
-            let Value::String(route) = arguments[0] else {
-                return Err("resource route must be a string".into());
-            };
-            return Ok(Value::String(assets.resource_info(route)));
+            return Err("resource info requires an execution storage budget".into());
         }
         Import::ResourceRead => {
             return Ok(Value::Buffer(Rc::from(read_resource(arguments, assets)?)));

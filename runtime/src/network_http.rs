@@ -1,4 +1,4 @@
-// SilicTS bounded HTTP framing and native configuration. No project license yet.
+// SilicTS bounded HTTP framing and response headers. No project license yet.
 use std::collections::BTreeMap;
 
 use super::{MAX_BODY, MAX_HEADERS};
@@ -120,208 +120,31 @@ impl Head {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Scalar {
-    Text(String),
-    Number(f64),
-    Bool(bool),
-    Null,
-}
-
-/// Native options are deliberately flat and small. Parsing never allocates VM
-/// objects, evaluates code, or accepts arbitrary recursive configuration.
-pub(super) fn parse_object(text: &str) -> Result<BTreeMap<String, Scalar>, String> {
-    parse_object_with_limit(text, MAX_HEADERS)
-}
-pub(super) fn parse_object_with_limit(
-    text: &str,
-    limit: usize,
-) -> Result<BTreeMap<String, Scalar>, String> {
-    if text.len() > limit {
-        return Err(format!("Native options exceed {limit} bytes"));
+/// Splits response headers given as "name: value\r\n" lines. Every line,
+/// including the last, ends with CRLF; a lone CR or LF cannot split a value.
+pub(super) fn header_lines(text: &str) -> Result<Vec<(&str, &str)>, String> {
+    if text.len() > MAX_HEADERS {
+        return Err(format!("HTTP response headers exceed {MAX_HEADERS} bytes"));
     }
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        at: usize,
-    }
-    impl Parser<'_> {
-        fn ws(&mut self) {
-            while self
-                .bytes
-                .get(self.at)
-                .is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
-            {
-                self.at += 1;
-            }
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if lines.len() >= 32 {
+            return Err("Too many HTTP response headers".into());
         }
-        fn eat(&mut self, b: u8) -> bool {
-            self.ws();
-            if self.bytes.get(self.at) == Some(&b) {
-                self.at += 1;
-                true
-            } else {
-                false
-            }
+        let end = rest
+            .find("\r\n")
+            .ok_or("HTTP response header line must end with CRLF")?;
+        let (name, value) = rest[..end]
+            .split_once(": ")
+            .ok_or("HTTP response header line requires \"name: value\"")?;
+        if value.contains(['\r', '\n']) {
+            return Err("Invalid HTTP response header".into());
         }
-        fn string(&mut self) -> Result<String, String> {
-            if !self.eat(b'"') {
-                return Err("Expected JSON string".into());
-            }
-            let mut out = Vec::<u16>::new();
-            let mut start = self.at;
-            loop {
-                let b = *self.bytes.get(self.at).ok_or("Unterminated JSON string")?;
-                if b < 32 {
-                    return Err("Invalid JSON string control character".into());
-                }
-                if b == b'"' || b == b'\\' {
-                    out.extend(
-                        std::str::from_utf8(&self.bytes[start..self.at])
-                            .map_err(|_| "Invalid UTF-8")?
-                            .encode_utf16(),
-                    );
-                    self.at += 1;
-                    if b == b'"' {
-                        return String::from_utf16(&out)
-                            .map_err(|_| "Invalid Unicode in JSON string".into());
-                    }
-                    let escaped = *self.bytes.get(self.at).ok_or("Incomplete JSON escape")?;
-                    self.at += 1;
-                    out.push(match escaped {
-                        b'"' => 34,
-                        b'\\' => 92,
-                        b'/' => 47,
-                        b'b' => 8,
-                        b'f' => 12,
-                        b'n' => 10,
-                        b'r' => 13,
-                        b't' => 9,
-                        b'u' => {
-                            let end = self.at + 4;
-                            let value = std::str::from_utf8(
-                                self.bytes
-                                    .get(self.at..end)
-                                    .ok_or("Incomplete Unicode escape")?,
-                            )
-                            .map_err(|_| "Invalid Unicode escape")?;
-                            if !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                return Err("Invalid Unicode escape".into());
-                            }
-                            self.at = end;
-                            u16::from_str_radix(value, 16).map_err(|_| "Invalid Unicode escape")?
-                        }
-                        _ => return Err("Invalid JSON escape".into()),
-                    });
-                    start = self.at;
-                } else {
-                    self.at += 1;
-                }
-            }
-        }
-        fn value(&mut self) -> Result<Scalar, String> {
-            self.ws();
-            if self.bytes.get(self.at) == Some(&b'"') {
-                return self.string().map(Scalar::Text);
-            }
-            for (text, value) in [
-                ("true", Scalar::Bool(true)),
-                ("false", Scalar::Bool(false)),
-                ("null", Scalar::Null),
-            ] {
-                if self.bytes[self.at..].starts_with(text.as_bytes()) {
-                    self.at += text.len();
-                    return Ok(value);
-                }
-            }
-            let start = self.at;
-            if self.bytes.get(self.at) == Some(&b'-') {
-                self.at += 1;
-            }
-            if self.bytes.get(self.at) == Some(&b'0') {
-                self.at += 1;
-            } else {
-                let digits = self.at;
-                while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
-                    self.at += 1;
-                }
-                if self.at == digits {
-                    return Err("Expected flat JSON value".into());
-                }
-            }
-            if self.bytes.get(self.at) == Some(&b'.') {
-                self.at += 1;
-                let digits = self.at;
-                while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
-                    self.at += 1;
-                }
-                if digits == self.at {
-                    return Err("Invalid JSON number".into());
-                }
-            }
-            if self
-                .bytes
-                .get(self.at)
-                .is_some_and(|b| matches!(b, b'e' | b'E'))
-            {
-                self.at += 1;
-                if self
-                    .bytes
-                    .get(self.at)
-                    .is_some_and(|b| matches!(b, b'+' | b'-'))
-                {
-                    self.at += 1;
-                }
-                let digits = self.at;
-                while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
-                    self.at += 1;
-                }
-                if digits == self.at {
-                    return Err("Invalid JSON number".into());
-                }
-            }
-            let number: f64 = std::str::from_utf8(&self.bytes[start..self.at])
-                .map_err(|_| "Invalid number")?
-                .parse()
-                .map_err(|_| "Invalid JSON number")?;
-            if !number.is_finite() {
-                return Err("Non-finite JSON number".into());
-            }
-            Ok(Scalar::Number(number))
-        }
+        lines.push((name, value));
+        rest = &rest[end + 2..];
     }
-    let mut p = Parser {
-        bytes: text.as_bytes(),
-        at: 0,
-    };
-    if !p.eat(b'{') {
-        return Err("Expected JSON object".into());
-    }
-    let mut out = BTreeMap::new();
-    if !p.eat(b'}') {
-        loop {
-            if out.len() >= 32 {
-                return Err("Too many JSON properties".into());
-            }
-            let key = p.string()?;
-            if !p.eat(b':') {
-                return Err("Expected JSON colon".into());
-            }
-            if out.insert(key, p.value()?).is_some() {
-                return Err("Duplicate JSON property".into());
-            }
-            if p.eat(b'}') {
-                break;
-            }
-            if !p.eat(b',') {
-                return Err("Expected JSON comma".into());
-            }
-        }
-    }
-    p.ws();
-    if p.at != p.bytes.len() {
-        return Err("Unexpected text after JSON object".into());
-    }
-    Ok(out)
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -359,20 +182,15 @@ mod tests {
         );
     }
     #[test]
-    fn bounded_flat_json_validates_unicode_and_duplicates() {
+    fn response_header_lines_are_bounded_and_crlf_terminated() {
         assert_eq!(
-            parse_object("{\"x\":\"\\ud83d\\ude00\",\"n\":-1.5e2}").unwrap()["x"],
-            Scalar::Text("😀".into())
+            header_lines("Content-Type: text/plain\r\nX-Empty: \r\n").unwrap(),
+            vec![("Content-Type", "text/plain"), ("X-Empty", "")]
         );
-        for text in [
-            "{\"x\":1,\"x\":2}",
-            "{\"x\":01}",
-            "{\"x\":[]}",
-            "{\"x\":\"\\ud800\"}",
-            "{}false",
-            "{\"x\":1,}",
-        ] {
-            assert!(parse_object(text).is_err(), "{text}");
+        assert!(header_lines("").unwrap().is_empty());
+        for text in ["x: a", "x a\r\n", "x: a\rb\r\n", "x: a\nb\r\n"] {
+            assert!(header_lines(text).is_err(), "{text:?}");
         }
+        assert!(header_lines(&"x: y\r\n".repeat(33)).is_err());
     }
 }

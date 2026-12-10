@@ -35,6 +35,7 @@ fn root() -> Widget {
         parent: None,
         text: String::new(),
         style: "{}".into(),
+        style_revision: 0,
     }
 }
 
@@ -94,6 +95,7 @@ pub(super) fn fixture() -> Package {
                 parent: Some(0),
                 text: String::new(),
                 style: "{}".into(),
+                style_revision: 0,
             },
             Widget {
                 visible: None,
@@ -104,6 +106,7 @@ pub(super) fn fixture() -> Package {
                 parent: Some(0),
                 text: String::new(),
                 style: "{}".into(),
+                style_revision: 0,
             },
         ],
         bindings: vec![Binding {
@@ -189,7 +192,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
         payload.push(widget.kind);
         u16_bytes(&mut payload, widget.parent.unwrap_or(65535));
         u16_bytes(&mut payload, constant(&Value::String(widget.text.clone())));
-        u16_bytes(&mut payload, constant(&Value::String(widget.style.clone())));
+        u16_bytes(&mut payload, constant(&Value::String(widget.style.json())));
     }
     u16_bytes(
         &mut payload,
@@ -399,6 +402,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
                     Property::Date => 6,
                     Property::ChartData => 7,
                     Property::GaugeValue => 8,
+                    Property::Style(id) => 16 + id,
                     Property::Text => unreachable!(),
                 });
                 u16_bytes(&mut payload, binding.function);
@@ -904,6 +908,7 @@ fn dependency_tracking_switches_branches_and_releases_old_edges() {
         parent: Some(0),
         text: String::new(),
         style: "{}".into(),
+        style_revision: 0,
     });
     package.events.push(Some(2));
     let mut runtime = Runtime::new(
@@ -971,6 +976,7 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
             parent: Some(0),
             text: "a".repeat(MAX_STRING_BYTES),
             style: "{}".into(),
+            style_revision: 0,
         });
         package.events.push(None);
     }
@@ -1010,30 +1016,66 @@ fn json_escapes_controls_quotes_and_preserves_unicode() {
 }
 
 #[test]
-fn style_json_recognizer_rejects_injection_trailing_tokens_and_depth() {
-    for style in [
-        "{}",
-        " {\"text\":\"雪\\u001f\",\"x\":[true,false,null,{\"n\":-1.2e+3}]} \n",
+fn compiled_style_records_are_validated_and_legacy_json_converts_once() {
+    use widget_records::{legacy, StyleRecord};
+    // width 160 (u16), flex 0.5 (f64), color #102030, textAlign right.
+    let record = vec![
+        4, 1, 160, 0, 3 | 0x80, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f, 9, 0x10, 0x20, 0x30, 0xff, 16, 2,
+    ];
+    let style = StyleRecord::new(record).unwrap();
+    assert_eq!(
+        style.json(),
+        r##"{"width":160,"flex":0.5,"color":"#102030","textAlign":"right"}"##
+    );
+    assert_eq!(legacy::style(&style.json()).unwrap(), style);
+    assert_eq!(StyleRecord::default().json(), "{}");
+    for bad in [
+        vec![],
+        vec![17],
+        vec![1, 1, 0],
+        vec![2, 2, 1, 0, 1, 1, 0],
+        vec![1, 1, 0x01, 0x10],
+        vec![1, 9 | 0x80, 0, 0, 0, 0],
+        vec![1, 12, 2],
+        vec![1, 7, 129, 0],
+        vec![1, 6 | 0x80, 0, 0, 0, 0, 0, 0, 0xf8, 0x7f],
+        vec![1, 17, 0],
+        vec![0, 0],
     ] {
-        assert!(valid_style_json(style), "{style}");
+        assert!(StyleRecord::new(bad.clone()).is_err(), "{bad:?}");
     }
-    for style in [
+    for bad in [
         "[]",
-        "null",
         "{x:1}",
-        "{}x",
-        "{\"x\":NaN}",
-        "{\"x\":01}",
-        "{\"x\":1,}",
-        "{\"x\":1e}",
-        "{\"x\":\"\\q\"}",
-        "{\"x\":\"\n\"}",
+        "{\"x\":1}",
+        "{\"width\":\"1\"}",
+        "{\"color\":\"#12\"}",
+        "{\"alignItems\":\"middle\"}",
     ] {
-        assert!(!valid_style_json(style), "{style}");
+        assert!(legacy::style(bad).is_err(), "{bad}");
     }
-    assert!(!valid_style_json(&format!(
-        "{{\"x\":{}0{}}}",
-        "[".repeat(100),
-        "]".repeat(100)
-    )));
+}
+
+#[test]
+fn native_input_scalars_use_the_typed_console_syntax() {
+    assert!(matches!(widgets::input(" true "), Ok(Value::Bool(true))));
+    assert!(matches!(widgets::input("false"), Ok(Value::Bool(false))));
+    assert!(matches!(widgets::input("-1.5e2"), Ok(Value::Number(n)) if n == -150.0));
+    match widgets::input("text a\" b\\ é😀") {
+        Ok(Value::String(text)) => assert_eq!(&*text, "a\" b\\ é😀"),
+        _ => panic!("text input"),
+    }
+    match widgets::input("text") {
+        Ok(Value::String(text)) => assert_eq!(&*text, ""),
+        _ => panic!("empty text input"),
+    }
+    match widgets::input("hex 610a62") {
+        Ok(Value::String(text)) => assert_eq!(&*text, "a\nb"),
+        _ => panic!("hex input"),
+    }
+    for bad in [
+        "", "NaN", "inf", "1e999", "null", "[1]", "\"a\"", "0x10", "texts", "hex 6", "hex zz", "hex ff",
+    ] {
+        assert!(widgets::input(bad).is_err(), "{bad}");
+    }
 }

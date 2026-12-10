@@ -27,8 +27,10 @@ mod generator_state;
 
 #[cfg(feature = "native-widgets")]
 mod ui_events;
+pub mod protocol;
 mod values;
 pub mod video;
+mod widget_records;
 mod widgets;
 pub use values::valid_value_operation;
 pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
@@ -339,6 +341,7 @@ impl Value {
         }
     }
 
+    #[cfg(test)]
     fn json(&self, output: &mut String) {
         match self {
             Self::Null => output.push_str("null"),
@@ -454,7 +457,9 @@ struct Widget {
     kind: u8,
     parent: Option<usize>,
     text: String,
-    style: String,
+    style: widget_records::StyleRecord,
+    /// Changes whenever a style binding rewrites `style`; 0 is the compiled record.
+    style_revision: u32,
     visible: Option<bool>,
     progress: Option<Progress>,
     enabled: bool,
@@ -473,14 +478,18 @@ enum Property {
     Date,
     ChartData,
     GaugeValue,
+    /// Reactive style property id 1..=16 (UVM37 binding codes 17..=32).
+    Style(u8),
 }
 
 impl Property {
+    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Visible => "visible",
             Self::Enabled => "enabled",
+            Self::Style(_) => "style",
             Self::Value
             | Self::Checked
             | Self::Selected
@@ -716,7 +725,7 @@ impl Package {
             json_string(&mut output, widgets::NAMES[widget.kind as usize]);
             output.push_str(",\"config\":");
             if let Some(control) = &widget.control {
-                output.push_str(&control.config);
+                widget_records::config_json(widget.kind, &control.config, &mut output);
             } else {
                 output.push_str("null");
             }
@@ -822,6 +831,24 @@ impl Package {
         self.read_asset(id)
     }
 
+    /// Reply frame for the `assets` (None) or `asset ID` console command.
+    pub fn assets_frame(&self, id: Option<usize>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        match self
+            .assets
+            .encode_data(id, &mut protocol::Writer(&mut payload))
+        {
+            Ok(()) => {
+                let mut out = Vec::with_capacity(payload.len() + 11);
+                let kind = if id.is_some() { protocol::ASSET } else { protocol::ASSETS };
+                protocol::frame(kind, &payload, &mut out);
+                out
+            }
+            Err(error) => protocol::error_frame(&error),
+        }
+    }
+
+    #[cfg(test)]
     pub fn assets_json(&self) -> String {
         self.assets
             .data_json(None)
@@ -1039,6 +1066,7 @@ impl Package {
             b"UVMY" => 34,
             b"UVMZ" => 35,
             b"UVMa" => 36,
+            b"UVMb" => 37,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -1235,7 +1263,19 @@ impl Package {
             let kind = reader.u8()?;
             let parent = reader.u16()?;
             let text = constant_string(&constants, reader.u16()?)?;
-            let style = constant_string(&constants, reader.u16()?)?;
+            // UVM37 carries a compiled style record; older packages a JSON constant.
+            let style = if version >= 37 {
+                let count = reader.u8()?;
+                let mut record = vec![count];
+                for _ in 0..count.min(16) {
+                    let tag = reader.u8()?;
+                    record.push(tag);
+                    record.extend_from_slice(&reader.bytes(widget_records::style_payload(tag)?)?);
+                }
+                widget_records::StyleRecord::new(record)?
+            } else {
+                legacy_style(&constant_string(&constants, reader.u16()?)?)?
+            };
             add_string_storage(&mut decoded_strings, text.len() + style.len())?;
             if kind > 17
                 || (kind == 17 && version < 31)
@@ -1261,14 +1301,12 @@ impl Package {
                 }
                 Some(parent)
             };
-            if !valid_style_json(&style) {
-                return Err("widget style must be a JSON object (maximum nesting 32)".into());
-            }
             widgets.push(Widget {
                 kind,
                 parent,
                 text,
                 style,
+                style_revision: 0,
                 visible: None,
                 progress: None,
                 enabled: true,
@@ -1399,7 +1437,7 @@ impl Package {
         };
         if version >= 6 {
             let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
-            let mut properties = vec![0u16; widget_count];
+            let mut properties = vec![0u64; widget_count];
             for _ in 0..count {
                 let widget = reader.u16()?;
                 let property = reader.u8()?;
@@ -1408,7 +1446,7 @@ impl Package {
                     .get_mut(widget)
                     .ok_or("invalid property binding widget")?;
                 if (version < 19 && bound[widget])
-                    || property > 8
+                    || (property > 8 && (version < 37 || !(17..=32).contains(&property)))
                     || properties[widget] & (1 << property) != 0
                 {
                     return Err("duplicate or invalid property binding".into());
@@ -1430,6 +1468,9 @@ impl Package {
                     6 if version >= 19 && record.kind == 10 => Property::Date,
                     7 if version >= 19 && matches!(record.kind, 11 | 16) => Property::ChartData,
                     8 if version >= 19 && record.kind == 12 => Property::GaugeValue,
+                    17..=32 if widgets::style_binding(record.kind, property - 16) => {
+                        Property::Style(property - 16)
+                    }
                     _ => return Err("invalid property binding kind or target".into()),
                 };
                 if CHECK_CODE {
@@ -1714,22 +1755,29 @@ impl Package {
             let mut storage = 0usize;
             for _ in 0..reader.count(4096, "native widget descriptors")? {
                 let id = reader.u16()?;
-                let length = reader.u32()?;
+                let length = if version >= 37 {
+                    reader.u16()?
+                } else {
+                    reader.u32()?
+                };
                 if length > widgets::MAX_CONFIG_BYTES
                     || length > widgets::MAX_CONFIG_STORAGE.saturating_sub(storage)
                 {
                     return Err("native widget configuration storage limit exceeded".into());
                 }
                 storage += length;
-                let config = String::from_utf8(reader.bytes(length)?)
-                    .map_err(|_| "invalid widget configuration UTF-8")?;
+                let config = reader.bytes(length)?;
                 let widget = widgets
                     .get_mut(id)
                     .ok_or("invalid native widget descriptor target")?;
                 if widget.control.is_some() {
                     return Err("duplicate native widget descriptor".into());
                 }
-                widget.control = Some(widgets::parse(widget.kind, config)?);
+                widget.control = Some(if version >= 37 {
+                    widgets::parse(widget.kind, &config)?
+                } else {
+                    legacy_config(widget.kind, config)?
+                });
                 if widget
                     .control
                     .as_ref()
@@ -2650,6 +2698,19 @@ impl NativeState {
         }
     }
 
+    /// Worker output or failures ready now, and joins that must be retried
+    /// shortly because a finished worker's thread is still exiting.
+    fn threads_ready(&self) -> (bool, bool) {
+        #[cfg(feature = "threading")]
+        {
+            (self.threading.owner_ready(), self.threading.owner_retry())
+        }
+        #[cfg(not(feature = "threading"))]
+        {
+            (false, false)
+        }
+    }
+
     fn threads_pending(&self) -> bool {
         #[cfg(feature = "threading")]
         {
@@ -2822,6 +2883,9 @@ pub struct Runtime {
     widgets: Vec<Widget>,
     dependencies: Vec<Vec<u64>>,
     updates: Vec<(usize, Property, Value)>,
+    /// Last style revision handed out; never reset, so hosts comparing a
+    /// widget's revision cannot confuse records across resets.
+    style_revision: u32,
     metrics: Metrics,
     disposed: bool,
     faulted: bool,
@@ -2959,6 +3023,7 @@ impl Runtime {
             widgets: Vec::new(),
             dependencies: Vec::new(),
             updates: Vec::new(),
+            style_revision: 0,
             metrics: Metrics::default(),
             disposed: true,
             faulted: false,
@@ -3083,6 +3148,43 @@ impl Runtime {
         }
         true
     }
+    /// How long a host may sleep before this runtime has work, provided the
+    /// host wakes for input, native completions and worker changes.
+    /// `Some(ZERO)`: work is ready now (a microtask or settled await, a due
+    /// timer, a queued GPIO callback, queued completions or worker output).
+    /// `Some(d)`: the earliest timer, or a short retry, is due in `d`.
+    /// `None`: only such a wake can create work. Hosts schedule animation
+    /// frames separately through `has_animation_frames`.
+    pub fn idle_timeout(&self) -> Option<std::time::Duration> {
+        use std::time::{Duration, Instant};
+        /// A finished worker's thread or a simulated generator needs a
+        /// prompt recheck but no notification exists for it.
+        const RETRY: Duration = Duration::from_millis(1);
+        if self.disposed || self.faulted {
+            return None;
+        }
+        let (threads_ready, threads_retry) = self.native.threads_ready();
+        if self.native.asynchronous.ready()
+            || self.native.peripherals.pending()
+            || self.native.native_async.has_completions()
+            || threads_ready
+            || self.control.failure().is_some()
+        {
+            return Some(Duration::ZERO);
+        }
+        let timer = self
+            .native
+            .asynchronous
+            .next_deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let retry = threads_retry || self.simulated_generators();
+        match (timer, retry) {
+            (Some(timer), true) => Some(timer.min(RETRY)),
+            (None, true) => Some(RETRY),
+            (timer, false) => timer,
+        }
+    }
+
     /// True while animation frame callbacks wait for the next display frame.
     /// A display host renders a frame when this is true and the panel can
     /// take one; a frame callback alone does not keep a headless host alive.
@@ -3131,6 +3233,12 @@ impl Runtime {
 
     pub fn is_faulted(&self) -> bool {
         self.faulted
+    }
+
+    /// False once disposed or faulted: nothing polls the platform's native
+    /// services until a reset.
+    pub fn is_live(&self) -> bool {
+        !self.disposed && !self.faulted
     }
 
     /// Instruction accounting for the most recent command (including bindings).
@@ -3483,6 +3591,31 @@ impl Runtime {
                             .push((binding.widget, binding.property, Value::Null));
                     }
                 }
+                Property::Style(id) => {
+                    let kind = self.widgets[binding.widget].kind;
+                    let (entry, length) = value
+                        .number()
+                        .map_err(|_| "style bindings must return a number".to_string())
+                        .and_then(|n| {
+                            if matches!(kind, 3..=5)
+                                && id <= 2
+                                && (n.fract() != 0.0 || !(1.0..=1024.0).contains(&n))
+                            {
+                                return Err("Image, Progress and Slider size bindings must return integer logical pixels from 1 to 1024".into());
+                            }
+                            widget_records::style_entry(id, n)
+                        })
+                        .map_err(|error| binding_failure(&error))?;
+                    let restyled = self.widgets[binding.widget].style.set(&entry[..length]);
+                    if restyled {
+                        self.style_revision = self.style_revision.wrapping_add(1).max(1);
+                        self.widgets[binding.widget].style_revision = self.style_revision;
+                    }
+                    if restyled || changed.is_none() {
+                        self.updates
+                            .push((binding.widget, Property::Style(id), Value::Null));
+                    }
+                }
                 Property::Value => {
                     let Ok(value) = value.number() else {
                         return Err(binding_failure(
@@ -3617,12 +3750,21 @@ impl Runtime {
     }
 
     fn input(&mut self, widget: usize, json: &str) -> Result<()> {
+        let value = widgets::input(json)?;
+        self.input_value(widget, value)
+    }
+
+    fn input_value(&mut self, widget: usize, value: Value) -> Result<()> {
         self.check_widget_input(widget)?;
         let item = &self.widgets[widget];
         if item.kind < 6 || !widgets::interactive(item.kind) {
             return Err("widget has no native input event".into());
         }
-        let value = widgets::input(json)?;
+        if let Value::String(text) = &value {
+            if text.len() > 8192 {
+                return Err("native input exceeds 8192 bytes".into());
+            }
+        }
         item.control
             .as_ref()
             .ok_or("missing native widget configuration")?
@@ -3691,6 +3833,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(feature = "simulation")]
     fn set_input(&mut self, pin: usize, value: bool) -> Result<()> {
         if self.platform.is_some() {
             return Err("physical GPIO inputs must be driven by the connected hardware".into());
@@ -3736,23 +3879,9 @@ impl Runtime {
         Ok(())
     }
 
+    /// The text command form: even-length hexadecimal for 1..=256 bytes.
     fn serial_input(&mut self, port: usize, hex: &str) -> Result<()> {
-        if self.faulted {
-            return Err("application faulted; reset required".into());
-        }
-        if self.disposed {
-            return Err("application is disposed; reset required".into());
-        }
-        let (id, handler) = self
-            .package
-            .hardware
-            .as_ref()
-            .and_then(|hardware| {
-                hardware.uarts.iter().enumerate().find_map(|(id, uart)| {
-                    (usize::from(uart.port) == port).then_some((id, uart.on_readable))
-                })
-            })
-            .ok_or("port is not a declared UART")?;
+        self.serial_target(port)?;
         if hex.is_empty()
             || hex.len() > MAX_SERIAL_CHUNK_BYTES * 2
             || hex.len() % 2 != 0
@@ -3760,32 +3889,59 @@ impl Runtime {
         {
             return Err("serial input requires 1..256 bytes of even-length hexadecimal".into());
         }
+        let nibble = |byte: u8| match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => byte - b'A' + 10,
+        };
+        let mut bytes = [0u8; MAX_SERIAL_CHUNK_BYTES];
+        let count = hex.len() / 2;
+        for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            *byte = (nibble(pair[0]) << 4) | nibble(pair[1]);
+        }
+        self.serial_bytes(port, &bytes[..count])
+    }
+
+    /// The declared UART for a physical port, and its readable handler.
+    fn serial_target(&self, port: usize) -> Result<(usize, Option<usize>)> {
+        if self.faulted {
+            return Err("application faulted; reset required".into());
+        }
+        if self.disposed {
+            return Err("application is disposed; reset required".into());
+        }
+        self.package
+            .hardware
+            .as_ref()
+            .and_then(|hardware| {
+                hardware.uarts.iter().enumerate().find_map(|(id, uart)| {
+                    (usize::from(uart.port) == port).then_some((id, uart.on_readable))
+                })
+            })
+            .ok_or_else(|| "port is not a declared UART".into())
+    }
+
+    /// Deliver bytes received on a declared UART port (1..=256 per call).
+    fn serial_bytes(&mut self, port: usize, bytes: &[u8]) -> Result<()> {
+        let (id, handler) = self.serial_target(port)?;
+        if bytes.is_empty() || bytes.len() > MAX_SERIAL_CHUNK_BYTES {
+            return Err("serial input requires 1..256 bytes".into());
+        }
         let on_data = self
             .package
             .on_data
             .as_ref()
             .and_then(|callbacks| callbacks[id]);
         let serial = &mut self.native.serial[id];
-        if on_data.is_none() && hex.len() / 2 > MAX_SERIAL_RX_BYTES - serial.rx.len() {
+        // Check the whole chunk against the FIFO before changing it.
+        if on_data.is_none() && bytes.len() > MAX_SERIAL_RX_BYTES - serial.rx.len() {
             return Err("UART RX FIFO exceeds 4096 bytes".into());
         }
-        // Validate the entire chunk and its capacity before changing the FIFO.
-        let nibble = |byte: u8| match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => byte - b'A' + 10,
-        };
-        let bytes = hex
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]));
         if let Some(function) = on_data {
-            self.native.serial_data = Some(bytes.collect::<Vec<_>>().into());
+            self.native.serial_data = Some(bytes.into());
             self.event(function, "serial");
         } else {
-            serial.rx.extend(bytes);
-        }
-        if on_data.is_none() {
+            serial.rx.extend(bytes.iter().copied());
             if let Some(function) = handler {
                 self.event(function, "serial");
             }
@@ -3795,6 +3951,9 @@ impl Runtime {
 
     /// Initial snapshot includes mount updates; the `snapshot` command clears
     /// command metrics and updates before producing its reply.
+    /// Unit-test view of the snapshot; hosts and testers use the binary
+    /// protocol (`snapshot_frame`, `snapshot_payload`).
+    #[cfg(test)]
     pub fn snapshot_json(&self) -> Result<String> {
         let mut output = String::from("{\"type\":\"snapshot\",\"states\":[");
         for (id, value) in self.states.iter().enumerate() {
@@ -3825,7 +3984,7 @@ impl Runtime {
             output.push_str(",\"text\":");
             json_string(&mut output, &widget.text);
             output.push_str(",\"style\":");
-            json_string(&mut output, &widget.style);
+            json_string(&mut output, &widget.style.json());
             if let Some(family) = self
                 .package
                 .assets
@@ -3851,7 +4010,7 @@ impl Runtime {
             if widget.kind >= 6 {
                 let control = widget.control.as_ref().expect("verified native widget");
                 output.push_str(",\"config\":");
-                output.push_str(&control.config);
+                widget_records::config_json(widget.kind, &control.config, &mut output);
                 output.push_str(",\"value\":");
                 if matches!(control.data, widgets::Data::Canvas) {
                     self.native.canvas.view(id).json(&mut output);
@@ -3908,6 +4067,8 @@ impl Runtime {
                 } else {
                     data.json(&mut output);
                 }
+            } else if let Property::Style(_) = property {
+                output.push_str(&self.widgets[*id].style.json());
             } else {
                 value.json(&mut output);
             }
@@ -4026,12 +4187,23 @@ impl Runtime {
         Ok(output)
     }
 
-    /// None means quit. All other inputs produce exactly one JSON reply.
+    /// Unit tests: None means quit; other inputs produce one JSON reply.
+    #[cfg(test)]
     pub fn command(&mut self, command: &str) -> Option<String> {
         use host_view::CommandResult;
         Some(match self.command_without_snapshot(command) {
             Ok(CommandResult::Quit) => return None,
-            Ok(CommandResult::Reply(reply)) => reply,
+            Ok(CommandResult::Reply(reply)) => match reply.get(2) {
+                Some(&protocol::ERROR) => error_json(&String::from_utf8_lossy(&reply[7..reply.len() - 4])),
+                _ => match command.trim().strip_prefix("asset ").map(str::trim) {
+                    Some(id) => self
+                        .package
+                        .assets
+                        .data_json(id.parse().ok())
+                        .unwrap_or_else(|error| error_json(&error)),
+                    None => self.package.assets_json(),
+                },
+            },
             Ok(CommandResult::Updated) => self
                 .snapshot_json()
                 .unwrap_or_else(|error| error_json(&error)),
@@ -4068,7 +4240,7 @@ impl Runtime {
             return Ok(CommandResult::Updated);
         }
         if command.trim() == "assets" {
-            return Ok(CommandResult::Reply(self.package.assets_json()));
+            return Ok(CommandResult::Reply(self.package.assets_frame(None)));
         }
         if let Some(id) = command
             .trim()
@@ -4080,12 +4252,8 @@ impl Runtime {
                 .then(|| id.parse::<usize>().ok())
                 .flatten();
             return Ok(CommandResult::Reply(match parsed {
-                Some(id) => self
-                    .package
-                    .assets
-                    .data_json(Some(id))
-                    .unwrap_or_else(|error| error_json(&error)),
-                None => error_json("invalid asset ID"),
+                Some(id) => self.package.assets_frame(Some(id)),
+                None => protocol::error_frame("invalid asset ID"),
             }));
         }
         self.clear_command();
@@ -4141,6 +4309,7 @@ impl Runtime {
                         Err(_) => Err("invalid widget ID".into()),
                     }
                 }
+                #[cfg(feature = "simulation")]
                 ("gpio", Some(pin), Some(value))
                     if !pin.is_empty()
                         && pin.bytes().all(|byte| byte.is_ascii_digit())
@@ -4159,12 +4328,14 @@ impl Runtime {
                         _ => Err("invalid Slider ID or value".into()),
                     }
                 }
+                #[cfg(feature = "simulation")]
                 ("encoder", Some(pin), Some(value)) => {
                     match (pin.parse::<usize>(), value.parse::<i32>()) {
                         (Ok(pin), Ok(edges)) => self.encoder_input(pin, edges),
                         _ => Err("invalid encoder pin or signed edge count".into()),
                     }
                 }
+                #[cfg(feature = "simulation")]
                 ("adc" | "pcnt" | "wire" | "encoder-wire", Some(pin), Some(value))
                     if pin.bytes().all(|b| b.is_ascii_digit())
                         && value.bytes().all(|b| b.is_ascii_digit()) =>
@@ -4174,6 +4345,7 @@ impl Runtime {
                         _ => Err("invalid peripheral value".into()),
                     }
                 }
+                #[cfg(feature = "simulation")]
                 ("unwire" | "encoder-unwire", Some(pin), None) => match pin.parse::<usize>() {
                     Ok(pin) => self.peripheral_command(verb, pin, None),
                     _ => Err("invalid peripheral pin".into()),
@@ -4239,6 +4411,7 @@ impl Drop for NativeState {
     }
 }
 
+#[cfg(test)]
 pub fn error_json(message: &str) -> String {
     let mut output = String::from("{\"type\":\"error\",\"message\":");
     json_string(&mut output, message);
@@ -4246,181 +4419,25 @@ pub fn error_json(message: &str) -> String {
     output
 }
 
-// Styles are opaque to the VM, but the package promises syntactically valid JSON
-// objects. This bounded recognizer does not evaluate or interpret their values.
-fn valid_style_json(text: &str) -> bool {
-    struct Json<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-    impl Json<'_> {
-        fn whitespace(&mut self) {
-            while self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                self.pos += 1;
-            }
-        }
-        fn take(&mut self, byte: u8) -> bool {
-            self.whitespace();
-            if self.bytes.get(self.pos) == Some(&byte) {
-                self.pos += 1;
-                true
-            } else {
-                false
-            }
-        }
-        fn string(&mut self) -> bool {
-            if !self.take(b'"') {
-                return false;
-            }
-            while let Some(&byte) = self.bytes.get(self.pos) {
-                self.pos += 1;
-                match byte {
-                    b'"' => return true,
-                    0..=31 => return false,
-                    b'\\' => {
-                        let Some(&escaped) = self.bytes.get(self.pos) else {
-                            return false;
-                        };
-                        self.pos += 1;
-                        if escaped == b'u' {
-                            for _ in 0..4 {
-                                if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit) {
-                                    return false;
-                                }
-                                self.pos += 1;
-                            }
-                        } else if !matches!(
-                            escaped,
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
-                        ) {
-                            return false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        fn number(&mut self) -> bool {
-            if self.bytes.get(self.pos) == Some(&b'-') {
-                self.pos += 1;
-            }
-            match self.bytes.get(self.pos) {
-                Some(b'0') => self.pos += 1,
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return false,
-            }
-            if self.bytes.get(self.pos) == Some(&b'.') {
-                self.pos += 1;
-                let start = self.pos;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-                if self.pos == start {
-                    return false;
-                }
-            }
-            if self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|byte| matches!(byte, b'e' | b'E'))
-            {
-                self.pos += 1;
-                if self
-                    .bytes
-                    .get(self.pos)
-                    .is_some_and(|byte| matches!(byte, b'+' | b'-'))
-                {
-                    self.pos += 1;
-                }
-                let start = self.pos;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-                if self.pos == start {
-                    return false;
-                }
-            }
-            true
-        }
-        fn value(&mut self, depth: usize) -> bool {
-            if depth > 32 {
-                return false;
-            }
-            self.whitespace();
-            match self.bytes.get(self.pos).copied() {
-                Some(b'"') => self.string(),
-                Some(b'{') => self.object(depth + 1),
-                Some(b'[') => {
-                    self.pos += 1;
-                    if self.take(b']') {
-                        return true;
-                    }
-                    loop {
-                        if !self.value(depth + 1) {
-                            return false;
-                        }
-                        if self.take(b']') {
-                            return true;
-                        }
-                        if !self.take(b',') {
-                            return false;
-                        }
-                    }
-                }
-                Some(b't' | b'f' | b'n') => {
-                    let literal: &[u8] = match self.bytes[self.pos] {
-                        b't' => b"true",
-                        b'f' => b"false",
-                        _ => b"null",
-                    };
-                    if self.bytes[self.pos..].starts_with(literal) {
-                        self.pos += literal.len();
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Some(b'-' | b'0'..=b'9') => self.number(),
-                _ => false,
-            }
-        }
-        fn object(&mut self, depth: usize) -> bool {
-            if depth > 32 || !self.take(b'{') {
-                return false;
-            }
-            if self.take(b'}') {
-                return true;
-            }
-            loop {
-                if !self.string() || !self.take(b':') || !self.value(depth) {
-                    return false;
-                }
-                if self.take(b'}') {
-                    return true;
-                }
-                if !self.take(b',') {
-                    return false;
-                }
-            }
-        }
-    }
-    let mut parser = Json {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
-    let valid = parser.object(1);
-    parser.whitespace();
-    valid && parser.pos == parser.bytes.len()
+// Pre-UVM37 GUI packages carry JSON style constants and configuration strings.
+// Every shipped host (desktop and firmware) rejects them; only hand-built
+// unit-test fixtures still use that layout.
+#[cfg(test)]
+fn legacy_style(text: &str) -> Result<widget_records::StyleRecord> {
+    widget_records::legacy::style(text)
+}
+#[cfg(not(test))]
+fn legacy_style(_text: &str) -> Result<widget_records::StyleRecord> {
+    Err("GUI packages before UVM37 are no longer supported; rebuild the package".into())
+}
+#[cfg(test)]
+fn legacy_config(kind: u8, config: Vec<u8>) -> Result<widgets::Control> {
+    let config = String::from_utf8(config).map_err(|_| "invalid widget configuration UTF-8")?;
+    widgets::parse_json(kind, config)
+}
+#[cfg(not(test))]
+fn legacy_config(_kind: u8, _config: Vec<u8>) -> Result<widgets::Control> {
+    Err("GUI packages before UVM37 are no longer supported; rebuild the package".into())
 }
 
 #[cfg(test)]

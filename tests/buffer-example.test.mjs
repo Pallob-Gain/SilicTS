@@ -7,6 +7,7 @@ import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileFile } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -27,10 +28,10 @@ test('complete buffer example produces the same results as Node', () => {
 	try {
 		const file = join(directory, 'buffer.uvm');
 		writeFileSync(file, compileFile(sourcePath, { target: 'uvm-esp32s3-reference' }));
-		const result = spawnSync(runtime, [file], { cwd: root, input: '', encoding: 'utf8', windowsHide: true, timeout: 10000 });
+		const result = spawnSync(runtime, [file], { cwd: root, input: '', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 		assert.equal(result.error, undefined, result.error?.message);
 		assert.equal(result.status, 0, result.stderr);
-		const snapshots = result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+		const snapshots = decodeOutput(result.stdout);
 		assert.ok(snapshots.every(snapshot => snapshot.faulted === false), result.stdout);
 		assert.deepEqual(snapshots.flatMap(snapshot => snapshot.logs), expected);
 	} finally {

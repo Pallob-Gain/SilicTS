@@ -9,6 +9,7 @@ import {bindLibrary,prepareNativeBuild} from '../tools/libraries.mjs';
 import {buildAot,findClang} from '../tools/aot.mjs';
 import {nativeType} from '../tools/bindgen.mjs';
 import {root} from './thread-fixtures.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 test('exact native signatures retain integer widths and float precision',()=>{
 	for(const [c,type] of [['uint64_t','u64'],['int64_t','i64'],['float','f32'],['double','f64'],['uint8_t','u8'],['int16_t','i16']])assert.equal(nativeType(c,c,true,{abiVersion:2}).type,type);
@@ -33,9 +34,9 @@ test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked argu
 	const input=path.join(directory,'main.uvm');
 	fs.writeFileSync(input,compileSource(fs.readFileSync(entry,'utf8'),{fileName:entry,target:'desktop'}));
 	const built=await buildAot({input,output:path.join(directory,process.platform==='win32'?'native.exe':'native'),clang,projectRoot:directory},{quiet:true});
-	const result=spawnSync(built.output,[],{encoding:'utf8',windowsHide:true,input:'reset\nquit\n',timeout:15000});
+	const result=spawnSync(built.output,[],{encoding:'latin1',windowsHide:true,input:'reset\nquit\n',timeout:15000});
 	assert.equal(result.status,0,result.stderr);
-	const snapshots=result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+	const snapshots=decodeOutput(result.stdout);
 	const expected=['exact native sum 9007199254740995','native wrap 0','native signed -9223372036854775808','native f32 16777216','native negative zero bits 2147483648','native narrow 255 -32768','done'];
 	for(const snapshot of snapshots){assert.equal(snapshot.faulted,false,JSON.stringify(snapshot));assert.deepEqual(snapshot.logs,expected);}
 	assert.throws(()=>compileSource(`import {echo8} from '@silicts-libs/native-numbers'; echo8(256);`,{fileName:path.join(directory,'bad.ts'),target:'desktop'}),/range|u8/);

@@ -1,7 +1,7 @@
 // SilicTS ESP DNS lifecycle and TLS identity regression. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
@@ -16,7 +16,9 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	assert.ok(clang, missing);
 	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
 	const tls = source.slice(source.indexOf('static void tls_operation('));
-	const connect = tls.slice(tls.indexOf('    if(!strcmp(op,"connect")) {'), tls.indexOf('\n    resource_t *r;'));
+	const connect = tls.slice(tls.indexOf('    if(op==UVM_NET_TLS_CONNECT) {'), tls.indexOf('\n    resource_t *r;'));
+	const configuration = source.slice(source.indexOf('static char *tls_configuration('), source.indexOf('static void tls_server_config('));
+	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');
 	assert.ok(connect.includes('lookup_ipv4') && connect.includes('esp_tls_conn_new_async'), 'Exercise the actual TLS connect implementation');
 	const network = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
 	const tcp = network.slice(network.indexOf('static void tcp_connect(job_t *j) {'));
@@ -61,13 +63,14 @@ static const char *inet_ntop(int family,const void *raw,char *out,size_t length)
     return written>0&&(size_t)written<length?out:NULL;
 }
 typedef struct {
-    uint64_t token,created; int phase; int64_t deadline; bool dns_pending,failed,done;
+    uint64_t token,created; int phase,wait_fd; int64_t deadline,wake_at; bool dns_pending,failed,done;
     char resolved_host[16],output[128]; const char *host,*server_name; double timeout,port;
 } job_t;
 static int64_t clock_ms=1000;
 static int64_t now_ms(void){return clock_ms;}
 static bool expired(job_t *j){return j->deadline&&now_ms()>=j->deadline;}
-static const char *text_arg(job_t *j,int index){assert(index==0);return j->host;}
+/* Typed TLS arguments: 2 is the CA, 3 the optional serverName. */
+static const char *text_arg(job_t *j,int index){assert(index==0||index==2||index==3);return index==0?j->host:index==2?"TRUSTED CA":j->server_name?j->server_name:"";}
 static double number_arg(job_t *j,int index){return index==1&&j->port?j->port:j->timeout;}
 static bool integer(double value,unsigned low,unsigned high){return isfinite(value)&&value>=low&&value<=high&&floor(value)==value;}
 static void fail(job_t *j,const char *message){j->failed=true;j->phase=-1;snprintf(j->output,sizeof(j->output),"%s",message);}
@@ -89,33 +92,39 @@ static err_t dns_gethostbyname_addrtype(const char *host,ip_addr_t *address,done
 }
 static void start(unsigned index){assert(index<start_count);starts[index].fn(starts[index].context);}
 static void complete(unsigned index,bool success){assert(index<completion_count);ip_addr_t address={0xC0000201,true};completions[index].fn(completions[index].hostname,success?&address:NULL,completions[index].context);}
+static unsigned wakes; /* lwIP completions wake sleeping workers instead of being polled. */
+static void wake_workers(void){wakes++;}
 #include "uvm_network_dns.h"
 
-/* Minimal owned cJSON/TLS seams: the production connect block is injected below. */
-typedef struct cJSON { char *valuestring; struct cJSON *ca,*name; } cJSON;
-static char *copy(const char *value){size_t size=strlen(value)+1;char *result=malloc(size);assert(result);memcpy(result,value,size);return result;}
-static cJSON *json_string(const char *value){cJSON *node=calloc(1,sizeof(*node));assert(node);node->valuestring=copy(value);return node;}
-static cJSON *cJSON_GetObjectItemCaseSensitive(const cJSON *object,const char *name){return !strcmp(name,"ca")?object->ca:object->name;}
-static cJSON *cJSON_AddStringToObject(cJSON *object,const char *name,const char *value){assert(!strcmp(name,"serverName")&&!object->name);return object->name=json_string(value);}
-static void cJSON_Delete(cJSON *node){if(!node)return;cJSON_Delete(node->ca);cJSON_Delete(node->name);free(node->valuestring);free(node);}
-static cJSON *tls_configuration(job_t *j,bool server){assert(!server);cJSON *result=calloc(1,sizeof(*result));assert(result);result->ca=json_string("TRUSTED CA");if(j->server_name)result->name=json_string(j->server_name);return result;}
-typedef struct { const unsigned char *cacert_buf; size_t cacert_bytes; const char *common_name; bool skip_common_name,non_block; unsigned timeout_ms; } esp_tls_cfg_t;
-typedef struct { uint64_t id; int fd; bool secure; void *tls; cJSON *tls_config; esp_tls_cfg_t tls_client; } resource_t;
+/* Minimal TLS seams: the production configuration and connect blocks are injected below. */
+#include "uvm_network_ops.h"
+typedef struct { const unsigned char *cacert_buf; size_t cacert_bytes; const char *common_name; bool skip_common_name,non_block; int timeout_ms; } esp_tls_cfg_t;
+typedef enum { ESP_TLS_INIT, ESP_TLS_CONNECTING, ESP_TLS_HANDSHAKE, ESP_TLS_FAIL, ESP_TLS_DONE } esp_tls_conn_state_t;
+typedef struct { uint64_t id; int fd; bool secure; void *tls; char *tls_config; esp_tls_cfg_t tls_client; } resource_t;
 static resource_t session;
-static unsigned connects,releases;static int handshake_status=1;static int64_t handshake_cost;
+static esp_tls_conn_state_t session_state;
+static unsigned connects,releases,workers_blocked,locked=1,blocked_calls;static int handshake_status=1;static int64_t handshake_cost;
+static void lock(void){assert(!locked);locked=1;}
+static void unlock(void){assert(locked);locked=0;}
 static char seen_address[16],seen_identity[254];
 static unsigned transport_connections(void){return session.id?1:0;}
 static resource_t *allocate(int kind){assert(kind==TLS_SOCKET&&!session.id);session.id=99;return &session;}
-static void release(resource_t *resource){assert(resource==&session);cJSON_Delete(resource->tls_config);memset(resource,0,sizeof(*resource));releases++;}
+static void release(resource_t *resource){assert(resource==&session);free(resource->tls_config);memset(resource,0,sizeof(*resource));releases++;}
 static resource_t *by_id(uint64_t id){return id&&id==session.id?&session:NULL;}
-static void *esp_tls_init(void){return &session;}
+static void *esp_tls_init(void){session_state=ESP_TLS_INIT;return &session;}
+static void esp_tls_get_conn_state(void *tls,esp_tls_conn_state_t *state){assert(tls==&session);*state=session_state;}
 static int esp_tls_conn_new_async(const char *host,size_t size,int port,const esp_tls_cfg_t *config,void *tls){
     assert(tls==&session&&size==strlen(host)&&port==443);assert(config->non_block&&!config->skip_common_name&&config->cacert_bytes==11);
-    strcpy(seen_address,host);strcpy(seen_identity,config->common_name);connects++;clock_ms+=handshake_cost;return handshake_status;
+    /* The first call blocks in ESP-TLS's own select(): unlocked, counted as blocked, bounded by the deadline. */
+    if(session_state==ESP_TLS_INIT){assert(!locked&&workers_blocked==1&&config->timeout_ms>=1);blocked_calls++;}
+    strcpy(seen_address,host);strcpy(seen_identity,config->common_name);connects++;clock_ms+=handshake_cost;
+    session_state=handshake_status==1?ESP_TLS_DONE:handshake_status<0?ESP_TLS_FAIL:ESP_TLS_HANDSHAKE;return handshake_status;
 }
 static void esp_tls_get_conn_sockfd(void *tls,int *fd){assert(tls==&session);*fd=42;}
+static void wait_socket(job_t *j,int fd,bool writing){assert(!writing);j->wait_fd=fd;}
 static void handle_result(job_t *j,resource_t *resource){assert(resource==&session);j->done=true;}
-static void tls_connect(job_t *j){const char *op="connect";
+` + configuration + String.raw`
+static void tls_connect(job_t *j){int op=UVM_NET_TLS_CONNECT;
 ` + connect + String.raw`
 }
 static void tcp_start(job_t *j){
@@ -144,7 +153,7 @@ int main(void){
 
     char owned_host[]="first.example";job_t first=lookup(3,owned_host,5000);net_lookup(&first);assert(!first.done&&start_count==1);
     strcpy(owned_host,"other.example");start(0);assert(!strcmp(completions[0].hostname,"first.example"));
-    complete(0,true);net_lookup(&first);assert(first.done&&!strcmp(first.output,"192.0.2.1"));
+    unsigned woken=wakes;complete(0,true);assert(wakes==woken+1);net_lookup(&first);assert(first.done&&!strcmp(first.output,"192.0.2.1"));
 
     /* Cancel/reset a job before lwIP starts it; only persistent slot memory remains. */
     job_t old=lookup(4,"cancel.example",5000);net_lookup(&old);void *old_slot=starts[1].context;abandon_dns(old.token);memset(&old,0,sizeof(old));
@@ -175,7 +184,12 @@ int main(void){
     job_t bad_identity=connection(18,"127.0.0.1",5000);bad_identity.server_name="0x7f000001";tls_connect(&bad_identity);assert(bad_identity.failed&&!session.id);
     unsigned before=connects;job_t late=connection(19,"late.example",1);tls_connect(&late);start(11);clock_ms+=2;complete(9,true);tls_connect(&late);assert(late.failed&&connects==before&&!session.id);
     job_t handshake=connection(20,"127.0.0.1",1);handshake_cost=2;tls_connect(&handshake);assert(handshake.failed&&!handshake.done&&!session.id);handshake_cost=0;
-    assert(releases==3);
+    (void)tls_config_copy; /* Used by accept, not by this fixture. */
+    /* A pending handshake waits on its socket with a short cap, not a poll loop. */
+    handshake_status=0;job_t pending=connection(21,"127.0.0.1",5000);tls_connect(&pending);
+    assert(!pending.done&&!pending.failed&&pending.wait_fd==42&&pending.wake_at==clock_ms+10&&locked&&!workers_blocked);
+    handshake_status=1;tls_connect(&pending);assert(pending.done&&blocked_calls==connects-1);release(&session);
+    assert(releases==4);
     return 0;
 }
 `);
@@ -186,46 +200,46 @@ int main(void){
 	assert.equal(ran.status, 0, ran.stderr || ran.stdout);
 });
 
-const json = join(root, '.cache/esp/esp-idf/components/json/cJSON');
-test('ESP TLS configuration rejects decoded NUL keys and identities before cJSON truncation', {
-	skip: !existsSync(join(json, 'cJSON.c')) ? 'Pinned ESP-IDF cJSON source is not cached' : missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+test('ESP TLS configuration copies typed trust and identity strings within their bounds', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
-	const configuration = source.slice(source.indexOf('static bool tls_json_has_nul('), source.indexOf('static void tls_server_config('));
-	assert.ok(configuration.includes('cJSON_Parse(raw)'), 'Exercise the actual TLS parser and escape guard');
+	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
+	assert.doesNotMatch(source, /cJSON/);
+	const configuration = source.slice(source.indexOf('static char *tls_configuration('), source.indexOf('static void tls_server_config('));
+	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');
 	mkdirSync(join(root, 'out'), { recursive: true });
-	const directory = mkdtempSync(join(root, 'out', 'tls-json-test-'));
+	const directory = mkdtempSync(join(root, 'out', 'tls-config-test-'));
 	writeFileSync(join(directory, 'test.c'), String.raw`
 #include <assert.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
-#include "cJSON.h"
-typedef struct { const char *raw; bool failed; } job_t;
-static const char *text_arg(job_t *j,int index){assert(index==2);return j->raw;}
+typedef struct { const char *first,*second; bool failed; } job_t;
+static const char *text_arg(job_t *j,int index){assert(index==2||index==3);return index==2?j->first:j->second;}
 static void fail(job_t *j,const char *message){assert(message);j->failed=true;}
 ` + configuration + String.raw`
+static char large[8194],other[8194];
 int main(void){
-    const char *invalid[]={
-        "{\"ca\":\"CA\",\"serverName\":\"localhost\\u0000.example\"}",
-        "{\"ca\":\"CA\\u0000untrusted\",\"serverName\":\"localhost\"}",
-        "{\"ca\\u0000ignored\":\"CA\"}",
-        "{\"ca\":\"CA\",\"serverName\":\"name\\\\\\u0000.example\"}"
-    };
-    for(unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);i++){job_t j={invalid[i],false};assert(!tls_configuration(&j,false)&&j.failed);}
-    job_t good={"{\"ca\":\"CA\",\"serverName\":\"loc\\u0061lhost\"}",false};
-    cJSON *config=tls_configuration(&good,false);assert(config&&!good.failed);
-    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(config,"serverName")->valuestring,"localhost"));cJSON_Delete(config);
-    job_t escaped={"{\"ca\":\"literal \\\\u0000 text\"}",false};
-    config=tls_configuration(&escaped,false);assert(config&&!escaped.failed);
-    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(config,"ca")->valuestring,"literal \\u0000 text"));cJSON_Delete(config);
-    assert(!tls_json_has_nul("\\")&&!tls_json_has_nul("\\u000")&&tls_json_has_nul("\\u0000"));
+    job_t client={"CA","",false};char *config=tls_configuration(&client,false);
+    assert(config&&!client.failed&&!strcmp(config,"CA")&&!strcmp(tls_second(config),""));
+    char *copy=tls_config_copy(config);assert(copy&&copy!=config&&!strcmp(copy,"CA")&&!*tls_second(copy));free(copy);free(config);
+    job_t server={"CERT","KEY",false};config=tls_configuration(&server,true);
+    assert(config&&!strcmp(config,"CERT")&&!strcmp(tls_second(config),"KEY"));
+    copy=tls_config_copy(config);assert(copy&&!strcmp(tls_second(copy),"KEY"));free(copy);free(config);
+    job_t untrusted={"","name",false};assert(!tls_configuration(&untrusted,false)&&untrusted.failed);
+    job_t keyless={"CERT","",false};assert(!tls_configuration(&keyless,true)&&keyless.failed);
+    job_t absent={NULL,"",false};assert(!tls_configuration(&absent,false)&&absent.failed);
+    memset(large,'a',8193);job_t oversized={large,"",false};assert(!tls_configuration(&oversized,false)&&oversized.failed);
+    large[8192]=0;job_t limit={large,"",false};config=tls_configuration(&limit,false);assert(config&&strlen(config)==8192);free(config);
+    memset(other,'b',4097);job_t total={large,other,false};assert(!tls_configuration(&total,true)&&total.failed);
+    other[4096]=0;job_t exact={large,other,false};config=tls_configuration(&exact,true);assert(config&&strlen(tls_second(config))==4096);free(config);
     return 0;
 }
 `);
 	const binary = join(directory, process.platform === 'win32' ? 'test.exe' : 'test');
-	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-D_CRT_SECURE_NO_WARNINGS', '-I', json, join(directory, 'test.c'), join(json, 'cJSON.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
+	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-D_CRT_SECURE_NO_WARNINGS', join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
 	assert.equal(built.status, 0, built.stderr || built.stdout);
 	const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true });
 	assert.equal(ran.status, 0, ran.stderr || ran.stdout);

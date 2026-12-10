@@ -136,6 +136,43 @@ The upload COM port and upload `--baud` are independent of console routing and
 UART console speed. Early ROM output and ROM flashing behavior are separate from
 the application console, including when `--console none` is selected.
 
+### Test mode
+
+Production firmware (built without `--test-mode`, `--profile` or
+`UVM_TOUCH_PROFILE=1`) reads no console input at all: its console carries log output only. It links no console
+reader, command parser or console input interrupt hook, and gives the console
+driver only the minimum receive buffer; bytes sent to it are discarded. UART
+bytes, touch and widget input reach the runtime directly, without passing
+through text commands. Reset the board, or power it off and on, to restart the
+application.
+
+`--profile` and `UVM_TOUCH_PROFILE=1` builds read console commands for their
+diagnostics: `profile`, `profile reset`, `reset`, `dispose` and `reboot`, and
+the `--profile` benchmark commands.
+
+`--test-mode` adds console commands so a person or an automated agent can
+drive the running board: `snapshot`, `click ID`, `change ID VALUE`,
+`input ID true|false|NUMBER|text TEXT|hex UTF8HEX`, `touch X Y` and
+`serial PORT HEX`. Replies are CRC-checked binary frames ([host protocol v1](spec/host-protocol-v1.md)),
+written straight to the console driver between ordinary log lines; no JSON is
+encoded on the device. `tools/protocol.mjs` decodes them. Test-mode builds also
+accept `reset`, `dispose`, `reboot`, `profile` and `profile reset`. It needs a
+console, so it cannot be combined with `--console none`, and `firmware.json`
+records `testMode` and `consoleInput`. Leave it off for normal builds: without
+it, the firmware contains no command parser for injected input and no snapshot
+encoder. Neither build
+contains simulated peripheral inputs (injected GPIO, ADC or PCNT values,
+encoder edges, simulated generators, loopback wires): they belong to the
+runtime's `simulation` feature, which only desktop hosts enable.
+`verify-firmware` checks both, and that production firmware links no console
+reader. There is no separate release switch: firmware is always an optimized
+build, and these exclusions apply to every build without `--test-mode` (and,
+for console input, without `--profile` or `UVM_TOUCH_PROFILE=1`).
+
+```powershell
+node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-test --test-mode
+```
+
 ### Core debug level, CPU clock, and USB DFU
 
 These settings belong to the firmware build and apply to both LLVM AOT and
@@ -382,7 +419,8 @@ compatibility. Firmware compilation checks linking and configuration; it does no
 establish physical bus behavior.
 
 Connect a terminal to the console selected during the firmware build. Application logs use
-`console.log` and `console.error` labels. Supported commands are:
+`console.log` and `console.error` labels. Firmware built with `--test-mode` accepts
+commands such as these (production firmware reads no console input):
 
 ```text
 snapshot
@@ -397,13 +435,16 @@ reboot
 logical display coordinate, providing a console input path independently of physical
 touch. `reset` remounts the application. An uncaught application
 throw or fatal VM trap prints its error and releases native objects, pins, UARTs,
-and the display; the console stays available for reset. Explicit application
+and the display. Test and profiling builds keep the console available for
+`reset`; production firmware restarts with a board reset. Explicit application
 exceptions retain normal implemented `catch`/`finally` semantics. A fatal Rust or
 ESP-IDF system failure follows the platform's panic/reset behavior.
 
 The combined example echoes application UART1 bytes, toggles its LED on each RX
 event, displays an image and counter, and includes a panic demonstration button.
-Use the selected console to click or hit-test the button and then reset the app.
+To click or hit-test the button over the selected console and then reset the
+app, build the firmware with `--test-mode`. Production firmware reads no
+console input, so a production build restarts only through a board reset.
 
 ## Resources and native libraries
 
@@ -448,12 +489,14 @@ reset, disposal, and normal runtime panic cleanup restore automatic idle-task
 monitoring. Hardware watchdog expiry invokes ESP-IDF panic independently of the
 VM, so application `finally` cleanup is not guaranteed on timeout.
 
-`scheduler.yield()` drains bounded pending UART output, polls bounded selected-console
-input, and blocks for one FreeRTOS tick without feeding the application watchdog.
-Reset/dispose/reboot received during a yield cancel execution at a VM boundary;
-application callbacks and display/binding updates still complete serially. A
-non-yielding loop can prevent console command processing until completion or a
-watchdog timeout. Boot/interrupt watchdog configuration remains separate.
+`scheduler.yield()` drains bounded pending UART output and blocks for one
+FreeRTOS tick without feeding the application watchdog. In test and profiling
+builds it also reads console commands: a reset, dispose or reboot received
+during a yield cancels execution at a VM boundary. Production firmware reads no
+console input. Application callbacks and display/binding updates still complete
+serially. A non-yielding loop can prevent console command processing until
+completion or a watchdog timeout. Boot/interrupt watchdog configuration remains
+separate.
 
 ```sh
 node tools/silicts.mjs build examples/system/main.ts --target uvm-esp32s3-reference -o out/system.uvm
@@ -472,8 +515,26 @@ board-specific dependency is supported.
 
 ## Async application work and time
 
-The firmware polls timer callbacks and ready Promise continuations between its
-UART/USB service passes. Async functions and `await` run in the same portable
+Each turn of the execution owner serves UART input (and console commands in
+test and profiling builds), touch,
+peripheral events, native completions, due timers, Promise continuations and
+rendering, then sleeps. It sleeps until the earliest of the next timer, LVGL's
+next internal timer and the next animation frame, ending on time to the
+microsecond through a one-shot `esp_timer`, or until something wakes it:
+application UART receive interrupts (and console input in test and profiling
+builds), GPIO edges, touch reports,
+the display task, network/filesystem/audio/video completions and worker
+threads. Ready work, or a bounded batch that left input queued, does not
+sleep. With nothing pending the owner sleeps for up to one second, so an idle
+board runs about one turn a second. Sources that cannot notify (a finished
+thread join, UART output the driver could not take yet) are checked again
+after 1 ms. A stream of ready work or wakeups cannot starve lower-priority
+tasks: after 20 ms without sleeping across a scheduler tick, the owner blocks
+for one tick so that IDLE frees deleted tasks and resets its task watchdog.
+This never feeds an application watchdog. `setTimeout(callback, 0)` waits at
+least 1 ms, as in Node.js.
+
+Async functions and `await` run in the same portable
 execution services as the simulator, with real LLVM continuation blocks in AOT
 mode. Callback segments remain serialized; an `await` releases execution for
 other events, while a tight synchronous loop can still delay them. Reset,

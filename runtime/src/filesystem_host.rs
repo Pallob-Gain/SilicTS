@@ -409,11 +409,7 @@ fn run_worker(
             continue;
         }
         let mut outcome = match disk.execute(
-            match (job.request.operation, job.request.version) {
-                ("silicts.fs.stat", 2) => "silicts.fs.stat.typed",
-                ("silicts.fs.readdir", 2) => "silicts.fs.readdir.typed",
-                (name, _) => name,
-            },
+            job.request.operation,
             &job.request.arguments,
             &job.cancelled,
         ) {
@@ -656,9 +652,7 @@ impl Disk {
             | "silicts.fs.readdir"
             | "silicts.fs.mkdir"
             | "silicts.fs.unlink"
-            | "silicts.fs.rmdir"
-            | "silicts.fs.stat.typed"
-            | "silicts.fs.readdir.typed" => self.path_operation(operation, args),
+            | "silicts.fs.rmdir" => self.path_operation(operation, args),
             _ => Err(error("ENOSYS", "Unknown filesystem operation")),
         }
     }
@@ -823,8 +817,6 @@ impl Disk {
         result
     }
     fn path_operation(&self, operation: &str, args: &[OwnedValue]) -> Result<OwnedValue, String> {
-        let typed = operation.ends_with(".typed");
-        let operation = operation.strip_suffix(".typed").unwrap_or(operation);
         use crate::native_async::OwnedData;
         let (drive, path) = path(text(args, 0)?)?;
         self.validate(drive, path, operation == "silicts.fs.mkdir")?;
@@ -842,8 +834,7 @@ impl Disk {
                     .ok()
                     .and_then(|time| time.into_std().duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |duration| duration.as_millis());
-                if typed {
-                    return Ok(OwnedValue::Data(OwnedData::Object(vec![
+                Ok(OwnedValue::Data(OwnedData::Object(vec![
                         (
                             "size".into(),
                             OwnedData::Number(if metadata.is_file() {
@@ -855,19 +846,7 @@ impl Disk {
                         ("mtimeMs".into(), OwnedData::Number(modified as f64)),
                         ("isFile".into(), OwnedData::Boolean(metadata.is_file())),
                         ("isDirectory".into(), OwnedData::Boolean(metadata.is_dir())),
-                    ])));
-                }
-                Ok(OwnedValue::String(format!(
-                    "{{\"size\":{},\"mtimeMs\":{},\"isFile\":{},\"isDirectory\":{}}}",
-                    if metadata.is_file() {
-                        metadata.len()
-                    } else {
-                        0
-                    },
-                    modified,
-                    metadata.is_file(),
-                    metadata.is_dir()
-                )))
+                    ])))
             }
             "silicts.fs.readdir" => {
                 let mut names = Vec::new();
@@ -892,23 +871,9 @@ impl Disk {
                     names.push(name);
                 }
                 names.sort();
-                if typed {
-                    return Ok(OwnedValue::Data(OwnedData::Array(
-                        names.into_iter().map(OwnedData::String).collect(),
-                    )));
-                }
-                let mut output = String::from("[");
-                for (index, name) in names.iter().enumerate() {
-                    if index != 0 {
-                        output.push(',');
-                    }
-                    crate::json_string(&mut output, name);
-                }
-                output.push(']');
-                if output.len() > MAX_JSON_BYTES {
-                    return Err(error("EOVERFLOW", "Directory listing exceeds 16 KiB"));
-                }
-                Ok(OwnedValue::String(output))
+                Ok(OwnedValue::Data(OwnedData::Array(
+                    names.into_iter().map(OwnedData::String).collect(),
+                )))
             }
             "silicts.fs.mkdir" => {
                 if path.is_empty() {
@@ -1263,7 +1228,9 @@ mod tests {
             fixture
                 .call("silicts.fs.readdir", vec![s("/flash/folder")])
                 .unwrap(),
-            s("[\"to\"]")
+            OwnedValue::Data(crate::native_async::OwnedData::Array(vec![
+                crate::native_async::OwnedData::String("to".into())
+            ]))
         );
         code(
             fixture.call("silicts.fs.rmdir", vec![s("/flash/folder")]),
@@ -1405,7 +1372,7 @@ mod tests {
             "EEXIST",
         );
         assert!(
-            matches!(fixture.call("silicts.fs.stat", vec![s("/flash/existing")]).unwrap(), OwnedValue::String(value) if value.contains("\"isDirectory\":true"))
+            matches!(fixture.call("silicts.fs.stat", vec![s("/flash/existing")]).unwrap(), OwnedValue::Data(value) if value.legacy_json().contains("\"isDirectory\":true"))
         );
         fixture
             .call(

@@ -7,6 +7,7 @@ import { cp, mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findClang, cargoNativeLinkPaths } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -14,7 +15,7 @@ const suffix = process.platform === 'win32' ? '.exe' : '';
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 function run(command, args, timeout = 30000) {
-	const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 });
+	const result = spawnSync(command, args, { cwd: root, encoding: 'latin1', windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stderr || result.stdout);
 	return result.stdout;
@@ -106,7 +107,7 @@ function fail(){return Promise.reject(new Error('expected device failure'));}
 				...nativeSearchArgs,
 				'-C', `link-arg=${object}`, '-o', executable], 60000);
 			for (const mode of [[], ['--reset'], ['--cancel'], ['--fault']]) {
-				const observe = extra => run(executable, [...mode, ...extra]).trim().split(/\r?\n/).map(line => JSON.parse(line));
+				const observe = extra => decodeOutput(run(executable, [...mode, ...extra]));
 				const interpreted = observe(['--interpret']), native = observe([]);
 				assert.deepEqual(native, interpreted, `O${opt} ${mode}`);
 				const logs = native.flatMap(snapshot => snapshot.logs);

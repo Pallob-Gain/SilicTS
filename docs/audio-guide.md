@@ -80,7 +80,7 @@ ESP32-S3 runs the optimized native decoder on its CPU. It has no dedicated MP3/A
 
 ### Decoder ownership and controls
 
-`info()` uses a version 2 typed native reply. The ESP32 decoder copies a fixed 180-byte scalar status record under its lock; the runtime validates it and creates the ordinary `DecoderInfo` object on the owner thread. Desktop providers return the equivalent owned record directly. This removes internal JSON formatting and parsing from status polling. Older packages retain the version 1 JSON reply; no package-format or external audio format changes are required. See [typed native replies](native-async-guide.md#typed-metadata-replies) and the [offline decoder/status benchmark](../tests/fixtures/audio-metadata-benchmark/README.md).
+`info()` uses a version 2 typed native reply. The ESP32 decoder copies a fixed 180-byte scalar status record under its lock; the runtime validates it and creates the ordinary `DecoderInfo` object on the owner thread. Desktop providers return the equivalent owned record directly. This removes internal JSON formatting and parsing from status polling. The version 1 JSON reply was removed with [UVM37](spec/package-v37.md#native-bindings-shipped-with-v37); rebuild older packages. See [typed native replies](native-async-guide.md#typed-metadata-replies) and the [offline decoder/status benchmark](../tests/fixtures/audio-metadata-benchmark/README.md).
 
 | Operation | Behavior |
 | --- | --- |
@@ -101,7 +101,7 @@ The native task owns framing, decompression, optional stereo downmix and PCM sub
 
 Compressed playback uses a 64 KiB encoded ring in PSRAM and a 16 KiB startup threshold. Finishing a short stream releases the threshold so a valid file smaller than 16 KiB can play. At 128 kbit/s, 16 KiB represents about one second of encoded audio; it is a buffering policy, not a measured start latency. The native worker uses bounded frame and PCM scratch buffers plus the selected speaker's DMA queue. A persistent 8 KiB internal task stack is reserved before GUI/WiFi allocations and reused across close/reset; it is not included in PCM-only builds. Codec-private allocations are additional to these buffers. The ES8311 creates the board's paired I2S channels and its 8 KiB TX DMA queue at firmware start, before GUI and WiFi setup take most internal DMA memory, and keeps them for the firmware's lifetime: PCM and compressed opens reuse them (reconfiguring only the clock for the sample rate and overwriting stale queued samples with silence), and close disables them instead of freeing them. Microphone RX DMA is still allocated on the first PCM read and then kept the same way; playback-only use does not pay for unused RX buffers. Without the early reservation, a WiFi-enabled build can fail every speaker open with `ESP_ERR_NO_MEM`.
 
-Keep reading/submitting while playback is active, without artificial per-chunk sleeps on hardware. Sampling `info()` and drawing at a bounded UI rate avoids spending application time on a JSON snapshot per decoded frame. A larger ring cannot compensate indefinitely for a source slower than the stream's bitrate.
+Keep reading/submitting while playback is active, without artificial per-chunk sleeps on hardware. Sampling `info()` and drawing at a bounded UI rate avoids spending application time on a snapshot per decoded frame. A larger ring cannot compensate indefinitely for a source slower than the stream's bitrate.
 
 `info()` includes:
 

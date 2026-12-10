@@ -7,6 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {root} from './thread-fixtures.mjs';
 import {firmwareComponents,firmwareFeatures} from '../tools/firmware-features.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 const emitter=join(root,'target','debug',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 mkdirSync(join(root,'out'),{recursive:true});
 const directory=mkdtempSync(join(root,'out','language-v33-'));
@@ -14,7 +15,7 @@ let sequence=0;
 function inspect(source){
 	const id=sequence++,input=join(directory,`${id}.uvm`);
 	const binary=compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'});writeFileSync(input,binary);
-	const result=spawnSync(emitter,[input,'--describe'],{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
+	const result=spawnSync(emitter,[input,'--describe'],{cwd:root,windowsHide:true,encoding:'latin1',timeout:10000});
 	assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);
 }
 test('verified constant dependencies select BigInt and RegExp without unrelated firmware features',()=>{
@@ -33,9 +34,9 @@ test('dynamic numeric updates honor ECMAScript whitespace without selecting BigI
 	const id=sequence++,input=join(directory,`${id}.uvm`);
 	writeFileSync(input,compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'}));
 	const executable=join(root,'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
-	const result=spawnSync(executable,[input],{cwd:root,windowsHide:true,encoding:'utf8',input:'quit\n',timeout:10000});
+	const result=spawnSync(executable,[input],{cwd:root,windowsHide:true,encoding:'latin1',input:'quit\n',timeout:10000});
 	assert.equal(result.status,0,result.stderr);
-	const replies=result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+	const replies=decodeOutput(result.stdout);
 	assert.ok(replies.every(reply=>!reply.faulted));
 	assert.deepEqual(replies.flatMap(reply=>reply.logs??[]),['4 5']);
 	const description=inspect(source);

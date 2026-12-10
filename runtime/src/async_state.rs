@@ -278,6 +278,11 @@ impl Scheduler {
     pub fn frames_requested(&self) -> bool {
         self.timers.iter().any(|t| t.frame)
     }
+    /// Deadline of the earliest timeout or interval. Frame callbacks wait for
+    /// the host's next display frame instead.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.timers.iter().filter(|t| !t.frame).map(|t| t.deadline).min()
+    }
     /// True while callbacks of the current frame have not run yet.
     pub fn frame_pending(&self) -> bool {
         self.timers.iter().any(|t| t.frame_due)

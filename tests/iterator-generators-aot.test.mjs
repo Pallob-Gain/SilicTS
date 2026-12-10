@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { cases as collectionCases } from './iterator-generators-fixtures.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 const marker='ITERATION_DONE';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,7 +23,7 @@ async function execute(executable, args = []) {
 		const timeout = setTimeout(() => { child.kill(); reject(new Error(`Labelled-loop execution timed out: ${stderr}`)); }, 20000);
 		child.once('error', error => { clearTimeout(timeout); reject(error); });
 		child.stderr.on('data', data => { stderr += data; });
-		child.stdout.on('data', data => {
+		replyLines(child.stdout).on('data', data => {
 			pending += data; let end;
 			while ((end = pending.indexOf('\n')) >= 0) {
 				const line = pending.slice(0, end).trim(); pending = pending.slice(end + 1); if (!line) continue;
@@ -73,11 +74,11 @@ test('LLVM custom iterator protocols and synchronous generators match Node and t
 			assert.deepEqual(native, interpreted, `native/interpreter snapshot mismatch at O${opt}`);
 			assert.deepEqual(native.flatMap(snapshot => snapshot.logs), [...expected, ...expected, ...expected]);
 			if (!fixture.source.includes('for await')) for (const budget of [1, 100]) {
-				const run = (executable, args) => spawnSync(executable, [...args, '--budget', String(budget)], { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10000, input: 'quit\n' });
+				const run = (executable, args) => spawnSync(executable, [...args, '--budget', String(budget)], { cwd: root, encoding: 'latin1', windowsHide: true, timeout: 10000, input: 'quit\n' });
 				const reference = run(app.runtime, [input]), compiled = run(app.output, []);
 				assert.equal(reference.status, 1, reference.stderr); assert.equal(compiled.status, 1, compiled.stderr);
-				const referenceSnapshots = reference.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
-				const nativeSnapshots = compiled.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+				const referenceSnapshots = decodeOutput(reference.stdout);
+				const nativeSnapshots = decodeOutput(compiled.stdout);
 				assert.deepEqual(nativeSnapshots, referenceSnapshots, `instruction budget ${budget} at O${opt}`);
 				assert.equal(nativeSnapshots[0].failure.kind, 'runtime');
 				assert.match(nativeSnapshots[0].failure.message, /instruction budget/);

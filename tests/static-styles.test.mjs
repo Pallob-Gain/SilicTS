@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -27,11 +28,11 @@ function compile(app, files = {}, dimensions = [320, 240]) {
 }
 function execute(binary) {
 	const file = join(directory, `${sequence++}.uvm`); writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'utf8', windowsHide: true,
+	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'latin1', windowsHide: true,
 		timeout: 10000, input: 'quit\n', maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined);
 	assert.equal(result.status, 0, result.stderr || result.stdout);
-	const snapshot = JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);
+	const snapshot = decodeOutput(result.stdout)[0];
 	assert.equal(snapshot.faulted, false, result.stdout);
 	return snapshot;
 }
@@ -40,14 +41,14 @@ test('display arithmetic folds into styles with normal precedence and no package
 	const binary = compile(`export function App(){return <View style={{width:display.getWidth()-40,height:display.getHeight()-80}}>
 		<View style={{width:(80+20)*2,height:100/4,gap:11%4,padding:2**3}}/>
 	</View>;}`);
-	assert.equal(binary.readUInt16LE(4), 27);
+	assert.equal(binary.readUInt16LE(4), 37);
 	const literal = compile(`export function App(){return <View style={{width:280,height:160}}>
 		<View style={{width:200,height:25,gap:3,padding:8}}/>
 	</View>;}`);
 	assert.deepEqual(binary, literal, 'static arithmetic must produce the same package as literal styles');
 	const snapshot = execute(binary);
-	assert.deepEqual(JSON.parse(snapshot.widgets[0].style), { width: 280, height: 160 });
-	assert.deepEqual(JSON.parse(snapshot.widgets[1].style), { width: 200, height: 25, gap: 3, padding: 8 });
+	assert.deepEqual(snapshot.widgets[0].style, { width: 280, height: 160 });
+	assert.deepEqual(snapshot.widgets[1].style, { width: 200, height: 25, gap: 3, padding: 8 });
 });
 
 test('imported scalar layout constants and conditional styles adapt to compiled display size', () => {
@@ -63,7 +64,7 @@ test('imported scalar layout constants and conditional styles adapt to compiled 
 				export const portrait=display.getHeight()>display.getWidth();`,
 		}, [width, height]);
 		const snapshot = execute(binary);
-		assert.deepEqual(JSON.parse(snapshot.widgets[0].style), { width: width - padding * 2, padding,
+		assert.deepEqual(snapshot.widgets[0].style, { width: width - padding * 2, padding,
 			gap: compact ? 6 : 12, flexDirection: height > width ? 'column' : 'row' });
 		assert.equal(snapshot.widgets[1].text, String(width - padding * 2));
 		assert.equal(snapshot.widgets[2].text, String(compact));
@@ -76,19 +77,22 @@ test('static component scalar props allow arithmetic without mixing repeated ins
 		'panel.tsx': `import {View} from '@silicts/ui';export function Panel(props:{width:number;compact:boolean}){
 			return <View style={{width:props.width-8,height:props.compact?20:40,gap:!props.compact?8:4}}/>;}`,
 	});
-	assert.deepEqual(execute(binary).widgets.slice(1).map(widget => JSON.parse(widget.style)), [
+	assert.deepEqual(execute(binary).widgets.slice(1).map(widget => widget.style), [
 		{ width: 272, height: 20, gap: 4 }, { width: 192, height: 40, gap: 8 },
 	]);
 });
 
-test('invalid style results and runtime-dependent expressions are rejected', () => {
+test('invalid static style results are rejected; runtime-dependent styles become pure bindings', () => {
 	for (const width of ['display.getWidth()-400', '1/0', '0/0', '2**20']) {
 		assert.throws(() => compile(`export function App(){return <View style={{width:${width}}}/>;}`), /finite|nonnegative|4096|static/i);
 	}
-	assert.throws(() => compile(`export function App(){const count=state(10);return <View style={{width:count.value-1}}/>;}`), /static|literal|configuration/i);
+	// State-driven values compile to a typed reactive style binding (UVM37 code 17).
+	const reactive = compile(`export function App(){const count=state(10);return <View style={{width:count.value-1}}/>;}`);
+	assert.deepEqual(execute(reactive).widgets[0].style, { width: 9 });
+	// Bindings stay pure: effects are rejected without executing, and startup locals are not captured.
 	assert.throws(() => compile(`function width(){console.log('must not execute');return 320;}
-		export function App(){return <View style={{width:width()-40}}/>;}`), /static|literal|configuration/i);
-	assert.throws(() => compile(`let width=320;export function App(){return <View style={{width:width-40}}/>;}`), /static|literal|configuration|const/i);
+		export function App(){return <View style={{width:width()-40}}/>;}`), /Reactive bindings cannot call helpers/);
+	assert.throws(() => compile(`let width=320;export function App(){return <View style={{width:width-40}}/>;}`), /cannot capture startup local variables/);
 });
 
 test('ordinary runtime nonfinite arithmetic and short-circuit effects retain their behavior', () => {
@@ -111,5 +115,5 @@ test('display-derived constants initialize cells captured before their declarati
 	const snapshot = execute(binary);
 	assert.deepEqual(snapshot.logs, ['Captured width: 280']);
 	assert.equal(snapshot.widgets[1].text, '280');
-	assert.deepEqual(JSON.parse(snapshot.widgets[0].style), { width: 280 });
+	assert.deepEqual(snapshot.widgets[0].style, { width: 280 });
 });

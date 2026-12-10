@@ -111,8 +111,9 @@ impl Service {
         request: Request,
         completion: CompletionSender,
     ) -> Result<(), StartError> {
-        if !((request.version == 1)
-            || (request.version == 2 && request.operation == "silicts.audio.encoded.info"))
+        // Each operation has exactly one binding version; encoded.info returns typed data.
+        let expected = if request.operation == "silicts.audio.encoded.info" { 2 } else { 1 };
+        if request.version != expected
             || !uvm_runtime::audio::BINDINGS.iter().any(|b| {
                 b.name == request.operation && b.parameters.len() == request.arguments.len()
             })
@@ -392,12 +393,8 @@ impl Service {
                 OwnedValue::Null
             }
             "silicts.audio.encoded.info" => {
-                let info = device.output.snapshot();
-                if request.version == 2 {
-                    OwnedValue::Data(info.metadata())
-                } else {
-                    OwnedValue::String(info.json())
-                }
+                // Typed metadata only (binding version 2); JSON results were retired.
+                OwnedValue::Data(device.output.snapshot().metadata())
             }
             "silicts.audio.close" => {
                 self.device = None;

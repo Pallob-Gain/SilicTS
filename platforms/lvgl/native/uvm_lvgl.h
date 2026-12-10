@@ -57,7 +57,7 @@ int uvm_lvgl_set_video(uvm_lvgl *, uint32_t, uint32_t, uint32_t, const uint8_t *
 void uvm_lvgl_pointer(uvm_lvgl *, int32_t x, int32_t y, int32_t pressed);
 void uvm_lvgl_cancel_pointer(uvm_lvgl *);
 /* Event kinds: 1 click, 2 slider, 3 boolean, 4 number, 5 UTF-8 string. */
-int uvm_lvgl_poll_event(uvm_lvgl *, uint32_t *id, uint32_t *kind, int32_t *number, char *text, size_t capacity);
+int uvm_lvgl_poll_event(uvm_lvgl *, uint32_t *id, uint32_t *kind, int32_t *number, char *text, size_t capacity, size_t *length);
 int uvm_lvgl_rect(uvm_lvgl *, uint32_t id, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
 int uvm_lvgl_keyboard_rect(uvm_lvgl *, int32_t *x, int32_t *y, int32_t *width, int32_t *height);
 void uvm_lvgl_render(uvm_lvgl *);

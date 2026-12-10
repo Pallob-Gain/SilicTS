@@ -62,19 +62,15 @@ def main():
             if sample:
                 report["samples"].append(values)
             time.sleep(0.1)
-        port.write(b"reset\nsnapshot\n")
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            line = port.readline().decode("utf-8", "replace").strip()
-            if line.startswith("{"):
-                report["snapshot"] = json.loads(line)
-                break
-        else:
-            raise TimeoutError("No snapshot after restoring the UI")
+        # Restore the UI. Snapshots are binary test-mode frames, so a profiling
+        # build confirms the reset with its next profile report instead.
+        port.write(b"reset\n")
+        line, log = command(port, "profile", lambda line: "max_managed_depth=" in line)
+        report["log"].extend(log)
     report["median_elapsed_us"] = statistics.median(item["elapsed_us"] for item in report["samples"])
     report["median_pixels_per_second"] = statistics.median(item["pixels"] * 1_000_000 / item["elapsed_us"] for item in report["samples"])
     Path(args.output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({key: value for key, value in report.items() if key not in ("log", "snapshot", "samples")}, indent=2))
+    print(json.dumps({key: value for key, value in report.items() if key not in ("log", "samples")}, indent=2))
 
 
 if __name__ == "__main__":

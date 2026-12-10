@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -26,7 +27,7 @@ async function observe(executable, args, { fault = false, resets = 0 } = {}) {
 			const timeout = setTimeout(() => { child.kill(); reject(new Error(`Async AOT host timed out: ${stderr}\n${logs.join('\n')}`)); }, 15000);
 			child.on('error', error => { clearTimeout(timeout); reject(error); });
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				buffer += bytes;
 				let newline;
 				while ((newline = buffer.indexOf('\n')) !== -1) {

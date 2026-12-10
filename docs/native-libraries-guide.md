@@ -32,7 +32,7 @@ node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o
 node tools/silicts.mjs aot out/native-library-host.uvm
 ```
 
-Run the executable path printed by AOT. The linked host runs the library implementation and produces startup JSON snapshots; it is a separate native command host, not a GTK simulation of arbitrary external libraries. The ESP32-only `bind:nlib` shortcut replaces a previous dual-target list on its next invocation.
+Run the executable path printed by AOT. The linked host runs the library implementation and produces startup snapshots (binary frames; `silicts run --headless` prints them as JSON lines); it is a separate native command host, not a GTK simulation of arbitrary external libraries. The ESP32-only `bind:nlib` shortcut replaces a previous dual-target list on its next invocation.
 
 Declaring availability does not port code, add Arduino dependencies, or make header discovery target-specific. The header must parse with the supplied Clang include paths and definitions, and the source must compile and link under each selected platform toolchain. Platform-specific APIs and ownership still require adapters or recipes.
 

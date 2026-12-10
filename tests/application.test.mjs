@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileFile, compileSource } from '../compiler/index.mjs';
 import { nativeSimulatorStub } from './native_simulator_stub.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -18,9 +19,9 @@ before(() => { mkdirSync(output, { recursive: true }); temporary = mkdtempSync(j
 after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output); rmSync(temporary, { recursive: true, force: true }); } });
 function save(binary) { const file = join(temporary, `${sequence++}.uvm`); writeFileSync(file, binary); return file; }
 function execute(file, commands = [], args = []) {
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 function cli(args, env = {}) { return spawnSync(process.execPath, ['tools/silicts.mjs', ...args, '--runtime', runtime], { cwd: root, encoding: 'utf8', timeout: 10000, env: { ...process.env, ...env } }); }
 
@@ -52,7 +53,9 @@ test('display-free package initializes GPIO, supports input injection, disposes 
 	assert.deepEqual(replies[5].logs, replies[0].logs);
 	const automatic = cli(['run', file], { UVM_PYTHON: join(temporary, 'python-does-not-exist'), UVM_SIMULATOR: join(temporary, 'simulator-not-needed') });
 	assert.equal(automatic.status, 0, automatic.stderr);
-	assert.equal(JSON.parse(automatic.stdout).application.display, null);
+	// The CLI ran it headless (no window); the package itself declares no display.
+	assert.deepEqual(JSON.parse(automatic.stdout).logs, ['Display-free application started', 'true', 'true']);
+	assert.equal(JSON.parse(cli(['inspect', file]).stdout).application.display, null);
 });
 
 test('inspect validates without running a failing startup; no display cannot accept GUI options', () => {

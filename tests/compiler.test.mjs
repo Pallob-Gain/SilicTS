@@ -3,7 +3,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
+import { compileApp } from './bootstrap.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { decodeStyle } from '../compiler/widget-records.mjs';
 
 const imports = 'import { View, Text, Button, state } from "@uvm/ui";';
 const app = body => `${imports}\nexport function App() { ${body} }`;
@@ -31,7 +33,12 @@ function decode(buffer) {
 		const instructions = Array.from({ length: count }, () => [u8(), u8(), u16(), u32()]);
 		return { name, registers, instructions };
 	});
-	const widgets = Array.from({ length: u16() }, () => ({ kind: u8(), parent: u16(), text: constants[u16()], style: JSON.parse(constants[u16()]) }));
+	const widgets = Array.from({ length: u16() }, () => {
+		const widget = { kind: u8(), parent: u16(), text: constants[u16()] };
+		if (version < 37) return { ...widget, style: JSON.parse(constants[u16()]) };
+		const record = decodeStyle(buffer, offset); offset = record.offset;
+		return { ...widget, style: record.style };
+	});
 	const bindings = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
 	const events = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
 	let application = null, startup;
@@ -100,12 +107,13 @@ function decode(buffer) {
 		assert.ok(u16() < families, 'Default font family');
 		const refs = u16(); offset += refs * 4;
 	}
+	if (version >= 28) assert.equal(u8(), 0, 'Audio codec presence');
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
 	return { constants, states, functions, widgets, bindings, events, application, startup };
 }
 
 test('counter compiles into a checksummed binary with stable widget and state references', () => {
-	const binary = compileSource(app(`
+	const binary = compileApp(app(`
 		const count = state(0);
 		return <View style={{flex: 1, backgroundColor: '#101010'}}>
 			<Text>Counter: {count.value}</Text>
@@ -115,9 +123,9 @@ test('counter compiles into a checksummed binary with stable widget and state re
 			<Button onClick={() => count.value = 0}>Reset</Button>
 		</View>;
 	`));
-	assert.equal(binary.toString('ascii', 0, 4), 'UVM1');
-	assert.equal(binary.readUInt16LE(4), 1);
-	assert.equal(binary.readUInt16LE(6), 1);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(binary.readUInt16LE(4), 37);
+	assert.equal(binary.readUInt16LE(6), 37);
 	assert.equal(binary.readUInt32LE(8), binary.length - 16);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const output = decode(binary);
@@ -135,17 +143,17 @@ test('CRC implementation matches the standard check vector', () => {
 });
 
 test('static JSX supports nested Views, literal text entities and normalized whitespace', () => {
-	const output = decode(compileSource(app(`return <View><View><Text>
+	const output = decode(compileApp(app(`return <View><View><Text>
 		Hello &amp; world &#x1F680;
 		second line
 	</Text></View></View>;`)));
 	assert.deepEqual(output.widgets.map(widget => widget.parent), [65535, 0, 1]);
 	assert.equal(output.widgets[2].text, 'Hello & world 🚀 second line');
-	assert.equal(output.functions.length, 0);
+	assert.equal(output.functions.length, 1, 'Only the bootstrap startup function');
 });
 
 test('conditional bindings and bounded-loop handlers compile through the same language pipeline', () => {
-	const output = decode(compileSource(app(`
+	const output = decode(compileApp(app(`
 		const enabled = state(true); const count = state(0);
 		return <View><Text>{enabled.value ? count.value : 0}</Text>
 		<Button onClick={() => { let n = 0; while (n < 2) { count.value += 1; n++; }
@@ -161,8 +169,8 @@ test('conditional bindings and bounded-loop handlers compile through the same la
 });
 
 test('real TypeScript checking rejects state assignments of incompatible types', () => {
-	assert.throws(() => compileSource(app(`const count = state(0); return <View>
-		<Button onClick={() => count.value = 'bad'}>Bad</Button></View>;`)), /app\.tsx:\d+:\d+:.*not assignable/);
+	assert.throws(() => compileApp(app(`const count = state(0); return <View>
+		<Button onClick={() => count.value = 'bad'}>Bad</Button></View>;`)), /App\.tsx:\d+:\d+:.*not assignable/);
 });
 
 test('unsupported language features report a source location instead of being ignored', () => {
@@ -171,21 +179,26 @@ test('unsupported language features report a source location instead of being ig
 		app('return <View><Text>{Math.random()}</Text></View>;'),
 		app('return <View>{true ? <Text>A</Text> : <Text>B</Text>}</View>;'),
 		app('const count = state(0); return <View><Text>{count.value++}</Text></View>;'),
-		app('return <View><Button onClick={() => { for (const n of [1, 2]) {} }}>Go</Button></View>;'),
-		app('const count = state(0); return <View><Button onClick={() => { if (count.value) count.value++; }}>Go</Button></View>;'),
 	];
-	for (const source of sources) assert.throws(() => compileSource(source), /app\.tsx:\d+:\d+:/);
+	for (const source of sources) assert.throws(() => compileApp(source), /App\.tsx:\d+:\d+:/);
 });
 
-test('unknown JSX properties and dynamic styles are rejected', () => {
-	assert.throws(() => compileSource(app('return <View mystery={1}/>;')), /mystery/);
-	assert.throws(() => compileSource(app('const count = state(0); return <View style={{width: count.value}}/>;')), /static scalar literal/);
-	assert.throws(() => compileSource(app('return <View style={{width: -1}}/>;')), /nonnegative/);
+test('unknown JSX properties and invalid styles are rejected; state-driven styles become bindings', () => {
+	assert.throws(() => compileApp(app('return <View mystery={1}/>;')), /mystery/);
+	assert.throws(() => compileApp(app('return <View style={{width: -1}}/>;')), /nonnegative/);
+	// A non-static style value compiles to a typed reactive binding, not a static record entry.
+	const reactive = compileApp(app('const count = state(0); return <View style={{width: count.value}}/>;'));
+	const fixed = compileApp(app('const count = state(0); return <View style={{width: 0}}/>;'));
+	assert.equal(reactive.readUInt16LE(4), 37);
+	assert.notDeepEqual(reactive, fixed);
+	assert.throws(() => compileApp(app('const name = state("red"); return <View style={{backgroundColor: name.value}}/>;')),
+		/Reactive backgroundColor must be a color string literal or a 0xRRGGBBAA number/);
+	assert.throws(() => compileApp(app('const count = state(0); return <View style={{flexDirection: count.value}}/>;')), /not assignable/);
 });
 
 test('state initializers cannot execute source and non-finite literals are rejected', () => {
-	assert.throws(() => compileSource(app('const count = state(1 + 2); return <View/>;')), /static scalar literal/);
-	assert.throws(() => compileSource(app('const count = state(1e999); return <View/>;')), /finite/);
+	assert.throws(() => compileApp(app('const count = state(1 + 2); return <View/>;')), /static scalar literal/);
+	assert.throws(() => compileApp(app('const count = state(1e999); return <View/>;')), /finite/);
 });
 
 const componentSource = `import { View, Text, Button } from '@uvm/ui';
@@ -264,7 +277,7 @@ test('bootstrap configuration rejects conflicting pins, unknown aliases, and unm
 	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; const a=gpio.output({pin:7}); const b=gpio.input({pin:7});`, { fileName: 'main.ts' }), /conflicts/);
 	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; import {target} from '@uvm/target'; const a=gpio.output({pin:target.pins.TYPO});`, { fileName: 'main.ts' }), /Unknown static property.*TYPO/);
 	assert.throws(() => compileSource(`import {createDisplay} from '@uvm/display'; const display=createDisplay({driver:'virtual',width:320,height:240});`, { fileName: 'main.ts' }), /created display must be used/);
-	assert.throws(() => compileSource(app('return <View/>;'), { target: 'desktop' }), /legacy App\.tsx/);
+	assert.throws(() => compileSource(app('return <View/>;'), { target: 'desktop' }), /main\.ts bootstrap/);
 });
 
 test('hardware resource opens inside components and mutable bootstrap configuration are rejected', () => {
@@ -309,12 +322,11 @@ test('a shadowed console is never recognized as the SDK intrinsic', () => {
 	assert.throws(() => compileSource(`{ let console:any=0; console.log('not the SDK'); }`, { fileName: 'main.ts' }), /Only global console\.log/);
 });
 
-test('console logging remains forbidden in reactive bindings and legacy UVM1 handlers', () => {
+test('console logging remains forbidden in reactive bindings', () => {
 	const source = `import {createDisplay} from '@uvm/display'; import {render} from '@uvm/ui'; import {App} from './App';
 		const display=createDisplay({driver:'virtual',width:320,height:240}); render(App,{display});`;
 	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'App.tsx': `import {View,Text} from '@uvm/ui';
 		export function App(){return <View><Text>{console.log('bad binding')}</Text></View>;}` } }), /Reactive bindings cannot call console\.log/);
-	assert.throws(() => compileSource(app(`return <View><Button onClick={() => console.log('requires UVM2')}>Log</Button></View>;`)), /Unsupported expression: CallExpression/);
 });
 
 test('void-returning calls are valid undefined-valued expression operands',()=>{

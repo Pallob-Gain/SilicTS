@@ -134,7 +134,7 @@ test('audio native dependencies are selected independently from GUI and network'
 });
 
 
-test('UVM28 retains GUI fonts and all three selected native drivers', () => {
+test('UVM37 GUI audio retains fonts and all three selected native drivers', () => {
 	const root=fileURLToPath(new URL('../',import.meta.url));
 	const output=fs.mkdtempSync(path.join(root,'out','audio-gui-test-'));
 	try {
@@ -147,7 +147,7 @@ test('UVM28 retains GUI fonts and all three selected native drivers', () => {
 			function App(){return <View><Text>Audio and touch</Text></View>;}
 			render(App,{display});const audio=await open();await audio.close();`;
 		const binary=compileSource(source,{fileName:path.join(output,'main.tsx'),target});
-		assert.equal(binary.subarray(0,4).toString(),'UVMS');fs.writeFileSync(input,binary);
+		assert.equal(binary.subarray(0,4).toString(),'UVMb');fs.writeFileSync(input,binary);
 		const executable=path.join(process.env.CARGO_TARGET_DIR?path.resolve(root,process.env.CARGO_TARGET_DIR):path.join(root,'target'),'debug',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		const result=spawnSync(executable,[input,'--describe'],{encoding:'utf8',windowsHide:true});
 		assert.equal(result.status,0,result.stderr);

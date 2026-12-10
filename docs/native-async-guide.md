@@ -144,7 +144,7 @@ Trusted metadata bindings can return an owned tree instead of JSON text. Current
 
 A provider returns `OwnedValue::Data(OwnedData::Object(...))`, or another supported `OwnedData` tree. The tree contains null, finite binary64 numbers, Booleans, strings, arrays and ordered named fields. It contains no managed `Rc`, callbacks, getters, pointers or shared mutable application storage. Duplicate field names and nonfinite numbers are invalid. This is a bounded data contract, not arbitrary JavaScript serialization or a claim that an interface has a C struct layout.
 
-The runtime validates and constructs fresh owner-local arrays and null-prototype records before settling the Promise. Application code receives ordinary values without a JSON stringify/parse roundtrip or a reviver. The provider thread never runs application code. Existing version 1 metadata imports retain their original JSON-string result, so old packages remain compatible. Recompile source to select the newer SDK bindings; external network protocols and explicitly JSON-valued APIs are unchanged.
+The runtime validates and constructs fresh owner-local arrays and null-prototype records before settling the Promise. Application code receives ordinary values without a JSON stringify/parse roundtrip or a reviver. The provider thread never runs application code. The version 1 JSON-string metadata imports were removed with [UVM37](spec/package-v37.md#native-bindings-shipped-with-v37), so packages that import them are rejected at load; recompile source to select the typed bindings. external network protocols and explicitly JSON-valued APIs are unchanged.
 
 | Owned metadata bound | Limit |
 | --- | --- |

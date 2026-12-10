@@ -60,10 +60,13 @@ fn click(r: &mut Renderer, p: Point) -> Option<InputEvent> {
     a.or(b)
 }
 fn event(id: usize, value: Value) -> Option<InputEvent> {
-    Some(InputEvent::Native {
-        widget: id,
-        payload: value.to_string(),
-    })
+    let value = match value {
+        Value::Bool(value) => NativeValue::Bool(value),
+        Value::Number(value) => NativeValue::Number(value.as_i64().unwrap() as i32),
+        Value::String(value) => NativeValue::Text(value),
+        value => panic!("unsupported native value {value}"),
+    };
+    Some(InputEvent::Native { widget: id, value })
 }
 
 fn button(id: usize, parent: usize, label: &str) -> Value {
@@ -528,13 +531,16 @@ fn native_text_input_uses_touch_keyboard_and_survives_snapshot_updates() {
         Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
     )
     .expect("keyboard must emit text input");
-    let InputEvent::Native { widget, payload } = typed else {
+    let InputEvent::Native {
+        widget,
+        value: NativeValue::Text(text),
+    } = typed
+    else {
         panic!("expected text input")
     };
     assert_eq!(widget, 1);
-    let value: Value = serde_json::from_str(&payload).unwrap();
-    assert!(!value.as_str().unwrap().is_empty());
-    s["widgets"][1]["value"] = value;
+    assert!(!text.is_empty());
+    s["widgets"][1]["value"] = json!(text);
     r.sync(&s).unwrap();
     frame(&mut r);
     assert!(
@@ -547,16 +553,14 @@ fn native_text_input_uses_touch_keyboard_and_survives_snapshot_updates() {
         Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
     )
     .unwrap();
-    let InputEvent::Native { payload, .. } = typed else {
+    let InputEvent::Native {
+        value: NativeValue::Text(text),
+        ..
+    } = typed
+    else {
         panic!("expected text input")
     };
-    assert_eq!(
-        serde_json::from_str::<String>(&payload)
-            .unwrap()
-            .chars()
-            .count(),
-        2
-    );
+    assert_eq!(text.chars().count(), 2);
     r.clear();
     assert!(r.keyboard_rect().is_none());
     assert!(r.poll_native_event().is_none());
@@ -764,11 +768,14 @@ fn native_calendar_selects_an_iso_date_by_touch() {
             break;
         }
     }
-    let Some(InputEvent::Native { widget, payload }) = found else {
+    let Some(InputEvent::Native {
+        widget,
+        value: NativeValue::Text(date),
+    }) = found
+    else {
         panic!("calendar must emit a date from native day cells")
     };
     assert_eq!(widget, 1);
-    let date: String = serde_json::from_str(&payload).unwrap();
     assert_eq!(date.len(), 10);
     assert!(date.starts_with("2026-11-"));
 }
@@ -815,7 +822,7 @@ fn native_calendar_updates_dates_and_rejects_malformed_native_values() {
         "2101-01-01",
     ];
     for date in invalid {
-        r.nodes[1].control_value = json!(date);
+        r.nodes[1].control_value = crate::records::ControlValue::Text(date.into());
         r.dirty_nodes[1] = true;
         assert_eq!(
             frame(&mut r),
@@ -958,6 +965,8 @@ fn sync_typed_values(renderer: &mut Renderer, snapshot: &Value) {
                     WidgetState {
                         id: record["id"].as_u64().unwrap() as usize,
                         text: record["text"].as_str().unwrap(),
+                        style: &[0],
+                        style_revision: 0,
                         visible: record.get("visible").and_then(Value::as_bool),
                         enabled: record
                             .get("enabled")
@@ -1038,13 +1047,16 @@ fn typed_native_text_input_uses_touch_keyboard_and_survives_snapshot_updates() {
         Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
     )
     .expect("keyboard must emit text input");
-    let InputEvent::Native { widget, payload } = typed else {
+    let InputEvent::Native {
+        widget,
+        value: NativeValue::Text(text),
+    } = typed
+    else {
         panic!("expected text input")
     };
     assert_eq!(widget, 1);
-    let value: Value = serde_json::from_str(&payload).unwrap();
-    assert!(!value.as_str().unwrap().is_empty());
-    s["widgets"][1]["value"] = value;
+    assert!(!text.is_empty());
+    s["widgets"][1]["value"] = json!(text);
     sync_typed_values(&mut r, &s);
     frame(&mut r);
     assert!(
@@ -1057,16 +1069,14 @@ fn typed_native_text_input_uses_touch_keyboard_and_survives_snapshot_updates() {
         Point::new(keyboard.min.x + 43.0, keyboard.min.y + 15.0),
     )
     .unwrap();
-    let InputEvent::Native { payload, .. } = typed else {
+    let InputEvent::Native {
+        value: NativeValue::Text(text),
+        ..
+    } = typed
+    else {
         panic!("expected text input")
     };
-    assert_eq!(
-        serde_json::from_str::<String>(&payload)
-            .unwrap()
-            .chars()
-            .count(),
-        2
-    );
+    assert_eq!(text.chars().count(), 2);
     r.clear();
     assert!(r.keyboard_rect().is_none());
     assert!(r.poll_native_event().is_none());

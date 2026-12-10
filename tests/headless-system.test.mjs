@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { findClang, buildAot } from '../tools/aot.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -23,9 +24,9 @@ function compile(source) {
 	return input;
 }
 function run(input, commands) {
-	const result = spawnSync(runtime, [input], { cwd: root, input: commands, encoding: 'utf8', timeout: 10000, windowsHide: true });
+	const result = spawnSync(runtime, [input], { cwd: root, input: commands, encoding: 'latin1', timeout: 10000, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
-	return { ...result, snapshots: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, snapshots: decodeOutput(result.stdout) };
 }
 
 test('ordinary prebuffered reset and quit preserve startup and protocol order', () => {
@@ -69,7 +70,7 @@ async function recover(executable, args) {
 			const timeout = setTimeout(() => { child.kill(); reject(new Error(`Headless recovery timed out: ${stderr}`)); }, 10000);
 			child.on('error', reject);
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				buffer += bytes;
 				let newline;
 				while ((newline = buffer.indexOf('\n')) !== -1) {

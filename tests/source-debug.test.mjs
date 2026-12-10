@@ -9,6 +9,7 @@ import { findClang } from '../tools/aot.mjs';
 import { debugFirmware } from '../tools/debug-firmware.mjs';
 import { parseFirmware } from '../tools/firmware.mjs';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const binary = Buffer.from('package identity');
 const source = 'function sum() {\n return 42;\n}\n';
@@ -58,9 +59,9 @@ test('a real runtime failure maps its reported function and PC to the failing TS
 	writeFileSync(fileName, source);
 	const input = join(directory, 'failure.uvm'); writeFileSync(input, artifact.binary);
 	const runtime = resolve('target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
-	const run = spawnSync(runtime, [input], { input: 'quit\n', encoding: 'utf8', windowsHide: true, timeout: 10000 });
+	const run = spawnSync(runtime, [input], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 	assert.equal(run.error, undefined, run.error?.message);
-	const reply = JSON.parse(run.stdout.trim().split(/\r?\n/)[0]);
+	const reply = decodeOutput(run.stdout)[0];
 	assert.equal(reply.faulted, true);
 	assert.match(reply.failure.message, /zero/);
 	const location = sourceLocation(artifact.sourceMap, reply.failure.function, reply.failure.pc);

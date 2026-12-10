@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodePackage, OP } from '../compiler/bytecode.mjs';
+import { guiFixture } from './package-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -85,6 +86,6 @@ test('UVMB rejects buffer operations directly and transitively in reactive bindi
 			program.functions.push({ name: 5, registers: 1, instructions: [[OP.CALL, 0, 1, 0], [OP.RETURN, 0, 0, 0]] });
 			program.bindings.push({ widget: 1, fn: 2 });
 		} else program.bindings.push({ widget: 1, fn: 1 });
-		rejects(program, /binding/i);
+		rejects(guiFixture(program), /binding/i);
 	}
 });

@@ -6,7 +6,6 @@ import {join,resolve,dirname} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {findClang} from '../tools/aot.mjs';
 const root=resolve(import.meta.dirname,'..'), output=join(root,'out');
-const json=join(root,'.cache/esp/esp-idf/components/json/cJSON');
 const mbed=join(root,'.cache/esp/esp-idf/components/mbedtls/mbedtls');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 const options={timeout:30000,skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false};
@@ -238,6 +237,7 @@ test('ESP WebSocket pending writers cannot be starved by idle readers and busy d
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_network_request.h"
+#include "uvm_network_ops.h"
 #define CHUNK 4096
 #define RESULT_NUMBER 1
 #define RESULT_BUFFER 3
@@ -278,7 +278,12 @@ static int httpd_send(httpd_req_t *request,const char *bytes,size_t length){
     return send_result;
 }
 static bool uvm_ws_io_pending(int status){return status==-3;}
-static void io_operation(job_t *j,resource_t *r,const char *op){bool reading=!strcmp(op,"read"),writing=!strcmp(op,"write");
+static bool uvm_ws_io_wants_write(int status,bool writing){assert(status==-3);return writing;}
+static void return_owner(uvm_http_owner *owner){uvm_http_return(owner);}
+/* A pending attempt releases the transport and sleeps on its socket. */
+static unsigned waits;static int wait_fd;static bool wait_write;
+static void wait_socket(job_t *j,int fd,bool writing){assert(j);waits++;wait_fd=fd;wait_write=writing;}
+static void io_operation(job_t *j,resource_t *r,int op){bool reading=op==UVM_NET_WS_READ,writing=op==UVM_NET_WS_WRITE;
 `+io+String.raw`
 }
 int main(void) {
@@ -286,30 +291,31 @@ int main(void) {
     resource_t resource={.owner={.request=&request,.busy=true}};
     job_t reader={.token=1},writer={.token=2,.timeout=100,.input=first,.input_len=5},queued={.token=3,.timeout=100,.input=second,.input_len=6};
     // A writer arriving while a read blocks reserves the next turn immediately.
-    io_operation(&writer,&resource,"write");assert(resource.ws_writer==2&&writer.phase==1&&writer.deadline==1100&&!writes);
-    io_operation(&queued,&resource,"write");assert(resource.ws_writer==2&&queued.deadline==1100&&!writes);
+    io_operation(&writer,&resource,UVM_NET_WS_WRITE);assert(resource.ws_writer==2&&writer.phase==1&&writer.deadline==1100&&!writes);
+    io_operation(&queued,&resource,UVM_NET_WS_WRITE);assert(resource.ws_writer==2&&queued.deadline==1100&&!writes);
     uvm_http_return(&resource.owner);
     // Even adversarial reader-first scheduling cannot steal that reservation.
-    for(unsigned i=0;i<10;i++)io_operation(&reader,&resource,"read");
+    for(unsigned i=0;i<10;i++)io_operation(&reader,&resource,UVM_NET_WS_READ);
     assert(!reads&&!allocations&&!reader.failed&&!reader.done);
-    io_operation(&writer,&resource,"write");assert(writes==1&&resource.ws_writer==2&&!writer.failed&&!writer.done&&!resource.owner.busy);
+    io_operation(&writer,&resource,UVM_NET_WS_WRITE);assert(writes==1&&resource.ws_writer==2&&!writer.failed&&!writer.done&&!resource.owner.busy);
+    assert(waits==1&&wait_fd==7&&wait_write);
     // TLS WANT retries preserve the same writer and owned buffer across polls.
-    io_operation(&reader,&resource,"read");io_operation(&queued,&resource,"write");assert(!reads&&writes==1);
-    io_operation(&writer,&resource,"write");assert(writes==2&&retry_buffer==first);
-    send_result=5;io_operation(&writer,&resource,"write");assert(writes==3&&writer.done&&!resource.ws_writer&&writer.number==5);
-    io_operation(&reader,&resource,"read");assert(reads==1&&allocations==1&&!reader.failed&&!reader.done);
-    send_result=6;io_operation(&queued,&resource,"write");assert(writes==4&&queued.done&&!resource.ws_writer);
+    io_operation(&reader,&resource,UVM_NET_WS_READ);io_operation(&queued,&resource,UVM_NET_WS_WRITE);assert(!reads&&writes==1);
+    io_operation(&writer,&resource,UVM_NET_WS_WRITE);assert(writes==2&&retry_buffer==first);
+    send_result=5;io_operation(&writer,&resource,UVM_NET_WS_WRITE);assert(writes==3&&writer.done&&!resource.ws_writer&&writer.number==5);
+    io_operation(&reader,&resource,UVM_NET_WS_READ);assert(reads==1&&allocations==1&&!reader.failed&&!reader.done&&!wait_write&&!resource.owner.busy);
+    send_result=6;io_operation(&queued,&resource,UVM_NET_WS_WRITE);assert(writes==4&&queued.done&&!resource.ws_writer);
     // Read deadlines are enforced while a different call owns the transport,
     // without interrupting or disposing that call's request.
     assert(uvm_http_acquire(&resource.owner)==&request);
-    job_t finite_read={.token=4,.timeout=20};io_operation(&finite_read,&resource,"read");
+    job_t finite_read={.token=4,.timeout=20};io_operation(&finite_read,&resource,UVM_NET_WS_READ);
     assert(finite_read.deadline==1020&&!finite_read.failed);
-    clock_ms=1020;io_operation(&finite_read,&resource,"read");
+    clock_ms=1020;io_operation(&finite_read,&resource,UVM_NET_WS_READ);
     assert(finite_read.failed&&resource.owner.busy&&resource.owner.request==&request&&!resource.owner.closing&&!interrupts&&!completions);
     // A write deadline interrupts blocked I/O but never frees its live owner.
-    job_t expiring={.token=5,.timeout=20,.input=first,.input_len=5};io_operation(&expiring,&resource,"write");
+    job_t expiring={.token=5,.timeout=20,.input=first,.input_len=5};io_operation(&expiring,&resource,UVM_NET_WS_WRITE);
     assert(resource.ws_writer==5&&expiring.deadline==1040&&!expiring.failed);
-    clock_ms=1040;io_operation(&expiring,&resource,"write");
+    clock_ms=1040;io_operation(&expiring,&resource,UVM_NET_WS_WRITE);
     assert(expiring.failed&&interrupts==1&&!completions&&resource.owner.busy&&resource.owner.closing&&resource.owner.request==&request);
     uvm_http_return(&resource.owner);release_request(&resource,true);
     assert(interrupts==1&&completions==1&&!resource.owner.request&&!workers_blocked);
@@ -323,16 +329,26 @@ test('ESP WebSocket handshake uses mbedTLS and rejects invalid keys, versions, t
 },()=>{
 	const header=join(root,'platforms/esp32s3/main/uvm_network_websocket.h').replaceAll('\\','/');
 	run(`#include <assert.h>\n#include "${header}"\n`+String.raw`
-static cJSON *headers(void){return cJSON_Parse("{\"host\":\"localhost\",\"upgrade\":\"WebSocket\",\"connection\":\"keep-alive, Upgrade\",\"sec-websocket-version\":\"13\",\"sec-websocket-key\":\"dGhlIHNhbXBsZSBub25jZQ==\",\"sec-websocket-protocol\":\"chat, superchat\"}");}
-int main(void){char output[512];cJSON *h=headers();assert(h);
-int n=uvm_ws_handshake("GET",true,h,0,"chat",output,sizeof(output));assert(n>0);assert(strstr(output,"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));assert(strstr(output,"Sec-WebSocket-Protocol: chat\r\n"));
-assert(uvm_ws_handshake("GET",false,h,0,"",output,sizeof(output))<0);assert(uvm_ws_handshake("POST",true,h,0,"",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,h,1,"",output,sizeof(output))<0);
-assert(uvm_ws_handshake("GET",true,h,0,"other",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,h,0,"chat\r\nX:bad",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,h,0,"chat",output,10)<0);
-const char *names[]={"host","upgrade","connection","sec-websocket-version","sec-websocket-key","sec-websocket-key","sec-websocket-protocol"};
+/* Request header blocks: the path, then lowercase "name\0value\0" pairs. */
+static const char *names[]={"host","upgrade","connection","sec-websocket-version","sec-websocket-key","sec-websocket-protocol"};
+static const char *good[]={"localhost","WebSocket","keep-alive, Upgrade","13","dGhlIHNhbXBsZSBub25jZQ==","chat, superchat"};
+static char block[1024];
+static unsigned put(unsigned at,const char *text){size_t n=strlen(text)+1;assert(at+n<=sizeof(block));memcpy(block+at,text,n);return at+(unsigned)n;}
+static const char *headers(int replace,const char *value){unsigned at=put(0,"/chat");for(int i=0;i<6;i++){at=put(at,names[i]);at=put(at,i==replace?value:good[i]);}return block;}
+int main(void){char output[512];
+int n=uvm_ws_handshake("GET",true,headers(-1,""),6,0,"chat",output,sizeof(output));assert(n>0);assert(strstr(output,"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));assert(strstr(output,"Sec-WebSocket-Protocol: chat\r\n"));
+headers(-1,"");assert(uvm_ws_handshake("GET",false,block,6,0,"",output,sizeof(output))<0);assert(uvm_ws_handshake("POST",true,block,6,0,"",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,block,6,1,"",output,sizeof(output))<0);
+assert(uvm_ws_handshake("GET",true,block,6,0,"other",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,block,6,0,"chat\r\nX:bad",output,sizeof(output))<0);assert(uvm_ws_handshake("GET",true,block,6,0,"chat",output,10)<0);
+assert(uvm_ws_handshake("GET",true,block,0,0,"",output,sizeof(output))<0); /* No headers at all. */
+const int replaced[]={0,1,2,3,4,4,5};
 const char *values[]={"","h2c","upgrade, close","8","AA==","dGhlIHNhbXBsZSBub25jZR==","chat, bad name"};
-for(unsigned i=0;i<7;i++){cJSON_Delete(h);h=headers();cJSON_ReplaceItemInObjectCaseSensitive(h,names[i],cJSON_CreateString(values[i]));assert(uvm_ws_handshake("GET",true,h,0,"",output,sizeof(output))<0);}
-cJSON_Delete(h);return 0;}
-`,['-I',json,'-I',join(mbed,'include'),'-I',join(mbed,'library'),'-DMBEDTLS_CONFIG_FILE="test-config.h"',join(json,'cJSON.c'),join(mbed,'library/sha1.c'),join(mbed,'library/base64.c'),join(mbed,'library/platform_util.c'),join(mbed,'library/constant_time.c')],directory=>{
+for(unsigned i=0;i<7;i++)assert(uvm_ws_handshake("GET",true,headers(replaced[i],values[i]),6,0,"",output,sizeof(output))<0);
+/* A framed body cannot precede the upgrade: append a seventh pair after the path and six pairs. */
+{unsigned end=0;headers(-1,"");for(int string=0;string<13;string++)end+=(unsigned)strlen(block+end)+1;
+ end=put(end,"transfer-encoding");end=put(end,"chunked");assert(uvm_ws_handshake("GET",true,block,7,0,"",output,sizeof(output))<0);
+ assert(uvm_ws_handshake("GET",true,block,6,0,"",output,sizeof(output))>0);}
+return 0;}
+`,['-I',join(mbed,'include'),'-I',join(mbed,'library'),'-DMBEDTLS_CONFIG_FILE="test-config.h"',join(root,'platforms/esp32s3/main/uvm_network_http.c'),join(mbed,'library/sha1.c'),join(mbed,'library/base64.c'),join(mbed,'library/platform_util.c'),join(mbed,'library/constant_time.c')],directory=>{
 		writeFileSync(join(directory,'test-config.h'),'#define MBEDTLS_SHA1_C\n#define MBEDTLS_BASE64_C\n');
 	});
 });

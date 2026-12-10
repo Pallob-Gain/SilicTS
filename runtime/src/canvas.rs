@@ -5,6 +5,7 @@ use super::{native_async::NativeHandle, NativeState, Value};
 use super::{Result, Widget};
 #[cfg(feature = "canvas2d")]
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fmt::Write;
 
 pub const HANDLE_KIND: u8 = 19;
@@ -42,6 +43,7 @@ impl View<'_> {
     pub fn through_sequence(self) -> u64 {
         self.first_sequence + self.commands.len() as u64 - 1
     }
+    #[cfg(test)]
     pub(super) fn json(self, out: &mut String) {
         let _ = write!(
             out,
@@ -557,11 +559,12 @@ mod context {
                 parent: Some(0),
                 text: String::new(),
                 style: "{}".into(),
+                style_revision: 0,
                 visible: None,
                 progress: None,
                 enabled: true,
                 control: Some(
-                    crate::widgets::parse(
+                    crate::widgets::parse_json(
                         16,
                         format!(
                             r#"{{"mode":"2d","width":160,"height":160,"capacity":{capacity}}}"#
@@ -870,7 +873,7 @@ mod context {
                 r#"{"mode":"3d","capacity":1}"#,
                 r#"{"mode":null,"capacity":1}"#,
             ] {
-                assert!(crate::widgets::parse(16, config.into()).is_err());
+                assert!(crate::widgets::parse_json(16, config.into()).is_err());
             }
         }
 
@@ -878,19 +881,19 @@ mod context {
         fn canvas_bitmap_geometry_and_aggregate_storage_are_bounded() {
             for (w, h) in [(0, 1), (1, 0), (1025, 1), (1, 1025), (1024, 1024)] {
                 let config = format!(r#"{{"mode":"2d","capacity":16,"width":{w},"height":{h}}}"#);
-                assert!(crate::widgets::parse(16, config).is_err());
+                assert!(crate::widgets::parse_json(16, config).is_err());
             }
             let config = r#"{"mode":"2d","capacity":16,"width":1024,"height":512}"#;
             let mut widgets = vec![widget(16); 3];
             for widget in &mut widgets {
                 widget.parent = None;
-                widget.control = Some(crate::widgets::parse(16, config.into()).unwrap());
+                widget.control = Some(crate::widgets::parse_json(16, config.into()).unwrap());
             }
             assert!(crate::widgets::validate_tree(&mut widgets[..2]).is_ok());
             assert!(crate::widgets::validate_tree(&mut widgets)
                 .unwrap_err()
                 .contains("4 MiB"));
-            assert!(crate::widgets::parse(
+            assert!(crate::widgets::parse_json(
                 16,
                 r#"{"mode":"2d","capacity":16,"width":800,"height":480}"#.into()
             )

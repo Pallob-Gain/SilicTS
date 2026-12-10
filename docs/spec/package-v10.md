@@ -53,7 +53,7 @@ At most 256 live Promises, captured cells, function values, suspended async task
 
 Reset/disposal/panic cancel all scheduled work and release its values. Frames belong exclusively to the runtime execution owner. The host calls `Runtime::poll_events()` between application commands; `has_pending_events()` indicates timers or ready continuations. An unresolved Promise alone is not a headless keepalive. Polling and clock reads do not feed watchdogs.
 
-The snapshot JSON shape is unchanged. Hosts may emit unsolicited snapshots for async turns, in addition to watchdog failure snapshots. Logs and UART output belong to the corresponding turn; platform output and reactive state changes are committed before its snapshot. Explicit `quit` cancels remaining work. Input EOF permits headless hosts to drain scheduled work before exiting.
+The snapshot shape is unchanged (now carried in binary frames; see [host protocol v1](host-protocol-v1.md)). Hosts may emit unsolicited snapshots for async turns, in addition to watchdog failure snapshots. Logs and UART output belong to the corresponding turn; platform output and reactive state changes are committed before its snapshot. Explicit `quit` cancels remaining work. Input EOF permits headless hosts to drain scheduled work before exiting.
 
 ## Verification and AOT
 

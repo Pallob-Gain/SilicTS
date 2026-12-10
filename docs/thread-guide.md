@@ -218,7 +218,9 @@ await worker.join();
 
 A value that is already available settles the Promise at once. Otherwise the
 runtime retries the wait each time its owner polls, without blocking. Several
-waits on one handle settle in the order they were made. A worker that completes
+waits of one kind on one handle settle in the order they were made: when a
+`send` waits behind a `receive` on the same queue, the `send` completes first
+and its value goes to the earliest waiting `receive`. A worker that completes
 a wait wakes the owner, so firmware and the simulator settle it within about a
 millisecond instead of after their idle wait. Workers can use the same Promises
 inside their own async code. A wait that nothing can complete (no live worker

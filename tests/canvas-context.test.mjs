@@ -8,6 +8,7 @@ import { buildAot, findClang } from '../tools/aot.mjs';
 import { compileSource } from '../compiler/index.mjs';
 import { BindingRegistry } from '../compiler/bindings.mjs';
 import { NATIVE_BINDINGS } from '../sdk/canvas/bindings.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 const root = resolve(import.meta.dirname, '..');
 mkdirSync(join(root, 'out'), { recursive: true });
 const directory = mkdtempSync(join(root, 'out', 'canvas-context-test-'));
@@ -20,9 +21,9 @@ import {createDisplay} from '@silicts/display';`;
 function compile(body) { return compileSource(imports + body, {fileName:join(directory,'main.tsx'),target:'desktop'}); }
 function run(body,commands=[],expectedExit=0) {
  const binary=compile(body), file=join(directory,`${sequence++}.uvm`);writeFileSync(file,binary);
- const result=spawnSync(runtime,[file],{cwd:root,encoding:'utf8',windowsHide:true,timeout:20000,input:[...commands,'quit',''].join('\n'),maxBuffer:8*1024*1024});
+ const result=spawnSync(runtime,[file],{cwd:root,encoding:'latin1',windowsHide:true,timeout:20000,input:Buffer.from([...commands,'quit',''].join('\n')),maxBuffer:8*1024*1024});
  assert.equal(result.error,undefined);assert.equal(result.status,expectedExit,result.stderr);
- return result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+ return decodeOutput(result.stdout);
 }
 const setup=`const ref=createCanvasRef();function App(){return <View><Canvas ref={ref} width={120} height={80}/></View>;}const display=createDisplay();`;
 test('Canvas ref attaches at render, caches context and publishes native records',()=>{
@@ -35,7 +36,7 @@ test('Canvas ref attaches at render, caches context and publishes native records
  assert.deepEqual(snapshot.logs,['BEFORE true','SIZE 120 80 true true','STATE 1 1 #f008 false']);
  const commands=snapshot.widgets[1].value.commands;assert.equal(commands[0].color,0xff0000);assert.ok(Math.abs(commands[0].args[0]-136/255)<1e-6);assert.equal(commands[1].args[0],.25);}
  // Canvas context scalar state now uses the v34 packed-record representation.
- assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),'UVMY');
+ assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),'UVMb');
 });
 test('Canvas refs forward through static child components and callbacks',()=>{
  const snapshots=run(`const ref=createRef<CanvasElement>();
@@ -163,8 +164,8 @@ test('Canvas refs and captured UI callbacks agree in LLVM O2 and interpreter',{t
  const source=`const ref=createCanvasRef();function App(){return <View><Canvas ref={ref}/><Button onClick={()=>{const c=ref.current!.getContext('2d')!;c.fillStyle='#123456';c.fillRect(2,3,4,5);console.log('DRAWN');}}>Draw</Button></View>;}const display=createDisplay();render(App,{display});`;
  const binary=compile(source),input=join(directory,'native.uvm');writeFileSync(input,binary);
  const built=await buildAot({input,output:join(directory,process.platform==='win32'?'canvas.exe':'canvas.native'),clang,opt:'2'},{quiet:true});
- const actual=spawnSync(built.output,[],{cwd:root,encoding:'utf8',windowsHide:true,timeout:20000,input:'click 2\nreset\nclick 2\nquit\n',maxBuffer:8*1024*1024});
- assert.equal(actual.status,0,actual.stderr);const snapshots=actual.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+ const actual=spawnSync(built.output,[],{cwd:root,encoding:'latin1',windowsHide:true,timeout:20000,input:'click 2\nreset\nclick 2\nquit\n',maxBuffer:8*1024*1024});
+ assert.equal(actual.status,0,actual.stderr);const snapshots=decodeOutput(actual.stdout);
  const expected=run(source,['click 2','reset','click 2']);
  assert.deepEqual(snapshots.map(s=>[s.logs,s.widgets,s.faulted,s.failure]),expected.map(s=>[s.logs,s.widgets,s.faulted,s.failure]));
 });

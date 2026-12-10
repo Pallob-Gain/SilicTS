@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -29,11 +30,11 @@ function compile(source) {
 	const input = join(directory, `${sequence++}.uvm`); writeFileSync(input, binary); return input;
 }
 function execute(input, commands = [], executable = runtime, native = false) {
-	const result = spawnSync(executable, native ? [] : [input], { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20000,
-		input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(executable, native ? [] : [input], { cwd: root, windowsHide: true, encoding: 'latin1', timeout: 20000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined, result.error?.message);
 	assert.equal(result.status, 0, result.stdout + '\n' + result.stderr);
-	const replies = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	const replies = decodeOutput(result.stdout);
 	assert.ok(replies.every(reply => !reply.faulted), result.stdout);
 	return replies;
 }

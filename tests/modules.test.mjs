@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileSource, compileFile } from '../compiler/index.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -24,10 +25,10 @@ function compile(source, files = {}, options = {}) {
 function execute(binary, commands = [], args = []) {
 	const file = join(temporary, `${sequence++}.uvm`);
 	writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
-		input: [...commands, 'quit', ''].join('\n'), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+	const result = spawnSync(runtime, [file, ...args], { cwd: root, encoding: 'latin1', timeout: 10000,
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), maxBuffer: 4 * 1024 * 1024, windowsHide: true });
 	assert.equal(result.error, undefined);
-	return { ...result, replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+	return { ...result, replies: decodeReplies(runtime, file, result.stdout) };
 }
 function healthy(result) {
 	assert.equal(result.status, 0, result.stderr);
@@ -329,13 +330,13 @@ test('module initialization executes once while GPIO capabilities cannot be forg
 	assert.throws(() => compile(`${hardware}const first=gpio.output({pin:7});const second=gpio.input({pin:7});toggle(first);`), /conflicts/);
 });
 
-test('bootstrap entry styles carry board policy while direct TSX retains UVM1', () => {
+test('bootstrap entry styles carry board policy while direct App.tsx entries are rejected', () => {
 	assert.equal(compile('console.log("startup");').toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile(`${hardware}const pin=gpio.output({pin:7});pin.write(true);console.log(pin.read());`).toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile(`try{console.log('body');}finally{console.log('cleanup');}`).toString('ascii', 0, 4), 'UVMQ');
 	assert.equal(compile(`${uart}serial.onData(buffer=>serial.write(buffer));`).toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }).toString('ascii', 0, 4), 'UVM1');
+	assert.throws(() => compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
 test('module example runs SDK GPIO helpers from a UI event and restores state on reset', () => {

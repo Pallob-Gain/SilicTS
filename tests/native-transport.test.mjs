@@ -204,21 +204,22 @@ use native_transport::Argument;
 use std::sync::{Mutex,LazyLock};
 #[derive(Default)] struct Transport {token:u64,delivered:bool,kind:i32,payload:Vec<u8>,acks:usize,cancels:usize,submits:usize,polls:usize}
 static BRIDGES:LazyLock<Mutex<[Transport;2]>>=LazyLock::new(||Mutex::new([Transport::default(),Transport::default()]));
-fn submit(index:usize,token:u64,arguments:*const Argument,count:u32)->i32 {
-    assert!(count<=8&&!arguments.is_null());let mut bridges=BRIDGES.lock().unwrap();let bridge=&mut bridges[index];
+fn submit(index:usize,token:u64,operation:u32,arguments:*const Argument,count:u32)->i32 {
+    assert!(operation!=0&&count<=8&&!arguments.is_null());let mut bridges=BRIDGES.lock().unwrap();let bridge=&mut bridges[index];
     assert_eq!(bridge.token,0);bridge.token=token;bridge.delivered=false;bridge.submits+=1;0
 }
-unsafe fn next(index:usize,token:*mut u64,kind:*mut i32,number:*mut f64,bytes:*mut u8,capacity:u32,length:*mut u32)->i32 {
+// Lends the payload until acknowledge/cancel, like the C workers.
+unsafe fn next(index:usize,token:*mut u64,kind:*mut i32,number:*mut f64,bytes:*mut *const u8,length:*mut u32)->i32 {
     let mut bridges=BRIDGES.lock().unwrap();let bridge=&mut bridges[index];bridge.polls+=1;
     if bridge.token==0||bridge.delivered{return 0;}
     *token=bridge.token;*kind=bridge.kind;*number=2.5;*length=bridge.payload.len() as u32;
-    assert!(bridge.payload.len()<=capacity as usize);std::ptr::copy_nonoverlapping(bridge.payload.as_ptr(),bytes,bridge.payload.len());bridge.delivered=true;1
+    *bytes=bridge.payload.as_ptr();bridge.delivered=true;1
 }
 fn acknowledge(index:usize,token:u64){let mut bridges=BRIDGES.lock().unwrap();let b=&mut bridges[index];assert_eq!(b.token,token);b.token=0;b.acks+=1;}
 fn cancel(index:usize,token:u64){let mut bridges=BRIDGES.lock().unwrap();let b=&mut bridges[index];assert_eq!(b.token,token);b.token=0;b.cancels+=1;}
 macro_rules! bridge_ffi {($index:expr,$submit:ident,$next:ident,$ack:ident,$cancel:ident,$shutdown:ident)=>{
-    #[no_mangle] extern "C" fn $submit(token:u64,_operation:*const u8,args:*const Argument,count:u32)->i32{submit($index,token,args,count)}
-    #[no_mangle] unsafe extern "C" fn $next(token:*mut u64,kind:*mut i32,number:*mut f64,bytes:*mut u8,capacity:u32,length:*mut u32)->i32{next($index,token,kind,number,bytes,capacity,length)}
+    #[no_mangle] extern "C" fn $submit(token:u64,operation:u32,args:*const Argument,count:u32)->i32{submit($index,token,operation,args,count)}
+    #[no_mangle] unsafe extern "C" fn $next(token:*mut u64,kind:*mut i32,number:*mut f64,bytes:*mut *const u8,length:*mut u32)->i32{next($index,token,kind,number,bytes,length)}
     #[no_mangle] extern "C" fn $ack(token:u64){acknowledge($index,token)}
     #[no_mangle] extern "C" fn $cancel(token:u64){cancel($index,token)}
     #[no_mangle] extern "C" fn $shutdown()->i32{assert_eq!(BRIDGES.lock().unwrap()[$index].token,0);0}
@@ -226,9 +227,11 @@ macro_rules! bridge_ffi {($index:expr,$submit:ident,$next:ident,$ack:ident,$canc
 bridge_ffi!(0,uvm_network_submit,uvm_network_next,uvm_network_acknowledge,uvm_network_cancel,uvm_network_shutdown);
 bridge_ffi!(1,uvm_filesystem_submit,uvm_filesystem_next,uvm_filesystem_acknowledge,uvm_filesystem_cancel,uvm_filesystem_shutdown);
 #[no_mangle] extern "C" fn uvm_filesystem_ready()->i32{1}
-fn request(id:u64)->Request {Request{version:1,id,operation:"silicts.test",arguments:vec![OwnedValue::Number(1.5)]}}
+fn request(operation:&'static str,id:u64)->Request {Request{version:1,id,operation,arguments:vec![OwnedValue::Number(1.5)]}}
 fn set_handle(index:usize,kind:u8){let mut bridges=BRIDGES.lock().unwrap();let b=&mut bridges[index];b.kind=4;b.payload=vec![kind];b.payload.extend(u64::MAX.to_le_bytes());b.payload.extend((u64::MAX-1).to_le_bytes());}
-macro_rules! verify_bridge {($ty:ty,$index:expr,$kind:expr)=>{{
+macro_rules! verify_bridge {($ty:ty,$index:expr,$kind:expr,$operation:expr)=>{{
+    let request=|id:u64|request($operation,id);
+    let unknown=Request{operation:"silicts.unknown",..request(60)};assert!(<$ty>::default().start(unknown,CompletionSender::default()).is_err());
     let mut bridge=<$ty>::default();let sender=CompletionSender::default();set_handle($index,$kind);
     sender.0.lock().unwrap().mode=1;bridge.start(request(1),sender.clone()).unwrap();bridge.poll().unwrap();bridge.poll().unwrap();
     {let s=sender.0.lock().unwrap();assert!(s.outcomes.is_empty());let b=BRIDGES.lock().unwrap();assert_eq!(b[$index].acks,0);assert_ne!(b[$index].token,0);}
@@ -247,7 +250,7 @@ macro_rules! verify_bridge {($ty:ty,$index:expr,$kind:expr)=>{{
     bridge.start(request(50),sender.clone()).unwrap();assert!(bridge.poll().is_err());bridge.shutdown();
     assert_eq!(BRIDGES.lock().unwrap()[$index].cancels,6);
 }};}
-fn main(){verify_bridge!(network::Network,0,8);verify_bridge!(filesystem::Filesystem,1,17);assert!(filesystem::Filesystem::default().ready());}
+fn main(){verify_bridge!(network::Network,0,8,"silicts.tcp.accept");verify_bridge!(filesystem::Filesystem,1,17,"silicts.fs.open");assert!(filesystem::Filesystem::default().ready());}
 `);
 	const executable = join(directory, 'owner' + (process.platform === 'win32' ? '.exe' : ''));
 	run(process.env.RUSTC ?? 'rustc', ['--edition=2021', '--crate-name', 'native_owner_fixture', join(directory, 'owner.rs'), '-o', executable]);

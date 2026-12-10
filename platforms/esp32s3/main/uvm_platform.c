@@ -7,8 +7,8 @@
 #ifdef UVM_WITH_GUI
 #include "uvm_selected_driver.h"
 #include "uvm_display_orientation.h"
-#include "uvm_owner.h"
 #endif
+#include "uvm_owner_events.h"
 #include "uvm_console.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -16,6 +16,8 @@
 #include <sys/time.h>
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "driver/uart_select.h"
+#include "esp_attr.h"
 #include "driver/spi_master.h"
 #include "driver/i2c_master.h"
 #include "esp_heap_caps.h"
@@ -59,6 +61,15 @@ static uint32_t bands_submitted, bands_sent;
 static int32_t sender_error;
 #endif
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
+/* Set by the UART driver's interrupt when bytes or an error arrive; the owner
+ * reads a port only then, and is woken for it instead of polling. */
+static volatile bool uart_input[3];
+
+static void IRAM_ATTR uart_wake(uart_port_t port, uart_select_notif_t notification, BaseType_t *woken) {
+    if (notification == UART_SELECT_WRITE_NOTIF || port < 0 || port > 2) return;
+    uart_input[port] = true;
+    uvm_owner_notify_from_isr(woken);
+}
 static const esp_partition_t *asset_partition;
 static bool generic_spi_owned[2];
 static int generic_spi_pins[2][3] = {{-1,-1,-1},{-1,-1,-1}};
@@ -228,12 +239,25 @@ int32_t uvm_uart_open(uint32_t port, uint32_t tx, uint32_t rx, uint32_t baud, ui
     esp_err_t error = uart_param_config((uart_port_t)port, &config);
     if (error == ESP_OK) error = uart_set_pin((uart_port_t)port, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (error == ESP_OK) error = uart_driver_install((uart_port_t)port, 4096, 0, 0, NULL, 0);
+    if (error == ESP_OK) {
+        uart_input[port] = true;
+        /* The driver's select hook. IDF's VFS takes it over for a select() on
+         * a UART descriptor and clears it afterwards; nothing selects
+         * application UART ports, so it stays ours while the port is open. */
+        uart_set_select_notif_callback((uart_port_t)port, uart_wake);
+    }
     if (error != ESP_OK) uvm_uart_close(port);
     return error;
 }
 int32_t uvm_uart_read(uint32_t port, uint8_t *bytes, uint32_t length) {
     if (port > 2 || length > 256) return -1;
-    return uart_read_bytes((uart_port_t)port, bytes, length, 0);
+    if (!uart_input[port]) return 0;
+    /* Clear before reading: bytes arriving meanwhile set it again. */
+    uart_input[port] = false;
+    int count = uart_read_bytes((uart_port_t)port, bytes, length, 0);
+    /* A full read may leave more buffered. */
+    if (count < 0 || (uint32_t)count == length) uart_input[port] = true;
+    return count;
 }
 int32_t uvm_uart_write_some(uint32_t port, const uint8_t *bytes, uint32_t length) {
     if (port > 2 || length > 256) return -1;
@@ -243,6 +267,7 @@ int32_t uvm_uart_write_some(uint32_t port, const uint8_t *bytes, uint32_t length
 void uvm_uart_close(uint32_t port) {
     if (port > 2 || uvm_console_uart_reserved(port)) return;
     if (uart_is_driver_installed((uart_port_t)port)) uart_driver_delete((uart_port_t)port);
+    uart_input[port] = false;
     for (int i = 0; i < 2; i++) {
         if (uart_pins[port][i] >= 0) gpio_reset_pin((gpio_num_t)uart_pins[port][i]);
         uart_pins[port][i] = -1;
@@ -612,6 +637,10 @@ void uvm_reboot(void) { esp_restart(); }
 #ifdef UVM_WITH_ARDUINO
 extern void uvm_initialize_arduino(void);
 #endif
+#ifdef UVM_CONSOLE_INPUT
+/* Rust lists the console commands this build accepts (a static string). */
+extern const char *uvm_console_commands(void);
+#endif
 void app_main(void) {
     ESP_ERROR_CHECK(uvm_console_initialize());
     ESP_ERROR_CHECK(uvm_usb_dfu_initialize());
@@ -619,7 +648,12 @@ void app_main(void) {
     uvm_initialize_arduino();
 #endif
     const char *console = uvm_console_name();
-    if (console) printf("SilicTS ESP32-S3 firmware: %s console ready (snapshot, reset, dispose, click ID, touch X Y, reboot)\n", console);
+#ifdef UVM_CONSOLE_INPUT
+    if (console) printf("SilicTS ESP32-S3 firmware: %s console ready (%s)\n", console, uvm_console_commands());
+#else
+    /* Production firmware reads no console input: the console is output only. */
+    if (console) printf("SilicTS ESP32-S3 firmware: %s console output\n", console);
+#endif
     uvm_firmware_main();
     puts("SilicTS firmware initialization failed; reset the board to retry");
     for (;;) uvm_delay(1000);

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -15,11 +16,11 @@ let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
 function execute(executable, args = [], commands = []) {
-	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'utf8',
-		input: [...commands, 'quit', ''].join('\n'), timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
+	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1',
+		input: Buffer.from([...commands, 'quit', ''].join('\n')), timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
 	assert.equal(result.error, undefined, result.error?.message);
 	return { status: result.status, stderr: result.stderr,
-		replies: result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) };
+		replies: decodeOutput(result.stdout) };
 }
 
 // Awaited jobs must run before stdin is closed; a queued quit cancels them.
@@ -33,7 +34,7 @@ async function completeAsync(executable, args) {
 			const deadline = setTimeout(() => { child.kill(); reject(new Error(`Async scalar test timed out: ${stderr}`)); }, 15000);
 			child.once('error', error => { clearTimeout(deadline); reject(error); });
 			child.stderr.on('data', bytes => { stderr += bytes; });
-			child.stdout.on('data', bytes => {
+			replyLines(child.stdout).on('data', bytes => {
 				buffer += bytes;
 				let newline;
 				while ((newline = buffer.indexOf('\n')) !== -1) {

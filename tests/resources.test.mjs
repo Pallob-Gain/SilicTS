@@ -9,6 +9,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { publicResources } from '../compiler/resources.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let clang, missing;
@@ -32,10 +33,10 @@ function check():void {
 check();`;
 
 function execute(executable, args = []) {
-	const run = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'reset\ndispose\nquit\n', encoding: 'utf8', timeout: 60000 });
+	const run = spawnSync(executable, args, { cwd: root, windowsHide: true, input: 'reset\ndispose\nquit\n', encoding: 'latin1', timeout: 60000 });
 	assert.equal(run.error, undefined, run.error?.message);
 	assert.equal(run.status, 0, run.stdout + run.stderr);
-	return run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+	return decodeOutput(run.stdout);
 }
 
 test('raw public resources retain original bytes in embedded and relocated external LLVM packages', {
@@ -70,7 +71,7 @@ test('raw public resources retain original bytes in embedded and relocated exter
 			for (const asset of artifact.assets) assert.deepEqual(await readFile(join(dirname(app.output), asset.path)), asset.data);
 			const corrupted = Buffer.from(artifact.assets[0].data); corrupted[0] ^= 1;
 			await writeFile(join(dirname(app.output), artifact.assets[0].path), corrupted);
-			const result = spawnSync(app.output, [], { input: 'quit\n', encoding: 'utf8', windowsHide: true, timeout: 10000 });
+			const result = spawnSync(app.output, [], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 			assert.equal(result.status, 1); assert.match(result.stdout, /checksum mismatch/);
 		}
 	}
@@ -106,6 +107,6 @@ console.log('EOF',read(file.id,6,1).length);try{read(file.id,0,4097);}catch(erro
 	const oldInput=join(directory,'legacy.uvm');await writeFile(oldInput,legacy);const old=execute(runtime,[oldInput]);
 	assert.deepEqual(old[0].logs,['LEGACY 01020304']);assert.deepEqual(old[1].logs,old[0].logs);assert.ok(old.every(snapshot=>!snapshot.faulted));
 	legacy.writeUInt16LE(3,version);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);const unknown=join(directory,'unknown.uvm');await writeFile(unknown,legacy);
-	const rejected=spawnSync(runtime,[unknown,'--inspect'],{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
+	const rejected=spawnSync(runtime,[unknown,'--inspect'],{cwd:root,windowsHide:true,encoding:'latin1',timeout:10000});
 	assert.equal(rejected.status,1);assert.match(rejected.stderr,/unsupported native import name or version/);
 });

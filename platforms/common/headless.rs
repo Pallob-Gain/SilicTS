@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[path = "asset_files.rs"]
 mod asset_files;
 use uvm_runtime::{
-    error_json, ExecutionControl, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES,
+    protocol, ExecutionControl, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES,
 };
 
 // Native text input may carry 8 KiB of JSON plus the command and widget ID.
@@ -346,10 +346,11 @@ fn execute(
 ) -> Result<bool, String> {
     if let Some(iterations) = options.iterations {
         if runtime.is_faulted() {
-            return Err(format!(
-                "benchmark startup faulted: {}",
-                runtime.snapshot_json()?
-            ));
+            let failure = runtime
+                .host_failure()
+                .map(|failure| format!("{}: {}", failure.name, failure.message))
+                .unwrap_or_default();
+            return Err(format!("benchmark startup faulted: {failure}"));
         }
         for _ in 0..options.warmup {
             runtime.benchmark_command(&options.command)?;
@@ -364,26 +365,38 @@ fn execute(
             std::hint::black_box(&runtime);
         }
         let elapsed = start.elapsed().as_nanos();
-        // Loading, warmup, snapshot serialization and output are outside the timed region.
-        let snapshot = runtime.snapshot_json()?;
-        println!(
-            "{{\"type\":\"benchmark\",\"backend\":\"{backend}\",\"iterations\":{iterations},\"warmup\":{},\"elapsedNs\":{elapsed},\"nsPerIteration\":{},\"instructions\":{instructions},\"snapshot\":{snapshot}}}",
-            options.warmup,
-            elapsed as f64 / iterations as f64
-        );
+        // Loading, warmup, snapshot encoding and output are outside the timed region.
+        let mut payload = Vec::new();
+        let mut writer = protocol::Writer(&mut payload);
+        writer.name(backend);
+        writer.u64(iterations as u64);
+        writer.u64(options.warmup as u64);
+        writer.u64(elapsed as u64);
+        writer.u64(instructions);
+        runtime.snapshot_payload(&mut payload);
+        let mut frame = Vec::with_capacity(payload.len() + 11);
+        protocol::frame(protocol::BENCHMARK, &payload, &mut frame);
+        let stdout = io::stdout();
+        let mut output = stdout.lock();
+        output.write_all(&frame).map_err(|error| error.to_string())?;
+        output.flush().map_err(|error| error.to_string())?;
         return Ok(false);
     }
     let input = input.ok_or("console reader is unavailable")?;
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    writeln!(output, "{}", runtime.snapshot_json()?).map_err(|error| error.to_string())?;
+    output
+        .write_all(&runtime.snapshot_frame())
+        .map_err(|error| error.to_string())?;
     output.flush().map_err(|error| error.to_string())?;
     let mut input_finished = false;
     loop {
         // Run one bounded event-loop turn between protocol commands. Even a
         // continuous input stream must not starve timers or Promise jobs.
         if runtime.poll_events() {
-            writeln!(output, "{}", runtime.snapshot_json()?).map_err(|error| error.to_string())?;
+            output
+                .write_all(&runtime.snapshot_frame())
+                .map_err(|error| error.to_string())?;
             output.flush().map_err(|error| error.to_string())?;
         }
         if input_finished {
@@ -410,13 +423,13 @@ fn execute(
             runtime.set_execution_control(control);
         }
         let reply = match line {
-            Ok(command) => match runtime.command(&command) {
+            Ok(command) => match runtime.command_frame(&command) {
                 Some(reply) => reply,
                 None => break,
             },
-            Err(error) => error_json(&error),
+            Err(error) => protocol::error_frame(&error),
         };
-        writeln!(output, "{reply}").map_err(|error| error.to_string())?;
+        output.write_all(&reply).map_err(|error| error.to_string())?;
         output.flush().map_err(|error| error.to_string())?;
     }
     Ok(runtime.is_faulted())

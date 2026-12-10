@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -17,9 +18,9 @@ after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output)
 const compile = source => compileSource(source, { fileName: join(temporary, source.includes('<View') ? 'main.tsx' : 'main.ts'), target: 'uvm-esp32s3-reference' });
 function run(source, commands = []) {
 	const file = join(temporary, `${sequence++}.uvm`); writeFileSync(file, compile(source));
-	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'utf8', timeout: 15000, input: [...commands, 'quit', ''].join('\n') });
+	const result = spawnSync(runtime, [file], { cwd: root, encoding: 'latin1', timeout: 15000, input: Buffer.from([...commands, 'quit', ''].join('\n')) });
 	assert.equal(result.error, undefined);
-	const replies = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	const replies = decodeOutput(result.stdout);
 	return { ...result, replies, logs: replies.flatMap(reply => reply.logs) };
 }
 function compare(source) {

@@ -1,5 +1,4 @@
 // uVM firmware renderer snapshot regressions. Project license not selected.
-use serde_json::Value;
 use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -7,7 +6,10 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uvm_lvgl::{PixelFormat, Renderer};
-use uvm_runtime::{DEFAULT_BUDGET, ExternalAssetSource, Package, Runtime};
+use uvm_runtime::{AssetStorage, DEFAULT_BUDGET, ExternalAssetSource, Package, PixelFormat as AssetFormat, Runtime};
+
+#[path = "support/scene.rs"]
+mod scene;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -144,10 +146,6 @@ fn rgb565_frame(renderer: &mut Renderer, runtime: &Runtime) -> Vec<u8> {
     pixels
 }
 
-fn snapshot(runtime: &Runtime) -> Value {
-    serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap()
-}
-
 fn firmware_render(storage: &str) {
     let fixture = Fixture::compile("examples/firmware/main.tsx", storage);
     let reads = Rc::new(Cell::new(0));
@@ -162,23 +160,25 @@ fn firmware_render(storage: &str) {
         opens: opens.clone(),
     }));
     let mut runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
-    let initial = snapshot(&runtime);
-    assert_eq!(initial["assets"].as_array().unwrap().len(), 1);
-    assert!(initial["assets"][0].get("data").is_none());
-    // This is the original firmware mistake: the array has no protocol envelope.
-    assert!(Renderer::with_cache_budget(&initial["assets"], 1024 * 1024).is_err());
-    let mut renderer = Renderer::from_snapshot_with_cache_budget(&initial, 1024 * 1024).unwrap();
+    let assets = runtime.asset_descriptors();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(
+        matches!(assets[0].storage, AssetStorage::External { .. }),
+        storage == "external"
+    );
+    let mut renderer =
+        Renderer::with_asset_descriptors(scene::assets(&runtime), 1024 * 1024).unwrap();
     install_fonts(&mut renderer, &runtime);
     let before = reads.get();
     let font_opens = opens.get();
     renderer.set_pixel_format(PixelFormat::Rgb565);
-    renderer.sync(&initial).unwrap();
+    scene::mount(&mut renderer, &runtime).unwrap();
     assert_eq!(renderer.resident_bytes(), 0);
     assert_eq!(reads.get(), before);
     assert_eq!(opens.get(), font_opens);
     let first_frame = rgb565_frame(&mut renderer, &runtime);
     // Board targets compile the 24x24 translucent image to RGB565A8 (3 bytes per pixel).
-    assert_eq!(initial["assets"][0]["kind"], "rgb565a8");
+    assert_eq!(assets[0].format, AssetFormat::Rgb565A8);
     assert_eq!(renderer.resident_bytes(), 1728);
     assert_eq!(opens.get(), font_opens + usize::from(storage == "external"));
     if storage == "external" {
@@ -187,16 +187,11 @@ fn firmware_render(storage: &str) {
         assert!(reads.get() >= before + 1728);
     }
     let read_after_frame = reads.get();
-    let increase = initial["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|widget| widget["kind"] == "Button" && widget["text"] == "Increase")
-        .unwrap()["id"]
-        .as_u64()
+    let increase = scene::widget(&runtime, Some("Button"), Some("Increase"));
+    runtime
+        .command_without_snapshot(&format!("click {increase}"))
         .unwrap();
-    runtime.command(&format!("click {increase}"));
-    renderer.sync(&snapshot(&runtime)).unwrap();
+    scene::sync(&mut renderer, &runtime).unwrap();
     let changed = rgb565_frame(&mut renderer, &runtime);
     assert_ne!(
         first_frame, changed,
@@ -206,14 +201,14 @@ fn firmware_render(storage: &str) {
     assert_eq!(opens.get(), font_opens + usize::from(storage == "external"));
     renderer.clear();
     assert_eq!(renderer.resident_bytes(), 0);
-    runtime.command("reset");
-    let reset = snapshot(&runtime);
-    let mut remounted = Renderer::from_snapshot_with_cache_budget(&reset, 1024 * 1024).unwrap();
+    runtime.command_without_snapshot("reset").unwrap();
+    let mut remounted =
+        Renderer::with_asset_descriptors(scene::assets(&runtime), 1024 * 1024).unwrap();
     install_fonts(&mut remounted, &runtime);
     let before_reset = reads.get();
     let reset_opens = opens.get();
     remounted.set_pixel_format(PixelFormat::Rgb565);
-    remounted.sync(&reset).unwrap();
+    scene::mount(&mut remounted, &runtime).unwrap();
     assert_eq!(reads.get(), before_reset);
     assert_eq!(rgb565_frame(&mut remounted, &runtime), first_frame);
     assert_eq!(
@@ -237,18 +232,15 @@ fn firmware_snapshot_without_assets_initializes_and_renders() {
     let fixture = Fixture::compile("examples/counter/main.ts", "embedded");
     let package = Package::from_reader(std::fs::File::open(&fixture.0).unwrap()).unwrap();
     let runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
-    let snapshot = snapshot(&runtime);
-    assert_eq!(snapshot["assets"].as_array().unwrap().len(), 0);
-    let mut renderer = Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024).unwrap();
+    assert!(runtime.asset_descriptors().is_empty());
+    let mut renderer =
+        Renderer::with_asset_descriptors(scene::assets(&runtime), 1024 * 1024).unwrap();
     install_fonts(&mut renderer, &runtime);
     renderer.set_pixel_format(PixelFormat::Rgb565);
-    renderer.sync(&snapshot).unwrap();
+    scene::mount(&mut renderer, &runtime).unwrap();
     rgb565_frame(&mut renderer, &runtime);
     assert_eq!(renderer.asset_count(), 0);
     assert_eq!(renderer.resident_bytes(), 0);
-    let mut invalid = snapshot.clone();
-    invalid["type"] = Value::from("asset-index");
-    assert!(Renderer::from_snapshot_with_cache_budget(&invalid, 1024 * 1024).is_err());
 }
 
 /// Board targets compile images to the panel's RGB565 format at build time. On
@@ -264,17 +256,15 @@ fn panel_format_images_match_rgba8_on_rgb565_frames() {
         let fixture = Fixture::compile_for("examples/assets/main.tsx", "embedded", target);
         let package = Package::from_reader(std::fs::File::open(&fixture.0).unwrap()).unwrap();
         let runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
-        let snapshot = snapshot(&runtime);
         let mut renderer =
-            Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024).unwrap();
+            Renderer::with_asset_descriptors(scene::assets(&runtime), 1024 * 1024).unwrap();
         install_fonts(&mut renderer, &runtime);
         renderer.set_pixel_format(PixelFormat::Rgb565);
-        renderer.sync(&snapshot).unwrap();
-        let kinds: Vec<_> = snapshot["assets"]
-            .as_array()
-            .unwrap()
+        scene::mount(&mut renderer, &runtime).unwrap();
+        let kinds: Vec<_> = runtime
+            .asset_descriptors()
             .iter()
-            .map(|asset| asset["kind"].as_str().unwrap().to_owned())
+            .map(|asset| asset.format.name().to_owned())
             .collect();
         (kinds, rgb565_frame(&mut renderer, &runtime))
     };

@@ -7,7 +7,7 @@ npm run build:video
 npm run upload:video
 ```
 
-Upload the entire directory so the resource partition is flashed together with firmware. Open the serial console to see presented frame count, elapsed microseconds and end-to-end FPS. The fixture runs once and leaves the final frame visible. `reset` plays it again.
+Upload the entire directory so the resource partition is flashed together with firmware. Open the serial console to see presented frame count, elapsed microseconds and end-to-end FPS. The fixture runs once and leaves the final frame visible. Press the board's reset button to play it again (a `--test-mode` or `--profile` build also accepts the console `reset` command).
 
 ESP32-S3 decoding is native software, not a hardware video accelerator. The fixture is useful for measuring the whole path, including MJPEG parsing, flash reads, decode, LVGL and SPI. The desktop simulator does not decode JPEG yet and reports `ENOTSUP` on submission. See [native video](../../docs/video-guide.md) for network/filesystem sources, bounds and ownership.
 

@@ -20,6 +20,5 @@ typedef struct {
     char error[96];
 } uvm_audio_status;
 esp_err_t uvm_audio_decode_snapshot(uvm_audio_decoder *,uvm_audio_status *);
-esp_err_t uvm_audio_decode_info(uvm_audio_decoder *,char *,size_t);
 /* Stop, join, and close I2S before freeing ring/state. Retains owner on failure. */
 esp_err_t uvm_audio_decode_close(uvm_audio_decoder **);

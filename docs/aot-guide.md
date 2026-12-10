@@ -35,7 +35,7 @@ Use `out/aot` instead of `out/aot.exe` on Linux. `npm run build:aot` builds the 
 
 `--opt` selects LLVM optimization level `0`, `1`, `2`, `3`, `s`, or `z`. `--emit-ir` retains an inspectable copy of the LLVM IR. These options do not remove application limits or change number/exception semantics. `--target host` selects the desktop native host. Use the separate `firmware` command for ESP32-S3 firmware, as described in the [firmware guide](../platforms/esp32s3/README.md).
 
-The resulting executable implements the existing JSON snapshot and command protocol. It executes startup and accepts commands such as `snapshot`, `reset`, and `dispose` through standard input, allowing the same command sequences to test interpreted and native execution. It does not open the GTK simulator or create serial monitor devices by itself.
+The resulting executable implements the binary snapshot and command protocol ([host protocol v1](spec/host-protocol-v1.md)). It executes startup and accepts commands such as `snapshot`, `reset`, and `dispose` through standard input, allowing the same command sequences to test interpreted and native execution. It does not open the GTK simulator or create serial monitor devices by itself.
 
 For example, in PowerShell:
 

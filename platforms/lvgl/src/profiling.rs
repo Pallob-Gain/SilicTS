@@ -1,7 +1,21 @@
 // SilicTS bounded native text benchmark. Project license not yet selected.
-use super::{PixelFormat, Renderer};
-use serde_json::json;
+use super::host_view::{WidgetDescriptor, WidgetState, WidgetValue};
+use super::records::{StyleInput, encode_style};
+use super::{DEFAULT_CACHE_BYTES, PixelFormat, Renderer};
 use std::time::Instant;
+
+fn state<'a>(id: usize, text: &'a str, value: WidgetValue<'a>) -> WidgetState<'a> {
+    WidgetState {
+        id,
+        text,
+        style: &[0],
+        style_revision: 0,
+        visible: None,
+        enabled: true,
+        clickable: false,
+        value,
+    }
+}
 
 #[derive(Debug)]
 pub struct TextBenchmark {
@@ -19,27 +33,62 @@ impl Renderer {
         if !(1..=100).contains(&iterations) {
             return Err("Text benchmark iterations must be within 1..100".into());
         }
-        let mut nodes = vec![json!({"id":0,"parent":null,"kind":"View","text":"",
-            "style":r##"{"padding":4,"gap":2,"backgroundColor":"#102030"}"##})];
+        use StyleInput::{Color, Number, Word};
+        // (parent, kind, text, style record): typed compiled records, as firmware mounts.
+        let mut scene = vec![(
+            None,
+            "View",
+            String::new(),
+            encode_style(&[
+                ("padding", Number(4.)),
+                ("gap", Number(2.)),
+                ("backgroundColor", Color([0x10, 0x20, 0x30, 255])),
+            ])?,
+        )];
         for row in 0..6 {
-            let parent = nodes.len();
-            nodes.push(json!({"id":parent,"parent":0,"kind":"View","text":"",
-                "style":r#"{"height":36,"gap":2,"flexDirection":"row"}"#}));
+            let parent = scene.len();
+            scene.push((
+                Some(0),
+                "View",
+                String::new(),
+                encode_style(&[
+                    ("height", Number(36.)),
+                    ("gap", Number(2.)),
+                    ("flexDirection", Word("row")),
+                ])?,
+            ));
             for column in 0..3 {
-                let id = nodes.len();
-                nodes.push(json!({"id":id,"parent":parent,"kind":"Text",
-                    "text":format!("Text {} AV 42",row * 3 + column),
-                    "style":json!({"width":102,"height":34,"fontSize":([12,16,20][column]),
-                    "fontWeight":if row%2==0 {"normal"} else {"bold"},"textAlign":"left"}).to_string()}));
+                scene.push((
+                    Some(parent),
+                    "Text",
+                    format!("Text {} AV 42", row * 3 + column),
+                    encode_style(&[
+                        ("width", Number(102.)),
+                        ("height", Number(34.)),
+                        ("fontSize", Number([12., 16., 20.][column])),
+                        ("fontWeight", Word(if row % 2 == 0 { "normal" } else { "bold" })),
+                        ("textAlign", Word("left")),
+                    ])?,
+                ));
             }
         }
-        let mut snapshot = json!({"widgets":nodes});
         let mut bytes = 0u64;
         let start = Instant::now();
-        let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]}))?;
+        let mut renderer = Renderer::with_asset_descriptors([], DEFAULT_CACHE_BYTES)?;
         renderer.fonts = self.fonts.clone();
         renderer.set_pixel_format(PixelFormat::Rgb565);
-        renderer.sync(&snapshot)?;
+        renderer.mount_widgets(scene.iter().enumerate().map(|(id, (parent, kind, text, style))| {
+            WidgetDescriptor {
+                state: WidgetState { style, ..state(id, text, WidgetValue::None) },
+                parent: *parent,
+                kind,
+                config: None,
+                variant: None,
+                font_family: None,
+                asset: None,
+                fit: None,
+            }
+        }))?;
         let mut frame = |renderer: &mut Renderer| {
             renderer.render(
                 320,
@@ -61,8 +110,10 @@ impl Renderer {
         let redraw_us = start.elapsed().as_micros() as u64;
         let start = Instant::now();
         for value in 0..iterations {
-            snapshot["widgets"][2]["text"] = json!(format!("Count {}", value));
-            renderer.sync(&snapshot)?;
+            let count = format!("Count {}", value);
+            renderer.sync_widget_values(scene.iter().enumerate().map(|(id, (_, _, text, _))| {
+                state(id, if id == 2 { &count } else { text }, WidgetValue::None)
+            }))?;
             frame(&mut renderer)?;
         }
         let update_us = start.elapsed().as_micros() as u64;
@@ -94,10 +145,7 @@ pub struct CanvasBenchmark {
 }
 impl Renderer {
     pub fn benchmark_canvas(&self, iterations: u32) -> Result<CanvasBenchmark, String> {
-        use super::{
-            canvas::{Command, View},
-            host_view::{WidgetState, WidgetValue},
-        };
+        use super::canvas::{Command, View};
         if !(1..=100).contains(&iterations) {
             return Err("Canvas benchmark iterations must be within 1..100".into());
         }
@@ -109,16 +157,6 @@ impl Renderer {
                 flags: 0,
                 args: a,
                 color: 0,
-            }
-        }
-        fn state<'a>(id: usize, value: WidgetValue<'a>) -> WidgetState<'a> {
-            WidgetState {
-                id,
-                text: "",
-                visible: None,
-                enabled: true,
-                clickable: false,
-                value,
             }
         }
         let mut out = CanvasBenchmark {
@@ -135,13 +173,25 @@ impl Renderer {
             legacy_flushed_bytes: 0,
         };
         for context in [false, true] {
-            let mut renderer = Renderer::new(&json!({"type":"asset-index","assets":[]}))?;
+            let mut renderer = Renderer::with_asset_descriptors([], DEFAULT_CACHE_BYTES)?;
             renderer.fonts = self.fonts.clone();
             renderer.set_pixel_format(PixelFormat::Rgb565);
-            renderer.sync(&json!({"widgets":[
-                {"id":0,"parent":null,"kind":"View","text":"","style":r##"{"width":146,"height":146,"backgroundColor":"#ffffff"}"##},
-                {"id":1,"parent":0,"kind":"Canvas","text":"","style":r#"{"width":146,"height":146}"#,"config":if context{json!({"mode":"2d","capacity":256,"width":146,"height":146})}else{json!({"capacity":16})},"value":null,"enabled":true}
-            ]}))?;
+            let size = [("width", StyleInput::Number(146.)), ("height", StyleInput::Number(146.))];
+            let root = encode_style(&[size[0], size[1], ("backgroundColor", StyleInput::Color([255; 4]))])?;
+            let surface = encode_style(&size)?;
+            // Compiled Canvas records: 2D (mode 1, 256 commands, 146x146) or data rows (16).
+            let config: &[u8] = if context { &[1, 0, 1, 146, 0, 146, 0] } else { &[0, 16, 0] };
+            let widget = |id, parent, kind, style| WidgetDescriptor {
+                state: WidgetState { style, ..state(id, "", WidgetValue::None) },
+                parent,
+                kind,
+                config: (id == 1).then_some(config),
+                variant: None,
+                font_family: None,
+                asset: None,
+                fit: None,
+            };
+            renderer.mount_widgets([widget(0, None, "View", &root[..]), widget(1, Some(0), "Canvas", &surface[..])])?;
             renderer.update(146, 146, true)?;
             if context {
                 let mut cap = cmd(23, &[]);
@@ -204,7 +254,7 @@ impl Renderer {
                     WidgetValue::Chart(&rows)
                 };
                 let start = Instant::now();
-                renderer.sync_widget_values([state(0, WidgetValue::None), state(1, value)])?;
+                renderer.sync_widget_values([state(0, "", WidgetValue::None), state(1, "", value)])?;
                 renderer.update(146, 146, true)?;
                 let update = start.elapsed().as_micros() as u64;
                 let mut bytes = 0u64;
@@ -233,7 +283,7 @@ impl Renderer {
 #[cfg(test)]
 #[test]
 fn bounded_native_music_canvas_benchmark() {
-    let renderer = Renderer::new(&json!({"type":"asset-index","assets":[]})).unwrap();
+    let renderer = Renderer::with_asset_descriptors([], DEFAULT_CACHE_BYTES).unwrap();
     let result = renderer.benchmark_canvas(20).unwrap();
     println!("Canvas benchmark: {result:?}");
     assert_eq!(result.context_flushed_bytes, result.legacy_flushed_bytes);

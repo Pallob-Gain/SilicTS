@@ -86,6 +86,8 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [AOT native ABI v8](spec/aot-abi-v8.md) | Packed scalar records, bounded native call chains and generator continuations |
 | [UVM35 animation frames](spec/package-v35.md) | `requestAnimationFrame` timer mode, frame scheduling and host frame pacing |
 | [UVM36 panel-format images](spec/package-v36.md) | `UVMa` magic, compile-time RGB565/RGB565A8 image assets for board targets |
+| [UVM37 compiled widget records](spec/package-v37.md) | `UVMb` magic, binary widget styles and native configuration, typed reactive style bindings, no JSON in any host |
+| [Host protocol v1](spec/host-protocol-v1.md) | Binary CRC-framed snapshots, replies and console commands of the headless runtime and test-mode firmware; the simulator's typed in-process hand-off |
 | [UVM34 native libraries](spec/package-v34.md) | Packed records/callbacks, custom iterators, generators and RegExp string APIs |
 | [AOT native ABI v7](spec/aot-abi-v7.md) | Guarded scalar field and packed-read results, native continuation after failed guards, exact boundaries and strict budgets |
 | [AOT native ABI v6](spec/aot-abi-v6.md) | Historical compact-record field-call contract retained by v7 |
@@ -122,7 +124,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [UVM4 package and protocol](spec/package-v4.md) | Exception handlers, Error instructions, log severity, shared panic snapshots, and recovery |
 | [UVM3 package and protocol](spec/package-v3.md) | UART records, serial instructions, bounded RX/TX, readable callbacks, and protocol fields |
 | [UVM2 package and protocol](spec/package-v2.md) | Entry-point startup, target resources, logging, GPIO, and inspection before UART/exception/image extensions |
-| [UVM1 package and protocol](spec/package-v1.md) | Legacy package layout and shared scalar execution semantics |
+| [UVM1 package and protocol](spec/package-v1.md) | Original package layout and shared scalar execution semantics (direct-TSX packages are no longer produced or read) |
 | [Entry and hardware decision](decisions/0002-entry-and-hardware.md) | Current architecture and implementation boundaries |
 | [SDK modules and native bindings decision](decisions/0009-sdk-modules-and-native-bindings.md) | Executable TypeScript library code, trusted native declarations, and incremental SDK migration |
 | [SDK resource definitions decision](decisions/0010-sdk-resource-definitions.md) | Module-owned configuration/defaults, generic resource registration, and UART operation/callback metadata |

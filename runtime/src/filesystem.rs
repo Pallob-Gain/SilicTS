@@ -10,7 +10,6 @@ pub const MAX_DRIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 128;
 pub const MAX_ENTRIES: usize = 64;
-pub const MAX_JSON_BYTES: usize = 16384;
 
 macro_rules! binding {
     ($name:literal, [$($parameter:expr),*], $result:expr) => {
@@ -26,14 +25,13 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.fs.write", [Handle, Buffer, Number], Number),
     binding!("silicts.fs.sync", [Handle], Void),
     binding!("silicts.fs.close", [Handle], Void),
-    binding!("silicts.fs.stat", [Text], Text),
+    // Metadata is typed native data; the JSON-text version 1 is gone.
     Binding {
         name: "silicts.fs.stat",
         version: 2,
         parameters: &[Text],
         result: Data,
     },
-    binding!("silicts.fs.readdir", [Text], Text),
     Binding {
         name: "silicts.fs.readdir",
         version: 2,

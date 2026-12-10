@@ -168,6 +168,27 @@ export async function verifyFirmware(directory,tools) {
 		validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder});
 	}
 	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
+	// UVM37 firmware reads compiled widget records and typed native results, so
+	// neither JSON parser may be linked. Manifests from that builder record testMode.
+	if(Object.hasOwn(manifest,'testMode')) {
+		check(!/\bserde_json::/.test(symbols),'Firmware must not link serde_json');
+		if(!manifest.nativeLibraries.length)check(!/\b[Tt] cJSON_/.test(symbols),'Firmware must not link cJSON');
+		// The text command parser and host-protocol frames serve only the
+		// --test-mode tester; ordinary firmware uses typed lifecycle calls.
+		// Match functions, not generic Vec helpers that identical-code folding
+		// may name after a protocol type.
+		const tester=/ (?:uvm_runtime::protocol::(?:error_)?frame|<uvm_runtime::protocol::Snapshot>::encode|<uvm_runtime::Runtime>::(?:command_without_snapshot|snapshot)|uvm_console_write)\r?$/m.test(symbols);
+		check(tester===Boolean(manifest.testMode),manifest.testMode?'Test-mode firmware is missing its host-protocol commands':'Ordinary firmware must not link test-mode commands or host-protocol frames');
+		// Neither build links the runtime's `simulation` inputs (injected pins,
+		// encoder edges, simulated generators, loopback wires).
+		check(!/ <?uvm_runtime::[^\r\n]*\b(?:rmt_loopback|advance_generators|generator_edges|encoder_edges|encoder_input|peripheral_command|simulate|set_input)\b/.test(symbols),'Firmware must not link simulator peripheral inputs');
+	}
+	// Only test and profiling builds read console commands; production
+	// firmware links no console reader, command list or console reboot.
+	if(Object.hasOwn(manifest,'consoleInput')) {
+		const reader=/ [Tt] uvm_console_(?:read|commands)\r?$/m.test(symbols);
+		check(reader===manifest.consoleInput,manifest.consoleInput?'Test or profiling firmware is missing its console command reader':'Production firmware must not read console input');
+	}
 	if(manifest.nativeLibraries.length)check(nativeFunctions>0,'Missing imported native library wrappers');
 	const tftImplementationLinked=symbols.includes(' T TFT_eSPI::fillRect(')&&symbols.includes(' T TFT_eSPI::init(');
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');

@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot } from './aot.mjs';
+import { replyLines } from './protocol.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const directory = resolve(process.argv[2] ?? join(root, 'out/ssr-benchmark'));
@@ -48,7 +49,7 @@ const result = await new Promise((resolveResult, reject) => {
 	const timeout = setTimeout(() => { child.kill(); reject(new Error('SSR benchmark timeout: ' + errorText)); }, 60000);
 	child.once('error', reject);
 	child.stderr.on('data', data => { errorText += data; });
-	child.stdout.on('data', data => {
+	replyLines(child.stdout).on('data', data => {
 		pending += data;
 		let end;
 		while ((end = pending.indexOf('\n')) >= 0) {

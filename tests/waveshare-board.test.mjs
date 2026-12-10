@@ -10,6 +10,7 @@ import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { firmwareFeatures, firmwareComponents } from '../tools/firmware-features.mjs';
 import { firmwareBoard, firmwareConsole } from '../tools/firmware-boards.mjs';
 import { firmwareBoardSdkconfig } from '../tools/firmware-config.mjs';
+import { decodeReplies } from './host-replies.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const target = 'waveshare-esp32-s3-touch-lcd-1.28';
@@ -25,12 +26,12 @@ function execute(binary, args = [], commands = []) {
 	const filename = path.join(directory, sequence++ + '.uvm');
 	fs.writeFileSync(filename, binary);
 	const result = spawnSync(runtime, [filename, ...args], {
-		cwd: root, input: [...commands, 'quit', ''].join('\n'), encoding: 'utf8',
+		cwd: root, input: Buffer.from([...commands, 'quit', ''].join('\n')), encoding: 'latin1',
 		windowsHide: true, timeout: 10000, maxBuffer: 4 * 1024 * 1024,
 	});
 	assert.equal(result.error, undefined);
 	assert.equal(result.status, 0, result.stderr);
-	return result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+	return decodeReplies(runtime, filename, result.stdout);
 }
 
 test('SKU 25098 exposes verified wiring and selects quad PSRAM with UART console', () => {

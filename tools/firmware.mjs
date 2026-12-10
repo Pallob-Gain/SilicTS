@@ -17,7 +17,7 @@ import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
-import { firmwareFeatures, firmwareComponents, firmwareDriverPackages, firmwareNetworkSelection, firmwareTouchProfileSources } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareDriverPackages, firmwareNetworkSelection, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -53,12 +53,12 @@ export function firmwareRustEnvironment(environment,{threading=false}={}) {
 	return env;
 }
 export function parseFirmware(args) {
-	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false};
+	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false};
 	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--usb-dfu-on-boot':'usbDfuOnBoot'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
 		const argument=args[index];
-		if(argument==='--setup'||argument==='--profile'){const key=argument.slice(2);if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
+		if(argument==='--setup'||argument==='--profile'||argument==='--test-mode'){const key=argument==='--test-mode'?'testMode':argument.slice(2);if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
 		else if(names[argument]){const key=names[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);const value=args[++index];if(!value||value.startsWith('-'))throw new Error(`Missing value for ${argument}`);options[key]=value;}
 		else if(argument.startsWith('-'))throw new Error(`Unknown firmware option: ${argument}`);
 		else if(options.input)throw new Error(`Unexpected argument: ${argument}`);else options.input=resolve(argument);
@@ -74,6 +74,7 @@ export function parseFirmware(args) {
 		if(!['enable','disable'].includes(options.usbDfuOnBoot))throw new Error('--usb-dfu-on-boot must be enable or disable');
 		options.usbDfuOnBoot=options.usbDfuOnBoot==='enable';
 	}
+	if(options.testMode&&options.console==='none')throw new Error('--test-mode needs a console; select --console uart or --console usb');
 	if(options.usbDfuOnBoot&&options.console==='usb')throw new Error('USB DFU cannot share the internal USB PHY with --console usb; select --console uart or --console none');
 	return options;
 }
@@ -118,9 +119,10 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
@@ -256,8 +258,10 @@ export async function buildFirmware(options) {
 	// renderer's pinned builtins; new GUI packages supply their selected faces.
 	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');
-	if(options.profile)cargoFeatures.push('profiling');
-	if(touchProfileSources.length)cargoFeatures.push('touch-profiling');
+	// Diagnostic features, and whether the build reads console commands (the
+	// Cargo console-input feature and the UVM_CONSOLE_INPUT C define together).
+	const {features:diagnosticFeatures,consoleInput}=firmwareConsoleFeatures(options,touchProfileSources);
+	cargoFeatures.push(...diagnosticFeatures);
 	if(mode==='aot')cargoFeatures.push('fixed-aot');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
@@ -309,7 +313,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -343,6 +347,8 @@ export async function buildFirmware(options) {
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
 	manifest.profiling=Boolean(options.profile);
+	manifest.testMode=Boolean(options.testMode);
+	manifest.consoleInput=consoleInput;
 	manifest.touchProfiling=Boolean(selectedTouch?.native.profiling&&(options.profile||touchProfileSources.length));
 	manifest.ownerLoopProfiling=Boolean(touchProfileSources.length);
 	if(mode==='aot')manifest.optimization=opt;

@@ -226,9 +226,7 @@ enum Action {
         offset: usize,
         after: AfterWrite,
     },
-    WifiWait {
-        typed: bool,
-    },
+    WifiWait,
 }
 impl Action {
     // Preserve read ordering and write ordering independently. Serializing both
@@ -314,14 +312,7 @@ impl Service {
             ));
         }
         let (action, deadline) = self
-            .prepare(
-                &if request.version == 2 {
-                    format!("{}.typed", request.operation)
-                } else {
-                    request.operation.to_owned()
-                },
-                request.arguments,
-            )
+            .prepare(request.operation, request.arguments)
             .map_err(StartError::Rejected)?;
         self.pending.push(Pending {
             id: request.id,
@@ -398,12 +389,8 @@ impl Service {
             let lane = operation.action.lane();
             let expired = operation.deadline.is_some_and(|d| Instant::now() >= d);
             let outcome = if expired {
-                if let Action::WifiWait { typed } = operation.action {
-                    Some(Outcome::Resolved(if typed {
-                        OwnedValue::Data(OwnedData::Null)
-                    } else {
-                        OwnedValue::String(String::new())
-                    }))
+                if let Action::WifiWait = operation.action {
+                    Some(Outcome::Resolved(OwnedValue::Data(OwnedData::Null)))
                 } else {
                     if matches!(
                         operation.action,
@@ -515,8 +502,6 @@ impl Service {
         name: &str,
         args: Vec<OwnedValue>,
     ) -> Result<(Action, Option<Instant>), String> {
-        let typed = name.ends_with(".typed");
-        let name = name.strip_suffix(".typed").unwrap_or(name);
         let ready = |value| Ok((Action::Ready(Outcome::Resolved(value)), None));
         let stream_kind = if name.starts_with("silicts.tls.") {
             TLS_SOCKET
@@ -584,10 +569,10 @@ impl Service {
                     let Some(Resource::Datagram(socket)) = self.resources.get(&h.id) else {
                         unreachable!()
                     };
-                    return ready(metadata_reply(
-                        address_data(socket.local_addr().map_err(io_error)?, None),
-                        typed,
-                    ));
+                    return ready(OwnedValue::Data(address_data(
+                        socket.local_addr().map_err(io_error)?,
+                        None,
+                    )));
                 }
                 if name == "silicts.udp.receive" {
                     return Ok((
@@ -643,43 +628,21 @@ impl Service {
                 ))
             }
             "silicts.wifi.start" => {
-                let config = http::parse_object(text(&args, 0)?)?;
-                for key in config.keys() {
-                    if ![
-                        "mode",
-                        "ssid",
-                        "password",
-                        "channel",
-                        "maxClients",
-                        "timeoutMs",
-                        "powerSave",
-                    ]
-                    .contains(&key.as_str())
-                    {
-                        return Err(format!("Unknown Wi-Fi option {key}"));
-                    }
-                }
-                let str_option = |key: &str, default: &str| -> Result<String, String> {
-                    match config.get(key) {
-                        None => Ok(default.into()),
-                        Some(http::Scalar::Text(s)) => Ok(s.clone()),
-                        _ => Err(format!("Wi-Fi {key} must be a string")),
-                    }
-                };
-                let mode = str_option("mode", "ap")?;
-                if !matches!(mode.as_str(), "ap" | "station") {
+                // mode, ssid, password, channel, maxClients, timeoutMs, powerSave.
+                let mode = text(&args, 0)?;
+                if !matches!(mode, "ap" | "station") {
                     return Err("Wi-Fi mode must be ap or station".into());
                 }
-                if mode != "station" && config.contains_key("powerSave") {
+                let power_save = text(&args, 6)?;
+                if mode != "station" && !power_save.is_empty() {
                     return Err("Wi-Fi powerSave is only supported in station mode".into());
                 }
                 // Match firmware validation without changing host radio settings.
-                let power_save = str_option("powerSave", "minimum")?;
-                if !matches!(power_save.as_str(), "none" | "minimum") {
+                if !matches!(power_save, "" | "none" | "minimum") {
                     return Err("Wi-Fi powerSave must be none or minimum".into());
                 }
-                let ssid = str_option("ssid", "SilicTS")?;
-                let password = str_option("password", "")?;
+                let ssid = text(&args, 1)?;
+                let password = text(&args, 2)?;
                 if ssid.is_empty() || ssid.len() > 32 || ssid.contains('\0') {
                     return Err("Wi-Fi SSID requires 1..32 bytes".into());
                 }
@@ -690,35 +653,32 @@ impl Service {
                         "Wi-Fi password requires 8..63 bytes or empty for an open network".into(),
                     );
                 }
-                for (key, max) in [
-                    ("channel", 13.0),
-                    ("maxClients", 8.0),
-                    ("timeoutMs", 60000.0),
+                for (index, key, max) in [
+                    (3, "channel", 13.0),
+                    (4, "maxClients", 8.0),
+                    (5, "timeoutMs", 60000.0),
                 ] {
-                    if let Some(value) = config.get(key) {
-                        if !matches!(value, http::Scalar::Number(n) if *n >= 1.0 && *n <= max && n.fract() == 0.0)
-                        {
-                            return Err(format!("Invalid Wi-Fi {key}"));
-                        }
+                    if !matches!(args.get(index), Some(OwnedValue::Number(n)) if *n >= 1.0 && *n <= max && n.fract() == 0.0)
+                    {
+                        return Err(format!("Invalid Wi-Fi {key}"));
                     }
                 }
-                self.wifi = Some(wifi_status("connected", &mode, &ssid));
+                self.wifi = Some(wifi_status("connected", mode, ssid));
                 self.event();
-                ready(metadata_reply(self.wifi.clone().unwrap(), typed))
+                ready(OwnedValue::Data(self.wifi.clone().unwrap()))
             }
             "silicts.wifi.stop" => {
                 self.wifi = Some(wifi_status("stopped", "ap", ""));
                 self.event();
                 ready(OwnedValue::Null)
             }
-            "silicts.net.info" => ready(metadata_reply(
+            "silicts.net.info" => ready(OwnedValue::Data(
                 self.wifi
                     .clone()
                     .unwrap_or_else(|| wifi_status("stopped", "ap", "")),
-                typed,
             )),
             "silicts.wifi.wait" => Ok((
-                Action::WifiWait { typed },
+                Action::WifiWait,
                 deadline(number(&args, 0, 0, 60000)?),
             )),
             "silicts.tcp.listen"
@@ -737,7 +697,7 @@ impl Service {
                 let listener = TcpListener::bind(addr).map_err(io_error)?;
                 listener.set_nonblocking(true).map_err(io_error)?;
                 let config = if name.starts_with("silicts.tls.") {
-                    Some(tls::server_config(text(&args, 2)?)?)
+                    Some(tls::server_config(text(&args, 2)?, text(&args, 3)?)?)
                 } else {
                     None
                 };
@@ -764,13 +724,14 @@ impl Service {
                 let config = if name == "silicts.tls.connect" {
                     Some(tls::client_config(
                         text(&args, 2)?,
+                        text(&args, 3)?,
                         text(&args, 0)?,
                         self.tls_clock.as_ref(),
                     )?)
                 } else {
                     None
                 };
-                let timeout = number(&args, if config.is_some() { 3 } else { 2 }, 0, 60000)?;
+                let timeout = number(&args, if config.is_some() { 4 } else { 2 }, 0, 60000)?;
                 let timeout = Duration::from_millis(if timeout == 0 {
                     5000
                 } else {
@@ -923,13 +884,13 @@ impl Service {
                     ),
                     _ => return Err("Incorrect network metadata handle".into()),
                 };
-                ready(metadata_reply(info, typed))
+                ready(OwnedValue::Data(info))
             }
             "silicts.http.respondStart" => {
                 let h = handle(&args, 0)?;
                 self.check(h, &[HTTP_REQUEST])?;
                 let status = number(&args, 1, 200, 599)? as u16;
-                let config = http::parse_object(text(&args, 2)?)?;
+                let lines = http::header_lines(text(&args, 2)?)?;
                 let Some(Resource::Request(r)) = self.resources.get_mut(&h.id) else {
                     unreachable!()
                 };
@@ -937,11 +898,9 @@ impl Service {
                     return Err("HTTP response already started".into());
                 }
                 let mut headers = BTreeMap::new();
-                for (name, value) in config {
-                    let http::Scalar::Text(value) = value else {
-                        return Err("HTTP response header values must be strings".into());
-                    };
-                    if !http::token(&name) || value.bytes().any(|b| b < 32 || b == 127) {
+                for (name, value) in lines {
+                    let value = value.to_owned();
+                    if !http::token(name) || value.bytes().any(|b| b < 32 || b == 127) {
                         return Err("Invalid HTTP response header".into());
                     }
                     let name = name.to_ascii_lowercase();
@@ -1095,16 +1054,13 @@ impl Service {
         let result: Result<Option<OwnedValue>, String> = match action {
             Action::Ready(_) => {
                 let Action::Ready(outcome) =
-                    std::mem::replace(action, Action::WifiWait { typed: false })
+                    std::mem::replace(action, Action::WifiWait)
                 else {
                     unreachable!()
                 };
                 return Some(outcome);
             }
-            Action::WifiWait { typed } => Ok(self
-                .wifi_events
-                .pop_front()
-                .map(|info| metadata_reply(info, *typed))),
+            Action::WifiWait => Ok(self.wifi_events.pop_front().map(OwnedValue::Data)),
             Action::Lookup(receive) => match receive.try_recv() {
                 Ok(Ok(address)) => Ok(Some(OwnedValue::String(address.to_string()))),
                 Ok(Err(error)) => Err(error),
@@ -1461,13 +1417,6 @@ fn address(host: &str, port: u16) -> Result<SocketAddr, String> {
     };
     Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
-fn metadata_reply(data: OwnedData, typed: bool) -> OwnedValue {
-    if typed {
-        OwnedValue::Data(data)
-    } else {
-        OwnedValue::String(data.legacy_json())
-    }
-}
 fn address_data(addr: SocketAddr, peer: Option<SocketAddr>) -> OwnedData {
     let mut fields = vec![
         ("address".into(), OwnedData::String(addr.ip().to_string())),
@@ -1581,25 +1530,20 @@ mod tests {
         (handle, addr)
     }
     #[test]
-    fn typed_metadata_matches_legacy_values_and_retains_independent_records() {
+    fn metadata_is_typed_and_retains_independent_records() {
         let mut service = Service::default();
-        let legacy = run(&mut service, "silicts.net.info", vec![]);
-        let OwnedValue::Data(data) = run(&mut service, "silicts.net.info.typed", vec![]) else {
-            panic!()
-        };
-        assert_eq!(legacy, OwnedValue::String(data.legacy_json()));
-        let (listener, _) = listener(&mut service, false);
-        let legacy = run(&mut service, "silicts.tcp.info", vec![h(listener)]);
-        let OwnedValue::Data(data) = run(&mut service, "silicts.tcp.info.typed", vec![h(listener)])
+        let OwnedValue::Data(OwnedData::Object(fields)) = run(&mut service, "silicts.net.info", vec![])
         else {
             panic!()
         };
-        assert_eq!(legacy, OwnedValue::String(data.legacy_json()));
+        assert!(fields.iter().any(|(key, value)| key == "state" && *value == OwnedData::String("stopped".into())));
+        let (listener, _) = listener(&mut service, false);
+        let OwnedValue::Data(data) = run(&mut service, "silicts.tcp.info", vec![h(listener)]) else {
+            panic!()
+        };
         assert!(data.storage_bytes() < 1024);
-        let (action, _) = service
-            .prepare("silicts.wifi.wait.typed", vec![num(1)])
-            .unwrap();
-        assert!(matches!(action, Action::WifiWait { typed: true }));
+        let (action, _) = service.prepare("silicts.wifi.wait", vec![num(1)]).unwrap();
+        assert!(matches!(action, Action::WifiWait));
     }
     #[test]
     fn typed_http_metadata_preserves_long_valid_header_names() {
@@ -1683,7 +1627,7 @@ mod tests {
             vec![
                 h(request),
                 num(200),
-                string("{\"Content-Type\":\"text/plain\"}"),
+                string("Content-Type: text/plain\r\n"),
             ],
         );
         run(
@@ -1698,10 +1642,11 @@ mod tests {
     fn tcp_loopback_owned_bytes_eof_and_generation_validation() {
         let mut service = Service::default();
         let (listener, addr) = listener(&mut service, false);
-        let OwnedValue::String(info) = run(&mut service, "silicts.tcp.info", vec![h(listener)])
+        let OwnedValue::Data(info) = run(&mut service, "silicts.tcp.info", vec![h(listener)])
         else {
             panic!()
         };
+        let info = info.legacy_json();
         assert!(info.contains(&format!("\"port\":{}", addr.port())));
         let mut peer = connect(addr);
         let socket = token(run(
@@ -1892,10 +1837,11 @@ mod tests {
             "silicts.http.next",
             vec![h(server), num(1000)],
         ));
-        let OwnedValue::String(info) = run(&mut service, "silicts.http.info", vec![h(request)])
+        let OwnedValue::Data(info) = run(&mut service, "silicts.http.info", vec![h(request)])
         else {
             panic!()
         };
+        let info = info.legacy_json();
         assert!(info.contains("/echo?x=1"));
         assert!(info.contains("\"content-length\":\"5\""));
         assert_eq!(
@@ -1960,7 +1906,7 @@ mod tests {
         run(
             &mut service,
             "silicts.http.respondStart",
-            vec![h(second), num(200), string("{\"Content-Length\":\"7\"}")],
+            vec![h(second), num(200), string("Content-Length: 7\r\n")],
         );
         run(
             &mut service,
@@ -2024,9 +1970,12 @@ mod tests {
             vec![h(server), num(1000)],
         ));
         for headers in [
-            "{\"x\":\"a\\r\\nInjected: true\"}",
-            "{\"Transfer-Encoding\":\"chunked\"}",
-            "{\"Content-Length\":\"1\",\"content-length\":\"2\"}",
+            "x: a\rInjected: true\r\n",
+            "x: a\nInjected: true\r\n",
+            "x a\r\n",
+            "x: a",
+            "Transfer-Encoding: chunked\r\n",
+            "Content-Length: 1\r\ncontent-length: 2\r\n",
         ] {
             assert!(service
                 .prepare(
@@ -2038,7 +1987,7 @@ mod tests {
         run(
             &mut service,
             "silicts.http.respondStart",
-            vec![h(request), num(200), string("{\"Content-Length\":\"5\"}")],
+            vec![h(request), num(200), string("Content-Length: 5\r\n")],
         );
         assert!(service
             .prepare("silicts.http.finish", vec![h(request)])
@@ -2052,50 +2001,60 @@ mod tests {
     #[test]
     fn wifi_station_power_save_is_validated_without_configuring_host_radio() {
         let mut service = Service::default();
-        for config in [
-            r#"{"mode":"station","ssid":"SilicTS"}"#,
-            r#"{"mode":"station","ssid":"SilicTS","powerSave":"minimum"}"#,
-            r#"{"mode":"station","ssid":"SilicTS","powerSave":"none"}"#,
-        ] {
-            let OwnedValue::String(status) =
-                run(&mut service, "silicts.wifi.start", vec![string(config)])
+        let wifi = |mode: &str, ssid: &str, password: &str, power: &str| {
+            vec![
+                string(mode),
+                string(ssid),
+                string(password),
+                num(1),
+                num(4),
+                num(15000),
+                string(power),
+            ]
+        };
+        for power in ["", "minimum", "none"] {
+            let OwnedValue::Data(status) =
+                run(&mut service, "silicts.wifi.start", wifi("station", "SilicTS", "", power))
             else {
                 panic!()
             };
-            assert!(status.contains("\"simulated\":true"));
-            assert!(status.contains("\"connected\":true"));
-            assert!(!status.contains("powerSave"));
+            let OwnedData::Object(fields) = status else { panic!() };
+            assert!(fields.iter().any(|(key, value)| key == "simulated" && *value == OwnedData::Boolean(true)));
+            assert!(fields.iter().any(|(key, value)| key == "connected" && *value == OwnedData::Boolean(true)));
+            assert!(!fields.iter().any(|(key, _)| key == "powerSave"));
             run(&mut service, "silicts.wifi.stop", vec![]);
         }
-        for config in [
-            r#"{"mode":"station","ssid":"SilicTS","powerSave":"maximum"}"#,
-            r#"{"mode":"station","ssid":"SilicTS","powerSave":false}"#,
-            r#"{"mode":"station","ssid":"SilicTS","powerSave":null}"#,
-            r#"{"mode":"ap","ssid":"SilicTS","powerSave":"none"}"#,
-        ] {
+        for (mode, power) in [("station", "maximum"), ("ap", "none")] {
             assert!(service
-                .prepare("silicts.wifi.start", vec![string(config)])
+                .prepare("silicts.wifi.start", wifi(mode, "SilicTS", "", power))
                 .is_err());
         }
+        let mut invalid = wifi("station", "SilicTS", "", "");
+        invalid[3] = num(0);
+        assert!(service.prepare("silicts.wifi.start", invalid).is_err());
     }
 
     #[test]
     fn wifi_simulation_is_explicit_validated_and_event_queue_is_bounded() {
         let mut service = Service::default();
-        let OwnedValue::String(status) = run(&mut service, "silicts.wifi.start", vec![string("{\"mode\":\"ap\",\"ssid\":\"SilicTS \\\"lab\\\"\",\"password\":\"password123\",\"maxClients\":4}")]) else { panic!() };
-        assert!(status.contains("\"simulated\":true"));
-        assert!(status.contains("\"connected\":true"));
-        assert!(!status.contains("password123"));
-        assert!(http::parse_object(&status).is_ok());
-        assert_eq!(
-            run(&mut service, "silicts.wifi.wait", vec![num(100)]),
-            OwnedValue::String(status)
-        );
+        let start = |ssid: &str, password: &str| {
+            vec![
+                string("ap"),
+                string(ssid),
+                string(password),
+                num(1),
+                num(4),
+                num(15000),
+                string(""),
+            ]
+        };
+        let status = run(&mut service, "silicts.wifi.start", start("SilicTS \"lab\"", "password123"));
+        let OwnedValue::Data(OwnedData::Object(fields)) = &status else { panic!() };
+        assert!(fields.iter().any(|(key, value)| key == "connected" && *value == OwnedData::Boolean(true)));
+        assert!(!fields.iter().any(|(_, value)| *value == OwnedData::String("password123".into())));
+        assert_eq!(run(&mut service, "silicts.wifi.wait", vec![num(100)]), status);
         assert!(service
-            .prepare(
-                "silicts.wifi.start",
-                vec![string("{\"ssid\":\"x\",\"password\":\"short\"}")]
-            )
+            .prepare("silicts.wifi.start", start("x", "short"))
             .is_err());
         for _ in 0..20 {
             run(&mut service, "silicts.wifi.stop", vec![]);

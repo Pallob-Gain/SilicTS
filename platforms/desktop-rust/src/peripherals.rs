@@ -2,6 +2,8 @@
 use super::{Model, button_action, label, note, padded_box};
 use gtk::prelude::*;
 use serde_json::Value;
+use uvm_runtime::host_view::SimulatedInput;
+use uvm_runtime::protocol::Snapshot;
 
 struct Row {
     pin: u64,
@@ -90,17 +92,17 @@ impl Panel {
                     let field = input.clone();
                     button_action(&apply, model, move |state| {
                         if state.healthy() {
-                            state.submit(&format!(
-                                "{} {pin} {}",
-                                if adc {
-                                    "adc"
-                                } else if encoder {
-                                    "encoder"
-                                } else {
-                                    "pcnt"
-                                },
-                                field.value_as_int()
-                            ));
+                            let pin = pin as usize;
+                            let value = field.value_as_int();
+                            // The spin buttons bound ADC/PCNT values to 0 and up.
+                            let amount = usize::try_from(value).unwrap_or(0);
+                            state.submit_simulated(if adc {
+                                SimulatedInput::Adc { pin, raw: amount }
+                            } else if encoder {
+                                SimulatedInput::Encoder { pin, edges: value }
+                            } else {
+                                SimulatedInput::Pcnt { pin, count: amount }
+                            });
                         }
                     });
                     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -158,20 +160,25 @@ impl Panel {
                     let connect = gtk::Button::with_label("Connect loopback");
                     let target = targets.clone();
                     button_action(&connect, model, move |state| {
-                        if let Some(target) = target.active_id().filter(|_| state.healthy()) {
-                            state.submit(&format!(
-                                "{} {pin} {target}",
-                                if encoder { "encoder-wire" } else { "wire" }
-                            ));
+                        if let Some(input) = target
+                            .active_id()
+                            .filter(|_| state.healthy())
+                            .and_then(|target| target.parse::<usize>().ok())
+                        {
+                            state.submit_simulated(SimulatedInput::Wire {
+                                output: pin as usize,
+                                input,
+                                encoder,
+                            });
                         }
                     });
                     let disconnect = gtk::Button::with_label("Disconnect");
                     button_action(&disconnect, model, move |state| {
                         if state.healthy() {
-                            state.submit(&format!(
-                                "{} {pin}",
-                                if encoder { "encoder-unwire" } else { "unwire" }
-                            ));
+                            state.submit_simulated(SimulatedInput::Unwire {
+                                output: pin as usize,
+                                encoder,
+                            });
                         }
                     });
                     group.append(&targets);
@@ -210,73 +217,58 @@ impl Panel {
         panel
     }
 
-    pub fn refresh(&self, snapshot: &Value, healthy: bool) {
+    pub fn refresh(&self, snapshot: &Snapshot, healthy: bool) {
         for row in &self.rows {
-            let value = snapshot["peripherals"]
-                .as_array()
-                .and_then(|entries| entries.iter().find(|p| p["pin"].as_u64() == Some(row.pin)));
+            let value = snapshot
+                .peripherals
+                .iter()
+                .find(|p| u64::from(p.pin) == row.pin);
+            let target = |pin: u16| {
+                snapshot
+                    .wires
+                    .iter()
+                    .find(|(output, _)| *output == pin)
+                    .map(|(_, input)| *input)
+            };
             let text = if !healthy {
                 "Unavailable".to_owned()
             } else if let Some(value) = value {
                 match row.kind.as_str() {
-                    "adc" => format!("Raw sample: {} / 4095", value["raw"]),
-                    "pcnt" => format!("Count: {}", value["count"]),
+                    "adc" => format!("Raw sample: {} / 4095", value.raw),
+                    "pcnt" => format!("Count: {}", value.count),
                     "encoder" => format!(
                         "Signed x4 count: {}{}",
-                        value["count"],
-                        if value["overflow"] == true {
+                        value.count,
+                        if value.overflow {
                             " (limit reached)"
                         } else {
                             ""
                         }
                     ),
                     "encoder-generator" => {
-                        let wires = snapshot["wires"].as_array();
-                        let target = |pin| {
-                            wires
-                                .and_then(|entries| {
-                                    entries
-                                        .iter()
-                                        .find(|wire| wire["output"].as_u64() == Some(pin))
-                                })
-                                .and_then(|wire| wire["input"].as_u64())
+                        let connections = match (target(value.pin), value.pin_b.and_then(target)) {
+                            (Some(a), Some(b)) => {
+                                format!("Loopback: A -> GPIO {a}, B -> GPIO {b}")
+                            }
+                            _ => "No paired simulated loopback".into(),
                         };
-                        let connections =
-                            match (target(row.pin), value["pinB"].as_u64().and_then(target)) {
-                                (Some(a), Some(b)) => {
-                                    format!("Loopback: A -> GPIO {a}, B -> GPIO {b}")
-                                }
-                                _ => "No paired simulated loopback".into(),
-                            };
                         format!(
                             "{} / {} cycles/s / direction {}\nCompleted bursts: {}\n{connections}",
-                            if value["running"] == true {
-                                "Running"
-                            } else {
-                                "Stopped"
-                            },
-                            value["frequency"],
-                            value["direction"],
-                            value["transmissions"]
+                            if value.running { "Running" } else { "Stopped" },
+                            value.frequency,
+                            value.direction,
+                            value.transmissions
                         )
                     }
-                    "ledc" | "mcpwm" => format!(
-                        "Requested duty: {:.2}%",
-                        value["duty"].as_f64().unwrap_or(0.0) * 100.0
-                    ),
+                    "ledc" | "mcpwm" => format!("Requested duty: {:.2}%", value.duty * 100.0),
                     "rmt" => {
-                        let wire = snapshot["wires"].as_array().and_then(|entries| {
-                            entries
-                                .iter()
-                                .find(|wire| wire["output"].as_u64() == Some(row.pin))
-                        });
-                        let connection = wire.map_or_else(
+                        let connection = target(value.pin).map_or_else(
                             || "No simulated loopback".to_owned(),
-                            |wire| format!("Loopback → GPIO {}", wire["input"]),
+                            |input| format!("Loopback → GPIO {input}"),
                         );
                         format!(
                             "Transmissions: {}\nLast burst: {} symbols, {} µs\n{connection}",
-                            value["transmissions"], value["symbolCount"], value["durationUs"]
+                            value.transmissions, value.symbol_count, value.duration_us
                         )
                     }
                     _ => String::new(),
@@ -290,10 +282,7 @@ impl Panel {
             }
             if let Some(progress) = &row.duty {
                 let fraction = if healthy {
-                    value
-                        .and_then(|v| v["duty"].as_f64())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0)
+                    value.map_or(0.0, |v| v.duty).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
