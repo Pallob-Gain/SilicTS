@@ -158,3 +158,25 @@ test('unsupported loop forms remain explicit compiler errors', () => {
 		'function sync(){for await(const value of [1,2]){}}',
 	]) assert.throws(() => compile(source), /main\.ts:\d+:\d+:/, source);
 });
+
+test('for-of over an array indexes it instead of stepping an iterator', () => {
+	// Executed instructions per element of `for (const value of list) sum += value`,
+	// with and without custom iterator protocols in the program (which add an own
+	// Symbol.iterator check and iterator cleanup), loop setup included: 12.4 and 23.5
+	// when this was written; the iterator lowering took about 27 and 61.
+	const perElement = protocols => {
+		const run = passes => {
+			const result = execute(compile(`
+				const list:number[]=[];for(let index=0;index<64;index++)list.push(index);
+				let sum=0;for(let pass=0;pass<${passes};pass++){for(const value of list)sum+=value;}console.log(sum);
+				${protocols ? 'function* steps(){yield 1;}console.log([...steps()].length);' : ''}
+			`));
+			healthy(result);
+			return result.replies[0].metrics.instructions;
+		};
+		return (run(2) - run(1)) / 64;
+	};
+	const plain = perElement(false), protocols = perElement(true);
+	assert.ok(plain <= 13, `array for-of executed ${plain} instructions per element`);
+	assert.ok(protocols <= 24, `array for-of under iterator protocols executed ${protocols} instructions per element`);
+});

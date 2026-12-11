@@ -108,7 +108,7 @@ function run(file, args, env, capture = false) {
 	const result = spawnSync(file, args, { cwd: root, env, windowsHide: true, encoding: 'utf8',
 		stdio: capture ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'], timeout: 300000, maxBuffer: 8 * 1024 * 1024 });
 	if (result.error) throw result.error;
-	if (result.status !== 0) throw new Error(`${basename(file)} failed (${result.status}): ${result.stderr ?? result.stdout ?? ''}`);
+	if (result.status !== 0) throw new Error(`${basename(file)} failed (${result.status}): ${result.stderr || result.stdout || ''}`);
 	return result.stdout ?? '';
 }
 

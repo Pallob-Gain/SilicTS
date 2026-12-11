@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, writeFile, readFile, rm, rename, readdir, stat } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
+import { compileSource, compileFileArtifact, compileSourceArtifact } from '../compiler/index.mjs';
 import { encodePackage, OP } from '../compiler/bytecode.mjs';
 import { findClang, parseAot, buildAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
@@ -170,7 +170,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				const error=new Error('same');console.log(identity(error)===error,error.name,error.message,error instanceof Error);
 				console.log(arithmetic(2,3), 5-2, 5*2, 5/2, 5%2, 2<=2, 2<1, !false);
 				console.log(0/0,1/0,1/-0,(0/0)===(0/0),'x'+3,true,null);
-				function answer():number{try{throw 'discarded';}finally{return 9;}}
+				function answer():number{try{throw new Error('discarded');}finally{return 9;}}
 				console.log(answer());`, { fileName: join(directory, 'scalar.ts') });
 			for (const opt of ['0', '2']) {
 				const result = equal(await compile(binary, opt));
@@ -186,11 +186,56 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				try{middle(new Error('original'));}catch(error){console.log('outer',error);}finally{console.log('outer finally');}
 				function replace():number{try{return 1;}finally{throw new Error('replacement');}}
 				try{replace();}catch(error){console.log(error);}
-				try{try{throw 'first';}finally{throw 'last';}}catch(error){console.log(error);}
+				try{try{throw new Error('first');}finally{throw new Error('last');}}catch(error){console.log(error);}
 			`, { fileName: join(directory, 'finally.ts') });
 			const result = equal(await compile(binary));
 			assert.equal(result.status, 0);
-			assert.deepEqual(result.replies[0].logs, ['leaf finally', 'middle true', 'middle finally', 'outer Error: original', 'outer finally', 'Error: replacement', 'last']);
+			assert.deepEqual(result.replies[0].logs, ['leaf finally', 'middle true', 'middle finally', 'outer Error: original', 'outer finally', 'Error: replacement', 'Error: last']);
+		});
+
+		await t.test('scalar guards skip never-number operands and reused registers and accept omitted defaults', async () => {
+			// Each fast body below used to carry a guard that a real call always
+			// failed (a string or null operand, a class temporary reused for the
+			// receiver, an omitted default). Results must match the interpreter,
+			// including explicit undefined taking the same path as an omitted default.
+			const artifact = compileSourceArtifact(`interface Handle { readonly id: number }
+				class Channel {
+					private closed = false;
+					private total = 0;
+					constructor(private handle: Handle) {}
+					add(step = 1): number { this.total += step; return this.total; }
+					describe(): string { return 'channel ' + this.handle.id + (this.closed ? ' closed' : ' open') + ' ' + this.total; }
+				}
+				function greet(name: string, count: number): string { return 'hi ' + name + count; }
+				function missing(value: string | null): boolean { return value === null; }
+				function scaled(value: number, factor = 2): number { return value * factor; }
+				function same(value = 0): boolean { return value === 1; }
+				function flag(on = false): string { return on ? 'on' : 'off'; }
+				function total(values: number[]): number { let sum = 0; for (let i = 0; i < values.length; i++) sum += values[i]; return sum; }
+				const channel = new Channel({ id: 7 });
+				const enabled = true;
+				console.log(greet('a', 2), missing(null), missing('b'), scaled(3), scaled(3, 4), scaled(3, undefined));
+				console.log(same(), same(1), same(undefined), same(0), same(2), flag(), flag(true), flag(enabled));
+				console.log(channel.add(), channel.add(5), channel.add(undefined), channel.describe(), total([1, 2, 3.5]));`,
+			{ fileName: join(directory, 'guards.ts'), target: 'desktop' });
+			const app = await compile(artifact.binary);
+			const result = equal(app, ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, ['hi a2 true false 6 12 6', 'false true false false false off on on',
+				'1 6 7 channel 7 open 7 6.5']);
+			const ir = await readFile(app.ir, 'utf8');
+			const fast = name => {
+				const fn = artifact.sourceMap.functions.find(item => item.name === name || item.name.startsWith(`${name}_`));
+				assert.ok(fn, name);
+				const start = ir.indexOf(`define internal i32 @uvm_aot_fn_${fn.id}_fast(`);
+				assert.ok(start >= 0, `${name} has a fast body`);
+				return ir.slice(start, ir.indexOf('\n}\n', start));
+			};
+			for (const name of ['greet', 'missing', 'total', 'Channel_constructor', 'Channel_describe'])
+				assert.doesNotMatch(fast(name), /label %guard_fallback/, name);
+			for (const name of ['scaled', 'same', 'flag', 'Channel_add'])
+				assert.match(fast(name), /br i1 %guard_\d+_omitted, label %guard_\d+_default, label %guard_fallback/, name);
+			assert.match(fast('same'), /load i1, ptr %omitted_0/);
 		});
 
 		await t.test('for loops in helpers preserve continue increments and nearest-loop breaks at O0 and O2', async () => {
@@ -239,15 +284,15 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					try { return 42; } finally { for(let i=0;i<3;i++) { if(i===0)continue; break; } }
 				}
 				console.log(cleanup(),replaceReturn(),retainReturn());
-				for(;;) { try { throw 'discarded'; } finally { break; } }
+				for(;;) { try { throw new Error('discarded'); } finally { break; } }
 				console.log('throw replaced');
-				try { for(let i=0;i<2;i++) { try { continue; } finally { throw 'replacement'; } } }
+				try { for(let i=0;i<2;i++) { try { continue; } finally { throw new Error('replacement'); } } }
 				catch(error) { console.log(error); }
 			`, { fileName: join(directory, 'loop-finally.ts') });
 			const result = equal(await compile(binary), ['reset']);
 			assert.equal(result.status, 0);
 			assert.deepEqual(result.replies[0].logs,
-				['inner 0', 'outer 0', 'inner 1', 'outer 1', '7 20 42', 'throw replaced', 'replacement']);
+				['inner 0', 'outer 0', 'inner 1', 'outer 1', '7 20 42', 'throw replaced', 'Error: replacement']);
 		});
 
 		await t.test('unlimited startup, optional yielding and watchdog ownership match native execution', async () => {
@@ -365,4 +410,13 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		assert.equal(dirname(resolve(directory)), output);
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test('scalar guard source rejects non-number calls to numeric defaults', () => {
+ for (const source of [
+  'function same(value=0):boolean{return value===1;} same(true);',
+  'function same(value=0):boolean{return value===1;} same("1");',
+  'function same(value=0):boolean{return value===1;} const loose:any=true; same(loose);',
+  'function same(value=0):boolean{return value===1;} same("1" as any);',
+ ]) assert.throws(() => compileSource(source, {target:'desktop'}), /any|assignable|number|Argument/);
 });

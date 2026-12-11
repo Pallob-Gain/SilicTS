@@ -3,10 +3,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { lowerHtmlSource } from '../compiler/ssr.mjs';
-import { app, heading, main } from './ssr-fixtures.mjs';
+import { app, heading, main, exactSnapshotChecks } from './ssr-fixtures.mjs';
 
 test('opt-in HTML JSX compiles through ordinary modules and async functions', () => {
 	const binary = compileSource(main, { fileName: 'out/ssr-test/main.ts', files: { 'app.jsx': app, 'heading.jsx': heading }, target: 'desktop' });
+	assert.ok(binary.length > 0);
+});
+
+test('concrete native-number snapshot and asynchronous isolation checks compile', () => {
+	const binary = compileSource("import { renderFragment } from '@silicts/ssr';\n" + exactSnapshotChecks, { fileName: 'out/ssr-exact-test/main.ts', target: 'desktop' });
 	assert.ok(binary.length > 0);
 });
 

@@ -16,12 +16,12 @@ function defaults(): PaintState {
 // Bounded color cache avoids reparsing recurring palette strings per frame.
 let palette: Map<string, {rgb: number; alpha: number}> | undefined;
 function color(value: string): {rgb: number; alpha: number} {
-	if (palette === undefined) palette = new Map<string, {rgb: number; alpha: number}>();
-	const cached = palette.get(value);
+	const colors = palette ?? (palette = new Map<string, {rgb: number; alpha: number}>());
+	const cached = colors.get(value);
 	if (cached !== undefined) return cached;
 	const parsed = parseColor(value);
-	if (palette.size >= 16) palette.clear();
-	palette.set(value, parsed);
+	if (colors.size >= 16) colors.clear();
+	colors.set(value, parsed);
 	return parsed;
 }
 function parseColor(value: string): { rgb: number; alpha: number } {
@@ -73,8 +73,8 @@ function ruleFlag(rule: CanvasFillRule): number {
 	throw new Error('Unsupported Canvas fill rule');
 }
 // Lazy classes keep an unused import free of native Canvas dependencies.
-let construct: (() => CanvasRef) | undefined;
-function factory(): () => CanvasRef {
+let construct: ReturnType<typeof factory> | undefined;
+function factory() {
 	// The colour last sent to a native context and that context. On the board a
 	// captured variable costs far less to read than a context property, so a
 	// colour that changes pays almost nothing for this check. save leaves the
@@ -82,10 +82,10 @@ function factory(): () => CanvasRef {
 	// A new context sends its first colours even when they are the defaults.
 	// These live here, not at module level: every module variable takes a
 	// register in the program's startup function, which large apps fill.
-	let fillSent = '', fillOwner: unknown = undefined;
-	let strokeSent = '', strokeOwner: unknown = undefined;
+	let fillSent = '', fillOwner: Context | undefined = undefined;
+	let strokeSent = '', strokeOwner: Context | undefined = undefined;
 	// Check every public member while keeping the nominal identity private to this SDK.
-	class Context implements Pick<CanvasRenderingContext2D, keyof CanvasRenderingContext2D> {
+	class Context {
 		private values = defaults();
 		private saved: PaintState[] = [];
 		constructor(private readonly handle: NativeCanvasHandle, readonly canvas: CanvasElement) {}
@@ -201,18 +201,18 @@ function factory(): () => CanvasRef {
 		}
 	}
 	class Element implements CanvasElement {
-		private context: CanvasRenderingContext2D | null = null;
+		private context: Context | null = null;
 		constructor(private readonly handle: NativeCanvasHandle, readonly width: number, readonly height: number) {}
-		getContext(kind: string): CanvasRenderingContext2D | null {
+		getContext(kind: string): Context | null {
 			if (kind !== '2d' || !native.mounted(this.handle)) return null;
-			if (this.context === null) this.context = new Context(this.handle, this) as unknown as CanvasRenderingContext2D;
-			return this.context;
+			const context = this.context ?? (this.context = new Context(this.handle, this));
+			return context;
 		}
 		__mounted(): boolean { return native.mounted(this.handle); }
 	}
 	class Ref implements CanvasRef {
 		private element: Element | null = null;
-		get current(): CanvasElement | null { return this.element !== null && this.element.__mounted() ? this.element : null; }
+		get current() { const element = this.element; return element !== null && element.__mounted() ? element : null; }
 		// Invoked by generic ref attachment lowering at render publication.
 		__attach(widget: number, width: number, height: number): void {
 			if (this.element !== null) throw new Error('Canvas ref is already attached');
@@ -221,9 +221,11 @@ function factory(): () => CanvasRef {
 	}
 	return () => new Ref();
 }
+/** Type-only identity from the actual private implementation fields; emits no runtime code. */
+export type CanvasContextImplementation = NonNullable<ReturnType<NonNullable<ReturnType<ReturnType<typeof factory>>['current']>['getContext']>>;
 /** Declare at module scope, then attach with <Canvas ref={ref} .../>. */
-export function createRef<T extends CanvasElement = CanvasElement>(): CanvasRef<T> {
-	if (construct === undefined) construct = factory();
-	return construct() as CanvasRef<T>;
+export function createRef(): CanvasRef {
+	const create = construct ?? (construct = factory());
+	return create();
 }
 export function createCanvasRef(): CanvasRef { return createRef(); }

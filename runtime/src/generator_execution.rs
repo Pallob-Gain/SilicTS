@@ -17,13 +17,13 @@ impl Machine<'_> {
 			assets:self.assets,functions:self.functions,imports:self.imports,constants:self.constants,states:self.states,changed:self.changed,
 			budget:self.budget,metrics:self.metrics,live_strings:self.live_strings,native:self.native,function_id:function,registers,
 			register_strings:strings,retained_storage:None,suspended:Vec::new(),suspended_strings:self.suspended_strings+self.register_strings,
-			dependencies:vec![0;self.dependencies.len()],returned:None,error:None,failure_function:function,failure_pc:resume,resume,
+			dependencies:vec![0;self.dependencies.len()],returned:None,error:None,failure:aot::Position::at(function,resume),resume,
 			base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
 		};
 		let status=child.run_current();let result=child.returned.take().unwrap_or(Value::Undefined);let error=child.error.take();
 		for(ours,theirs)in self.dependencies.iter_mut().zip(&child.dependencies){*ours|=*theirs;}
-		let failed_function=child.failure_function;let failed_pc=child.failure_pc;drop(child);
-		if status==TRAP||status==THROWN{owner.borrow_mut().clear();self.failure_function=failed_function;self.failure_pc=failed_pc;return Err(error.unwrap_or_else(||"invalid generator completion".into()));}
+		let failed_function=child.failure_function();let failed_pc=child.failure_pc();drop(child);
+		if status==TRAP||status==THROWN{owner.borrow_mut().clear();self.set_failure(failed_function,failed_pc);return Err(error.unwrap_or_else(||"invalid generator completion".into()));}
 		if status!=OK&&status!=aot::YIELDED{owner.borrow_mut().clear();return Err("generator attempted an unsupported suspension".into());}
 		Ok((status,result))
 	}
@@ -73,7 +73,7 @@ impl Machine<'_> {
 					if !self.suspended.is_empty(){return Err("synchronous call cannot yield".into());}
 					let yielded=if OPCODE==63{Some(register(&self.registers,b)?.clone())}else{None};
 					if OPCODE==63&&(a>=self.registers.len()||(c&65535)>=self.registers.len()||(c>>16)>1){return Err("invalid generator resume registers".into());}
-					let mut generator=owner.borrow_mut();generator.pc=self.failure_pc+1;
+					let mut generator=owner.borrow_mut();generator.pc=self.failure_pc()+1;
 					generator.phase=if OPCODE==62{generator_state::Phase::Start}else{generator_state::Phase::Yield};
 					generator.destination=a;generator.kind_destination=c&65535;generator.yielded=yielded;generator.yielded_raw=OPCODE==63&&(c>>16)==1;
 					generator.registers=std::mem::take(&mut self.registers);self.register_strings=0;

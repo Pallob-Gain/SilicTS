@@ -33,8 +33,9 @@ The corresponding `@uvm/*` aliases remain available. These packages do not claim
 
 See [outbound HTTP and HTTPS](http-client-guide.md) for client requests, response
 streaming and explicit cleanup. The client entry points compile through TCP/TLS
-without importing the server or SSR SDK. The ESP32 base networking component is
-still shared; see [firmware feature selection](firmware-features.md).
+without importing the server or SSR SDK, so client-only ESP32 firmware links no
+HTTP server; Wi-Fi and lwIP remain the shared base network group. See
+[firmware feature selection](firmware-features.md).
 
 ## Wi-Fi
 

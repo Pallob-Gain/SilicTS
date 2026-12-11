@@ -217,8 +217,9 @@ async function network(): Promise<void> {
 	if (joining !== null) await joining;
 	if (!voice.online) {
 		voice.show('Joining Wi-Fi...');
-		voice.joining = associate();
-		await voice.joining;
+		const association = associate();
+		voice.joining = association;
+		await association;
 	}
 	if (!voice.online) throw new Error('Wi-Fi: ' + voice.networkError);
 }

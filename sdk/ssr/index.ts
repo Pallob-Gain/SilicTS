@@ -17,7 +17,7 @@ export type Child = Template | string | number | boolean | null | undefined;
 function snapshot<P>(props: P): P {
 	const copy = snapshotData(props);
 	if (copy instanceof Error) throw copy;
-	return copy as P;
+	return copy;
 }
 
 /** Stream a full document. HTTP Response.render also supplies the content type. */

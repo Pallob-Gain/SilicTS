@@ -1,6 +1,6 @@
 // SilicTS HTTP request/response API. Project license not selected.
 import * as native from '../net/native';
-import type { NativeHandle, AddressInfo } from '../net/types';
+import type { NativeHandle, AddressInfo, HttpRequestInfo } from '../net/types';
 import { tryParse } from '../json/index';
 import type { JsonValue } from '../json/index';
 import { render } from '../ssr/index';
@@ -11,7 +11,7 @@ import { fields, headerName, HttpError } from './encoding';
 import type { Fields } from './encoding';
 export { HttpError } from './encoding';
 export interface ListenOptions { host?: string; port: number }
-interface Metadata { method: string; path: string; headers: Fields }
+type Metadata = HttpRequestInfo;
 export class Request {
 	readonly method: string;
 	readonly url: string;
@@ -20,7 +20,7 @@ export class Request {
 	readonly query: Fields;
 	params: Fields = Object.create(null);
 	private consumed = false;
-	constructor(private handle: NativeHandle, info: Metadata) {
+	constructor(private handle: NativeHandle<'http-request'>, info: Metadata) {
 		this.method = info.method;
 		this.url = info.path;
 		const query = info.path.indexOf('?');
@@ -74,11 +74,11 @@ export class Response {
 	private buffered = 0;
 	private writing = false;
 	private flushedAt = timer.getMicroseconds();
-	constructor(private handle: NativeHandle, private method: string) {}
+	constructor(private handle: NativeHandle<'http-request'>, private method: string) {}
 	get headersSent(): boolean { return this.started; }
 	get finished(): boolean { return this.ended; }
 	/** Native protocol adapters transfer ownership before any HTTP response bytes. */
-	async upgradeTransport(upgrader: (request: NativeHandle) => Promise<NativeHandle>, release: (handle: NativeHandle) => Promise<void>): Promise<NativeHandle> {
+	async upgradeTransport(upgrader: (request: NativeHandle<'http-request'>) => Promise<NativeHandle>, release: (handle: NativeHandle) => Promise<void>): Promise<NativeHandle> {
 		if (this.started || this.ended || this.writing) throw new Error('Protocol upgrade requires an untouched HTTP response');
 		this.writing = true;
 		try {
@@ -127,8 +127,8 @@ export class Response {
 		if (this.method === 'HEAD' || this.code === 204 || this.code === 205 || this.code === 304) return true;
 		const length = Buffer.byteLength(chunk, 'utf8');
 		if (this.buffered + length >= 4096 || timer.getMicroseconds() - this.flushedAt >= 50000) return false;
-		if (this.buffer === null) this.buffer = Buffer.alloc(4096);
-		this.buffer.write(chunk, this.buffered, length, 'utf8');
+		const buffer = this.buffer ?? (this.buffer = Buffer.alloc(4096));
+		buffer.write(chunk, this.buffered, length, 'utf8');
 		this.buffered += length;
 		return true;
 	}
@@ -143,9 +143,9 @@ export class Response {
 			const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
 			let offset = 0;
 			while (offset < bytes.length) {
-				if (this.buffer === null) this.buffer = Buffer.alloc(4096);
+				const buffer = this.buffer ?? (this.buffer = Buffer.alloc(4096));
 				const count = Math.min(4096 - this.buffered, bytes.length - offset);
-				bytes.copy(this.buffer, this.buffered, offset, offset + count);
+				bytes.copy(buffer, this.buffered, offset, offset + count);
 				this.buffered += count; offset += count;
 				// Bound latency as well as memory while a slow producer renders.
 				if (this.buffered === 4096 || timer.getMicroseconds() - this.flushedAt >= 50000) await this.flushBuffer();
@@ -198,9 +198,11 @@ export class Response {
 		this.setHeader('content-type', 'text/plain; charset=utf-8');
 		await this.write(value); await this.end();
 	}
-	async json(value: unknown): Promise<void> {
+	async json(value: JsonValue): Promise<void> {
 		this.setHeader('content-type', 'application/json; charset=utf-8');
-		await this.write(JSON.stringify(value)); await this.end();
+		const text = JSON.stringify(value);
+		if (text === undefined) throw new Error('HTTP JSON response requires a serializable value');
+		await this.write(text); await this.end();
 	}
 	async redirect(location: string, code = 303): Promise<void> {
 		if (!location.startsWith('/') || location.startsWith('//')) throw new Error('Redirect requires a local absolute path');
@@ -233,12 +235,12 @@ export class Server {
 	private closed = false;
 	private serving = false;
 	private active = 0;
-	constructor(private handle: NativeHandle) {}
+	constructor(private handle: NativeHandle<'http-server'>) {}
 	async info(): Promise<AddressInfo> { return await native.httpInfo(this.handle); }
 	async close(): Promise<void> {
 		if (!this.closed) { this.closed = true; await native.httpClose(this.handle); }
 	}
-	private async dispatch(handle: NativeHandle, handler: Handler): Promise<void> {
+	private async dispatch(handle: NativeHandle<'http-request'>, handler: Handler): Promise<void> {
 		let response: Response | null = null;
 		try {
 			const info: Metadata = await native.httpInfo(handle);

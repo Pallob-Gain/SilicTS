@@ -12,7 +12,7 @@ import { app, heading, expected, props } from './ssr-fixtures.mjs';
 async function oracle(component = app) {
 	const directory = await mkdtemp(join(tmpdir(), 'silicts-ssr-'));
 	const sources = {
-		'ssr.mjs': "export { snapshotParseCalls } from './native.mjs';\n" + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace("'./native'", "'./native.mjs'").replace('@silicts/system', './system.mjs'),
+		'ssr.mjs': "export { snapshotCopyCalls } from './native.mjs';\n" + (await readFile(new URL('../sdk/ssr/index.ts', import.meta.url), 'utf8')).replace("'./native'", "'./native.mjs'").replace('@silicts/system', './system.mjs'),
 		'native.mjs': await readFile(new URL('./ssr-snapshot-reference.ts', import.meta.url), 'utf8'),
 		'system.mjs': "import { performance } from 'node:perf_hooks'; export const timer = { getMicroseconds: () => performance.now() * 1000 };",
 		'app.mjs': lowerHtmlSource(component, 'app.jsx', name => name.endsWith('heading.jsx') ? heading : undefined).replaceAll('@silicts/ssr', './ssr.mjs').replace("'./heading'", "'./heading.mjs'"),
@@ -56,23 +56,24 @@ test('SSR fast writers preserve receiver, ordering, backpressure and rejection',
 	await assert.rejects(render(App, {...props, url:'javascript:bad'}, {write: async () => {}, tryWrite: () => true}), /SSR URL/);
 });
 
-test('SSR snapshot preflight preserves value/depth/UTF-8 limits before native parsing', async () => {
-	const { renderFragment, snapshotParseCalls } = await oracle();
+test('SSR snapshot preflight preserves value/depth/UTF-8 limits before destination copying', async () => {
+	const { renderFragment, snapshotCopyCalls } = await oracle();
 	let received;
 	const component = props => { received = props; return async () => {}; };
 	const sink = { write: async () => {} };
 	const accept = async data => { await renderFragment(component, data, sink); return received; };
 	const reject = async (data, pattern) => {
-		const calls = snapshotParseCalls();
+		const calls = snapshotCopyCalls();
 		await assert.rejects(renderFragment(component, data, sink), pattern);
-		assert.equal(snapshotParseCalls(), calls, 'request limits must reject before native JSON.parse allocation');
+		assert.equal(snapshotCopyCalls(), calls, 'request limits must reject before snapshot allocation');
 	};
 	for (const scalar of [null, true, false, 0, -2.5, 1e30, '😀漢字']) assert.deepEqual(await accept(scalar), scalar);
 	assert.deepEqual(await accept(Array(255).fill(0)), Array(255).fill(0)); // Root also counts.
 	await reject(Array(256).fill(0), /value limit/);
+	await reject(Array(200).fill(1e100), /length limit/);
 	assert.deepEqual(await accept(Object.fromEntries(Array.from({ length: 255 }, (_, i) => ['key' + i, i]))), Object.fromEntries(Array.from({ length: 255 }, (_, i) => ['key' + i, i])));
 	await reject(Object.fromEntries(Array.from({ length: 256 }, (_, i) => ['key' + i, i])), /value limit/);
-	// More containers than the VM supports: the native parser must never see it.
+	// More containers than the VM supports: destination allocation must not begin.
 	await reject(Array.from({ length: 1100 }, () => ({})), /value limit/);
 	let nested = 0;
 	for (let i = 0; i < 8; i++) nested = [nested];
@@ -162,4 +163,43 @@ test('a static page larger than 64 KiB streams bounded constants with Unicode an
 	assert.ok(Buffer.byteLength(chunks.join('')) > 65536);
 	assert.ok(chunks.every(chunk => chunk.length <= 256 && Buffer.byteLength(chunk) <= 1024));
 	assert.ok(chunks.every(chunk => !/[\ud800-\udbff]$/.test(chunk) && !/^[\udc00-\udfff]/.test(chunk)));
+});
+
+test('SSR snapshot v2 preserves scalar values, optional data, descriptors and isolation', async () => {
+	const { renderFragment } = await oracle();
+	let received;
+	const component = props => { received = props; return async () => {}; };
+	const accept = async value => { await renderFragment(component, value, { write: async () => {} }); return received; };
+	for (const scalar of [undefined, NaN, Infinity, -Infinity, -0]) assert.ok(Object.is(await accept(scalar), scalar));
+	const record = Object.create(null);
+	Object.defineProperty(record, 'hidden', {value: {n: -0}, enumerable: false, writable: false});
+	record.optional = undefined;
+	record.values = [NaN, undefined, , Infinity];
+	const copied = await accept(record);
+	assert.equal(Object.getPrototypeOf(copied), null);
+	assert.ok(Object.hasOwn(copied, 'optional'));
+	assert.equal(copied.optional, undefined);
+	assert.ok(Object.is(copied.hidden.n, -0));
+	assert.equal(Object.getOwnPropertyDescriptor(copied, 'hidden').enumerable, false);
+	assert.equal(Object.getOwnPropertyDescriptor(copied, 'hidden').writable, false);
+	assert.equal(2 in copied.values, false);
+	assert.equal(1 in copied.values, true);
+	assert.ok(Number.isNaN(copied.values[0]));
+	record.hidden.n = 3;
+	assert.ok(Object.is(copied.hidden.n, -0));
+});
+
+test('SSR snapshot v2 rejects unsupported props without invoking getters or toJSON', async () => {
+	const { renderFragment } = await oracle();
+	const component = () => async () => {};
+	let calls = 0;
+	class Props { value = 1; }
+	const array = [1]; array.extra = 'unsupported';
+	for (const value of [
+		new Props(), new Date(), new Uint8Array(1), new (class extends Array {})(1), Object.freeze([1]), 1n, Symbol('s'),
+		{ callback: () => {} }, { get value() { calls++; return 1; } },
+		{ toJSON() { calls++; return {}; } }, { [Symbol('key')]: 1 }, array,
+		Object.create({ inherited: 1 }),
+	]) await assert.rejects(renderFragment(component, value, {write: async () => {}}), /SSR props/);
+	assert.equal(calls, 0);
 });

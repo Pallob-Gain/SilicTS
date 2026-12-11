@@ -57,6 +57,17 @@ general properties. Their shared shape cache remains bounded at 64 fields per
 layout, 512 layouts, 64 KiB of tracked metadata and 64 recently used references.
 Exhausting an optimization cache falls back to general storage.
 
+Class instances and `Object.create` results start with shared layouts too. An
+own plain data slot shadows every prototype property, so a slot hit returns what
+the prototype walk would. Defining an accessor or a non-default descriptor,
+deleting a property or changing the prototype moves the object to general
+storage; prototype accessors and read-only prototype properties still reject
+ordinary stores. The empty layout keeps up to eight recent first-key
+transitions. When the cache is full of live layouts, failed pruning backs off
+exponentially, up to 1,024 appends, so new objects fall back to general storage
+without rescanning the cache each time; once layouts are released, a later
+prune reclaims them.
+
 The owner-local access cache is allocated lazily and holds 16 entries. It caches
 layout identity and a slot index, checks the current key and initialized prefix,
 and never retains an application object. Exact-kind checks guard native reads

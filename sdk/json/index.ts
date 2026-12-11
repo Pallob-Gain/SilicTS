@@ -1,12 +1,8 @@
 // SilicTS bounded, recoverable JSON parsing for request-facing SDK code.
 // Project license not selected. This module is compiled ordinary TypeScript.
 import { Buffer } from '@silicts/buffer';
-export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
-export interface ParseResult {
-	ok: boolean;
-	value: JsonValue;
-	error: string;
-}
+import type { JsonValue, JsonObject, ParseResult } from './types';
+export type { JsonValue, JsonObject, ParseResult } from './types';
 
 // maxLength counts UTF-8 bytes. Keep recursion below the 32-frame runtime limit
 // and allocations below its container budget. Larger request formats should
@@ -149,8 +145,8 @@ class Parser {
 			if (separator !== 44) this.fail('Expected comma or closing bracket');
 		}
 	}
-	object(depth: number): { [key: string]: JsonValue } {
-		const result: { [key: string]: JsonValue } = Object.create(null);
+	object(depth: number): JsonObject {
+		const result: JsonObject = Object.create(null);
 		this.position++; this.space();
 		if (this.peek() === 125) { this.position++; return result; }
 		while (true) {

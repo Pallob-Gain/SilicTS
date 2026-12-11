@@ -56,8 +56,8 @@ export function Player(props: PlayerProps) {
 					<Image source={loop} style={{ width: 16, height: 16 }} />
 				</View>
 				<View style={{ width: leftWidth, height: 24, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
-					<Slider value={props.position.value} enabled={props.seekable.value}
-						onChange={value => { props.position.value = value; props.seekRequest.value = value; controlWake.notify(); }}
+					<Slider value={Number(props.position.value)} enabled={props.seekable.value}
+						onChange={value => { props.position.value = u8(value); props.seekRequest.value = i32(value); controlWake.notify(); }}
 						style={{ width: leftWidth - 47, height: 14, color: accent, backgroundColor: trackColor }} />
 					<Text style={{ width: 32, height: 20, fontSize: 12, color: muted }}>{props.elapsed.value}</Text>
 				</View>

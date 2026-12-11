@@ -26,7 +26,7 @@
 
 		"upload:binary": "node tools/upload-firmware.mjs",
 
-		"typecheck": "tsc --project tsconfig.json",
+		"typecheck": "node tools/typecheck.mjs --project tsconfig.json",
 		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test --test-concurrency=2 tests/*.test.mjs",
 		"test:gui": "npm run build:counter && npm run silicts:run -- out/counter.uvm --smoke-test && npm run silicts:run -- out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && npm run silicts:run -- out/headless.uvm --gui --smoke-test && npm run build:peripherals && npm run silicts:run -- out/peripherals.uvm --smoke-test && npm run build:serial && npm run silicts:run -- out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && npm run silicts:run -- out/exceptions.uvm --smoke-test && npm run build:assets && npm run silicts:run -- out/assets.uvm --smoke-test && npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --smoke-test && npm run build:modules && npm run silicts:run -- out/modules.uvm --smoke-test",
 
@@ -165,6 +165,10 @@
 		"build:timers": "npm run build:timers:package && npm run silicts:firmware -- out/timers.uvm -o out/timers-device --console usb",
 		"sim:timers": "npm run build:timers:package && npm run silicts:run -- out/timers.uvm",
 		"upload:timers": "npm run upload:binary -- --directory out/timers-device --port COM46",
+
+		"build:benchmark:package": "npm run silicts:build -- examples/benchmark/main.ts --target ES3C28P -o out/benchmark.uvm",
+		"build:benchmark": "npm run build:benchmark:package && npm run silicts:firmware -- out/benchmark.uvm -o out/benchmark-device --console usb",
+		"sim:benchmark": "npm run silicts:build -- examples/benchmark/main.ts --target desktop -o out/benchmark-desktop.uvm && npm run silicts:run -- out/benchmark-desktop.uvm --headless",
 
 		"build:display:package": "npm run silicts:build -- examples/display/main.ts --target ES3C28P -o out/display.uvm",
 		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",

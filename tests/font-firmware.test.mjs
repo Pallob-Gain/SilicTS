@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { packFirmwareAssets } from '../tools/firmware.mjs';
+import { isFixedImageOf, validateFixedImageLink } from '../tools/firmware-package-policy.mjs';
 import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,13 +57,15 @@ function emit(input, directory, name, assetRoot) {
 		cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
 	});
 	assert.equal(result.error, undefined);
-	return { ...result, ir, registration };
+	// Without --emit-fixed-image the stripped image sits next to the registration.
+	return { ...result, ir, registration, image: join(directory, `${name}.fixed`) };
 }
 function rejected(result, reason) {
 	assert.notEqual(result.status, 0, result.stdout);
 	assert.match(result.stderr, reason);
 	assert.equal(existsSync(result.registration), false, 'Rejected fonts must not publish trusted registration');
 	assert.equal(existsSync(result.ir), false, 'Font checks run before native code emission');
+	assert.equal(existsSync(result.image), false, 'Rejected fonts must not publish a fixed image');
 }
 
 test('fixed AOT validates the same font bytes packed in flash even after original sidecars change', async () => {
@@ -87,7 +90,13 @@ test('fixed AOT validates the same font bytes packed in flash even after origina
 	await writeFile(join(f.directory, font.path), changed);
 	const accepted = emit(f.packaged, f.device, 'snapshot-valid', snapshotRoot);
 	assert.equal(accepted.status, 0, accepted.stderr);
-	assert.match(await readFile(accepted.registration, 'utf8'), /from_fixed_aot_execution_with_registries/);
+	const registration = await readFile(accepted.registration, 'utf8');
+	assert.match(registration, /from_fixed_aot_execution_with_registries/);
+	assert.match(registration, /include_bytes!\(".*snapshot-valid\.fixed"\)/);
+	// External fonts stay in the asset partition; the image keeps only their path and CRC.
+	const stripped = await readFile(accepted.image);
+	assert.ok(isFixedImageOf(stripped, await readFile(f.packaged)));
+	assert.equal(stripped.indexOf(regular.subarray(0, 256)), -1);
 	assert.deepEqual(await readFile(join(snapshotRoot, font.path)), regular);
 	rejected(emit(f.packaged, f.device, 'changed-original', f.directory), /font.*checksum/i);
 });
@@ -113,10 +122,26 @@ test('fixed AOT rejects missing, corrupt and CRC-consistent malformed external f
 
 test('embedded fonts also require structure validation before trusted AOT registration', async () => {
 	const f = await fixture('embedded');
-	const accepted = emit(f.packaged, f.device, 'embedded-valid');
+	// Named like the firmware builder's outputs, so the artifact link check applies.
+	const accepted = emit(f.packaged, f.device, 'application');
 	assert.equal(accepted.status, 0, accepted.stderr);
-	const bytes = Buffer.from(f.artifact.binary), section = packageSections(bytes).fonts;
+	const bytes = Buffer.from(f.artifact.binary), sections = packageSections(bytes), section = sections.fonts;
 	const length = bytes.readUInt32LE(section + 3), start = section + 12;
+	// The stripped image drops exactly each function's instruction bytes and the
+	// exception table (count and records), both of which precede the font table.
+	let elided = 2 + 16 * bytes.readUInt16LE(sections.handlers), offset = sections.functions + 2;
+	for (let count = bytes.readUInt16LE(sections.functions); count > 0; count--) {
+		const instructions = bytes.readUInt32LE(offset + 4);
+		elided += 8 * instructions; offset += 8 + 8 * instructions;
+	}
+	const image = await readFile(accepted.image);
+	assert.ok(isFixedImageOf(image, bytes));
+	assert.equal(image.length, bytes.length - elided);
+	// So the validated face sits, byte for byte, exactly that far ahead.
+	assert.deepEqual(image.subarray(start - elided, start - elided + length), regular);
+	// The real registration passes the link check that verify-firmware applies.
+	assert.equal(validateFixedImageLink({ application: Buffer.concat([Buffer.alloc(8), image]), fixedImage: image,
+		packageBytes: bytes, derived: image, registration: await readFile(accepted.registration, 'utf8') }), true);
 	bytes.write('OTTO', start, 'ascii');
 	bytes.writeUInt32LE(crc32(bytes.subarray(start, start + length)), section + 7);
 	bytes.writeUInt32LE(crc32(bytes.subarray(16)), 12);

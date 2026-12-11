@@ -59,6 +59,8 @@ export class AsyncLanguage {
 		const reachable = new Set();
 		const visit = node => {
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
+			// Pruned classes and members are never compiled.
+			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node))return;
 			// Declaring an unused helper does not materialize its environment.
 			if (ts.isFunctionDeclaration(node)) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
@@ -82,14 +84,9 @@ export class AsyncLanguage {
 		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 10);
 		fn.effectful = true;
 	}
-	global(node, name) {
-		if (!ts.isIdentifier(node) || node.text !== name) return false;
-		const symbol = this.compiler.checker.getSymbolAtLocation(node);
-		if (name === 'undefined' && symbol && !symbol.declarations?.length) return true;
-		return !!symbol?.declarations?.length && symbol.declarations.every(item => item.getSourceFile().isDeclarationFile);
-	}
-	isPromise(type) { return type.getSymbol()?.name === 'Promise' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
-	isDate(type) { return type.getSymbol()?.name === 'Date' && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile); }
+	global(node, name) { return this.compiler.builtins.isGlobal(node, name); }
+	isPromise(type) { return this.compiler.builtins.isType(type, 'Promise') || this.compiler.builtins.isType(type, 'PromiseLike'); }
+	isDate(type) { return this.compiler.builtins.isType(type, 'Date'); }
 	isCallable(type) { return (!!this.compiler.collectionLanguage?.protocol?.protocols && !!(type.flags & ts.TypeFlags.Any)) || this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0; }
 	promiseOperation(fn,kind,values,node) {
 		this.use(fn,node);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,13);
@@ -147,14 +144,16 @@ export class AsyncLanguage {
 			fn.fail(declaration, 'Callbacks require a supported function body');
 		const parameters=[...declaration.parameters].filter(parameter=>parameter.name?.text!=='this');
 		let thisUsed=false;
-		const scanThis=item=>{if(item!==declaration.body&&isFunction(item)&&!ts.isArrowFunction(item))return;if(item.kind===ts.SyntaxKind.ThisKeyword)thisUsed=true;ts.forEachChild(item,scanThis);};
+		const scanThis=item=>{if(item!==declaration.body&&isFunction(item)&&!ts.isArrowFunction(item))return;if(item.kind===ts.SyntaxKind.ThisKeyword||item.kind===ts.SyntaxKind.SuperKeyword)thisUsed=true;ts.forEachChild(item,scanThis);};
 		scanThis(declaration.body);
 		const captureThis=ts.isArrowFunction(declaration)&&thisUsed&&fn.thisRegister!==undefined;
 		const receivesThis=!ts.isArrowFunction(declaration)&&(thisUsed||declaration.parameters.some(parameter=>parameter.name?.text==='this'));
 		const captures = new Map(), visitedFunctions = new Set([declaration]);
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
-		if(lexicalClass){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
+		if(lexicalClass&&compiler.classes.needsEnvironment(lexicalClass,declaration)){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
+			// Pruned classes and members capture nothing: they are never compiled.
+			if (compiler.unusedClassMembers?.has(item) || compiler.unusedClasses?.has(item)) return;
 			const prop = compiler.components?.prop(item, fn.componentContext);
 			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {

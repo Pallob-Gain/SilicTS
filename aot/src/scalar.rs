@@ -3,7 +3,8 @@
 // the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
 use crate::ir::{Function, Operation, Program};
 use crate::primitive;
-use crate::{check_status, operation_name, throw_status};
+use crate::values::{writes, Definition, Values};
+use crate::{check_status, operation_name};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use uvm_runtime::aot::Constant;
@@ -67,6 +68,12 @@ impl Kind {
 pub(crate) struct Kernel {
     kinds: Vec<Kind>,
     parameters: Vec<Kind>,
+    /// Parameters whose kind the body also requires under the ordinary
+    /// function rules (arithmetic, NOT, primitive operations, an ADD or EQ
+    /// with numeric evidence). The others are Numbers only by the kernel rule
+    /// for ADD/EQ operands, so a caller guards their arguments only when the
+    /// call itself has numeric evidence (see `requirements`).
+    required: Vec<bool>,
     result: Kind,
     pub(crate) instructions: usize,
     pub(crate) return_pc: usize,
@@ -142,7 +149,7 @@ fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Opt
     }
     let mut prefix = function.clone();
     prefix.blocks.truncate(last + 1);
-    let kinds = infer(program, &prefix, true, kernels, &[]);
+    let kinds = infer(program, &prefix, Proof::Kernel, kernels, &[]);
     let parameters = kinds[..function.arity].to_vec();
     if parameters.iter().any(|kind| !kind.native()) {
         return None;
@@ -208,10 +215,33 @@ fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Opt
     if !initialized[register] || !kinds[register].native() {
         return None;
     }
+    let values = Values::new(&prefix);
+    let never = never_number(program, &prefix, &values);
+    let ordinary = requirements(
+        program,
+        &prefix,
+        &values,
+        &never,
+        true,
+        Proof::Function,
+        kernels,
+        &[],
+        &[],
+    );
+    let required = parameters
+        .iter()
+        .enumerate()
+        .map(|(register, kind)| {
+            values
+                .entry(register)
+                .is_some_and(|value| ordinary[value] == *kind)
+        })
+        .collect();
     Some(Kernel {
         result: kinds[register],
         kinds,
         parameters,
+        required,
         instructions,
         return_pc: last,
         depth,
@@ -288,6 +318,7 @@ pub(crate) fn emit_kernels(
                     &kernel.kinds,
                     &program.constants,
                     block.pc,
+                    None,
                 );
             }
             let Operation::Return { register } =
@@ -426,78 +457,483 @@ fn constant_kind(constant: Option<&Constant>) -> Kind {
     }
 }
 
-/// Candidate parameter representations are derived from operations, then checked
-/// without effects on entry. This is a specialization guard, never a claim that
-/// a TypeScript annotation makes a dynamic caller trustworthy.
-fn input_candidates(
+/// A compiler default-parameter prologue (`defaultValue` in
+/// compiler/library.mjs) whose initializer is one literal:
+///
+/// ```text
+/// pc:   MOVE r, p              pc+3: JUMP_FALSE m -> pc+6
+/// pc+1: CONST u, undefined     pc+4: CONST d, literal
+/// pc+2: EQ m, p, u             pc+5: MOVE r, d
+/// ```
+///
+/// Recognized only when no instruction or handler writes the parameter and its
+/// entry value is read by nothing but `pc` and `pc+2`, so the argument the
+/// guard inspected is the value every execution of `pc+2` compares. Its
+/// specialization guard then also accepts `undefined`:
+/// the managed frame keeps the argument, the native local holds the literal
+/// (read only by the `MOVE` at `pc`, which `pc+5` overwrites on that path) and
+/// the comparison at `pc+2` reads a native omitted flag, so the prologue still
+/// executes, and charges, exactly the interpreter's instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultParameter {
+    pub(crate) register: usize,
+    pub(crate) pc: usize,
+    pub(crate) constant: usize,
+}
+
+fn default_parameters(
+    program: &Program,
     function: &Function,
-    conversion_guards: bool,
-    kernels: &[Option<Kernel>],
-) -> Vec<Kind> {
-    let mut needs = vec![Kind::Bottom; function.registers];
-    for block in &function.blocks {
-        let mut require = |register: usize, kind: Kind| {
-            needs[register] = needs[register].join(kind);
-        };
-        match block.operation {
+    values: &Values,
+) -> Vec<DefaultParameter> {
+    let blocks = &function.blocks;
+    let mut result: Vec<DefaultParameter> = Vec::new();
+    for pc in 0..blocks.len().saturating_sub(5) {
+        let (
             Operation::Value {
-                opcode: 4..=11,
-                b,
-                c,
+                opcode: 3,
+                a: binding,
+                b: parameter,
                 ..
-            } => {
-                require(b, Kind::Number);
-                require(c, Kind::Number);
-            }
-            Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool),
-            Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number),
+            },
             Operation::Value {
-                opcode: 60, b, c, ..
-            } => {
-                let (kind, operation, right) = primitive::decode(c);
-                // Conversion accepts other kinds; its input must not be
-                // specialized under an assumption that changes that behavior.
-                if operation != 0 || conversion_guards {
-                    require(b, Kind::Primitive(kind));
-                    if !primitive::unary(operation) {
-                        require(right, Kind::Primitive(kind));
-                    }
-                }
-            }
-            Operation::Call {
-                target, arguments, ..
-            } => {
-                if let Some(callee) = kernels.get(target).and_then(Option::as_ref) {
-                    let first = arguments & 0xffff;
-                    if arguments >> 16 == callee.parameters.len() {
-                        for (index, kind) in callee.parameters.iter().enumerate() {
-                            require(first + index, *kind);
-                        }
-                    }
-                }
-            }
-            Operation::Branch { register, .. } => require(register, Kind::Bool),
-            _ => {}
+                opcode: 0,
+                a: undefined,
+                b: undefined_constant,
+                ..
+            },
+            Operation::Value {
+                opcode: 9,
+                a: missing,
+                b: compared,
+                c: against,
+            },
+            Operation::Branch {
+                register: condition,
+                when_false,
+            },
+            Operation::Value {
+                opcode: 0,
+                a: default,
+                b: constant,
+                ..
+            },
+            Operation::Value {
+                opcode: 3,
+                a: target,
+                b: source,
+                ..
+            },
+        ) = (
+            blocks[pc].operation,
+            blocks[pc + 1].operation,
+            blocks[pc + 2].operation,
+            blocks[pc + 3].operation,
+            blocks[pc + 4].operation,
+            blocks[pc + 5].operation,
+        )
+        else {
+            continue;
+        };
+        if parameter >= function.arity
+            || compared != parameter
+            || against != undefined
+            || condition != missing
+            || when_false != pc + 6
+            || target != binding
+            || source != default
+            || [binding, undefined, missing, default].contains(&parameter)
+            || [undefined, missing, default].contains(&binding)
+            || !matches!(
+                program.constants.get(undefined_constant),
+                Some(Constant::Undefined)
+            )
+            || !constant_kind(program.constants.get(constant)).native()
+            || result.iter().any(|item| item.register == parameter)
+        {
+            continue;
         }
+        let Some(entry) = values.entry(parameter) else {
+            continue;
+        };
+        let written = blocks.iter().any(|block| {
+            block.catch.is_some_and(|catch| catch.register == parameter)
+                || writes(block.operation).contains(&Some(parameter))
+        });
+        if written {
+            continue;
+        }
+        if values.read(pc, parameter) != Some(entry)
+            || values.read(pc + 2, parameter) != Some(entry)
+            || values
+                .uses()
+                .any(|(at, _, value)| value == entry && at != pc && at != pc + 2)
+        {
+            continue;
+        }
+        result.push(DefaultParameter {
+            register: parameter,
+            pc,
+            constant,
+        });
     }
+    result
+}
+
+/// Values that never hold a Number (greatest fixed point over their
+/// definitions): non-numeric literals (undefined, null, Boolean, string and
+/// other non-number constants), Boolean results (EQ/LT/LE/NOT and primitive
+/// comparisons), TEXT, ADD with such an operand (string concatenation or a
+/// trap) and copies of these. Parameters, catch values and every other
+/// operation may hold a Number. Uninitialized registers trap when read, so
+/// their entry definitions are neutral.
+fn never_number(program: &Program, function: &Function, values: &Values) -> Vec<bool> {
+    let definitions = values.definitions(function);
+    let mut never = vec![true; values.len()];
     loop {
         let mut changed = false;
-        for block in function.blocks.iter().rev() {
-            if let Operation::Value {
-                opcode: 3, a, b, ..
-            } = block.operation
-            {
-                let joined = needs[b].join(needs[a]);
-                if joined != needs[b] {
-                    needs[b] = joined;
-                    changed = true;
-                }
+        for &(definition, value) in &definitions {
+            if !never[value] {
+                continue;
+            }
+            let operand = |pc: usize, register: usize| {
+                values.read(pc, register).is_some_and(|value| never[value])
+            };
+            let holds = match definition {
+                Definition::Entry(register) => register >= function.arity,
+                Definition::Catch(_) => false,
+                Definition::Instruction(_, 1) => false,
+                Definition::Instruction(pc, _) => match function.blocks[pc].operation {
+                    Operation::Value { opcode: 0, b, .. } => matches!(
+                        program.constants.get(b),
+                        Some(
+                            Constant::Undefined
+                                | Constant::Null
+                                | Constant::Bool(_)
+                                | Constant::String(_)
+                                | Constant::BigInt(_)
+                                | Constant::RegExp(_)
+                                | Constant::RecordLayout(_)
+                                | Constant::Symbol(_)
+                        )
+                    ),
+                    Operation::Value { opcode: 3, b, .. } => operand(pc, b),
+                    Operation::Value {
+                        opcode: 4, b, c, ..
+                    } => operand(pc, b) || operand(pc, c),
+                    Operation::Value {
+                        opcode: 9..=12 | 17,
+                        ..
+                    } => true,
+                    Operation::Value { opcode: 60, c, .. } => {
+                        primitive::comparison(primitive::decode(c).1)
+                    }
+                    _ => false,
+                },
+            };
+            if !holds {
+                never[value] = false;
+                changed = true;
             }
         }
         if !changed {
-            return needs;
+            return never;
         }
     }
+}
+
+/// Values speculated to be numbers (greatest fixed point): number literals,
+/// SUB/MUL/DIV/MOD/NEG results, ADD with a speculated operand and no
+/// never-number operand, number-result scalar kernel calls whose Number
+/// arguments the callee requires or that are themselves speculated or
+/// required to be numbers, copies of these,
+/// parameters of default-parameter prologues with a number literal, and
+/// parameters, field reads and indexed binary reads that are required to be
+/// numbers. This only selects which comparisons and additions speculate;
+/// every speculation stays behind an exact runtime-kind guard.
+#[allow(clippy::too_many_arguments)]
+fn speculated_numbers(
+    program: &Program,
+    function: &Function,
+    values: &Values,
+    definitions: &[(Definition, usize)],
+    never: &[bool],
+    need: &[Kind],
+    kernels: &[Option<Kernel>],
+    properties: &[Option<uvm_runtime::aot::PropertyKernel>],
+    numeric_defaults: &[usize],
+) -> Vec<bool> {
+    let mut number = vec![true; values.len()];
+    loop {
+        let mut changed = false;
+        for &(definition, value) in definitions {
+            if !number[value] {
+                continue;
+            }
+            let operand = |pc: usize, register: usize, facts: &[bool]| {
+                values.read(pc, register).is_some_and(|value| facts[value])
+            };
+            let required = need[value] == Kind::Number;
+            let holds = match definition {
+                Definition::Entry(register) => {
+                    register >= function.arity || required || numeric_defaults.contains(&register)
+                }
+                Definition::Catch(_) | Definition::Instruction(_, 1) => false,
+                Definition::Instruction(pc, _) => match function.blocks[pc].operation {
+                    Operation::Value { opcode: 0, b, .. } => {
+                        matches!(program.constants.get(b), Some(Constant::Number(_)))
+                    }
+                    Operation::Value { opcode: 3, b, .. } => operand(pc, b, &number),
+                    Operation::Value {
+                        opcode: 4, b, c, ..
+                    } => {
+                        !operand(pc, b, never)
+                            && !operand(pc, c, never)
+                            && (operand(pc, b, &number) || operand(pc, c, &number))
+                    }
+                    Operation::Value {
+                        opcode: 5..=8 | 13, ..
+                    } => true,
+                    Operation::Value {
+                        opcode: 54, b: 7, ..
+                    } => !properties.is_empty() && required,
+                    Operation::Call {
+                        target, arguments, ..
+                    } => {
+                        properties
+                            .get(target)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|kernel| kernel.operation == 1)
+                            && required
+                            || kernels
+                                .get(target)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|kernel| {
+                                    // Only a call that will run natively
+                                    // returns a Number: every Number argument
+                                    // the callee does not itself require must
+                                    // have numeric evidence of its own, so
+                                    // speculating on the result never guards
+                                    // the arguments it was derived from.
+                                    let first = arguments & 0xffff;
+                                    kernel.result == Kind::Number
+                                        && arguments >> 16 == kernel.parameters.len()
+                                        && kernel.parameters.iter().enumerate().all(
+                                            |(index, kind)| {
+                                                *kind != Kind::Number
+                                                    || kernel.required[index]
+                                                    || operand(pc, first + index, &number)
+                                                    || values.read(pc, first + index).is_some_and(
+                                                        |value| need[value] == Kind::Number,
+                                                    )
+                                            },
+                                        )
+                                })
+                    }
+                    _ => false,
+                },
+            };
+            if !holds {
+                number[value] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return number;
+        }
+    }
+}
+
+/// What an inference proves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proof {
+    /// A pure scalar kernel. Its arguments are checked exactly before any
+    /// charge or effect: the raw adapter declines a mismatch, which keeps the
+    /// ordinary call, and a native caller inlines it only for matching native
+    /// arguments. A kernel speculation therefore never restarts strict code,
+    /// so every ADD and EQ operand (except next to a never-number operand)
+    /// may be required to be a Number.
+    Kernel,
+    /// An ordinary function's fast body, whose failed parameter guard
+    /// restarts the strict copy and whose failed read guard continues in it.
+    Function,
+}
+
+/// Use requirements per value, derived from operations and checked without
+/// effects at entry (parameters) or after a completed read. A requirement is
+/// a specialization guard, never a claim that a TypeScript annotation makes a
+/// dynamic caller trustworthy. Rules:
+///
+/// - SUB, MUL, DIV, MOD and NEG operands: Number. LT and LE operands: Number
+///   unless an operand never holds a Number (the VM orders only numbers,
+///   native primitives and BigInts and traps on every other kind).
+/// - ADD and EQ (also string concatenation and string, object, null and
+///   undefined equality): nothing when an operand never holds a Number.
+///   Otherwise, in a kernel proof, Number on both operands; in a function,
+///   Number on both only when one of them is speculated or required to be a
+///   Number (for ADD, also when its result is required to be a Number).
+/// - NOT and branch conditions: Bool. Primitive operations: their exact kinds.
+/// - Scalar kernel call arguments: their parameter kinds. In a function, a
+///   parameter the callee does not itself require (`Kernel::required`)
+///   follows the ADD rule across the call: its argument is required only when
+///   no Number argument never holds a Number and some Number argument is
+///   speculated or required to be a Number, or the call's Number result is
+///   required to be a Number. Otherwise the call stays managed and the
+///   adapter declines non-numbers at run time.
+/// - A MOVE passes its destination value's requirement to its source value.
+///
+/// Requirements belong to values, not registers, so a reused register never
+/// passes one value's requirement to another (see values.rs).
+#[allow(clippy::too_many_arguments)]
+fn requirements(
+    program: &Program,
+    function: &Function,
+    values: &Values,
+    never: &[bool],
+    conversion_guards: bool,
+    proof: Proof,
+    kernels: &[Option<Kernel>],
+    properties: &[Option<uvm_runtime::aot::PropertyKernel>],
+    numeric_defaults: &[usize],
+) -> Vec<Kind> {
+    let definitions = values.definitions(function);
+    let mut need = vec![Kind::Bottom; values.len()];
+    // Requirements only grow (each value at most Bottom -> kind -> Dynamic)
+    // and speculation only grows with them; the bound merely caps work.
+    for _ in 0..64 {
+        let number = speculated_numbers(
+            program,
+            function,
+            values,
+            &definitions,
+            never,
+            &need,
+            kernels,
+            properties,
+            numeric_defaults,
+        );
+        let mut grew = false;
+        loop {
+            let mut changed = false;
+            for (pc, block) in function.blocks.iter().enumerate() {
+                let value = |register: usize| values.read(pc, register);
+                let never_number = |register: usize| value(register).is_some_and(|v| never[v]);
+                let numeric = |register: usize, need: &[Kind]| {
+                    value(register).is_some_and(|v| number[v] || need[v] == Kind::Number)
+                };
+                let mut require = |register: usize, kind: Kind, need: &mut Vec<Kind>| {
+                    if let Some(v) = value(register) {
+                        let joined = need[v].join(kind);
+                        if joined != need[v] {
+                            need[v] = joined;
+                            changed = true;
+                        }
+                    }
+                };
+                match block.operation {
+                    Operation::Value {
+                        opcode: 5..=8,
+                        b,
+                        c,
+                        ..
+                    } => {
+                        require(b, Kind::Number, &mut need);
+                        require(c, Kind::Number, &mut need);
+                    }
+                    Operation::Value {
+                        opcode: 10 | 11,
+                        b,
+                        c,
+                        ..
+                    } if !never_number(b) && !never_number(c) => {
+                        require(b, Kind::Number, &mut need);
+                        require(c, Kind::Number, &mut need);
+                    }
+                    Operation::Value {
+                        opcode: opcode @ (4 | 9),
+                        b,
+                        c,
+                        ..
+                    } if !never_number(b) && !never_number(c) => {
+                        let result = opcode == 4 && need[values.written(pc, 0)] == Kind::Number;
+                        if proof == Proof::Kernel
+                            || result
+                            || numeric(b, &need)
+                            || numeric(c, &need)
+                        {
+                            require(b, Kind::Number, &mut need);
+                            require(c, Kind::Number, &mut need);
+                        }
+                    }
+                    Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
+                    Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number, &mut need),
+                    Operation::Value {
+                        opcode: 60, b, c, ..
+                    } => {
+                        let (kind, operation, right) = primitive::decode(c);
+                        // Conversion accepts other kinds; its input must not be
+                        // specialized under an assumption that changes that behavior.
+                        if operation != 0 || conversion_guards {
+                            require(b, Kind::Primitive(kind), &mut need);
+                            if !primitive::unary(operation) {
+                                require(right, Kind::Primitive(kind), &mut need);
+                            }
+                        }
+                    }
+                    Operation::Value { opcode: 3, b, .. } => {
+                        let kind = need[values.written(pc, 0)];
+                        if kind != Kind::Bottom {
+                            require(b, kind, &mut need);
+                        }
+                    }
+                    Operation::Call {
+                        target, arguments, ..
+                    } => {
+                        if let Some(callee) = kernels.get(target).and_then(Option::as_ref) {
+                            let first = arguments & 0xffff;
+                            if arguments >> 16 == callee.parameters.len() {
+                                let numbers = || {
+                                    callee
+                                        .parameters
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, kind)| **kind == Kind::Number)
+                                        .map(|(index, _)| first + index)
+                                };
+                                let evidence = numbers().all(|register| !never_number(register))
+                                    && (callee.result == Kind::Number
+                                        && need[values.written(pc, 0)] == Kind::Number
+                                        || numbers().any(|register| numeric(register, &need)));
+                                for (index, kind) in callee.parameters.iter().enumerate() {
+                                    if proof == Proof::Kernel || callee.required[index] || evidence
+                                    {
+                                        require(first + index, *kind, &mut need);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Operation::Branch { register, .. } => require(register, Kind::Bool, &mut need),
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    need
+}
+
+/// Whole-function inference result: native kinds per register and the
+/// recognized default-parameter prologues whose parameters stay native.
+pub(crate) struct Inference {
+    kinds: Vec<Kind>,
+    defaults: Vec<DefaultParameter>,
 }
 
 /// Monotone whole-function type proof. Every definition of a native register
@@ -506,20 +942,85 @@ fn input_candidates(
 fn infer(
     program: &Program,
     function: &Function,
-    conversion_guards: bool,
+    proof: Proof,
     kernels: &[Option<Kernel>],
     properties: &[Option<uvm_runtime::aot::PropertyKernel>],
 ) -> Vec<Kind> {
+    infer_values(program, function, proof, kernels, properties).kinds
+}
+
+/// `infer` with the recognized default-parameter prologues. Scalar kernels
+/// receive native arguments, which cannot be omitted, so they never recognize
+/// one. Kernel inputs may also speculate on the exact kind a primitive
+/// conversion accepts; function parameters keep the narrower rule.
+fn infer_values(
+    program: &Program,
+    function: &Function,
+    proof: Proof,
+    kernels: &[Option<Kernel>],
+    properties: &[Option<uvm_runtime::aot::PropertyKernel>],
+) -> Inference {
+    let conversion_guards = proof == Proof::Kernel;
     let mut kinds = vec![Kind::Bottom; function.registers];
-    let candidates = input_candidates(function, conversion_guards, kernels);
+    let values = Values::new(function);
+    let never = never_number(program, function, &values);
+    // Structural prologues: the parameter's literal is a Number fact of the
+    // bytecode, like a number operand, so it may seed speculation.
+    let prologues = if proof == Proof::Function {
+        default_parameters(program, function, &values)
+    } else {
+        Vec::new()
+    };
+    let numeric_defaults: Vec<usize> = prologues
+        .iter()
+        .filter(|default| {
+            matches!(
+                program.constants.get(default.constant),
+                Some(Constant::Number(_))
+            )
+        })
+        .map(|default| default.register)
+        .collect();
+    let candidates = requirements(
+        program,
+        function,
+        &values,
+        &never,
+        conversion_guards,
+        proof,
+        kernels,
+        properties,
+        &numeric_defaults,
+    );
     // A read can speculate on the exact kind accepted by a subsequent identity
     // conversion: mismatches continue at that conversion in strict code. Entry
     // parameter guards retain their narrower, existing inference rules.
-    let read_candidates = input_candidates(function, true, kernels);
+    let read_candidates = if conversion_guards {
+        candidates.clone()
+    } else {
+        requirements(
+            program,
+            function,
+            &values,
+            &never,
+            true,
+            proof,
+            kernels,
+            properties,
+            &numeric_defaults,
+        )
+    };
+    let parameter = |register: usize| {
+        values
+            .entry(register)
+            .map_or(Kind::Bottom, |value| candidates[value])
+    };
+    let read = |pc: usize| read_candidates[values.written(pc, 0)];
     // Arity already includes captured arguments, receiver and rest slots.
     for (register, kind) in kinds.iter_mut().enumerate().take(function.arity) {
-        *kind = if candidates[register].native() {
-            candidates[register]
+        let candidate = parameter(register);
+        *kind = if candidate.native() {
+            candidate
         } else {
             Kind::Dynamic
         };
@@ -532,6 +1033,12 @@ fn infer(
             kinds[catch.register] = Kind::Dynamic;
         }
     }
+    let defaults: Vec<_> = prologues
+        .into_iter()
+        .filter(|default| {
+            parameter(default.register) == constant_kind(program.constants.get(default.constant))
+        })
+        .collect();
     // Every register can change at most twice (bottom -> scalar -> dynamic).
     // Scanning again propagates both scalar facts and their invalidation.
     loop {
@@ -542,6 +1049,15 @@ fn infer(
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
                         3 => kinds[b],
+                        // The omitted test of a recognized default-parameter
+                        // prologue reads the guard's native omitted flag.
+                        9 if defaults.iter().any(|default| default.pc + 2 == block.pc) => {
+                            match kinds[b] {
+                                Kind::Bottom => Kind::Bottom,
+                                kind if kind.native() => Kind::Bool,
+                                _ => Kind::Dynamic,
+                            }
+                        }
                         4..=8 => binary_type(kinds[b], kinds[c], Kind::Number, false),
                         9 => binary_type(kinds[b], kinds[c], Kind::Bool, true),
                         10 | 11 => binary_type(kinds[b], kinds[c], Kind::Bool, false),
@@ -557,8 +1073,8 @@ fn infer(
                         }
                         // Indexed binary reads establish a candidate only after
                         // the normal checked operation and an exact-kind guard.
-                        54 if b == 7 && !properties.is_empty() && read_candidates[a].native() => {
-                            read_candidates[a]
+                        54 if b == 7 && !properties.is_empty() && read(block.pc).native() => {
+                            read(block.pc)
                         }
                         // These operations only read `a` and never replace it.
                         2 | 18 | 19 | 22 | 28 | 39 | 47 => continue,
@@ -575,10 +1091,10 @@ fn infer(
                         .get(target)
                         .and_then(Option::as_ref)
                         .is_some_and(|kernel| kernel.operation == 1);
-                    let result = if property_get && read_candidates[destination].native() {
+                    let result = if property_get && read(block.pc).native() {
                         // This is a guarded candidate, not a static type proof.
                         // The post-call bridge deopts at the next PC on mismatch.
-                        read_candidates[destination]
+                        read(block.pc)
                     } else {
                         kernels
                             .get(target)
@@ -596,7 +1112,11 @@ fn infer(
             }
         }
         if !changed {
-            return kinds;
+            let defaults = defaults
+                .into_iter()
+                .filter(|default| kinds[default.register].native())
+                .collect();
+            return Inference { kinds, defaults };
         }
     }
 }
@@ -720,37 +1240,13 @@ pub(crate) struct Analysis {
     resumes: Vec<usize>,
     suspends: bool,
     dirty_at: Vec<Vec<usize>>,
-    checkpoint_at: Vec<bool>,
     property_reads: Vec<bool>,
     buffer_reads: Vec<bool>,
-}
-
-/// Every effect clears pending pure-instruction accounting before executing.
-/// Consequently only a normal edge from a pure instruction can arrive at an
-/// effect with a nonzero count. Catch and async-resume edges arrive clean. A
-/// pure branch/backedge still counts even when it writes no scalar register.
-fn pending_boundaries(function: &Function, pure: &[bool]) -> Vec<bool> {
-    let mut pending = vec![false; function.blocks.len()];
-    for (pc, block) in function.blocks.iter().enumerate() {
-        if !pure[pc] {
-            continue;
-        }
-        let mut mark = |next: usize| {
-            if let Some(pending) = pending.get_mut(next) {
-                *pending = true;
-            }
-        };
-        match block.operation {
-            Operation::Jump { target } => mark(target),
-            Operation::Branch { when_false, .. } => {
-                mark(when_false);
-                mark(pc + 1);
-            }
-            Operation::Return { .. } | Operation::Throw { .. } => {}
-            _ => mark(pc + 1),
-        }
-    }
-    pending
+    /// Native parameters of recognized default-parameter prologues; their
+    /// guards also accept `undefined`.
+    defaults: Vec<DefaultParameter>,
+    /// The parameter whose native omitted flag a prologue's pure EQ reads.
+    omitted: Vec<Option<usize>>,
 }
 
 /// Registers that may have been written natively since the preceding bridge.
@@ -1018,7 +1514,10 @@ impl Analysis {
             .iter()
             .any(|block| matches!(block.operation, Operation::Value { opcode: 42, .. }));
         let properties = crate::property::kernels(program);
-        let mut kinds = infer(program, function, false, kernels, &properties);
+        let Inference {
+            mut kinds,
+            defaults,
+        } = infer_values(program, function, Proof::Function, kernels, &properties);
         let unsigned = crate::integer::unsigned_registers(program, function);
         for (kind, unsigned) in kinds.iter_mut().zip(unsigned) {
             if *kind == Kind::Number && unsigned {
@@ -1026,6 +1525,19 @@ impl Analysis {
             }
         }
         let nonzero = nonzero_constants(program, function);
+        let omitted: Vec<Option<usize>> = function
+            .blocks
+            .iter()
+            .map(|block| match block.operation {
+                Operation::Value {
+                    opcode: 9, a, b, ..
+                } if kinds[a] == Kind::Bool => defaults
+                    .iter()
+                    .find(|default| default.pc + 2 == block.pc && default.register == b)
+                    .map(|default| default.register),
+                _ => None,
+            })
+            .collect();
         let property_reads: Vec<_> = function
             .blocks
             .iter()
@@ -1058,7 +1570,9 @@ impl Analysis {
                         kernel.call_kind(arguments, &kinds) == kinds[destination]
                             && kinds[destination].native()
                     }),
-                operation => pure(operation, &kinds, program, &nonzero),
+                operation => {
+                    omitted[block.pc].is_some() || pure(operation, &kinds, program, &nonzero)
+                }
             })
             .collect();
         if !pure.iter().any(|value| *value) {
@@ -1066,7 +1580,6 @@ impl Analysis {
         }
         let mut dirty_at = dirty_boundaries_with_deferred(function, &pure, &property_reads);
         prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
-        let checkpoint_at = pending_boundaries(function, &pure);
         let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
             property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation, Operation::Value { opcode: 60, a, .. } if kinds[a].native())
         }).count();
@@ -1134,16 +1647,190 @@ impl Analysis {
             },
             suspends,
             dirty_at,
-            checkpoint_at,
             property_reads,
             buffer_reads,
+            defaults,
+            omitted,
         })
     }
+}
+
+impl Analysis {
+    /// Fast lowering without scalar specialization: every register stays
+    /// managed and only jumps are pure. It still replaces per-instruction ticks
+    /// with stored positions and deferred charges, so functions with nothing to
+    /// specialize (and generators, which scalar analysis excludes) run without
+    /// the explicit-budget strict path.
+    pub(crate) fn plain(function: &Function) -> Self {
+        let count = function.blocks.len();
+        let (resumes, suspends) = continuations(function);
+        Self {
+            kinds: vec![Kind::Dynamic; function.registers],
+            pure: function
+                .blocks
+                .iter()
+                .map(|block| matches!(block.operation, Operation::Jump { .. }))
+                .collect(),
+            groups: (0..count).map(|pc| (pc, pc + 1)).collect(),
+            resumes,
+            suspends,
+            dirty_at: vec![Vec::new(); count],
+            property_reads: vec![false; count],
+            buffer_reads: vec![false; count],
+            defaults: Vec::new(),
+            omitted: vec![None; count],
+        }
+    }
+}
+
+/// Verified continuation PCs of an await (42) or a generator start/yield
+/// (62/63): the next instruction, plus its catch block for a rejected await.
+fn continuations(function: &Function) -> (Vec<usize>, bool) {
+    let mut resumes = vec![0];
+    let mut suspends = false;
+    for block in &function.blocks {
+        let Operation::Value { opcode, .. } = block.operation else {
+            continue;
+        };
+        if opcode == 42 || (function.is_generator && matches!(opcode, 62 | 63)) {
+            suspends = true;
+            if block.pc + 1 < function.blocks.len() {
+                resumes.push(block.pc + 1);
+            }
+            if let Some(catch) = block.catch {
+                resumes.push(catch.block);
+            }
+        }
+    }
+    resumes.sort_unstable();
+    resumes.dedup();
+    (resumes, suspends)
+}
+
+/// Original instructions charged by one native group: a pure run, a weighted
+/// pure scalar call (CALL plus its expanded callee), or one effect.
+fn group_cost(
+    function: &Function,
+    analysis: &Analysis,
+    kernels: &[Option<Kernel>],
+    (start, end): (usize, usize),
+) -> usize {
+    match function.blocks[start].operation {
+        Operation::Call { target, .. } if analysis.pure[start] => {
+            1 + kernels[target].as_ref().unwrap().instructions
+        }
+        _ => end - start,
+    }
+}
+
+fn group_successors(function: &Function, analysis: &Analysis, end: usize) -> Vec<usize> {
+    let last = end - 1;
+    let block = &function.blocks[last];
+    let mut next = Vec::with_capacity(3);
+    match block.operation {
+        Operation::Jump { target } => next.push(target),
+        Operation::Branch { when_false, .. } => {
+            next.push(when_false);
+            next.push(last + 1);
+        }
+        Operation::Return { .. } | Operation::Throw { .. } => {}
+        _ => next.push(last + 1),
+    }
+    if !analysis.pure[last] {
+        if let Some(catch) = block.catch {
+            next.push(catch.block);
+        }
+    }
+    next.retain(|&pc| pc < function.blocks.len());
+    next
+}
+
+/// Place conditional checkpoints so deferred charges never exceed MAX_PENDING
+/// on any path. A site flushes when the native counter exceeds its threshold;
+/// sites sit on every target of a backward edge (every loop) and wherever a
+/// forward path would otherwise pass MAX_PENDING. Returns each group's
+/// threshold, or None where no check is needed. Thresholds leave room for the
+/// longest forward run to the next site, so loops flush about every
+/// MAX_PENDING instructions, as the former per-group checks did.
+fn check_sites(
+    function: &Function,
+    analysis: &Analysis,
+    kernels: &[Option<Kernel>],
+) -> Vec<Option<usize>> {
+    let groups = &analysis.groups;
+    let count = groups.len();
+    let mut index = vec![usize::MAX; function.blocks.len()];
+    for (group, &(start, _)) in groups.iter().enumerate() {
+        index[start] = group;
+    }
+    let cost: Vec<usize> = groups
+        .iter()
+        .map(|&group| group_cost(function, analysis, kernels, group))
+        .collect();
+    let successors: Vec<Vec<usize>> = groups
+        .iter()
+        .map(|&(_, end)| {
+            group_successors(function, analysis, end)
+                .into_iter()
+                .map(|pc| index[pc])
+                .collect()
+        })
+        .collect();
+    let mut check = vec![false; count];
+    let mut backward = vec![false; count];
+    for (group, next) in successors.iter().enumerate() {
+        for &target in next {
+            debug_assert!(target != usize::MAX, "group successors start groups");
+            if target <= group {
+                check[target] = true;
+                backward[target] = true;
+            }
+        }
+    }
+    // Forward pass in PC order: every remaining edge goes forward, so each
+    // group's predecessors are final. Entry and resumed frames start at 0.
+    let mut incoming = vec![0usize; count];
+    for group in 0..count {
+        let threshold = (MAX_PENDING / 2).min(MAX_PENDING - cost[group]);
+        let mut after = incoming[group];
+        if backward[group] || after + cost[group] > MAX_PENDING {
+            check[group] = true;
+            after = if backward[group] {
+                threshold
+            } else {
+                after.min(threshold)
+            };
+        }
+        let out = after + cost[group];
+        debug_assert!(out <= MAX_PENDING);
+        for &target in &successors[group] {
+            if target > group {
+                incoming[target] = incoming[target].max(out);
+            }
+        }
+    }
+    // Longest run from each site to the next site or exit. A site may let the
+    // counter reach MAX_PENDING minus that run; the first pass's conservative
+    // thresholds guarantee the result is never negative.
+    let mut run = vec![0usize; count];
+    for group in (0..count).rev() {
+        let longest = successors[group]
+            .iter()
+            .filter(|&&target| target > group && !check[target])
+            .map(|&target| run[target])
+            .max()
+            .unwrap_or(0);
+        run[group] = cost[group] + longest;
+    }
+    (0..count)
+        .map(|group| check[group].then(|| MAX_PENDING - run[group]))
+        .collect()
 }
 
 fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     out.push_str("  ; silicts-internal\n");
     writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
+    // A failed checkpoint has already settled its own charges.
     check_status(
         out,
         &format!("checkpoint_{suffix}"),
@@ -1153,6 +1840,42 @@ fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     writeln!(
         out,
         "after_checkpoint_{suffix}:\n  store i32 0, ptr %pending"
+    )
+    .unwrap();
+}
+
+/// Fast-path status edge. Every non-OK status leaves through `%exit`, which
+/// charges the frame's deferred instructions exactly once before returning.
+fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
+    writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
+}
+
+/// Fast-path counterpart of `throw_status`: application throws still branch to
+/// compiled catch blocks; unhandled statuses (including suspension) use `%exit`.
+fn fast_throw_status(
+    out: &mut String,
+    pc: usize,
+    status: &str,
+    catch: Option<crate::ir::CatchTarget>,
+    next: Option<&str>,
+) {
+    let dispatch = format!("exception_{pc}");
+    if let Some(next) = next {
+        writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %{dispatch}\n{dispatch}:").unwrap();
+    }
+    if let Some(catch) = catch {
+        writeln!(out, "  %thrown_{pc} = icmp eq i32 %{status}, 1\n  br i1 %thrown_{pc}, label %catch_{pc}, label %unhandled_{pc}\ncatch_{pc}:\n  %caught_{pc} = call i32 @uvm_aot_catch(ptr %ctx, i32 {})", catch.register).unwrap();
+        fast_status(
+            out,
+            &format!("caught_{pc}"),
+            &format!("catch_{pc}"),
+            &format!("pc_{}", catch.block),
+        );
+        writeln!(out, "unhandled_{pc}:").unwrap();
+    }
+    writeln!(
+        out,
+        "  store i32 %{status}, ptr %exit_status\n  br label %exit"
     )
     .unwrap();
 }
@@ -1174,7 +1897,7 @@ fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
             }
             _ => unreachable!(),
         }
-        check_status(
+        fast_status(
             out,
             &format!("flushed_status_{pc}_{register}"),
             &format!("flushed_{pc}_{register}"),
@@ -1190,6 +1913,7 @@ fn emit_scalar(
     kinds: &[Kind],
     constants: &[Constant],
     pc: usize,
+    omitted: Option<usize>,
 ) {
     let Operation::Value { opcode, a, b, c } = operation else {
         return;
@@ -1197,6 +1921,12 @@ fn emit_scalar(
     // Debug consumers cannot recover the individual PCs from a fused native
     // region's entry label. Keep exact provenance without changing execution.
     writeln!(out, "  ; silicts-pc {pc}").unwrap();
+    if let Some(parameter) = omitted {
+        // `parameter === undefined` of a default-parameter prologue: the entry
+        // guard recorded whether the managed argument was undefined.
+        writeln!(out, "  %scalar_{pc} = load i1, ptr %omitted_{parameter}\n  store i1 %scalar_{pc}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}").unwrap();
+        return;
+    }
     let result_type = kinds[a].llvm();
     let result = if opcode == 0 {
         match constants[b] {
@@ -1314,6 +2044,41 @@ fn guard_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str) {
     load_scalar(out, register, kind, prefix, "guard_fallback");
 }
 
+/// Guard of a default-parameter prologue's parameter (`DefaultParameter`): an
+/// exact `kind` or `undefined`. Undefined keeps the managed argument and stores
+/// the prologue's literal in the native local; any other kind restarts in
+/// strict code. With `flag`, it also records in `%omitted_N` whether the
+/// argument was undefined, for the prologue's native comparison.
+fn guard_default(
+    out: &mut String,
+    register: usize,
+    kind: Kind,
+    prefix: &str,
+    literal: &str,
+    flag: bool,
+) {
+    let label = format!("{prefix}_{register}");
+    let record = |value: bool| {
+        if flag {
+            format!("  store i1 {value}, ptr %omitted_{register}\n")
+        } else {
+            String::new()
+        }
+    };
+    load_scalar(out, register, kind, prefix, &format!("{label}_absent"));
+    writeln!(out, "{}  br label %{label}_done\n{label}_absent:\n  %{label}_undefined = call i32 @uvm_aot_is_undefined(ptr %ctx, i32 {register})\n  %{label}_omitted = icmp eq i32 %{label}_undefined, 1\n  br i1 %{label}_omitted, label %{label}_default, label %guard_fallback\n{label}_default:\n  store {} {literal}, ptr %r{register}\n{}  br label %{label}_done\n{label}_done:", record(false), kind.llvm(), record(true)).unwrap();
+}
+
+/// The LLVM literal of a native scalar constant.
+fn scalar_literal(constant: &Constant) -> String {
+    match *constant {
+        Constant::Number(number) => format!("0x{:016X}", number.to_bits()),
+        Constant::Bool(value) => value.to_string(),
+        Constant::Primitive { kind, bits } => primitive::literal(kind, bits),
+        _ => unreachable!("default-parameter literals are native scalars"),
+    }
+}
+
 fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, failure: &str) {
     if let Kind::Primitive(primitive_kind) = kind {
         let label = format!("{prefix}_{register}");
@@ -1332,7 +2097,7 @@ fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, fail
         Kind::UInt32 => {
             // Branch before fptoui: NaN/out-of-range conversion is poison in
             // LLVM. The round trip additionally rejects fractional values.
-            writeln!(out, "  %{label}_low = fcmp oge double %{label}_value, 0.000000e+00\n  %{label}_high = fcmp ole double %{label}_value, 0x{:016X}\n  %{label}_range = and i1 %{label}_low, %{label}_high\n  %{label}_bits = bitcast double %{label}_value to i64\n  %{label}_not_negzero = icmp ne i64 %{label}_bits, 9223372036854775808\n  %{label}_valid = and i1 %{label}_range, %{label}_not_negzero\n  br i1 %{label}_valid, label %{label}_convert, label %guard_fallback\n{label}_convert:\n  %{label}_integer = fptoui double %{label}_value to i32\n  %{label}_roundtrip = uitofp i32 %{label}_integer to double\n  %{label}_exact = fcmp oeq double %{label}_value, %{label}_roundtrip\n  br i1 %{label}_exact, label %{label}_stored, label %guard_fallback\n{label}_stored:\n  store i32 %{label}_integer, ptr %r{register}", f64::from(u32::MAX).to_bits()).unwrap();
+            writeln!(out, "  %{label}_low = fcmp oge double %{label}_value, 0.000000e+00\n  %{label}_high = fcmp ole double %{label}_value, 0x{:016X}\n  %{label}_range = and i1 %{label}_low, %{label}_high\n  %{label}_bits = bitcast double %{label}_value to i64\n  %{label}_not_negzero = icmp ne i64 %{label}_bits, 9223372036854775808\n  %{label}_valid = and i1 %{label}_range, %{label}_not_negzero\n  br i1 %{label}_valid, label %{label}_convert, label %{failure}\n{label}_convert:\n  %{label}_integer = fptoui double %{label}_value to i32\n  %{label}_roundtrip = uitofp i32 %{label}_integer to double\n  %{label}_exact = fcmp oeq double %{label}_value, %{label}_roundtrip\n  br i1 %{label}_exact, label %{label}_stored, label %{failure}\n{label}_stored:\n  store i32 %{label}_integer, ptr %r{register}", f64::from(u32::MAX).to_bits()).unwrap();
         }
         _ => unreachable!(),
     }
@@ -1347,7 +2112,7 @@ fn property_scalar_bridge(
     kind: Kind,
     next: &str,
 ) {
-    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_scalar(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {}, ptr %property_bits)\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %property_native_{pc}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  ret i32 %property_{pc}\nproperty_native_{pc}:\n  %property_raw_{pc} = load i64, ptr %property_bits", kind.tag()).unwrap();
+    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_scalar(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {}, ptr %property_bits)\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %property_native_{pc}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  store i32 %property_{pc}, ptr %exit_status\n  br label %exit\nproperty_native_{pc}:\n  %property_raw_{pc} = load i64, ptr %property_bits", kind.tag()).unwrap();
     let raw = format!("%property_raw_{pc}");
     let value = match kind {
         Kind::Primitive(kind) => primitive::from_bits(out, kind, &raw, &format!("property_{pc}")),
@@ -1377,7 +2142,9 @@ fn scalar_reload_after_effect(
     let fallback = format!("{source}_strict_{pc}");
     writeln!(out, "{reload}:").unwrap();
     load_scalar(out, destination, kind, &reload, &fallback);
-    writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %{next}\n{fallback}:\n  %{source}_resume_{pc} = call i32 @uvm_aot_enter_strict(ptr %ctx, i32 {})", pc + 1).unwrap();
+    // The completed effect stays completed: strict code continues at the next
+    // unexecuted PC after this frame's deferred charges are settled.
+    writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %{next}\n{fallback}:\n  ; silicts-internal\n  %{source}_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %{source}_pending_{pc})\n  %{source}_resume_{pc} = call i32 @uvm_aot_enter_strict(ptr %ctx, i32 {})", pc + 1).unwrap();
     check_status(
         out,
         &format!("{source}_resume_{pc}"),
@@ -1387,6 +2154,39 @@ fn scalar_reload_after_effect(
     writeln!(out, "{source}_continue_{pc}:\n  %{source}_fallback_{pc} = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %{source}_fallback_{pc}").unwrap();
 }
 
+/// Entry or restore guard of one native register.
+fn guard_parameter(
+    out: &mut String,
+    program: &Program,
+    analysis: &Analysis,
+    register: usize,
+    kind: Kind,
+    prefix: &str,
+) {
+    match analysis
+        .defaults
+        .iter()
+        .find(|default| default.register == register)
+    {
+        Some(default) => guard_default(
+            out,
+            register,
+            kind,
+            prefix,
+            &scalar_literal(&program.constants[default.constant]),
+            analysis.omitted.contains(&Some(register)),
+        ),
+        None => guard_scalar(out, register, kind, prefix),
+    }
+}
+
+/// Emit one function's unlimited-budget native body as `definition` (for
+/// example `internal i32 @uvm_aot_fn_3_fast` or, in fast-only fixed firmware,
+/// `i32 @uvm_aot_fn_3`). Effects store their exact position in the
+/// invocation's `Position` record and charge a native counter instead of
+/// calling `uvm_aot_tick`. Returns whether the body continues in the strict
+/// copy (`_strict`), which the caller must then emit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit(
     out: &mut String,
     program: &Program,
@@ -1395,8 +2195,13 @@ pub(crate) fn emit(
     analysis: &Analysis,
     kernels: &[Option<Kernel>],
     property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
-) {
-    writeln!(out, "\n; native scalar lowering: checked package, bounded checkpoints, strict budget fallback\ndefine internal i32 @uvm_aot_fn_{id}_fast(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending").unwrap();
+    definition: &str,
+) -> bool {
+    let mut body = String::new();
+    let out_final = out;
+    let out = &mut body;
+    let sites = check_sites(function, analysis, kernels);
+    writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
     let has_scalar_calls =
         function.blocks.iter().enumerate().any(|(pc, block)| {
             analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
@@ -1406,6 +2211,18 @@ pub(crate) fn emit(
     }
     if analysis.property_reads.iter().any(|&read| read) {
         out.push_str("  %property_bits = alloca i64\n");
+    }
+    for default in analysis
+        .defaults
+        .iter()
+        .filter(|default| analysis.omitted.contains(&Some(default.register)))
+    {
+        writeln!(
+            out,
+            "  %omitted_{} = alloca i1\n  store i1 false, ptr %omitted_{}",
+            default.register, default.register
+        )
+        .unwrap();
     }
     for (register, kind) in analysis
         .kinds
@@ -1427,8 +2244,18 @@ pub(crate) fn emit(
             writeln!(out, "  %guard_temp_{register} = alloca {ty}").unwrap();
         }
     }
+    // One entry helper observes control at the first (or resumed) PC and
+    // returns this invocation's position record; the frame starts with no
+    // deferred charges.
+    let entry_pc = if analysis.suspends {
+        out.push_str("  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n");
+        "%resume_pc".to_string()
+    } else {
+        "0".to_string()
+    };
+    writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 {entry_pc})\n  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed\nenter_failed:\n  ret i32 2\nenter_ok:\n  %position_pc = getelementptr inbounds i8, ptr %position, i32 4").unwrap();
     if analysis.suspends {
-        out.push_str("  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  %fresh = icmp eq i32 %resume_pc, 0\n  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
+        out.push_str("  %fresh = icmp eq i32 %resume_pc, 0\n  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
     }
     for (register, kind) in analysis
         .kinds
@@ -1437,10 +2264,10 @@ pub(crate) fn emit(
         .take(function.arity)
         .filter(|(_, kind)| kind.native())
     {
-        guard_scalar(out, register, *kind, "guard");
+        guard_parameter(out, program, analysis, register, *kind, "guard");
     }
     if analysis.suspends {
-        out.push_str("  br label %resume_ready\nrestore_entry:\n");
+        out.push_str("  br label %resume_dispatch\nrestore_entry:\n");
         for (register, kind) in analysis
             .kinds
             .iter()
@@ -1448,37 +2275,26 @@ pub(crate) fn emit(
             .filter(|(_, kind)| kind.native())
         {
             writeln!(out, "  %present_{register} = call i32 @uvm_aot_register_initialized(ptr %ctx, i32 {register})\n  %initialized_{register} = icmp eq i32 %present_{register}, 1\n  br i1 %initialized_{register}, label %restore_{register}, label %restored_{register}\nrestore_{register}:").unwrap();
-            guard_scalar(out, register, *kind, "restore");
+            guard_parameter(out, program, analysis, register, *kind, "restore");
             writeln!(out, "  br label %restored_{register}\nrestored_{register}:").unwrap();
         }
-        writeln!(out, "  br label %resume_ready\nresume_ready:\n  %entry_checkpoint = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 %resume_pc, i32 0)").unwrap();
-        check_status(
-            out,
-            "entry_checkpoint",
-            "entry_checkpoint",
-            "resume_dispatch",
-        );
-        out.push_str("resume_dispatch:\n  switch i32 %resume_pc, label %invalid_resume [\n");
+        out.push_str("  br label %resume_dispatch\nresume_dispatch:\n  switch i32 %resume_pc, label %invalid_resume [\n");
         for pc in &analysis.resumes {
             writeln!(out, "    i32 {pc}, label %pc_{pc}").unwrap();
         }
         out.push_str("  ]\ninvalid_resume:\n  ret i32 2\n");
     } else {
-        checkpoint(out, id, 0, "entry");
         out.push_str("  br label %pc_0\n");
     }
-    for &(start, end) in &analysis.groups {
+    for (group, &(start, end)) in analysis.groups.iter().enumerate() {
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
-        if analysis.pure[start] {
-            let count = match function.blocks[start].operation {
-                Operation::Call { target, .. } => {
-                    1 + kernels[target].as_ref().unwrap().instructions
-                }
-                _ => end - start,
-            };
-            writeln!(out, "  %before_{start} = load i32, ptr %pending\n  %needs_check_{start} = icmp ugt i32 %before_{start}, {}\n  br i1 %needs_check_{start}, label %check_{start}, label %body_{start}\ncheck_{start}:", MAX_PENDING - count).unwrap();
+        if let Some(threshold) = sites[group] {
+            writeln!(out, "  %before_{start} = load i32, ptr %pending\n  %needs_check_{start} = icmp ugt i32 %before_{start}, {threshold}\n  br i1 %needs_check_{start}, label %check_{start}, label %body_{start}\ncheck_{start}:").unwrap();
             checkpoint(out, id, start, &format!("group_{start}"));
             writeln!(out, "  br label %body_{start}\nbody_{start}:").unwrap();
+        }
+        if analysis.pure[start] {
+            let count = group_cost(function, analysis, kernels, (start, end));
             for block in &function.blocks[start..end] {
                 if let Operation::Call {
                     target,
@@ -1528,6 +2344,7 @@ pub(crate) fn emit(
                     &analysis.kinds,
                     &program.constants,
                     block.pc,
+                    analysis.omitted[block.pc],
                 );
             }
             writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
@@ -1545,28 +2362,16 @@ pub(crate) fn emit(
             continue;
         }
         let pc = start;
-        if analysis.checkpoint_at[pc] {
-            checkpoint(out, id, pc, &format!("effect_{pc}"));
-        } else {
-            // There is no uncharged pure work and no native dirty value on any
-            // incoming edge. The ordinary effect tick still checks control,
-            // validates the PC and charges this instruction at the same PC.
-            // A raw property bridge can have a dirty scalar without pending
-            // instruction charges; flush it below before this effect's tick.
-        }
+        // In place of a tick: the exact diagnostic PC (read by traps, awaits,
+        // yields and inline caches) and, once dirty scalars are written back,
+        // a deferred charge for this instruction, settled by the next
+        // checkpoint, return or exit. The record's function is already this
+        // one: `uvm_aot_enter` set it, and the runtime gives it back to this
+        // frame whenever a callee, kernel or caught exception completes here.
+        writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
         flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
-        writeln!(
-            out,
-            "  %tick_{pc} = call i32 @uvm_aot_tick(ptr %ctx, i32 {id}, i32 {pc})"
-        )
-        .unwrap();
-        check_status(
-            out,
-            &format!("tick_{pc}"),
-            &format!("tick_{pc}"),
-            &format!("op_{pc}"),
-        );
-        writeln!(out, "op_{pc}:\n  ; silicts-pc {pc}").unwrap();
+        writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
+        writeln!(out, "  ; silicts-pc {pc}").unwrap();
         let block = &function.blocks[pc];
         let next = format!("pc_{}", pc + 1);
         match block.operation {
@@ -1579,39 +2384,39 @@ pub(crate) fn emit(
                     // The helper already wrote the managed frame: reload clean,
                     // never restart a strict function after a completed effect.
                     let reload = format!("primitive_reload_{pc}");
-                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
                     writeln!(out, "{reload}:\n  ; silicts-internal").unwrap();
                     load_scalar(out, a, analysis.kinds[a], &reload, "primitive_reload_trap");
                     writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                 } else if analysis.buffer_reads[pc] {
                     let reload = format!("buffer_reload_{pc}");
-                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
                     scalar_reload_after_effect(out, id, pc, a, analysis.kinds[a], &next, "buffer");
                 } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
-                    throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                    fast_throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
-                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
+                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }
             }
             Operation::Branch { register, when_false } => {
-                writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  ret i32 2").unwrap();
+                writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
             }
-            Operation::Return { register } => writeln!(out, "  %return_{pc} = call i32 @uvm_aot_return(ptr %ctx, i32 {register})\n  ret i32 %return_{pc}").unwrap(),
+            Operation::Return { register } => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {register}, i32 %charged_{pc})\n  ret i32 %return_{pc}").unwrap(),
             Operation::Throw { register } => {
                 writeln!(out, "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})").unwrap();
-                throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
+                fast_throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
                 if analysis.property_reads[pc] {
                     property_scalar_bridge(out, pc, target, destination, arguments, analysis.kinds[destination], &next);
                 } else if property_kernels[target].is_some() {
-                    crate::property::emit_try(out, pc, target, destination, arguments, &next);
+                    crate::property::emit_try(out, pc, target, destination, arguments, &next, true);
                 }
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
-                check_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
+                fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
                 let reload = format!("property_reload_{pc}");
-                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(if analysis.property_reads[pc] { &reload } else { &next }));
+                fast_throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(if analysis.property_reads[pc] { &reload } else { &next }));
                 if analysis.property_reads[pc] {
                     scalar_reload_after_effect(out, id, pc, destination, analysis.kinds[destination], &next, "property");
                 }
@@ -1621,7 +2426,27 @@ pub(crate) fn emit(
     }
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
-    writeln!(out, "pc_{}:\n  ; silicts-internal\n  unreachable\nprimitive_reload_trap:\n  ret i32 2\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback\n}}", function.blocks.len()).unwrap();
+    writeln!(
+        out,
+        "pc_{}:\n  ; silicts-internal\n  unreachable",
+        function.blocks.len()
+    )
+    .unwrap();
+    if out.contains("label %primitive_reload_trap") {
+        out.push_str("primitive_reload_trap:\n  store i32 2, ptr %exit_status\n  br label %exit\n");
+    }
+    // Specialization guards run before the first instruction, so a failed
+    // guard has no deferred charges and restarts in the strict copy.
+    if out.contains("label %guard_fallback") {
+        writeln!(out, "guard_fallback:\n  %fallback = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %fallback").unwrap();
+    }
+    if out.contains("label %exit") {
+        out.push_str("exit:\n  ; silicts-internal\n  %exit_code = load i32, ptr %exit_status\n  %exit_pending = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %exit_pending)\n  ret i32 %exit_code\n");
+    }
+    out.push_str("}\n");
+    let strict = out.contains(&format!("@uvm_aot_fn_{id}_strict(ptr %ctx)"));
+    out_final.push_str(&body);
+    strict
 }
 
 #[cfg(test)]
@@ -2073,6 +2898,7 @@ mod tests {
             &program,
             "x86_64-pc-windows-msvc",
             false,
+            crate::Dispatch::Dual,
             crate::MAX_LLVM_BYTES,
         )
         .unwrap();
@@ -2153,8 +2979,38 @@ mod tests {
         assert!(dirty[5].is_empty());
     }
 
+    /// Longest deferred charge reachable on any path from `pc` with `pending`
+    /// already charged, honoring each site's flush threshold.
+    fn worst_pending(function: &Function, analysis: &Analysis, sites: &[Option<usize>]) -> usize {
+        let mut worst = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![(0usize, 0usize)];
+        while let Some((group, pending)) = work.pop() {
+            if !seen.insert((group, pending)) {
+                continue;
+            }
+            let mut pending = pending;
+            if let Some(threshold) = sites[group] {
+                if pending > threshold {
+                    pending = 0;
+                }
+            }
+            pending += group_cost(function, analysis, &[], analysis.groups[group]);
+            worst = worst.max(pending);
+            for pc in group_successors(function, analysis, analysis.groups[group].1) {
+                let next = analysis
+                    .groups
+                    .iter()
+                    .position(|&(start, _)| start == pc)
+                    .unwrap();
+                work.push((next, pending));
+            }
+        }
+        worst
+    }
+
     #[test]
-    fn pending_effects_only_require_checks_after_pure_predecessors() {
+    fn check_sites_cover_every_loop_and_bound_deferred_charges() {
         let mut function = function(
             vec![
                 effect(0),
@@ -2176,17 +3032,49 @@ mod tests {
             block: 7,
             register: 1,
         });
-        let pure = [false, false, true, true, false, true, false, false, false];
+        let analysis = Analysis {
+            groups: vec![
+                (0, 1),
+                (1, 2),
+                (2, 4),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 8),
+                (8, 9),
+            ],
+            pure: vec![false, false, true, true, false, true, false, false, false],
+            ..Analysis::plain(&function)
+        };
+        let sites = check_sites(&function, &analysis, &[]);
+        // Only the loop head needs a check: the jump at 5 goes backward. The
+        // forward catch edge from 4 and straight-line effects never do.
         assert_eq!(
-            pending_boundaries(&function, &pure),
-            [false, true, false, true, true, false, true, false, false]
+            sites.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [false, true, false, false, false, false, false, false]
         );
-        // A pure branch can require a checkpoint without any dirty scalar.
-        assert!(dirty_boundaries(&function, &pure)[1].is_empty());
+        // The loop flushes once a full window minus its longest forward run
+        // (head..catch..return: 1 + 2 + 1 + 1 + 1 = 6) has accumulated.
+        assert_eq!(sites[1], Some(MAX_PENDING - 6));
+        assert!(worst_pending(&function, &analysis, &sites) <= MAX_PENDING);
     }
 
     #[test]
-    fn adjacent_effects_keep_ticks_without_duplicate_zero_checkpoints() {
+    fn check_sites_split_long_straight_runs() {
+        let operations: Vec<_> = (0..700)
+            .map(|_| effect(0))
+            .chain([Operation::Return { register: 0 }])
+            .collect();
+        let function = function(operations, 1);
+        let analysis = Analysis::plain(&function);
+        let sites = check_sites(&function, &analysis, &[]);
+        let count = sites.iter().filter(|site| site.is_some()).count();
+        assert!((2..=6).contains(&count), "{count} sites");
+        assert!(worst_pending(&function, &analysis, &sites) <= MAX_PENDING);
+    }
+
+    #[test]
+    fn fast_effects_store_positions_instead_of_ticking() {
         let program = leaf_program(
             vec![
                 constant(0),
@@ -2201,12 +3089,53 @@ mod tests {
             .split("define internal i32 @uvm_aot_fn_0_fast")
             .nth(1)
             .unwrap();
-        assert!(fast.contains("%checkpoint_effect_1 = call"));
-        assert!(!fast.contains("%checkpoint_effect_2 = call"));
-        assert!(!fast.contains("%checkpoint_effect_3 = call"));
+        assert!(!fast.contains("call i32 @uvm_aot_tick("));
+        assert!(fast.contains("%position = call ptr @uvm_aot_enter(ptr %ctx, i32 0, i32 0)"));
         for pc in 1..=3 {
-            assert!(fast.contains(&format!("%tick_{pc} = call")));
+            assert!(fast.contains(&format!("  store i32 {pc}, ptr %position_pc\n")));
         }
+        // The record's function is this one from entry on (the runtime gives
+        // it back after nested frames), so effects store only the PC.
+        assert!(!fast.contains(", ptr %position\n"));
+        // Straight-line code needs no checkpoint; the return charges the frame
+        // and every failed helper settles deferred charges in `%exit`.
+        assert!(!fast.contains("@uvm_aot_checkpoint("));
+        assert!(fast.contains("call i32 @uvm_aot_return_counted(ptr %ctx, i32 0, i32 %charged_3)"));
+        assert!(fast.contains("exit:\n"));
+        assert!(fast.contains("call void @uvm_aot_account(ptr %ctx, i32 %exit_pending)"));
+        assert!(!fast.contains("\n  ret i32 %value_"));
+        // The strict copy keeps exact per-instruction ticks for budgets.
+        let strict = ir
+            .split("define internal i32 @uvm_aot_fn_0_strict")
+            .nth(1)
+            .unwrap()
+            .split("define ")
+            .next()
+            .unwrap();
+        for pc in 0..=3 {
+            assert!(strict.contains(&format!("%tick_{pc} = call i32 @uvm_aot_tick")));
+        }
+    }
+
+    #[test]
+    fn fixed_firmware_calls_fast_bodies_directly() {
+        let program = leaf_program(
+            vec![constant(0), effect(0), Operation::Jump { target: 1 }],
+            0,
+        );
+        let dual = crate::emit_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(dual.contains("@uvm_aot_fast_enabled(ptr %ctx)"));
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(!fixed.contains("uvm_aot_fast_enabled"));
+        assert!(!fixed.contains("call i32 @uvm_aot_tick("));
+        assert!(!fixed.contains("_strict(ptr %ctx)"));
+        assert!(!fixed.contains("_fast(ptr %ctx)"));
+        let body = fixed
+            .split("define i32 @uvm_aot_fn_0(ptr %ctx) strictfp")
+            .nth(1)
+            .unwrap();
+        // The infinite loop still observes cancellation at its checkpoint.
+        assert!(body.contains("@uvm_aot_checkpoint(ptr %ctx, i32 0, i32 1,"));
     }
 
     #[test]
@@ -2235,5 +3164,573 @@ mod tests {
             large.len()
         );
         assert_eq!(large.matches("call i32 @uvm_aot_set_number").count(), 128);
+    }
+
+    fn op(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+        Operation::Value { opcode, a, b, c }
+    }
+
+    /// Constants: 0 = 1.0, 1 = undefined, 2 = null, 3 = "x", 4 = 2.0, 5 = true.
+    fn guard_program(operations: Vec<Operation>, registers: usize, arity: usize) -> Program {
+        let mut function = function(operations, registers);
+        function.arity = arity;
+        Program {
+            fingerprint: 0,
+            abi_version: uvm_runtime::aot::ABI_VERSION,
+            constants: vec![
+                Constant::Number(1.0),
+                Constant::Undefined,
+                Constant::Null,
+                Constant::String("x".into()),
+                Constant::Number(2.0),
+                Constant::Bool(true),
+            ],
+            functions: vec![function],
+        }
+    }
+
+    fn parameter_kinds(program: &Program) -> Vec<Kind> {
+        let function = &program.functions[0];
+        infer(program, function, Proof::Function, &[], &[])[..function.arity].to_vec()
+    }
+
+    fn fast_body(program: &Program) -> String {
+        let ir = crate::emit_llvm(program, "x86_64-pc-windows-msvc").unwrap();
+        ir.split("define internal i32 @uvm_aot_fn_0_fast")
+            .nth(1)
+            .expect("scalar fast body")
+            .split("\n}\n")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn non_number_operands_impose_no_number_guard() {
+        // 'x' + a, b === null, c === undefined and d < null: strings, null and
+        // undefined never make the other operand a Number candidate.
+        let program = guard_program(
+            vec![
+                op(0, 4, 3, 0),
+                op(4, 5, 4, 0),
+                op(0, 6, 2, 0),
+                op(9, 7, 1, 6),
+                op(0, 8, 1, 0),
+                op(9, 9, 8, 2),
+                op(10, 10, 3, 6),
+                op(18, 5, 0, 0),
+                op(18, 7, 0, 0),
+                op(18, 9, 0, 0),
+                op(18, 10, 0, 0),
+                op(0, 11, 0, 0),
+                op(5, 12, 11, 11),
+                Operation::Return { register: 12 },
+            ],
+            13,
+            4,
+        );
+        assert_eq!(parameter_kinds(&program), [Kind::Dynamic; 4]);
+        let body = fast_body(&program);
+        assert!(!body.contains("%guard_"), "{body}");
+        assert!(!body.contains("label %guard_fallback"), "{body}");
+    }
+
+    #[test]
+    fn string_operand_propagates_through_moves_and_concatenation() {
+        // t = 'x'; u = t; v = u + a; w = v + b: every ADD has a never-number
+        // operand, so neither parameter is speculated to be a Number.
+        let program = guard_program(
+            vec![
+                op(0, 2, 3, 0),
+                op(3, 3, 2, 0),
+                op(4, 4, 3, 0),
+                op(4, 5, 4, 1),
+                op(18, 5, 0, 0),
+                Operation::Return { register: 5 },
+            ],
+            6,
+            2,
+        );
+        assert_eq!(parameter_kinds(&program), [Kind::Dynamic; 2]);
+    }
+
+    #[test]
+    fn addition_and_equality_speculate_only_from_a_numeric_operand() {
+        // a + b and a === b alone require nothing; c + 1, d === 1 and e < f
+        // (number comparisons) and g - h (arithmetic) still guard as Number.
+        let program = guard_program(
+            vec![
+                op(4, 8, 0, 1),
+                op(9, 9, 0, 1),
+                op(0, 10, 0, 0),
+                op(4, 11, 2, 10),
+                op(9, 12, 3, 10),
+                op(10, 13, 4, 5),
+                op(5, 14, 6, 7),
+                op(18, 8, 0, 0),
+                op(18, 9, 0, 0),
+                op(18, 11, 0, 0),
+                op(18, 12, 0, 0),
+                op(18, 13, 0, 0),
+                Operation::Return { register: 14 },
+            ],
+            15,
+            8,
+        );
+        let mut expected = vec![Kind::Dynamic, Kind::Dynamic];
+        expected.extend([Kind::Number; 6]);
+        assert_eq!(parameter_kinds(&program), expected);
+    }
+
+    #[test]
+    fn accumulated_addition_requires_a_number_operand_through_the_loop() {
+        // sum = 0; i = 0; while (i < n) { sum = sum + x; i = i + 1 }: the
+        // accumulator is speculated to be a Number, so x is guarded too.
+        let program = guard_program(
+            vec![
+                op(0, 2, 0, 0),
+                op(0, 3, 0, 0),
+                op(10, 4, 3, 0),
+                Operation::Branch {
+                    register: 4,
+                    when_false: 8,
+                },
+                op(4, 2, 2, 1),
+                op(0, 5, 0, 0),
+                op(4, 3, 3, 5),
+                Operation::Jump { target: 2 },
+                Operation::Return { register: 2 },
+            ],
+            6,
+            2,
+        );
+        assert_eq!(parameter_kinds(&program), [Kind::Number; 2]);
+    }
+
+    #[test]
+    fn reused_register_keeps_each_values_requirement() {
+        // Class setup recycles temporaries: r2 first holds the loop increment
+        // 1.0, then the receiver. The increment's Number requirement must not
+        // reach the receiver parameter r0 (it used to guard on every call).
+        let operations = vec![
+            op(0, 2, 0, 0),
+            op(0, 3, 0, 0),
+            op(4, 3, 3, 2),
+            op(3, 2, 0, 0),
+            op(18, 2, 0, 0),
+            op(18, 3, 0, 0),
+            Operation::Return { register: 3 },
+        ];
+        let program = guard_program(operations, 4, 1);
+        let function = &program.functions[0];
+        let values = Values::new(function);
+        assert_ne!(values.written(0, 0), values.written(3, 0));
+        assert_eq!(values.read(2, 2), Some(values.written(0, 0)));
+        assert_eq!(values.read(4, 2), Some(values.written(3, 0)));
+        assert_eq!(values.read(3, 0), values.entry(0));
+        assert_eq!(parameter_kinds(&program), [Kind::Dynamic]);
+        let body = fast_body(&program);
+        assert!(!body.contains("label %guard_fallback"), "{body}");
+    }
+
+    /// The compiler's default-parameter prologue for `p = 2`, then p * 1.
+    fn default_prologue(literal: usize, tail: Vec<Operation>) -> Vec<Operation> {
+        let mut operations = vec![
+            op(3, 1, 0, 0),
+            op(0, 2, 1, 0),
+            op(9, 3, 0, 2),
+            Operation::Branch {
+                register: 3,
+                when_false: 6,
+            },
+            op(0, 4, literal, 0),
+            op(3, 1, 4, 0),
+        ];
+        operations.extend(tail);
+        operations
+    }
+
+    fn scaled() -> Vec<Operation> {
+        vec![
+            op(0, 5, 0, 0),
+            op(6, 6, 1, 5),
+            Operation::Return { register: 6 },
+        ]
+    }
+
+    #[test]
+    fn default_parameter_guard_accepts_undefined_and_applies_the_literal_natively() {
+        let program = guard_program(default_prologue(4, scaled()), 7, 1);
+        let function = &program.functions[0];
+        let analysis = Analysis::with_kernels(&program, function, &[]).unwrap();
+        assert_eq!(
+            analysis.defaults,
+            [DefaultParameter {
+                register: 0,
+                pc: 0,
+                constant: 4
+            }]
+        );
+        assert_eq!(analysis.kinds[0], Kind::Number);
+        assert_eq!(analysis.kinds[3], Kind::Bool);
+        assert_eq!(analysis.omitted[2], Some(0));
+        // The prologue, including `p === undefined`, runs natively; only the
+        // managed `undefined` literal is stored in the frame.
+        assert_eq!(analysis.pure[..6], [true, false, true, true, true, true]);
+        let body = fast_body(&program);
+        // A Number continues; undefined takes the literal (2.0); anything else
+        // (a string, a primitive, null, an absent argument) restarts strictly.
+        assert!(body.contains("br i1 %guard_0_ok, label %guard_0_loaded, label %guard_0_absent"));
+        assert!(body.contains("@uvm_aot_is_undefined(ptr %ctx, i32 0)"));
+        assert!(
+            body.contains("br i1 %guard_0_omitted, label %guard_0_default, label %guard_fallback")
+        );
+        assert!(body.contains("store double 0x4000000000000000, ptr %r0"));
+        assert!(body.contains("load i1, ptr %omitted_0"));
+        // The managed argument is never replaced: no store to register 0.
+        assert!(!body.contains("@uvm_aot_set_number(ptr %ctx, i32 0,"));
+        // Scalar kernels (native arguments) never recognize the prologue.
+        assert_eq!(
+            infer(&program, function, Proof::Kernel, &[], &[])[3],
+            Kind::Dynamic
+        );
+    }
+
+    #[test]
+    fn default_parameter_prologue_requires_an_unwritten_parameter_with_matching_literal() {
+        // The parameter is read again after the prologue.
+        let mut reread = scaled();
+        reread.insert(2, op(18, 0, 0, 0));
+        // The parameter register is reassigned after the prologue.
+        let mut written = scaled();
+        written.insert(2, op(3, 0, 5, 0));
+        // A Boolean literal (constant 5) for a Number parameter.
+        let mut cases = vec![
+            default_prologue(4, reread),
+            default_prologue(4, written),
+            default_prologue(5, scaled()),
+        ];
+        // A string literal initializer (constant 3).
+        cases.push(default_prologue(3, scaled()));
+        for operations in cases {
+            let program = guard_program(operations, 7, 1);
+            let function = &program.functions[0];
+            let analysis = Analysis::with_kernels(&program, function, &[]);
+            if let Some(analysis) = &analysis {
+                assert!(analysis.defaults.is_empty());
+                assert!(analysis.omitted.iter().all(Option::is_none));
+            }
+            let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+            assert!(!ir.contains("call i32 @uvm_aot_is_undefined"));
+        }
+    }
+
+    #[test]
+    fn default_parameter_flag_is_omitted_when_the_comparison_stays_managed() {
+        // The comparison's register is reused for a dynamic value, so the EQ
+        // stays a managed operation reading the unchanged frame argument; the
+        // guard still accepts undefined but records no flag.
+        let mut tail = scaled();
+        tail.insert(2, op(0, 3, 3, 0));
+        tail.insert(3, op(18, 3, 0, 0));
+        let program = guard_program(default_prologue(4, tail), 7, 1);
+        let analysis = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_eq!(analysis.defaults.len(), 1);
+        assert_eq!(analysis.omitted[2], None);
+        let body = fast_body(&program);
+        assert!(body.contains("@uvm_aot_is_undefined(ptr %ctx, i32 0)"));
+        assert!(!body.contains("%omitted_0"));
+    }
+
+    #[test]
+    fn number_guards_still_fall_back_for_real_non_numbers() {
+        // a - 1 requires a Number: a string or undefined argument must restart
+        // in strict code, which reproduces the interpreter's trap or result.
+        let program = guard_program(
+            vec![
+                op(0, 1, 0, 0),
+                op(5, 2, 0, 1),
+                Operation::Return { register: 2 },
+            ],
+            3,
+            1,
+        );
+        assert_eq!(parameter_kinds(&program), [Kind::Number]);
+        let body = fast_body(&program);
+        assert!(body.contains("br i1 %guard_0_ok, label %guard_0_loaded, label %guard_fallback"));
+        assert!(!body.contains("uvm_aot_is_undefined"));
+    }
+
+    #[test]
+    fn values_join_definitions_that_reach_one_live_read() {
+        // if (c) x = 1 else x = 2; read x: one value. A catch register defined
+        // on the exceptional edge is its own value.
+        let mut function = function(
+            vec![
+                Operation::Branch {
+                    register: 0,
+                    when_false: 3,
+                },
+                op(0, 1, 0, 0),
+                Operation::Jump { target: 4 },
+                op(0, 1, 4, 0),
+                op(18, 1, 0, 0),
+                Operation::Call {
+                    target: 0,
+                    destination: 2,
+                    arguments: 0,
+                },
+                Operation::Return { register: 2 },
+                Operation::Return { register: 3 },
+            ],
+            4,
+        );
+        function.arity = 1;
+        function.blocks[5].catch = Some(CatchTarget {
+            block: 7,
+            register: 3,
+        });
+        let values = Values::new(&function);
+        assert_eq!(values.written(1, 0), values.written(3, 0));
+        assert_eq!(values.read(4, 1), Some(values.written(1, 0)));
+        assert_eq!(values.read(0, 0), values.entry(0));
+        let caught = values.read(7, 3).unwrap();
+        assert_ne!(Some(caught), values.entry(3));
+        assert_ne!(caught, values.written(5, 0));
+        assert!(values
+            .definitions(&function)
+            .iter()
+            .any(|&(definition, value)| definition == Definition::Catch(0) && value == caught));
+    }
+
+    #[test]
+    fn values_ignore_handlers_beyond_a_truncated_kernel_prefix() {
+        // prove_kernel analyzes the prefix up to the first RETURN; a handler
+        // block past it must not be indexed.
+        let mut function = function(
+            vec![
+                Operation::Call {
+                    target: 0,
+                    destination: 1,
+                    arguments: 0,
+                },
+                Operation::Return { register: 1 },
+            ],
+            3,
+        );
+        function.blocks[0].catch = Some(CatchTarget {
+            block: 9,
+            register: 2,
+        });
+        let values = Values::new(&function);
+        assert_eq!(values.read(1, 1), Some(values.written(0, 0)));
+        assert!(values
+            .definitions(&function)
+            .iter()
+            .all(|(definition, _)| !matches!(definition, Definition::Catch(_))));
+    }
+
+    fn call(target: usize, destination: usize, first: usize, count: usize) -> Operation {
+        Operation::Call {
+            target,
+            destination,
+            arguments: first | count << 16,
+        }
+    }
+
+    /// Functions 0..=2 are add(a, b) = a + b, sum3(a, b, c) = a + b + c and
+    /// same(a, b) = a === b; `callers` (operations, registers, arity) follow.
+    fn kernel_program(callers: Vec<(Vec<Operation>, usize, usize)>) -> Program {
+        let helpers = vec![
+            (
+                vec![op(4, 2, 0, 1), Operation::Return { register: 2 }],
+                3,
+                2,
+            ),
+            (
+                vec![
+                    op(4, 3, 0, 1),
+                    op(4, 4, 3, 2),
+                    Operation::Return { register: 4 },
+                ],
+                5,
+                3,
+            ),
+            (
+                vec![op(9, 2, 0, 1), Operation::Return { register: 2 }],
+                3,
+                2,
+            ),
+        ];
+        let mut program = guard_program(Vec::new(), 0, 0);
+        program.functions = helpers
+            .into_iter()
+            .chain(callers)
+            .map(|(operations, registers, arity)| {
+                let mut function = function(operations, registers);
+                function.arity = arity;
+                function
+            })
+            .collect();
+        program
+    }
+
+    #[test]
+    fn addition_and_equality_helpers_stay_scalar_kernels_inlined_by_numeric_callers() {
+        // s = 1; i = 1; while (i < 2) { s = add(s, i); s = sum3(s, i, 1); i += 1 }
+        let program = kernel_program(vec![(
+            vec![
+                op(0, 0, 0, 0),
+                op(0, 1, 0, 0),
+                op(0, 6, 4, 0),
+                op(10, 2, 1, 6),
+                Operation::Branch {
+                    register: 2,
+                    when_false: 14,
+                },
+                op(3, 3, 0, 0),
+                op(3, 4, 1, 0),
+                call(0, 0, 3, 2),
+                op(3, 3, 0, 0),
+                op(3, 4, 1, 0),
+                op(0, 5, 0, 0),
+                call(1, 0, 3, 3),
+                op(4, 1, 1, 5),
+                Operation::Jump { target: 3 },
+                Operation::Return { register: 0 },
+            ],
+            7,
+            0,
+        )]);
+        let proof = kernels(&program);
+        for (id, parameters) in [(0, 2), (1, 3), (2, 2)] {
+            let kernel = proof[id]
+                .as_ref()
+                .expect("ADD/EQ helper is a scalar kernel");
+            assert_eq!(kernel.parameters, vec![Kind::Number; parameters]);
+            // Only the kernel rule makes these Numbers; callers need evidence.
+            assert_eq!(kernel.required, vec![false; parameters]);
+        }
+        assert_eq!(proof[2].as_ref().unwrap().result, Kind::Bool);
+        let analysis = Analysis::with_kernels(&program, &program.functions[3], &proof).unwrap();
+        assert!(analysis.pure[7] && analysis.pure[11]);
+        let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        let body = ir
+            .split("define internal i32 @uvm_aot_fn_3_fast")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(
+            body.contains("= call double @uvm_aot_scalar_kernel_0("),
+            "{body}"
+        );
+        assert!(
+            body.contains("= call double @uvm_aot_scalar_kernel_1("),
+            "{body}"
+        );
+        assert!(!body.contains("@uvm_aot_prepare_call("), "{body}");
+        for id in 0..3 {
+            assert!(ir.contains(&format!("define i32 @uvm_aot_scalar_adapter_{id}(")));
+        }
+    }
+
+    #[test]
+    fn kernel_calls_guard_arguments_only_with_numeric_evidence() {
+        let program = kernel_program(vec![
+            // equal(p) = same(p, 1): the literal is evidence, so p is guarded.
+            (
+                vec![
+                    op(3, 1, 0, 0),
+                    op(0, 2, 0, 0),
+                    call(2, 3, 1, 2),
+                    Operation::Return { register: 3 },
+                ],
+                4,
+                1,
+            ),
+            // greet(name) = add('x', name): a string argument, no guard.
+            (
+                vec![
+                    op(0, 1, 3, 0),
+                    op(3, 2, 1, 0),
+                    op(3, 3, 0, 0),
+                    call(0, 4, 2, 2),
+                    Operation::Return { register: 4 },
+                ],
+                5,
+                1,
+            ),
+            // pass(x, y) = add(x, y): unknown arguments, a managed call.
+            (
+                vec![
+                    op(3, 2, 0, 0),
+                    op(3, 3, 1, 0),
+                    call(0, 4, 2, 2),
+                    Operation::Return { register: 4 },
+                ],
+                5,
+                2,
+            ),
+            // doubled(x, y) = add(x, y) * 2: the Number result is evidence.
+            (
+                vec![
+                    op(3, 2, 0, 0),
+                    op(3, 3, 1, 0),
+                    call(0, 4, 2, 2),
+                    op(0, 5, 4, 0),
+                    op(6, 6, 4, 5),
+                    Operation::Return { register: 6 },
+                ],
+                7,
+                2,
+            ),
+            // chain(x, y, z) = add(x, y) + z: a managed call's result is not
+            // speculated, so it cannot require the arguments it came from.
+            (
+                vec![
+                    op(3, 3, 0, 0),
+                    op(3, 4, 1, 0),
+                    call(0, 5, 3, 2),
+                    op(4, 6, 5, 2),
+                    Operation::Return { register: 6 },
+                ],
+                7,
+                3,
+            ),
+        ]);
+        let proof = kernels(&program);
+        let parameters = |id: usize| {
+            let function = &program.functions[id];
+            infer(&program, function, Proof::Function, &proof, &[])[..function.arity].to_vec()
+        };
+        assert_eq!(parameters(3), [Kind::Number]);
+        assert_eq!(parameters(4), [Kind::Dynamic]);
+        assert_eq!(parameters(5), [Kind::Dynamic; 2]);
+        assert_eq!(parameters(6), [Kind::Number; 2]);
+        assert_eq!(parameters(7), [Kind::Dynamic; 3]);
+        // A kernel proof still requires every ADD/EQ operand: pass is a kernel
+        // whose arguments its native callers check exactly.
+        assert!(proof[3].is_some() && proof[5].is_some() && proof[6].is_some());
+        assert!(proof[4].is_none());
+        let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        let fast = |id: usize| {
+            ir.split(&format!("define internal i32 @uvm_aot_fn_{id}_fast"))
+                .nth(1)
+                .map(|body| body.split("\n}\n").next().unwrap().to_string())
+        };
+        let equal = fast(3).unwrap();
+        assert!(equal.contains("label %guard_fallback"), "{equal}");
+        assert!(
+            equal.contains("= call i1 @uvm_aot_scalar_kernel_2("),
+            "{equal}"
+        );
+        if let Some(greet) = fast(4) {
+            assert!(!greet.contains("label %guard_fallback"), "{greet}");
+        }
+        if let Some(pass) = fast(5) {
+            assert!(!pass.contains("label %guard_fallback"), "{pass}");
+        }
     }
 }

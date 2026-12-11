@@ -2,7 +2,9 @@
 
 declare namespace JSX {
 	interface Element { readonly __uvmElement: unique symbol }
-	interface ElementChildrenAttribute { children: unknown }
+	/** Only display elements and renderable scalar text belong in a UI child tree. */
+	type Child = Element | string | number | NativeNumeric | bigint | symbol | boolean | null | undefined | readonly Child[];
+	interface ElementChildrenAttribute { children: Child }
 }
 
 declare module '@uvm/ui' {
@@ -11,21 +13,21 @@ declare module '@uvm/ui' {
 		/** @deprecated Attach touch with createDisplay({ ..., touch }) instead. Do not specify both. */
 		touch?: import('@uvm/touch').Touch;
 	}): void;
+	export type Child = JSX.Child;
 	export interface State<T> { value: T }
 	export function state(value: number): State<number>;
 	export function state(value: string): State<string>;
 	export function state(value: boolean): State<boolean>;
 	export function state(value: null): State<null>;
 	/** Use an explicit native type, for example state<u32>(0), to retain its width. */
-	export function state<T extends number>(value: T): State<T>;
+	export function state<T extends number | NativeNumeric>(value: T): State<T>;
 	/** Scalar literal values accepted by fixed state groups. */
 	export type StateScalar = string | number | boolean | null;
-	/** `any` comes from `new Array(n).fill(x)`; the compiler still enforces the initial literal's type. */
-	type StateValueOf<T> = 0 extends 1 & T ? any : T extends string ? string : T extends number ? number : T extends boolean ? boolean : null;
+	type StateValueOf<T> = T extends string ? string : T extends number ? number : T extends boolean ? boolean : T extends null ? null : never;
 	/**
 	 * Fixed-size array of independent scalar states, declared at startup or in a component. The
 	 * length is the literal array length (1..64), or a constant `new Array(length).fill(initial)`.
-	 * Each element is one ordinary state. TypeScript types `new Array(length)` as any[], so prefer
+	 * Each element is one ordinary state. Prefer
 	 * stateTuple(length, initial) or `new Array<string>(length).fill('')` for exact element types.
 	 */
 	export function stateTuple<const T extends readonly StateScalar[]>(values: T): { -readonly [K in keyof T]: State<StateValueOf<T[K]>> };
@@ -84,9 +86,9 @@ declare module '@uvm/ui' {
 		textAlign?: 'left' | 'center' | 'right';
 	}
 	/** Non-root Views may retain their subtree while excluding it from layout/input. */
-	export function View(props: { style?: Style; visible?: boolean; children?: unknown }): JSX.Element;
-	export function Text(props: { style?: Style; children?: unknown }): JSX.Element;
-	export function Button(props: { style?: Style; enabled?: boolean; onClick?: () => void; children?: unknown }): JSX.Element;
+	export function View(props: { style?: Style; visible?: boolean; children?: Child }): JSX.Element;
+	export function Text(props: { style?: Style; children?: Child }): JSX.Element;
+	export function Button(props: { style?: Style; enabled?: boolean; onClick?: () => void; children?: Child }): JSX.Element;
 	export interface ImageSource { readonly __uvmImageSource: unique symbol }
 	export interface ImageStyle {
 		/** Integer logical pixels, 1..1024. Omit one axis to preserve source aspect ratio. */

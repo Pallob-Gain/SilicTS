@@ -630,6 +630,8 @@ struct Program {
     imports: Vec<native::Import>,
     constants: Vec<Data>,
     compiled: Option<aot::CompiledProgram>,
+    // Workers inherit the owner's budget. Mount rejects a nonzero budget for
+    // fast-only native code, so a fast-only worker never sees one either.
     budget: u64,
 }
 #[derive(Default)]
@@ -707,7 +709,11 @@ impl Wait {
     }
     /// Whether a poll would settle this wait now.
     fn ready(&self) -> bool {
-        let resource = self.handle.resource.lock().unwrap_or_else(|e| e.into_inner());
+        let resource = self
+            .handle
+            .resource
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match self.kind {
             WaitKind::Notify | WaitKind::Signal => resource.pending,
             WaitKind::Receive => resource.closed || !resource.queue.is_empty(),
@@ -752,7 +758,10 @@ impl State {
     /// before it can be reaped.
     pub fn owner_retry(&self) -> bool {
         self.joins.iter().any(|(worker, _)| worker.done())
-            || self.children.iter().any(|worker| worker.done() && !worker.finished())
+            || self
+                .children
+                .iter()
+                .any(|worker| worker.done() && !worker.finished())
     }
     /// True while a registered wait can settle now, or worker output or a
     /// fatal worker failure waits for the owner. A wait queued behind an
@@ -1359,7 +1368,16 @@ impl Runtime {
                 imports: self.package.native_imports.clone(),
                 constants,
                 compiled: self.compiled.clone(),
-                budget: self.budget,
+                budget: {
+                    debug_assert!(
+                        self.budget == 0
+                            || !self
+                                .compiled
+                                .as_ref()
+                                .is_some_and(aot::CompiledProgram::is_fast_only)
+                    );
+                    self.budget
+                },
             })),
             control: self.control.clone(),
             current: None,
@@ -2214,7 +2232,11 @@ mod tests {
         };
         source
             .values
-            .put(reference, values::Property::data("title".into(), Value::String("Changed".into())), 0)
+            .put(
+                reference,
+                values::Property::data("title".into(), Value::String("Changed".into())),
+                0,
+            )
             .unwrap();
         // Every receiver shares the same block; receiving copies nothing.
         let restored = std::thread::spawn(move || {
@@ -2271,10 +2293,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("accessor"));
-        let derived = source
-            .values
-            .new_object(Some(object.clone()), 0)
-            .unwrap();
+        let derived = source.values.new_object(Some(object.clone()), 0).unwrap();
         assert!(Data::from_value(&derived)
             .unwrap_err()
             .to_string()

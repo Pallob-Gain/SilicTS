@@ -55,14 +55,20 @@ function decode(buffer) {
 		}
 		application = { target, chip, revision, buses, gpios, display };
 	}
-	// These compiler fixtures use empty extension tables. Still consume every
+	// These fixtures use empty peripheral tables and bounded callable tables. Consume every
 	// documented section so a new GUI package cannot hide unexpected trailing data.
 	if (version >= 3) assert.equal(u16(), 0, 'UART count');
 	if (version >= 4) assert.equal(u16(), 0, 'Handler count');
 	if (version >= 5) { assert.equal(u16(), 0, 'Asset count'); assert.equal(u16(), 0, 'Image count'); }
 	if (version >= 6) { assert.equal(u16(), 0, 'Property binding count'); assert.equal(u16(), 0, 'Progress count'); }
 	if (version >= 7) assert.equal(u16(), 0, 'Serial data callback count');
-	if (version >= 9) { assert.equal(u16(), 0, 'Callable count'); assert.equal(u16(), 0, 'Native import count'); }
+	if (version >= 9) {
+		for (let count = u16(); count > 0; count--) {
+			assert.ok(u16() < functions.length, 'Callable function is present');
+			assert.ok(u8() <= 32, 'Callable arity is bounded');
+		}
+		assert.equal(u16(), 0, 'Native import count');
+	}
 	if (version >= 10) { assert.equal(u16(), functions.length); offset += functions.length * 2; }
 	if (version >= 12) { assert.equal(u16(), 0, 'Peripheral count'); assert.equal(u16(), 0, 'GPIO callback count'); }
 	if (version >= 13) { assert.equal(u16(), functions.length); offset += functions.length * 2; }
@@ -264,7 +270,7 @@ test('I2C display configuration and imported static dimensions are resolved with
 
 test('unused imported module effects are emitted and entry cycles are rejected at their source', () => {
 	const source = `import {log} from '@uvm/core'; import {unused} from './side-effects'; log('start');`;
-	for(const text of [`import {log} from '@uvm/core'; export const unused=1; log('must not disappear');`,`import {log} from '@uvm/core'; export const unused=log('must not disappear');`]) {
+	for(const text of [`import {log} from '@uvm/core'; export const unused=1; log('must not disappear');`,`import {log} from '@uvm/core'; function initialize(){log('must not disappear');return 1;} export const unused=initialize();`]) {
 		const output=decode(compileSource(source,{fileName:'main.ts',files:{'side-effects.ts':text}}));
 		assert.equal(output.functions.flatMap(fn=>fn.instructions).filter(instruction=>instruction[0]===18).length,2);
 	}
@@ -319,17 +325,17 @@ test('console rejects unsupported methods and native call syntax', () => {
 });
 
 test('a shadowed console is never recognized as the SDK intrinsic', () => {
-	assert.throws(() => compileSource(`{ let console:any=0; console.log('not the SDK'); }`, { fileName: 'main.ts' }), /Only global console\.log/);
+	const output = decode(compileSource(`{ const console = { log(value: string) { return value; } }; console.log('not the SDK'); }`, { fileName: 'main.ts' }));
+	assert.equal(output.functions.flatMap(fn => fn.instructions).filter(instruction => instruction[0] === 18).length, 0);
 });
 
 test('console logging remains forbidden in reactive bindings', () => {
 	const source = `import {createDisplay} from '@uvm/display'; import {render} from '@uvm/ui'; import {App} from './App';
 		const display=createDisplay({driver:'virtual',width:320,height:240}); render(App,{display});`;
 	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'App.tsx': `import {View,Text} from '@uvm/ui';
-		export function App(){return <View><Text>{console.log('bad binding')}</Text></View>;}` } }), /Reactive bindings cannot call console\.log/);
+		function value(){console.log('bad binding');return 'text';} export function App(){return <View><Text>{value()}</Text></View>;}` } }), /Reactive bindings cannot call helpers.*logging/);
 });
 
-test('void-returning calls are valid undefined-valued expression operands',()=>{
-    const binary=compileSource("console.log(console.log('inner'));",{fileName:'main.ts'});
-    assert.ok(binary.length>16);
+test('void-returning calls cannot be consumed as expression values', () => {
+	assert.throws(() => compileSource("console.log(console.log('inner'));", { fileName: 'main.ts' }), /A void result cannot be stored, narrowed or used/);
 });

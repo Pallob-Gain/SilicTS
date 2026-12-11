@@ -9,10 +9,13 @@
 //
 // Only values the LLVM AOT compiler always keeps as dynamic VM values share
 // registers. Its scalar analyses (native kinds, unsigned ranges, nonzero
-// divisors, dead-temporary pruning, parameter and read guards) summarize each
-// register over the whole function, so a shared register must not join the
-// facts of two different values. Every other value keeps a register of its own
-// and is only renumbered, which those analyses cannot observe. Set
+// divisors, dead-temporary pruning) summarize each register over the whole
+// function, so a shared register must not join the facts of two different
+// values. Every other value keeps a register of its own and is only
+// renumbered, which those analyses cannot observe. Parameter and read guards
+// come from per-value use requirements (aot/src/values.rs): values whose live
+// ranges do not overlap stay separate there, so the requirement classes below
+// are a conservative superset rather than a correctness condition. Set
 // SILICTS_REGISTER_ALLOCATION=0 to emit virtual registers unchanged, or
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
@@ -212,10 +215,11 @@ const scalarConstant = value => typeof value === 'number' || typeof value === 'b
 	(value !== null && typeof value === 'object' && Number.isInteger(value.primitive) && typeof value.bits === 'string');
 
 /**
- * Registers with a use requirement (input_candidates in the AOT): an operand of
- * arithmetic, comparison, NOT, a branch, a PRIMITIVE operation or a possible
- * kernel call, or the source of a MOVE whose destination has one. A register
- * without one keeps an empty requirement however many such values share it.
+ * Registers that may have a use requirement (`requirements` in
+ * aot/src/scalar.rs, a subset of these): an operand of arithmetic, comparison,
+ * NOT, a branch, a PRIMITIVE operation or a possible kernel call, or the source
+ * of a MOVE whose destination has one. A register without one keeps an empty
+ * requirement however many such values share it.
  */
 function requiredRegisters(code, registers, kernel) {
 	const required = new Uint8Array(registers);
@@ -234,21 +238,45 @@ function requiredRegisters(code, registers, kernel) {
 }
 
 /**
+ * PCs of the `parameter === undefined` tests of default-parameter prologues
+ * (`defaultValue` in compiler/library.mjs) with a scalar literal initializer:
+ *
+ *   MOVE r,p; CONST u,undefined; EQ m,p,u; JUMP_FALSE m -> +6; CONST d,literal; MOVE r,d
+ *
+ * for a parameter p. The AOT (`default_parameters` in aot/src/scalar.rs, which
+ * recognizes a subset of these) types m from p alone, since its parameter guard
+ * also accepts undefined.
+ */
+function defaultTests(code, arity, constants) {
+	const tests = new Set();
+	for (let pc = 0; pc + 5 < code.length; pc++) {
+		const [move, binding, parameter] = code[pc], [load, undefinedRegister, undefinedConstant] = code[pc + 1];
+		const [equal, missing, compared, against] = code[pc + 2], [branch, condition, , target] = code[pc + 3];
+		const [literal, fallback, value] = code[pc + 4], [copy, destination, source] = code[pc + 5];
+		if (move === 3 && parameter < arity && load === 0 && undefinedConstant < constants.length && constants[undefinedConstant] === undefined &&
+			equal === 9 && compared === parameter && against === undefinedRegister && branch === 15 && condition === missing && target === pc + 6 &&
+			literal === 0 && scalarConstant(constants[value]) && copy === 3 && destination === binding && source === fallback) tests.add(pc + 2);
+	}
+	return tests;
+}
+
+/**
  * Registers whose every summary in the AOT is fixed regardless of sharing:
  * one definition is always dynamic with an unknown range, so the register's
  * kind is Dynamic and its range Unknown however many values it holds. A
  * property read or indexed buffer read is typed from its uses, so it is
  * dynamic only while its register has no use requirement.
  */
-function opaqueRegisters(code, registers, constants, info, required) {
+function opaqueRegisters(code, registers, constants, info, required, arity) {
 	const opaque = new Uint8Array(registers);
+	const tests = defaultTests(code, arity, constants);
 	for (let changed = true; changed;) {
 		changed = false;
-		for (const instruction of code) {
+		for (const [pc, instruction] of code.entries()) {
 			const [opcode, a, b, c] = instruction;
 			let result;
 			if (opcode === 0) result = !scalarConstant(constants[b]);
-			else if (opcode === 3 || opcode === 12 || opcode === 13) result = opaque[b] === 1;
+			else if (opcode === 3 || opcode === 12 || opcode === 13 || tests.has(pc)) result = opaque[b] === 1;
 			else if (opcode >= 4 && opcode <= 11) result = opaque[b] === 1 || opaque[c] === 1;
 			else if (opcode === 33) result = !info.kernel[b] && (!info.property[b] || !required[a]);
 			else if (opcode === 54) result = b !== 7 || !required[a];
@@ -289,7 +317,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
-	const opaque = opaqueRegisters(code, registers, compiler.constants, info, required);
+	const opaque = opaqueRegisters(code, registers, compiler.constants, info, required, arity);
 	const guarded = guardedRegisters(code, registers, arity, info);
 	// Two sharing classes, like a native compiler's register classes: dynamic
 	// values without a use requirement (1), and dynamic values with one whose

@@ -94,8 +94,16 @@ pub(super) struct Asset {
 
 #[derive(Debug)]
 pub(super) enum Location {
-    Embedded { offset: u64, checksum: u32 },
-    External { path: String, checksum: u32 },
+    /// `checksum` is `None` inside a fixed-execution image, whose linked bytes
+    /// the builder verified and the bootloader's image hash protects.
+    Embedded {
+        offset: u64,
+        checksum: Option<u32>,
+    },
+    External {
+        path: String,
+        checksum: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -109,6 +117,9 @@ pub(super) struct Assets {
     pub fonts: super::fonts::Fonts,
     pub static_package_bytes: Option<&'static [u8]>,
     pub fixed_aot: bool,
+    /// Loaded from a stripped fixed-execution image: embedded payloads carry no
+    /// per-payload checksums on the device. External storage keeps its checks.
+    pub fixed_image: bool,
     pub resources: Vec<super::resources::Resource>,
     pub items: Vec<Asset>,
     pub images: Vec<Option<ImageRef>>,
@@ -151,7 +162,14 @@ impl Asset {
 }
 
 impl Assets {
-    pub fn read(reader: &mut Reader<'_>, widgets: &[Widget], version: usize) -> Result<Self> {
+    /// `CHECKED` parses a complete `.uvm` package; otherwise the reader holds a
+    /// stripped fixed-execution image, whose embedded pixels are stepped over
+    /// unchecksummed. A const keeps the checksum path out of fixed firmware.
+    pub fn read<const CHECKED: bool>(
+        reader: &mut Reader<'_>,
+        widgets: &[Widget],
+        version: usize,
+    ) -> Result<Self> {
         let mut items = Vec::new();
         let mut locations = Vec::new();
         let mut embedded_total = 0;
@@ -215,9 +233,19 @@ impl Assets {
                     return Err("embedded assets exceed 4 MiB".into());
                 }
                 embedded_total += length;
-                if reader.indexed_pixels {
+                if !CHECKED {
                     let offset = (reader.position + 16) as u64;
-                    let checksum = reader.pixel_checksum(length)?;
+                    reader.skip(length)?;
+                    (
+                        Vec::new(),
+                        Some(Location::Embedded {
+                            offset,
+                            checksum: None,
+                        }),
+                    )
+                } else if reader.indexed_pixels {
+                    let offset = (reader.position + 16) as u64;
+                    let checksum = Some(reader.pixel_checksum(length)?);
                     (Vec::new(), Some(Location::Embedded { offset, checksum }))
                 } else {
                     (reader.bytes(length)?, None)
@@ -300,7 +328,7 @@ impl Assets {
                 source
                     .read_exact(&mut bytes)
                     .map_err(|error| format!("cannot read asset: {error}"))?;
-                if crc32(&bytes) != *checksum {
+                if checksum.is_some_and(|checksum| crc32(&bytes) != checksum) {
                     return Err("asset checksum mismatch".into());
                 }
                 Ok(bytes)
@@ -365,7 +393,11 @@ impl Assets {
 
     /// Binary asset reply payload (docs/spec/host-protocol-v1.md): a count,
     /// then per asset its id, format code, size, storage and raw bytes.
-    pub fn encode_data(&self, id: Option<usize>, out: &mut crate::protocol::Writer<'_>) -> Result<()> {
+    pub fn encode_data(
+        &self,
+        id: Option<usize>,
+        out: &mut crate::protocol::Writer<'_>,
+    ) -> Result<()> {
         if id.is_some_and(|id| id >= self.items.len()) {
             return Err("invalid asset ID".into());
         }

@@ -10,6 +10,7 @@ export class IteratorLanguage {
 			// Declarations have no evaluation effects until reached. Reuse capture analysis,
 			// including aliases/defaults/callbacks; keep expressions and methods conservative.
 			if(ts.isFunctionDeclaration(node)&&!compiler.asyncLanguage.reachableFunctions.has(node))return;
+			if(compiler.unusedClassMembers?.has(node)||compiler.unusedClasses?.has(node))return;
 			if(node.asteriskToken&&(ts.isFunctionDeclaration(node)||ts.isFunctionExpression(node)||ts.isMethodDeclaration(node)))this.protocols=true;
 			if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&compiler.libraryLanguage.global(node.expression,'Symbol'))this.protocols=true;
 			ts.forEachChild(node,visit);

@@ -68,11 +68,19 @@ export class ControlFlowLanguage {
 			if(!fn.async)fn.fail(node,'for await...of requires an async function or the application entry');
 		}
 		const protocol=collection.protocol,isIn=ts.isForInStatement(node),type=this.compiler.checker.getTypeAtLocation(node.expression);
+		// A synchronous for-of over a value typed as an array indexes it when it
+		// is one at run time (arrayLoop); every other source keeps the iterator.
+		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
 		fn.scopes.push(new Map());
-		const source=fn.expression(node.expression),record=isIn?{iterator:collection.iterator(fn,source,4,node),builtin:true,awaiting:false}:protocol.prepare(fn,source,node,awaiting,type);
-		const start=fn.instructions.length,step=isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
-		const enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);fn.patch(enter);
-		const value=isIn?collection.value(fn,step.result,node):protocol.value(fn,step,node);
+		const source=fn.expression(node.expression);
+		let record,start,value,exits,tail,indexing;
+		if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
+		else{
+			record=isIn?{iterator:collection.iterator(fn,source,4,node),builtin:true,awaiting:false}:protocol.prepare(fn,source,node,awaiting,type);
+			start=fn.instructions.length;const step=isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
+			const enter=fn.emit(OP.JUMP_FALSE,step.done);exits=[fn.emit(OP.JUMP)];fn.patch(enter);
+			value=isIn?collection.value(fn,step.result,node):protocol.value(fn,step,node);
+		}
 		const loop=this.loopScope(fn,node);fn.loops.push(loop);
 		const body=()=>{
 			const initializer=node.initializer;
@@ -89,9 +97,67 @@ export class ControlFlowLanguage {
 		};
 		if(awaiting||!record.builtin){
 			this.compiler.requireExceptions(node);loop.continueFinalizerDepth=fn.finalizers.length+1;
-			fn.finallyRegion(node,body,frame=>protocol.close(fn,record,frame,node));
+			fn.finallyRegion(node,body,frame=>{
+				// An indexed array has no iterator to close.
+				let skip;
+				if(indexing!==undefined){const close=fn.emit(OP.JUMP_FALSE,indexing);skip=fn.emit(OP.JUMP);fn.patch(close);}
+				protocol.close(fn,record,frame,node);
+				if(skip!==undefined)fn.patch(skip);
+			});
 		}else body();
 		fn.loops.pop();
-		for(const jump of loop.continues)fn.patch(jump);fn.emit(OP.JUMP,0,0,start);fn.patch(exit);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
+		for(const jump of loop.continues)fn.patch(jump);fn.emit(OP.JUMP,0,0,start);if(tail)exits.push(...tail());
+		for(const jump of exits)fn.patch(jump);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
+	}
+	/**
+	 * Synchronous for-of over a value typed as an array. When the value is an
+	 * array at run time (operation 47, which includes frozen arrays) each step
+	 * reads length and then the element by index, exactly as the built-in array
+	 * iterator does: length is re-read every step, holes read as undefined and
+	 * the source is the value evaluated once. With custom iterator protocols in
+	 * the program an array may carry its own Symbol.iterator, which takes
+	 * precedence, so the index path also requires that it has none. Any other
+	 * value runs the iterator steps emitted after the body (tail) and is closed
+	 * as before. The [array, 'length'] and [array, index] argument windows are
+	 * loaded once, so an indexed step moves no operands.
+	 */
+	arrayLoop(fn,source,node,type){
+		const collection=this.compiler.collectionLanguage,protocol=collection.protocol,constant=value=>this.compiler.constant(value,node);
+		this.compiler.libraryLanguage.use(fn,node);
+		const lengthWindow=fn.register(node),lengthKey=fn.register(node),itemWindow=fn.register(node),index=fn.register(node);
+		fn.emit(OP.MOVE,lengthWindow,source);fn.emit(OP.CONST,lengthKey,constant('length'));
+		fn.emit(OP.MOVE,itemWindow,lengthWindow);fn.emit(OP.CONST,index,constant(0));
+		const one=fn.loadConstant(1,node),value=fn.register(node),indexing=fn.register(node);
+		fn.emit(OP.VALUE_OP,indexing,47,(1<<16)|lengthWindow);
+		if(protocol.protocols){
+			const other=fn.emit(OP.JUMP_FALSE,indexing);
+			const own=this.compiler.libraryLanguage.op(fn,48,[lengthWindow,protocol.symbol(fn,1,node)],node);
+			fn.emit(OP.EQ,indexing,own,fn.loadConstant(false,node));fn.patch(other);
+		}
+		// The verifier requires the iterator registers on every path, including an array's.
+		let record;
+		const setup=fn.emit(OP.JUMP_FALSE,indexing);
+		if(protocol.protocols){
+			const skip=fn.emit(OP.JUMP);fn.patch(setup);record=protocol.prepare(fn,lengthWindow,node,false,type);
+			const ready=fn.emit(OP.JUMP);fn.patch(skip);
+			for(const register of [record.iterator,record.next,record.mode])fn.emit(OP.CONST,register,constant(undefined));
+			fn.patch(ready);
+		}else{
+			record={iterator:fn.register(node),builtin:true,awaiting:false};
+			fn.emit(OP.CONST,record.iterator,constant(undefined));const ready=fn.emit(OP.JUMP);
+			fn.patch(setup);fn.emit(OP.MOVE,record.iterator,collection.iterator(fn,lengthWindow,0,node));fn.patch(ready);
+		}
+		const start=fn.instructions.length,iterate=fn.emit(OP.JUMP_FALSE,indexing);
+		const length=fn.register(node),more=fn.register(node);
+		fn.emit(OP.VALUE_OP,length,1,(2<<16)|lengthWindow);fn.emit(OP.LT,more,index,length);const finished=fn.emit(OP.JUMP_FALSE,more);
+		fn.emit(OP.VALUE_OP,value,1,(2<<16)|itemWindow);fn.emit(OP.ADD,index,index,one);
+		const body=fn.instructions.length;
+		const tail=()=>{
+			fn.patch(iterate);
+			const step=protocol.next(fn,record,node),present=fn.emit(OP.JUMP_FALSE,step.done),exhausted=fn.emit(OP.JUMP);fn.patch(present);
+			fn.emit(OP.MOVE,value,protocol.value(fn,step,node));fn.emit(OP.JUMP,0,0,body);
+			return [exhausted];
+		};
+		return {record,start,value,exits:[finished],tail,indexing:protocol.protocols?indexing:undefined};
 	}
 }

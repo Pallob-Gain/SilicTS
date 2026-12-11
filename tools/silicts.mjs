@@ -16,7 +16,7 @@ function help() {
 	console.log(`SilicTS embedded application tools
 
   node tools/silicts.mjs targets
-  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [-o OUTPUT.uvm]
+  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
                          [--opt 0|1|2|3|s|z] [--profile] [--test-mode]
@@ -37,6 +37,8 @@ function help() {
   node tools/silicts.mjs run --list-audio-devices [--simulator EXECUTABLE]
 
 build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
+build removes classes and class members that whole-program type flow proves are never used;
+--no-prune keeps every class and class member, for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
@@ -153,6 +155,7 @@ function parse(argv) {
 		} else if (arg === "--headless") options.headless = true;
 		else if (arg === "--gui") options.gui = true;
 		else if (arg === "--smoke-test") options.smoke = true;
+		else if (arg === "--no-prune") options.noPrune = true;
 		else if (arg === "--list-audio-devices") {
 			if (options.listAudioDevices) throw new Error('Duplicate option: --list-audio-devices');
 			options.listAudioDevices = true;
@@ -175,6 +178,7 @@ function parse(argv) {
 	if (command !== "build" && options.output) throw new Error("--output is only supported by build");
 	if (command !== "build" && options.assets) throw new Error("--assets is only supported by build");
 	if (command !== "build" && options.publicDir) throw new Error("--public-dir is only supported by build");
+	if (command !== "build" && options.noPrune) throw new Error("--no-prune is only supported by build");
 	if (command !== "build" && options.target) throw new Error("--target is only supported by build; the package already declares its target");
 	if (command === "inspect" && (options.headless || options.gui || options.smoke || options.clicks.length || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("inspect accepts only a package and optional --runtime");
 	if (options.headless && options.assetCacheMiB) throw new Error("--asset-cache-mib requires the graphical simulator");
@@ -354,7 +358,7 @@ async function main() {
 		const { resolveTarget } = await import("../hardware/catalog.mjs");
 		if (options.target) resolveTarget(options.target);
 		const { compileFileArtifact } = await import("../compiler/index.mjs");
-		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir });
+		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
 		await publishArtifact(output, artifact);

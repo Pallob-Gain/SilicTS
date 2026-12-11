@@ -79,6 +79,6 @@ function constructor(): (handle: NativeAudioHandle, simulated: boolean) => Encod
 	return (handle: NativeAudioHandle, simulated: boolean) => new Decoder(handle, simulated);
 }
 export function wrap(handle: NativeAudioHandle): EncodedAudio {
-	if (construct === undefined) construct = constructor();
-	return construct(handle, native.isSimulated());
+	const create = construct ?? (construct = constructor());
+	return create(handle, native.isSimulated());
 }

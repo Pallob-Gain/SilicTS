@@ -23,8 +23,8 @@ export async function format(name: string): Promise<void> {
 // must not link native filesystem dependencies through eager class initialization.
 let constructFile: ((handle: NativeFileHandle) => FileHandle) | undefined;
 function makeFileHandle(handle: NativeFileHandle): FileHandle {
-	if (constructFile === undefined) constructFile = fileConstructor();
-	return constructFile(handle);
+	const create = constructFile ?? (constructFile = fileConstructor());
+	return create(handle);
 }
 function fileConstructor(): (handle: NativeFileHandle) => FileHandle {
 	class OpenFile implements FileHandle {

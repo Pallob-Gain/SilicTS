@@ -38,7 +38,6 @@ function numberLoopBenchmark(sample: number, numbers: number[]): void {
 	const started = timer.getMicroseconds();
 	for (let repeat = 0; repeat < 2; repeat++) {
 		const result: number[] = [];
-		result.length = numbers.length;
 		for (let index = 0; index < numbers.length; index++) result[index] = numbers[index] * 3 + 1;
 		manualCheck += result[255];
 	}

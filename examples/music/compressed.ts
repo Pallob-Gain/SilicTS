@@ -4,14 +4,17 @@ import {open as openMp3} from '@silicts/audio/mp3';
 import {open as openAac} from '@silicts/audio/aac';
 import type {EncodedAudio, DecoderInfo} from '@silicts/audio/mp3';
 import {requestStream} from '@silicts/http/stream';
+import type {Headers} from '@silicts/http/stream';
 import * as fs from '@silicts/fs/promises';
 export type {EncodedAudio, DecoderInfo};
 export interface EncodedReader { read(): Promise<Buffer>; close(): Promise<void> }
 export async function openDecoder(format: string, volume: u8): Promise<EncodedAudio> {
-	return format === 'aac' ? await openAac({volume}) : await openMp3({volume});
+	return format === 'aac' ? await openAac({volume: Number(volume)}) : await openMp3({volume: Number(volume)});
 }
 export async function radioReader(host: string, port: u16, path: string): Promise<EncodedReader> {
-	const response = await requestStream({host, port, path, headers:{'icy-metadata':'0'}, timeoutMs:10000});
+	const headers: Headers = Object.create(null);
+	headers['icy-metadata'] = '0';
+	const response = await requestStream({host, port: Number(port), path, headers, timeoutMs:10000});
 	if (response.status !== 200 || response.headers['icy-metaint'] !== undefined) {
 		await response.close(); throw new Error('Radio requires HTTP 200 without ICY metadata');
 	}
@@ -61,7 +64,7 @@ function sleep(): Promise<void> { return new Promise<void>(resolve => setTimeout
 async function waitUntilResumed(control: FeedControl): Promise<void> {
 	while (control.paused && !control.stopped) await sleep();
 }
-interface PrefetchedChunk { bytes: Buffer | null; failed: boolean; error: unknown }
+type PrefetchedChunk = {bytes: Buffer; failed: false; error: undefined} | {bytes: null; failed: true; error: Error};
 /** Observe rejection immediately, even while the current output write waits. */
 async function readAhead(reader: EncodedReader): Promise<PrefetchedChunk> {
 	try { return {bytes: await reader.read(), failed: false, error: undefined}; }
@@ -116,7 +119,7 @@ export async function feed(reader: EncodedReader, decoder: EncodedAudio, control
 			pending = null;
 			if (control.stopped) return;
 			if (next.failed) throw next.error;
-			bytes = next.bytes!;
+			bytes = next.bytes;
 		}
 		await finishStream(decoder, control);
 	} finally {

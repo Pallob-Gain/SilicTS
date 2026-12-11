@@ -57,49 +57,102 @@ Ordinary arrays still use managed values, checked indexing, reference counting, 
 `tests/native-calls.test.mjs` compares interpreter and LLVM snapshots, instruction counts, outputs and failures at O0 and O2, including exact u64 and f32 behavior, guard misses, sparse/mutating maps, captures, receiver callbacks, exceptions, every explicit-budget boundary, and call-depth failures. The emitted IR assertions check that proven direct calls use native scalar kernels without managed operation helpers. `examples/native-calls` provides device benchmarks; host results alone do not establish firmware performance.
 
 
-## Fixed execution descriptor version 1
+## Fixed execution descriptor version 2
 
-Fixed MCU AOT builds still ship the exact `.uvm` snapshot used by the trusted
-builder. The normal checked loader validates that snapshot before LLVM and the
-registration are generated. `--fixed-firmware` also emits immutable execution
+Fixed MCU AOT firmware no longer ships the `.uvm` package. The trusted builder
+(`uvm-aot --fixed-firmware`) validates the package with the normal checked loader,
+then derives a stripped **fixed image** from the same in-memory snapshot and
+writes it next to the registration (`--emit-fixed-image FILE` selects another
+path; the option alone derives only the image). It also emits immutable execution
 metadata: the executable fingerprint, function instruction counts, original
 exception records, and maximal nonoverlapping segments identifying the innermost
-handler. Handler-free functions have empty exception tables. This descriptor has
-its own version 1 and does not change AOT ABI 5 or any `.uvm` format.
+handler. Handler-free functions have empty exception tables. Version 2 covers the
+image header and the descriptor together; it does not change AOT ABI 5 or any
+`.uvm` format, and nothing on the device reads a version 1 descriptor.
 
-The generated registration calls the narrowly unsafe
-`Package::from_fixed_aot_execution_with_registries`. Its independently emitted
-complete-file length and CRC32 must match before parsing, and the descriptor ABI,
-version, counts, handler record equality and table bounds remain checked. The
-unsafe contract requires the exact unmodified, fully checked snapshot and matching
-native code, registries and descriptor. CRC32/fingerprints detect accidental
-changes; they do not authenticate inputs or establish the proof themselves. Safe
-loaders, simulator and VM firmware continue to validate arbitrary packages fully.
-The older fixed hardware-only loader also retains its previous bytecode checks.
+The fixed image is little-endian:
 
-The new loader borrows packed instructions from the immutable package instead of
-allocating decoded instruction vectors. Original exception records and sparse
-lookup segments remain in flash; the per-instruction heap handler map and handler
-preparation pass are omitted. Workers share the same static backing. Normalized
-function metadata, managed values and live application state remain owner-local.
-The full executable fingerprint scanner is reachable through checked loaders;
-fixed native attachment uses the build-time fingerprint. Inspection may decode an
-owned IR on demand, but this is outside firmware execution.
+| Bytes | Field |
+| --- | --- |
+| 0..4 | magic `SFXI` (no `.uvm` loader accepts it; it does not start with `UVM`) |
+| 4..6 | source package version (1..37) |
+| 6..8 | `FIXED_EXECUTION_VERSION` (2) |
+| 8..12 | body length |
+| 12..16 | CRC32 of the whole source `.uvm` file, for tools only; the device never checks it |
+| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records) |
+
+Every other section, including embedded images, fonts and resources, is copied
+unchanged, so their offsets simply move with the image. `firmware.json` records
+the package SHA-256, length and CRC32 together with the image length and SHA-256
+(`packageValidation` version 3, `executionMetadata: "precomputed-sparse-v2"`,
+`imageIntegrity: "bootloader-sha256"`). `tools/verify-firmware.mjs` re-derives the
+image from `application.uvm`, requires it byte for byte inside `firmware.bin` (and
+the package header absent), checks that `application.rs` embeds
+`application.fixed` behind the header assertion below with this image's length
+and header, that the application image has `hash_appended = 1`, and that the
+resolved sdkconfig keeps `BOOTLOADER_SKIP_VALIDATE_ALWAYS`, `_ON_POWER_ON` and
+`_IN_DEEP_SLEEP` off. Before publishing, the builder also parses the derived
+image once with the fixed loader and compares its embedded images and fonts with
+the verified package, so a builder or format-version mistake fails the build, not
+the boot.
+
+The generated registration embeds the image as `const FIXED_IMAGE: &[u8] =
+include_bytes!(...)` and calls the narrowly unsafe
+`Package::from_fixed_aot_execution_with_registries(image, &FIXED_EXECUTION,
+...)`. `const _: () = assert!(...)` items compare `aot::ABI_VERSION` and
+`aot::FIXED_EXECUTION_VERSION` when the firmware compiles, and require the linked
+file to have the length and 16-byte header (magic, versions, body length and
+source package CRC32) of the image derived with the registration, so a stale or
+replaced image fails to compile. None of this reaches the device, and the
+descriptor carries no version fields. The device checks the magic, both
+versions, the body length, bounded section parsing, function count and
+per-function instruction counts against the descriptor (and zero handlers for
+pre-UVM4 images), descriptor handler and segment bounds, and trailing bytes. It
+runs no checksum pass: no whole-file CRC32, no body checksum, and no CRC of
+embedded payloads when they are parsed or read; the payload parsers take that
+choice as a const, so the embedded-payload checksum routine is not linked.
+External assets, fonts and resources still check their length and CRC32, because
+a separately flashed partition is not covered by the application hash. The unsafe contract requires the exact image the trusted builder
+derived from a fully verified package, linked into the application image that the
+ESP-IDF bootloader verifies against its appended SHA-256, never downloaded or
+application data, plus matching native code, registries and descriptor. Hashes,
+CRC32s and fingerprints detect accidental changes; they do not authenticate
+inputs. Safe loaders, simulator and VM firmware continue to validate arbitrary
+packages fully, and `Package::from_fixed_aot_bytes_with_registries` (the older
+fixed hardware-only loader) keeps its complete-file identity and bytecode checks.
+
+Fixed packages have no instruction bytes at all: the builder proves every
+property the device used to read from them, including that each scalar kernel's
+`return_pc` is its `RETURN` instruction. Original exception records and sparse
+lookup segments live in the descriptor in flash; the per-instruction heap handler
+map and handler preparation pass are omitted. Workers share the same static
+backing. Normalized function metadata, managed values and live application state
+remain owner-local. The full executable fingerprint scanner is reachable through
+checked loaders; fixed native attachment uses the build-time fingerprint.
+Inspection IR of a fixed package has empty instruction lists.
 
 Native instruction/checkpoint bounds use the saved instruction count directly.
 Synchronous exceptions keep their generated native catch branches. Only rejected
 `await` continuations binary-search the sparse exception segments; no lookup is
-added to successful instructions or redraws. Scalar adapter validation may read
-its one terminating packed opcode. Explicit budgets, bounded checkpoints,
-cancellation, watchdog observation, call-depth limits, quotas, live native checks,
+added to successful instructions or redraws. Bounded checkpoints, cancellation,
+watchdog observation, call-depth limits, quotas, live native checks,
 exception/finally behavior and cleanup are unchanged. A fixed-execution package
-cannot be mounted without its matching compiled registration.
+cannot be mounted without its matching compiled registration. The fixed
+registration also declares its native code fast-only
+(`CompiledProgram::new_with_kernels(...).fast_only()`, emitted by
+`emit_fixed_llvm`; see
+[ABI v8](aot-abi-v8.md#fast-only-fixed-firmware)), so mounting it with an
+explicit instruction budget is rejected; the descriptor itself is unchanged.
 
-`runtime/src/tests_fixed_aot.rs` checks inspection/asset parity, shared immutable
+`runtime/src/tests_fixed_aot.rs` checks inspection/asset/resource parity against
+the original verified package, the image layout, rejection of the image by every
+package loader, bounded parsing without checksum passes, shared immutable
 backing, exact budgets, nested async rejection and finally cleanup, cancellation,
 reset/disposal, malformed segment bounds, and mismatch rejection.
-`aot/tests/fixed_firmware.rs` checks unchanged LLVM output, independent complete-file
-identity, host validation and sparse registration generation.
+`aot/tests/fixed_firmware.rs` checks that checked registration keeps dual-dispatch
+LLVM while fixed registration emits fast-only LLVM and declares it, the emitted image and
+its `include_bytes!`, compile-time version assertions, host validation, sparse
+registration generation and embedded font offsets of a compiled GUI package.
 
 
 Fixed ESP-IDF firmware also enables the runtime's `fixed-aot` Cargo feature.
@@ -107,6 +160,7 @@ Only the conjunction of that feature and `target_os = "espidf"` excludes the
 interpreter dispatch body and rejects mounts without native registration. A
 remaining internal attempt to fall back returns a fatal diagnostic; it cannot
 execute bytecode or pull every opcode helper into the firmware link. Native
-scalar guard misses still select the generic **compiled** function. This feature
+scalar guard misses still select the generic **compiled** (strict) copy of the
+function. This feature
 does not remove safe package validation. VM firmware leaves it disabled, and
 host/simulator builds retain interpreter behavior even if it is requested.

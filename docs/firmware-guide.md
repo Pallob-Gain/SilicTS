@@ -8,7 +8,10 @@ the same verified `.uvm` package and use the same runtime operation semantics.
 GUI and networking are selected independently from the compiled package. Headless
 firmware omits LVGL, its fonts and the physical display/touch adapters. Firmware
 without linked network operations omits the SilicTS network adapter and its direct
-Wi-Fi/HTTP dependencies. The build log and `firmware.json` report the selected
+Wi-Fi dependencies. Within networking, the ESP-IDF HTTP server is linked only for
+HTTP server operations, WebSocket upgrades or an HTTPS listener: Wi-Fi, TCP, UDP
+and TLS clients (including the TypeScript HTTP and WebSocket clients) omit it. The
+build log and `firmware.json` (`features`, `networkSelection`) report the selected
 groups. See [firmware feature selection](firmware-features.md) for the exact scope,
 native-library exceptions and remaining shared peripheral/networking dependencies.
 
@@ -79,25 +82,60 @@ The default AOT firmware build validates static board and driver configuration o
 the development computer. The firmware builder checks selected native sources,
 console settings and native-library resource claims. Its Rust AOT tool fully
 validates one bounded, owned package snapshot with the normal loader before
-emitting native code. It computes the embedded length and whole-file CRC32 from
-that same snapshot, rather than reopening the source after validation.
+emitting native code. From that same snapshot, rather than reopening the source
+after validation, it derives the stripped fixed image `application.fixed`: the
+package without bytecode instruction bytes or exception records, which native
+code and the generated execution descriptor replace. The firmware links only this
+image; `application.uvm` stays in the output directory for tools and is not
+flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-2).
 
-Generated registration uses an unsafe loader restricted to this immutable,
-host-validated embedded package and its matching registries/native program. The
-MCU compares the byte length and full-file CRC32, including the header, before
-loading. This guards against accidental corruption or replacing the package
-between generation and linking; it is not authentication and cannot establish
-trust for arbitrary input. The builder selects the internal AOT tool's
+Generated registration uses an unsafe loader restricted to this immutable image
+and its matching registries/native program. It asserts at compile time that the
+linked file has the length and header (including the source package CRC32) of
+the image derived with it, so a stale image fails the build; the builder also
+parses the image once with the fixed loader before publishing it. The MCU runs
+no checksum pass over it: the image is part of the application image, which the
+ESP-IDF bootloader verifies against its appended SHA-256 on every boot. The builder rejects
+`CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS`, `_ON_POWER_ON` and `_IN_DEEP_SLEEP`
+for AOT firmware and checks that the image has its hash appended. That hash
+guards against accidental corruption; it is not authentication and cannot
+establish trust for arbitrary input. The builder selects the internal AOT tool's
 `--fixed-firmware` registration mode automatically; no extra firmware option is
 needed.
 
 The repeated general board/hardware validators, including legacy board rules,
-can then be omitted from the linked MCU image. Bounded package parsing, format
-and checksum checks, bytecode verification, native ABI/program identity, lazy
-asset checks and live operation safety remain active. Runtime bounds/allocation
-limits, cancellation/watchdog checkpoints and cleanup are unchanged. Native
-application instructions and selected driver calls are unchanged; this is a
-loading/code-size optimization, not a different execution mode.
+bytecode verification and package checksums can then be omitted from the linked
+MCU image. Bounded image parsing, native ABI/program identity, length/CRC checks
+of external assets, fonts and resources in the separately flashed asset partition,
+and live operation safety remain active. Runtime bounds/allocation limits,
+cancellation/watchdog checkpoints and cleanup are unchanged. Selected driver
+calls are unchanged. `tools/verify-firmware.mjs` re-derives the image from
+`application.uvm`, compares it with the copy linked into `firmware.bin` and
+checks the registration's image assertion.
+
+Fixed AOT native code is fast-only. Firmware always runs with an unlimited
+instruction budget, so each exported native function is its unlimited-budget
+body: no `uvm_aot_fast_enabled` dispatch and no `uvm_aot_tick` call per
+instruction. Instead it stores the exact PC before each effectful helper in a
+plain position record (whose function the runtime sets on entry and keeps
+current across calls), counts completed instructions natively and charges them
+at compiler-placed checkpoints (every loop, at most 256 instructions apart),
+returns and exits, where thread failure, cancellation and an expired
+application watchdog are also observed. Diagnostics, `await`/yield
+continuations and instruction totals match the interpreter. A per-instruction
+strict copy of a function is linked only where its fast body can continue in
+it: a failed parameter guard, or a failed register guard when a suspended
+async or generator frame resumes (both before any charge); a failed native
+result guard after a completed property or buffer read; or a pure call at the
+depth limit. The registration declares `CompiledProgram::fast_only()`, and the
+runtime rejects
+mounting it with a nonzero instruction budget, for the owner and its threads;
+use the simulator, `--mode vm` firmware or a desktop AOT build for explicit
+budgets. `firmware.json` records `"nativeDispatch": "fast-only"`, and
+`tools/verify-firmware.mjs` checks that neither `application.ll` nor the ELF
+references `uvm_aot_fast_enabled`, that no exported function calls
+`uvm_aot_tick`, and that the registration declares fast-only code. See
+[AOT ABI v8](spec/aot-abi-v8.md#unlimited-budget-execution-stored-positions-and-deferred-charges).
 
 The simulator, safe public package loaders, ordinary host registration and
 `--mode vm` firmware retain full on-load validation, including older packages.
@@ -297,7 +335,8 @@ node tools/verify-firmware.mjs out/reference-firmware --output out/firmware-veri
 
 The verifier checks the Xtensa ELF header, native AOT symbols (absent in VM mode),
 actual LVGL/GPIO implementations, imported TFT_eSPI methods where applicable,
-ESP image checksum/hash, package identity, and merged flash offsets. External
+ESP image checksum/hash, package identity, and merged flash offsets. Firmware whose
+`networkSelection` omits the HTTP server must link no `httpd_*` symbol. External
 resource payloads are checked against the compiled package CRCs. The report
 explicitly records that physical execution has not been tested.
 

@@ -6,14 +6,19 @@
  * signal it; only deadlines and Wi-Fi reconnect delays are timed. A slow HTTP
  * sender occupies one worker for its socket timeout. VM Promise settlement
  * happens in Rust polling.
+ * The builder defines UVM_WITH_HTTP_SERVER only when linked imports use the
+ * HTTP server (plain HTTP, HTTPS listeners or WebSocket upgrades); otherwise
+ * no esp_http_server code, request state or HTTP worker step is compiled.
  */
 #include "uvm_owner.h"
 #include "uvm_native_data.h"
 #include "uvm_network.h"
+#ifdef UVM_WITH_HTTP_SERVER
 #include "uvm_network_http.h"
 #include "uvm_network_request.h"
-#include "uvm_network_memory.h"
 #include "uvm_network_socket.h"
+#endif
+#include "uvm_network_memory.h"
 #include "uvm_network_ops.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -28,10 +33,17 @@
 #include <sys/time.h>
 #include "esp_event.h"
 #include "esp_vfs_eventfd.h"
+#if defined(UVM_WITH_WEBSOCKET) && !defined(UVM_WITH_HTTP_SERVER)
+#error "WebSocket upgrades take HTTP server requests; select UVM_WITH_HTTP_SERVER too"
+#endif
+#ifdef UVM_WITH_HTTP_SERVER
 #include "esp_http_server.h"
+#endif
 #ifdef UVM_WITH_TLS
 #include "esp_tls.h"
+#ifdef UVM_WITH_HTTP_SERVER
 #include "esp_https_server.h"
+#endif
 #include "mbedtls/ssl.h"
 #endif
 #ifdef UVM_WITH_WEBSOCKET
@@ -51,6 +63,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#ifdef UVM_WITH_HTTP_SERVER
 /* IDF has no public request-header iterator. This isolated, version-checked
  * copy reads its parser's NUL-delimited header list before async ownership.
  * No private pointer escapes this file or survives the request callback. */
@@ -64,6 +77,7 @@
 #if CONFIG_HTTPD_QUEUE_WORK_BLOCKING
 #error "SilicTS HTTP async completion requires nonblocking HTTPD control work"
 #endif
+#endif /* UVM_WITH_HTTP_SERVER */
 
 #define JOBS 32
 #define RESOURCES 32
@@ -80,17 +94,19 @@ typedef struct {
     uint32_t kind;
     uint64_t id, generation;
     int fd;
+    uint64_t parent;
+    bool secure, tls_server_side;
+#ifdef UVM_WITH_HTTP_SERVER
     httpd_handle_t server;
     httpd_req_t *request;
     uvm_http_owner owner;
-    uint64_t parent;
-    bool delivered, response_started, response_sent, head, no_body, close_connection;
+    bool delivered, response_started, response_sent, head, no_body, close_connection, http11;
     size_t body_left;
     /* Request: "path\0" then lowercase "name\0value\0" pairs, one allocation. */
     char *request_headers; uint16_t request_headers_count; int method;
     /* Response: status text, then "name\0value\0" pairs, one allocation. */
     char *status; uint16_t response_headers_count;
-    bool secure, tls_server_side, http11;
+#endif
 #ifdef UVM_WITH_WEBSOCKET
     uint64_t ws_writer;
 #endif
@@ -136,10 +152,12 @@ static volatile bool worker_exit[UVM_NETWORK_MAX_WORKERS];
 /* Wakes workers sleeping in select(); written from any task, never an ISR. */
 static int wake_fd=-1;
 static unsigned workers_selecting;
+#ifdef UVM_WITH_HTTP_SERVER
 /* Set under the resources lock when a step returns an HTTP owner, so jobs
  * waiting for that owner re-check without a timer. */
 static bool owner_returned;
 static httpd_handle_t pending_http_wakeup[HTTP_SERVERS];
+#endif
 static bool started, net_initialized, wifi_initialized, wifi_running, event_loop_owned;
 static esp_netif_t *wifi_interface;
 static esp_event_handler_instance_t wifi_handler, ip_handler;
@@ -198,7 +216,9 @@ static void result_owned(job_t *j,int kind,uint8_t *bytes,size_t length) {
     if(length)j->output=bytes;else free(bytes);
 }
 static void fail(job_t *j,const char *message) { result(j,RESULT_ERROR,message,strlen(message)); }
-static void fail_errno(job_t *j,const char *operation) { char message[128]; snprintf(message,sizeof(message),"%s failed (errno %d)",operation,errno); fail(j,message); }
+/* Helpers marked unused serve the socket groups (TCP, UDP, TLS, HTTP server); a
+ * Wi-Fi-only selection calls none of them and the compiler drops them silently. */
+__attribute__((unused)) static void fail_errno(job_t *j,const char *operation) { char message[128]; snprintf(message,sizeof(message),"%s failed (errno %d)",operation,errno); fail(j,message); }
 static void fail_esp(job_t *j,const char *operation,esp_err_t err) { char message[128]; snprintf(message,sizeof(message),"%s: %s",operation,esp_err_to_name(err)); fail(j,message); }
 static void void_result(job_t *j) { result(j,RESULT_VOID,NULL,0); }
 static void wake_workers(void) {
@@ -206,15 +226,18 @@ static void wake_workers(void) {
 }
 /* A pending job sleeps until this socket is ready; without one, any wake
  * event re-checks it. Deadlines and wake_at always end the sleep. */
-static void wait_socket(job_t *j,int fd,bool writing) {
+__attribute__((unused)) static void wait_socket(job_t *j,int fd,bool writing) {
     if(fd>=0){j->wait=writing?WAIT_WRITE:WAIT_READ;j->wait_fd=fd;}
 }
+#ifdef UVM_WITH_HTTP_SERVER
 static void return_owner(uvm_http_owner *owner) { uvm_http_return(owner);owner_returned=true; }
+#endif
 /* Typed metadata transfers the writer's allocation without another copy. */
 static void data_result(job_t *j,uvm_data_writer *w) {
     if(w->failed){free(w->bytes);fail(j,"Network metadata allocation failed");return;}
     result_owned(j,RESULT_DATA,w->bytes,w->length);
 }
+#ifdef UVM_WITH_HTTP_SERVER
 /* Keep the existing HTTP JSON-size admission bound without creating a string.
  * Incoming request metadata consists solely of bounded objects/string leaves. */
 static size_t metadata_text_size(const char *s) {
@@ -239,6 +262,7 @@ static size_t request_metadata_size(const char *method,const char *block,unsigne
     }
     return size>CHUNK?CHUNK+1:size;
 }
+#endif /* UVM_WITH_HTTP_SERVER */
 static void deadline(job_t *j,int index,int fallback) {
     double ms=number_arg(j,index);
     if(!integer(ms,0,3600000)) { fail(j,"Network timeout must be 0..3600000 milliseconds"); return; }
@@ -248,14 +272,14 @@ static void deadline(job_t *j,int index,int fallback) {
 static bool expired(job_t *j) { return j->deadline && now_ms()>=j->deadline; }
 #include "uvm_network_dns.h"
 static resource_t *by_id(uint64_t id) { for(int i=0;i<RESOURCES;i++)if(resources[i].kind && resources[i].id==id)return &resources[i];return NULL; }
-static resource_t *handle(job_t *j,int kind) {
+__attribute__((unused)) static resource_t *handle(job_t *j,int kind) {
     const uvm_native_handle *value=uvm_native_handle_arg(arg(j,0));
     if(!value) { fail(j,"Invalid native network handle");return NULL; }
     resource_t *r=by_id(value->id);
     if(!r || value->generation!=r->generation || value->kind!=(uint32_t)r->kind || (kind && r->kind!=kind)) { fail(j,"Closed or stale native network handle");return NULL; }
     return r;
 }
-static resource_t *allocate(int kind) {
+__attribute__((unused)) static resource_t *allocate(int kind) {
     for(int i=0;i<RESOURCES;i++)if(!resources[i].kind) {
         resource_t *r=&resources[i]; memset(r,0,sizeof(*r));r->kind=kind;r->id=next_resource++;r->generation=generation;r->fd=-1;return r;
     }return NULL;
@@ -263,6 +287,14 @@ static resource_t *allocate(int kind) {
 static unsigned count_kind(int kind) { unsigned n=0;for(int i=0;i<RESOURCES;i++)n+=resources[i].kind==kind;return n; }
 static unsigned transport_connections(void);
 static void release(resource_t *r);
+__attribute__((unused)) static void handle_result(job_t *j,resource_t *r) {
+    uint8_t bytes[UVM_NATIVE_HANDLE_BYTES];uvm_native_encode_handle(bytes,(uint8_t)r->kind,r->id,r->generation);
+    j->created=r->id;result(j,RESULT_HANDLE,bytes,sizeof(bytes));
+    /* No application handle exists if copying the descriptor failed. Reclaim
+     * the resource before exposing the rejection or its capacity would leak. */
+    if(j->result_kind==RESULT_ERROR){release(r);j->created=0;}
+}
+#ifdef UVM_WITH_HTTP_SERVER
 /* Typed request metadata straight from the copied header block. */
 static void request_metadata(job_t *j,const resource_t *r) {
     uvm_data_writer w=uvm_data_begin();
@@ -277,13 +309,6 @@ static void request_metadata(job_t *j,const resource_t *r) {
         cursor=value+strlen(value)+1;
     }
     data_result(j,&w);
-}
-static void handle_result(job_t *j,resource_t *r) {
-    uint8_t bytes[UVM_NATIVE_HANDLE_BYTES];uvm_native_encode_handle(bytes,(uint8_t)r->kind,r->id,r->generation);
-    j->created=r->id;result(j,RESULT_HANDLE,bytes,sizeof(bytes));
-    /* No application handle exists if copying the descriptor failed. Reclaim
-     * the resource before exposing the rejection or its capacity would leak. */
-    if(j->result_kind==RESULT_ERROR){release(r);j->created=0;}
 }
 static void interrupt_request(void *request) {
 #ifdef UVM_WITH_WEBSOCKET
@@ -329,8 +354,10 @@ static void release_request(resource_t *r,bool close_connection) {
          * FD-based close: the descriptor could already belong to a new client. */
     free(r->request_headers);free(r->status);memset(r,0,sizeof(*r));
 }
+#endif /* UVM_WITH_HTTP_SERVER */
 static void release(resource_t *r) {
     if(r->kind==TLS_LISTENER)for(int i=0;i<RESOURCES;i++)if(resources[i].kind==TLS_SOCKET&&resources[i].parent==r->id)release(&resources[i]);
+#ifdef UVM_WITH_HTTP_SERVER
     if(r->kind==RESOURCE_HTTP_REQUEST || r->kind==WS_SOCKET) { release_request(r,true);return; }
     if(r->kind==HTTP_SERVER) {
         /* Caller verifies every child is idle before closing its server. */
@@ -351,6 +378,7 @@ static void release(resource_t *r) {
 #endif
         lock();return;
     }
+#endif /* UVM_WITH_HTTP_SERVER */
 #ifdef UVM_WITH_TLS
     if(r->tls){
         if(r->tls_server_side)esp_tls_server_session_delete(r->tls);
@@ -360,7 +388,6 @@ static void release(resource_t *r) {
 #endif
     if(r->fd>=0){shutdown(r->fd,SHUT_RDWR);close(r->fd);}memset(r,0,sizeof(*r));
 }
-static bool children_busy(resource_t *r) { for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id && resources[i].owner.busy)return true;return false; }
 /* Interface state as typed metadata; an event overrides state/connected. */
 static void network_info(job_t *j,const char *event) {
     portENTER_CRITICAL(&job_mux);bool connected=wifi_connected;portEXIT_CRITICAL(&job_mux);
@@ -518,6 +545,7 @@ static void start_wifi(job_t *j) {
     j->phase=1;j->deadline=now_ms()+(int64_t)timeout_ms;
 }
 
+#ifdef UVM_WITH_HTTP_SERVER
 static esp_err_t http_handler(httpd_req_t *req) {
     if(resetting)return ESP_FAIL;
     struct httpd_req_aux *aux=req->aux;unsigned count=0;
@@ -590,6 +618,7 @@ static void listen_http(job_t *j) {
     r->fd=getsockname(((struct httpd_data *)r->server)->listen_fd,(struct sockaddr *)&address,&address_size)==0?ntohs(address.sin_port):(int)port;
     handle_result(j,r);
 }
+#endif /* UVM_WITH_HTTP_SERVER */
 __attribute__((unused)) static void socket_info(job_t *j,resource_t *r,bool peer) {
     struct sockaddr_in local,remote;socklen_t local_size=sizeof(local),remote_size=sizeof(remote);
     bool has_local=getsockname(r->fd,(struct sockaddr *)&local,&local_size)==0;
@@ -674,6 +703,8 @@ static void direct_tcp_operation(job_t *j,int op) {
     else wait_socket(j,r->fd,op==UVM_NET_TCP_WRITE);
 }
 #endif /* UVM_WITH_TCP */
+#ifdef UVM_WITH_HTTP_SERVER
+static bool children_busy(resource_t *r) { for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id && resources[i].owner.busy)return true;return false; }
 static const char *status_text(int status) {
     switch(status){case 200:return "OK";case 201:return "Created";case 204:return "No Content";case 301:return "Moved Permanently";case 302:return "Found";case 304:return "Not Modified";case 400:return "Bad Request";case 401:return "Unauthorized";case 403:return "Forbidden";case 404:return "Not Found";case 405:return "Method Not Allowed";case 413:return "Content Too Large";case 500:return "Internal Server Error";case 503:return "Service Unavailable";default:return "Response";}
 }
@@ -771,11 +802,16 @@ static void http_operation(job_t *j,int op) {
     r->response_sent=true;
     if(finish){release_request(r,r->body_left!=0||r->close_connection);void_result(j);}else{j->number=amount;result(j,RESULT_NUMBER,NULL,0);}
 }
+#endif /* UVM_WITH_HTTP_SERVER */
 #include "uvm_network_transports.h"
+/* An operation whose group the builder did not select (never linked by the
+ * verified package) fails as an unknown operation; nothing is dispatched. */
 static void step(job_t *j) {
     int op=j->op;
     lock();
+#ifdef UVM_WITH_HTTP_SERVER
     retry_http_wakeup();
+#endif
     if(!net_initialized) {
         esp_err_t err=esp_netif_init();
         if(err!=ESP_OK && err!=ESP_ERR_INVALID_STATE){fail_esp(j,"Network stack initialization",err);unlock();return;}
@@ -792,12 +828,18 @@ static void step(job_t *j) {
 #ifdef UVM_WITH_TCP
     else if(op>=UVM_NET_TCP_LISTEN && op<=UVM_NET_TCP_INFO)direct_tcp_operation(j,op);
 #endif
+#ifdef UVM_WITH_HTTP_SERVER
     else if(UVM_NET_IS_HTTP(op))http_operation(j,op);
+#endif
 #ifdef UVM_WITH_UDP
     else if(op>=UVM_NET_UDP_BIND && op<=UVM_NET_UDP_CLOSE)udp_operation(j,op);
 #endif
 #ifdef UVM_WITH_TLS
-    else if(op>=UVM_NET_TLS_SET_TIME && op<=UVM_NET_TLS_HTTP_LISTEN)tls_operation(j,op);
+    else if(op>=UVM_NET_TLS_SET_TIME && op<=UVM_NET_TLS_CLOSE)tls_operation(j,op);
+#ifdef UVM_WITH_HTTP_SERVER
+    /* An HTTPS listener is an HTTP server with a TLS session per connection. */
+    else if(op==UVM_NET_TLS_HTTP_LISTEN)listen_http(j);
+#endif
 #endif
 #ifdef UVM_WITH_WEBSOCKET
     else if(UVM_NET_IS_WS(op))ws_operation(j,op);
@@ -810,6 +852,7 @@ static void clear_job(job_t *j) { free(j->args);free(j->output);memset(j,0,sizeo
  * has returned. Interrupt first, then let a later worker poll release/free. */
 static bool cancel_resource(uint64_t id) {
     resource_t *r=by_id(id);if(!r)return true;
+#ifdef UVM_WITH_HTTP_SERVER
     if(r->kind==HTTP_SERVER) {
         bool busy=false;
         for(int i=0;i<RESOURCES;i++)if((resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET) && resources[i].parent==r->id) {
@@ -819,6 +862,7 @@ static bool cancel_resource(uint64_t id) {
         if(busy)return false;
     }
     if(r->owner.busy){uvm_http_interrupt(&r->owner,interrupt_request);return false;}
+#endif
     release(r);return true;
 }
 static bool cancel_job_resources(job_t *j) {
@@ -830,10 +874,12 @@ static bool cancel_job_resources(job_t *j) {
     }
     return ready;
 }
+#ifdef UVM_WITH_HTTP_SERVER
 static bool http_wakeup_pending(void) {
     for(unsigned index=0;index<HTTP_SERVERS;index++)if(pending_http_wakeup[index])return true;
     return false;
 }
+#endif
 /* Sleep until a waited socket is ready, the wake eventfd is signalled, or the
  * nearest deadline/wake time passes; then mark the jobs that can progress. */
 static void wait_for_work(void) {
@@ -851,8 +897,10 @@ static void wait_for_work(void) {
     }
     workers_selecting++;
     portEXIT_CRITICAL(&job_mux);
+#ifdef UVM_WITH_HTTP_SERVER
     /* A queued HTTP wakeup that failed is the one bounded recovery retry. */
     if(http_wakeup_pending()){int64_t retry=now_ms()+5;if(retry<until)until=retry;}
+#endif
     struct timeval timeout,*limit=NULL;
     if(until!=INT64_MAX) {
         int64_t ms=until-now_ms();if(ms<0)ms=0;
@@ -873,7 +921,9 @@ static void wait_for_work(void) {
     }
     portEXIT_CRITICAL(&job_mux);
     if(ready>1)wake_workers(); /* Let another idle worker share the work. */
+#ifdef UVM_WITH_HTTP_SERVER
     if(http_wakeup_pending()){lock();retry_http_wakeup();unlock();}
+#endif
 }
 static void worker(void *argument) {
     unsigned self=(unsigned)(uintptr_t)argument,cursor=0;
@@ -899,7 +949,11 @@ static void worker(void *argument) {
                 portENTER_CRITICAL(&job_mux);j->state=WAITING;j->cancel_wait=true;j->wake_at=retry;workers_active--;portEXIT_CRITICAL(&job_mux);
             }
         } else {
+#ifdef UVM_WITH_HTTP_SERVER
             lock();bool returned=owner_returned;owner_returned=false;unlock();
+#else
+            const bool returned=false; /* Only HTTP and WebSocket steps return owners. */
+#endif
             portENTER_CRITICAL(&job_mux);j->state=j->phase==-1?DONE:WAITING;bool completed=j->state==DONE,others=workers_selecting>0;workers_active--;portEXIT_CRITICAL(&job_mux);
             if(completed)uvm_owner_notify();
             /* Finished work or a returned HTTP owner may unblock waiting jobs;
@@ -988,14 +1042,21 @@ int uvm_network_shutdown(void) {
      * objects. Only after workers leave do we complete/free those objects. */
     lock();
     for(int i=0;i<RESOURCES;i++) {
+#ifdef UVM_WITH_HTTP_SERVER
         if(resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET)uvm_http_interrupt(&resources[i].owner,interrupt_request);
-        else if(resources[i].fd>=0 && resources[i].kind!=HTTP_SERVER)shutdown(resources[i].fd,SHUT_RDWR);
+        else
+#endif
+        if(resources[i].fd>=0 && resources[i].kind!=HTTP_SERVER)shutdown(resources[i].fd,SHUT_RDWR);
     }
     unlock();
     int64_t until=now_ms()+6000;
     while(workers_active && now_ms()<until)vTaskDelay(pdMS_TO_TICKS(5));
     if(workers_active)return -1; /* Keep live worker references valid; refuse restart. */
-    lock();for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET)release(&resources[i]);
+    lock();
+#ifdef UVM_WITH_HTTP_SERVER
+    /* Complete requests before stopping the servers that own them. */
+    for(int i=0;i<RESOURCES;i++)if(resources[i].kind==RESOURCE_HTTP_REQUEST || resources[i].kind==WS_SOCKET)release(&resources[i]);
+#endif
     for(int i=0;i<RESOURCES;i++)if(resources[i].kind)release(&resources[i]);
     stop_wifi();
     if(event_loop_owned){esp_event_loop_delete_default();event_loop_owned=false;}generation++;unlock();

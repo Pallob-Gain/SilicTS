@@ -30,6 +30,8 @@ for (const [name, value] of samples) {
 
 String iteration yields Unicode code points; string indexing still uses UTF-16 code units. Sparse array iteration yields `undefined` for holes. Array length changes and collection mutations are observed as iteration progresses. Once an iterator reports `done: true`, adding data does not restart it.
 
+A synchronous `for...of` whose source is typed as an array or tuple indexes it directly when the value is an array at run time (including a received frozen array): each step reads `length`, then the element, exactly as the array iterator would, with no iterator object or result allocated. The source is evaluated once, so reassigning the variable inside the loop does not change what is iterated. In a program that defines generators or uses `Symbol.iterator`/`Symbol.asyncIterator`, an array with its own `Symbol.iterator` property keeps that iterator and its cleanup. Any other value, including one cast to an array type, uses the ordinary iterator steps, and `for await...of` is unchanged.
+
 `for...in` yields enumerable string property names, including inherited names. It checks descriptors without calling getters, skips deleted properties, and lets non-enumerable own properties shadow inherited names. Names are snapshotted when each prototype level is visited. Concurrent additions or prototype changes should not be used for portable enumeration; prototype traversal is bounded to 64 levels.
 
 `for await...of` accepts these synchronous built-ins and custom sync/async protocols inside async functions and application entry, awaiting each yielded value and preserving asynchronous completion/close ordering. It does not unwrap a Promise containing an iterable. See [async iteration](async-guide.md#async-iteration).

@@ -41,7 +41,8 @@ fn valid_route(route: &str) -> bool {
 }
 
 impl Resource {
-    pub(super) fn read_table(reader: &mut Reader<'_>) -> Result<Vec<Self>> {
+    /// `CHECKED` as in `Assets::read`: fixed images skip embedded payloads.
+    pub(super) fn read_table<const CHECKED: bool>(reader: &mut Reader<'_>) -> Result<Vec<Self>> {
         let mut resources: Vec<Self> = Vec::new();
         let mut total = 0usize;
         let mut embedded = 0usize;
@@ -80,7 +81,10 @@ impl Resource {
                     if embedded > MAX_FILE {
                         return Err("embedded raw resources exceed 4 MiB".into());
                     }
-                    if reader.indexed_pixels {
+                    if !CHECKED {
+                        item.offset = Some((reader.position + 16) as u64);
+                        reader.skip(length)?;
+                    } else if reader.indexed_pixels {
                         item.offset = Some((reader.position + 16) as u64);
                         if reader.pixel_checksum(length)? != checksum {
                             return Err("raw resource checksum mismatch".into());
@@ -164,7 +168,14 @@ impl Assets {
             ("checksum".into(), OwnedData::Number(item.checksum as f64)),
             (
                 "storage".into(),
-                OwnedData::String(if item.path.is_some() { "external" } else { "embedded" }.into()),
+                OwnedData::String(
+                    if item.path.is_some() {
+                        "external"
+                    } else {
+                        "embedded"
+                    }
+                    .into(),
+                ),
             ),
         ];
         if let Some(path) = &item.path {
@@ -269,12 +280,13 @@ mod tests {
     fn decode(bytes: Vec<u8>) -> Result<Vec<Resource>> {
         let length = bytes.len();
         let mut source = Cursor::new(bytes);
-        Resource::read_table(&mut Reader {
+        Resource::read_table::<true>(&mut Reader {
             source: &mut source,
             position: 0,
             limit: length,
             boundary_error: "truncated resources",
             indexed_pixels: false,
+            fixed_image: false,
             checksum: u32::MAX,
         })
     }
@@ -366,7 +378,10 @@ mod tests {
             })),
             ..Assets::default()
         };
-        assert!(assets.resource_info("/app.css").legacy_json().contains("70000"));
+        assert!(assets
+            .resource_info("/app.css")
+            .legacy_json()
+            .contains("70000"));
         assert_eq!(opens.get(), 0);
         assert_eq!(
             assets.read_resource(0, 8000, 4096).unwrap(),

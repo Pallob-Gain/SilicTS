@@ -14,7 +14,8 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 	assert.ok(clang, missing);
 	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
 	const transports = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
-	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('static bool http_wakeup_pending('));
+	// The HTTP server group's wakeup helper follows; stop before its guard.
+	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('#ifdef UVM_WITH_HTTP_SERVER\nstatic bool http_wakeup_pending('));
 	const workerStart = native.indexOf('            abandon_dns(j->token);', native.indexOf('static void worker('));
 	const workerCancellation = native.slice(workerStart, native.indexOf('\n        } else {', workerStart));
 	const websocket = transports.slice(transports.indexOf('static void ws_operation('));
@@ -31,6 +32,7 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 #include "uvm_network_request.h"
 #include "uvm_native_transport.h"
 #include "uvm_network_ops.h"
+#define UVM_WITH_HTTP_SERVER 1 /* Server listeners and WSS requests are under test. */
 #define RESOURCES 4
 #define HTTP_SERVER 3
 #define RESOURCE_HTTP_REQUEST 4

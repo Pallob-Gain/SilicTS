@@ -225,3 +225,121 @@ console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11)
 const args=[3,4,5];console.log('spread',calls.sum(...args));
 try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
 `, 'direct-method-library'));
+
+// Class instances, Object.create results, literals and JSON objects share
+// layouts; native slot hits must match prototype lookups and deoptimization.
+test('LLVM class instance layouts preserve accessors, shadowing, deletion and reparenting at O0/O2', options,
+	() => compareSource(`
+class Point {
+	x: number;
+	y: number;
+	label = 'p';
+	constructor(x: number, y: number) { this.x = x; this.y = y; }
+	get sum() { return this.x + this.y; }
+	set both(value: number) { this.x = value; this.y = value; }
+	scale(k: number) { this.x = this.x * k; this.y = this.y * k; return this; }
+}
+class Point3 extends Point {
+	z = 3;
+	constructor(x: number) { super(x, 1); }
+	get sum() { return super.sum + this.z; }
+}
+function layouts(): void {
+	const points: Point[] = [];
+	for (let i = 0; i < 24; i++) {
+		const parsed = JSON.parse('{"k' + (i % 11) + '":' + i + ',"b":[1,"two"]}');
+		const literal = { first: i, second: 'x' };
+		points.push(i % 2 ? new Point(i, literal.first) : new Point3(i));
+		if (i % 5 === 0) console.log('parsed', JSON.stringify(parsed), Object.keys(literal).join(','));
+	}
+	let total = 0;
+	for (let round = 0; round < 3; round++) {
+		for (let i = 0; i < points.length; i++) {
+			const p = points[i];
+			p.x = p.x + 1;
+			total += p.x + p.y + p.sum;
+		}
+	}
+	console.log('total', total);
+	const p = points[3];
+	p.both = 9;
+	console.log('fields', p.x, p.y, p.sum, p.label, Object.keys(p).join(','), JSON.stringify(p));
+	const q = points[4] as Point3;
+	console.log('derived', q.sum, q.z, Object.keys(q).join(','), JSON.stringify(q), q instanceof Point3);
+	delete (q as any).label;
+	q.label = 'again';
+	console.log('readded', Object.keys(q).join(','), q.label, q.scale(2).sum);
+	const child: any = Object.create(p);
+	console.log('inherited', child.x, child.sum, Object.keys(child).length);
+	child.x = 100;
+	child.extra = 'own';
+	for (let i = 0; i < 3; i++) child.x = child.x + i;
+	console.log('shadowed', child.x, p.x, child.sum, Object.keys(child).join(','), JSON.stringify(child));
+	const other = { x: -1, sum: 'plain' };
+	Object.setPrototypeOf(child, other);
+	console.log('reparented', child.x, child.sum, child.extra, Object.getPrototypeOf(child) === other, Object.keys(child).join(','));
+}
+layouts();
+`, 'layout-library', false, 'UVMW'));
+
+// Undecorated classes compile without decorator queues: hidden brands, private
+// values, computed keys and the base class live in one slot array.
+test('LLVM undecorated classes preserve private state, computed keys, static blocks and super at O0/O2', options,
+	() => compareSource(`
+const order: string[] = [];
+const keys = {
+	get alpha() { order.push('key alpha'); return 'alpha' as const; },
+	get beta() { order.push('key beta'); return 'beta' as const; },
+};
+function init<T>(name: string, value: T): T { order.push('init ' + name); return value; }
+class Plain {
+	static #count = init('static #count', 0);
+	static [keys.alpha] = init('static alpha', 1);
+	[keys.beta] = init('beta', 2);
+	#secret = init('#secret', 3);
+	static { order.push('static block ' + this.#count + ' ' + this.alpha); this.#count = 5; }
+	get #twice() { return this.#secret * 2; }
+	set #twice(value: number) { this.#secret = value / 2; }
+	#bump() { return ++this.#secret; }
+	static create() { this.#count++; return new this(); }
+	static get count() { return this.#count; }
+	read() { return [this.#secret, this.#twice, this.#bump()].join('/'); }
+	write(value: number) { this.#twice = value; return this.#secret; }
+	static has(value: object) { return #secret in value; }
+}
+function makeClass(start: number) {
+	return class { #value = start; static check(other: object) { return #value in other; } read() { return this.#value; } };
+}
+class Auto {
+	accessor value = 3;
+	static accessor total = 4;
+	accessor #hidden = 5;
+	bump() { this.#hidden += this.value; return this.#hidden; }
+}
+class Base {
+	base = 1;
+	label: string;
+	constructor(label: string) { this.label = label; }
+	describe() { return 'base ' + this.label; }
+}
+class Derived extends Base {
+	derived = this.base + 1;
+	#extra = this.describe();
+	arrow = () => super.describe() + '!';
+	constructor(label: string, public count: number) { super(label + count); }
+	describe() { return 'derived ' + this.label; }
+	extra() { return this.#extra; }
+}
+function plain(): void {
+	console.log(order.join(','));
+	const instance = Plain.create();
+	console.log(Plain.count, instance.read(), instance.write(40), instance.read(), instance.beta, Plain.alpha, Plain.has(instance), Plain.has({}));
+	const A = makeClass(1), B = makeClass(2), a = new A();
+	console.log(A.check(a), B.check(a), a.read(), new B().read());
+	const auto = new Auto(); auto.value = 10; Auto.total++;
+	console.log(auto.value, Auto.total, auto.bump(), auto.bump(), Object.keys(auto).length);
+	const derived = new Derived('x', 2);
+	console.log(derived.derived, derived.extra(), derived.arrow(), derived.count, derived instanceof Base);
+}
+plain();
+`, 'plain-class-library'));

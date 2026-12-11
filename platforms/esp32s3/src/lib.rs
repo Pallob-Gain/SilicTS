@@ -1150,8 +1150,9 @@ fn refresh_widgets(
                 .iter()
                 .map(|font| {
                     // Fixed AOT generation validated the exact packaged bytes
-                    // and frozen font sidecars on the host. The loader retains
-                    // size/CRC checks and immutable ownership on the device.
+                    // and frozen font sidecars on the host. Embedded faces are
+                    // borrowed from the linked image, which the bootloader's
+                    // image hash covers; external faces keep size/CRC checks.
                     #[cfg(uvm_aot)]
                     let owner = unsafe { runtime.load_fixed_font(font.id) };
                     #[cfg(not(uvm_aot))]

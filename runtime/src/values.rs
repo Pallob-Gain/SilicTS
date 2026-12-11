@@ -30,6 +30,9 @@ const MAX_CONTAINERS: usize = 1024;
 const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
+/// Growths decided from the storage bound before an exact rescan. Bounded scans
+/// stay O(1) amortized while any undeclared growth is still corrected promptly.
+const BOUND_REFRESH: u16 = 256;
 
 #[derive(Clone, Debug)]
 pub(super) struct Property {
@@ -114,8 +117,14 @@ pub(super) struct Registry {
     // growth, so it can only overstate until the next scan. Growth that skipped
     // check_growth would already escape the quota itself.
     storage_bound: std::cell::Cell<Option<usize>>,
+    // Growths decided from the bound since the last exact scan. A periodic
+    // exact refresh keeps any undeclared growth path from going unnoticed.
+    bound_growths: std::cell::Cell<u16>,
     #[cfg(test)]
     storage_scans: std::cell::Cell<usize>,
+    // Tests compare bound decisions against an exact scan on every growth.
+    #[cfg(test)]
+    exact_growth: std::cell::Cell<bool>,
     pub(super) objects: Vec<Weak<RefCell<Object>>>,
     pub(super) arrays: Vec<Weak<RefCell<Array>>>,
     pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
@@ -486,9 +495,10 @@ impl Registry {
         Err("SSR snapshot is unavailable in this firmware".into())
     }
 
-    /// A synchronous, callback-free builder may reuse a conservative heap bound.
-    /// Pass the same external/active `other` budget to every nested mutation.
-    /// Exact scans still precede pressure/limit decisions; no bound escapes the
+    /// A synchronous, callback-free builder may reuse a conservative heap bound,
+    /// seeded from the registry's maintained bound without a scan. Pass the
+    /// same external/active `other` budget to every nested mutation. Exact
+    /// scans still precede pressure/limit decisions; no scoped bound escapes the
     /// operation, including errors. Do not poll/settle native jobs in this scope.
     pub(super) fn with_storage_scope<T>(
         &mut self,
@@ -498,7 +508,7 @@ impl Registry {
             // Nested builders share their enclosing synchronous budget scope.
             return operation(self);
         }
-        let previous = self.json_storage_bound.replace(Some(self.storage_bytes()));
+        let previous = self.json_storage_bound.replace(Some(self.storage_bound()));
         let result = operation(self);
         self.json_storage_bound.set(previous);
         result
@@ -521,6 +531,7 @@ impl Registry {
         self.storage_scans.set(self.storage_scans.get() + 1);
         let bytes = self.scan_storage_bytes();
         self.storage_bound.set(Some(bytes));
+        self.bound_growths.set(0);
         bytes
     }
     /// An upper bound on storage_bytes(), exact after a scan and raised by
@@ -608,17 +619,48 @@ impl Registry {
                 .map(|iterator| iterator.borrow().storage_bytes())
                 .sum::<usize>()
     }
+    #[cfg(test)]
+    fn exact_growth(&self) -> bool {
+        self.exact_growth.get()
+    }
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn exact_growth(&self) -> bool {
+        false
+    }
+    /// Charge `additional` retained bytes against the 4 MiB quota, with `other`
+    /// bytes held outside this registry. Below the 3/4 pressure threshold an
+    /// upper bound decides exactly as the exact total would: neither requests a
+    /// collection nor fails. Only growth near the threshold, and one growth in
+    /// BOUND_REFRESH, scans the heap.
     pub(super) fn check_growth(&self, additional: usize, other: usize) -> Result<()> {
-        let retained = match self.json_storage_bound.get() {
+        const PRESSURE: usize = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        // Duplicate JSON keys can release strings or entire subtrees, and other
+        // releases are never subtracted, so both cached totals only overstate.
+        // Refresh before either the pressure threshold or quota could change
+        // observable behavior.
+        let retained = match self.json_storage_bound.get().or(self.storage_bound.get()) {
             Some(bound)
-                if bound.saturating_add(other).saturating_add(additional)
-                    < MAX_STRING_STORAGE_BYTES * 3 / 4 =>
+                if self.bound_growths.get() < BOUND_REFRESH
+                    && bound.saturating_add(other).saturating_add(additional) < PRESSURE
+                    && !self.exact_growth() =>
             {
+                self.bound_growths.set(self.bound_growths.get() + 1);
+                // The exact total is no larger, so it would also stay below the
+                // threshold: no collection request and no quota error.
+                #[cfg(debug_assertions)]
+                {
+                    let exact = self.scan_storage_bytes();
+                    debug_assert!(
+                        bound >= exact,
+                        "ordinary value storage grew without check_growth"
+                    );
+                    debug_assert!(
+                        exact.saturating_add(other).saturating_add(additional) < PRESSURE
+                    );
+                }
                 bound
             }
-            // Duplicate JSON keys can release strings or entire subtrees. The
-            // cached total is only an upper bound: refresh before either the
-            // pressure threshold or quota could change observable behavior.
             _ => self.storage_bytes(),
         };
         let next_bound = retained.saturating_add(additional);
@@ -674,12 +716,12 @@ impl Registry {
         other: usize,
     ) -> Result<Value> {
         self.room(OBJECT_BYTES, other)?;
+        // Class instances and Object.create results share shapes too: own
+        // plain data slots shadow every prototype property, so a slot hit has
+        // the same result as the prototype walk. Changing the prototype later
+        // still deopts to a dictionary.
         let o = Rc::new(RefCell::new(Object {
-            properties: if prototype.is_none() {
-                self.shapes.empty()
-            } else {
-                Properties::default()
-            },
+            properties: self.shapes.empty(),
             prototype,
             constructor: None,
             private: Vec::new(),
@@ -762,10 +804,53 @@ impl Registry {
         }
         Ok(())
     }
+    /// `put(object, Property::data(key.into(), value), other)`, allocating the
+    /// key only when the object's layout does not already record it.
+    pub(super) fn put_data(
+        &mut self,
+        object: &Rc<RefCell<Object>>,
+        key: &str,
+        value: Value,
+        other: usize,
+    ) -> Result<()> {
+        if key.len() > MAX_STRING_BYTES {
+            return Err("property key exceeds 65536 bytes".into());
+        }
+        let (index, previous) = {
+            let object = object.borrow();
+            let index = object.properties.find(key);
+            let previous = index
+                .and_then(|index| object.properties.get(index))
+                .map_or(0, |property| property.bytes());
+            (index, previous)
+        };
+        let bytes = key.len() + 3 * VALUE_BYTES + value.string_bytes();
+        self.check_growth(bytes.saturating_sub(previous), other)?;
+        let mut object = object.borrow_mut();
+        if let Some(index) = index {
+            object.properties.replace_data(index, key, value);
+        } else {
+            if object.properties.len() >= MAX_ITEMS {
+                return Err("object exceeds 65536 properties".into());
+            }
+            self.shapes.push_data(&mut object.properties, key, value);
+        }
+        Ok(())
+    }
     pub(super) fn set(
         &mut self,
         target: &Value,
         key: String,
+        value: Value,
+        other: usize,
+    ) -> Result<Value> {
+        self.set_key(target, &key, value, other)
+    }
+    /// An ordinary assignment `target[key] = value`; returns the value.
+    pub(super) fn set_key(
+        &mut self,
+        target: &Value,
+        key: &str,
         value: Value,
         other: usize,
     ) -> Result<Value> {
@@ -779,10 +864,10 @@ impl Registry {
                     object.properties.is_packed() && object.prototype.is_none() && object.constructor.is_none()
                 };
                 if direct {
-                    self.put(o, Property::data(key, value.clone()), other)?;
+                    self.put_data(o, key, value.clone(), other)?;
                     return Ok(value);
                 }
-                if let Some((accessor, writable)) = property(o, &key, |p| (p.accessor, p.writable))?
+                if let Some((accessor, writable)) = property(o, key, |p| (p.accessor, p.writable))?
                 {
                     if accessor {
                         return Err("accessor assignment requires its setter invocation".into());
@@ -791,15 +876,26 @@ impl Registry {
                         return Err("cannot assign a read-only property".into());
                     }
                 }
-                let mut p = o
-                    .borrow()
-                    .properties
-                    .iter()
-                    .find(|p| p.key == key)
-                    .map(PropertyRef::to_owned)
-                    .unwrap_or_else(|| Property::data(key, Value::Undefined));
-                p.value = value.clone();
-                self.put(o, p, other)?;
+                // An own descriptor keeps its key and flags; only the value and
+                // its string bytes change. Otherwise a new own data property
+                // shadows whatever the prototype chain held.
+                let own = {
+                    let object = o.borrow();
+                    object.properties.find(key).map(|index| {
+                        let previous = object.properties.get(index).unwrap().value.string_bytes();
+                        (index, previous)
+                    })
+                };
+                match own {
+                    Some((index, previous)) => {
+                        if key.len() > MAX_STRING_BYTES {
+                            return Err("property key exceeds 65536 bytes".into());
+                        }
+                        self.check_growth(value.string_bytes().saturating_sub(previous), other)?;
+                        o.borrow_mut().properties.set_value(index, value.clone());
+                    }
+                    None => self.put_data(o, key, value.clone(), other)?,
+                }
             }
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Value::RegExp(_) => {
@@ -810,7 +906,7 @@ impl Registry {
             }
             Value::Array(a) => {
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
-                if key != "length" && array_index(&key).is_none() {
+                if key != "length" && array_index(key).is_none() {
                     let existing = a.borrow().named_properties.clone();
                     let properties = if let Some(properties) = existing {
                         properties
@@ -821,7 +917,7 @@ impl Registry {
                         a.borrow_mut().named_properties = Some(properties.clone());
                         properties
                     };
-                    return self.set(&Value::Object(properties), key, value, other);
+                    return self.set_key(&Value::Object(properties), key, value, other);
                 }
                 if key == "length" {
                     let n = number(&value)?;
@@ -834,7 +930,7 @@ impl Registry {
                     a.borrow_mut().items.resize(n as usize, None);
                 } else {
                     let index =
-                        array_index(&key).ok_or("arrays support indexed properties and length")?;
+                        array_index(key).ok_or("arrays support indexed properties and length")?;
                     if index >= MAX_ITEMS {
                         return Err("ordinary array exceeds 65536 elements".into());
                     }
@@ -971,7 +1067,7 @@ impl Registry {
                 (Value::Frozen(frozen), _) => frozen.get(args[1])?,
                 _ => get(args[0], &key_ref(args[1])?)?,
             },
-            2 => self.set(args[0], key(args[1])?, args[2].clone(), other)?,
+            2 => self.set_key(args[0], &key_ref(args[1])?, args[2].clone(), other)?,
             3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
                 (Value::Array(array), Some(index)) => {
                     array.borrow().items.get(index).is_some_and(Option::is_some)
@@ -1258,19 +1354,27 @@ impl Registry {
             }
             24 => {
                 let o = object(args[0])?;
-                let k = key(args[1])?;
+                let k = key_ref(args[1])?;
                 if o.borrow()
                     .properties
                     .iter()
-                    .any(|p| p.key == k && !p.configurable)
+                    .any(|p| p.key == &*k && !p.configurable)
                 {
                     return Err("property is not configurable".into());
                 }
-                let mut p = Property::data(k, args[2].clone());
-                p.writable = args[3].boolean()?;
-                p.enumerable = args[4].boolean()?;
-                p.configurable = args[5].boolean()?;
-                self.put(o, p, other)?;
+                let writable = args[3].boolean()?;
+                let enumerable = args[4].boolean()?;
+                let configurable = args[5].boolean()?;
+                if writable && enumerable && configurable {
+                    // Class fields: an ordinary data property keeps its shape.
+                    self.put_data(o, &k, args[2].clone(), other)?;
+                } else {
+                    let mut p = Property::data(k.into_owned(), args[2].clone());
+                    p.writable = writable;
+                    p.enumerable = enumerable;
+                    p.configurable = configurable;
+                    self.put(o, p, other)?;
+                }
                 args[0].clone()
             }
             25 => {
@@ -1736,9 +1840,9 @@ fn to_string(value: &Value, depth: usize) -> Result<String> {
     }
 }
 
+const UNPAIRED_SURROGATE: &str = "operation produces an unpaired UTF-16 surrogate (unsupported)";
 fn utf16(units: &[u16]) -> Result<String> {
-    String::from_utf16(units)
-        .map_err(|_| "operation produces an unpaired UTF-16 surrogate (unsupported)".into())
+    String::from_utf16(units).map_err(|_| UNPAIRED_SURROGATE.into())
 }
 fn position(value: &Value, len: usize, default: usize) -> Result<usize> {
     if matches!(value, Value::Undefined) {
@@ -2198,12 +2302,14 @@ fn json_value(
     Ok(true)
 }
 struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 impl<'a> JsonParser<'a> {
     fn new(text: &'a str) -> Self {
         Self {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         }
@@ -2245,25 +2351,44 @@ impl<'a> JsonParser<'a> {
         }
         Ok(result)
     }
-    fn text(&mut self) -> Result<String> {
+    /// A JSON string's contents. Escape-free strings borrow the input; others
+    /// decode straight to UTF-8, pairing `\u` surrogate escapes. An unpaired
+    /// surrogate fails only when its string closes, as UTF-16 decoding of the
+    /// whole string did, so a later syntax error in it still takes precedence.
+    fn text(&mut self) -> Result<std::borrow::Cow<'a, str>> {
         if !self.take(b'"') {
             return Err("invalid JSON string".into());
         }
-        let mut units = Vec::new();
+        let mut decoded: Option<String> = None;
+        // A `\u` high surrogate still waiting for its low half.
+        let mut high: Option<u16> = None;
+        let mut unpaired = false;
         let mut start = self.pos;
         loop {
             let byte = *self.bytes.get(self.pos).ok_or("unterminated JSON string")?;
             if byte == b'"' || byte == b'\\' {
-                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid JSON UTF-8")?;
-                units.extend(chunk.encode_utf16());
+                // Both delimiters are ASCII, so the chunk ends on a character
+                // boundary of the (valid UTF-8) input.
+                let chunk = &self.text[start..self.pos];
                 self.pos += 1;
+                if byte == b'"' && decoded.is_none() {
+                    return Ok(std::borrow::Cow::Borrowed(chunk));
+                }
+                let out = decoded.get_or_insert_with(String::new);
+                if !chunk.is_empty() {
+                    // Literal text never begins with a low surrogate.
+                    unpaired |= high.take().is_some();
+                    out.push_str(chunk);
+                }
                 if byte == b'"' {
-                    return utf16(&units);
+                    if unpaired || high.is_some() {
+                        return Err(UNPAIRED_SURROGATE.into());
+                    }
+                    return Ok(std::borrow::Cow::Owned(decoded.unwrap_or_default()));
                 }
                 let escaped = *self.bytes.get(self.pos).ok_or("invalid JSON escape")?;
                 self.pos += 1;
-                units.push(match escaped {
+                let unit = match escaped {
                     b'"' => 34,
                     b'\\' => 92,
                     b'/' => 47,
@@ -2283,7 +2408,25 @@ impl<'a> JsonParser<'a> {
                         u16::from_str_radix(text, 16).map_err(|_| "invalid JSON unicode escape")?
                     }
                     _ => return Err("invalid JSON escape".into()),
-                });
+                };
+                match unit {
+                    0xd800..=0xdbff => unpaired |= high.replace(unit).is_some(),
+                    0xdc00..=0xdfff => match high.take() {
+                        Some(lead) => out.push(
+                            char::from_u32(
+                                0x10000
+                                    + ((u32::from(lead) - 0xd800) << 10)
+                                    + (u32::from(unit) - 0xdc00),
+                            )
+                            .unwrap(),
+                        ),
+                        None => unpaired = true,
+                    },
+                    _ => {
+                        unpaired |= high.take().is_some();
+                        out.push(char::from_u32(u32::from(unit)).unwrap());
+                    }
+                }
                 start = self.pos;
             } else if byte < 32 {
                 return Err("invalid JSON string control character".into());
@@ -2299,20 +2442,26 @@ impl<'a> JsonParser<'a> {
         self.space();
         let byte = *self.bytes.get(self.pos).ok_or("unexpected JSON end")?;
         match byte {
-            b'"' => Ok(Value::String(self.text()?)),
+            b'"' => Ok(Value::String(self.text()?.into_owned())),
             b'{' => {
                 self.pos += 1;
                 let value = registry.new_object(None, other)?;
                 if self.take(b'}') {
                     return Ok(value);
                 }
+                let Value::Object(object) = &value else {
+                    unreachable!()
+                };
                 loop {
                     let key = self.text()?;
                     if !self.take(b':') {
                         return Err("invalid JSON object separator".into());
                     }
                     let item = self.value(registry, other, depth + 1)?;
-                    registry.set(&value, key, item, other)?;
+                    // A parsed object has no prototype and only plain data
+                    // properties, so assignment is a plain put; a duplicate key
+                    // replaces its value in place.
+                    registry.put_data(object, &key, item, other)?;
                     if self.take(b'}') {
                         break;
                     }
@@ -2328,10 +2477,18 @@ impl<'a> JsonParser<'a> {
                 if self.take(b']') {
                     return Ok(value);
                 }
+                let Value::Array(array) = &value else {
+                    unreachable!()
+                };
                 let mut i = 0;
                 loop {
                     let item = self.value(registry, other, depth + 1)?;
-                    registry.set(&value, i.to_string(), item, other)?;
+                    // Element `i` of a parsed array is always its next one.
+                    if i >= MAX_ITEMS {
+                        return Err("ordinary array exceeds 65536 elements".into());
+                    }
+                    registry.check_growth(VALUE_BYTES + item.string_bytes(), other)?;
+                    array.borrow_mut().items.push(Some(item));
                     i += 1;
                     if self.take(b']') {
                         break;
@@ -2402,6 +2559,17 @@ impl<'a> JsonParser<'a> {
                     if begin == self.pos {
                         return Err("invalid JSON exponent".into());
                     }
+                }
+                // Integers of at most 15 digits are exact doubles; summing their
+                // digits gives the same value as decimal parsing, including -0.
+                let negative = self.bytes[start] == b'-';
+                let digits = &self.bytes[start + usize::from(negative)..self.pos];
+                if digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit) {
+                    let magnitude = digits
+                        .iter()
+                        .fold(0u64, |sum, digit| sum * 10 + u64::from(digit - b'0'))
+                        as f64;
+                    return Ok(Value::Number(if negative { -magnitude } else { magnitude }));
                 }
                 let text = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid JSON number")?;
@@ -2815,14 +2983,538 @@ mod tests {
         let parsed = if cached {
             JsonParser::new(text).parse(&mut registry, other)
         } else {
-            // The original parser and exact per-mutation accounting remain
-            // available as an independent oracle for the scoped fast path.
+            // The unscoped parser with an exact scan on every growth remains
+            // available as an independent oracle for the bounded fast path.
+            registry.exact_growth.set(true);
             JsonParser::new(text).parse_value(&mut registry, other)
         };
         assert_eq!(registry.json_storage_bound.get(), None);
         let storage = registry.storage_bytes();
         let serialized = parsed.and_then(|value| registry.operation(128, &[&value], 0));
         (serialized, storage, registry.gc_requested.get())
+    }
+
+    /// A deterministic xorshift generator for decision-identity tests.
+    struct Random(u64);
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// One step of the bound-vs-exact oracle, applied identically to both.
+    fn growth_step(
+        registry: &mut Registry,
+        roots: &mut Vec<Value>,
+        op: usize,
+        pick: usize,
+        text: &str,
+        other: usize,
+    ) -> String {
+        let target = (!roots.is_empty()).then(|| roots[pick % roots.len()].clone());
+        let result = match (op, target) {
+            (0, _) => registry.new_object(None, other).map(|v| roots.push(v)),
+            (1, _) => registry
+                .new_array(vec![Some(s(text)), None], other)
+                .map(|v| roots.push(v)),
+            (2, Some(target @ Value::Object(_))) => registry
+                .set(&target, format!("k{}", pick % 5), s(text), other)
+                .map(drop),
+            (2, Some(target)) => registry
+                .set(&target, (pick % 9).to_string(), s(text), other)
+                .map(drop),
+            (3, Some(Value::Object(object))) => {
+                registry.put_data(&object, &format!("p{}", pick % 3), s(text), other)
+            }
+            (4, Some(_)) => {
+                roots.swap_remove(pick % roots.len());
+                Ok(())
+            }
+            (5, Some(target)) => registry
+                .operation(25, &[&target, &s(&format!("k{}", pick % 5))], other)
+                .map(drop),
+            (6, _) => {
+                let json =
+                    format!("{{\"a\":\"{text}\",\"b\":[1,\"{text}\",{{\"c\":null}}],\"a\":2}}");
+                registry
+                    .operation(129, &[&s(&json)], other)
+                    .map(|v| roots.push(v))
+            }
+            (7, Some(target @ Value::Array(_))) => registry
+                .operation(6, &[&target, &s(text), &n(1.)], other)
+                .map(drop),
+            // A shrinking rewrite leaves the bound above the exact figure.
+            (8, Some(target @ Value::Object(_))) => {
+                registry.set(&target, "k0".into(), s(""), other).map(drop)
+            }
+            (9, Some(target)) => registry
+                .operation(
+                    24,
+                    &[
+                        &target,
+                        &s("d"),
+                        &s(text),
+                        &Value::Bool(pick % 2 == 0),
+                        &Value::Bool(true),
+                        &Value::Bool(true),
+                    ],
+                    other,
+                )
+                .map(drop),
+            _ => Ok(()),
+        };
+        format!("{result:?} gc={}", registry.gc_requested.get())
+    }
+
+    #[test]
+    fn bound_growth_decisions_match_exact_scans() {
+        const PRESSURE: usize = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        let mut bounded = Registry::default();
+        let mut exact = Registry::default();
+        exact.exact_growth.set(true);
+        let (mut bounded_roots, mut exact_roots) = (Vec::new(), Vec::new());
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let mut failures = 0;
+        for step in 0..8000 {
+            let op = random.below(10);
+            let pick = random.next() as usize;
+            // Rare 64 KiB strings bring the heap itself near the threshold.
+            let size = [0, 1, 7, 64, 300, 4096][random.below(6)];
+            let text = "x".repeat(if random.below(64) == 0 { 65536 } else { size });
+            let current = bounded.scan_storage_bytes();
+            assert_eq!(current, exact.scan_storage_bytes(), "step {step}");
+            // Put totals on both sides of the collection threshold and quota.
+            let near = |limit: usize, random: &mut Random| {
+                limit
+                    .saturating_sub(current)
+                    .saturating_add_signed(random.below(140_001) as isize - 70_000)
+            };
+            let other = match random.below(6) {
+                0 | 1 => 0,
+                2 => near(PRESSURE, &mut random),
+                3 => near(MAX_STRING_STORAGE_BYTES, &mut random),
+                _ => random.below(PRESSURE),
+            };
+            let left = growth_step(&mut bounded, &mut bounded_roots, op, pick, &text, other);
+            let right = growth_step(&mut exact, &mut exact_roots, op, pick, &text, other);
+            assert_eq!(left, right, "step {step} op {op} other {other}");
+            failures += usize::from(left.starts_with("Err"));
+            if random.below(16) == 0 {
+                // As a collection would.
+                bounded.gc_requested.set(false);
+                exact.gc_requested.set(false);
+            }
+            if bounded_roots.len() > 900 {
+                bounded_roots.truncate(200);
+                exact_roots.truncate(200);
+            }
+        }
+        assert_eq!(bounded.storage_bytes(), exact.storage_bytes());
+        // Both outcomes were exercised, and thousands of growths were decided
+        // from the bound rather than a scan.
+        assert!(failures > 100, "{failures}");
+        let scans = (bounded.storage_scans.get(), exact.storage_scans.get());
+        eprintln!("BOUND_ORACLE steps=8000 failures={failures} scans(bounded,exact)={scans:?}");
+        assert!(scans.0 + 2000 < scans.1, "{scans:?}");
+    }
+
+    #[test]
+    fn ordinary_growth_rescans_only_as_a_periodic_safety_net() {
+        let mut r = Registry::default();
+        let object = r.new_object(None, 0).unwrap();
+        r.storage_bytes();
+        r.storage_scans.set(0);
+        for i in 0..usize::from(BOUND_REFRESH) {
+            r.set(&object, format!("k{}", i % 32), n(i as f64), 0)
+                .unwrap();
+        }
+        assert_eq!(r.storage_scans.get(), 0);
+        r.set(&object, "last".into(), n(0.), 0).unwrap();
+        assert_eq!(r.storage_scans.get(), 1);
+        // Within reach of the collection threshold, growth is decided exactly.
+        r.storage_scans.set(0);
+        r.set(
+            &object,
+            "last".into(),
+            n(1.),
+            MAX_STRING_STORAGE_BYTES * 3 / 4,
+        )
+        .unwrap();
+        assert_eq!(r.storage_scans.get(), 1);
+        assert!(!r.gc_requested.get());
+        r.set(
+            &object,
+            "grown".into(),
+            n(1.),
+            MAX_STRING_STORAGE_BYTES * 3 / 4,
+        )
+        .unwrap();
+        assert_eq!(r.storage_scans.get(), 2);
+        assert!(r.gc_requested.get());
+    }
+
+    /// Runs one instance scenario and records every observable result.
+    fn instance_scenario(registry: &mut Registry, shaped: bool) -> Vec<String> {
+        let mut log = Vec::new();
+        let proto = run(registry, 0, &[Value::Null]);
+        registry
+            .set(&proto, "shared".into(), s("proto"), 0)
+            .unwrap();
+        run(
+            registry,
+            20,
+            &[
+                proto.clone(),
+                s("accessor"),
+                Value::Undefined,
+                Value::Undefined,
+            ],
+        );
+        run(
+            registry,
+            24,
+            &[
+                proto.clone(),
+                s("fixed"),
+                n(1.),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true),
+            ],
+        );
+        let instance = run(registry, 0, &[proto.clone()]);
+        let representation = |value: &Value| {
+            let Value::Object(object) = value else {
+                unreachable!()
+            };
+            object.borrow().properties.shape_id().is_some()
+        };
+        let observe = |registry: &mut Registry, label: &str| {
+            let reads = ["x", "y", "shared", "fixed", "accessor", "missing", "z"]
+                .map(|key| format!("{:?}/{:?}", get(&instance, key), has(&instance, key)));
+            format!(
+                "{label}: {:?} {:?} {:?} {:?} {}",
+                registry.operation(128, &[&instance], 0),
+                keys(&instance),
+                reads,
+                get(&proto, "shared"),
+                registry.scan_storage_bytes(),
+            )
+        };
+        assert_eq!(representation(&instance), shaped);
+        let store = |registry: &mut Registry, key: &str, value: Value| {
+            format!(
+                "{:?}",
+                registry.operation(2, &[&instance, &s(key), &value], 0)
+            )
+        };
+        log.push(store(registry, "x", n(1.)));
+        log.push(store(registry, "y", s("two")));
+        // An own data property shadows the prototype's.
+        log.push(store(registry, "shared", s("own")));
+        // A read-only or accessor prototype property rejects ordinary stores.
+        log.push(store(registry, "fixed", n(2.)));
+        log.push(store(registry, "accessor", n(3.)));
+        log.push(store(registry, "y", s("a longer replacement")));
+        log.push(observe(registry, "stores"));
+        assert_eq!(representation(&instance), shaped);
+        // Class fields define ordinary data properties and keep the layout.
+        run(
+            registry,
+            24,
+            &[
+                instance.clone(),
+                s("z"),
+                n(4.),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(true),
+            ],
+        );
+        log.push(observe(registry, "field"));
+        assert_eq!(representation(&instance), shaped);
+        // Any other descriptor deopts and keeps descriptor semantics.
+        run(
+            registry,
+            24,
+            &[
+                instance.clone(),
+                s("hidden"),
+                n(5.),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+            ],
+        );
+        log.push(store(registry, "hidden", n(6.)));
+        log.push(observe(registry, "descriptor"));
+        assert!(!representation(&instance));
+        // Deleting and re-adding moves the key to the end of enumeration.
+        run(registry, 25, &[instance.clone(), s("x")]);
+        log.push(store(registry, "x", n(7.)));
+        log.push(observe(registry, "delete"));
+        // A new prototype changes inherited lookups.
+        let other = run(registry, 0, &[Value::Null]);
+        registry
+            .set(&other, "missing".into(), s("found"), 0)
+            .unwrap();
+        run(registry, 22, &[instance.clone(), other.clone()]);
+        log.push(store(registry, "fixed", n(8.)));
+        log.push(observe(registry, "prototype"));
+        // A second instance stays shaped until its own prototype changes.
+        let second = run(registry, 0, &[proto.clone()]);
+        registry.set(&second, "x".into(), n(1.), 0).unwrap();
+        assert_eq!(representation(&second), shaped);
+        run(registry, 22, &[second.clone(), Value::Null]);
+        assert!(!representation(&second));
+        log.push(format!("{:?} {:?}", get(&second, "shared"), keys(&second)));
+        log
+    }
+
+    #[test]
+    fn shaped_class_instances_match_dictionary_semantics() {
+        let mut shaped = Registry::default();
+        let mut dictionary = Registry::default();
+        dictionary.shapes.disable();
+        let expected = instance_scenario(&mut dictionary, false);
+        assert_eq!(instance_scenario(&mut shaped, true), expected);
+        assert!(expected[3].contains("read-only"), "{expected:?}");
+        assert!(expected[4].contains("setter"), "{expected:?}");
+        assert_eq!(shaped.storage_bytes(), dictionary.storage_bytes());
+    }
+
+    #[test]
+    fn put_data_matches_put_of_a_data_property() {
+        for shaped in [true, false] {
+            let mut by_value = Registry::default();
+            let mut by_key = Registry::default();
+            if !shaped {
+                by_value.shapes.disable();
+                by_key.shapes.disable();
+            }
+            let first = by_value.new_object(None, 0).unwrap();
+            let second = by_key.new_object(None, 0).unwrap();
+            let (Value::Object(first_object), Value::Object(second_object)) = (&first, &second)
+            else {
+                unreachable!()
+            };
+            let long = "k".repeat(MAX_STRING_BYTES + 1);
+            for (key, value, other) in [
+                ("a", n(1.), 0),
+                ("a", s("longer"), 0),
+                ("e", n(1.), 0),
+                ("c", s("x"), MAX_STRING_STORAGE_BYTES),
+                (long.as_str(), n(3.), 0),
+                ("d", s(&"y".repeat(300)), MAX_STRING_STORAGE_BYTES * 3 / 4),
+                ("a", s(""), MAX_STRING_STORAGE_BYTES),
+                // An accessor makes the object a dictionary; a data put then
+                // replaces the whole descriptor.
+                ("b", Value::Undefined, usize::MAX),
+                ("b", n(2.), 0),
+                ("f", s("z"), 0),
+                ("a", s("again"), 0),
+            ] {
+                if other == usize::MAX {
+                    let mut accessor = Property::data(key.into(), value);
+                    accessor.accessor = true;
+                    by_value.put(first_object, accessor.clone(), 0).unwrap();
+                    by_key.put(second_object, accessor, 0).unwrap();
+                    continue;
+                }
+                let left = by_value.put(
+                    first_object,
+                    Property::data(key.into(), value.clone()),
+                    other,
+                );
+                let right = by_key.put_data(second_object, key, value, other);
+                assert_eq!(left, right);
+                assert_eq!(by_value.gc_requested.get(), by_key.gc_requested.get());
+                assert_eq!(by_value.scan_storage_bytes(), by_key.scan_storage_bytes());
+                assert_eq!(
+                    by_value.operation(128, &[&first], 0),
+                    by_key.operation(128, &[&second], 0)
+                );
+                assert_eq!(
+                    get(&first, "b").map(|_| has(&first, "b")),
+                    get(&second, "b").map(|_| has(&second, "b"))
+                );
+            }
+        }
+    }
+
+    /// The JSON string decoder this parser used before decoding to UTF-8.
+    fn utf16_json_text(bytes: &[u8]) -> Result<(String, usize)> {
+        let mut pos = 0;
+        if bytes.first() != Some(&b'"') {
+            return Err("invalid JSON string".into());
+        }
+        pos += 1;
+        let mut units = Vec::new();
+        let mut start = pos;
+        loop {
+            let byte = *bytes.get(pos).ok_or("unterminated JSON string")?;
+            if byte == b'"' || byte == b'\\' {
+                let chunk =
+                    std::str::from_utf8(&bytes[start..pos]).map_err(|_| "invalid JSON UTF-8")?;
+                units.extend(chunk.encode_utf16());
+                pos += 1;
+                if byte == b'"' {
+                    return utf16(&units).map(|text| (text, pos));
+                }
+                let escaped = *bytes.get(pos).ok_or("invalid JSON escape")?;
+                pos += 1;
+                units.push(match escaped {
+                    b'"' => 34,
+                    b'\\' => 92,
+                    b'/' => 47,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => 10,
+                    b'r' => 13,
+                    b't' => 9,
+                    b'u' => {
+                        let raw = bytes
+                            .get(pos..pos + 4)
+                            .ok_or("invalid JSON unicode escape")?;
+                        pos += 4;
+                        let text =
+                            std::str::from_utf8(raw).map_err(|_| "invalid JSON unicode escape")?;
+                        u16::from_str_radix(text, 16).map_err(|_| "invalid JSON unicode escape")?
+                    }
+                    _ => return Err("invalid JSON escape".into()),
+                });
+                start = pos;
+            } else if byte < 32 {
+                return Err("invalid JSON string control character".into());
+            } else {
+                pos += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn json_strings_decode_like_the_utf16_round_trip() {
+        let mut corpus: Vec<String> = [
+            r#""plain""#,
+            r#""""#,
+            r#""a\u00e9b\/\b\f\n\r\t\"\\""#,
+            r#""\ud83d\ude00 smile""#,
+            r#""\ud83d""#,
+            r#""\ude00""#,
+            r#""\ud83dx""#,
+            r#""\ud83d\ud83d\ude00""#,
+            r#""\ud83d\n""#,
+            r#""\ud83d\u0041""#,
+            r#""\ud800\x""#,
+            r#""\ud800"#,
+            "\"\\ud800\u{1}\"",
+            r#""\u+041""#,
+            r#""\u12""#,
+            "\"\\u00\u{e9}\"",
+            "\"\\u\u{e9}\u{e9}\"",
+            "\"caf\u{e9} \u{1f600}\"",
+            "\"\\\u{e9}\"",
+            r#""\ud83d\ude00\ude00""#,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let alphabet = [
+            "\"",
+            "\\",
+            "u",
+            "d",
+            "8",
+            "0",
+            "c",
+            "e",
+            "a",
+            "f",
+            "n",
+            "+",
+            "\u{e9}",
+            "\u{1f600}",
+            "\u{1}",
+            "x",
+            "\\u",
+            "\\ud83d",
+            "\\ude00",
+            "\\ud800",
+            "\\u0041",
+        ];
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        for _ in 0..30_000 {
+            let mut text = String::from("\"");
+            for _ in 0..random.below(12) {
+                text.push_str(alphabet[random.below(alphabet.len())]);
+            }
+            if random.below(4) != 0 {
+                text.push('"');
+            }
+            corpus.push(text);
+        }
+        for text in &corpus {
+            let mut parser = JsonParser::new(text);
+            let decoded = parser.text().map(|value| (value.into_owned(), parser.pos));
+            assert_eq!(decoded, utf16_json_text(text.as_bytes()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn json_integer_fast_path_matches_decimal_parsing() {
+        let mut corpus: Vec<String> = [
+            "0",
+            "-0",
+            "7",
+            "-7",
+            "123456789012345",
+            "-999999999999999",
+            "1234567890123456",
+            "9007199254740993",
+            "0.5",
+            "-0.0",
+            "1e3",
+            "1E-3",
+            "10",
+            "100000000000000",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let mut random = Random(0x1234_5678_9abc_def1);
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            if random.below(2) == 0 {
+                text.push('-');
+            }
+            let digits = 1 + random.below(18);
+            text.push(char::from(b'1' + random.below(9) as u8));
+            for _ in 1..digits {
+                text.push(char::from(b'0' + random.below(10) as u8));
+            }
+            match random.below(4) {
+                0 => text.push_str(".25"),
+                1 => text.push_str("e2"),
+                _ => {}
+            }
+            corpus.push(text);
+        }
+        let mut registry = Registry::default();
+        for text in &corpus {
+            let Value::Number(parsed) = JsonParser::new(text).parse(&mut registry, 0).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                parsed.to_bits(),
+                text.parse::<f64>().unwrap().to_bits(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2946,13 +3638,16 @@ mod tests {
         let mut exact = Registry::default();
         let cached_roots = json_live_heap(&mut cached, 320);
         let exact_roots = json_live_heap(&mut exact, 320);
+        exact.exact_growth.set(true);
+        // Start both from an exact scan; the bounded parse then needs none.
+        cached.storage_bytes();
         cached.storage_scans.set(0);
         exact.storage_scans.set(0);
         let cached_value = JsonParser::new(DECODER_JSON).parse(&mut cached, 0).unwrap();
         let exact_value = JsonParser::new(DECODER_JSON)
             .parse_value(&mut exact, 0)
             .unwrap();
-        assert_eq!(cached.storage_scans.get(), 1);
+        assert_eq!(cached.storage_scans.get(), 0);
         assert_eq!(exact.storage_scans.get(), 21);
         assert_eq!(cached.storage_bytes(), exact.storage_bytes());
         assert_eq!(
@@ -2983,7 +3678,15 @@ mod tests {
             }
             let elapsed = started.elapsed();
             let scans = registry.storage_scans.get();
-            assert_eq!(scans, iterations * if scoped { 1 } else { 21 });
+            // The bounded parser rescans only as the periodic safety net.
+            if scoped {
+                assert!(
+                    scans <= iterations * 21 / usize::from(BOUND_REFRESH) + 1,
+                    "{scans}"
+                );
+            } else {
+                assert_eq!(scans, iterations * 21);
+            }
             measurements.push((label, elapsed.as_nanos(), scans));
         }
         eprintln!("JSON_BENCH live_nodes=320 heap_bytes={} iterations={iterations} measurements={measurements:?}", cached.storage_bytes());

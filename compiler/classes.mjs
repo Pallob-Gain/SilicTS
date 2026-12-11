@@ -8,6 +8,16 @@ const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?
 const nameText = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) ? node.text : undefined;
 const isAutoAccessor = node => node.modifiers?.some(item => item.kind === ts.SyntaxKind.AccessorKeyword) ?? false;
 const inside = (node, parent) => { for (let current = node; current; current = current.parent) if (current === parent) return true; return false; };
+const omitted = member => ts.isConstructorDeclaration(member) || ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member) ||
+	(member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword || modifier.kind === ts.SyntaxKind.AbstractKeyword) ?? false);
+const dataField = member => ts.isPropertyDeclaration(member) && !isAutoAccessor(member);
+const privateGroup = member => `${isStatic(member)}:${member.name.text}`;
+// Whether a subtree reads a class's hidden values: a private name or super.
+const usesHidden = node => {
+	let found = false;
+	const visit = child => { if (found) return; if (ts.isPrivateIdentifier(child) || child.kind === ts.SyntaxKind.SuperKeyword) found = true; else ts.forEachChild(child, visit); };
+	visit(node); return found;
+};
 
 export class ClassLanguage {
 	constructor(compiler) { this.compiler = compiler; this.records = new Map(); this.sequence = 0; }
@@ -53,11 +63,101 @@ export class ClassLanguage {
 	}
 	record(node) {
 		if (this.records.has(node)) return this.records.get(node);
+		for (const member of node.members) if (ts.isIndexSignatureDeclaration(member))
+			this.compiler.fail(member, 'Class index signatures are unsupported; use an explicitly typed dictionary for indexed storage');
 		const record = { node, id: this.sequence++, name: node.name?.text ?? 'AnonymousClass', token: Symbol('class environment'),
 			members: [...node.members].filter(member => !this.compiler.unusedClassMembers?.has(member)) };
 		record.constructor = record.members.find(ts.isConstructorDeclaration);
 		record.base = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+		// Without decorators every initializer queue is provably empty, so the
+		// class is defined directly (plainDefinition) instead of through the
+		// decorator-capable environment object.
+		record.plain = !decorators(node).length && !record.members.some(member => decorators(member).length);
+		if (record.plain) this.layout(record);
 		this.records.set(node, record); return record;
+	}
+	/**
+	 * Slots of a plain class's hidden array, in the order plainDefinition pushes
+	 * them: the base class, private brands and auto-accessor storage, then private
+	 * method/accessor values and computed field keys in member order. A class
+	 * with no slots has no hidden array and its members capture nothing for it.
+	 */
+	layout(record) {
+		const slots = new Map(), add = name => slots.set(name, slots.size);
+		record.privateGroups = new Map();
+		if (record.base) add('base');
+		for (const [index, member] of record.members.entries()) {
+			if (!member.name || (!ts.isPrivateIdentifier(member.name) && !isAutoAccessor(member))) continue;
+			const group = ts.isPrivateIdentifier(member.name) ? privateGroup(member) : `auto:${index}`;
+			const first = record.privateGroups.get(group) ?? index; record.privateGroups.set(group, first); member.silictsPrivateFirst = first;
+			if (first === index) add(`brand${index}`);
+			if (ts.isPrivateIdentifier(member.name) && isAutoAccessor(member)) add(`backing${index}`);
+		}
+		for (const [index, member] of record.members.entries()) {
+			if (omitted(member)) continue;
+			if (ts.isPrivateIdentifier(member.name) && !dataField(member) && member.silictsPrivateFirst === index) add(`privateValue${index}`);
+			if (dataField(member) && ts.isComputedPropertyName(member.name)) add(`key${index}`);
+		}
+		record.slots = slots;
+		record.table = slots.size > 0;
+	}
+	/** Whether a callable in a class body captures the class environment. */
+	needsEnvironment(record, node) { return !record.plain || (record.table && usesHidden(node)); }
+	/** Reads one hidden slot of a plain class. */
+	hidden(fn, record, name, node, environment = this.environment(fn, record, node)) {
+		const slot = record.slots.get(name);
+		if (slot === undefined) fn.fail(node, `Class ${record.name} has no hidden ${name}`);
+		return this.windowOp(fn, VALUE.GET, [environment, { constant: slot }], node);
+	}
+	/**
+	 * A value operation whose operands are written straight into its argument
+	 * window: constants load into their slot instead of a temporary that is then
+	 * moved. Returns the result register.
+	 */
+	windowOp(fn, operation, operands, node) {
+		this.lib.use(fn, node, operation < 32);
+		const window = this.window(fn, operands, node), result = fn.register(node);
+		fn.emit(OP.VALUE_OP, result, operation, window.range);
+		return result;
+	}
+	/** A one-operand value operation reading its operand in place: a single register is a complete window. */
+	direct(fn, operation, register, node) {
+		this.lib.use(fn, node, operation < 32);
+		const result = fn.register(node); fn.emit(OP.VALUE_OP, result, operation, (1 << 16) | register);
+		return result;
+	}
+	/** Allocates a contiguous operand window; an undefined operand leaves its slot for the caller to fill. */
+	window(fn, operands, node) {
+		const base = fn.registers, registers = operands.map(() => fn.register(node));
+		operands.forEach((operand, index) => { if (operand !== undefined) this.fill(fn, registers[index], operand, node); });
+		return { registers, range: (operands.length << 16) | base };
+	}
+	/** Writes a register value, or a `{ constant }`, into one window slot. */
+	fill(fn, register, operand, node) {
+		if (operand !== null && typeof operand === 'object') fn.emit(OP.CONST, register, this.compiler.constant(operand.constant, node));
+		else fn.emit(OP.MOVE, register, operand);
+	}
+	plainDefine(fn, target, key, value, node, enumerable = true) {
+		return this.windowOp(fn, VALUE.DEFINE, [target, typeof key === 'string' ? { constant: key } : key, value, { constant: true }, { constant: enumerable }, { constant: true }], node);
+	}
+	/**
+	 * One DEFINE window [receiver, key, value, true, true, true] shared by a
+	 * plain class's public fields (and instance parameter properties): the
+	 * receiver and attribute slots load once, each field writes key and value.
+	 */
+	defineWindow(fn, record, staticFields, properties) {
+		const needed = record.members.some(member => isStatic(member) === staticFields && dataField(member) && !omitted(member) && !ts.isPrivateIdentifier(member.name)) ||
+			(properties && this.parameterPropertyList(record).length > 0);
+		return needed ? this.window(fn, [fn.thisRegister, undefined, undefined, { constant: true }, { constant: true }, { constant: true }], record.node) : undefined;
+	}
+	defineInto(fn, window, key, value, node) {
+		this.fill(fn, window.registers[1], typeof key === 'string' ? { constant: key } : key, node);
+		// Defines of one window run in straight-line order and only they write
+		// its slots, so an undefined value slot stays undefined for the next field.
+		if (value !== undefined || !window.undefinedValue) this.fill(fn, window.registers[2], value ?? { constant: undefined }, node);
+		window.undefinedValue = value === undefined;
+		this.lib.use(fn, node);
+		fn.emit(OP.VALUE_OP, fn.register(node), VALUE.DEFINE, window.range);
 	}
 	privateInfo(name) {
 		const declaration = this.compiler.checker.getSymbolAtLocation(name)?.declarations?.find(item => item.name && ts.isPrivateIdentifier(item.name));
@@ -71,7 +171,12 @@ export class ClassLanguage {
 		if (!local) fn.fail(node, 'Private member lexical environment is unavailable');
 		const value = fn.register(node); fn.emit(OP.CELL_GET, value, local.register); return value;
 	}
-	brand(fn, info, node) { return this.get(fn, this.environment(fn, info.record, node), `brand${info.index}`, node); }
+	brand(fn, info, node) {
+		if (info.record.plain) return this.hidden(fn, info.record, `brand${info.record.privateGroups.get(privateGroup(info.member))}`, node);
+		return this.get(fn, this.environment(fn, info.record, node), `brand${info.index}`, node);
+	}
+	/** A class environment entry: a hidden slot of a plain class, or a property of the decorator-capable environment. */
+	entry(fn, record, name, node) { return record.plain ? this.hidden(fn, record, name, node) : this.get(fn, fn.classEnvironment, name, node); }
 	privateGet(fn, object, brand, member, node) {
 		const value = this.op(fn, 31, [object, brand], node);
 		if (!ts.isGetAccessorDeclaration(member) && !ts.isSetAccessorDeclaration(member) && !isAutoAccessor(member)) return value;
@@ -89,7 +194,11 @@ export class ClassLanguage {
 		return this.decoratorType(type) || (type.getSymbol()?.declarations?.some(node => ts.isClassDeclaration(node) || ts.isClassExpression(node)) ?? false);
 	}
 	decoratorType(type) {
-		return type.getSymbol()?.declarations?.some(node => /[\\/]lib\.decorators\.d\.ts$/.test(node.getSourceFile().fileName)) ?? false;
+		return type.getSymbol()?.declarations?.some(node => {
+			if (!this.compiler.builtins.isStandardSource(node.getSourceFile())) return false;
+			while (node.parent && !ts.isSourceFile(node.parent)) node = node.parent;
+			return ts.isInterfaceDeclaration(node) && /^Class.*Decorator/.test(node.name.text);
+		}) ?? false;
 	}
 	cell(fn, local, node) {
 		if (!local.cell) {
@@ -132,7 +241,10 @@ export class ClassLanguage {
 		return result;
 	}
 	callable(owner, node, record, parameters, receivesThis, compile, label = 'member') {
-		const compiler = this.compiler, captured = this.captures(owner, node, record);
+		// A plain class's members capture its hidden values only when they use
+		// a private name or super; decorated classes always capture their environment.
+		const environment = !!record && this.needsEnvironment(record, node);
+		const compiler = this.compiler, captured = this.captures(owner, node, environment ? record : undefined);
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
 		fn.captureCount = captured.size; fn.receivesThis = receivesThis;
 		fn.async = node.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
@@ -150,8 +262,10 @@ export class ClassLanguage {
 			if (record) {
 				child.classContext = record;
 				child.classStatic = isStatic(node);
-				child.classEnvironment = child.register(node);
-				child.emit(OP.CELL_GET, child.classEnvironment, child.localSymbol(record.token).register);
+				if (environment) {
+					child.classEnvironment = child.register(node);
+					child.emit(OP.CELL_GET, child.classEnvironment, child.localSymbol(record.token).register);
+				}
 			}
 			for (let index = 0; index < ordinary.length; index++) {
 				const parameter = ordinary[index];
@@ -182,6 +296,9 @@ export class ClassLanguage {
 		return owner.callValues(OP.CLOSURE, fn.id, cells, node);
 	}
 	argsArray(fn, args, node) {
+		// Arguments are evaluated in order into fresh registers, so one ARRAY
+		// operation holds exactly the values that per-argument pushes would.
+		if (args.length <= 32 && !args.some(ts.isSpreadElement)) return this.op(fn, VALUE.ARRAY, args.map(argument => fn.expression(argument)), node);
 		const array = this.op(fn, VALUE.ARRAY, [], node);
 		for (const argument of args) {
 			if (ts.isSpreadElement(argument)) this.lib.copyArray(fn, array, fn.expression(argument.expression), argument);
@@ -291,6 +408,7 @@ export class ClassLanguage {
 	}
 	definition(fn, node) {
 		const record = this.record(node); this.lib.use(fn, node);
+		if (record.plain) return this.plainDefinition(fn, node, record);
 		const classDecorators = decorators(node).map(item => fn.expression(item.expression));
 		const base = record.base ? fn.expression(record.base) : fn.loadConstant(null, node);
 		const parentPrototype = record.base ? this.get(fn, base, 'prototype', node) : fn.loadConstant(null, node);
@@ -390,7 +508,122 @@ export class ClassLanguage {
 		this.runInitializers(fn, this.get(fn, environment, 'classExtras', node), classValue, node);
 		return classValue;
 	}
+	/**
+	 * An undecorated class: no environment object, initializer queues or
+	 * runInitializers loops. Elements are defined in source order, the order of
+	 * ClassDefinitionEvaluation (only computed keys can observe it), and field
+	 * initializers run inline when the class or an instance initializes. Values
+	 * created once per class evaluation (base, private brands and values,
+	 * computed field keys) live in one hidden array, read by constant index.
+	 */
+	plainDefinition(fn, node, record) {
+		const base = record.base ? fn.expression(record.base) : fn.loadConstant(null, node);
+		const parentPrototype = record.base ? this.get(fn, base, 'prototype', node) : fn.loadConstant(null, node);
+		const prototype = this.direct(fn, VALUE.OBJECT, parentPrototype, node);
+		let table, pushed = 0;
+		const hide = (name, value, at) => {
+			if (record.slots.get(name) !== pushed++) fn.fail(at, `Class ${record.name} hidden slot ${name} is out of order`);
+			this.windowOp(fn, VALUE.PUSH, [table, value], at);
+		};
+		const fresh = at => this.direct(fn, VALUE.OBJECT, fn.loadConstant(null, at), at);
+		if (record.table) {
+			table = this.op(fn, VALUE.ARRAY, [], node);
+			const cell = fn.register(node); fn.emit(OP.CELL, cell, table);
+			fn.scopes.at(-1).set(record.token, { register: cell, cell: true, mutable: false });
+			if (record.base) hide('base', base, node);
+		}
+		const constructor = this.constructorCallable(fn, record);
+		const classValue = this.op(fn, 26, [constructor, prototype, base], node);
+		this.plainDefine(fn, prototype, 'constructor', classValue, node, false);
+		this.plainDefine(fn, classValue, 'name', { constant: record.name }, node, false);
+		if (node.name) {
+			const symbol = this.compiler.checker.getSymbolAtLocation(node.name), local = fn.localSymbol(symbol);
+			if (local?.cell) fn.emit(OP.CELL_SET, local.register, classValue);
+			else { const register = fn.register(node); fn.emit(OP.CELL, register, classValue); fn.scopes.at(-1).set(symbol, { register, cell: true, mutable: true }); }
+		}
+		for (const [index, member] of record.members.entries()) {
+			if (member.silictsPrivateFirst === undefined) continue;
+			this.temporaries(fn, () => {
+				if (member.silictsPrivateFirst === index) hide(`brand${index}`, fresh(member), member);
+				if (ts.isPrivateIdentifier(member.name) && isAutoAccessor(member)) hide(`backing${index}`, fresh(member), member);
+			});
+		}
+		for (const [index, member] of record.members.entries()) {
+			if (omitted(member)) continue;
+			this.temporaries(fn, () => {
+				const isPrivate = ts.isPrivateIdentifier(member.name), target = isStatic(member) ? classValue : prototype;
+				if (dataField(member)) {
+					if (ts.isComputedPropertyName(member.name)) hide(`key${index}`, this.lib.key(fn, member.name, member), member);
+					return;
+				}
+				const key = isPrivate ? undefined : this.lib.key(fn, member.name, member);
+				if (isAutoAccessor(member)) {
+					const storage = this.hidden(fn, record, `${isPrivate ? 'backing' : 'brand'}${index}`, member, table);
+					const getter = this.manual(fn, member, [storage], 0, true, (child, [slot]) => child.returnValue(this.op(child, 31, [child.thisRegister, slot], member)), 'auto_get');
+					const setter = this.manual(fn, member, [storage], 1, true, (child, [slot], [value]) => { this.op(child, 45, [child.thisRegister, slot, value], member); child.returnValue(this.undef(child, member)); }, 'auto_set');
+					if (!isPrivate) { this.op(fn, VALUE.ACCESSOR, [target, key, getter, setter, fn.loadConstant(false, member), fn.loadConstant(true, member)], member); return; }
+					const descriptor = fresh(member);
+					this.windowOp(fn, VALUE.SET, [descriptor, { constant: 'get' }, getter], member);
+					this.windowOp(fn, VALUE.SET, [descriptor, { constant: 'set' }, setter], member);
+					hide(`privateValue${index}`, descriptor, member);
+					return;
+				}
+				if (!member.body) fn.fail(member, 'Class member requires an implementation');
+				const callable = this.callable(fn, member, record, [...member.parameters], true, child => child.block(member.body), nameText(member.name) ?? 'computed');
+				if (isPrivate) {
+					if (ts.isMethodDeclaration(member)) { hide(`privateValue${index}`, callable, member); return; }
+					// A private getter/setter pair shares one descriptor and brand.
+					const first = member.silictsPrivateFirst;
+					const descriptor = first === index ? fresh(member) : this.hidden(fn, record, `privateValue${first}`, member, table);
+					this.windowOp(fn, VALUE.SET, [descriptor, { constant: ts.isGetAccessorDeclaration(member) ? 'get' : 'set' }, callable], member);
+					if (first === index) hide(`privateValue${index}`, descriptor, member);
+				} else if (ts.isMethodDeclaration(member)) this.plainDefine(fn, target, key, callable, member, false);
+				else if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
+					// Computed names can resolve to the same key. Preserve only the
+					// complementary own accessor, never one inherited from a base class.
+					const complementary = this.undef(fn, member);
+					const missing = fn.emit(OP.JUMP_FALSE, this.op(fn, 48, [target, key], member));
+					fn.emit(OP.MOVE, complementary, this.op(fn, ts.isGetAccessorDeclaration(member) ? VALUE.SETTER : VALUE.GETTER, [target, key], member));
+					fn.patch(missing);
+					const getter = ts.isGetAccessorDeclaration(member) ? callable : complementary;
+					const setter = ts.isSetAccessorDeclaration(member) ? callable : complementary;
+					this.op(fn, VALUE.ACCESSOR, [target, key, getter, setter, fn.loadConstant(false, member), fn.loadConstant(true, member)], member);
+				} else fn.fail(member, 'Unsupported class member');
+			});
+		}
+		if (pushed !== record.slots.size) fn.fail(node, `Class ${record.name} defined ${pushed} of ${record.slots.size} hidden slots`);
+		const saved = { thisRegister: fn.thisRegister, classContext: fn.classContext, classEnvironment: fn.classEnvironment, classStatic: fn.classStatic };
+		fn.thisRegister = classValue; fn.classContext = record; fn.classEnvironment = table; fn.classStatic = true;
+		this.privateMethods(fn, record, true);
+		this.fields(fn, record, true);
+		Object.assign(fn, saved);
+		return classValue;
+	}
+	/**
+	 * A plain class's fields in declaration order: static blocks run in place,
+	 * private fields and auto-accessor storage are added by brand, and public
+	 * fields are defined through one shared window (defineWindow).
+	 */
+	plainFields(fn, record, staticFields, window) {
+		const receiver = fn.thisRegister;
+		for (const [index, member] of record.members.entries()) {
+			if (isStatic(member) !== staticFields) continue;
+			if (ts.isClassStaticBlockDeclaration(member)) { if (staticFields) fn.block(member.body); continue; }
+			if (!ts.isPropertyDeclaration(member) || omitted(member)) continue;
+			this.temporaries(fn, () => {
+				const isPrivate = ts.isPrivateIdentifier(member.name), publicData = !isPrivate && dataField(member);
+				const key = !publicData ? undefined : ts.isComputedPropertyName(member.name) ? this.hidden(fn, record, `key${index}`, member) : nameText(member.name);
+				if (publicData && key === undefined) fn.fail(member, 'Object properties require a public literal or computed key');
+				const value = member.initializer ? fn.expression(member.initializer) : undefined;
+				if (isPrivate || isAutoAccessor(member)) {
+					const storage = this.hidden(fn, record, `${isPrivate && isAutoAccessor(member) ? 'backing' : 'brand'}${index}`, member);
+					this.windowOp(fn, 30, [receiver, storage, value ?? { constant: undefined }], member);
+				} else this.defineInto(fn, window, key, value, member);
+			});
+		}
+	}
 	fields(fn, record, staticFields) {
+		if (record.plain) return this.plainFields(fn, record, staticFields, this.defineWindow(fn, record, staticFields, false));
 		const receiver = fn.thisRegister, environment = fn.classEnvironment;
 		for (const [index, member] of record.members.entries()) {
 			if (isStatic(member) !== staticFields) continue;
@@ -407,21 +640,36 @@ export class ClassLanguage {
 		}
 	}
 	constructorCallable(owner, record) {
-		const node = record.constructor ?? record.node;
+		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
-		const captured = this.captures(owner, record.node, record), fn = this.compiler.makeFunction(`${record.name}_constructor`);
+		const captured = this.captures(owner, record.node, environment ? record : undefined), fn = this.compiler.makeFunction(`${record.name}_constructor`);
 		fn.captureCount = captured.size;
 		this.compiler.callables.push({ fn: fn.id, arity: captured.size + 2 });
 		this.compiler.callableQueue.push({ fn, declaration: node, compile: child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			const receiver = child.register(node), args = child.register(node);
-			child.thisRegister = child.register(node); child.emit(OP.MOVE, child.thisRegister, receiver);
-			child.classContext = record; child.constructorContext = { receiver, args, ready: child.loadConstant(!record.base, node) };
-			child.classEnvironment = child.register(node); child.emit(OP.CELL_GET, child.classEnvironment, child.localSymbol(record.token).register);
-			if (!record.base) this.initializeInstance(child, record, false);
+			// A plain base class's receiver is this for the whole constructor;
+			// only a derived constructor replaces it and tracks super().
+			const plainBase = record.plain && !record.base;
+			if (plainBase) child.thisRegister = receiver;
+			else { child.thisRegister = child.register(node); child.emit(OP.MOVE, child.thisRegister, receiver); }
+			child.classContext = record; child.constructorContext = { receiver, args, ready: plainBase ? undefined : child.loadConstant(!record.base, node) };
+			if (environment) { child.classEnvironment = child.register(node); child.emit(OP.CELL_GET, child.classEnvironment, child.localSymbol(record.token).register); }
+			const window = plainBase ? this.defineWindow(child, record, false, true) : undefined;
+			if (!record.base) this.initializeInstance(child, record, false, window);
 			const parameters = record.constructor?.parameters ?? [];
+			let argument;
 			for (const [index, parameter] of parameters.entries()) {
-				let value = parameter.dotDotDotToken ? this.op(child, VALUE.SLICE, [args, child.loadConstant(index, parameter), this.undef(child, parameter)], parameter) : this.get(child, args, child.loadConstant(index, parameter), parameter);
+				let value;
+				if (parameter.dotDotDotToken) value = this.op(child, VALUE.SLICE, [args, child.loadConstant(index, parameter), this.undef(child, parameter)], parameter);
+				else if (record.plain) {
+					// The argument array is always the ARRAY built by new or
+					// super(), which has no accessors: read elements directly
+					// through one [args, index] window.
+					argument ??= this.window(child, [args, undefined], parameter);
+					this.fill(child, argument.registers[1], { constant: index }, parameter);
+					this.lib.use(child, parameter); value = child.register(parameter); child.emit(OP.VALUE_OP, value, VALUE.GET, argument.range);
+				} else value = this.get(child, args, child.loadConstant(index, parameter), parameter);
 				if (parameter.initializer) value = this.lib.defaultValue(child, value, parameter.initializer, parameter);
 				this.lib.bindPattern(child, parameter.name, value, false, parameter);
 			}
@@ -437,7 +685,7 @@ export class ClassLanguage {
 					this.throwError(child, 'Derived constructor must return an object or undefined', node);
 				} else originalReturn(child.thisRegister);
 			};
-			if (!record.base) this.parameterProperties(child, record);
+			if (!record.base) this.parameterProperties(child, record, window);
 			if (record.constructor?.body) child.block(record.constructor.body);
 			else if (record.base) this.superCall(child, args, node);
 			this.assertThis(child, node); originalReturn(child.thisRegister); this.finish(child, false);
@@ -445,22 +693,41 @@ export class ClassLanguage {
 		owner.calls.add(fn.id);
 		return owner.callValues(OP.CLOSURE, fn.id, [...captured.values()].map(local => local.register), node);
 	}
-	initializeInstance(fn, record, properties = true) {
+	initializeInstance(fn, record, properties = true, window) {
 		this.privateMethods(fn, record, false);
-		this.runInitializers(fn, this.get(fn, fn.classEnvironment, 'instanceExtras', record.node), fn.thisRegister, record.node);
-		this.fields(fn, record, false);
-		if (properties) this.parameterProperties(fn, record);
+		// ES2022 class fields declare parameter properties before the other
+		// fields and assign them in the constructor, so their keys come first
+		// while field initializers still read them as undefined.
+		const declared = this.parameterPropertyList(record).length > 0 &&
+			record.members.some(member => !isStatic(member) && dataField(member) && !omitted(member) && !ts.isPrivateIdentifier(member.name));
+		if (record.plain) {
+			window ??= this.defineWindow(fn, record, false, properties);
+			if (declared) this.parameterProperties(fn, record, window, false);
+			this.plainFields(fn, record, false, window);
+		} else {
+			this.runInitializers(fn, this.get(fn, fn.classEnvironment, 'instanceExtras', record.node), fn.thisRegister, record.node);
+			if (declared) this.parameterProperties(fn, record, undefined, false);
+			this.fields(fn, record, false);
+		}
+		if (properties) this.parameterProperties(fn, record, window);
 	}
-	parameterProperties(fn, record) {
-		for (const parameter of record.constructor?.parameters ?? []) if (parameter.modifiers?.some(modifier => [ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword].includes(modifier.kind))) {
+	parameterPropertyList(record) {
+		return (record.constructor?.parameters ?? []).filter(parameter => parameter.modifiers?.some(modifier => [ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword].includes(modifier.kind)));
+	}
+	/** Defines each parameter property from its parameter, or as undefined when only declaring it. */
+	parameterProperties(fn, record, window, assign = true) {
+		for (const parameter of this.parameterPropertyList(record)) {
 			if (!ts.isIdentifier(parameter.name)) fn.fail(parameter, 'Constructor parameter properties require simple names');
-			this.define(fn, fn.thisRegister, parameter.name.text, fn.expression(parameter.name), parameter);
+			this.temporaries(fn, () => {
+				if (window) this.defineInto(fn, window, parameter.name.text, assign ? fn.expression(parameter.name) : undefined, parameter);
+				else this.define(fn, fn.thisRegister, parameter.name.text, assign ? fn.expression(parameter.name) : this.undef(fn, parameter), parameter);
+			});
 		}
 	}
 	privateMethods(fn, record, staticMethods) {
 		for (const [index, member] of record.members.entries()) {
 			if (!member.name || !ts.isPrivateIdentifier(member.name) || (ts.isPropertyDeclaration(member) && !isAutoAccessor(member)) || isStatic(member) !== staticMethods || member.silictsPrivateFirst !== index) continue;
-			this.temporaries(fn, () => this.op(fn, 30, [fn.thisRegister, this.get(fn, fn.classEnvironment, `brand${index}`, member), this.get(fn, fn.classEnvironment, `privateValue${index}`, member)], member));
+			this.temporaries(fn, () => this.op(fn, 30, [fn.thisRegister, this.entry(fn, record, `brand${index}`, member), this.entry(fn, record, `privateValue${index}`, member)], member));
 		}
 	}
 	assertThis(fn, node) {
@@ -471,7 +738,7 @@ export class ClassLanguage {
 	superCall(fn, args, node) {
 		if (!fn.constructorContext || !fn.classContext?.base) fn.fail(node, 'super() requires a derived constructor');
 		const proceed = fn.emit(OP.JUMP_FALSE, fn.constructorContext.ready); this.throwError(fn, 'Super constructor may only be called once', node); fn.patch(proceed);
-		const base = this.get(fn, fn.classEnvironment, 'base', node), initializer = this.op(fn, 27, [base], node);
+		const base = this.entry(fn, fn.classContext, 'base', node), initializer = this.op(fn, 27, [base], node);
 		const result = fn.callValues(OP.INVOKE, initializer, [fn.constructorContext.receiver, args], node);
 		fn.emit(OP.MOVE, fn.thisRegister, result); fn.emit(OP.CONST, fn.constructorContext.ready, this.compiler.constant(true));
 		this.initializeInstance(fn, fn.classContext); return fn.thisRegister;
@@ -485,8 +752,12 @@ export class ClassLanguage {
 		if (ts.isNewExpression(node)) {
 			const type = this.compiler.checker.getTypeAtLocation(node.expression);
 			if (!this.type(type) && !this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).some(signature => !signature.declaration?.getSourceFile().isDeclarationFile)) return;
-			const constructor = fn.expression(node.expression), prototype = this.get(fn, constructor, 'prototype', node);
-			const instance = this.op(fn, VALUE.OBJECT, [prototype], node), initializer = this.op(fn, 27, [constructor], node);
+			// Operation 27 accepts only a class, whose own prototype property is a
+			// non-configurable, non-writable data property (operation 26), so it is
+			// read directly rather than through the accessor-aware helper.
+			const constructor = fn.expression(node.expression), initializer = this.direct(fn, 27, constructor, node);
+			const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
+			const instance = this.direct(fn, VALUE.OBJECT, prototype, node);
 			return fn.callValues(OP.INVOKE, initializer, [instance, this.argsArray(fn, node.arguments ?? [], node)], node);
 		}
 	}
@@ -502,7 +773,7 @@ export class ClassLanguage {
 	}
 	baseTarget(fn, node) {
 		if (!fn.classContext?.base) fn.fail(node, 'super member access requires a derived class');
-		const base = this.get(fn, fn.classEnvironment, 'base', node);
+		const base = this.entry(fn, fn.classContext, 'base', node);
 		return fn.classStatic ? base : this.get(fn, base, 'prototype', node);
 	}
 	reference(fn, node) {

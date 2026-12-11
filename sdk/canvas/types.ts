@@ -1,4 +1,5 @@
 // SilicTS native Canvas2D contracts. Project license not selected.
+import type { CanvasContextImplementation } from './index';
 export interface NativeCanvasHandle { readonly __nativeCanvas: unique symbol }
 export type CanvasFillRule = 'nonzero' | 'evenodd';
 export type CanvasLineCap = 'butt' | 'round' | 'square';
@@ -7,13 +8,12 @@ export interface CanvasRef<T extends CanvasElement = CanvasElement> { readonly c
 export interface CanvasElement {
 	readonly width: number;
 	readonly height: number;
-	getContext(kind: '2d'): CanvasRenderingContext2D | null;
 	getContext(kind: string): CanvasRenderingContext2D | null;
 }
-// Compile-time identity only: prevents structural copies from becoming native contexts.
+// The real Context class private members prevent structural copies from becoming native contexts.
 // Private members disappear from object spread types; a public symbol brand would not.
-declare class CanvasContextIdentity { private readonly __canvasContext: never; }
-export interface CanvasRenderingContext2D extends CanvasContextIdentity {
+
+export interface CanvasRenderingContext2D extends CanvasContextImplementation {
 	readonly canvas: CanvasElement;
 	fillStyle: string;
 	strokeStyle: string;
@@ -22,33 +22,33 @@ export interface CanvasRenderingContext2D extends CanvasContextIdentity {
 	lineCap: CanvasLineCap;
 	lineJoin: CanvasLineJoin;
 	miterLimit: number;
-	readonly beginPath: () => void;
-	readonly closePath: () => void;
-	readonly moveTo: (x: number, y: number) => void;
-	readonly lineTo: (x: number, y: number) => void;
-	readonly quadraticCurveTo: (cpx: number, cpy: number, x: number, y: number) => void;
-	readonly bezierCurveTo: (cp1x: number, cp1y: number, cp2x: number, cp2y: number, x: number, y: number) => void;
-	readonly arc: (x: number, y: number, radius: number, startAngle: number, endAngle: number, counterclockwise?: boolean) => void;
-	readonly ellipse: (x: number, y: number, radiusX: number, radiusY: number, rotation: number, startAngle: number, endAngle: number, counterclockwise?: boolean) => void;
-	readonly rect: (x: number, y: number, width: number, height: number) => void;
-	readonly roundRect: (x: number, y: number, width: number, height: number, radius?: number) => void;
-	readonly fill: (rule?: CanvasFillRule) => void;
-	readonly stroke: () => void;
+	readonly beginPath: CanvasContextImplementation['beginPath'];
+	readonly closePath: CanvasContextImplementation['closePath'];
+	readonly moveTo: CanvasContextImplementation['moveTo'];
+	readonly lineTo: CanvasContextImplementation['lineTo'];
+	readonly quadraticCurveTo: CanvasContextImplementation['quadraticCurveTo'];
+	readonly bezierCurveTo: CanvasContextImplementation['bezierCurveTo'];
+	readonly arc: CanvasContextImplementation['arc'];
+	readonly ellipse: CanvasContextImplementation['ellipse'];
+	readonly rect: CanvasContextImplementation['rect'];
+	readonly roundRect: CanvasContextImplementation['roundRect'];
+	readonly fill: CanvasContextImplementation['fill'];
+	readonly stroke: CanvasContextImplementation['stroke'];
 	/** SilicTS extension: replace the path with packed x1,y1,x2,y2 line segments and stroke once.
 	 * Copies coordinates immediately; current stroke style/transform/clip apply. */
-	readonly strokeLines: (segments: Float32Array) => void;
-	readonly fillRect: (x: number, y: number, width: number, height: number) => void;
-	readonly strokeRect: (x: number, y: number, width: number, height: number) => void;
-	readonly clearRect: (x: number, y: number, width: number, height: number) => void;
-	readonly save: () => void;
-	readonly restore: () => void;
-	readonly translate: (x: number, y: number) => void;
-	readonly rotate: (angle: number) => void;
-	readonly scale: (x: number, y: number) => void;
-	readonly transform: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-	readonly setTransform: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-	readonly resetTransform: () => void;
-	readonly clip: (rule?: CanvasFillRule) => void;
-	readonly reset: () => void;
+	readonly strokeLines: CanvasContextImplementation['strokeLines'];
+	readonly fillRect: CanvasContextImplementation['fillRect'];
+	readonly strokeRect: CanvasContextImplementation['strokeRect'];
+	readonly clearRect: CanvasContextImplementation['clearRect'];
+	readonly save: CanvasContextImplementation['save'];
+	readonly restore: CanvasContextImplementation['restore'];
+	readonly translate: CanvasContextImplementation['translate'];
+	readonly rotate: CanvasContextImplementation['rotate'];
+	readonly scale: CanvasContextImplementation['scale'];
+	readonly transform: CanvasContextImplementation['transform'];
+	readonly setTransform: CanvasContextImplementation['setTransform'];
+	readonly resetTransform: CanvasContextImplementation['resetTransform'];
+	readonly clip: CanvasContextImplementation['clip'];
+	readonly reset: CanvasContextImplementation['reset'];
 	isContextLost(): boolean;
 }

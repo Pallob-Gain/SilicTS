@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use uvm_aot::{emit_fixed_registration_with_registries, ir::Program};
+use uvm_aot::{emit_fixed_llvm, emit_fixed_registration_with_registries, emit_llvm, ir::Program};
 use uvm_runtime::Package;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -105,6 +105,12 @@ fn package(pin: Option<u16>) -> Vec<u8> {
     output
 }
 
+fn derived_image(bytes: &[u8]) -> Vec<u8> {
+    Package::from_bytes_with_fixed_image(bytes.to_vec(), &[], &[])
+        .unwrap()
+        .1
+}
+
 #[test]
 fn fixed_registration_is_explicit_and_preserves_llvm() {
     let bytes = package(Some(7));
@@ -137,26 +143,113 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
         "{}",
         String::from_utf8_lossy(&fixed.stderr)
     );
+    // Checked builds keep budget dispatch; fixed firmware links fast-only code
+    // and its registration declares it, so explicit budgets are rejected.
+    let program = Program::from_package(&Package::from_bytes(&bytes).unwrap()).unwrap();
+    let checked_llvm = fs::read_to_string(fixture.directory.join("checked.ll")).unwrap();
+    let fixed_llvm = fs::read_to_string(fixture.directory.join("fixed.ll")).unwrap();
+    assert_eq!(checked_llvm, emit_llvm(&program, "xtensa-esp-elf").unwrap());
     assert_eq!(
-        fs::read(fixture.directory.join("checked.ll")).unwrap(),
-        fs::read(fixture.directory.join("fixed.ll")).unwrap()
+        fixed_llvm,
+        emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap()
     );
+    assert!(checked_llvm.contains("call i32 @uvm_aot_fast_enabled(ptr %ctx)"));
+    assert!(!fixed_llvm.contains("uvm_aot_fast_enabled"));
+    assert!(!fixed_llvm.contains("call i32 @uvm_aot_tick("));
     let checked = fs::read_to_string(fixture.directory.join("checked.rs")).unwrap();
+    assert!(!checked.contains(".fast_only()"));
     assert!(checked.contains("Package::from_reader("));
     assert!(!checked.contains("from_fixed_aot_execution"));
+    assert!(checked.contains("const _: () = assert!(uvm_runtime::aot::ABI_VERSION == "));
+    assert!(!checked.contains("FIXED_EXECUTION"));
     let fixed = fs::read_to_string(fixture.directory.join("fixed.rs")).unwrap();
-    assert!(fixed.contains(&format!(
-        "from_fixed_aot_execution_with_registries(bytes, {}usize, {}u32, &FIXED_EXECUTION, &[], &[])",
-        bytes.len(),
-        crc32(&bytes)
-    )));
+    assert!(fixed
+        .contains("from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, &[], &[])"));
     assert!(!fixed.contains("Package::from_reader"));
-    assert!(fixed.contains("not authentication"));
-    // The identity includes the header, not just the package payload CRC field.
-    assert_ne!(
-        crc32(&bytes),
-        u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+    assert!(fixed.contains("property_kernels) }.fast_only();"));
+    assert!(fixed.contains("bootloader"));
+    // Build-time constants are compared by the compiler, not on the device.
+    assert!(fixed.contains(&format!(
+        "const _: () = assert!(uvm_runtime::aot::FIXED_EXECUTION_VERSION == {},",
+        uvm_runtime::aot::FIXED_EXECUTION_VERSION
+    )));
+    assert!(!fixed.contains("version:") && !fixed.contains("abi_version"));
+    // The registration embeds the stripped image (default: next to it), never
+    // the package; the image is exactly the derivation from the verified bytes.
+    let image_path = fs::canonicalize(fixture.directory.join("fixed.fixed")).unwrap();
+    assert!(fixed.contains(&format!(
+        "const FIXED_IMAGE: &[u8] = include_bytes!({:?});",
+        image_path.to_str().unwrap()
+    )));
+    assert!(fixed.contains("let bytes: &'static [u8] = FIXED_IMAGE;"));
+    assert!(!fixed.contains("application.uvm"));
+    let image = fs::read(&image_path).unwrap();
+    assert_eq!(image, derived_image(&bytes));
+    // rustc ties the linked file to this registration: same length and header,
+    // including the source package CRC32. Nothing of it reaches the device.
+    assert!(fixed.contains(&format!("let header: [u8; 16] = {:?};", &image[..16])));
+    assert!(fixed.contains(&format!("assert!(FIXED_IMAGE.len() == {},", image.len())));
+    assert!(fixed.contains("assert!(FIXED_IMAGE[at] == header[at],"));
+    assert_eq!(&image[..4], b"SFXI");
+    assert_eq!(image.len(), bytes.len() - 2 * 8);
+    assert_eq!(&image[12..16], &crc32(&bytes).to_le_bytes());
+    assert!(!fixture.directory.join("checked.fixed").exists());
+}
+
+#[test]
+fn fixed_image_can_be_derived_alone_or_written_to_an_explicit_path() {
+    let bytes = package(Some(7));
+    let fixture = Fixture::new(&bytes);
+    let alone = fixture.run(&["--emit-fixed-image", "alone.fixed"]);
+    assert!(
+        alone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alone.stderr)
     );
+    assert!(alone.stdout.is_empty());
+    assert_eq!(
+        fs::read(fixture.directory.join("alone.fixed")).unwrap(),
+        derived_image(&bytes)
+    );
+    let explicit = fixture.run(&[
+        "--emit-llvm",
+        "explicit.ll",
+        "--emit-registration",
+        "explicit.rs",
+        "--fixed-firmware",
+        "--emit-fixed-image",
+        "image.bin",
+    ]);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let registration = fs::read_to_string(fixture.directory.join("explicit.rs")).unwrap();
+    let image_path = fs::canonicalize(fixture.directory.join("image.bin")).unwrap();
+    assert!(registration.contains(&format!(
+        "include_bytes!({:?})",
+        image_path.to_str().unwrap()
+    )));
+    assert!(!fixture.directory.join("explicit.fixed").exists());
+    assert_eq!(fs::read(image_path).unwrap(), derived_image(&bytes));
+    // The image is a distinct output and never one of the inputs.
+    for args in [
+        vec!["--emit-fixed-image", "application.uvm"],
+        vec![
+            "--emit-fixed-image",
+            "a.fixed",
+            "--emit-fixed-image",
+            "b.fixed",
+        ],
+        vec!["--emit-llvm", "same.ll", "--emit-fixed-image", "same.ll"],
+    ] {
+        let result = fixture.run(&args);
+        assert!(!result.status.success());
+        assert!(!fixture.directory.join("a.fixed").exists());
+        assert!(!fixture.directory.join("same.ll").exists());
+    }
+    assert_eq!(fs::read(&fixture.input).unwrap(), bytes);
 }
 
 #[test]
@@ -188,6 +281,7 @@ fn fixed_registration_rejects_host_and_incomplete_or_duplicate_options() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("--fixed-firmware"));
         assert!(!fixture.directory.join("bad.ll").exists());
         assert!(!fixture.directory.join("bad.rs").exists());
+        assert!(!fixture.directory.join("bad.fixed").exists());
     }
 }
 
@@ -209,36 +303,37 @@ fn fixed_registration_still_fully_validates_crc_and_hardware_on_the_host() {
         assert!(error.contains(expected), "{error}");
         assert!(!fixture.directory.join("bad.ll").exists());
         assert!(!fixture.directory.join("bad.rs").exists());
+        assert!(!fixture.directory.join("bad.fixed").exists());
     }
 }
 
 #[test]
-fn fixed_text_emitter_keeps_registry_arguments_and_checks_ir_and_length() {
+fn fixed_text_emitter_keeps_registry_arguments_and_checks_ir() {
     let bytes = package(None);
     let package = Package::from_bytes(&bytes).unwrap();
     let mut program = Program::from_package(&package).unwrap();
-    let path = std::path::Path::new("application.uvm");
+    let path = std::path::Path::new("application.fixed");
+    let image = derived_image(&bytes);
     let source = emit_fixed_registration_with_registries(
         &program,
         path,
+        &image,
         Some(std::path::Path::new("sync.rs")),
         Some(std::path::Path::new("async.rs")),
-        bytes.len(),
-        crc32(&bytes),
     )
     .unwrap();
     assert!(source.contains("native_bindings::BINDINGS, native_async_bindings::BINDINGS"));
-    assert!(emit_fixed_registration_with_registries(&program, path, None, None, 0, 0).is_err());
+    assert!(source.contains("include_bytes!(\"application.fixed\")"));
+    // Only a stripped image (magic and consistent body length) is accepted.
+    let mut package_header = image.clone();
+    package_header[..4].copy_from_slice(b"UVM2");
+    let mut length = image.clone();
+    length[8] ^= 1;
+    for bad in [&bytes[..], &image[..15], &package_header, &length] {
+        assert!(emit_fixed_registration_with_registries(&program, path, bad, None, None).is_err());
+    }
     program.functions[0].blocks.clear();
-    assert!(emit_fixed_registration_with_registries(
-        &program,
-        path,
-        None,
-        None,
-        bytes.len(),
-        crc32(&bytes)
-    )
-    .is_err());
+    assert!(emit_fixed_registration_with_registries(&program, path, &image, None, None).is_err());
 }
 
 #[test]
@@ -294,13 +389,13 @@ fn fixed_registration_emits_sparse_innermost_exception_ranges() {
         functions: vec![function],
     })
     .unwrap();
+    let image = derived_image(&package(None));
     let text = emit_fixed_registration_with_registries(
         &program,
-        std::path::Path::new("fixture.uvm"),
+        std::path::Path::new("fixture.fixed"),
+        &image,
         None,
         None,
-        1000,
-        1234,
     )
     .unwrap();
     for segment in [
@@ -315,12 +410,117 @@ fn fixed_registration_emits_sparse_innermost_exception_ranges() {
     let empty = Program::from_package(&Package::from_bytes(&package(None)).unwrap()).unwrap();
     let text = emit_fixed_registration_with_registries(
         &empty,
-        std::path::Path::new("empty.uvm"),
+        std::path::Path::new("empty.fixed"),
+        &image,
         None,
         None,
-        1000,
-        1234,
     )
     .unwrap();
     assert_eq!(text.matches("FixedCatch {").count(), 0);
+}
+
+// Descriptor built from the checked inspection IR, independently of the text
+// generator, as the registration's FIXED_EXECUTION would be.
+fn descriptor(package: &Package) -> &'static uvm_runtime::aot::FixedExecution {
+    use uvm_runtime::aot::{FixedCatch, FixedExecution, FixedFunction};
+    let ir = package.aot_ir();
+    let functions: Vec<FixedFunction> = ir
+        .functions
+        .iter()
+        .map(|function| {
+            let mut catches: Vec<FixedCatch> = Vec::new();
+            for (pc, handler) in function.handler_at.iter().enumerate() {
+                let Some(handler) = *handler else { continue };
+                match catches.last_mut() {
+                    Some(last) if last.end as usize == pc && last.handler as usize == handler => {
+                        last.end += 1
+                    }
+                    _ => catches.push(FixedCatch {
+                        start: pc as u32,
+                        end: pc as u32 + 1,
+                        handler: handler as u16,
+                    }),
+                }
+            }
+            FixedFunction {
+                instructions: function.code.len() as u32,
+                handlers: Box::leak(function.handlers.clone().into_boxed_slice()),
+                catches: Box::leak(catches.into_boxed_slice()),
+            }
+        })
+        .collect();
+    Box::leak(Box::new(FixedExecution {
+        fingerprint: ir.fingerprint,
+        functions: Box::leak(functions.into_boxed_slice()),
+    }))
+}
+
+#[test]
+fn fixed_image_resolves_embedded_fonts_of_a_compiled_gui_package() {
+    let fixture = Fixture::new(&package(None));
+    let output = fixture.directory.join("gui.uvm");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let script = r#"
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import { compileSourceArtifact } from './compiler/index.mjs';
+        const [output] = process.argv.slice(1);
+        const artifact = compileSourceArtifact(`import {View,Text,render} from '@silicts/ui';
+            import {createDisplay} from '@silicts/display';
+            const display=createDisplay({driver:'virtual',width:320,height:240});
+            function Screen(){return <View><Text>Fixed image</Text><Text style={{fontWeight:'bold'}}>Bold</Text></View>;}
+            render(Screen,{display});`,
+            { fileName: path.join(path.dirname(output), 'main.tsx'), target: 'desktop', assets: 'embedded' });
+        fs.writeFileSync(output, artifact.binary);
+    "#;
+    let mut command = Command::new("node");
+    command
+        .current_dir(&root)
+        .args(["--input-type=module", "-e", script])
+        .arg(&output);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let result = command
+        .output()
+        .expect("Node.js and the LVGL font cache are required for compiled GUI fixtures");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(&output).unwrap();
+    let checked = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
+    let image: &'static [u8] = Box::leak(derived_image(&bytes).into_boxed_slice());
+    // SAFETY: the image was derived from bytes the checked loader accepted, and
+    // the descriptor comes from that package's unchanged inspection IR.
+    let fixed = unsafe {
+        Package::from_fixed_aot_execution_with_registries(image, descriptor(&checked), &[], &[])
+    }
+    .unwrap();
+    let fonts = checked.font_descriptors();
+    assert!(!fonts.is_empty());
+    assert_eq!(fixed.font_families(), checked.font_families());
+    assert_eq!(fixed.default_font_family(), checked.default_font_family());
+    for font in fonts {
+        assert!(matches!(
+            font.storage,
+            uvm_runtime::FontStorage::Embedded { .. }
+        ));
+        let expected = checked.load_font(font.id).unwrap();
+        // SAFETY: the same builder-verified, immutable image as above.
+        let actual = unsafe { fixed.load_fixed_font(font.id) }.unwrap();
+        assert_eq!(actual.as_ref(), expected.as_ref());
+        // Borrowed in place from the linked image at its shifted offset.
+        assert!(image.as_ptr_range().contains(&actual.as_ref().as_ptr()));
+    }
+    let instructions: usize = checked
+        .aot_ir()
+        .functions
+        .iter()
+        .map(|function| function.code.len())
+        .sum();
+    assert!(image.len() <= bytes.len() - 8 * instructions);
 }

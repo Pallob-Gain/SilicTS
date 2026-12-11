@@ -2,6 +2,9 @@
 use super::*;
 use std::rc::Weak;
 fn array(native: &mut NativeState) -> Rc<RefCell<values::Array>> {
+    // Fixtures grow arrays directly. Rescan as a charged mutation would have,
+    // so the registry's storage bound stays an upper bound.
+    native.values.storage_bytes();
     let Value::Array(array) = native.values.new_array(Vec::new(), 0).unwrap() else {
         unreachable!()
     };
@@ -109,6 +112,7 @@ fn gc_traces_maps_sets_iterators_fulfilled_promises_and_aggregate_errors() {
         Some(map.clone()),
         Some(Value::Promise(promise.clone())),
     ]);
+    native.values.storage_bytes();
     native
         .values
         .operation(
@@ -825,4 +829,192 @@ fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliase
     assert_eq!(collect(&mut native).reclaimed_nodes, 1);
     assert!(weak.upgrade().is_none());
     assert_eq!(native.values.storage_bytes(), 0);
+}
+
+fn xorshift(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state as usize
+}
+
+#[test]
+fn gc_reclaims_exactly_the_unreachable_part_of_random_cyclic_graphs() {
+    let mut random = 0x853c_49e6_748f_ea9b;
+    for round in 0..24 {
+        let mut native = NativeState::default();
+        let count = 50 + xorshift(&mut random) % 400;
+        let nodes: Vec<Value> = (0..count)
+            .map(|_| {
+                if xorshift(&mut random) % 2 == 0 {
+                    native.values.new_array(Vec::new(), 0).unwrap()
+                } else {
+                    native.values.new_object(None, 0).unwrap()
+                }
+            })
+            .collect();
+        let mut edges = vec![Vec::new(); count];
+        for (from, node) in nodes.iter().enumerate() {
+            for edge in 0..xorshift(&mut random) % 4 {
+                let to = xorshift(&mut random) % count;
+                edges[from].push(to);
+                match node {
+                    Value::Array(_) => {
+                        native.values.operation(6, &[node, &nodes[to]], 0).unwrap();
+                    }
+                    Value::Object(object) => native
+                        .values
+                        .put(
+                            object,
+                            values::Property::data(format!("e{edge}"), nodes[to].clone()),
+                            0,
+                        )
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let roots: Vec<usize> = (0..count)
+            .filter(|_| xorshift(&mut random) % 8 == 0)
+            .collect();
+        let mut reachable = vec![false; count];
+        let mut stack = roots.clone();
+        while let Some(node) = stack.pop() {
+            if !std::mem::replace(&mut reachable[node], true) {
+                stack.extend(&edges[node]);
+            }
+        }
+        let held: Vec<Value> = roots.iter().map(|&node| nodes[node].clone()).collect();
+        let probes: Vec<Box<dyn Fn() -> bool>> = nodes
+            .iter()
+            .map(|node| -> Box<dyn Fn() -> bool> {
+                match node {
+                    Value::Array(array) => {
+                        let weak = Rc::downgrade(array);
+                        Box::new(move || weak.upgrade().is_some())
+                    }
+                    Value::Object(object) => {
+                        let weak = Rc::downgrade(object);
+                        Box::new(move || weak.upgrade().is_some())
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        drop(nodes);
+        collect(&mut native);
+        for (node, live) in probes.iter().enumerate() {
+            assert_eq!(live(), reachable[node], "round {round} node {node}");
+        }
+        drop(held);
+        collect(&mut native);
+        assert!(probes.iter().all(|live| !live()));
+        assert_eq!(native.values.storage_bytes(), 0);
+    }
+}
+
+/// The collection rule as written before the quiet-window fast path.
+fn original_gate(native: &NativeState) -> bool {
+    let allocations = native.gc_allocations();
+    let count = native.tracked_gc_nodes();
+    let node_pressure = allocations != native.gc.attempted_at
+        && (native.values.objects.len()
+            + native.values.arrays.len()
+            + native.values.tables.len()
+            + native.values.iterators.len()
+            >= 1008
+            || native.asynchronous.cells.len() >= 248
+            || native.asynchronous.closures.len() >= 248
+            || native.asynchronous.promises.len() >= 248
+            || native.generator_gc_stats().0 >= 248);
+    let pressure = native.values.gc_requested.get()
+        || native.asynchronous.gc_requested.get()
+        || native.buffers.gc_requested
+        || node_pressure;
+    if count == 0 {
+        return false;
+    }
+    !(!pressure
+        && (count < 64 || allocations.saturating_sub(native.gc.attempted_at) < ALLOCATION_INTERVAL))
+}
+
+#[test]
+fn gc_gate_fast_path_matches_the_original_rule() {
+    let mut native = NativeState::default();
+    let mut random = 0x2545_f491_4f6c_dd1d;
+    let mut values = Vec::new();
+    let mut captures = Vec::new();
+    let mut promises = Vec::new();
+    let (mut collections, mut quiet) = (0, 0);
+    for step in 0..40_000 {
+        // Long growth phases reach the node thresholds; drops shrink lists.
+        let growing = (step / 3000) % 2 == 0;
+        match xorshift(&mut random) % 16 {
+            0..=5 => {
+                let value = if xorshift(&mut random) % 3 == 0 {
+                    native.values.new_object(None, 0)
+                } else {
+                    native.values.new_array(Vec::new(), 0)
+                };
+                if let Ok(value) = value {
+                    if let (Value::Array(_), 0) = (&value, xorshift(&mut random) % 4) {
+                        native.values.operation(6, &[&value, &value], 0).unwrap();
+                    }
+                    if growing || xorshift(&mut random) % 2 == 0 {
+                        values.push(value);
+                    }
+                }
+            }
+            6 | 7 => {
+                if let Ok(cell) = native.asynchronous.cell(Value::Undefined) {
+                    captures.push(cell);
+                }
+            }
+            8 => {
+                if let Ok(callable) =
+                    native
+                        .asynchronous
+                        .callable(async_state::Callable::Function {
+                            function: 0,
+                            captures: Vec::new(),
+                        })
+                {
+                    captures.push(callable);
+                }
+            }
+            9 => {
+                if let Ok(promise) = native.asynchronous.promise() {
+                    promises.push(promise);
+                }
+            }
+            10 => native.values.gc_requested.set(true),
+            11 => native.asynchronous.gc_requested.set(true),
+            12 | 13 if !growing => {
+                let keep = values.len() / 2;
+                values.truncate(keep);
+                let keep = captures.len() / 2;
+                captures.truncate(keep);
+                promises.clear();
+            }
+            _ => {
+                if !values.is_empty() {
+                    let index = xorshift(&mut random) % values.len();
+                    values.swap_remove(index);
+                }
+            }
+        }
+        quiet += usize::from(native.gc_allocations() < native.gc.quiet_until);
+        let expected = original_gate(&native);
+        let attempts = native.gc.attempts;
+        native.collect_cycles_if_needed();
+        assert_eq!(
+            native.gc.attempts - attempts,
+            u64::from(expected),
+            "step {step}"
+        );
+        collections += usize::from(expected);
+    }
+    // Both outcomes occurred, and most refusals took the quiet window.
+    assert!(collections > 100, "{collections}");
+    assert!(quiet > 10_000, "{quiet}");
 }

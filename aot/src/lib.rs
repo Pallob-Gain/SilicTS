@@ -7,6 +7,7 @@ pub mod ir;
 mod primitive;
 mod property;
 mod scalar;
+mod values;
 
 use ir::{CatchTarget, Operation, Program};
 use std::fmt::Write;
@@ -141,18 +142,47 @@ fn throw_status(
 /// trusted executable code requires an unmodified `Program::from_package` result
 /// and the matching package; native attachment has a separate unsafe contract.
 pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
-    emit_with_size_limit(program, triple, MAX_LLVM_BYTES)
+    emit_with_size_limit(program, triple, MAX_LLVM_BYTES, Dispatch::Dual)
 }
 
-fn emit_with_size_limit(program: &Program, triple: &str, limit: usize) -> Result<String, String> {
+/// Emit fast-only LLVM IR for fixed firmware, whose registration declares
+/// `CompiledProgram::fast_only`. Each `uvm_aot_fn_N` is its unlimited-budget
+/// body: there is no `uvm_aot_fast_enabled` dispatch, and a per-instruction
+/// `_strict` copy exists only where that body can continue in it (a failed
+/// specialization guard, a completed effect whose scalar result guard fails,
+/// or a pure call at the call-depth limit). Explicit instruction budgets are
+/// unsupported; the runtime rejects mounting such a program with one. The same
+/// verification and pairing requirements as `emit_llvm` apply.
+pub fn emit_fixed_llvm(program: &Program, triple: &str) -> Result<String, String> {
+    emit_with_size_limit(program, triple, MAX_LLVM_BYTES, Dispatch::FastOnly)
+}
+
+/// How exported native functions choose between unlimited-budget and
+/// explicit-budget execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    /// `uvm_aot_fast_enabled` selects `_fast` or the per-instruction `_strict`.
+    Dual,
+    /// Fixed firmware: the exported function is the fast body itself.
+    FastOnly,
+}
+
+fn emit_with_size_limit(
+    program: &Program,
+    triple: &str,
+    limit: usize,
+    dispatch: Dispatch,
+) -> Result<String, String> {
     program.validate()?;
     checked_triple(triple)?;
-    match emit_llvm_inner(program, triple, true, limit) {
+    match emit_llvm_inner(program, triple, true, dispatch, limit) {
         Err(error) if error == LLVM_SIZE_ERROR => {
             // Optional specialization must not make a supported package fail
             // solely because it expanded the generated text. Keep the same
-            // hard cap and retry the existing strict native control flow.
-            emit_llvm_inner(program, triple, false, limit)
+            // hard cap and retry without scalar specialization: dual dispatch
+            // keeps only the strict native control flow, fast-only keeps
+            // unspecialized fast bodies.
+            emit_llvm_inner(program, triple, false, dispatch, limit)
         }
         result => result,
     }
@@ -227,8 +257,9 @@ mod size_tests {
             }
         }
         let triple = "x86_64-pc-windows-msvc";
-        let strict = emit_llvm_inner(&program, triple, false, MAX_LLVM_BYTES).unwrap();
-        let limited = emit_with_size_limit(&program, triple, strict.len()).unwrap();
+        let strict =
+            emit_llvm_inner(&program, triple, false, Dispatch::Dual, MAX_LLVM_BYTES).unwrap();
+        let limited = emit_with_size_limit(&program, triple, strict.len(), Dispatch::Dual).unwrap();
         assert_eq!(limited, strict);
         assert!(!limited.contains("define internal i32 @uvm_aot_fn_0_fast"));
         assert!(limited.contains("Native scalar specialization omitted"));
@@ -236,9 +267,20 @@ mod size_tests {
         assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx)"));
         assert!(!limited.contains("_strict(ptr %ctx"));
         assert_eq!(
-            emit_with_size_limit(&program, triple, strict.len() - 1).unwrap_err(),
+            emit_with_size_limit(&program, triple, strict.len() - 1, Dispatch::Dual).unwrap_err(),
             LLVM_SIZE_ERROR
         );
+        // Fast-only firmware falls back to unspecialized fast bodies and still
+        // never emits budget dispatch or a strict copy nothing can enter.
+        let fast =
+            emit_llvm_inner(&program, triple, false, Dispatch::FastOnly, MAX_LLVM_BYTES).unwrap();
+        let limited =
+            emit_with_size_limit(&program, triple, fast.len(), Dispatch::FastOnly).unwrap();
+        assert_eq!(limited, fast);
+        assert!(!limited.contains("uvm_aot_fast_enabled"));
+        assert!(!limited.contains("_strict(ptr %ctx)"));
+        assert!(!limited.contains("call i32 @uvm_aot_tick("));
+        assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx) strictfp"));
     }
 }
 
@@ -246,6 +288,7 @@ fn emit_llvm_inner(
     program: &Program,
     triple: &str,
     optimize: bool,
+    dispatch: Dispatch,
     limit: usize,
 ) -> Result<String, String> {
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
@@ -254,13 +297,26 @@ fn emit_llvm_inner(
             "; Native scalar specialization omitted to preserve the LLVM module size limit.\n",
         );
     }
+    if dispatch == Dispatch::FastOnly {
+        out.push_str("; Fast-only native code: explicit instruction budgets are unsupported.\n");
+    }
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
-    out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\ndeclare i32 @uvm_aot_enter_strict(ptr, i32)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n");
+    if dispatch == Dispatch::Dual {
+        out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\n");
+    }
+    out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
+    out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
-    let property_kernels = property::kernels(program);
-    if optimize && property_kernels.iter().any(Option::is_some) {
+    let mut property_kernels = property::kernels(program);
+    if !optimize {
+        // Unspecialized code never takes the guarded property bridges.
+        property_kernels
+            .iter_mut()
+            .for_each(|kernel| *kernel = None);
+    }
+    if property_kernels.iter().any(Option::is_some) {
         writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_try_property_scalar(ptr, i32, i32, i32, i32, ptr)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
     }
     primitive::declarations(&mut out);
@@ -272,136 +328,176 @@ fn emit_llvm_inner(
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
     for (id, function) in program.functions.iter().enumerate() {
-        let scalar = if optimize {
+        let specialized = if optimize {
             scalar::Analysis::with_kernels(program, function, &kernels)
         } else {
             None
         };
-        let name = if scalar.is_some() {
-            writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
-            format!("internal i32 @uvm_aot_fn_{id}_strict")
-        } else {
-            format!("i32 @uvm_aot_fn_{id}")
-        };
-        writeln!(
-            out,
-            "\ndefine {name}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
-        )
-        .unwrap();
-        // A continuation re-enters native control flow directly. There is no
-        // bytecode fetch, and the already-completed await is not charged again.
-        for block in &function.blocks {
-            writeln!(out, "    i32 {}, label %pc_{}", block.pc, block.pc).unwrap();
-        }
-        out.push_str("  ]\n");
-        for block in &function.blocks {
-            let pc = block.pc;
-            let next = next_block(pc, function.blocks.len());
-            writeln!(
-                out,
-                "pc_{pc}:\n  %tick_{pc} = call i32 @uvm_aot_tick(ptr %ctx, i32 {id}, i32 {pc})"
-            )
-            .unwrap();
-            check_status(
+        // Every function has an unlimited-budget body, specialized or not,
+        // except in a size-limited dual module, which keeps strict code only.
+        let analysis = specialized.or_else(|| {
+            (optimize || dispatch == Dispatch::FastOnly).then(|| scalar::Analysis::plain(function))
+        });
+        match (analysis, dispatch) {
+            (None, _) => emit_strict(
                 &mut out,
-                &format!("tick_{pc}"),
-                &format!("tick_{pc}"),
-                &format!("op_{pc}"),
-            );
-            writeln!(out, "op_{pc}:").unwrap();
-            match block.operation {
-                Operation::Value { opcode, a, b, c } => {
-                    let name =
-                        operation_name(opcode).ok_or("control opcode in AOT value operation")?;
-                    writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
-                    if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
-                        // Application throws use the same catch/finally edge as
-                        // ordinary calls. Suspension status 3 returns intact to
-                        // the scheduler and never enters an exception handler.
-                        throw_status(
-                            &mut out,
-                            pc,
-                            &format!("value_{pc}"),
-                            block.catch,
-                            Some(&next),
-                        );
-                    } else {
-                        check_status(
-                            &mut out,
-                            &format!("value_{pc}"),
-                            &format!("value_{pc}"),
-                            &next,
-                        );
-                    }
-                }
-                Operation::Jump { target } => {
-                    writeln!(out, "  br label %pc_{target}").unwrap();
-                }
-                Operation::Branch {
-                    register,
-                    when_false,
-                } => {
-                    writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  ret i32 2").unwrap();
-                }
-                Operation::Return { register } => {
-                    writeln!(out, "  %return_{pc} = call i32 @uvm_aot_return(ptr %ctx, i32 {register})\n  ret i32 %return_{pc}").unwrap();
-                }
-                Operation::Throw { register } => {
-                    writeln!(
-                        out,
-                        "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})"
-                    )
-                    .unwrap();
-                    throw_status(&mut out, pc, &format!("throw_{pc}"), block.catch, None);
-                }
-                Operation::Call {
-                    target,
-                    destination,
-                    arguments,
-                } => {
-                    if optimize && property_kernels[target].is_some() {
-                        property::emit_try(&mut out, pc, target, destination, arguments, &next);
-                    }
-                    writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
-                    check_status(
-                        &mut out,
-                        &format!("prepare_{pc}"),
-                        &format!("prepare_{pc}"),
-                        &format!("call_{pc}"),
-                    );
-                    writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
-                    throw_status(
-                        &mut out,
-                        pc,
-                        &format!("finish_{pc}"),
-                        block.catch,
-                        Some(&next),
-                    );
-                }
-            }
-            if out.len() > limit {
-                return Err(LLVM_SIZE_ERROR.into());
-            }
-        }
-        // The verifier prohibits reachable fallthrough. Retaining an explicit
-        // terminator also makes unreachable trailing bytecode well-formed IR.
-        out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
-        if let Some(analysis) = scalar {
-            scalar::emit(
-                &mut out,
-                program,
                 function,
                 id,
-                &analysis,
-                &kernels,
+                &format!("i32 @uvm_aot_fn_{id}"),
                 &property_kernels,
-            );
+                limit,
+            )?,
+            (Some(analysis), Dispatch::FastOnly) => {
+                let strict = scalar::emit(
+                    &mut out,
+                    program,
+                    function,
+                    id,
+                    &analysis,
+                    &kernels,
+                    &property_kernels,
+                    &format!("i32 @uvm_aot_fn_{id}"),
+                );
+                if strict {
+                    emit_strict(
+                        &mut out,
+                        function,
+                        id,
+                        &format!("internal i32 @uvm_aot_fn_{id}_strict"),
+                        &property_kernels,
+                        limit,
+                    )?;
+                }
+            }
+            (Some(analysis), Dispatch::Dual) => {
+                writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
+                emit_strict(
+                    &mut out,
+                    function,
+                    id,
+                    &format!("internal i32 @uvm_aot_fn_{id}_strict"),
+                    &property_kernels,
+                    limit,
+                )?;
+                scalar::emit(
+                    &mut out,
+                    program,
+                    function,
+                    id,
+                    &analysis,
+                    &kernels,
+                    &property_kernels,
+                    &format!("internal i32 @uvm_aot_fn_{id}_fast"),
+                );
+            }
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
         }
     }
     Ok(out)
+}
+
+/// Explicit-budget lowering: one `uvm_aot_tick` before every original
+/// instruction, preserving exact budget exhaustion and failure PCs.
+fn emit_strict(
+    out: &mut String,
+    function: &ir::Function,
+    id: usize,
+    definition: &str,
+    property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
+    limit: usize,
+) -> Result<(), String> {
+    writeln!(
+        out,
+        "\ndefine {definition}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
+    )
+    .unwrap();
+    // A continuation re-enters native control flow directly. There is no
+    // bytecode fetch, and the already-completed await is not charged again.
+    for block in &function.blocks {
+        writeln!(out, "    i32 {}, label %pc_{}", block.pc, block.pc).unwrap();
+    }
+    out.push_str("  ]\n");
+    for block in &function.blocks {
+        let pc = block.pc;
+        let next = next_block(pc, function.blocks.len());
+        writeln!(
+            out,
+            "pc_{pc}:\n  %tick_{pc} = call i32 @uvm_aot_tick(ptr %ctx, i32 {id}, i32 {pc})"
+        )
+        .unwrap();
+        check_status(
+            out,
+            &format!("tick_{pc}"),
+            &format!("tick_{pc}"),
+            &format!("op_{pc}"),
+        );
+        writeln!(out, "op_{pc}:").unwrap();
+        match block.operation {
+            Operation::Value { opcode, a, b, c } => {
+                let name = operation_name(opcode).ok_or("control opcode in AOT value operation")?;
+                writeln!(
+                    out,
+                    "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})"
+                )
+                .unwrap();
+                if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
+                    // Application throws use the same catch/finally edge as
+                    // ordinary calls. Suspension status 3 returns intact to
+                    // the scheduler and never enters an exception handler.
+                    throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                } else {
+                    check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
+                }
+            }
+            Operation::Jump { target } => {
+                writeln!(out, "  br label %pc_{target}").unwrap();
+            }
+            Operation::Branch {
+                register,
+                when_false,
+            } => {
+                writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  ret i32 2").unwrap();
+            }
+            Operation::Return { register } => {
+                writeln!(out, "  %return_{pc} = call i32 @uvm_aot_return(ptr %ctx, i32 {register})\n  ret i32 %return_{pc}").unwrap();
+            }
+            Operation::Throw { register } => {
+                writeln!(
+                    out,
+                    "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})"
+                )
+                .unwrap();
+                throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
+            }
+            Operation::Call {
+                target,
+                destination,
+                arguments,
+            } => {
+                if property_kernels[target].is_some() {
+                    property::emit_try(out, pc, target, destination, arguments, &next, false);
+                }
+                writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
+                check_status(
+                    out,
+                    &format!("prepare_{pc}"),
+                    &format!("prepare_{pc}"),
+                    &format!("call_{pc}"),
+                );
+                writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
+                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
+            }
+        }
+        if out.len() > limit {
+            return Err(LLVM_SIZE_ERROR.into());
+        }
+    }
+    // The verifier prohibits reachable fallthrough. Retaining an explicit
+    // terminator also makes unreachable trailing bytecode well-formed IR.
+    out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
+    Ok(())
 }
 
 /// Emit the trusted host source for the same unmodified package-derived program
@@ -470,44 +566,56 @@ pub fn emit_registration_with_registries(
     )
 }
 
-/// Emit a fixed MCU registration whose static hardware was checked on the host.
+/// Emit a fixed MCU registration that embeds a stripped fixed-execution image.
 ///
-/// This emits text, not a proof that `program` and `package_path` match. A trusted
-/// executable build must derive the unmodified program and full-byte identity
-/// from the same snapshot loaded by the normal checked package reader, and link
-/// that snapshot with its matching native object. The CLI's --fixed-firmware
-/// path performs this validation. CRC32 detects accidental changes; it does not
-/// authenticate untrusted input or permit bypassing the checked host loader.
+/// This emits text, not a proof that `program` and `image_path` match. A trusted
+/// executable build must derive the unmodified program and the image (with
+/// `Package::from_bytes_with_fixed_image`) from the same package snapshot that
+/// the checked loader verified, and link the image with its matching native
+/// object. The CLI's --fixed-firmware path does this. `image` is that derived
+/// image: the registration asserts at compile time that the file it
+/// `include_bytes!` has the same length and header (including the source
+/// package CRC32), so a stale or replaced image cannot be linked with it. The
+/// device trusts the linked image without re-verifying it; the bootloader's
+/// application image hash provides its integrity.
 pub fn emit_fixed_registration_with_registries(
     program: &Program,
-    package_path: &Path,
+    image_path: &Path,
+    image: &[u8],
     registry_module: Option<&Path>,
     async_registry_module: Option<&Path>,
-    expected_length: usize,
-    expected_crc32: u32,
 ) -> Result<String, String> {
-    if !(16..=uvm_runtime::MAX_PACKAGE_BYTES).contains(&expected_length) {
-        return Err("fixed firmware package length must be 16 bytes..8 MiB".into());
+    if image.len() < 16
+        || image[..4] != uvm_runtime::aot::FIXED_IMAGE_MAGIC
+        || u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize != image.len() - 16
+    {
+        return Err("fixed registration requires a stripped fixed-execution image".into());
     }
     emit_registration_impl(
         program,
-        package_path,
+        image_path,
         registry_module,
         async_registry_module,
-        Some((expected_length, expected_crc32)),
+        Some(image),
     )
 }
 
 /// Emit original exception records plus maximal protected PC segments. Native
 /// synchronous throws branch directly to their compiled catch blocks; only an
-/// asynchronous rejection consults this sparse flash table.
+/// asynchronous rejection consults this sparse flash table. The stripped image
+/// omits the package's own exception records, so these are the only copy.
 fn emit_fixed_execution(out: &mut String, program: &Program) -> Result<(), String> {
+    // Both sides are build-time constants: a mismatched runtime fails to compile.
+    writeln!(
+        out,
+        "const _: () = assert!(uvm_runtime::aot::FIXED_EXECUTION_VERSION == {}, \"fixed AOT registration targets another fixed-execution version\");",
+        uvm_runtime::aot::FIXED_EXECUTION_VERSION
+    )
+    .unwrap();
     out.push_str("static FIXED_EXECUTION: uvm_runtime::aot::FixedExecution = uvm_runtime::aot::FixedExecution {\n");
     writeln!(
         out,
-        "    version: {}, abi_version: {}, fingerprint: {}u64, functions: &[",
-        uvm_runtime::aot::FIXED_EXECUTION_VERSION,
-        program.abi_version,
+        "    fingerprint: {}u64, functions: &[",
         program.fingerprint
     )
     .unwrap();
@@ -574,17 +682,41 @@ fn emit_fixed_execution(out: &mut String, program: &Program) -> Result<(), Strin
     Ok(())
 }
 
+/// Embed the stripped image and assert, when the firmware compiles, that the
+/// linked file is the image derived alongside this registration: the same
+/// length and 16-byte header (magic, versions, body length and the source
+/// package CRC32). No byte of this check reaches the device.
+fn emit_fixed_image(out: &mut String, image_path: &str, image: &[u8]) {
+    writeln!(
+        out,
+        "const FIXED_IMAGE: &[u8] = include_bytes!({image_path:?});\nconst _: () = {{\n    let header: [u8; 16] = {:?};\n    assert!(FIXED_IMAGE.len() == {}, \"linked fixed image does not match this registration\");\n    let mut at = 0;\n    while at < header.len() {{\n        assert!(FIXED_IMAGE[at] == header[at], \"linked fixed image does not match this registration\");\n        at += 1;\n    }}\n}};",
+        &image[..16],
+        image.len()
+    )
+    .unwrap();
+}
+
 fn emit_registration_impl(
     program: &Program,
     package_path: &Path,
     registry_module: Option<&Path>,
     async_registry_module: Option<&Path>,
-    fixed_identity: Option<(usize, u32)>,
+    fixed: Option<&[u8]>,
 ) -> Result<String, String> {
     program.validate()?;
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     let kernels = scalar::kernels(program);
     let property_kernels = property::kernels(program);
+    // Every scalar kernel ends at its original RETURN. Checked here, so fixed
+    // firmware, which carries no instruction bytes, never has to re-read it.
+    for (function, kernel) in program.functions.iter().zip(&kernels) {
+        let Some(kernel) = kernel else { continue };
+        if !function.blocks.get(kernel.return_pc).is_some_and(|block| {
+            block.pc == kernel.return_pc && matches!(block.operation, Operation::Return { .. })
+        }) {
+            return Err("scalar kernel does not end at its RETURN instruction".into());
+        }
+    }
     let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel, PropertyKernel}};\n");
     if let Some(registry_module) = registry_module {
         let path = registry_module
@@ -606,11 +738,18 @@ fn emit_registration_impl(
         }
     }
     out.push_str("}\n");
-    if fixed_identity.is_some() {
+    writeln!(
+        out,
+        "const _: () = assert!(uvm_runtime::aot::ABI_VERSION == {}, \"AOT runtime ABI mismatch\");",
+        program.abi_version
+    )
+    .unwrap();
+    if let Some(image) = fixed {
         emit_fixed_execution(&mut out, program)?;
+        emit_fixed_image(&mut out, package_path, image);
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
-    let loader = if let Some((length, checksum)) = fixed_identity {
+    let loader = if fixed.is_some() {
         let registry = if registry_module.is_some() {
             "native_bindings::BINDINGS"
         } else {
@@ -621,7 +760,7 @@ fn emit_registration_impl(
         } else {
             "&[]"
         };
-        format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, {length}usize, {checksum}u32, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")
+        format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")
     } else {
         match (registry_module.is_some(), async_registry_module.is_some()) {
             (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
@@ -630,10 +769,21 @@ fn emit_registration_impl(
             (false, false) => "Package::from_reader(std::io::Cursor::new(bytes))?",
         }.into()
     };
-    if fixed_identity.is_some() {
-        out.push_str("    // SAFETY: the trusted firmware builder fully validated the same immutable\n    // package snapshot before emitting native code. The full-byte identity\n    // below guards include_bytes! input replacement; it is not authentication.\n    // Static hardware and bytecode proofs run on the host; exception tables\n    // and executable identity are emitted above from that same verified IR.\n    // Bounded parsing, live operation checks and native ABI checks remain active.\n");
+    if fixed.is_some() {
+        out.push_str("    // SAFETY: the trusted firmware builder fully verified the source package\n    // with the checked loader, derived this stripped fixed-execution image from\n    // it, and emitted the descriptor above and the native code from that same\n    // verified IR. Static hardware, bytecode and exception proofs ran there.\n    // The compile-time image assertion above guards include_bytes! input\n    // replacement; it is not authentication. The image is linked into the\n    // application, whose appended SHA-256 the bootloader checks before it\n    // runs; the loader only parses within bounds. Native ABI/identity and live\n    // operation checks remain active.\n");
+        writeln!(out, "    let bytes: &'static [u8] = FIXED_IMAGE;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    let bytes: &'static [u8] = include_bytes!({package_path:?});"
+        )
+        .unwrap();
     }
-    writeln!(out, "    if uvm_runtime::aot::ABI_VERSION != {} {{ return Err(\"AOT runtime ABI mismatch\".into()); }}\n    let bytes: &'static [u8] = include_bytes!({package_path:?});\n    let package = {loader};\n    let functions: Vec<NativeFunction> = vec![", program.abi_version).unwrap();
+    writeln!(
+        out,
+        "    let package = {loader};\n    let functions: Vec<NativeFunction> = vec!["
+    )
+    .unwrap();
     for id in 0..program.functions.len() {
         writeln!(out, "        uvm_aot_fn_{id},").unwrap();
     }
@@ -652,6 +802,9 @@ fn emit_registration_impl(
             writeln!(out, "        ({id}, PropertyKernel {{ version: {}, operation: {}, instructions: {}, operation_pc: {}, return_pc: {}, key_copies: {} }}),", kernel.version, kernel.operation, kernel.instructions, kernel.operation_pc, kernel.return_pc, kernel.key_copies).unwrap();
         }
     }
-    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    // Fixed firmware links `emit_fixed_llvm` output, which has no strict
+    // explicit-budget path; the declaration makes the runtime reject budgets.
+    let fast_only = if fixed.is_some() { ".fast_only()" } else { "" };
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

@@ -1,3 +1,4 @@
+import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
 
@@ -30,7 +31,10 @@ import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries } from './libraries.mjs';
 import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
-import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, PURE_CLASSES, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
+import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
+import { analyzeTypeFlow } from './typeflow.mjs';
+import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
+import { validateSoundTypes } from './sound.mjs';
 
 const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
@@ -52,17 +56,19 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir } = {}) {
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true } = {}) {
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
 	const libraries = compilerLibraries(fileName);
 	const sourceModules = { ...SDK_MODULES, ...libraries.modules };
 	const virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
 	virtualFiles.set(fileName, source);
-	const options = { strict: true, noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
+	rejectTrustedOverrides(virtualFiles);
+	const options = { strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
+		noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
 		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
 		moduleDetection: ts.ModuleDetectionKind.Force,
-		jsx: ts.JsxEmit.Preserve, types: [], lib: ['lib.es2022.d.ts'], skipLibCheck: false,
+		jsx: ts.JsxEmit.Preserve, types: [], noLib: true, skipLibCheck: false,
 		paths: Object.fromEntries(Object.entries(sourceModules).map(([name, file]) => [name, [file]])) };
 	const host = ts.createCompilerHost(options);
 	const originalGetSourceFile = host.getSourceFile.bind(host);
@@ -89,6 +95,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 			? ts.createSourceFile(name, host.readFile(name) ?? '', languageVersion, true,
 				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.jsx$/i.test(name) ? ts.ScriptKind.JSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
+	installExceptionTypeProjection(host);
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
 	const diagnostics = ts.getPreEmitDiagnostics(program);
@@ -105,13 +112,28 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
 	if (legacy) throw new Error(`${fileName}: an entry that exports App is a component module; compile its main.ts bootstrap, which calls render(App, { display }). Direct App.tsx packages (UVM1) are no longer produced`);
 	const compiler = new BootstrapCompiler(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
+	// Runtime representations are proved from source and exact binding identities.
+	// Stage P reachability facts alone never authorize removing a native guard.
+	const nativeSymbols = [...compiler.sdk.natives.keys(), ...compiler.sdk.resources.keys(),
+		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
+	compiler.builtins = createBuiltinRegistry(program, { nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
+	const soundDiagnostics = validateSoundTypes(program, {
+		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
+	});
+	if (soundDiagnostics.length) throw new Error(soundDiagnostics.map(diagnostic => {
+		const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
+		if (!diagnostic.file || diagnostic.start === undefined) return message;
+		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
+		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
+	}).join('\n'));
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
+	compiler.prune = prune !== false;
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
-	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary) };
+	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary), typeFlow: compiler.typeFlow };
 }
 
 class Compiler {
@@ -138,6 +160,7 @@ class Compiler {
 	apiSymbols = new Map();
 	constructor(sourceFile, checker, program) {
 		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
+		this.builtins = createBuiltinRegistry(program);
 		this.primitiveLanguage = new PrimitiveLanguage(this);
 		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		const consoleSource = program.getSourceFile(path.join(sdkDirectory, 'console.d.ts'));
@@ -149,7 +172,7 @@ class Compiler {
 			this.consoleLogSymbol = checker.getTypeOfSymbolAtLocation(this.consoleSymbol, consoleDeclaration).getProperty('log');
 			this.consoleErrorSymbol = checker.getTypeOfSymbolAtLocation(this.consoleSymbol, consoleDeclaration).getProperty('error');
 		}
-		const builtins = program.getSourceFiles().find(source => program.isSourceFileDefaultLibrary(source) && path.basename(source.fileName) === 'lib.es5.d.ts');
+		const builtins = this.builtins.standardSource;
 		const errorDeclaration = builtins?.statements.filter(ts.isVariableStatement)
 			.flatMap(statement => [...statement.declarationList.declarations])
 			.find(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === 'Error');
@@ -249,6 +272,20 @@ class Compiler {
 		return ts.isIdentifier(node) && this.errorConstructorSymbol && this.checker.getSymbolAtLocation(node) === this.errorConstructorSymbol;
 	}
 	isErrorType(type) { return this.errorTypeSymbol && type.getSymbol() === this.errorTypeSymbol; }
+	// Error is a structural exception protocol: its type alone does not prove
+	// the built-in Error representation. Keep the direct opcodes only for an
+	// actual constructor result (or an immutable local alias of that result).
+	isNativeErrorExpression(node, seen = new Set()) {
+		node = unwrap(node);
+		if (ts.isNewExpression(node)) return this.isErrorConstructor(node.expression);
+		if (!ts.isIdentifier(node) || seen.size >= 16) return false;
+		const symbol = this.checker.getSymbolAtLocation(node);
+		if (!symbol || seen.has(symbol)) return false;
+		const declaration = symbol.valueDeclaration;
+		if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer ||
+			!ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Const)) return false;
+		return this.isNativeErrorExpression(declaration.initializer, new Set([...seen, symbol]));
+	}
 	isSerialBufferType(type) { return this.serialBufferTypeSymbol && type.getSymbol() === this.serialBufferTypeSymbol; }
 	consoleKind(node) {
 		const expression = unwrap(node.expression);
@@ -694,8 +731,12 @@ class BootstrapCompiler extends Compiler {
 		});
 		this.graph.visit(this.sourceFile, true);
 		this.graph.finalize();
-		this.unusedClassMembers = this.graph.unusedPureClassMembers(PURE_CLASSES);
-		const unusedClasses = this.graph.unusedPureClasses(PURE_CLASSES, this.unusedClassMembers);
+		// Whole-program type flow: reachability, class sets and dead class/member
+		// pruning (disabled by --no-prune; the analysis results stay available).
+		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph,
+			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
+		this.unusedClassMembers = this.typeFlow.unusedMembers;
+		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
 		this.apiSymbols = this.graph.apiSymbols;
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
@@ -804,6 +845,12 @@ class BootstrapCompiler extends Compiler {
 	isGpioType(type) { return this.isNativeHandleType(type, 'gpio'); }
 	makeFunction(name) { return new FunctionCompiler(this, name, false); }
 	assertValueType(type, node, allowVoid = false) {
+		// Generic native descriptors may preserve a conditional alias where the
+		// nongeneric signature exposed its identical runtime-value constraint.
+		if (type.flags & (ts.TypeFlags.Conditional | ts.TypeFlags.Substitution)) {
+			const constraint = this.checker.getBaseConstraintOfType(type);
+			if (constraint && constraint !== type) return this.assertValueType(constraint, node, allowVoid);
+		}
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
 			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
@@ -848,7 +895,19 @@ class BootstrapCompiler extends Compiler {
 		const api = ts.isCallExpression(node) ? this.api(node.expression) : undefined;
 		return api?.module === module && api.name === name;
 	}
+	/**
+	 * TypeScript resolves a constructor parameter property's name to the class
+	 * property, but references in the constructor resolve to the parameter.
+	 * Binding a declaration name uses this to bind the parameter itself.
+	 */
+	parameterSymbol(node) {
+		const parameter = node.parent;
+		if (!ts.isIdentifier(node) || !parameter || !ts.isParameter(parameter) || parameter.name !== node || !ts.isParameterPropertyDeclaration(parameter, parameter.parent)) return;
+		return this.checker.getSymbolsOfParameterPropertyDeclaration(parameter, node.text)[0];
+	}
 	resolveSymbol(node) {
+		const parameter = this.parameterSymbol(node);
+		if (parameter) return parameter;
 		const symbol = ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
 			? this.checker.getShorthandAssignmentValueSymbol(node.parent) : this.checker.getSymbolAtLocation(node);
 		return this.graph.resolve(symbol);
@@ -1470,7 +1529,7 @@ class FunctionCompiler {
 	loadConstant(value, node) { const result = this.register(node); this.emit(OP.CONST, result, this.compiler.constant(value, node)); return result; }
 	implicitReturnValue(node) { const value=this.loadConstant(null,node);(this.implicitReturns??=[]).push(this.instructions.length-1);return value; }
 	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile)); }
-	bind(node, value) { this.scopes.at(-1).set(this.compiler.checker.getSymbolAtLocation(node), value); }
+	bind(node, value) { this.scopes.at(-1).set(this.compiler.parameterSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node), value); }
 	local(node) {
 		const symbol = this.compiler.resolveSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node);
 		return this.localSymbol(symbol);
@@ -1536,7 +1595,10 @@ class FunctionCompiler {
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isErrorType(this.compiler.checker.getTypeAtLocation(node.expression))) {
 			this.compiler.requireExceptions(node);
 			if (node.questionDotToken || !['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
-			const error = this.expression(node.expression), result = this.register(node);
+			const error = this.expression(node.expression);
+			if (!this.compiler.isNativeErrorExpression(node.expression))
+				return this.compiler.libraryLanguage.get(this, error, this.loadConstant(node.name.text, node), node);
+			const result = this.register(node);
 			this.emit(node.name.text === 'message' ? OP.ERROR_MESSAGE : OP.ERROR_NAME, result, error);
 			return result;
 		}
@@ -1706,7 +1768,7 @@ class FunctionCompiler {
 		if (kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) { const inverted = this.register(node); this.emit(OP.NOT, inverted, result); return inverted; }
 		return result;
 	}
-	block(node) { this.scopes.push(new Map()); this.compiler.asyncLanguage?.prepareScope(this, node.statements); for (const statement of node.statements) this.statement(statement); this.scopes.pop(); }
+	block(node) { const statements=node.statements.filter(statement=>!isProjectedCatchStatement(statement)); this.scopes.push(new Map()); this.compiler.asyncLanguage?.prepareScope(this, statements); for (const statement of statements) this.statement(statement); this.scopes.pop(); }
 	variable(declaration, constant) {
 		if ((!ts.isIdentifier(declaration.name)||!declaration.initializer)&&this.compiler.libraryLanguage) {
 			const value=declaration.initializer?this.expression(declaration.initializer):this.compiler.libraryLanguage.undefined(this,declaration);
@@ -1792,7 +1854,7 @@ class FunctionCompiler {
 		return handler;
 	}
 	tryCatch(node) {
-		const variable = node.catchClause.variableDeclaration;
+		const variable = projectedCatchBinding(node.catchClause) ?? node.catchClause.variableDeclaration;
 		if (variable && !ts.isIdentifier(variable.name)) this.fail(variable, 'Catch bindings require a simple name');
 		const handler = this.beginHandler(node, this.register(node));
 		this.block(node.tryBlock);

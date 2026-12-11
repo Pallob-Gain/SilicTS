@@ -1,8 +1,12 @@
 /* SilicTS datagram, TLS and WebSocket adapters. Project license not selected.
  * Included by uvm_network.c after the bounded resource/worker primitives. */
 #pragma once
-static unsigned transport_connections(void) {
-    return count_kind(TCP_SOCKET)+count_kind(TLS_SOCKET)+count_kind(UDP_SOCKET)+count_kind(RESOURCE_HTTP_REQUEST)+count_kind(WS_SOCKET);
+__attribute__((unused)) static unsigned transport_connections(void) {
+    unsigned count=count_kind(TCP_SOCKET)+count_kind(TLS_SOCKET)+count_kind(UDP_SOCKET);
+#ifdef UVM_WITH_HTTP_SERVER
+    count+=count_kind(RESOURCE_HTTP_REQUEST)+count_kind(WS_SOCKET);
+#endif
+    return count;
 }
 #ifdef UVM_WITH_UDP
 static void udp_operation(job_t *j,int op) {
@@ -71,6 +75,9 @@ static void tls_server_config(resource_t *r) {
     r->tls_server=(esp_tls_cfg_server_t){.servercert_buf=(const unsigned char *)certificate,.servercert_bytes=strlen(certificate)+1,
         .serverkey_buf=(const unsigned char *)key,.serverkey_bytes=strlen(key)+1,.tls_handshake_timeout_ms=5000};
 }
+#ifdef UVM_WITH_HTTP_SERVER
+/* HTTPS listeners (UVM_NET_TLS_HTTP_LISTEN, dispatched to listen_http) belong
+ * to the HTTP server group; TLS streams alone link no esp_https_server. */
 esp_err_t tls_http_start(job_t *j,resource_t *r,httpd_config_t *http) {
     r->tls_config=tls_configuration(j,true);if(!r->tls_config)return ESP_ERR_INVALID_ARG;
     tls_server_config(r);
@@ -80,6 +87,7 @@ esp_err_t tls_http_start(job_t *j,resource_t *r,httpd_config_t *http) {
     cfg.prvtkey_pem=r->tls_server.serverkey_buf;cfg.prvtkey_len=r->tls_server.serverkey_bytes;
     r->secure=true;return httpd_ssl_start(&r->server,&cfg);
 }
+#endif
 static bool tls_pending(int status) { return status==ESP_TLS_ERR_SSL_WANT_READ||status==ESP_TLS_ERR_SSL_WANT_WRITE; }
 /* mbedTLS reports which direction a pending operation needs. */
 static void tls_wait(job_t *j,resource_t *r,int status) { wait_socket(j,r->fd,status==ESP_TLS_ERR_SSL_WANT_WRITE); }
@@ -90,7 +98,6 @@ static void tls_operation(job_t *j,int op) {
         struct timeval time={.tv_sec=(time_t)(milliseconds/1000),.tv_usec=((long long)milliseconds%1000)*1000};
         if(settimeofday(&time,NULL))fail_errno(j,"TLS clock update");else void_result(j);return;
     }
-    if(op==UVM_NET_TLS_HTTP_LISTEN){listen_http(j);return;}
     if(op==UVM_NET_TLS_LISTEN) {
         char *config=tls_configuration(j,true);if(!config)return;
         stream_listen(j,"TLS listen requires an IPv4 address and port 0..65535");resource_t *r=j->created?by_id(j->created):NULL;

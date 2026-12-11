@@ -354,7 +354,7 @@ impl Import {
     }
     pub fn version(self) -> u16 {
         match self {
-            Self::ResourceInfo | Self::ResourceReadOwned => 2,
+            Self::ResourceInfo | Self::ResourceReadOwned | Self::SsrSnapshot => 2,
             Self::External(binding) => binding.version,
             Self::Async(binding) => binding.version,
             _ => 1,
@@ -493,7 +493,7 @@ pub(super) fn read_imports(
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
             ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
             #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
-            ("silicts.ssr.snapshot", 1) => Import::SsrSnapshot,
+            ("silicts.ssr.snapshot", 2) => Import::SsrSnapshot,
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
             ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,

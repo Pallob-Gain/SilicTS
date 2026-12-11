@@ -210,7 +210,7 @@ export function encodeRegExpProgram(program) {
 export class RegExpLanguage {
 	constructor(compiler) {
 		this.compiler = compiler; this.types = new Set();
-		for (const source of compiler.program.getSourceFiles()) if (compiler.program.isSourceFileDefaultLibrary(source)) for (const declaration of source.statements)
+		for (const source of compiler.program.getSourceFiles()) if (compiler.builtins.isStandardSource(source)) for (const declaration of source.statements)
 			if (ts.isInterfaceDeclaration(declaration) && declaration.name.text === 'RegExp') this.types.add(compiler.checker.getSymbolAtLocation(declaration.name));
 	}
 	get lib() { return this.compiler.libraryLanguage; }

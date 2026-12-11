@@ -12,16 +12,13 @@ export function Heading(props) { return <><h1 className="title">{props.title}</h
 export const props = { title: '<Lamp & "shade">', active: true, items: ['A&B', '<C>'], url: '/settings?x=1&y=2' };
 export const expected = '<!doctype html><html><head><title>&lt;Lamp &amp; "shade"&gt;</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head><body><h1 class="title">&lt;Lamp &amp; "shade"&gt;</h1><hr><pre> first\n  second &amp; &lt; </pre><input disabled value="&lt;Lamp &amp; &quot;shade&quot;&gt;"><a href="/settings?x=1&amp;y=2">Link</a><b>On</b><ul><li data-index="0">A&amp;B</li><li data-index="1">&lt;C&gt;</li></ul>0</body></html>';
 export const snapshotChecks = `
-async function checkSnapshot(data: any, failure: string): Promise<void> {
+type NestedSnapshot = number | NestedSnapshot[];
+interface MarkerSnapshot { marker: number; }
+async function checkSnapshot<T>(data: T, failure: string, check: (copy: T) => void): Promise<void> {
 	let accepted = false;
 	try {
-		await renderFragment((copy: any) => {
-			if (Array.isArray(copy)) {
-				if (copy.length !== data.length) throw new Error('Snapshot array mismatch');
-			} else if (copy !== null && typeof copy === 'object') {
-				if (Object.getPrototypeOf(copy) !== null) throw new Error('Snapshot prototype mismatch');
-				if (copy.text !== data.text) throw new Error('Snapshot Unicode/escape mismatch');
-			}
+		await renderFragment((copy: T) => {
+			check(copy);
 			return async (): Promise<void> => {};
 		}, data, { write: async (text: string): Promise<void> => {} });
 		accepted = true;
@@ -33,21 +30,70 @@ async function checkSnapshot(data: any, failure: string): Promise<void> {
 async function checkSnapshots(): Promise<void> {
 	const values: number[] = [];
 	for (let index = 0; index < 255; index++) values.push(index);
-	await checkSnapshot(values, '');
-	values.push(255); await checkSnapshot(values, 'value limit');
-	let nested: any = 0;
+	await checkSnapshot(values, '', (copy: number[]): void => {
+		if (copy === values || copy.length !== values.length) throw new Error('Snapshot array mismatch');
+		for (let index = 0; index < values.length; index++) {
+			if (copy[index] !== values[index]) throw new Error('Snapshot array contents mismatch');
+		}
+	});
+	values.push(255); await checkSnapshot(values, 'value limit', (copy: number[]): void => {});
+	let nested: NestedSnapshot = 0;
 	for (let index = 0; index < 8; index++) nested = [nested];
-	await checkSnapshot(nested, ''); await checkSnapshot([nested], 'nesting limit');
-	const record = Object.create(null);
+	await checkSnapshot(nested, '', (copy: NestedSnapshot): void => {
+		let depth = 0;
+		while (typeof copy !== 'number') {
+			if (copy.length !== 1) throw new Error('Snapshot nested array mismatch');
+			copy = copy[0]; depth++;
+		}
+		if (depth !== 8 || copy !== 0) throw new Error('Snapshot depth mismatch');
+	});
+	await checkSnapshot<NestedSnapshot>([nested], 'nesting limit', (copy: NestedSnapshot): void => {});
+	const record: Record<string, string | undefined> = Object.create(null);
 	record.text = ${JSON.stringify('😀漢字 " quote, \\" slash quote, \\\\" quote, [,],{,},:, comma\n')};
 	record.__proto__ = 'ordinary data';
-	await checkSnapshot(record, '');
-	const many: object[] = [];
-	for (let index = 0; index < 300; index++) many.push({});
-	await checkSnapshot(many, 'value limit');
+	await checkSnapshot(record, '', (copy: Record<string, string | undefined>): void => {
+		if (copy === record || copy.text !== record.text) throw new Error('Snapshot Unicode/escape mismatch');
+		if (copy.__proto__ !== 'ordinary data') throw new Error('Snapshot prototype-named data mismatch');
+		copy.text = 'changed copy';
+		if (copy.text === record.text) throw new Error('Snapshot record alias leak');
+	});
+	const many: MarkerSnapshot[] = [];
+	for (let index = 0; index < 300; index++) many.push({ marker: index });
+	await checkSnapshot(many, 'value limit', (copy: MarkerSnapshot[]): void => {});
 }
 await checkSnapshots();
 `;
+
+export const exactSnapshotChecks = `
+interface ExactSnapshotNested { value: u64; }
+interface ExactSnapshot {
+ unsigned: u64; signed: i64; fraction: f32; byte: u8;
+ nested: ExactSnapshotNested; samples: u16[];
+}
+async function checkExactSnapshot(): Promise<void> {
+ const data: ExactSnapshot = {
+  unsigned: u64('18446744073709551615'), signed: i64('-9223372036854775808'),
+  fraction: f32(1.1), byte: u8(255),
+  nested: { value: u64('9007199254740993') }, samples: [u16(7), u16(65535)],
+ };
+ let writes = 0;
+ await renderFragment((copy: ExactSnapshot) => async (writer: import('@silicts/ssr').Writer): Promise<void> => {
+  if (copy === data || copy.nested === data.nested || copy.samples === data.samples) throw new Error('Exact snapshot alias leak');
+  await writer.write('pause');
+  if (copy.unsigned !== u64('18446744073709551615') || copy.signed !== i64('-9223372036854775808')) throw new Error('Snapshot integer width mismatch');
+  if (copy.fraction !== f32(1.1) || copy.byte !== u8(255)) throw new Error('Snapshot native scalar mismatch');
+  if (copy.nested.value !== u64('9007199254740993') || copy.samples[0] !== u16(7) || copy.samples[1] !== u16(65535)) throw new Error('Snapshot nested isolation mismatch');
+ }, data, { write: async (text: string): Promise<void> => {
+  writes++;
+  data.unsigned = u64(0); data.signed = i64(0); data.fraction = f32(0); data.byte = u8(0);
+  data.nested.value = u64(0); data.samples[0] = u16(0); data.samples[1] = u16(0);
+  await Promise.resolve();
+ } });
+ if (writes !== 1 || data.unsigned !== u64(0)) throw new Error('Snapshot asynchronous mutation was not exercised');
+}
+await checkExactSnapshot();
+`;
+
 const unicodeCases = ['short text 😀', 'a'.repeat(191) + '😀<&>"\'', '😀<&>"\''.repeat(100), 'x'.repeat(255) + '😀z'.repeat(20)];
 const escapedText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 export const escapeChecks = `
@@ -72,6 +118,7 @@ const writer = { write: async (text: string): Promise<void> => { chunks.push(tex
 await render(App, ${JSON.stringify(props)}, writer);
 console.log(chunks.join(''));
 ${snapshotChecks}
+${exactSnapshotChecks}
 ${escapeChecks}
 `;
 

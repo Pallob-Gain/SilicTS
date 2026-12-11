@@ -5,9 +5,8 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=131072
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # Keep ESP-IDF's PSRAM-compatible Wi-Fi buffer defaults (including static TX),
-# except the dynamic RX buffers below.
-CONFIG_HTTPD_MAX_REQ_HDR_LEN=4096
-CONFIG_HTTPD_MAX_URI_LEN=1024
+# except the dynamic RX buffers below. HTTP server limits live in
+# sdkconfig.http-server.defaults, merged only when that server is linked.
 CONFIG_LWIP_MAX_SOCKETS=32
 # TCP windows for streaming over wide-area round trips. IDF's 5760-byte window
 # and send buffer (four segments) cap a 200 ms round trip near 28 KB/s in each

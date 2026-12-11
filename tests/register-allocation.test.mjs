@@ -150,7 +150,7 @@ function shape(file) {
 		if (!current) continue;
 		if (line === '}') { current.allocas.sort(); current.calls.sort(); current = undefined; continue; }
 		current.lines++;
-		const alloca = /^\s*%(r|guard_temp_)\d+ = alloca (\S+)/.exec(line);
+		const alloca = /^\s*%(r|guard_temp_|omitted_)\d+ = alloca (\S+)/.exec(line);
 		if (alloca) current.allocas.push(alloca[1] + alloca[2]);
 		for (const match of line.matchAll(/@(uvm_aot_[A-Za-z_]+)/g)) current.calls.push(match[1]);
 	}
@@ -175,8 +175,28 @@ function label(n: number): string { return 'n' + n; }
 console.log('done');
 `;
 
+// Per-value guards: default-parameter prologues, never-number operands and
+// class setup temporaries reused for the receiver (aot/src/values.rs).
+const guards = `
+interface Handle { readonly id: number }
+class Channel {
+	private closed = false;
+	private total = 0;
+	constructor(private handle: Handle) {}
+	add(step = 1): number { this.total += step; return this.total; }
+	describe(): string { return 'channel ' + this.handle.id + (this.closed ? ' closed' : ' open') + ' ' + this.total; }
+}
+function scaled(value: number, factor = 2): number { return value * factor; }
+function same(value = 0): boolean { return value === 1; }
+function flag(on = false, label = 'x'): string { return (on ? 'on' : 'off') + label; }
+function missing(value: string | null): boolean { return value === null; }
+const channel = new Channel({ id: 7 });
+console.log(channel.add(), channel.add(5), channel.describe(), scaled(3), scaled(3, 4), same(), same(1), flag(), flag(true, 'y'), missing(null));
+console.log('done');
+`;
+
 test('register allocation leaves the native code shape unchanged', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
-	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }],
+	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }], ['guards', { source: guards }],
 		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'main.tsx'), target: 'ES3C28P' }]];
 	for (const [name, options] of cases) {
 		const shapes = [true, false].map(allocate => {

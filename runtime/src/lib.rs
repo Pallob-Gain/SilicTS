@@ -10,24 +10,24 @@ pub mod aot;
 mod async_state;
 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
 mod bigint;
+mod buffers;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
 mod regexp;
-mod buffers;
 pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
 pub mod canvas;
 mod collections;
+#[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+mod generator_state;
 pub mod host_view;
 mod object_shapes;
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 mod record_layout;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
 mod regexp_strings;
-#[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-mod generator_state;
 
+pub mod protocol;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
-pub mod protocol;
 mod values;
 pub mod video;
 mod widget_records;
@@ -60,19 +60,19 @@ mod peripherals;
 mod primitives;
 pub mod profiling;
 pub use primitives::valid_operation as valid_primitive_operation;
+#[cfg(feature = "threading")]
+mod frozen;
 pub mod platform;
 mod storage_config;
 mod system;
 #[cfg(feature = "threading")]
-mod frozen;
-#[cfg(feature = "threading")]
 mod threading;
 #[cfg(all(feature = "threading", not(target_os = "espidf")))]
 mod threading_host;
-#[cfg(feature = "threading")]
-pub use threading::Wake as ThreadWake;
 use hardware::Hardware;
 pub use system::ExecutionControl;
+#[cfg(feature = "threading")]
+pub use threading::Wake as ThreadWake;
 mod assets;
 mod font_validation;
 mod fonts;
@@ -84,8 +84,8 @@ pub use fonts::{
 mod resources;
 use assets::Assets;
 pub use assets::{
-    AssetDescriptor, AssetStorage, ExternalAssetSource, PixelFormat, MAX_ASSETS,
-    MAX_ASSET_BYTES, MAX_EXTERNAL_ASSET_BYTES,
+    AssetDescriptor, AssetStorage, ExternalAssetSource, PixelFormat, MAX_ASSETS, MAX_ASSET_BYTES,
+    MAX_EXTERNAL_ASSET_BYTES,
 };
 
 pub const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -280,7 +280,12 @@ impl Value {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::RecordLayout(_) => "<record layout>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
-            Self::Symbol(id) => if *id == 1 { "Symbol(Symbol.iterator)" } else { "Symbol(Symbol.asyncIterator)" }.into(),
+            Self::Symbol(id) => if *id == 1 {
+                "Symbol(Symbol.iterator)"
+            } else {
+                "Symbol(Symbol.asyncIterator)"
+            }
+            .into(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
             Self::RegExpReplacePlan(_) => "<RegExp replacement>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -392,30 +397,16 @@ struct Function {
     modern_values: bool,
     name: String,
     registers: usize,
+    // Empty for fixed-execution images, which carry no instruction bytes.
     code: Vec<Instruction>,
-    // Fixed AOT borrows packed bytecode for occasional metadata inspection;
-    // native checkpoints use this count directly without decoding instructions.
+    // Native checkpoints use this count directly; fixed images keep only it.
     instruction_count: usize,
-    fixed_code: &'static [u8],
     fixed: Option<&'static aot::FixedFunction>,
     handlers: Vec<Handler>,
     handler_at: Vec<Option<usize>>,
 }
 
 impl Function {
-    fn instruction(&self, pc: usize) -> Instruction {
-        if self.fixed.is_none() {
-            return self.code[pc];
-        }
-        let bytes = &self.fixed_code[pc * 8..pc * 8 + 8];
-        Instruction {
-            opcode: bytes[0],
-            a: bytes[1] as usize,
-            b: u16::from_le_bytes([bytes[2], bytes[3]]) as usize,
-            c: u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
-        }
-    }
-
     fn handler_count(&self) -> usize {
         self.fixed
             .map_or(self.handlers.len(), |metadata| metadata.handlers.len())
@@ -548,6 +539,12 @@ struct Reader<'a> {
     limit: usize,
     boundary_error: &'static str,
     indexed_pixels: bool,
+    /// Body of a stripped fixed-execution image: reads do not accumulate the
+    /// package checksum, because the trusted builder verified the bytes and the
+    /// bootloader's image hash covers them. Payload parsers receive the same
+    /// choice as a const (`CHECKED`), so fixed firmware links no payload
+    /// checksum code. Parsing stays bounded.
+    fixed_image: bool,
     checksum: u32,
 }
 
@@ -564,7 +561,9 @@ impl Reader<'_> {
             .read_exact(bytes)
             .map_err(|error| format!("cannot read package: {error}"))?;
         self.position = end;
-        crc32_update(&mut self.checksum, bytes);
+        if !self.fixed_image {
+            crc32_update(&mut self.checksum, bytes);
+        }
         Ok(())
     }
 
@@ -577,21 +576,17 @@ impl Reader<'_> {
         Ok(bytes)
     }
 
-    fn fixed_bytes(&mut self, count: usize, package: &'static [u8]) -> Result<&'static [u8]> {
+    /// Step over an embedded payload of a fixed-execution image, within bounds.
+    fn skip(&mut self, count: usize) -> Result<()> {
         let end = self.position.checked_add(count).ok_or("length overflow")?;
         if end > self.limit {
             return Err(self.boundary_error.into());
         }
-        // Body reader positions exclude the 16-byte package header.
-        let bytes = package
-            .get(self.position + 16..end + 16)
-            .ok_or(self.boundary_error)?;
         self.source
-            .seek(SeekFrom::Start((end + 16) as u64))
-            .map_err(|error| format!("cannot seek fixed package: {error}"))?;
+            .seek(SeekFrom::Current(count as i64))
+            .map_err(|error| format!("cannot seek fixed image: {error}"))?;
         self.position = end;
-        crc32_update(&mut self.checksum, bytes);
-        Ok(bytes)
+        Ok(())
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -671,6 +666,61 @@ fn crc32(bytes: &[u8]) -> u32 {
     !value
 }
 
+/// `.uvm` magics in format order: version N uses `PACKAGE_MAGICS[N - 1]`.
+const PACKAGE_MAGICS: [[u8; 4]; 37] = [
+    *b"UVM1", *b"UVM2", *b"UVM3", *b"UVM4", *b"UVM5", *b"UVM6", *b"UVM7", *b"UVM8", *b"UVM9",
+    *b"UVMA", *b"UVMB", *b"UVMC", *b"UVMD", *b"UVME", *b"UVMF", *b"UVMG", *b"UVMH", *b"UVMI",
+    *b"UVMJ", *b"UVMK", *b"UVML", *b"UVMM", *b"UVMN", *b"UVMO", *b"UVMP", *b"UVMQ", *b"UVMR",
+    *b"UVMS", *b"UVMT", *b"UVMU", *b"UVMV", *b"UVMW", *b"UVMX", *b"UVMY", *b"UVMZ", *b"UVMa",
+    *b"UVMb",
+];
+
+/// Newest `.uvm` format; fixed-execution images record their source version.
+/// Derived from the magic table, so a new format cannot leave fixed images behind.
+const LATEST_PACKAGE_VERSION: usize = PACKAGE_MAGICS.len();
+
+/// Magic and both version fields of a complete `.uvm` package header.
+fn package_version(header: &mut Reader<'_>) -> Result<usize> {
+    let magic = header.bytes(4)?;
+    let version = PACKAGE_MAGICS
+        .iter()
+        .position(|candidate| candidate[..] == magic[..])
+        .ok_or("invalid package magic")?
+        + 1;
+    if header.u16()? != version || header.u16()? != version {
+        return Err("unsupported package version or native ABI".into());
+    }
+    Ok(version)
+}
+
+/// Copy a checked package without the `elided` body ranges (instruction bytes
+/// and exception records, in ascending order) behind a fixed-image header:
+/// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
+/// source package's CRC32. Body offsets of retained sections shift, and the
+/// fixed loader recomputes every embedded offset from its own parse position.
+#[cfg(not(target_os = "espidf"))]
+fn fixed_image(package: &[u8], elided: &[std::ops::Range<usize>]) -> Result<Vec<u8>> {
+    let body = package.get(16..).ok_or("truncated package")?;
+    let mut image = Vec::with_capacity(package.len());
+    image.extend_from_slice(&aot::FIXED_IMAGE_MAGIC);
+    image.extend_from_slice(&package[4..6]);
+    image.extend_from_slice(&(aot::FIXED_EXECUTION_VERSION as u16).to_le_bytes());
+    image.extend_from_slice(&[0; 4]);
+    image.extend_from_slice(&crc32(package).to_le_bytes());
+    let mut at = 0;
+    for range in elided {
+        if range.start < at || range.end > body.len() {
+            return Err("invalid fixed AOT image range".into());
+        }
+        image.extend_from_slice(&body[at..range.start]);
+        at = range.end;
+    }
+    image.extend_from_slice(&body[at..]);
+    let length = u32::try_from(image.len() - 16).map_err(|_| "fixed AOT image too large")?;
+    image[8..12].copy_from_slice(&length.to_le_bytes());
+    Ok(image)
+}
+
 impl Package {
     /// Validated, immutable wiring for a platform host.
     pub fn hardware(&self) -> Option<&platform::HardwareDescription> {
@@ -705,20 +755,55 @@ impl Package {
         output.push_str(",\"languageFeatures\":[");
         let mut language_features: Vec<&str> = Vec::new();
         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-        if self.constants.iter().any(|value| matches!(value, Value::BigInt(_))) {
+        if self
+            .constants
+            .iter()
+            .any(|value| matches!(value, Value::BigInt(_)))
+        {
             language_features.push("bigint");
         }
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-        if self.constants.iter().any(|value| matches!(value, Value::RegExpProgram(_))) {
+        if self
+            .constants
+            .iter()
+            .any(|value| matches!(value, Value::RegExpProgram(_)))
+        {
             language_features.push("regexp");
         }
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-        if self.constants.iter().any(|value| matches!(value, Value::RecordLayout(_))) { language_features.push("packed-records"); }
+        if self
+            .constants
+            .iter()
+            .any(|value| matches!(value, Value::RecordLayout(_)))
+        {
+            language_features.push("packed-records");
+        }
         #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
-        if self.constants.iter().any(|value| matches!(value, Value::Symbol(_))) || self.functions.iter().any(|function| function.code.iter().any(|instruction| instruction.opcode == 55 && (220..=224).contains(&instruction.b))) { language_features.push("iterator-protocols"); }
-        if self.functions.iter().any(|function| function.is_generator || function.code.iter().any(|instruction| (61..=64).contains(&instruction.opcode))) { language_features.push("generators"); }
+        if self
+            .constants
+            .iter()
+            .any(|value| matches!(value, Value::Symbol(_)))
+            || self.functions.iter().any(|function| {
+                function.code.iter().any(|instruction| {
+                    instruction.opcode == 55 && (220..=224).contains(&instruction.b)
+                })
+            })
+        {
+            language_features.push("iterator-protocols");
+        }
+        if self.functions.iter().any(|function| {
+            function.is_generator
+                || function
+                    .code
+                    .iter()
+                    .any(|instruction| (61..=64).contains(&instruction.opcode))
+        }) {
+            language_features.push("generators");
+        }
         for (index, feature) in language_features.iter().enumerate() {
-            if index != 0 { output.push(','); }
+            if index != 0 {
+                output.push(',');
+            }
             json_string(&mut output, feature);
         }
         output.push(']');
@@ -797,15 +882,20 @@ impl Package {
         self.assets.load_font(id)
     }
     /// Load one build-validated font without linking the general TrueType validator.
-    /// Size/CRC checks and immutable byte ownership remain enforced.
+    /// Size checks and immutable byte ownership are always enforced. CRC32 is
+    /// checked for external faces and for packages loaded by
+    /// `from_fixed_aot_bytes_with_registries`; embedded faces of a stripped fixed
+    /// image are linked, builder-verified bytes covered by the bootloader's
+    /// application image hash, so their CRC is not recomputed.
     ///
     /// # Safety
     /// This package must come from an unsafe fixed-AOT loader and every
     /// font's exact bytes must already have passed `load_font` in the trusted build.
     /// External asset providers must resolve only that build's frozen, validated
     /// font payloads, retained immutably for the returned owner's lifetime. CRC32
-    /// detects accidental corruption; it does not authenticate untrusted fonts.
-    /// Never use this path for downloaded or application-supplied font data.
+    /// and the image hash detect accidental corruption; they do not authenticate
+    /// untrusted fonts. Never use this path for downloaded or application-supplied
+    /// font data.
     pub unsafe fn load_fixed_font(&self, id: usize) -> Result<ValidatedFont> {
         // SAFETY: forwarded exact-byte validation and ownership contract.
         unsafe { self.assets.load_fixed_font(id) }
@@ -848,7 +938,11 @@ impl Package {
         {
             Ok(()) => {
                 let mut out = Vec::with_capacity(payload.len() + 11);
-                let kind = if id.is_some() { protocol::ASSET } else { protocol::ASSETS };
+                let kind = if id.is_some() {
+                    protocol::ASSET
+                } else {
+                    protocol::ASSETS
+                };
                 protocol::frame(kind, &payload, &mut out);
                 out
             }
@@ -951,49 +1045,73 @@ impl Package {
         Ok(package)
     }
 
-    /// Load one immutable, fully host-verified native program without decoding
-    /// its bytecode or rebuilding verifier/exception-analysis tables on the MCU.
+    /// Fully verify `bytes` with the ordinary checked loader and derive the
+    /// stripped fixed-execution image that fixed AOT firmware embeds.
+    ///
+    /// The image is the package without per-function instruction bytes and
+    /// without exception records (the generated `aot::FixedExecution` carries
+    /// those handlers), behind an `aot::FIXED_IMAGE_MAGIC` header that no package
+    /// loader accepts. Only the trusted firmware builder calls this; the returned
+    /// package is the checked, indexed package used to generate native code.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn from_bytes_with_fixed_image(
+        bytes: Vec<u8>,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+    ) -> Result<(Self, Vec<u8>)> {
+        let image_source = bytes.clone();
+        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
+        let mut elided = Vec::new();
+        let mut package = Self::from_execution_source::<true, true>(
+            source.as_mut(),
+            true,
+            registry,
+            async_registry,
+            None,
+            Some(&mut elided),
+        )?;
+        package.assets.package_source = Some(std::cell::RefCell::new(source));
+        let image = fixed_image(&image_source, &elided)?;
+        Ok((package, image))
+    }
+
+    /// Load one fixed AOT program from its stripped fixed-execution image, with
+    /// no instruction bytes, exception records or checksum passes on the MCU.
     ///
     /// # Safety
-    /// The ordinary checked loader must have accepted these exact bytes with the
-    /// same registries before the trusted build emitted `execution` and native
-    /// code. Every descriptor field, including the fingerprint and innermost
-    /// exception segments, must come from that unmodified verified snapshot.
-    /// `expected_length` and `expected_crc32` are independently emitted from the
-    /// complete snapshot, including its header. All bytes, tables, registries and
-    /// selected native functions must remain immutable and belong to that build.
-    /// Identity guards detect corruption/mixups, not malicious inputs or proof.
-    /// Never use this loader for downloaded or application-controlled packages.
-    /// Only execution through the matching compiled registration is permitted.
+    /// `image` must be exactly the image `from_bytes_with_fixed_image` derived
+    /// from a package that the trusted firmware builder fully verified with the
+    /// same registries, and `execution` and the linked native code must come from
+    /// that same verified package (fingerprint, instruction counts, handlers and
+    /// innermost exception segments). The generated registration asserts at
+    /// compile time that it targets this runtime's `ABI_VERSION` and
+    /// `FIXED_EXECUTION_VERSION`, and that the linked image has the length and
+    /// header (including the source package CRC32) it was generated with, which
+    /// guards `include_bytes!` input replacement (it is not authentication). The
+    /// image is linked into the application image, whose integrity the
+    /// bootloader checks with the appended SHA-256 before the application runs;
+    /// the loader therefore performs bounded parsing only and re-proves nothing.
+    /// Image, tables, registries and native functions must stay immutable. Never
+    /// use this loader for downloaded or application-controlled data. Only
+    /// execution through the matching compiled registration is permitted.
     pub unsafe fn from_fixed_aot_execution_with_registries(
-        bytes: &'static [u8],
-        expected_length: usize,
-        expected_crc32: u32,
+        image: &'static [u8],
         execution: &'static aot::FixedExecution,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        if bytes.len() != expected_length
-            || bytes.len() > MAX_PACKAGE_BYTES
-            || crc32(bytes) != expected_crc32
-        {
-            return Err("fixed AOT package identity mismatch".into());
-        }
-        if execution.version != aot::FIXED_EXECUTION_VERSION
-            || execution.abi_version != aot::ABI_VERSION
-        {
-            return Err("fixed AOT execution metadata version mismatch".into());
-        }
-        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
+        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(image));
         let mut package = Self::from_execution_source::<false, false>(
             source.as_mut(),
             true,
             registry,
             async_registry,
-            Some((bytes, execution)),
+            Some(execution),
+            None,
         )?;
-        package.assets.static_package_bytes = Some(bytes);
+        package.assets.static_package_bytes = Some(image);
         package.assets.fixed_aot = true;
+        package.assets.fixed_image = true;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
@@ -1010,15 +1128,20 @@ impl Package {
             registry,
             async_registry,
             None,
+            None,
         )
     }
 
+    /// `CHECK_CODE` parses and verifies a complete `.uvm` package; otherwise the
+    /// source is a stripped fixed-execution image described by `fixed`. In checked
+    /// mode `elided` collects the body ranges a fixed image omits.
     fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool>(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
-        fixed: Option<(&'static [u8], &'static aot::FixedExecution)>,
+        fixed: Option<&'static aot::FixedExecution>,
+        mut elided: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Self> {
         let file_length = source
             .seek(SeekFrom::End(0))
@@ -1035,55 +1158,31 @@ impl Package {
             limit: file_length as usize,
             boundary_error: "truncated package",
             indexed_pixels,
+            fixed_image: !CHECK_CODE,
             checksum: u32::MAX,
         };
-        let version = match header.bytes(4)?.as_slice() {
-            b"UVM1" => 1,
-            b"UVM2" => 2,
-            b"UVM3" => 3,
-            b"UVM4" => 4,
-            b"UVM5" => 5,
-            b"UVM6" => 6,
-            b"UVM7" => 7,
-            b"UVM8" => 8,
-            b"UVM9" => 9,
-            b"UVMA" => 10,
-            b"UVMB" => 11,
-            b"UVMC" => 12,
-            b"UVMD" => 13,
-            b"UVME" => 14,
-            b"UVMF" => 15,
-            b"UVMG" => 16,
-            b"UVMH" => 17,
-            b"UVMI" => 18,
-            b"UVMJ" => 19,
-            b"UVMK" => 20,
-            b"UVML" => 21,
-            b"UVMM" => 22,
-            b"UVMN" => 23,
-            b"UVMO" => 24,
-            b"UVMP" => 25,
-            b"UVMQ" => 26,
-            b"UVMR" => 27,
-            b"UVMS" => 28,
-            b"UVMT" => 29,
-            b"UVMU" => 30,
-            b"UVMV" => 31,
-            b"UVMW" => 32,
-            b"UVMX" => 33,
-            b"UVMY" => 34,
-            b"UVMZ" => 35,
-            b"UVMa" => 36,
-            b"UVMb" => 37,
-            _ => return Err("invalid package magic".into()),
+        let version = if CHECK_CODE {
+            package_version(&mut header)?
+        } else {
+            // Stripped fixed-execution image: its own magic, the source package
+            // format version and the image/descriptor version.
+            if header.bytes(4)?.as_slice() != aot::FIXED_IMAGE_MAGIC {
+                return Err("invalid fixed AOT image magic".into());
+            }
+            let version = header.u16()?;
+            if !(1..=LATEST_PACKAGE_VERSION).contains(&version)
+                || header.u16()? != aot::FIXED_EXECUTION_VERSION as usize
+            {
+                return Err("unsupported fixed AOT image version".into());
+            }
+            version
         };
-        if header.u16()? != version || header.u16()? != version {
-            return Err("unsupported package version or native ABI".into());
-        }
         if version < 5 && file_length > MAX_EXECUTABLE_BYTES as u64 {
             return Err("UVM1..4 package exceeds 1 MiB".into());
         }
         let length = header.u32()?;
+        // A fixed image records its source package's CRC32 here for build
+        // tooling; the device never checks it.
         let checksum = header.u32()? as u32;
         if length > (file_length as usize).saturating_sub(16) {
             return Err("truncated package".into());
@@ -1091,7 +1190,7 @@ impl Package {
         if length + 16 != file_length as usize {
             return Err("trailing package bytes".into());
         }
-        if header.pixel_checksum(length)? != checksum {
+        if CHECK_CODE && header.pixel_checksum(length)? != checksum {
             return Err("package checksum mismatch".into());
         }
         header
@@ -1108,6 +1207,7 @@ impl Package {
                 "truncated package"
             },
             indexed_pixels,
+            fixed_image: !CHECK_CODE,
             checksum: u32::MAX,
         };
         let constant_count = reader.u16()?;
@@ -1148,38 +1248,53 @@ impl Package {
                 6 if version >= 33 => {
                     let sign = reader.u8()? as u8;
                     let length = reader.u16()?;
-                    if length > 512 { return Err("BigInt constant exceeds 4096 bits".into()); }
+                    if length > 512 {
+                        return Err("BigInt constant exceeds 4096 bits".into());
+                    }
                     Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.bytes(length)?)?)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 7 if version >= 33 => {
                     let length = reader.u32()?;
-                    if length > 65536 { return Err("RegExp program exceeds 65536 bytes".into()); }
+                    if length > 65536 {
+                        return Err("RegExp program exceeds 65536 bytes".into());
+                    }
                     Value::RegExpProgram(Rc::new(regexp::Program::decode(&reader.bytes(length)?)?))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 => {
                     let count = reader.u8()? as usize;
-                    if !(1..=64).contains(&count) { return Err("invalid packed record field count".into()); }
+                    if !(1..=64).contains(&count) {
+                        return Err("invalid packed record field count".into());
+                    }
                     let mut fields = Vec::with_capacity(count);
                     let mut total = 0usize;
                     for _ in 0..count {
                         let kind = reader.u8()? as u8;
                         let len = reader.u16()?;
                         total = total.checked_add(len).ok_or("record key length overflow")?;
-                        if total > 4096 { return Err("record keys exceed 4096 bytes".into()); }
-                        let key = String::from_utf8(reader.bytes(len)?.to_vec()).map_err(|_| "invalid record key UTF-8")?;
+                        if total > 4096 {
+                            return Err("record keys exceed 4096 bytes".into());
+                        }
+                        let key = String::from_utf8(reader.bytes(len)?.to_vec())
+                            .map_err(|_| "invalid record key UTF-8")?;
                         fields.push((key, kind));
                     }
                     let layout = record_layout::Layout::new(fields)?;
-                    record_layout_bytes = record_layout_bytes.checked_add(32 + count * 40 + total).ok_or("record layout metadata overflow")?;
-                    if record_layout_bytes > 65536 { return Err("record layouts exceed 64 KiB".into()); }
+                    record_layout_bytes = record_layout_bytes
+                        .checked_add(32 + count * 40 + total)
+                        .ok_or("record layout metadata overflow")?;
+                    if record_layout_bytes > 65536 {
+                        return Err("record layouts exceed 64 KiB".into());
+                    }
                     Value::RecordLayout(Rc::new(layout))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                 9 if version >= 34 => {
                     let id = reader.u8()? as u8;
-                    if !(1..=2).contains(&id) { return Err("invalid well-known Symbol".into()); }
+                    if !(1..=2).contains(&id) {
+                        return Err("invalid well-known Symbol".into());
+                    }
                     Value::Symbol(id)
                 }
                 _ => return Err("unknown constant tag".into()),
@@ -1199,7 +1314,7 @@ impl Package {
             states.push(State { name, initial });
         }
         let function_count = reader.count(4096, "functions")?;
-        if !CHECK_CODE && fixed.unwrap().1.functions.len() != function_count {
+        if !CHECK_CODE && fixed.unwrap().functions.len() != function_count {
             return Err("fixed AOT function count mismatch".into());
         }
         let mut functions = Vec::new();
@@ -1214,11 +1329,14 @@ impl Package {
             if !(1..=65536).contains(&count) {
                 return Err("function instruction count must be 1..65536".into());
             }
-            // Reject impossible counts before allocating instruction storage.
-            if count > (reader.limit - reader.position) / 8 {
-                return Err("truncated function instructions".into());
-            }
-            let (code, fixed_code, metadata) = if CHECK_CODE {
+            let (code, metadata) = if CHECK_CODE {
+                // Reject impossible counts before allocating instruction storage.
+                if count > (reader.limit - reader.position) / 8 {
+                    return Err("truncated function instructions".into());
+                }
+                if let Some(ranges) = elided.as_mut() {
+                    ranges.push(reader.position..reader.position + count * 8);
+                }
                 let mut code = Vec::with_capacity(count);
                 for _ in 0..count {
                     code.push(Instruction {
@@ -1228,16 +1346,12 @@ impl Package {
                         c: reader.u32()?,
                     });
                 }
-                (code, &[][..], None)
+                (code, None)
             } else {
-                let (bytes, execution) = fixed.unwrap();
-                let metadata = &execution.functions[id];
+                // Fixed images keep the count but no instruction bytes.
+                let metadata = &fixed.unwrap().functions[id];
                 metadata.validate(count, registers)?;
-                (
-                    Vec::new(),
-                    reader.fixed_bytes(count * 8, bytes)?,
-                    Some(metadata),
-                )
+                (Vec::new(), Some(metadata))
             };
             let function = Function {
                 arity: 0,
@@ -1251,7 +1365,6 @@ impl Package {
                 registers,
                 code,
                 instruction_count: count,
-                fixed_code,
                 fixed: metadata,
                 handlers: Vec::new(),
                 handler_at: if CHECK_CODE {
@@ -1378,57 +1491,27 @@ impl Package {
         } else {
             (None, None)
         };
-        if version >= 4 {
-            let mut seen = if CHECK_CODE {
-                Vec::new()
-            } else {
-                vec![0; function_count]
-            };
+        // Fixed images omit the exception records: the generated descriptor
+        // carries the same verified handlers and innermost-handler segments.
+        if version >= 4 && CHECK_CODE {
+            let start = reader.position;
             for _ in 0..reader.count(4096, "exception handlers")? {
                 let id = reader.u16()?;
                 let function = functions
                     .get_mut(id)
                     .ok_or("invalid exception handler function")?;
-                let handler = Handler {
+                function.handlers.push(Handler {
                     start: reader.u32()?,
                     end: reader.u32()?,
                     catch_pc: reader.u32()?,
                     register: reader.u16()?,
-                };
-                if CHECK_CODE {
-                    function.handlers.push(handler);
-                } else {
-                    let expected = function
-                        .fixed
-                        .unwrap()
-                        .handlers
-                        .get(seen[id])
-                        .ok_or("fixed AOT exception handler count mismatch")?;
-                    if (
-                        handler.start,
-                        handler.end,
-                        handler.catch_pc,
-                        handler.register,
-                    ) != (
-                        expected.start,
-                        expected.end,
-                        expected.catch_pc,
-                        expected.register,
-                    ) {
-                        return Err("fixed AOT exception handler mismatch".into());
-                    }
-                    seen[id] += 1;
-                }
+                });
             }
-            if !CHECK_CODE
-                && functions
-                    .iter()
-                    .zip(&seen)
-                    .any(|(function, seen)| function.handler_count() != *seen)
-            {
-                return Err("fixed AOT exception handler count mismatch".into());
+            if let Some(ranges) = elided.as_mut() {
+                ranges.push(start..reader.position);
             }
-        } else if !CHECK_CODE
+        } else if version < 4
+            && !CHECK_CODE
             && functions
                 .iter()
                 .any(|function| function.handler_count() != 0)
@@ -1439,7 +1522,7 @@ impl Package {
         reader.limit = length;
         reader.boundary_error = "truncated package";
         let mut assets = if version >= 5 {
-            Assets::read(&mut reader, &widgets, version)?
+            Assets::read::<CHECK_CODE>(&mut reader, &widgets, version)?
         } else {
             Assets::default()
         };
@@ -1616,7 +1699,11 @@ impl Package {
                 }
                 function.is_async = flags == 1;
                 function.is_generator = flags == 2;
-                if function.is_generator && !cfg!(any(not(target_os = "espidf"), feature = "generators")) { return Err("generator support is not linked".into()); }
+                if function.is_generator
+                    && !cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                {
+                    return Err("generator support is not linked".into());
+                }
             }
         }
         if version >= 12 {
@@ -1730,7 +1817,7 @@ impl Package {
             return Err("asynchronous native imports require UVM14".into());
         }
         if version >= 15 {
-            assets.resources = resources::Resource::read_table(&mut reader)?;
+            assets.resources = resources::Resource::read_table::<CHECK_CODE>(&mut reader)?;
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
@@ -1858,10 +1945,9 @@ impl Package {
                 &mut decoded_strings,
             )?);
             if version < 28
-                && description
-                    .board_policy
-                    .as_ref()
-                    .is_some_and(|p| p.version == 2 || p.drivers.iter().any(|driver| driver.kind == 2))
+                && description.board_policy.as_ref().is_some_and(|p| {
+                    p.version == 2 || p.drivers.iter().any(|driver| driver.kind == 2)
+                })
             {
                 return Err("audio board policy requires UVM28".into());
             }
@@ -1870,7 +1956,8 @@ impl Package {
             }
         }
         if version >= 27 {
-            assets.fonts = fonts::Fonts::read(&mut reader, widgets.len(), version >= 28)?;
+            assets.fonts =
+                fonts::Fonts::read::<CHECK_CODE>(&mut reader, widgets.len(), version >= 28)?;
         }
         let uses_audio = native_imports.iter().any(|import| {
             matches!(import, native::Import::AudioIsSimulated)
@@ -1902,7 +1989,7 @@ impl Package {
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
-        if !reader.checksum != checksum {
+        if CHECK_CODE && !reader.checksum != checksum {
             return Err("package checksum mismatch during parsing".into());
         }
         for (widget, event) in events.iter().enumerate() {
@@ -1971,7 +2058,8 @@ impl Package {
             for function in &functions {
                 for instruction in &function.code {
                     match instruction.opcode {
-                        33 if functions[instruction.b].is_async || functions[instruction.b].is_generator
+                        33 if functions[instruction.b].is_async
+                            || functions[instruction.b].is_generator
                             || functions[instruction.b].captures != 0 =>
                         {
                             return Err(
@@ -1986,7 +2074,9 @@ impl Package {
                                 "ASYNC_CALL requires an async function without captures".into()
                             )
                         }
-                        61 if !functions[instruction.b].is_generator || functions[instruction.b].captures != 0 => {
+                        61 if !functions[instruction.b].is_generator
+                            || functions[instruction.b].captures != 0 =>
+                        {
                             return Err("GENERATOR_CALL requires an uncaptured generator".into());
                         }
                         36 if arguments(instruction.c, function.registers).unwrap().len()
@@ -2003,7 +2093,7 @@ impl Package {
             identity: if CHECK_CODE {
                 aot::Identity::Checked(aot::fingerprint)
             } else {
-                aot::Identity::Fixed(fixed.unwrap().1.fingerprint)
+                aot::Identity::Fixed(fixed.unwrap().fingerprint)
             },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
@@ -2457,10 +2547,38 @@ fn verify_function_full(
                         }
                     })
             }
-            61 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && a < function.registers && arguments(c, function.registers).is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len())),
-            62 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && function.is_generator && a == 0 && b == 0 && c == 0,
-            63 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && function.is_generator && a < function.registers && b < function.registers && (c & 65535) < function.registers && c >> 16 <= 1 && a != (c & 65535),
-            64 => version >= 34 && cfg!(any(not(target_os = "espidf"), feature = "generators")) && a < function.registers && b <= 2 && arguments(c, function.registers).is_some_and(|args| args.len() == 2),
+            61 => {
+                version >= 34
+                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len()))
+            }
+            62 => {
+                version >= 34
+                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                    && function.is_generator
+                    && a == 0
+                    && b == 0
+                    && c == 0
+            }
+            63 => {
+                version >= 34
+                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                    && function.is_generator
+                    && a < function.registers
+                    && b < function.registers
+                    && (c & 65535) < function.registers
+                    && c >> 16 <= 1
+                    && a != (c & 65535)
+            }
+            64 => {
+                version >= 34
+                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                    && a < function.registers
+                    && b <= 2
+                    && arguments(c, function.registers).is_some_and(|args| args.len() == 2)
+            }
             59 => {
                 version >= 13
                     && a < function.registers
@@ -2509,16 +2627,19 @@ fn verify_function_full(
             }
             // CALL may throw before writing its destination. Only the catch
             // register is definitely initialized on that exceptional edge.
-            let edge_output =
-                if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43 | 56..=58 | 61 | 64) && edge == 1 {
-                    let mut exceptional = inputs[pc].unwrap();
-                    let handler = function.handler_at[pc].unwrap();
-                    let register = function.handlers[handler].register;
-                    exceptional[register / 64] |= 1 << (register % 64);
-                    exceptional
-                } else {
-                    output
-                };
+            let edge_output = if matches!(
+                function.code[pc].opcode,
+                33 | 40 | 42 | 43 | 56..=58 | 61 | 64
+            ) && edge == 1
+            {
+                let mut exceptional = inputs[pc].unwrap();
+                let handler = function.handler_at[pc].unwrap();
+                let register = function.handlers[handler].register;
+                exceptional[register / 64] |= 1 << (register % 64);
+                exceptional
+            } else {
+                output
+            };
             let merged = if let Some(previous) = inputs[successor] {
                 std::array::from_fn(|i| previous[i] & edge_output[i])
             } else {
@@ -2677,11 +2798,15 @@ impl NativeState {
             + self.ui_callback_storage_bytes()
     }
 
-    fn generator_storage_bytes(&self)->usize {
+    fn generator_storage_bytes(&self) -> usize {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-        { self.generators.storage_bytes() }
-        #[cfg(not(any(not(target_os="espidf"), feature="generators")))]
-        { 0 }
+        {
+            self.generators.storage_bytes()
+        }
+        #[cfg(not(any(not(target_os = "espidf"), feature = "generators")))]
+        {
+            0
+        }
     }
 
     fn ui_callback_storage_bytes(&self) -> usize {
@@ -3029,6 +3154,16 @@ impl Runtime {
             && compiled.is_none()
         {
             return Err("fixed AOT execution requires matching native registration".into());
+        }
+        // Fast-only native code (fixed firmware) has no per-instruction strict
+        // path, so it cannot enforce an explicit budget. Workers inherit this
+        // budget, so rejecting it here also covers every thread they start.
+        if budget != 0
+            && compiled
+                .as_ref()
+                .is_some_and(aot::CompiledProgram::is_fast_only)
+        {
+            return Err("fast-only fixed AOT firmware requires an unlimited instruction budget (0); explicit budgets need the interpreter or a desktop AOT build".into());
         }
         let mut runtime = Self {
             #[cfg(not(target_os = "espidf"))]
@@ -4219,7 +4354,9 @@ impl Runtime {
         Some(match self.command_without_snapshot(command) {
             Ok(CommandResult::Quit) => return None,
             Ok(CommandResult::Reply(reply)) => match reply.get(2) {
-                Some(&protocol::ERROR) => error_json(&String::from_utf8_lossy(&reply[7..reply.len() - 4])),
+                Some(&protocol::ERROR) => {
+                    error_json(&String::from_utf8_lossy(&reply[7..reply.len() - 4]))
+                }
                 _ => match command.trim().strip_prefix("asset ").map(str::trim) {
                     Some(id) => self
                         .package

@@ -1,6 +1,7 @@
 // uVM SDK binding and static resource registry. Project license not yet selected.
 // Only repository-owned SDK descriptors run here; application source is never evaluated.
 import path from 'node:path';
+import fs from 'node:fs';
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
@@ -16,17 +17,37 @@ export class BindingRegistry {
 	#issued = new WeakMap();
 	constructor(program, checker, { natives, resources, methods, callbacks }) {
 		const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-		const exported = descriptor => {
+		const verifiedSources = new Set();
+		const sourceFor = descriptor => {
 			const source = program.getSourceFile(descriptor.source);
+			if (source && !verifiedSources.has(source)) {
+				if (source.text !== fs.readFileSync(descriptor.source, 'utf8'))
+					throw new Error('Native binding source contents were replaced: ' + descriptor.source);
+				verifiedSources.add(source);
+			}
+			return source;
+		};
+		const requireSource = (symbol, source) => {
+			const foreign = symbol?.declarations?.find(node => node.getSourceFile() !== source);
+			if (foreign) {
+				const file = foreign.getSourceFile(), position = file.getLineAndCharacterOfPosition(foreign.getStart(file));
+				throw new Error(file.fileName + ':' + (position.line + 1) + ':' + (position.character + 1) +
+					': Application declarations cannot augment native binding contracts');
+			}
+			return symbol;
+		};
+		const exported = descriptor => {
+			const source = sourceFor(descriptor);
 			const module = source && checker.getSymbolAtLocation(source);
-			return resolve(module && checker.getExportsOfModule(module).find(symbol => symbol.name === descriptor.export));
+			return requireSource(resolve(module && checker.getExportsOfModule(module).find(symbol => symbol.name === descriptor.export)), source);
 		};
 		const member = descriptor => {
-			const source = program.getSourceFile(descriptor.source);
+			const source = sourceFor(descriptor);
 			const declaration = source?.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === descriptor.type);
 			if (!declaration) return {};
 			const type = checker.getTypeAtLocation(declaration);
-			return { type: type.getSymbol(), member: descriptor.member ? type.getProperty(descriptor.member) : undefined };
+			return { type: requireSource(type.getSymbol(), source),
+				member: descriptor.member ? requireSource(type.getProperty(descriptor.member), source) : undefined };
 		};
 		for (const binding of natives) {
 			if (binding.hardware && (!Array.isArray(binding.hardware) || binding.hardware.some(key => typeof key !== 'string' || !key)))

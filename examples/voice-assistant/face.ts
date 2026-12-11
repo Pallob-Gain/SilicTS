@@ -126,7 +126,7 @@ function tick(): void {
 	}
 	if (motion.lookX !== motion.targetX || motion.lookY !== motion.targetY) follow();
 	if (mood === SPEAKING) motion.mouth += (lipLevel() - motion.mouth) * 0.7;
-	const context = motion.context === null ? ensureContext() : motion.context;
+	const context = motion.context ?? ensureContext();
 	if (context !== null) render(context, mood);
 	setTimeout(tick, TICK_MS);
 }

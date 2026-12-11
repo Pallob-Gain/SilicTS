@@ -19,5 +19,5 @@ export class Meter {
 
 export class ScaledMeter extends Meter {
 	constructor(public scale: number = 2) { super(); }
-	add(delta: number): number { return super.add(delta * this.scale); }
+	override add(delta: number): number { return super.add(delta * this.scale); }
 }

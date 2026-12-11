@@ -26,7 +26,7 @@ import { twice } from './logic';
 console.log(twice(21));
 ```
 
-Source functions use the same compilation path in application and SDK modules. Named/default imports and exports, statically resolved namespace members, source re-exports, and type-only declarations are supported. Imported modules initialize once in dependency order. Only reachable function bodies are linked. Local variables and parameters resolve by TypeScript symbol identity, so a caller's similarly named variable cannot change a helper's meaning.
+Source functions use the same compilation path in application and SDK modules. Named/default imports and exports, statically resolved namespace members, source re-exports, and type-only declarations are supported. Imported modules initialize once in dependency order. Only reachable function bodies are linked, and classes and class members no execution can reach are omitted (see [unused classes and members](classes-guide.md#unused-classes-and-members)). Local variables and parameters resolve by TypeScript symbol identity, so a caller's similarly named variable cannot change a helper's meaning.
 
 Functions may accept and return supported scalars, objects/arrays, class instances, callables, Promise values, restricted Error values, supported opaque native handles, SerialBuffers, and managed binary views. Binary views retain shared backing storage; see the [buffer guide](buffer-guide.md). Helpers can call other helpers, including recursion, with at most 32 active frames including generated helpers and the entry/callback/binding root, 32 argument/capture slots including any receiver, and 256 registers per function after register allocation. Calls share instruction and live-value budgets.
 

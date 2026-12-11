@@ -1,0 +1,686 @@
+// SilicTS compile-time effective types and sound assignability. Project license not selected.
+import ts from 'typescript';
+import { PrimitiveLanguage } from './primitives.mjs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const nativeNames = new Set(['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64', 'usize', 'isize']);
+const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+	ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken, ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.BarToken,
+	ts.SyntaxKind.CaretToken, ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken]);
+const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
+const unwrap = node => { while (node && ts.isParenthesizedExpression(node)) node = node.expression; return node; };
+const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
+
+export class SoundTypes {
+	constructor(checker, options = {}) {
+		this.checker = checker;
+		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, minimumVersion: 0, fail: (_node, message) => { throw new Error(message); } });
+		this.primitiveFile = normalPath(options.primitiveFile ?? fileURLToPath(new URL('../sdk/primitives.d.ts', import.meta.url)));
+		this.trustedIntrinsics = options.trustedIntrinsics ?? new Map();
+		this.typeCache = new Map(); this.boundTypeCache = new WeakMap(); this.typeDepth = 0; this.expressionCache = new Map(); this.inProgress = new Set();
+	}
+	symbol(node) {
+		if(!node)return undefined;
+		let result = this.checker.getSymbolAtLocation(node);
+		if (result?.flags & ts.SymbolFlags.Alias) result = this.checker.getAliasedSymbol(result);
+		return result;
+	}
+	intrinsic(nodeOrSymbol, kind) {
+		const symbol = nodeOrSymbol?.escapedName !== undefined ? nodeOrSymbol : this.symbol(nodeOrSymbol);
+		let entry = this.trustedIntrinsics.get(symbol);
+		if(!entry && symbol?.declarations?.length) { const entries=symbol.declarations.map(declaration=>declaration.name && this.trustedIntrinsics.get(this.symbol(declaration.name))); if(entries.every(item=>item && item.kind===entries[0].kind && item.representation===entries[0].representation)) entry=entries[0]; }
+		return kind ? entry?.kind === kind : entry;
+	}
+	isPrimitiveSymbol(symbol) {
+		return symbol?.declarations?.some(node => normalPath(node.getSourceFile().fileName) === this.primitiveFile) ?? false;
+	}
+	nativeLiteral(node, name) {
+		let expression = unwrap(node);
+		if (ts.isPrefixUnaryExpression(expression) && [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(expression.operator)) expression = unwrap(expression.operand);
+		if (!ts.isNumericLiteral(expression)) return false;
+		try { return this.literalLanguage.constantValue(node, this.literalLanguage.nameKind(name)) !== undefined; } catch { return false; }
+	}
+	nativeKind(type) {
+		if (this.isPrimitiveSymbol(type?.aliasSymbol) && nativeNames.has(type.aliasSymbol.name)) return type.aliasSymbol.name;
+		if (type?.isIntersection()) {
+			for (const property of type.getProperties()) {
+				if (!this.isPrimitiveSymbol(property) || !property.name.includes('__silictsNumericKind')) continue;
+				const brand = this.checker.getTypeOfSymbolAtLocation(property, property.valueDeclaration ?? property.declarations[0]);
+				const alternatives = (brand.isUnion() ? brand.types : [brand]).filter(item => !(item.flags & ts.TypeFlags.Undefined));
+				if (alternatives.length === 1 && nativeNames.has(alternatives[0].value)) return alternatives[0].value;
+			}
+		}
+	}
+	type(type, substitutions = new Map()) {
+		if (this.typeDepth >= 32) return { kind: 'unresolved', type };
+		this.typeDepth++;
+		try {
+		if (!type) return { kind: 'unknown' };
+		if (substitutions.has(type)) return substitutions.get(type);
+		let cache = this.typeCache;
+		if (substitutions.size) { cache = this.boundTypeCache.get(substitutions); if (!cache) this.boundTypeCache.set(substitutions, cache = new Map()); }
+		if (cache.has(type)) return cache.get(type);
+		const result = { kind: 'pending', type };
+		cache.set(type, result);
+		const flags = type.flags, native = this.nativeKind(type);
+		if (native) Object.assign(result, { kind: 'native', name: native });
+		else if (flags & ts.TypeFlags.Any) result.kind = 'any';
+		else if (flags & ts.TypeFlags.Unknown) result.kind = 'unknown';
+		else if (flags & ts.TypeFlags.Never) result.kind = 'never';
+		else if (flags & ts.TypeFlags.Void) result.kind = 'void';
+		else if (flags & ts.TypeFlags.Undefined) result.kind = 'undefined';
+		else if (flags & ts.TypeFlags.Null) result.kind = 'null';
+		else if (flags & ts.TypeFlags.NumberLike) Object.assign(result, { kind: 'number', literal: type.value });
+		else if (flags & ts.TypeFlags.StringLike) Object.assign(result, { kind: 'string', literal: type.value });
+		else if (flags & ts.TypeFlags.BooleanLike) Object.assign(result, { kind: 'boolean', literal: ['true','false'].includes(type.intrinsicName)?type.intrinsicName:undefined });
+		else if (flags & ts.TypeFlags.BigIntLike) result.kind = 'bigint';
+		else if (flags & ts.TypeFlags.ESSymbolLike) result.kind = 'symbol';
+		else if (type.isUnion()) Object.assign(result, { kind: 'union', items: type.types.map(item => this.type(item, substitutions)) });
+		else if (flags & ts.TypeFlags.IndexedAccess) {
+			const object=this.type(type.objectType,substitutions),index=this.type(type.indexType,substitutions),resolved=this.indexedType(object,index);
+			Object.assign(result,resolved ?? {kind:'unresolved',symbol:type.aliasSymbol,args:(type.aliasTypeArguments ?? []).map(item=>this.type(item,substitutions)),indexed:true,object,index});
+		}
+		else if (flags & ts.TypeFlags.Conditional) Object.assign(result, {kind:'unresolved', symbol:type.aliasSymbol, args:(type.aliasTypeArguments ?? []).map(item => this.type(item, substitutions)), indexed: !!(flags & ts.TypeFlags.IndexedAccess), object: type.objectType && this.type(type.objectType, substitutions), index: type.indexType && this.type(type.indexType, substitutions)});
+		else if (flags & ts.TypeFlags.TypeParameter) Object.assign(result, { kind: 'parameter', constraint: this.type(this.checker.getBaseConstraintOfType(type), substitutions) });
+		else if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) {
+			const args = this.checker.getTypeArguments(type);
+			Object.assign(result, { kind: this.checker.isTupleType(type) ? 'tuple' : 'array',
+				items: args.map(item => this.type(item, substitutions)),
+				readonly: !!type.target?.readonly || type.symbol?.name === 'ReadonlyArray', rest: type.target?.elementFlags?.some(flag => flag & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) ?? false });
+		} else {
+			const target = type.target ?? type;
+			Object.assign(result, { kind: 'object', symbol: target.symbol ?? type.symbol,
+				classType: !!(type.objectFlags & ts.ObjectFlags.Class) || !!(target.objectFlags & ts.ObjectFlags.Class),
+				args: type.objectFlags & ts.ObjectFlags.Reference ? this.checker.getTypeArguments(type).map(item => this.type(item, substitutions)) : [],
+				substitutions });
+			const native = this.trustedIntrinsics.get(result.symbol);
+			if (native?.kind === 'native-type') result.nativeOrigin = native.representation;
+			if (type.isIntersection()) { result.parts = type.types.map(item => this.type(item, substitutions)); const origins = [...new Set(result.parts.map(item => item.nativeOrigin).filter(Boolean))]; if (origins.length === 1) result.nativeOrigin = origins[0]; }
+		}
+		return result;
+		} finally { this.typeDepth--; }
+	}
+	indexedType(object,index) {
+		if(index.kind==='union'){const items=index.items.map(item=>this.indexedType(object,item));return items.every(Boolean)?this.union(items):undefined;}
+		if(object.kind==='union'){const items=object.items.map(item=>this.indexedType(item,index));return items.every(Boolean)?this.union(items):undefined;}
+		if(['array','tuple'].includes(object.kind)&&index.kind==='number')return this.element(object,index.literal);
+		if(object.kind==='object'&&['string','number'].includes(index.kind)&&index.literal!==undefined)return this.property(object,String(index.literal))?.value;
+	}
+	union(items) {
+		const flattened = items.flatMap(item => item.kind === 'union' ? item.items : [item]);
+		const unique = flattened.filter((item, index) => !flattened.slice(0, index).some(previous => previous === item ||
+			(previous.kind === item.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(item.kind) && previous.name === item.name && previous.literal === item.literal)));
+		return unique.length === 1 ? unique[0] : { kind: 'union', items: unique };
+	}
+	receiverDeclaration(declaration) {
+		if(!declaration || ts.isMethodDeclaration(declaration) || ts.isMethodSignature(declaration)) return declaration;
+		return this.checker.getTypeAtLocation(declaration).getCallSignatures().map(signature=>signature.declaration).find(item=>item && (ts.isMethodDeclaration(item)||ts.isMethodSignature(item))) ?? declaration;
+	}
+	needsReceiver(declaration) {
+		declaration=this.receiverDeclaration(declaration);
+		if (!declaration || !ts.isMethodDeclaration(declaration) && !ts.isMethodSignature(declaration)) return false;
+		if (!declaration.body) return true;
+		let used = false; const visit = node => { if (node.kind === ts.SyntaxKind.ThisKeyword) used = true; ts.forEachChild(node, visit); }; visit(declaration.body); return used;
+	}
+	property(description, name, at) {
+		if (!description || name === undefined) return;
+		if (description.fields?.has(name)) return description.fields.get(name);
+		if (description.kind === 'union') {
+			const fields = description.items.map(item => this.property(item, name, at));
+			if (fields.some(item => !item)) return;
+			return { value: this.union(fields.map(item => item.value)), readonly: fields.every(item => item.readonly), optional: fields.some(item => item.optional) };
+		}
+		const symbol = description.type && (this.checker.getPropertyOfType(description.type, name) ?? description.type.getProperties().find(property => property.name === name));
+		if (!symbol) return;
+		const declarations = symbol.declarations ?? [], declaration = symbol.valueDeclaration ?? declarations[0] ?? at;
+		const getter = declarations.find(ts.isGetAccessorDeclaration), setter = declarations.find(ts.isSetAccessorDeclaration);
+		let value = this.type(this.checker.getTypeOfPropertyOfType(description.type,name) ?? this.checker.getTypeOfSymbolAtLocation(symbol,at ?? declaration),description.substitutions);
+		if (getter && !getter.type) { const inferred = this.returns(getter, description.substitutions); if (inferred && this.containsNative(inferred)) value = inferred; }
+		else if (declaration && !declaration.type && declaration.initializer) { const inferred = this.expression(declaration.initializer, description.substitutions); if (this.containsNative(inferred)) value = inferred; }
+		return { value,
+			readonly: getter ? !setter : declarations.some(readonly) || !!((symbol.links?.checkFlags ?? symbol.checkFlags) & ts.CheckFlags.Readonly), getter: !!getter,
+			write: setter?.parameters[0] ? this.type(this.checker.getTypeAtLocation(setter.parameters[0]), description.substitutions) : undefined,
+			optional: !!(symbol.flags & ts.SymbolFlags.Optional), symbol, declaration };
+	}
+	element(description, index) {
+		if (description.kind === 'array') return description.items[0] ?? { kind: 'unknown' };
+		if (description.kind === 'tuple') return index !== undefined ? description.items[index] ?? { kind: 'undefined' } : this.union(description.items);
+		if (description.kind === 'union') return this.union(description.items.map(item => this.element(item, index)));
+		const type = description.type && this.checker.getIndexTypeOfType(description.type, ts.IndexKind.Number);
+		if(!type){const yielded=this.iterationElement(description);if(yielded)return index===undefined?yielded:this.union([yielded,{kind:'undefined'}]);}
+		return this.type(type, description.substitutions);
+	}
+	infer(pattern, actual, bindings) {
+		if (!pattern) return;
+		if (pattern.flags & ts.TypeFlags.TypeParameter) {
+			bindings.set(pattern, bindings.has(pattern) ? this.union([bindings.get(pattern), actual]) : actual); return;
+		}
+		if(pattern.isUnion()){const candidates=pattern.types.filter(item=>!(item.flags & (ts.TypeFlags.Undefined|ts.TypeFlags.Null)));if(candidates.length===1)this.infer(candidates[0],actual,bindings);return;}
+		const calls = pattern.getCallSignatures?.() ?? [];
+		if (calls.length && actual.type?.getCallSignatures().length) {
+			const actualSignature = actual.type.getCallSignatures()[0], declaration = actualSignature.declaration;
+			const returned = declaration?.body && !declaration.type ? this.returns(declaration, bindings) : this.type(this.checker.getReturnTypeOfSignature(actualSignature));
+			const expected=calls[0];
+			if(expected.thisParameter && actualSignature.thisParameter) this.infer(this.checker.getTypeOfSymbolAtLocation(expected.thisParameter,expected.thisParameter.valueDeclaration),this.type(this.checker.getTypeOfSymbolAtLocation(actualSignature.thisParameter,actualSignature.thisParameter.valueDeclaration)),bindings);
+			const rest=expected.parameters.find(item=>item.valueDeclaration?.dotDotDotToken);
+			if(rest && expected.parameters.length===1) this.infer(this.checker.getTypeOfSymbolAtLocation(rest,rest.valueDeclaration),{kind:'tuple',items:actualSignature.parameters.map(item=>this.type(this.checker.getTypeOfSymbolAtLocation(item,item.valueDeclaration)))},bindings);
+			this.infer(this.checker.getReturnTypeOfSignature(expected), returned, bindings); return;
+		}
+		if (this.checker.isArrayType(pattern) || this.checker.isTupleType(pattern)) {
+			const params = this.checker.getTypeArguments(pattern);
+			params.forEach((param, index) => this.infer(param, this.element(actual, this.checker.isTupleType(pattern) ? index : undefined), bindings));
+		} else if (pattern.objectFlags & ts.ObjectFlags.Reference) {
+			const args = this.checker.getTypeArguments(pattern);
+			args.forEach((arg, index) => { if (actual.args?.[index]) this.infer(arg, actual.args[index], bindings); });
+		}
+	}
+	callBindings(node, outer = new Map(), seen = new Set()) {
+		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer);
+		if (!declaration) return result;
+		const parameters=declaration.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'));
+		const thisParameter=declaration.parameters.find(item=>ts.isIdentifier(item.name) && item.name.text==='this');
+		if(thisParameter && ts.isPropertyAccessExpression(node.expression)) this.infer(this.checker.getTypeAtLocation(thisParameter),this.expression(node.expression.expression,outer,seen),result);
+		for (let index=0;index<(node.typeArguments?.length ?? 0);index++) { const parameter=declaration.typeParameters?.[index]; if(parameter) result.set(this.checker.getTypeAtLocation(parameter), this.type(this.checker.getTypeFromTypeNode(node.typeArguments[index]),outer)); }
+		if (ts.isPropertyAccessExpression(node.expression)) {
+			const receiver = this.expression(node.expression.expression, outer, seen), parameters = declaration.parent?.typeParameters ?? [];
+			parameters.forEach((parameter, index) => { const value = ['array', 'tuple'].includes(receiver.kind) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
+		}
+		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
+			const parameter = parameters[index];
+			if (!node.typeArguments?.length) {
+				if(parameter.dotDotDotToken){const items=[];let rest=false;for(const argument of node.arguments.slice(index)){if(ts.isSpreadElement(argument)){const value=this.expression(argument.expression,outer,seen);if(value.kind==='tuple'&&!value.rest)items.push(...value.items);else{items.push(this.element(value));rest=true;}}else items.push(this.expression(argument,outer,seen));}this.infer(this.checker.getTypeAtLocation(parameter),{kind:rest?'array':'tuple',items:rest?[this.union(items)]:items},result);break;}
+				let actual = this.expression(node.arguments[index],outer,seen);
+				// Explicit undefined triggers the default and supplies no generic value evidence.
+				if (parameter.initializer) {
+					if (actual.kind === 'undefined') continue;
+					if (actual.kind === 'union') actual = this.union(actual.items.filter(item => item.kind !== 'undefined'));
+				}
+				this.infer(this.checker.getTypeAtLocation(parameter),actual,result);
+			}
+		}
+		return result;
+	}
+	returns(declaration, bindings = new Map(), seen = new Set()) {
+		if (!declaration?.body || seen.has(declaration)) return undefined;
+		seen.add(declaration);
+		if (!ts.isBlock(declaration.body)) return this.expression(declaration.body, bindings, seen);
+		const result = [];
+		const visit = node => {
+			if (ts.isFunctionLike(node) && node !== declaration) return;
+			if (ts.isReturnStatement(node)) result.push(node.expression ? this.expression(node.expression, bindings, seen) : { kind: 'undefined' });
+			else ts.forEachChild(node, visit);
+		};
+		visit(declaration.body);
+		return result.length ? this.union(result) : { kind: 'undefined' };
+	}
+	expression(node, bindings = new Map(), seen = new Set()) {
+		node = unwrap(node);
+		if (!node) return { kind: 'undefined' };
+		if (!bindings.size && this.expressionCache.has(node)) return this.expressionCache.get(node);
+		const checked = this.type(this.checker.getTypeAtLocation(node), bindings);
+		if (this.inProgress.has(node)) return checked;
+		this.inProgress.add(node);
+		let result = checked;
+		const contextual = this.checker.getContextualType(node), contextKind = this.nativeKind(contextual);
+		if (contextKind && this.nativeLiteral(node, contextKind)) result = this.type(contextual, bindings);
+		else if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression){let owner=node.parent;while(owner&&!ts.isFunctionLike(owner))owner=owner.parent;result=this.iterationCompletion(this.expression(node.expression,bindings,seen),this.isAsync(owner));}
+		else if (ts.isIdentifier(node)) {
+			const declaration = this.symbol(node)?.valueDeclaration;
+			if (declaration && ts.isBindingElement(declaration)) {
+				result = this.bindingValue(declaration, bindings, seen) ?? checked;
+			} else if (declaration && ts.isVariableDeclaration(declaration) && ts.isForOfStatement(declaration.parent.parent)) {
+				result = this.iterationElement(this.expression(declaration.parent.parent.expression, bindings, seen),!!declaration.parent.parent.awaitModifier) ?? checked;
+			} else if (declaration && !declaration.type && declaration.initializer && !seen.has(declaration)) {
+				const inferred = this.expression(declaration.initializer, bindings, new Set([...seen, declaration]));
+				result = this.containsNative(inferred) ? this.narrowEffective(this.alias(inferred), checked) : checked;
+			}
+		} else if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+			// Assertions never establish a representation. The validator separately checks the cast.
+			result = this.expression(node.expression, bindings, seen);
+		} else if (ts.isNonNullExpression(node)) {
+			const inner = this.expression(node.expression, bindings, seen);
+			result = inner.kind === 'union' ? this.union(inner.items.filter(item => !['null', 'undefined'].includes(item.kind))) : inner;
+		} else if (ts.isSatisfiesExpression(node)) result = this.expression(node.expression, bindings, seen);
+		else if (ts.isObjectLiteralExpression(node)) {
+			const fields = new Map();
+			for (const property of node.properties) {
+				if (ts.isSpreadAssignment(property)) {
+					const source = this.expression(property.expression, bindings, seen);
+					for (const symbol of source.type?.getProperties() ?? []) {
+						const field = this.property(source, symbol.name, property);
+						if (field) fields.set(symbol.name, field);
+					}
+					for (const [name, field] of source.fields ?? []) fields.set(name, field);
+				} else if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) {
+					const name = ts.isComputedPropertyName(property.name) ? undefined : property.name.text;
+					if (name !== undefined) fields.set(name, { value: this.expression(ts.isPropertyAssignment(property) ? property.initializer : property.name, bindings, seen), readonly: false, optional: false });
+				}
+			}
+			result = { ...checked, fields, fresh: true }; if (checked.nativeOrigin) result.nativeOrigin = null;
+		} else if (ts.isArrayLiteralExpression(node)) {
+			const items = node.elements.map(item => ts.isSpreadElement(item) ? this.element(this.expression(item.expression, bindings, seen)) : this.expression(item, bindings, seen));
+			result = { ...checked, kind: checked.kind === 'tuple' ? 'tuple' : 'array', items: checked.kind === 'tuple' ? items : [this.union(items)], fresh: true };
+		} else if (ts.isPropertyAccessExpression(node)) {
+			const property = this.property(this.expression(node.expression, bindings, seen), node.name.text, node)?.value;
+			result = property && this.containsNative(property) ? property : checked;
+		} else if (ts.isElementAccessExpression(node)) {
+			const object = this.expression(node.expression, bindings, seen);
+			if (['array', 'tuple'].includes(object.kind)) result = this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined);
+			else if (ts.isStringLiteral(node.argumentExpression)) result = this.property(object, node.argumentExpression.text, node)?.value ?? checked;
+		} else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) result=this.expression(node.right,bindings,seen);
+		else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
+			const left=this.expression(node.left,bindings,seen), parts=left.kind==='union'?left.items:[left];
+			const selected=parts.filter(item => node.operatorToken.kind===ts.SyntaxKind.QuestionQuestionToken ? !['null','undefined'].includes(item.kind) : this.canBeTruthy(item,node.operatorToken.kind===ts.SyntaxKind.BarBarToken));
+			result=this.union([...selected,this.expression(node.right,bindings,seen)]);
+		} else if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && checked.kind !== 'string') {
+			const left = this.expression(node.left, bindings, seen), right = this.expression(node.right, bindings, seen);
+			result = left.kind === 'native' ? left : right.kind === 'native' ? right : checked;
+		} else if (ts.isPrefixUnaryExpression(node) && node.operator !== ts.SyntaxKind.ExclamationToken || ts.isPostfixUnaryExpression(node)) {
+			const operand = this.expression(node.operand, bindings, seen); result = operand.kind === 'native' ? operand : checked;
+		} else if (ts.isConditionalExpression(node)) result = this.union([this.expression(node.whenTrue, bindings, seen), this.expression(node.whenFalse, bindings, seen)]);
+		else if (ts.isAwaitExpression(node)) {
+			const promise = this.expression(node.expression, bindings, seen);
+			result = this.isPromise(promise) ? promise.args[0] ?? checked : checked;
+		} else if (ts.isYieldExpression(node) && !node.asteriskToken) result = this.union([checked, { kind: 'undefined' }]);
+		else if (ts.isCallExpression(node)) {
+			const signature = this.checker.getResolvedSignature(node), declaration = signature?.declaration, intrinsic = this.intrinsic(node.expression);
+			if (intrinsic?.kind === 'object-assign') { const target=this.expression(node.arguments[0],bindings,seen),fields=new Map();for(const argument of node.arguments){const value=this.expression(argument,bindings,seen);for(const symbol of value.type?.getProperties() ?? []){const field=this.property(value,symbol.name,argument);if(field)fields.set(symbol.name,field);}for(const [name,field]of value.fields ?? [])fields.set(name,field);}result={...checked,fields,nativeOrigin:target.nativeOrigin ?? null,fresh:target.fresh}; }
+			else if (intrinsic?.kind === 'number-conversion') result = { ...checked, kind: 'number' };
+			else if (intrinsic?.kind === 'promise-resolve' && node.arguments[0]) {
+				const input = this.expression(node.arguments[0], bindings, seen);
+				result = { ...checked, args: [this.isPromise(input) ? input.args[0] : input] };
+			}
+			else if (intrinsic?.kind === 'numeric-conversion') result = { ...checked, kind: 'native', name: intrinsic.name };
+			else if (declaration && !seen.has(declaration)) {
+				const inferred = this.callBindings(node, bindings, seen);
+				const returnType = declaration.type && this.checker.getTypeFromTypeNode(declaration.type);
+				if (returnType) {
+					const effective = this.type(returnType, inferred);
+					// Resolved signatures handle conditional/mapped types; explicit generic references use our effective kinds.
+					if (this.needsEffective(effective) || [...inferred.values()].some(value=>this.needsEffective(value))) result = effective;
+				} else if (declaration.asteriskToken) {
+					const yielded = [];
+					const visit = child => {
+						if (ts.isFunctionLike(child) && child !== declaration) return;
+						if (ts.isYieldExpression(child)) { const value = child.expression ? this.expression(child.expression, inferred, seen) : {kind:'undefined'}; yielded.push(child.asteriskToken ? this.iterableElement(value) ?? {kind:'unknown'} : value); }
+						ts.forEachChild(child, visit);
+					};
+					visit(declaration.body);
+					result = yielded.some(value=>this.needsEffective(value)) ? { ...checked, args: [this.union(yielded), ...checked.args.slice(1)] } : checked;
+				} else {
+					const returned = this.returns(declaration, inferred, seen);
+					if (returned) result = this.isAsync(declaration) && this.isPromise(checked) ? { ...checked, args: [this.promiseValue(returned)] } : returned;
+				}
+			}
+		}
+		this.inProgress.delete(node);
+		if (!bindings.size) this.expressionCache.set(node, result);
+		return result;
+	}
+	constraintView(value,seen=new Map()) {
+		if(seen.has(value))return seen.get(value);const result={...value,fresh:false};seen.set(value,result);
+		const checked=value.type&&this.type(value.type,value.substitutions);
+		if(value.items)result.items=value.items.map((item,index)=>this.constraintView(!this.needsEffective(item)&&checked?.items?checked.items[index]??item:item,seen));
+		if(value.fields)result.fields=new Map([...value.fields].map(([name,field])=>{const actual=checked&&this.property(checked,name),effective=this.needsEffective(field.value)?field.value:actual?.value??field.value;return [name,{...field,readonly:actual?.readonly??field.readonly,value:this.constraintView(effective,seen)}];}));
+		return result;
+	}
+	alias(value,seen=new Map()) {
+		if(seen.has(value))return seen.get(value);const result={...value,fresh:false};seen.set(value,result);
+		if(value.items)result.items=value.items.map(item=>this.alias(item,seen));
+		if(value.fields)result.fields=new Map([...value.fields].map(([name,field])=>[name,{...field,value:this.alias(field.value,seen)}]));
+		return result;
+	}
+	canBeTruthy(value, truthy) {
+		if(['null','undefined','void'].includes(value.kind)) return !truthy;
+		if(value.kind==='boolean' && value.literal!==undefined) return (value.literal==='true')===truthy;
+		if(['number','string'].includes(value.kind) && value.literal!==undefined) return !!value.literal===truthy;
+		if(['object','array','tuple','symbol'].includes(value.kind)) return truthy;
+		return true;
+	}
+	narrowEffective(value, checked) {
+		if (value.kind !== 'union' || !checked.type) return value;
+		const items = value.items.filter(item => item.type ? this.checker.isTypeAssignableTo(item.type, checked.type) : !(item.kind === 'undefined' && checked.kind !== 'undefined' && checked.kind !== 'union'));
+		return items.length ? this.union(items) : value;
+	}
+	bindingValue(binding, bindings, seen) {
+		const pattern = binding.parent, owner = pattern.parent;
+		let source = ts.isBindingElement(owner) ? this.bindingValue(owner, bindings, seen) : owner.initializer ? this.expression(owner.initializer, bindings, seen) : this.type(this.checker.getTypeAtLocation(owner), bindings);
+		if (!source) return;
+		if(binding.dotDotDotToken && ts.isObjectBindingPattern(pattern)){const omitted=new Set(pattern.elements.filter(item=>item!==binding).map(item=>(item.propertyName ?? item.name).text)),fields=new Map();for(const symbol of source.type?.getProperties() ?? []){if(!omitted.has(symbol.name)){const field=this.property(source,symbol.name,binding);if(field)fields.set(symbol.name,field);}}for(const[name,field]of source.fields ?? [])if(!omitted.has(name))fields.set(name,field);return {...this.type(this.checker.getTypeAtLocation(binding.name),bindings),fields,fresh:true,nativeOrigin:null};}
+		let value = ts.isArrayBindingPattern(pattern) ? this.element(source, pattern.elements.indexOf(binding)) : this.property(source, (binding.propertyName ?? binding.name).text, binding)?.value;
+		if (binding.initializer && value) value = this.union([...(value.kind === 'union' ? value.items : [value]).filter(item => item.kind !== 'undefined'), this.expression(binding.initializer, bindings, seen)]);
+		return value && this.containsNative(value) ? value : this.type(this.checker.getTypeAtLocation(binding.name), bindings);
+	}
+	iterableElement(value) {
+		if (value.kind === 'array' || value.kind === 'tuple') return this.element(value);
+		if (value.kind === 'union') return this.union(value.items.map(item => this.iterableElement(item) ?? {kind:'unknown'}));
+		if (this.trustedIntrinsics.has(value.symbol) && ['Generator','Iterable','IterableIterator','IteratorObject','ArrayIterator','Set','ReadonlySet','SetIterator'].includes(value.symbol?.name)) return value.args[0];
+	}
+
+
+	protocolIterator(value, asynchronous=false) {
+		const find=name=>value.type?.getProperties().find(property=>property.declarations?.some(declaration=>{
+			const expression=declaration.name && ts.isComputedPropertyName(declaration.name)?declaration.name.expression:undefined,symbol=expression && this.symbol(expression);
+			return symbol?.name===name && this.intrinsic(symbol) && symbol.declarations?.every(item=>item.parent?.name?.text==='SymbolConstructor');
+		}));
+		const asyncMethod=asynchronous && find('asyncIterator'),method=asyncMethod || find('iterator');
+		const call=method && this.property(value,method.name)?.value.type?.getCallSignatures()[0];
+		return call ? {value:this.type(this.checker.getReturnTypeOfSignature(call),value.substitutions),asynchronous:!!asyncMethod,methodName:method.name}:undefined;
+	}
+	protocolCall(iterator,name,args,required=false) {
+		const field=this.property(iterator,name);
+		if(!field)return required?'iterator '+name+' method is missing':undefined;
+		const alternatives=field.value.kind==='union'?field.value.items:[field.value];
+		for(const method of alternatives){
+			if(['undefined','null'].includes(method.kind)){if(required)return 'iterator '+name+' may be missing';continue;}
+			const signatures=method.type?.getCallSignatures() ?? [];
+			const accepts=signature=>{
+				if(signature.thisParameter){const parameter=signature.thisParameter;if(this.assignable(iterator,this.type(this.checker.getTypeOfSymbolAtLocation(parameter,parameter.valueDeclaration ?? parameter.declarations?.[0]))))return false;}
+				for(let index=0;index<signature.parameters.length;index++){
+					const parameter=signature.parameters[index],declaration=parameter.valueDeclaration ?? parameter.declarations?.[0],type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,declaration),iterator.substitutions);
+					if(declaration?.dotDotDotToken){
+						const tails=type.kind==='union'?type.items:[type],values=args.slice(index);
+						return tails.some(tail=>{if(tail.kind==='tuple'){if(tail.rest || values.length!==tail.items.length)return false;return values.every((value,at)=>!this.assignable(value,tail.items[at]));}return tail.kind==='array' && values.every(value=>!this.assignable(value,this.element(tail)));});
+					}
+					if(index>=args.length){if(!declaration?.questionToken&&!declaration?.initializer)return false;continue;}
+					const expected=declaration?.initializer?this.union([type,{kind:'undefined'}]):type;
+					if(this.assignable(args[index],expected))return false;
+				}
+				return true;
+			};
+			if(!signatures.some(accepts))return 'iterator '+name+' cannot accept the arguments supplied by the iteration protocol';
+		}
+	}
+
+	protocolResults(iterator,name) {
+		const field=this.property(iterator,name),values=field?.value.kind==='union'?field.value.items:field?[field.value]:[],results=[];
+		for(const value of values)for(const signature of value.type?.getCallSignatures() ?? []){
+			const declaration=signature.declaration,checked=this.type(this.checker.getReturnTypeOfSignature(signature),iterator.substitutions);
+			const inferred=declaration?.body&&!declaration.type&&!declaration.asteriskToken?this.returns(declaration,iterator.substitutions):undefined;
+			results.push(inferred?(this.isAsync(declaration)&&this.isPromise(checked)?{...checked,args:[this.promiseValue(inferred)]}:inferred):checked);
+		}
+		return results;
+	}
+	protocolValues(results,asynchronous,completed=false) {
+		const values=[];
+		for(let result of results){
+			if(asynchronous)result=this.promiseValue(result);
+			for(const item of result.kind==='union'?result.items:[result]){
+				const done=this.property(item,'done')?.value;
+				if(completed?(!done || done.kind==='undefined' || done.kind==='boolean'&&done.literal==='false'):(done?.kind==='boolean'&&done.literal==='true'))continue;
+				const field=this.property(item,'value'),checked=item.type && this.property(this.type(item.type,item.substitutions),'value');
+				values.push(field?(this.needsEffective(field.value)?this.constraintView(field.value):checked?.value ?? field.value):{kind:'unknown'});
+			}
+		}
+		return values.length?this.union(values):{kind:'never'};
+	}
+	iteratorOutputIssue(iterator,asynchronous) {
+		const next=this.protocolResults(iterator,'next');if(!next.length)return 'iterator next result requires a concrete protocol result';
+		if(asynchronous===undefined)asynchronous=next.some(result=>this.isPromise(result));
+		const yielded=this.protocolValues(next,asynchronous);
+		if(this.unknownValue(yielded))return 'iterator next result requires a concrete yield value';
+		for(const method of ['return','throw']){
+			const results=this.protocolResults(iterator,method);if(!results.length)continue;
+			const value=this.protocolValues(results,asynchronous),issue=this.assignable(value,yielded);
+			if(issue)return 'iterator '+method+' may yield an incompatible value: '+issue;
+		}
+	}
+	iteratorCloseIssue(value) {
+		if(!this.property(value,'next')?.value.type?.getCallSignatures().length)return;
+		const symbol=[...this.trustedIntrinsics.keys()].find(item=>item.name==='Error'&&item.declarations?.some(ts.isInterfaceDeclaration));
+		return this.protocolCall(value,'return',[]) ?? this.protocolCall(value,'throw',[symbol?this.type(this.checker.getDeclaredTypeOfSymbol(symbol)):{kind:'unknown'}]) ?? this.iteratorOutputIssue(value);
+	}
+
+	iterationCompletion(value,asynchronous=false) {
+		if(value.kind==='union')return this.union(value.items.map(item=>this.iterationCompletion(item,asynchronous)));
+		const protocol=this.protocolIterator(value,asynchronous);if(!protocol)return {kind:'unknown'};
+		const results=['next','return','throw'].flatMap(name=>this.protocolResults(protocol.value,name));
+		const completed=this.protocolValues(results,protocol.asynchronous,true);return asynchronous&&!protocol.asynchronous?this.promiseValue(completed):completed;
+	}
+
+	iterationElement(value, asynchronous=false) {
+		if(value.kind==='union')return this.union(value.items.map(item=>this.iterationElement(item,asynchronous) ?? {kind:'unknown'}));
+		const known=this.iterableElement(value),protocol=this.protocolIterator(value,asynchronous);
+		if(known&&!protocol?.asynchronous)return asynchronous?this.promiseValue(known):known;
+		if(!protocol)return;
+		const yielded=this.protocolValues(this.protocolResults(protocol.value,'next'),protocol.asynchronous);
+		return asynchronous&&!protocol.asynchronous?this.promiseValue(yielded):yielded;
+	}
+
+	needsEffective(value, seen=new Set()) {
+		if(!value||seen.has(value))return false;seen.add(value);
+		return value.kind==='native'||value.nativeOrigin===null||[...(value.items??[]),...(value.args??[]),...[...(value.fields?.values()??[])].map(field=>field.value)].some(item=>this.needsEffective(item,seen));
+	}
+	containsNative(value, seen = new Set()) {
+		if (!value || seen.has(value)) return false; seen.add(value);
+		return Object.hasOwn(value, 'nativeOrigin') || value.kind === 'native' || [...(value.items ?? []), ...(value.args ?? []), ...[...(value.fields?.values() ?? [])].map(field => field.value)].some(item => this.containsNative(item, seen));
+	}
+	promiseValue(description) {
+		if (description.kind === 'union') return this.union(description.items.map(item=>this.promiseValue(item)));
+		return this.isPromise(description) ? description.args[0] ?? {kind:'unknown'} : description;
+	}
+	isAsync(declaration) { return declaration?.modifiers?.some(item=>item.kind===ts.SyntaxKind.AsyncKeyword) ?? false; }
+	isPromise(description) {
+		return description.kind === 'object' && this.trustedIntrinsics.get(description.symbol)?.kind === 'promise';
+	}
+
+	unknownValue(description, seen=new Set(), path='') {
+		if(!description || seen.has(description))return;seen.add(description);
+		if(description.kind==='unknown')return path || 'value';
+		// Type variables and unresolved conditional analysis remain symbolic until
+		// a use instantiates them; they do not establish a catch-all value type.
+		if(description.kind==='parameter' || description.kind==='unresolved')return;
+		for(const [index,item]of (description.items ?? description.args ?? []).entries()){const issue=this.unknownValue(item,seen,path+'type argument '+(index+1)+': ');if(issue)return issue;}
+		if(description.kind!=='object')return;
+		if(description.nativeOrigin || this.isPromise(description))return;
+		for(const signature of [...(description.type?.getCallSignatures() ?? []),...(description.type?.getConstructSignatures() ?? [])]){
+			for(const parameter of signature.parameters){const type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,parameter.valueDeclaration ?? parameter.declarations?.[0]),description.substitutions);const issue=this.unknownValue(type,seen,path+'parameter '+parameter.name+': ');if(issue)return issue;}
+			const issue=this.unknownValue(this.type(this.checker.getReturnTypeOfSignature(signature),description.substitutions),seen,path+'return: ');if(issue)return issue;
+		}
+		for(const index of description.type ? this.checker.getIndexInfosOfType(description.type):[]){const issue=this.unknownValue(this.type(index.type,description.substitutions),seen,path+'index value: ');if(issue)return issue;}
+		for(const name of new Set([...(description.type?.getProperties().map(property=>property.name) ?? []),...(description.fields?.keys() ?? [])])){
+			const field=this.property(description,name);if(!field)continue;
+			const issue=this.unknownValue(field.value,seen,path+name+': ');if(issue)return issue;
+		}
+	}
+	label(description) {
+		if (description.kind === 'native') return description.name;
+		if (description.kind === 'union') return description.items.map(item => this.label(item)).join(' | ');
+		if (description.type) return this.checker.typeToString(description.type);
+		return description.kind;
+	}
+	/** Returns undefined for a valid assignment, otherwise an actionable reason. */
+	assignable(source, target, state = new Set(), path = '', fresh = source.fresh ?? false) {
+		if (state.size > 32) return path + 'recursive type relation exceeds the bounded proof limit; simplify the declared type';
+		if (source === target) return undefined;
+		if (source.kind === 'any' || target.kind === 'any') return path + 'any is forbidden; use a concrete type or an explicit union';
+		if (target.kind === 'unknown' || source.kind === 'never') return;
+		if (source.kind === 'union') {
+			for (const part of source.items) { const issue = this.assignable(part, target, new Set(state), path, part.fresh ?? fresh); if (issue) return issue; }
+			return;
+		}
+		if (target.kind === 'union') {
+			if(source.kind==='boolean'&&source.literal===undefined)return this.assignable({kind:'boolean',literal:'true'},target,new Set(state),path,fresh) ?? this.assignable({kind:'boolean',literal:'false'},target,new Set(state),path,fresh);
+			const issues = target.items.map(part => this.assignable(source, part, new Set(state), path, fresh));
+			if (issues.some(issue => issue === undefined)) return;
+			return issues[0];
+		}
+		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
+		if (source.kind === 'native' || target.kind === 'native') {
+			if (source.kind === target.kind && source.name === target.name) return;
+			return path + 'native numeric kinds are disjoint: ' + this.label(source) + ' cannot become ' + this.label(target) + '; use an explicit numeric conversion';
+		}
+		if (source.kind === 'void' || target.kind === 'void') {
+			if (source.kind === target.kind || target.kind === 'void' && source.kind === 'undefined') return;
+			return path + 'void is only a discarded call result';
+		}
+		if (target.nativeOrigin && source.nativeOrigin !== target.nativeOrigin) return path + 'a genuine ' + target.nativeOrigin + ' value is required; structural objects and copied properties do not provide native storage';
+		if (target.parts?.length) {
+			for(const part of target.parts) { const issue=this.assignable(source,part,new Set(state),path,fresh); if(issue)return issue; } return;
+		}
+		if (source.parts?.length && source.parts.some(part => !this.assignable(part,target,new Set(state),path,fresh))) return;
+		if (source.kind === 'unresolved' || target.kind === 'unresolved') {
+			if (source.kind === 'unresolved' && target.kind === 'unresolved') {
+				if (source.symbol && source.symbol === target.symbol && source.args.length === target.args.length && source.args.length) {
+					const issues=source.args.map((arg,index)=>this.assignable(arg,target.args[index],new Set(state),path+'symbolic argument: ') ?? this.assignable(target.args[index],arg,new Set(state),path+'symbolic argument: '));
+					if(issues.every(issue=>issue===undefined)) return;
+				}
+				if(source.indexed && target.indexed && !this.assignable(source.object,target.object,new Set(state)) && !this.assignable(target.object,source.object,new Set(state)) && !this.assignable(source.index,target.index,new Set(state)) && !this.assignable(target.index,source.index,new Set(state))) return;
+				if(source.type===target.type && !source.args.length && !target.args.length) return;
+			}
+			return path + 'conditional/indexed generic types require a complete representation proof';
+		}
+		if (source.kind === 'parameter' || target.kind === 'parameter') {
+			if (source.type === target.type) return;
+			if (source.kind === 'parameter') return this.assignable(source.constraint, target, state, path, fresh);
+			return path + 'a generic type parameter needs an explicit sound constraint';
+		}
+		const pair = source.type?.id + '/' + target.type?.id;
+		if (source.type && target.type && !source.fields && !source.fresh) {
+			if (state.has(pair)) return;
+			state.add(pair);
+		}
+		if (['array','tuple'].includes(source.kind) && target.kind==='object' && target.symbol?.name==='Iterable' && this.trustedIntrinsics.has(target.symbol)) {
+			const issue=this.assignable(this.element(source),target.args[0] ?? {kind:'unknown'},new Set(state),path+'iterable element: ');
+			const completion=target.args[1], hidden=completion?.symbol?.name==='IteratorCompletionUnobserved' && this.trustedIntrinsics.has(completion.symbol);
+			return issue ?? this.assignable(target.args[2] ?? {kind:'undefined'},{kind:'undefined'},new Set(state),path+'iterator input: ') ?? (hidden?undefined:this.assignable({kind:'undefined'},completion ?? {kind:'undefined'},new Set(state),path+'iterator completion: '));
+		}
+		if (['array','tuple'].includes(source.kind) && target.kind==='object' && !target.nativeOrigin) {
+			const indices=target.type ? this.checker.getIndexInfosOfType(target.type) : [], index=indices.find(item=>item.keyType.flags & ts.TypeFlags.Number);
+			const properties=target.type?.getProperties() ?? [];
+			if(!target.classType && !indices.length && !properties.length && !target.type?.getCallSignatures().length && !target.type?.getConstructSignatures().length)return;
+			if(index?.isReadonly && indices.length===1 && properties.every(item=>item.name==='length' && this.property(target,item.name)?.readonly) && !target.type.getCallSignatures().length && !target.type.getConstructSignatures().length) return this.assignable(this.element(source),this.type(index.type,target.substitutions),new Set(state),path+'readonly array-like element: ');
+		}
+		if (['array', 'tuple'].includes(source.kind) || ['array', 'tuple'].includes(target.kind)) {
+			if (source.rest || target.rest) return path + 'variadic tuple assignments require a complete element proof; use a fixed tuple or array';
+			if (!['array', 'tuple'].includes(source.kind) || !['array', 'tuple'].includes(target.kind)) return path + 'array shape does not match';
+			if (source.readonly && !target.readonly) return path + 'readonly arrays cannot become mutable';
+			const count = target.kind === 'tuple' ? target.items.length : source.kind === 'tuple' ? source.items.length : 1;
+			if (target.kind === 'tuple' && source.kind !== 'tuple') return path + 'an array does not prove tuple length';
+			for (let index = 0; index < count; index++) {
+				const a = source.kind === 'tuple' ? source.items[index] : source.items[0], b = target.kind === 'tuple' ? target.items[index] : target.items[0];
+				if (!a || !b) return path + 'tuple length does not match';
+				const issue = this.assignable(a, b, new Set(state), path + 'element: ', a.fresh ?? false);
+				if (issue) return issue;
+				if (!target.readonly && !fresh) {
+					const reverse = this.assignable(b, a, new Set(state), path + 'mutable element is invariant: ');
+					if (reverse) return reverse;
+				}
+			}
+			return;
+		}
+		if (source.kind !== 'object' || target.kind !== 'object') {
+			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) return;
+			if (source.kind === target.kind && (target.literal === undefined || source.literal === target.literal)) return;
+			return path + this.label(source) + ' is not assignable to ' + this.label(target);
+		}
+		if (this.isPromise(target)) {
+			if (!this.isPromise(source)) return path + 'only genuine Promise values can use a Promise type; custom thenables are unsupported';
+			return this.assignable(source.args[0] ?? {kind:'unknown'}, target.args[0] ?? {kind:'unknown'}, new Set(state), path + 'Promise value: ');
+		}
+		if (target.classType && (!source.classType || !this.derivesFrom(source.type, target.symbol))) return path + 'class types are nominal; construct the declared class or narrow with instanceof';
+		if(['ArrayIterator','MapIterator','SetIterator','StringIterator'].includes(target.nativeOrigin) && source.nativeOrigin===target.nativeOrigin)return this.assignable(source.args[0] ?? {kind:'unknown'},target.args[0] ?? {kind:'unknown'},new Set(state),path+'iterator value: ');
+		if(target.nativeOrigin==='Map' && target.symbol?.name==='ReadonlyMap' && source.nativeOrigin==='Map' && source.args.length===2 && target.args.length===2) return this.assignable(source.args[0],target.args[0],new Set(state),path+'readonly map key: ') ?? this.assignable(target.args[0],source.args[0],new Set(state),path+'readonly map key is invariant: ') ?? this.assignable(source.args[1],target.args[1],new Set(state),path+'readonly map value: ');
+		if(target.nativeOrigin==='Set' && target.symbol?.name==='ReadonlySet' && source.nativeOrigin==='Set' && source.args.length===1 && target.args.length===1)return this.assignable(source.args[0],target.args[0],new Set(state),path+'readonly set element: ') ?? this.assignable(target.args[0],source.args[0],new Set(state),path+'readonly set input is invariant: ');
+		if (source.symbol === target.symbol && source.args.length && target.args.length) {
+			// Conservative invariance also covers Map, Set, Signal, Shared and native generic handles.
+			for (let index = 0; index < target.args.length; index++) {
+				const issue = this.assignable(source.args[index], target.args[index], new Set(state), path + 'type argument: ') ??
+					((target.symbol?.name==='ReadonlyMap' && target.nativeOrigin==='Map' && index===1 || ['ArrayIterator','MapIterator','SetIterator','StringIterator'].includes(target.nativeOrigin) && index===0) ? undefined : this.assignable(target.args[index], source.args[index], new Set(state), path + 'generic type argument is invariant: '));
+				if (issue) return issue;
+			}
+		}
+		if(source.symbol===target.symbol && source.nativeOrigin && source.nativeOrigin===target.nativeOrigin && source.args.length===target.args.length)return;
+		if(this.property(target,'next')?.value.type?.getCallSignatures().length){const issue=this.iteratorCloseIssue(source);if(issue)return path+issue;}
+		const sourceCalls = source.type?.getCallSignatures() ?? [], targetCalls = target.type?.getCallSignatures() ?? [];
+		for (const targetCall of targetCalls) {
+			if (!sourceCalls.some(sourceCall => !this.signature(sourceCall, targetCall, source, target, new Set(state)))) return path + 'function parameters/return are incompatible or optional parameters were dropped';
+		}
+		const sourceConstructs = source.type?.getConstructSignatures() ?? [], targetConstructs = target.type?.getConstructSignatures() ?? [];
+		for (const targetCall of targetConstructs) {
+			if (!sourceConstructs.some(sourceCall => !this.signature(sourceCall, targetCall, source, target, new Set(state)))) return path + 'constructor signatures are incompatible';
+		}
+		for (const targetIndex of target.type ? this.checker.getIndexInfosOfType(target.type) : []) {
+			const sourceIndex = source.type && this.checker.getIndexInfosOfType(source.type).find(info => this.checker.isTypeAssignableTo(targetIndex.keyType, info.keyType));
+			if (!sourceIndex) {
+				if(!fresh || !source.fields) return path+'implicit index signatures are forbidden; declare an explicit index signature or construct a fresh dictionary';
+				const expected=this.type(targetIndex.type,target.substitutions);
+				for(const fieldName of new Set([...(source.type?.getProperties().map(item=>item.name) ?? []),...source.fields.keys()])) {const field=this.property(source,fieldName);if(!field) return path+'dictionary field requires a complete own-property proof';if(field.getter || this.needsReceiver(field.declaration))return path+'dictionary construction requires own data properties without receiver-bound methods';const issue=this.assignable(field.value,expected,new Set(state),path+'dictionary '+fieldName+': ',field.value.fresh ?? false);if(issue)return issue;}
+				continue;
+			}
+			if (sourceIndex.isReadonly && !targetIndex.isReadonly) return path + 'readonly index signatures cannot become mutable';
+			const a = this.type(sourceIndex.type, source.substitutions), b = this.type(targetIndex.type, target.substitutions);
+			const issue = this.assignable(a, b, new Set(state), path + 'index: ') ??
+				(!targetIndex.isReadonly ? this.assignable(b, a, new Set(state), path + 'mutable index is invariant: ') : undefined);
+			if (issue) return issue;
+		}
+		for (const property of target.type?.getProperties() ?? []) {
+			if (property.name.startsWith('__@') && target.classType) continue;
+			const b = this.property(target, property.name), a = this.property(source, property.name);
+			if (!b) return path + 'property ' + property.name + ' requires a resolvable declared type';
+			if (!a) { if (b.optional) continue; return path + 'missing property ' + property.name; }
+			if (a.optional && !b.optional) return path + 'optional property ' + property.name + ' cannot become required';
+			if (a.readonly && !b.readonly) return path + 'readonly property ' + property.name + ' cannot become mutable';
+			const issue = this.assignable(a.value, b.value, new Set(state), path + property.name + ': ', a.value.fresh ?? false);
+			if (issue) return issue;
+			const method = !!(property.flags & ts.SymbolFlags.Method) || !!(b.declaration && (ts.isMethodDeclaration(b.declaration) || ts.isMethodSignature(b.declaration)));
+			if (!method && this.needsReceiver(a.declaration) && !this.needsReceiver(b.declaration) && b.value.type?.getCallSignatures().length) return path + property.name + ': a receiver-bound method cannot become a freely extractable function property';
+			if (a.write && !b.readonly) {
+				const issue = this.assignable(b.write ?? b.value, a.write, new Set(state), path + property.name + ' setter: ');
+				if (issue) return issue;
+			}
+			if (!b.readonly && !method && !fresh) {
+				const reverse = this.assignable(b.value, a.value, new Set(state), path + property.name + ' is mutable and invariant: ');
+				if (reverse) return reverse;
+			}
+		}
+		return;
+	}
+	signature(source, target, sourceObject, targetObject, state) {
+		const sourceBindings = new Map(sourceObject.substitutions), targetBindings = new Map(targetObject.substitutions);
+		const sourceGenerics = source.typeParameters ?? [], targetGenerics = target.typeParameters ?? [];
+		if (sourceGenerics.length !== targetGenerics.length) return 'generic signatures require matching type parameter proofs';
+		for (let index = 0; index < sourceGenerics.length; index++) {
+			const a = sourceGenerics[index], b = targetGenerics[index];
+			const issue = this.assignable(this.type(this.checker.getBaseConstraintOfType(b), targetBindings), this.type(this.checker.getBaseConstraintOfType(a), sourceBindings), new Set(state));
+			if (issue) return issue;
+			targetBindings.set(b, this.type(a, sourceBindings));
+		}
+		if (source.thisParameter) {
+			if (!target.thisParameter) return 'a receiver requirement cannot be removed';
+			const a = source.thisParameter, b = target.thisParameter;
+			const issue = this.assignable(this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0])), this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0])), new Set(state));
+			if (issue) return issue;
+		}
+		const retained=(parameter,bindings)=>{ if(parameter.name==='this')return false;const declaration=parameter.valueDeclaration ?? parameter.declarations?.[0];if(!declaration?.dotDotDotToken)return true;const type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,declaration),bindings);return !(type.kind==='tuple' && !type.items.length); };
+		const sourceParameters = source.parameters.filter(parameter => retained(parameter,sourceBindings));
+		const targetParameters = target.parameters.filter(parameter => retained(parameter,targetBindings));
+		// JS permits extra call arguments. An optional/default parameter hidden by an
+		// assignment would later reinterpret such arguments, so it may not disappear.
+		for (let index = targetParameters.length; index < sourceParameters.length; index++) {
+			const declaration = sourceParameters[index].valueDeclaration ?? sourceParameters[index].declarations?.[0];
+			if (declaration?.questionToken || declaration?.initializer || declaration?.dotDotDotToken) return 'optional/default/rest parameter cannot be dropped';
+			return 'required parameter cannot be dropped';
+		}
+		for (let index = 0; index < Math.min(sourceParameters.length, targetParameters.length); index++) {
+			const a = sourceParameters[index], b = targetParameters[index];
+			let sourceType = this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0]), sourceBindings);
+			if (a.valueDeclaration?.initializer) sourceType = this.union([sourceType, {kind:'undefined'}]);
+			const targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
+			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
+			if (issue) return issue;
+		}
+		let returnSource = this.type(this.checker.getReturnTypeOfSignature(source), sourceBindings);
+		if (!source.declaration?.type && source.declaration?.body && !source.declaration.asteriskToken) { const inferred = this.returns(source.declaration, sourceBindings); if (inferred) returnSource = this.isAsync(source.declaration) && this.isPromise(returnSource) ? {...returnSource, args:[this.promiseValue(inferred)]} : inferred; }
+		const returnTarget = this.type(this.checker.getReturnTypeOfSignature(target), targetBindings);
+		if (returnTarget.kind === 'void') return; // call sites must discard this result
+		return this.assignable(returnSource, returnTarget, new Set(state), 'return: ');
+	}
+	derivesFrom(type, symbol, seen = new Set()) {
+		if (!type || seen.has(type)) return false;
+		seen.add(type);
+		if (type.symbol === symbol || type.target?.symbol === symbol) return true;
+		return (type.getBaseTypes?.() ?? []).some(base => this.derivesFrom(base, symbol, seen));
+	}
+}

@@ -55,7 +55,7 @@ async function run(source, { fault = false, reset = false, budget, commands = []
 test('async and timer capabilities compile while unused async helpers add no runtime work', () => {
 	assert.deepEqual(compile(`async function unused():Promise<void>{await Promise.resolve();}console.log('plain');`), compile(`console.log('plain');`));
 	assert.deepEqual(compile(`let value=0;async function unused():Promise<void>{console.log(value);await Promise.resolve();}console.log('plain');`), compile(`let value=0;console.log('plain');`));
-	const binary = compile(`async function work():Promise<void>{await new Promise(resolve=>setTimeout(resolve,1));}await work();`);
+	const binary = compile(`async function work():Promise<void>{await new Promise<void>(resolve=>setTimeout(resolve,1));}await work();`);
 	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
 });
 
@@ -156,10 +156,10 @@ test('legacy onReadable callbacks can await before reading their UART queue', as
 	assert.deepEqual(result.logs, ['byte 42', 'done']);
 });
 
-test('undefined throws and callable diagnostics use the supported runtime values', async () => {
-	const result = await run(`try{throw undefined;}catch(error){console.log('undefined',error===undefined);}
-		console.error(()=>{});console.log('done');`);
-	assert.deepEqual(result.logs, ['undefined true', '[Function]', 'done']);
+test('undefined throws are rejected while callable diagnostics remain supported', async () => {
+	assert.throws(() => compile(`try{throw undefined;}catch(error){}`), /Thrown values must satisfy the Error protocol/);
+	const result = await run(`console.error(()=>{});console.log('done');`);
+	assert.deepEqual(result.logs, ['[Function]', 'done']);
 	assert.ok(result.snapshots.some(snapshot => snapshot.logLevels[snapshot.logs.indexOf('[Function]')] === 'error'));
 });
 
@@ -179,5 +179,5 @@ test('invalid asynchronous forms fail explicitly instead of dropping work', () =
 		`setTimeout(()=>{},1,42);`,
 		`const date=new Date();date.getFullYear();`,
 		`Promise.all(new Set([Promise.resolve(1)]));`,
-	]) assert.throws(() => compile(source), /assignable|argument|unsupported|supports|literal|configuration/i, source);
+	]) assert.throws(() => compile(source), /assignable|argument|unsupported|supports|literal|configuration|does not exist/i, source);
 });

@@ -1,5 +1,5 @@
 // SilicTS bounded PCM pipeline helpers. Project license not selected.
-export interface PcmWriter { write(pcm: Buffer): Promise<number> }
+export interface PcmWriter { write(pcm: Buffer, timeoutMs?: number): Promise<number> }
 export interface PcmReader { read(bytes: number, timeoutMs: number): Promise<Buffer> }
 
 /** Partial native writes retain the original bytes until every byte is accepted. */

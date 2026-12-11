@@ -277,8 +277,11 @@ Use a certificate issued for the hostname/IP used by clients and configure its
 CA in clients when using a development CA. Fixtures under `tests/fixtures/tls`
 contain public test keys and must not be used as deployed device credentials.
 
-TLS/WebSocket dependencies are selected from linked native imports. A headless
-network server omits LVGL even when its selected board has a display. See
+TLS/WebSocket dependencies are selected from linked native imports. The ESP-IDF
+HTTP server is linked only for HTTP server operations, WebSocket upgrades or an
+HTTPS listener, and `esp_https_server` only for an HTTPS listener; TLS, UDP and
+TCP clients link neither. A headless network server omits LVGL even when its
+selected board has a display. See
 [firmware feature selection](firmware-features.md).
 
 ## Validation and timing

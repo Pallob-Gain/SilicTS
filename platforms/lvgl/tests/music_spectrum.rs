@@ -113,12 +113,12 @@ import {{display}} from '{music}/display';
 import {{drawSpectrum,clearSpectrum}} from '{music}/canvas';
 const levels = new Float32Array(8);
 function App() {{
- const playing=state(true), cover=state(0), number=state(0), text=state('Test'), yes=state(true);
+ const playing=state(true), cover=state<u8>(u8(0)), request=state<i32>(i32(0)), position=state<u8>(u8(0)), text=state('Test'), yes=state(true);
  return <View style={{{{width:320,height:240,backgroundColor:'#ffffff'}}}}>
-  <Player playing={{playing}} stepRequest={{number}} seekRequest={{number}}
-   title={{text}} artist={{text}} detail={{text}} cover={{cover}} position={{number}}
+  <Player playing={{playing}} stepRequest={{request}} seekRequest={{request}}
+   title={{text}} artist={{text}} detail={{text}} cover={{cover}} position={{position}}
    elapsed={{text}} seekable={{yes}} status={{text}} />
-  <Button onClick={{()=>{{cover.value=(cover.value+1)%3;levels.fill(100);drawSpectrum(levels);}}}}>Next test cover</Button>
+  <Button onClick={{()=>{{cover.value=(cover.value+u8(1))%u8(3);levels.fill(100);drawSpectrum(levels);}}}}>Next test cover</Button>
   <Button onClick={{()=>{{levels.fill(100);drawSpectrum(levels);clearSpectrum();}}}}>Cancel test frame</Button>
  </View>;
 }}

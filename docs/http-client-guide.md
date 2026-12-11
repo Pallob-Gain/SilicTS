@@ -120,7 +120,7 @@ Malformed syntax, conflicting Content-Length/Transfer-Encoding, invalid transfer
 
 ## Build footprint and verification
 
-`@silicts/http/client` selects TCP native bindings; `@silicts/https/client` selects TLS native bindings. Neither selects GUI, SSR, or HTTP-server native bindings. ESP32 firmware currently builds the base Wi-Fi/TCP/HTTP platform support as a shared group; separating client entrypoints does not yet promise removal of every HTTP-server component from the linker inputs. TLS remains an additional selected capability.
+`@silicts/http/client` selects TCP native bindings; `@silicts/https/client` selects TLS native bindings. Neither selects GUI, SSR, or HTTP-server native bindings, so ESP32 firmware for a client-only application links no ESP-IDF HTTP server (`esp_http_server`, `http_parser`, `esp_https_server`); `verify-firmware` checks that no `httpd_*` symbol remains. Wi-Fi and the base lwIP support stay a shared network group, and TLS remains an additional selected capability.
 
 Run the focused suite with a built desktop runtime:
 

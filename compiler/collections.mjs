@@ -14,7 +14,7 @@ export class CollectionLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.helpers=new Map();this.types=new Map();this.results=new Set();
 		const kinds={Map:'map',ReadonlyMap:'map',Set:'set',ReadonlySet:'set',MapIterator:'iterator',SetIterator:'iterator',ArrayIterator:'iterator',StringIterator:'iterator',IterableIterator:'protocol',IteratorObject:'protocol',Iterator:'protocol',Iterable:'protocol',AsyncIterator:'protocol',AsyncIterable:'protocol',AsyncIterableIterator:'protocol',Generator:'protocol',AsyncGenerator:'protocol'};
-		for(const source of compiler.program.getSourceFiles())if(compiler.program.isSourceFileDefaultLibrary(source))for(const statement of source.statements){
+		for(const source of compiler.program.getSourceFiles())if(compiler.builtins.isStandardSource(source))for(const statement of source.statements){
 			if(!ts.isInterfaceDeclaration(statement))continue;
 			const symbol=compiler.checker.getSymbolAtLocation(statement.name);
 			if(kinds[statement.name.text])this.types.set(symbol,kinds[statement.name.text]);

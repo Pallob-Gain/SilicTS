@@ -181,7 +181,7 @@ test('ESP network workers grow on blocked I/O and allocation failures leave reco
 		const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
 		const setters = source.match(/static void result\(job_t[\s\S]*?(?=static void fail\()/)?.[0];
 		assert.ok(setters, 'Native completion setters must be available for the allocation-failure harness');
-		const handleSetter = source.match(/static void handle_result\(job_t[\s\S]*?(?=static void interrupt_request\()/)?.[0];
+		const handleSetter = source.match(/static void handle_result\(job_t[\s\S]*?(?=#ifdef UVM_WITH_HTTP_SERVER|static void interrupt_request\()/)?.[0];
 		assert.ok(handleSetter, 'Native handle transfer must be available for the allocation-failure harness');
 		writeFileSync(join(directory, 'memory.c'), String.raw`
 #include <assert.h>
@@ -491,19 +491,74 @@ test('ESP TCP adapter and dispatch disappear together when direct TCP is not lin
 	assert.ok(!missing, missing);
 	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
 	const start = source.indexOf('#ifdef UVM_WITH_TCP');
-	const end = source.indexOf('static const char *status_text', start);
+	const marker = '#endif /* UVM_WITH_TCP */', end = source.indexOf(marker, start) + marker.length;
 	const adapter = source.slice(start, end);
 	const dispatch = source.slice(source.indexOf('static void step(job_t *j)'), source.indexOf('static void clear_job('));
 	assert.ok(start > 0 && end > start && adapter.includes('direct_tcp_operation') && dispatch.includes('direct_tcp_operation'));
-	for (const enabled of [false, true]) {
+	for (const enabled of [false, true]) for (const server of [false, true]) {
 		// Exercise the real preprocessor branches without ESP-only header types.
-		const result = spawnSync(clang, ['-E', '-P', '-x', 'c', ...(enabled ? ['-DUVM_WITH_TCP=1'] : []), '-'], {
+		const defines = [...(enabled ? ['-DUVM_WITH_TCP=1'] : []), ...(server ? ['-DUVM_WITH_HTTP_SERVER=1'] : [])];
+		const result = spawnSync(clang, ['-E', '-P', '-x', 'c', ...defines, '-'], {
 			input: adapter + dispatch, windowsHide: true, encoding: 'utf8', timeout: 10000,
 		});
 		assert.equal(result.status, 0, result.stderr);
 		for (const name of ['direct_tcp_listen', 'direct_tcp_connect', 'direct_tcp_operation']) assert.equal(result.stdout.includes(name), enabled);
 		assert.equal(result.stdout.includes('TCP read size must be 1..4096'), enabled);
-		assert.ok(result.stdout.includes('http_operation'));
+		// Direct TCP and the HTTP server are independent groups.
+		assert.equal(result.stdout.includes('http_operation'), server);
 		assert.ok(result.stdout.includes('start_wifi'));
 	}
+});
+
+// The ESP network adapter with its transport header inlined and every include
+// removed, so clang preprocesses each group selection without ESP-IDF headers.
+function networkAdapterSource() {
+	const directory = join(root, 'platforms/esp32s3/main');
+	const read = name => readFileSync(join(directory, name), 'utf8').replace(/\r\n/g, '\n');
+	const transports = read('uvm_network_transports.h').replace('#include "uvm_network_ws_io.h"', () => read('uvm_network_ws_io.h'));
+	return read('uvm_network.c').replace('#include "uvm_network_transports.h"', () => transports).replace(/^#\s*(?:include|pragma)[^\n]*/gm, '');
+}
+function preprocessNetwork(groups) {
+	const defines = groups.map(group => `-DUVM_WITH_${group}=1`);
+	return spawnSync(clang, ['-E', '-P', '-x', 'c', '-DESP_IDF_VERSION=0', '-DESP_IDF_VERSION_VAL(major,minor,patch)=0', ...defines, '-'], {
+		input: networkAdapterSource(), windowsHide: true, encoding: 'utf8', timeout: 10000,
+	});
+}
+
+test('ESP HTTP server code, state and dispatch are compiled only for the HTTP server group', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 30000,
+}, () => {
+	assert.ok(!missing, missing);
+	// Client-only selections, such as the voice assistant's TLS/UDP group, keep
+	// none of the server: no IDF server call, request state or HTTPS listener.
+	for (const groups of [[], ['TCP'], ['UDP'], ['TLS'], ['TCP', 'TLS', 'UDP']]) {
+		const result = preprocessNetwork(groups), label = groups.join('+') || 'base';
+		assert.equal(result.status, 0, result.stderr);
+		const kept = result.stdout;
+		assert.doesNotMatch(kept, /\bhttpd_\w+/, label);
+		for (const name of ['http_operation', 'listen_http', 'http_handler', 'tls_http_start', 'uvm_http_acquire', 'uvm_http_copy_headers',
+			'http_method_str', 'pending_http_wakeup', 'owner_returned', 'request_headers', 'UVM_NET_TLS_HTTP_LISTEN', 'ws_operation'])
+			assert.doesNotMatch(kept, new RegExp(`\\b${name}\\b`), `${label} keeps ${name}`);
+		assert.match(kept, /\bstart_wifi\b/);
+		// An operation of an unselected group fails without being dispatched.
+		assert.match(kept, /fail\(j,"Unknown ESP network operation"\)/);
+		assert.equal(/\btls_operation\b/.test(kept), groups.includes('TLS'));
+	}
+	for (const groups of [['HTTP_SERVER'], ['HTTP_SERVER', 'WEBSOCKET'], ['HTTP_SERVER', 'TLS'], ['HTTP_SERVER', 'TCP', 'TLS', 'UDP', 'WEBSOCKET']]) {
+		const result = preprocessNetwork(groups), label = groups.join('+');
+		assert.equal(result.status, 0, result.stderr);
+		const kept = result.stdout;
+		for (const name of ['httpd_start', 'httpd_stop', 'http_operation', 'listen_http', 'http_handler', 'request_metadata', 'retry_http_wakeup'])
+			assert.match(kept, new RegExp(`\\b${name}\\b`), `${label} lacks ${name}`);
+		// An HTTPS listener is the HTTP server over TLS; it needs both groups.
+		const https = groups.includes('TLS');
+		assert.equal(/\bhttpd_ssl_start\b/.test(kept), https, label);
+		assert.equal(/op==UVM_NET_TLS_HTTP_LISTEN\)listen_http\(j\)/.test(kept), https, label);
+		assert.equal(/\bws_operation\b/.test(kept), groups.includes('WEBSOCKET'), label);
+	}
+	// WebSocket upgrades take HTTP server requests; the builder always pairs them.
+	const orphan = preprocessNetwork(['WEBSOCKET']);
+	assert.notEqual(orphan.status, 0);
+	assert.match(orphan.stderr, /WebSocket upgrades take HTTP server requests/);
 });

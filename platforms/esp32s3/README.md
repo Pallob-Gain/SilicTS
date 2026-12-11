@@ -99,7 +99,10 @@ backend. Wi-Fi supports one AP or station interface; configuration stays in RAM
 and initializing the library never erases existing NVS. TCP uses lwIP IPv4
 sockets and asynchronous DNS. HTTP uses `esp_http_server` with owned asynchronous
 request copies, released when a response finishes, closes, or the application
-resets. HTTP listens on all local IPv4 interfaces (`0.0.0.0`).
+resets. The builder defines `UVM_WITH_HTTP_SERVER` and links `esp_http_server`,
+`http_parser` and the request adapter only when HTTP server operations, WebSocket
+upgrades or an HTTPS listener are linked (`esp_https_server` only for the HTTPS
+listener); client-only firmware omits them. HTTP listens on all local IPv4 interfaces (`0.0.0.0`).
 Networking firmware selects the `network-4m` flash layout (4 MiB application,
 3.9375 MiB resources); other firmware retains the original 3 MiB application layout.
 The manifest and uploader validate the selected layout and actual partition table.

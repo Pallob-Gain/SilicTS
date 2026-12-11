@@ -2,7 +2,7 @@
 import { timer } from '../system/index';
 import { headerName } from './encoding';
 
-export interface Headers { [name: string]: string }
+export interface Headers { [name: string]: string | undefined }
 export interface RequestOptions {
 	host: string;
 	port?: number;
@@ -27,7 +27,7 @@ export function remaining(deadline: number): number {
 	if (value <= 0) throw new Error('HTTP request deadline exceeded');
 	return Math.min(value, 60000);
 }
-function fieldValue(value: string): void {
+function fieldValue(value: string | undefined): void {
 	if (typeof value !== 'string' || value.length > 2048) throw new Error('Invalid HTTP header value');
 	for (let index = 0; index < value.length; index++) {
 		const code = value.charCodeAt(index);
@@ -92,7 +92,7 @@ export function prepare(options: RequestOptions, defaultPort: number): PreparedR
 	// Accessors may have effects: snapshot each option once, then validate and
 	// serialize only those values so the checked and transmitted bytes agree.
 	const host = options.host, port = options.port ?? defaultPort, path = options.path ?? '/', method = options.method ?? 'GET';
-	const timeout = options.timeoutMs ?? 30000, bodyInput = options.body, headers = options.headers ?? Object.create(null);
+	const timeout = options.timeoutMs ?? 30000, bodyInput = options.body, headers: Headers = options.headers ?? Object.create(null);
 	validateHost(host); validatePath(path); validateRequest(method, port, timeout);
 	const body = requestBody(bodyInput);
 	if (method === 'HEAD' && body.length !== 0) throw new Error('HEAD requests cannot have a body');

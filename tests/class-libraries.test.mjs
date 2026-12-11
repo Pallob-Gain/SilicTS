@@ -15,9 +15,9 @@ let temporary, sequence = 0;
 before(() => { mkdirSync(output, { recursive: true }); temporary = mkdtempSync(join(output, 'class-libraries-')); });
 after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output); rmSync(temporary, { recursive: true, force: true }); } });
 
-function compare(source, files = {}) {
+function compare(source, files = {}, magic = 'UVMQ') {
 	const fileName = join(temporary, `case-${sequence++}.ts`), binary = compileSource(source, { fileName, files });
-	assert.equal(binary.subarray(0, 4).toString(), 'UVMQ');
+	assert.equal(binary.subarray(0, 4).toString(), magic);
 	const packageName = `${fileName}.uvm`; writeFileSync(packageName, binary);
 	const actual = spawnSync(runtime, [packageName], { cwd: root, input: 'quit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
 	assert.equal(actual.error, undefined); assert.equal(actual.status, 0, actual.stderr || actual.stdout);
@@ -31,6 +31,10 @@ function compare(source, files = {}) {
 	return snapshot.logs;
 }
 
+function reject(source, diagnostic) {
+	assert.throws(() => compileSource(source, { fileName: join(temporary, `rejected-${sequence++}.ts`) }), diagnostic);
+}
+
 test('instances retain independent mutable fields, constructor parameters and method receivers', () => compare(`
 	class Counter { constructor(public value:number=1) {} add(n:number=1){this.value+=n;return this.value;} }
 	const a=new Counter(),b=new Counter(10);console.log(a.add(4),b.add(),a.value,b.value,a===b,a instanceof Counter);
@@ -38,13 +42,13 @@ test('instances retain independent mutable fields, constructor parameters and me
 
 test('derived constructors, overridden methods and super calls preserve dynamic instances', () => compare(`
 	class Base { value=2; constructor(n:number){this.value=n;} read(){return this.value;} }
-	class Child extends Base { extra=3; constructor(n:number){super(n+1);this.extra++;} read(){return super.read()+this.extra;} }
+	class Child extends Base { extra=3; constructor(n:number){super(n+1);this.extra++;} override read(){return super.read()+this.extra;} }
 	const c=new Child(5);console.log(c.read(),c.value,c.extra,c instanceof Base,c instanceof Child);
 `));
 
 test('getters/setters and inherited accessors use the actual receiver', () => compare(`
 	class Base { raw=2;get value(){return this.raw;}set value(n:number){this.raw=n*2;} }
-	class Child extends Base { get value(){return super.value+1;}set value(n:number){super.value=n+1;} }
+	class Child extends Base { override get value(){return super.value+1;}override set value(n:number){super.value=n+1;} }
 	const c=new Child();c.value=3;console.log(c.value,c.raw);const alias=c;alias.value=5;console.log(c.value);
 `));
 
@@ -55,14 +59,19 @@ test('field initializers define own properties and preserve base/derived initial
 	const c=new Child();console.log(c.x,c.y,Object.keys(c).join(','));
 `));
 
-test('method references and arrow fields preserve JavaScript receiver behavior', () => compare(`
-	class Counter { value=3;read(){return this.value;}arrow=()=>this.value; }
+test('explicit method receivers and initialized arrow fields preserve receiver behavior', () => compare(`
+	class Counter { value=3;arrow:()=>number=()=>0;constructor(){this.arrow=()=>this.value;}read(){return this.value;} }
 	const c=new Counter(),d=new Counter();d.value=7;
-	const read=c.read,arrow=c.arrow;console.log(read.call(d),arrow(),c.read===c.read,c.read===d.read);
+	const arrow=c.arrow;console.log(c.read.call(d),arrow(),c.arrow===c.arrow,c.arrow===d.arrow);
 `));
 
+test('this-using methods cannot be extracted without a receiver', () => reject(`
+	class Counter { value=3;read(){return this.value;} }
+	const c=new Counter();const read=c.read;console.log(read());
+`, /this-using method cannot be extracted/));
+
 test('modern method decorators replace methods with receiver-aware functions', () => compare(`
-	function double(method:(this:Counter,n:number)=>number,context:ClassMethodDecoratorContext){
+	function double(method:(this:Counter,n:number)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter,n:number)=>number>){
 		console.log(context.kind,String(context.name));
 		return function(this:Counter,n:number){return method.call(this,n)*2;};
 	}
@@ -80,15 +89,24 @@ test('modern field decorators transform each instance and run extra initializers
 `));
 
 test('modern method decorator addInitializer runs before instance fields', () => compare(`
-	function observe(method:(this:Counter)=>number,context:ClassMethodDecoratorContext<Counter>){
-		context.addInitializer(function(this:Counter){console.log('initializer',this.value);});return method;
+	function observe(method:(this:Counter)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>number>){
+		context.addInitializer(function(this:Counter){console.log('initializer');});return method;
 	}
-	class Counter { value=4;@observe read(){return this.value;} }
+	function initial(){console.log('field');return 4;}
+	class Counter { value=initial();@observe read(){return this.value;} }
 	console.log(new Counter().read());
 `));
 
+test('method decorator initializers cannot read fields before initialization', () => reject(`
+	function observe(method:(this:Counter)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>number>){
+		context.addInitializer(function(this:Counter){console.log(this.value);});return method;
+	}
+	class Counter { value=4;@observe read(){return this.value;} }
+	console.log(new Counter().read());
+`, /initializ|incomplete/));
+
 test('modern class decorators may observe and initialize the completed constructor', () => compare(`
-	function registered(value:typeof Counter,context:ClassDecoratorContext){
+	function registered(value:typeof Counter,context:ClassDecoratorContext<typeof Counter>){
 		console.log(context.kind,String(context.name));context.addInitializer(function(){console.log('ready');});return value;
 	}
 	@registered class Counter { value=5; }
@@ -108,31 +126,36 @@ test('class methods propagate explicit exceptions through finally', () => compar
 
 test('static fields, blocks, inherited static methods and super use constructor receivers', () => compare(`
 	class Base {static value=2;static read(){return this.value;}}
-	class Child extends Base {static extra=3;static {this.extra++;}static read(){return super.read()+this.extra;}}
+	class Child extends Base {static extra=3;static {this.extra++;}static override read(){return super.read()+this.extra;}}
 	console.log(Base.read(),Child.read(),Child.extra,Child.value);
 `));
 
-test('instance fields initialize before TypeScript constructor parameter properties', () => compare(`
+test('field initialization cannot read constructor parameter properties before initialization', () => reject(`
 	class Counter { snapshot=this.read();constructor(public value=2){}read(){return this.value;} }
+	const c=new Counter();console.log(c.snapshot,c.value);
+`, /Instance field initializers cannot use this before all fields are initialized/));
+
+test('constructor bodies can snapshot initialized parameter properties', () => compare(`
+	class Counter { snapshot=0;constructor(public value=2){this.snapshot=this.value;} }
 	const c=new Counter();console.log(c.snapshot,c.value);
 `));
 
 test('modern class decorator can replace a class with a subclass', () => compare(`
-	function enhanced(Base:typeof Counter,context:ClassDecoratorContext){return class extends Base {read(){return super.read()+10;}};}
+	function enhanced(Base:typeof Counter,context:ClassDecoratorContext<typeof Counter>){return class extends Base {override read(){return super.read()+10;}};}
 	@enhanced class Counter {value=2;read(){return this.value;}}
 	const c=new Counter();console.log(c.read(),c instanceof Counter);
 `));
 
 test('stacked field decorators preserve evaluation, application and initializer order', () => compare(`
-	function change(label:string){console.log('evaluate',label);return function(_value:undefined,context:ClassFieldDecoratorContext){
+	function change(label:string){console.log('evaluate',label);return function(_value:undefined,context:ClassFieldDecoratorContext<Counter,number>){
 		console.log('apply',label);return function(value:number){console.log('initialize',label);return value+1;};};}
 	class Counter {@change('outer') @change('inner') value=2;}
 	console.log(new Counter().value);
 `));
 
 test('getter and setter decorators preserve receiver and return semantics', () => compare(`
-	function double(get:(this:Counter)=>number,context:ClassGetterDecoratorContext){return function(this:Counter){return get.call(this)*2;};}
-	function adjust(set:(this:Counter,n:number)=>void,context:ClassSetterDecoratorContext){return function(this:Counter,n:number){set.call(this,n+1);};}
+	function double(get:(this:Counter)=>number,context:ClassGetterDecoratorContext<Counter,number>){return function(this:Counter){return get.call(this)*2;};}
+	function adjust(set:(this:Counter,n:number)=>void,context:ClassSetterDecoratorContext<Counter,number>){return function(this:Counter,n:number){set.call(this,n+1);};}
 	class Counter {raw=2;@double get value(){return this.raw;}@adjust set value(n:number){this.raw=n;}}
 	const c=new Counter();c.value=4;console.log(c.value,c.raw);
 `));
@@ -170,7 +193,7 @@ test('private field decorators expose controlled access while keeping storage pr
 `));
 
 test('class decorators apply before static initialization and class initializers run last', () => compare(`
-	function observe(value:typeof Counter,context:ClassDecoratorContext){console.log('decorate',value.value);context.addInitializer(function(){console.log('ready',value.value);});}
+	function observe(value:typeof Counter,context:ClassDecoratorContext<typeof Counter>){console.log('decorate');context.addInitializer(function(){console.log('ready',value.value);});}
 	function mark(){console.log('field');return 7;}
 	@observe class Counter {static value=mark();static {console.log('block',this.value);}}
 	console.log(Counter.value);
@@ -190,7 +213,7 @@ test('private auto-accessors use hidden storage and decorated accessors', () => 
 `));
 
 test('mixed decorators evaluate first and apply in standard static/member groups', () => compare(`
-	function mark(label:string){console.log('evaluate',label);return function(value:any,context:DecoratorContext){console.log('apply',label,context.kind);};}
+	function mark(label:string){console.log('evaluate',label);return function<T>(value:T,context:{readonly kind:string}){console.log('apply',label,context.kind);};}
 	@mark('class') class Mixed {
 		@mark('field') field=1;
 		@mark('static field') static field=2;
@@ -209,8 +232,9 @@ test('computed accessor pairs preserve their own getter and setter', () => compa
 `));
 
 test('base fields run before parameter defaults while derived fields follow super', () => compare(`
-	class Base {field=console.log('base field');constructor(value=console.log('base param')){console.log('base body');}}
-	class Derived extends Base {field=console.log('derived field');constructor(value=console.log('derived param')){super();console.log('derived body');}}
+	function mark(label:string){console.log(label);return 0;}
+	class Base {field=mark('base field');constructor(value=mark('base param')){console.log('base body');}}
+	class Derived extends Base {override field=mark('derived field');constructor(value=mark('derived param')){super();console.log('derived body');}}
 	new Base();new Derived();
 `));
 
@@ -218,7 +242,7 @@ test('fixed argument method calls retain evaluation order, rest, defaults and th
 function mark(label:string,value:number){console.log(label);return value;}
 class Calls {
  value=10;
- get chosen(){console.log('get');return this.sum;}
+ get chosen(){console.log('get');return (a:number,b:number,...rest:number[])=>this.sum(a,b,...rest);}
  sum(a:number=1,b:number=2,...rest:number[]){console.log('body',this.value,a,b,rest.join(','));return this.value+a+b;}
  run(){return this.chosen(mark('first',3),mark('second',4),5,6);}
  wide(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number,i:number,j:number,k:number){return this.value+a+b+c+d+e+f+g+h+i+j+k;}
@@ -226,6 +250,151 @@ class Calls {
 }
 const calls=new Calls();
 console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11));
-const args=[3,4,5];console.log('spread',calls.sum(...args));
+const args:[number,number,number]=[3,4,5];console.log('spread',calls.sum(...args));
 try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
 `));
+
+test('undecorated classes evaluate computed keys, static and instance privates and blocks in source order', () => compare(`
+	const order:string[]=[];
+	const keys={
+		get alpha(){order.push('key alpha');return 'alpha' as const;},
+		get beta(){order.push('key beta');return 'beta' as const;},
+		get gamma(){order.push('key gamma');return 'gamma' as const;},
+		get delta(){order.push('key delta');return 'delta' as const;},
+	};
+	function init<T>(name:string,value:T):T{order.push('init '+name);return value;}
+	class Plain {
+		static #count=init('static #count',0);
+		static [keys.alpha]=init('static alpha',1);
+		[keys.beta]=init('beta',2);
+		#secret=init('#secret',3);
+		static {order.push('static block '+this.#count+' '+this.alpha);this.#count=5;}
+		get #twice(){return this.#secret*2;}
+		set #twice(value:number){this.#secret=value/2;}
+		#bump(){return ++this.#secret;}
+		static #make(){return new this();}
+		static create(){this.#count++;return this.#make();}
+		static get count(){return this.#count;}
+		read(){return [this.#secret,this.#twice,this.#bump()].join('/');}
+		write(value:number){this.#twice=value;return this.#secret;}
+		static has(value:object){return #secret in value;}
+		[keys.gamma](){return 'gamma';}
+		static [keys.delta](){return 'delta';}
+	}
+	console.log(order.join(','));order.length=0;
+	const plain=Plain.create();
+	console.log(order.join(','),Plain.count,plain.read(),plain.write(40),plain.read(),plain.beta,plain.gamma(),Plain.delta(),Plain.alpha);
+	console.log(Plain.has(plain),Plain.has({}),Object.keys(plain).join(','),Object.keys(Plain).join(','));
+`));
+
+test('undecorated class expressions get fresh brands and auto-accessors keep hidden storage', () => compare(`
+	function makeClass(start:number){return class {#value=start;static check(other:object){return #value in other;}read(){return this.#value;}};}
+	const A=makeClass(1),B=makeClass(2),a=new A(),b=new B();
+	console.log(A.check(a),A.check(b),B.check(b),B.check(a),a.read(),b.read(),A===B);
+	class Auto {
+		accessor value=3;
+		static accessor total=4;
+		accessor #hidden=5;
+		static accessor #shared=6;
+		bump(){this.#hidden+=this.value;Auto.#shared++;return this.#hidden+Auto.#shared;}
+	}
+	const auto=new Auto();auto.value=10;Auto.total++;
+	console.log(auto.value,Auto.total,auto.bump(),auto.bump(),Object.keys(auto).length,'value' in auto);
+`));
+
+test('undecorated derived classes initialize fields after super and arrows use super with this', () => compare(`
+	class Base {
+		base=1;label:string;
+		constructor(label:string){this.label=label;console.log('base body',this.base);}
+		describe(){return 'base '+this.label;}
+		static make(){return 'static '+this.name;}
+	}
+	class Derived extends Base {
+		derivedField=2;
+		#extra="";
+		arrow=()=>super.describe()+'!';
+		count:number;
+		constructor(label:string,count:number){
+			const before=()=>count;console.log('before super',before());
+			super(label+before());this.count=count;
+			this.derivedField=this.base+1;this.#extra='derived '+this.label;
+			console.log('after super',this.derivedField,this.#extra,this.arrow(),this.count);
+		}
+		override describe(){return 'derived '+this.label;}
+		extra(){return this.#extra;}
+		later(){const read=()=>super.describe();return read();}
+		static override make(){return super.make()+'+';}
+	}
+	const derived=new Derived('x',2);
+	console.log(derived.describe(),derived.extra(),derived.later(),Derived.make(),derived instanceof Base,Object.keys(derived).join(','));
+	class Leaf extends Derived {}
+	const leaf=new Leaf('leaf',3);console.log(leaf.extra(),leaf.arrow(),Leaf.make(),leaf instanceof Derived);
+	abstract class Shape {declare tag:string;abstract area():number;describe(){return 'area '+this.area();}}
+	class Square extends Shape {;constructor(private side:number){super();}area(){return this.side*this.side;}}
+	console.log(new Square(3).describe(),'tag' in new Square(1));
+`));
+
+test('derived field initializers cannot read an incomplete receiver', () => reject(`
+	class Base {base=1;}
+	class Derived extends Base {derived=this.base+1;}
+	new Derived();
+`, /Instance field initializers cannot use this/));
+
+test('undecorated classes keep symbol-keyed generator methods', () => compare(`
+	class Pair implements Iterable<number> {
+		constructor(readonly first:number,readonly second:number){}
+		*[Symbol.iterator]():Generator<number,void,undefined>{yield this.first;yield this.second;}
+	}
+	const pair=new Pair(4,5);let sum=0;for(const value of pair)sum+=value;
+	console.log(sum,[...pair].join(','));
+`, {}, 'UVMY'));
+
+test('parameter properties are declared before fields and their parameters stay ordinary locals', () => compare(`
+	class Base {label:string;constructor(label:string){this.label=label;}}
+	class Derived extends Base {
+		read:()=>number;
+		constructor(label:string,public count:number,private readonly step=count*2){
+			super(label+count);this.read=()=>count+this.step;count++;
+		}
+		total(){return this.count+this.step;}
+	}
+	class Plain {
+		snapshot=1;
+		constructor(public count:number){console.log('body',count+1,this.count,this.snapshot);count=9;console.log('after',count,this.count);}
+	}
+	const d=new Derived('x',2);
+	console.log(d.label,d.count,d.read(),d.total(),Object.keys(d).join(','),JSON.stringify(new Plain(2)));
+`));
+
+/** Instructions one package executes before its first snapshot. */
+function executed(source) {
+	const fileName = join(temporary, `case-${sequence++}.ts`), packageName = `${fileName}.uvm`;
+	writeFileSync(packageName, compileSource(source, { fileName }));
+	const run = spawnSync(runtime, [packageName], { cwd: root, input: 'quit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
+	assert.equal(run.status, 0, run.stderr);
+	const snapshot = decodeOutput(run.stdout)[0];
+	assert.equal(snapshot.faulted, false, run.stdout);
+	return snapshot.metrics.instructions;
+}
+
+test('undecorated class construction runs no decorator bookkeeping', () => {
+	// A plain class constructs with operations 27 and OBJECT and one INVOKE of a
+	// constructor that defines its fields directly: 90 instructions per new Point
+	// when this was written, against 435 with the decorator lowering.
+	const point = count => executed(`
+		class Point {x:number;y:number;z:number;constructor(x:number,y:number,z:number){this.x=x;this.y=y;this.z=z;}}
+		let latest=new Point(0,0,0);for(let i=0;i<${count};i++)latest=new Point(i,1,2);console.log(latest.x);
+	`);
+	const loop = count => executed(`let latest=0;for(let i=0;i<${count};i++)latest=i;console.log(latest);`);
+	const perConstruction = (point(10) - point(0) - (loop(10) - loop(0))) / 10;
+	assert.ok(perConstruction > 0 && perConstruction <= 100, `new Point executed ${perConstruction} instructions`);
+});
+test('decorators cannot use any as an unchecked contract', () => reject(`
+	function observe(value:any,context:{readonly kind:string}){console.log(context.kind);}
+	@observe class Item {}
+`, /any is not supported/));
+
+test('class prototypes cannot be fabricated with Object.create', () => reject(`
+	class Item {value=1;}
+	const prototype=new Item();const forged=Object.create(prototype);console.log(forged);
+`, /not assignable to parameter of type 'null'|Object.create only accepts null/));

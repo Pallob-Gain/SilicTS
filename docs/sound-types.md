@@ -1,0 +1,283 @@
+<!-- SilicTS source type guide. Project license not selected. -->
+
+# Sound source types (S1a)
+
+S1a checks that source types describe the values a SilicTS program can actually
+pass, store and return. This is a prerequisite for native lowering to rely on
+types instead of repeatedly recovering them from tagged values.
+
+**Integration status:** S1a is integrated into the main working checkout. The
+compiler selects the SilicTS standard library and enforces the soundness validator
+by default; scoped merge validation is complete. Full-suite and GUI/audio
+hardware gates remain. See
+[the current checkpoint](plans/NEXT.md) for validation results. A successful
+ordinary TypeScript check alone does not establish that the SilicTS validator ran.
+The later typed-native execution path and its performance gains are not yet complete.
+
+## What changes at this stage
+
+| Area | S1a | Later work |
+| --- | --- | --- |
+| Source types | Reject unsafe assignments, assertions, native-kind mixing and invalid narrowing | Extend proofs where useful |
+| Standard library | Use the supported SilicTS declarations with `noLib`; expose concrete payloads, closed unions and optional results | Additional APIs as their implementation is supported |
+| Bytecode and execution | Keep the existing package and execution machinery | S1b typed IR, verifier and checked typed-register interpreter |
+| Bounds and absence | Reject statically visible holes and unsafe source assumptions | S1b explicit index, unwrap, panic and Option operations |
+| Native performance | Establish prerequisites; no measured MCU speedup is implied | Direct typed native operations, specialized calls and direct eligible storage access |
+| Interfaces and JSON | Describe ordinary program values; parsing is an explicit boundary | Typed heap layouts and schema-aware JSON decoding |
+
+The source validator produces diagnostics. It does not add runtime dispatch,
+serialize arguments or rewrite interface values into packed structs. Existing
+runtime checks and AOT helper calls remain until the later representation and
+verification work can safely replace them.
+
+## Select supported declarations, not a host JavaScript environment
+
+The compiler uses [the SilicTS library](../sdk/lib/silicts.d.ts), plus SDK
+declarations for numeric types, buffers, timers and native bindings. Browser and
+Node declarations are not a substitute for the MCU's supported APIs.
+
+Builtin trust is attached to the actual selected declaration symbols and source
+files. Giving an application object a builtin name, merging a foreign declaration
+into a trusted builtin, or replacing an SDK declaration through a source overlay
+does not grant a native representation.
+
+Application virtual files cannot replace compiler-owned SDK sources, including
+the `.ts` files that define native handle types. Native descriptors also verify
+the exact contents of their selected source files; foreign declarations cannot
+augment those binding contracts. These checks run during compilation.
+
+`any` is rejected whether it is written explicitly, inferred, introduced through
+JSDoc, or supplied by a dependency declaration. `unknown` is also rejected, including nested payloads
+and unresolved inferred values. Use concrete types, resolved generic call contracts or explicit
+closed unions. The compiler may use unresolved placeholders during analysis, but
+it must resolve or diagnose forbidden top types before emission. Declared symbolic
+generic parameters remain valid during source analysis; representation-specific
+monomorphization belongs to the later typed-native stages.
+
+## Keep numeric kinds explicit
+
+`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`,
+`f32`, `f64`, `usize` and `isize` are distinct from ordinary `number`.
+This distinction also applies inside fields, arrays, generic arguments, callbacks
+and return values. Matching native arithmetic keeps its kind.
+
+```ts
+let samples: u32 = 0;
+samples += 1;                   // representable literal in this native context
+const total: u64 = u64(samples);
+const labelValue: number = Number(total);
+```
+
+A type assertion is not a conversion:
+
+```ts
+const sample = u16(100);
+const wrong: number = sample;  // rejected: native u16 is not ordinary number
+const converted = Number(sample);
+```
+
+Use the numeric conversion functions for representation changes. Integer
+arithmetic wraps within its width; integer conversions check their input rather
+than silently wrapping it. `Number` can lose precision for wide integers.
+Ordinary `number` retains binary64 behavior; S1a does not silently turn it into
+`f32` or `i32`. See [numeric types](numeric-types.md).
+
+A `typeof value === 'number'` guard can encounter native numeric kinds too.
+When crossing from a union of numeric kinds to an ordinary numeric API, make that conversion
+explicit:
+
+```ts
+function readNumber(value: number | u32): number {
+  return Number(value);
+}
+```
+
+## Narrow once at a boundary
+
+`JSON.parse` returns the closed `JsonValue` union (JSON scalars, arrays and objects). Writing an interface or an `as` assertion
+does not validate incoming JSON or create a class instance. Inspect the value,
+then construct the application value from validated fields. For bounded,
+recoverable parsing, `@silicts/json` supplies `tryParse`, `JsonValue` and
+`JsonObject`; its object lookups still include `undefined`.
+
+General `JSON.stringify` can return `undefined`. Check that result before
+passing it to a string-only transport. Thrown values and Promise rejections must satisfy the concrete `Error` protocol:
+readonly string `name` and `message`. String/number and nonconforming object rejections and
+no-argument `Promise.reject()` are rejected. Custom classes retain their identity;
+use `instanceof` before accessing class-specific members.
+
+Validation belongs where untrusted data enters. Once a value has been validated,
+keep and pass the typed value directly. No JSON round trip is needed between
+ordinary functions.
+
+Assertions are accepted for safe upcasts and `as const`. The validator also
+has bounded local proofs for known class origins and compatible immediate
+common-member use. It does not treat the pruning analysis as a complete
+whole-program proof. Prefer an explicit `instanceof` branch when selecting a
+particular class. Chaining `as unknown as T` cannot make an unsafe cast safe.
+
+User-written type predicates and assertion functions need bodies the validator
+can prove. A return annotation such as `value is Command` is not itself proof.
+Overload signatures likewise must agree with the implementation; trusted
+external/native declarations are an explicit compiler contract.
+
+## Snapshot mutable reads
+
+A call, `await`, `yield` or store may invalidate a proof about a mutable
+property or a captured mutable variable. Re-reading a getter can produce another
+value even without a call in between. Copy the value into a local before checking
+and using it:
+
+```ts
+interface Reply { text?: string }
+
+function printReply(reply: Reply): void {
+  const text = reply.text;
+  if (text === undefined) return;
+  console.log(text.length);
+}
+```
+
+A `const` binding stabilizes that local reference; it does not freeze the object
+or its fields. After suspending, retain a snapshot only when that is the intended
+behavior. If the operation needs the latest state, read and validate a new
+snapshot after the suspension.
+
+## Mutable storage must keep its element and field types
+
+Mutable fields, array elements and index signatures are invariant. A writable
+`u8[]` cannot become a writable `number[]`, and a writable container of one
+class cannot become a container that accepts arbitrary base-class values.
+
+Readonly views can widen where their read operations are safe, but they cannot
+be assigned back to a mutable view. Readonly is a source access restriction,
+not a runtime deep freeze. Nested mutable storage still has its own rules.
+
+Method and setter parameters are checked contravariantly. An implementation must
+accept everything promised by its public signature. Optional/default parameter
+capabilities cannot be dropped when assigning functions. Do not hide a mismatch
+with an assertion.
+
+Use explicit dictionary types. A fixed-field object is not implicitly a
+dictionary accepting every possible string key:
+
+```ts
+interface Headers { [name: string]: string | undefined }
+const headers: Headers = Object.create(null);
+headers['content-type'] = 'text/plain';
+
+const contentType = headers['content-type'];
+if (contentType !== undefined) console.log(contentType);
+```
+
+`Object.create` accepts only `null`. `Object.assign` must preserve the
+destination's writable types; it is not an escape from field or index checks.
+
+## Native carriers and class instances need real origins
+
+`Uint8Array`, `Buffer`, `PackedArray`, `Map`, `Set`, `Date`, `RegExp`
+and other native carriers represent actual backing storage or runtime objects.
+An object with similarly named methods and fields cannot be passed as one.
+Construct the genuine value or use the SDK factory that returns it.
+
+The same distinction protects native method projection: a fabricated Canvas-like
+object must not be treated as a native Canvas handle. Native binding descriptors
+identify their parameters, results and receiver contracts; those declarations
+do not excuse unsafe application assignments.
+
+Class instances are nominal. Construct them through their class rather than
+assembling a structurally similar object. Prototype mutation is rejected.
+Initialize fields before exposing `this`; definite-assignment assertions
+(`field!:` or `let value!:`) are not initialization. Constructors must not
+dispatch through overridable methods before their initialization guarantees hold.
+
+Keep a receiver when handing a method to a callback:
+
+```ts
+class Counter {
+  value = 0;
+  increment(): void { this.value++; }
+}
+
+const counter = new Counter();
+const callback = () => counter.increment();
+```
+
+Extracting `counter.increment` loses the `this` relationship and is rejected
+when the method requires it. Native/interface methods may have stricter receiver
+requirements than a structurally similar function.
+
+## Absence, arrays and asynchronous values
+
+Prefer optional-result APIs when absence is expected:
+`at`, `get`, `find`, `pop`, `shift`, optional properties and `?.`.
+RegExp captures can be `undefined`; check each capture that may not participate.
+
+`Array.isArray` narrows the array members of an explicit union while preserving
+their declared element types. It does not erase an element type or permit writes
+through a universal value type.
+
+Sparse literals, deleting array elements and length-only allocation without
+filling are rejected. Array-length changes need a proven shrinking form.
+These source rules do **not** mean dynamic bounds checks or non-null unwrap
+traps have already changed: the new panic/Option execution semantics belong to
+S1b. Do not use `!` as validation of external input.
+
+Async APIs use genuine Promises. An arbitrary object with a `then` method
+cannot be awaited, resolved or returned as a Promise contract. Iterator and
+generator declarations keep their yield, return and input types separate;
+`yield` receives `TNext | undefined`. A `void` result is discarded work,
+not a value that can be narrowed and consumed.
+
+## Migration and remaining limits
+
+Fix the value contract instead of adding assertions or runtime wrappers:
+
+1. Replace `any` and `unknown` with concrete types, resolved generics or a closed domain union.
+2. Convert numeric kinds explicitly at real representation boundaries.
+3. Add optional dictionary results and check missing entries.
+4. Preserve receivers and stabilize mutable reads with local snapshots.
+5. Construct genuine native carriers/classes and validate external data.
+6. Check with the SilicTS compiler or project checker; editor
+   TypeScript diagnostics alone do not cover its additional relation.
+
+The validator deliberately rejects some patterns without a complete proof,
+including complex overload correlations, some generic conditional/tuple-rest
+relations, arbitrary record provenance and broader class casts. Report a reduced
+example rather than weakening the contract.
+
+Generic defaults still have conservative rejection cases: inferred native arithmetic
+through a generic default can reach an unsupported lowering path, and generic
+inference does not yet expand tuple-spread arguments. These fail compilation;
+they do not fall back to erased or unchecked native values.
+
+Typed JSON decoding, typed heap records, native scalar call boundaries, direct
+packed-buffer loops and removal of interpreter-style operation helpers remain
+separate implementation stages. The proposed rule that object spread copies
+only statically declared fields is still an open design decision; S1a does not
+establish that behavior.
+
+Performance must be measured after the execution changes: CPU time and
+responsiveness first, RAM/stack second, firmware plus assets third. Source
+acceptance and compile-only checks cannot substitute for MCU measurements.
+
+
+
+## Project checks and typed catch bindings
+
+Run `npm run typecheck` (or `node tools/typecheck.mjs --project tsconfig.json`).
+It uses the same compiler-owned catch projection and soundness rules as a build.
+A catch binding has the concrete Error protocol only because every accepted
+throw/rejection producer is checked. The binding directly refers to the existing
+caught value; no Error wrapper, constructor, serialization or runtime type check
+is added by the projection. Source-written definite-assignment assertions remain
+rejected.
+
+Stock TypeScript/VS Code does not understand this SilicTS catch rule and can
+still report a catch binding as unknown. The SilicTS build/project checker is
+authoritative; an editor integration is still pending. Do not silence editor
+errors with `any` or `as Error`.
+
+The Error migration also adds a real readonly `name` field to `HttpError`.
+That class now satisfies the same concrete error contract as `FsError`; this is
+an instance-layout change, not a declaration-only change.

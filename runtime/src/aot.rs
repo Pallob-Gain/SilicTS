@@ -3,10 +3,11 @@
 //!
 //! Compiled code is trusted executable code, not a sandbox boundary. The package
 //! verifier runs on the trusted build host before fixed native generation. The
-//! unsafe fixed-execution loader may borrow code and precomputed exception tables
-//! for that exact immutable snapshot. Length/whole-file CRC guard accidental
-//! changes, not authenticity; native ABI/identity and live-operation checks remain
-//! enabled. Safe loaders retain full on-device validation.
+//! unsafe fixed-execution loader reads a stripped image the builder derived from
+//! that verified package (no instruction bytes or exception records) plus
+//! precomputed exception tables; the bootloader's application image hash, not a
+//! runtime CRC, protects those linked bytes. Native ABI/identity and live-operation
+//! checks remain enabled. Safe loaders retain full on-device validation.
 //! Neither Rust value layouts nor pointers to application-managed objects cross
 //! this interface.
 
@@ -30,6 +31,34 @@ pub struct Context {
 
 /// A compiled function operates on the current managed frame in `Context`.
 pub type NativeFunction = unsafe extern "C" fn(*mut Context) -> i32;
+
+/// Diagnostic position of the most recently charged original instruction.
+///
+/// This plain record is the only runtime storage generated code may write
+/// directly. `uvm_aot_enter` returns its address for the current invocation
+/// with `function` set to it; unlimited-budget native code stores only the PC
+/// before every effectful helper instead of calling `uvm_aot_tick`. A helper
+/// that returns to that frame (OK, or an exception caught through
+/// `uvm_aot_catch`) leaves `function` naming the frame again even when a
+/// callee, scalar kernel or property kernel ran on the same Machine. Traps,
+/// awaits, yields and inline-cache sites read it exactly as they read a tick's
+/// position.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub function: u32,
+    pub pc: u32,
+}
+
+impl Position {
+    /// Function IDs and PCs of verified packages fit in 32 bits.
+    pub const fn at(function: usize, pc: usize) -> Self {
+        Self {
+            function: function as u32,
+            pc: pc as u32,
+        }
+    }
+}
 
 /// Stable scalar-call wire representation. Tags 1..10 are primitive kinds,
 /// 11 is an ordinary Number, and 12 is a Boolean; reserved must be zero.
@@ -110,8 +139,14 @@ pub struct Function {
     pub handler_at: Vec<Option<usize>>,
 }
 
-/// Format of trusted build-time execution metadata, independent of the AOT ABI.
-pub const FIXED_EXECUTION_VERSION: u32 = 1;
+/// Format of trusted build-time execution metadata and of the stripped image it
+/// describes, independent of the AOT ABI. Version 2 removed instruction bytes,
+/// exception records and identity checksums from the embedded image.
+pub const FIXED_EXECUTION_VERSION: u32 = 2;
+
+/// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
+/// package loader accepts the image and the fixed loader accepts nothing else.
+pub const FIXED_IMAGE_MAGIC: [u8; 4] = *b"SFXI";
 
 /// A nonoverlapping range whose innermost exception handler is known at build
 /// time. Empty/unprotected ranges have no entry; handler-free functions use no
@@ -132,10 +167,10 @@ pub struct FixedFunction {
 
 /// This descriptor is trusted only through Package's unsafe fixed-execution
 /// loader. A descriptor or fingerprint alone never establishes bytecode safety.
+/// Generated registrations assert `ABI_VERSION` and `FIXED_EXECUTION_VERSION`
+/// at compile time, so the descriptor carries no version fields to compare.
 #[derive(Debug)]
 pub struct FixedExecution {
-    pub version: u32,
-    pub abi_version: u32,
     pub fingerprint: u64,
     pub functions: &'static [FixedFunction],
 }
@@ -235,6 +270,8 @@ pub struct CompiledProgram {
     pub(crate) scalar_kernels: Vec<Option<ScalarKernel>>,
     // Sparse immutable metadata remains in flash and is shared by thread clones.
     property_kernels: &'static [(u32, PropertyKernel)],
+    // Native code without the explicit-budget strict path (fixed firmware).
+    fast_only: bool,
 }
 
 impl CompiledProgram {
@@ -244,12 +281,17 @@ impl CompiledProgram {
     /// Every function must implement ABI_VERSION, use only its matching verified
     /// instructions/registers, account for every executed original instruction,
     /// preserve frame/exception ownership, and return an ABI status. Explicit
-    /// budgets use one tick before each original instruction. Unlimited native
-    /// execution may keep proven scalar values in native locals and account for
-    /// completed pure instructions in batches of at most 256. It must poll before
-    /// effects, generic calls, and returns, and at bounded intervals on every path,
-    /// including weighted pure scalar calls with their original depth checks,
-    /// including infinite loops. Function IDs must
+    /// budgets use one tick before each original instruction (unless the program
+    /// is declared `fast_only`, which rejects explicit budgets). Unlimited native
+    /// execution may keep proven scalar values in native locals. It stores the
+    /// exact diagnostic `Position` PC before every effectful helper, defers
+    /// instruction charges in a native counter of at most 256, and charges them
+    /// through `uvm_aot_checkpoint`, `uvm_aot_return_counted` or, on every
+    /// other exit and before a strict continuation, `uvm_aot_account`. It
+    /// observes control on entry (`uvm_aot_enter`) and at checkpoints placed on
+    /// every loop and at most 256 instructions apart on every path, including
+    /// weighted pure scalar calls with their original depth checks and
+    /// infinite loops. Function IDs must
     /// match `Package::aot_ir()`. Native pointers must remain valid for the entire
     /// runtime lifetime. The fingerprint detects mistakes; it authenticates
     /// neither native code nor untrusted packages.
@@ -259,6 +301,7 @@ impl CompiledProgram {
             scalar_kernels: vec![None; functions.len()],
             property_kernels: &[],
             functions,
+            fast_only: false,
         }
     }
 
@@ -277,6 +320,7 @@ impl CompiledProgram {
             property_kernels: &[],
             functions,
             scalar_kernels,
+            fast_only: false,
         }
     }
 
@@ -298,7 +342,25 @@ impl CompiledProgram {
             functions,
             scalar_kernels,
             property_kernels,
+            fast_only: false,
         }
+    }
+
+    /// Declare that these native functions implement only unlimited-budget
+    /// execution: each calls its fast body directly, with no
+    /// `uvm_aot_fast_enabled` dispatch and no strict per-instruction copy
+    /// except where fast code itself continues in one. Mounting such a program
+    /// with a nonzero instruction budget is rejected. Fixed firmware
+    /// registrations generated by `uvm-aot --fixed-firmware` always declare it.
+    /// The declaration only removes the explicit-budget capability, so it is
+    /// safe; omitting it from fast-only code would not be.
+    pub fn fast_only(mut self) -> Self {
+        self.fast_only = true;
+        self
+    }
+
+    pub fn is_fast_only(&self) -> bool {
+        self.fast_only
     }
 
     pub(crate) fn property_kernel(&self, function: usize) -> Option<PropertyKernel> {
@@ -333,7 +395,9 @@ impl CompiledProgram {
                 || count > MAX_SCALAR_KERNEL_INSTRUCTIONS
                 || kernel.return_pc as usize >= function.instruction_count
                 || kernel.return_pc as usize >= count
-                || function.instruction(kernel.return_pc as usize).opcode != 16
+                // Fixed images carry no instructions; their builder checked RETURN.
+                || (function.fixed.is_none()
+                    && function.code[kernel.return_pc as usize].opcode != 16)
                 || kernel.depth == 0
                 || kernel.depth as usize > MAX_SCALAR_KERNEL_DEPTH
                 || (kernel.depth == 1 && count != kernel.return_pc as usize + 1)
@@ -393,7 +457,8 @@ impl CompiledProgram {
 impl Package {
     /// Export verified code for an AOT backend without exposing mutable runtime
     /// internals or reading image pixels. All supported package versions use the
-    /// same executable IR.
+    /// same executable IR. A fixed-execution image carries no bytecode: its IR has
+    /// empty `code` (and cannot be lowered) but keeps every other field.
     pub fn aot_ir(&self) -> Program {
         Program {
             abi_version: ABI_VERSION,
@@ -414,7 +479,13 @@ impl Package {
                     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                     super::Value::RegExpProgram(value) => Constant::RegExp(value.encode()),
                     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-                    super::Value::RecordLayout(value) => Constant::RecordLayout(value.fields().iter().map(|field| (field.key.to_string(), field.kind)).collect()),
+                    super::Value::RecordLayout(value) => Constant::RecordLayout(
+                        value
+                            .fields()
+                            .iter()
+                            .map(|field| (field.key.to_string(), field.kind))
+                            .collect(),
+                    ),
                     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                     super::Value::Symbol(id) => Constant::Symbol(*id),
                     super::Value::Bool(value) => Constant::Bool(*value),
@@ -435,15 +506,14 @@ impl Package {
                     modern_values: function.modern_values,
                     name: function.name.clone(),
                     registers: function.registers,
-                    code: (0..function.instruction_count)
-                        .map(|pc| {
-                            let instruction = function.instruction(pc);
-                            Instruction {
-                                opcode: instruction.opcode,
-                                a: instruction.a,
-                                b: instruction.b,
-                                c: instruction.c,
-                            }
+                    code: function
+                        .code
+                        .iter()
+                        .map(|instruction| Instruction {
+                            opcode: instruction.opcode,
+                            a: instruction.a,
+                            b: instruction.b,
+                            c: instruction.c,
                         })
                         .collect(),
                     handlers: (0..function.handler_count())
@@ -498,13 +568,31 @@ pub(crate) fn fingerprint(package: &Package) -> u64 {
                     self.bytes(&value.bits.to_le_bytes());
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-                super::Value::BigInt(value) => { self.number(6); self.text(&value.display()); }
+                super::Value::BigInt(value) => {
+                    self.number(6);
+                    self.text(&value.display());
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-                super::Value::RegExpProgram(value) => { self.number(7); let encoded=value.encode(); self.number(encoded.len()); self.bytes(&encoded); }
+                super::Value::RegExpProgram(value) => {
+                    self.number(7);
+                    let encoded = value.encode();
+                    self.number(encoded.len());
+                    self.bytes(&encoded);
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-                super::Value::RecordLayout(value) => { self.number(8); self.number(value.len()); for field in value.fields() { self.number(field.kind as usize); self.text(&field.key); } }
+                super::Value::RecordLayout(value) => {
+                    self.number(8);
+                    self.number(value.len());
+                    for field in value.fields() {
+                        self.number(field.kind as usize);
+                        self.text(&field.key);
+                    }
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
-                super::Value::Symbol(id) => { self.number(9); self.number(*id as usize); }
+                super::Value::Symbol(id) => {
+                    self.number(9);
+                    self.number(*id as usize);
+                }
                 super::Value::Bool(value) => {
                     self.number(2);
                     self.number(usize::from(*value));
@@ -596,6 +684,48 @@ pub unsafe extern "C" fn uvm_aot_tick(ctx: *mut Context, function: u32, pc: u32)
     machine(ctx).tick(function as usize, pc as usize)
 }
 
+/// Enter an unlimited-budget native frame at `pc` (0, or a verified
+/// continuation): a zero-instruction checkpoint that records the position and
+/// observes thread failure and cancellation. Returns the invocation's
+/// `Position` record, or null after a trap. The record stays valid, and
+/// owned by this invocation, until the native function returns.
+/// # Safety
+/// See the module's native execution contract. Generated code may only store
+/// verified PCs of its own function in the returned record's `pc` field (and
+/// its own function ID in `function`, which already holds it).
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_enter(ctx: *mut Context, function: u32, pc: u32) -> *mut Position {
+    if machine(ctx).checkpoint(function as usize, pc as usize, 0) != OK {
+        return std::ptr::null_mut();
+    }
+    Machine::position(ctx.cast::<Machine<'_>>())
+}
+
+/// Add deferred instruction charges without observing control or failing.
+/// Generated code calls this on every non-OK exit and before a strict
+/// continuation, so totals match per-instruction ticks at every observation.
+/// # Safety
+/// See the module's native execution contract. Each completed instruction is
+/// charged exactly once, through one of checkpoint, return_counted or account.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_account(ctx: *mut Context, executed: u32) {
+    machine(ctx).account(executed)
+}
+
+/// Charge a native frame's deferred instructions, including this RETURN, and
+/// move the return register into the result slot (as `uvm_aot_return`).
+/// # Safety
+/// See the module's native execution contract. `executed` is at most
+/// MAX_CHECKPOINT_INSTRUCTIONS and requires an unlimited budget.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_return_counted(
+    ctx: *mut Context,
+    register: u32,
+    executed: u32,
+) -> i32 {
+    machine(ctx).return_counted(register as usize, executed)
+}
+
 /// Return 1 when this invocation permits bounded native checkpoints, otherwise 0.
 /// Explicit instruction budgets must use the strict per-instruction path.
 /// # Safety
@@ -660,6 +790,17 @@ pub unsafe extern "C" fn uvm_aot_get_number(
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_register_initialized(ctx: *mut Context, register: u32) -> i32 {
     i32::from(machine(ctx).register_initialized(register as usize))
+}
+
+/// Nontrapping default-parameter guard: 1=the register holds `undefined`,
+/// 0=any other value or absent. An omitted direct-call argument is absent, not
+/// undefined; callers pad source-function calls with explicit undefined. It
+/// changes neither runtime error state nor instruction accounting.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_is_undefined(ctx: *mut Context, register: u32) -> i32 {
+    i32::from(machine(ctx).is_undefined(register as usize))
 }
 
 /// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.

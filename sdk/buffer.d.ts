@@ -7,13 +7,13 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
 	slice(start?: number, end?: number): Buffer;
 	subarray(start?: number, end?: number): Buffer;
 	toString(encoding?: BufferEncoding, start?: number, end?: number): string;
-	fill(value: number | string | Uint8Array, start?: number | BufferEncoding, end?: number | BufferEncoding, encoding?: BufferEncoding): this;
+	fill(value: number | string | Uint8Array | Buffer, start?: number | BufferEncoding, end?: number | BufferEncoding, encoding?: BufferEncoding): this;
 	write(string: string, encoding?: BufferEncoding): number;
 	write(string: string, offset: number, encoding?: BufferEncoding): number;
 	write(string: string, offset: number, length: number, encoding?: BufferEncoding): number;
-	copy(target: Uint8Array, targetStart?: number, sourceStart?: number, sourceEnd?: number): number;
-	equals(other: Uint8Array): boolean;
-	compare(other: Uint8Array): number;
+	copy(target: Uint8Array | Buffer, targetStart?: number, sourceStart?: number, sourceEnd?: number): number;
+	equals(other: Uint8Array | Buffer): boolean;
+	compare(other: Uint8Array | Buffer): number;
 	readUInt8(offset?: number): number;
 	readUint8(offset?: number): number;
 	readInt8(offset?: number): number;
@@ -62,15 +62,15 @@ interface Buffer extends Uint8Array<ArrayBuffer> {
 	writeDoubleBE(value: number, offset?: number): number;
 }
 interface BufferConstructor {
-	[Symbol.hasInstance](value: unknown): boolean;
+	[Symbol.hasInstance]<T>(value: T): value is T & Buffer;
 	alloc(size: number, fill?: number | string | Uint8Array, encoding?: BufferEncoding): Buffer;
 	from(value: string, encoding?: BufferEncoding): Buffer;
-	from(value: ArrayBufferLike, byteOffset?: number, length?: number): Buffer;
 	from(value: ArrayLike<number> | import('@uvm/hardware').SerialBuffer): Buffer;
-	concat(list: readonly Uint8Array[], totalLength?: number): Buffer;
+	from(value: ArrayBufferLike, byteOffset?: number, length?: number): Buffer;
+	concat(list: readonly (Uint8Array | Buffer)[], totalLength?: number): Buffer;
 	byteLength(value: string | ArrayBufferLike | ArrayBufferView | import('@uvm/hardware').SerialBuffer, encoding?: BufferEncoding): number;
-	isBuffer(value: unknown): value is Buffer;
-	compare(first: Uint8Array, second: Uint8Array): number;
+	isBuffer<T>(value: T): value is T & Buffer;
+	compare(first: Uint8Array | Buffer, second: Uint8Array | Buffer): number;
 }
 declare const Buffer: BufferConstructor;
 

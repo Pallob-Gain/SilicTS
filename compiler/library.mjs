@@ -5,6 +5,7 @@ import { OP } from './bytecode.mjs';
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
+import { sequenceAt } from './sequence-at.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -40,10 +41,15 @@ export class LibraryLanguage {
 	}
 	undefined(fn, node) { this.use(fn, node, false); return fn.loadConstant(undefined, node); }
 	global(node, name) { return this.compiler.asyncLanguage.global(unwrapValue(node), name); }
-	array(type) { type=this.compiler.checker.getNonNullableType(type);return this.compiler.checker.isArrayType(type) || this.compiler.checker.isTupleType(type) || (['RegExpExecArray', 'RegExpMatchArray'].includes(type.getSymbol()?.name) && type.getSymbol()?.declarations?.every(node => node.getSourceFile().isDeclarationFile)); }
+	array(type) { type=this.compiler.checker.getNonNullableType(type);return this.compiler.checker.isArrayType(type) || this.compiler.checker.isTupleType(type) || ['RegExpExecArray', 'RegExpMatchArray'].some(name => this.compiler.builtins.isType(type, name)); }
 	string(type) { type=this.compiler.checker.getNonNullableType(type);return (type.isUnion() ? type.types : [type]).every(item => !!(item.flags & ts.TypeFlags.StringLike)); }
 	object(type) {
 		if (type.isUnion()) return type.types.some(item => this.object(item));
+		// Narrowing unknown with an in-guard produces object & Record<K, unknown>.
+		// Every constituent must remain an ordinary object; branded scalars and
+		// native carriers must keep their specialized lowering.
+		if (type.isIntersection()) return type.types.every(item =>
+			!!(item.flags & ts.TypeFlags.NonPrimitive) || this.object(item));
 		if (type.flags & ts.TypeFlags.TypeParameter) {
 			const base = this.compiler.checker.getBaseConstraintOfType(type);
 			return !!base && base !== type && this.object(base);
@@ -56,10 +62,13 @@ export class LibraryLanguage {
 		if (this.compiler.isNativeHandleType(type) || this.compiler.isSerialBufferType(type) || this.compiler.isErrorType(type) ||
 			this.compiler.bufferLanguage.isType(type) || this.compiler.asyncLanguage.isDate(type) || this.compiler.asyncLanguage.isPromise(type)) return false;
 		const symbol = type.getSymbol();
-		if(['PromiseFulfilledResult','PromiseRejectedResult'].includes(symbol?.name)&&symbol.declarations?.every(item=>item.getSourceFile().isDeclarationFile))return true;
+		if (type.aliasSymbol === this.compiler.builtins.type('Record') &&
+			symbol?.declarations?.length && symbol.declarations.every(item =>
+				ts.isMappedTypeNode(item) && this.compiler.builtins.isStandardSource(item.getSourceFile()))) return true;
+		if(['PromiseFulfilledResult','PromiseRejectedResult'].some(name=>this.compiler.builtins.isType(type,name)))return true;
 		return this.array(type) || !symbol?.declarations?.every(item => item.getSourceFile().isDeclarationFile);
 	}
-	aggregateError(type) {return type.getSymbol()?.name==='AggregateError'&&type.getSymbol()?.declarations?.every(node=>node.getSourceFile().isDeclarationFile);}
+	aggregateError(type) {return this.compiler.builtins.isType(type,'AggregateError');}
 	type(type) { return this.regexp?.isType(type) || this.object(type) || this.aggregateError(type) || !!this.compiler.collectionLanguage?.kind(type) || !!(type.flags & ts.TypeFlags.TypeParameter); }
 	checkAssertion(node) {
 		for(let current=node;current&&(ts.isParenthesizedExpression(current)||ts.isAsExpression(current)||ts.isTypeAssertionExpression(current)||ts.isNonNullExpression(current)||ts.isSatisfiesExpression(current));current=current.expression){
@@ -426,7 +435,7 @@ export class LibraryLanguage {
 	bindPattern(fn, name, value, constant, node = name) {
 		if (ts.isIdentifier(name)) {
 			if (!(ts.isVariableDeclaration(node) && !node.initializer)) value = this.compiler.primitiveLanguage.boundary(fn, name, value);
-			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(name));
+			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(name)??this.compiler.checker.getSymbolAtLocation(name));
             if(existing?.patternPrebound){fn.emit(existing.cell?OP.CELL_SET:OP.MOVE,existing.register,value);existing.patternPrebound=false;return;}
 			if(existing?.cell) { fn.emit(OP.CELL_SET,existing.register,value); return; }
 			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);
@@ -589,6 +598,7 @@ export class LibraryLanguage {
 		}
 		if(this.global(receiver,'Array')&&name==='isArray')return this.op(fn,47,values(1,1),node,false);
 		if(this.string(type)) {
+			if(name==='at')return sequenceAt(this,fn,fn.expression(receiver),args,node,'string');
 			const operations={charAt:[65,0,1,[0]],charCodeAt:[66,0,1,[0]],slice:[67,0,2,[0]],substring:[68,0,2,[0]],indexOf:[69,1,2,[undefined,0]],includes:[70,1,2,[undefined,0]],startsWith:[71,1,2,[undefined,0]],endsWith:[72,1,2],trim:[73,0,0],toLowerCase:[74,0,0],toUpperCase:[75,0,0],split:[76,0,2],replace:[77,2,2],repeat:[78,1,1]};
 			if(!operations[name]) return;
 			const [op,min,max,defaults]=operations[name], object=fn.expression(receiver);
@@ -596,6 +606,7 @@ export class LibraryLanguage {
 		}
 		if(this.array(type)) {
 			const object=fn.expression(receiver);
+			if(name==='at')return sequenceAt(this,fn,object,args,node,'array');
 			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
 			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
 			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}

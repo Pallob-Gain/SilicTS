@@ -124,4 +124,39 @@ export const collectionCases=[
 			}finally{await Promise.resolve();console.log('finally',value);}}return 0;}
 			console.log('result',await run());`,
 	},
+	{
+		// Array-typed sources take the indexed loop when they are arrays at run time.
+		name:'for-of over arrays re-reads length, sees mutation and holes and keeps iterator semantics for other values',version:34,
+		source:`function mutations(){const grow=[1,2,3],seen:number[]=[];for(const value of grow){seen.push(value);if(value<3)grow.push(value+10);}console.log('grow',seen.join(','),grow.length);
+				const shrink=[1,2,3,4,5],kept:number[]=[];for(const value of shrink){kept.push(value);shrink.pop();}console.log('shrink',kept.join(','),shrink.length);
+				const holes:(number|undefined)[]=[1,,3];holes.length=5;for(const value of holes)console.log('hole',value);
+				let list=[1,2,3];const read:number[]=[];for(const value of list){read.push(value);list=[9,9,9,9];}console.log('source',read.join(','),list.length);
+				const items=['a','b','c'];for(const item of items){if(item==='a')items.splice(0,1);console.log('splice',item);}}
+			function bindings(){for(const [name,count] of [['a',1],['b',2]] as [string,number][])console.log('pair',name,count);
+				const target={value:0};for(target.value of [4,5])console.log('member',target.value);
+				let assigned=0;for(assigned of [6,7,8])if(assigned===7)break;console.log('assigned',assigned);
+				const callbacks:(()=>number)[]=[];for(let value of [1,2,3]){value*=10;callbacks.push(()=>value);}console.log('closures',callbacks.map(callback=>callback()).join(','));}
+			function control(){let total=0;outer:for(const row of [[1,2],[3,4],[5,6]]){for(const cell of row){if(cell===2)continue outer;if(cell===6)break outer;total+=cell;}total+=100;}console.log('labels',total);
+				const first=(values:readonly number[],limit:number)=>{for(const value of values)if(value>limit)return value;return -1;};console.log('return',first([1,5,9],4),first([],4));
+				try{for(const value of [1,2,3]){try{if(value===2)throw new Error('stop '+value);}finally{console.log('finally',value);}}}catch(error){if(error instanceof Error)console.log(error.message);}
+				const tuple:[number,string]=[1,'two'];for(const value of tuple)console.log('tuple',value);}
+			function others(){const set=new Set([7,8]) as unknown as number[];for(const value of set)console.log('set as array',value);
+				const text='hé' as unknown as string[];for(const value of text)console.log('string as array',value);
+				for(const [key,value] of new Map([['x',1]]))console.log('map',key,value);for(const value of 'ab')console.log('string',value);}
+			async function awaiting(values:number[]){let sum=0;for(const value of values){sum+=await Promise.resolve(value);if(sum>3)values.push(1);if(values.length>5)break;}return sum;}
+			mutations();bindings();control();others();
+			console.log('async',await awaiting([1,2,3]));`,
+	},
+	{
+		name:'for-of over arrays under custom iterator protocols honours an own Symbol.iterator and generator bodies',version:34,
+		source:`function* doubled(values:number[]){for(const value of values){const back:number=yield value*2;if(back)values.push(back);}}
+			function generators(){const values=[1,2],steps=doubled(values);console.log('gen',steps.next().value,steps.next(5).value,steps.next().value,steps.next().done,values.length);}
+			function custom(){const values:number[]=[1,2];
+				function* replacement(){try{yield 9;yield 8;yield 7;}finally{console.log('closed');}}
+				values[Symbol.iterator]=replacement as unknown as ()=>ArrayIterator<number>;
+				for(const value of values){console.log('own',value);if(value===8)break;}
+				const plain=[3,4];for(const value of plain)console.log('plain',value);}
+			function labelled(){const rows=[[1,2],[3]];outer:for(const row of rows){for(const cell of row){if(cell===2)continue outer;console.log('cell',cell);}}}
+			generators();custom();labelled();`,
+	},
 ];

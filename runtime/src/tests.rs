@@ -10,7 +10,7 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         arity: 0,
         captures: 0,
         is_async: false,
-                is_generator: false,
+        is_generator: false,
         receives_this: false,
         rest_index: None,
         modern_values: false,
@@ -19,7 +19,6 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         handler_at: vec![None; code.len()],
         handlers: Vec::new(),
         instruction_count: code.len(),
-        fixed_code: &[],
         fixed: None,
         code,
     }
@@ -1020,7 +1019,26 @@ fn compiled_style_records_are_validated_and_legacy_json_converts_once() {
     use widget_records::{legacy, StyleRecord};
     // width 160 (u16), flex 0.5 (f64), color #102030, textAlign right.
     let record = vec![
-        4, 1, 160, 0, 3 | 0x80, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f, 9, 0x10, 0x20, 0x30, 0xff, 16, 2,
+        4,
+        1,
+        160,
+        0,
+        3 | 0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xe0,
+        0x3f,
+        9,
+        0x10,
+        0x20,
+        0x30,
+        0xff,
+        16,
+        2,
     ];
     let style = StyleRecord::new(record).unwrap();
     assert_eq!(
@@ -1074,7 +1092,8 @@ fn native_input_scalars_use_the_typed_console_syntax() {
         _ => panic!("hex input"),
     }
     for bad in [
-        "", "NaN", "inf", "1e999", "null", "[1]", "\"a\"", "0x10", "texts", "hex 6", "hex zz", "hex ff",
+        "", "NaN", "inf", "1e999", "null", "[1]", "\"a\"", "0x10", "texts", "hex 6", "hex zz",
+        "hex ff",
     ] {
         assert!(widgets::input(bad).is_err(), "{bad}");
     }

@@ -5,9 +5,9 @@ export class FsError {
 	constructor(readonly code: string, readonly message: string) {}
 	toString(): string { return this.code + ': ' + this.message; }
 }
-export function failure(error: unknown): FsError {
+export function failure(error: Error): FsError {
 	if (error instanceof FsError) return error;
-	const message = error instanceof Error ? error.message : String(error);
+	const message = error.message;
 	const colon = message.indexOf(':');
 	const prefix = colon < 0 ? '' : message.slice(0, colon);
 	const valid = prefix === 'ENOENT' || prefix === 'EEXIST' || prefix === 'ENOTDIR' || prefix === 'EISDIR'

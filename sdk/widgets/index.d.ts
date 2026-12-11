@@ -1,6 +1,6 @@
 // SilicTS native LVGL widgets. Project license not yet selected.
 declare module '@silicts/widgets' {
-	import type { Style } from '@silicts/ui';
+	import type { Style, Child } from '@silicts/ui';
 	/** Native leaf controls use LVGL theme shapes; color selects text/accent. */
 	export type WidgetStyle = Pick<Style, 'width' | 'height' | 'flex' | 'fontSize' | 'fontWeight' | 'fontFamily' | 'color'>;
 	export type ContainerStyle = Omit<Style, 'borderRadius' | 'borderWidth' | 'borderColor' | 'textAlign'>;
@@ -30,9 +30,9 @@ declare module '@silicts/widgets' {
 	 * 0xRRGGBB. At most `capacity` (1..64) commands per update.
 	 */
 	export function Video(props: { ref: import('@silicts/video').VideoRef; width: number; height: number; style?: ContainerStyle }): JSX.Element;
-	export function Canvas(props: { style?: ContainerStyle; capacity?: number; children?: unknown } & ({ ref: import('@silicts/canvas').CanvasRef; width?: number; height?: number; data?: never } | { ref?: never; data?: number[][]; width?: never; height?: never })): JSX.Element;
-	export function ScrollView(props: { style?: ContainerStyle; direction?: 'vertical' | 'horizontal' | 'both'; children?: unknown }): JSX.Element;
-	export function TabView(props: { style?: ContainerStyle; enabled?: boolean; selected: number; onChange?: (selected: number) => void; children?: unknown }): JSX.Element;
-	export function Tab(props: { title: string; style?: ContainerStyle; children?: unknown }): JSX.Element;
+	export function Canvas(props: { style?: ContainerStyle; capacity?: number; children?: Child } & ({ ref: import('@silicts/canvas').CanvasRef; width?: number; height?: number; data?: never } | { ref?: never; data?: number[][]; width?: never; height?: never })): JSX.Element;
+	export function ScrollView(props: { style?: ContainerStyle; direction?: 'vertical' | 'horizontal' | 'both'; children?: Child }): JSX.Element;
+	export function TabView(props: { style?: ContainerStyle; enabled?: boolean; selected: number; onChange?: (selected: number) => void; children?: Child }): JSX.Element;
+	export function Tab(props: { title: string; style?: ContainerStyle; children?: Child }): JSX.Element;
 }
 declare module '@uvm/widgets' { export * from '@silicts/widgets'; }

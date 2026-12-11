@@ -12,7 +12,7 @@ fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
 fn recognize(program: &Program, function: &Function) -> Option<PropertyKernel> {
     if !function.modern_values
         || function.is_async
-                || function.is_generator
+        || function.is_generator
         || function.captures != 0
         || function.receives_this
         || function.rest_index.is_some()
@@ -107,6 +107,8 @@ pub(crate) fn kernels(program: &Program) -> Vec<Option<PropertyKernel>> {
 
 /// The caller already charged its CALL instruction and flushed native locals.
 /// A declined guard has no effects. Only the generic path creates a callee frame.
+/// `fast` selects the unlimited-budget lowering, whose failures leave through
+/// the frame's `%exit` block so its deferred instruction charges are settled.
 pub(crate) fn emit_try(
     out: &mut String,
     pc: usize,
@@ -114,8 +116,14 @@ pub(crate) fn emit_try(
     destination: usize,
     arguments: usize,
     next: &str,
+    fast: bool,
 ) {
-    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %{next}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  ret i32 %property_{pc}\nproperty_generic_{pc}:").unwrap();
+    let failed = if fast {
+        format!("store i32 %property_{pc}, ptr %exit_status\n  br label %exit")
+    } else {
+        format!("ret i32 %property_{pc}")
+    };
+    writeln!(out, "  %property_{pc} = call i32 @uvm_aot_try_property_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})\n  switch i32 %property_{pc}, label %property_failed_{pc} [\n    i32 0, label %{next}\n    i32 4, label %property_generic_{pc}\n  ]\nproperty_failed_{pc}:\n  {failed}\nproperty_generic_{pc}:").unwrap();
 }
 
 #[cfg(test)]
@@ -280,6 +288,7 @@ mod tests {
             &program,
             "x86_64-pc-windows-msvc",
             false,
+            crate::Dispatch::Dual,
             crate::MAX_LLVM_BYTES,
         )
         .unwrap();
@@ -331,6 +340,7 @@ mod tests {
             &program,
             "x86_64-pc-windows-msvc",
             false,
+            crate::Dispatch::Dual,
             crate::MAX_LLVM_BYTES,
         )
         .unwrap();

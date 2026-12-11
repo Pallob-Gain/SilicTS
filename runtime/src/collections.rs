@@ -288,16 +288,8 @@ impl values::Registry {
             unreachable!()
         };
         let done = value.is_none();
-        self.put(
-            object,
-            values::Property::data("value".into(), value.unwrap_or(Value::Undefined)),
-            other,
-        )?;
-        self.put(
-            object,
-            values::Property::data("done".into(), Value::Bool(done)),
-            other,
-        )?;
+        self.put_data(object, "value", value.unwrap_or(Value::Undefined), other)?;
+        self.put_data(object, "done", Value::Bool(done), other)?;
         Ok(result)
     }
     fn iterator_next(&mut self, iterator: &Rc<RefCell<Iterator>>, other: usize) -> Result<Value> {

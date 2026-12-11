@@ -103,7 +103,7 @@ impl Machine<'_> {
         // caller's next effect boundary; no tagged numeric Value is created.
         let packed = borrowed.properties.is_packed();
         let slot = self.native.values.cached_property_slot(&borrowed, key,
-            self.function_id as u32, self.failure_pc as u32);
+            self.function_id as u32, self.failure_pc() as u32);
         let Some(slot) = slot else { return DECLINED; };
         let mut packed_store = None;
         let (result, scalar_bits) = if packed && scalar_output.is_some() {
@@ -172,8 +172,7 @@ impl Machine<'_> {
             .metrics
             .instructions
             .saturating_add(u64::from(kernel.instructions));
-        self.failure_function = function;
-        self.failure_pc = kernel.return_pc as usize;
+        self.set_failure(function, kernel.return_pc as usize);
         #[cfg(feature = "profiling")]
         self.native
             .profiler
@@ -194,6 +193,7 @@ impl Machine<'_> {
                 if let Some((_, out)) = scalar_output {
                     *out = scalar_bits;
                 }
+                self.reclaim_position();
                 OK
             }
             Err(error) => self.trap(error),
@@ -263,8 +263,7 @@ impl Machine<'_> {
                 .refresh_retained_storage_bound(&mut self.retained_storage);
         }
         if active + retained > MAX_STRING_STORAGE_BYTES {
-            self.failure_function = function;
-            self.failure_pc = 0;
+            self.set_failure(function, 0);
             return Some(Err("live string storage exceeds 4 MiB".into()));
         }
         let failure = |machine: &mut Self| {
@@ -275,8 +274,7 @@ impl Machine<'_> {
             machine.native.system.control.failure().map(str::to_owned)
         };
         if let Some(error) = failure(self) {
-            self.failure_function = function;
-            self.failure_pc = 0;
+            self.set_failure(function, 0);
             return Some(Err(error.into()));
         }
         let mut result = aot::RawScalar::default();
@@ -299,22 +297,28 @@ impl Machine<'_> {
             .metrics
             .instructions
             .saturating_add(u64::from(kernel.instructions));
-        self.failure_function = function;
-        self.failure_pc = kernel.return_pc as usize;
+        // Without a kernel this callback runs on a child Machine, which leaves
+        // the caller's position untouched; a completed kernel restores it too.
+        let caller = self.failure;
+        self.set_failure(function, kernel.return_pc as usize);
         if let Some(error) = failure(self) {
             return Some(Err(error.into()));
         }
         if status != OK || result.tag != kernel.result || result.reserved != 0 {
             return Some(Err("invalid native scalar kernel result".into()));
         }
-        Some(match result.tag {
+        let value = match result.tag {
             1..=10 => primitives::Primitive::new(result.tag as u8, result.bits)
                 .map(Value::Primitive)
                 .map_err(Into::into),
             11 => Ok(Value::Number(f64::from_bits(result.bits))),
             12 if result.bits <= 1 => Ok(Value::Bool(result.bits != 0)),
             _ => Err("invalid native scalar kernel result".into()),
-        })
+        };
+        if value.is_ok() {
+            self.failure = caller;
+        }
+        Some(value)
     }
     pub(super) fn resume_pc(&self) -> usize {
         self.resume
@@ -427,8 +431,7 @@ impl Machine<'_> {
             dependencies: vec![0; self.dependencies.len()],
             returned: None,
             error: None,
-            failure_function: function,
-            failure_pc: 0,
+            failure: aot::Position::at(function, 0),
             resume: 0,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
@@ -442,8 +445,8 @@ impl Machine<'_> {
         for (ours, theirs) in self.dependencies.iter_mut().zip(&child.dependencies) {
             *ours |= *theirs;
         }
-        let failed_function = child.failure_function;
-        let failed_pc = child.failure_pc;
+        let failed_function = child.failure_function();
+        let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
         drop(child);
         if inherit_bound {
@@ -454,8 +457,7 @@ impl Machine<'_> {
         }
         self.native.asynchronous.depth -= 1;
         if status == TRAP {
-            self.failure_function = failed_function;
-            self.failure_pc = failed_pc;
+            self.set_failure(failed_function, failed_pc);
             return Err(error.unwrap_or_else(|| "invalid async execution completion".into()));
         }
         if let Some(promise) = completion {
@@ -736,8 +738,8 @@ impl Machine<'_> {
                 self.native.asynchronous.tasks.push_back(async_state::Task {
                     function: self.function_id,
                     registers: std::mem::take(&mut self.registers),
-                    pc: self.failure_pc + 1,
-                    await_pc: self.failure_pc,
+                    pc: self.failure_pc() + 1,
+                    await_pc: self.failure_pc(),
                     destination: a,
                     ready_order,
                     registered_order,
@@ -931,8 +933,7 @@ pub(super) fn poll(
                     dependencies: vec![0; package.states.len().div_ceil(64)],
                     returned: None,
                     error: None,
-                    failure_function: 0,
-                    failure_pc: 0,
+                    failure: aot::Position::at(0, 0),
                     resume: 0,
                     base_depth: 0,
                     compiled,
@@ -940,9 +941,9 @@ pub(super) fn poll(
                     #[cfg(any(not(target_os="espidf"),feature="generators"))]
                     generator:None,
                 };
-                machine
-                    .run_reaction(reaction)
-                    .map_err(|error| fail(error, machine.failure_function, machine.failure_pc))?;
+                machine.run_reaction(reaction).map_err(|error| {
+                    fail(error, machine.failure_function(), machine.failure_pc())
+                })?;
                 if *machine.live_strings + machine.native.retained_storage_bytes()
                     > MAX_STRING_STORAGE_BYTES
                 {
@@ -1048,8 +1049,7 @@ pub(super) fn poll(
             dependencies: vec![0; package.states.len().div_ceil(64)],
             returned: None,
             error: None,
-            failure_function: function,
-            failure_pc: pc,
+            failure: aot::Position::at(function, pc),
             resume: pc,
             base_depth: 0,
             compiled,
@@ -1059,7 +1059,11 @@ pub(super) fn poll(
         };
         if let Some((callback, arguments)) = callback {
             if let Err(error) = machine.invoke_values(callback, arguments) {
-                return Err(fail(error, machine.failure_function, machine.failure_pc));
+                return Err(fail(
+                    error,
+                    machine.failure_function(),
+                    machine.failure_pc(),
+                ));
             }
         } else {
             let status = machine.run_current();
@@ -1069,8 +1073,8 @@ pub(super) fn poll(
                         .error
                         .take()
                         .unwrap_or_else(|| "invalid async completion".into()),
-                    machine.failure_function,
-                    machine.failure_pc,
+                    machine.failure_function(),
+                    machine.failure_pc(),
                 ));
             }
             if let Some(completion) = completion {

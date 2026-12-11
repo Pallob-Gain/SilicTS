@@ -19,7 +19,7 @@ export interface Stream {
 	write(data: string | Buffer, timeoutMs?: number): Promise<void>;
 	close(): Promise<void>;
 }
-export interface Headers { [name: string]: string }
+export interface Headers { [name: string]: string | undefined }
 export interface ClientOptions {
 	/** Request path with its query, starting with '/'; default '/'. */
 	path?: string;
@@ -158,7 +158,8 @@ export async function connect(options: ConnectOptions): Promise<ClientWebSocket>
  */
 export async function open(stream: Stream, host: string, options: ClientOptions = {}): Promise<ClientWebSocket> {
 	try {
-		const protocols = options.protocols ?? [], headers = options.headers ?? {};
+		const protocols = options.protocols ?? [];
+		const headers: Headers = options.headers ?? Object.create(null);
 		const maximum = bounded(options.maxMessageBytes ?? 65536, 1, 1048576, 'WebSocket message bound must be 1..1048576 bytes');
 		const deadline = timer.getMicroseconds() + bounded(options.timeoutMs ?? 10000, 1, 60000, 'WebSocket handshake timeout must be 1..60000 milliseconds') * 1000;
 		// Everything is validated natively before any byte is sent.
@@ -166,7 +167,11 @@ export async function open(stream: Stream, host: string, options: ClientOptions 
 		let spec = host + '\n' + (options.path ?? '/');
 		// Indexed loops: for-of costs the board an iterator and its close handling.
 		for (let index = 0; index < protocols.length; index++) spec += '\n' + protocols[index];
-		for (let index = 0; index < names.length; index++) spec += '\n' + names[index] + '\n' + headers[names[index]];
+		for (let index = 0; index < names.length; index++) {
+			const name = names[index], value = headers[name];
+			if (typeof value !== 'string') throw new Error('WebSocket header values must be strings');
+			spec += '\n' + name + '\n' + value;
+		}
 		const request = clientHandshake(Buffer.from(spec), u32(protocols.length), u32(names.length));
 		if (!request.startsWith('+')) throw new Error(request.substring(1));
 		const accept = request.substring(1, 29), offered = protocols.join(',');

@@ -107,7 +107,7 @@ test('unsupported binary-memory operations and transitive mutable bindings fail 
 	assert.throws(() => compile(`const a=[1,2];Buffer.from(a);`), /Unsupported|unsupported|Buffer.from/);
 	assert.throws(() => compile(`const a=[1,2];new Uint8Array(a);`), /Dynamic ordinary array/);
 	assert.throws(() => compile(`const a=[1,2];Uint8Array.from(a);`), /Dynamic ordinary array/);
-	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Only new Error/);
+	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Cannot find name.*BigInt64Array/);
 	compare(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`);
 	assert.throws(() => compile(`function fill(offsetOrEncoding:number|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);
 	assert.throws(() => compile(`interface Forged {readonly length:number;readonly [index:number]:number;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /opaque|binary|interface|Runtime function values/i);

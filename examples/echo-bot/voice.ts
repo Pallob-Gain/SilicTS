@@ -255,7 +255,7 @@ export async function startVoice(show: Show): Promise<void> {
 	} catch (error) {
 		pose.mood = SLEEPY;
 		show(ear.failed ? 'No memory for the ear thread' : 'Audio stopped');
-		const audio = voice.audio;
+		const audio: AudioDevice | null = voice.audio;
 		voice.audio = null;
 		if (audio !== null) await audio.close();
 	}

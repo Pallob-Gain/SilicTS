@@ -125,8 +125,34 @@ export function validateFirmwareFeatures(features, description) {
 
 // Versioned native network pruning policy; retained separately from the legacy
 // feature schema so previously built firmware manifests remain uploadable.
-export function firmwareNetworkSelection(features) {
-	return { version: 1, tcp: Boolean(features.networkApis?.includes('tcp')) };
+// Version 2 adds `httpServer`: linked HTTP server operations (`http`), WebSocket
+// upgrades of their requests (`ws`) or an HTTPS listener (`tls.httpListen`)
+// select the esp_http_server group. TLS streams alone do not. Version 1
+// manifests predate the choice; their firmware always linked the server.
+export function firmwareNetworkSelection(features, nativeImports = []) {
+	const apis = features.networkApis ?? [];
+	return {
+		version: 2,
+		tcp: apis.includes('tcp'),
+		httpServer: apis.includes('http') || apis.includes('ws')
+			|| nativeImports.some(binding => binding.name === 'silicts.tls.httpListen'),
+	};
+}
+
+// Protocol sdkconfig overlays (platforms/esp32s3), merged in this order after
+// sdkconfig.network.defaults. HTTP server limits configure esp_http_server and
+// the HTTPS overlay esp_https_server; neither component exists in the minimal
+// IDF build unless the HTTP server group is selected.
+export function firmwareNetworkSdkconfigOverlays(features, nativeImports = []) {
+	if (!features.network) return [];
+	const apis = features.networkApis, { httpServer } = firmwareNetworkSelection(features, nativeImports);
+	return [
+		...(httpServer ? ['sdkconfig.http-server.defaults'] : []),
+		...(apis.includes('tls') ? ['sdkconfig.tls.defaults'] : []),
+		...(apis.includes('tls') && httpServer ? ['sdkconfig.https-server.defaults'] : []),
+		...(apis.includes('udp') ? ['sdkconfig.udp.defaults'] : []),
+		...(apis.includes('ws') ? ['sdkconfig.websocket.defaults'] : []),
+	];
 }
 
 // All platform sources/dependencies added to the generated IDF component live
@@ -202,11 +228,19 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');
 	}
+	const network = features.network ? firmwareNetworkSelection(features, nativeImports) : { tcp: false, httpServer: false };
 	if (features.network) {
-		sources.push('uvm_network.c', 'uvm_network_http.c', 'uvm_network_request.c');
-		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'esp_http_server', 'http_parser', 'lwip');
+		sources.push('uvm_network.c');
+		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'lwip');
 	}
-	if (features.network && firmwareNetworkSelection(features).tcp) defines.push('UVM_WITH_TCP');
+	if (network.tcp) defines.push('UVM_WITH_TCP');
+	// Request header blocks, async request ownership and the IDF HTTP server
+	// exist only for linked server operations; clients use TCP/TLS streams.
+	if (network.httpServer) {
+		sources.push('uvm_network_http.c', 'uvm_network_request.c');
+		requires.push('esp_http_server', 'http_parser');
+		defines.push('UVM_WITH_HTTP_SERVER');
+	}
 	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
 	if (features.filesystem) {
 		sources.push('uvm_filesystem.c');
@@ -217,7 +251,8 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		}
 	}
 	if (features.networkApis?.includes('tls')) {
-		requires.push('esp-tls', 'esp_https_server', 'mbedtls');
+		// An HTTPS listener is the HTTP server group over TLS sessions.
+		requires.push('esp-tls', ...(network.httpServer ? ['esp_https_server'] : []), 'mbedtls');
 		defines.push('UVM_WITH_TLS');
 	}
 	if (features.networkApis?.includes('ws')) {

@@ -17,7 +17,7 @@ export interface PlaylistProps extends Selection {
 	slots: State<string>[];
 }
 
-function TrackRow(props: Selection & { key:usize, index: usize; label: State<string> }) {
+function TrackRow(props: Selection & { key:number, index: number; label: State<string> }) {
 	return (
 		<View visible={props.label.value !== ''} style={{ width: listWidth, height: 33 }}>
 			<Button onClick={() => { props.trackRequest.value = i32(props.index); props.playing.value = true; controlWake.notify(); }}
@@ -36,7 +36,7 @@ export function Playlist(props: PlaylistProps) {
 			</View>
 			<View style={{ width: listWidth, height: 26, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
 				<Text style={{ width: 54, fontSize: 12, color: muted }}>Volume</Text>
-				<Slider value={props.volume.value} onChange={value => { props.volume.value = value; controlWake.notify(); }}
+				<Slider value={Number(props.volume.value)} onChange={value => { props.volume.value = u8(value); controlWake.notify(); }}
 					style={{ width: listWidth - 104, height: 16, color: accent, backgroundColor: trackColor }} />
 				<Text style={{ width: 38, fontSize: 12, color: muted, textAlign: 'right' }}>{props.volume.value + '%'}</Text>
 			</View>

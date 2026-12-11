@@ -9,8 +9,10 @@ features by itself. No additional command-line switches are needed.
 | No application display and no networking bindings | Runtime, console, system services and selected peripherals; no LVGL or SilicTS networking adapter |
 | A display created for the application | LVGL renderer, selected font assets and controls, the selected panel driver and ESP-IDF LCD support |
 | Physical touch attached to the display | Selected touch adapter and its Rust setup/polling/cleanup; display-only builds omit them |
-| Linked Wi-Fi, network-info, TCP, UDP or HTTP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP/HTTP dependencies |
-| TLS streams or HTTPS | ESP-TLS, HTTPS server and mbedTLS, with certificate validity checks enabled |
+| Linked Wi-Fi, network-info, TCP or UDP operations | Native async network adapter and its ESP-IDF Wi-Fi/lwIP dependencies; no HTTP server |
+| Linked HTTP server operations (`@silicts/http` listeners and requests) or WebSocket upgrades | ESP-IDF HTTP server, its request parser and the SilicTS request adapter |
+| TLS streams | ESP-TLS and mbedTLS, with certificate validity checks enabled |
+| An HTTPS listener (`@silicts/https`) | The HTTP server group above plus the ESP-IDF HTTPS server and TLS |
 | WebSocket upgrade/transport | WebSocket transport and SHA-1/base64 handshake helpers; HTTPS dependencies only when secure transport is also used |
 | Linked `@silicts/fs` operations | Filesystem worker and FATFS; flash/SDMMC/SD SPI backends selected from board drive metadata, independently of GUI and networking |
 | Linked `@silicts/audio` operations | Audio worker, the selected I2S codec adapter and its pinned native dependencies; no GUI, filesystem or networking implied |
@@ -100,6 +102,7 @@ The build prints whether GUI, networking, filesystem and audio are enabled. The 
     "threading": false
   },
   "guiWidgets": null,
+  "networkSelection": { "version": 2, "tcp": false, "httpServer": true },
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]
 }
 ```
@@ -107,13 +110,18 @@ The build prints whether GUI, networking, filesystem and audio are enabled. The 
 `platformComponents` above is abbreviated. The real array lists direct ESP-IDF
 component requirements; it is not a list of every transitive linked component.
 `networkApis` records the API families actually requested, while `network` selects
-the shared networking group. The generated `project/main/CMakeLists.txt`, resolved
+the shared networking group. `networkSelection` records the native transports
+pruned within that group: `tcp` for the direct TCP adapter and, from version 2,
+`httpServer` for the ESP-IDF HTTP server. HTTP and WebSocket clients are TypeScript
+over TCP or TLS streams, so they never select the server. The generated `project/main/CMakeLists.txt`, resolved
 `build/project_description.json`, and `build/uvm_firmware.map` provide further build
 and linker evidence. `nativeLibraries` records selected third-party libraries.
 
 `node tools/verify-firmware.mjs OUTPUT_DIRECTORY` compares this feature report with
 the verified package and checks the corresponding linked renderer/network bridge
-symbols. New manifests also record `guiWidgets` with the selected widget kinds
+symbols. A version-2 `networkSelection` without `httpServer` must link no
+`httpd_*` symbol (unless a project native library may link the server itself), and
+one with it must link `httpd_start`; version-1 manifests always linked the server. New manifests also record `guiWidgets` with the selected widget kinds
 and LVGL components. Verification rejects missing selected or unexpectedly linked
 panel, touch and advanced-control constructors, allowing independent native-library
 requirements. Older manifest schemas remain supported without retroactively
@@ -128,9 +136,15 @@ pull in LVGL. TLS and WebSocket additions are selected from their linked native
 operations; plain HTTP does not imply TLS. `@silicts/https` is a separate entry point
 so importing the ordinary HTTP server cannot retain a dormant TLS branch.
 UDP adapter code is also guarded by its linked imports, although it adds no IDF
-dependency beyond the base network group. Wi-Fi, TCP and HTTP currently share one
-adapter and dependency set; choosing only TCP does not yet remove its HTTP and
-Wi-Fi implementation. The `networkApis` list does not claim otherwise.
+dependency beyond the base network group. The ESP-IDF HTTP server
+(`esp_http_server`, `http_parser`, the SilicTS request adapter, per-resource request
+state and the server's sdkconfig limits) is selected only by linked HTTP server
+operations, WebSocket upgrades of their requests, or an HTTPS listener
+(`silicts.tls.httpListen`); `esp_https_server` additionally needs that HTTPS
+listener. A Wi-Fi, TCP, UDP or TLS client therefore links no server. An operation of
+a group the builder did not select fails as an unknown network operation; a
+verified package never links one. Wi-Fi and the network-info operations are always
+part of the network group.
 
 Filesystem support is selected separately. Without linked filesystem operations,
 the firmware omits the SilicTS storage worker and its FATFS requirement. When

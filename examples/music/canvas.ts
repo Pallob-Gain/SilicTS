@@ -111,7 +111,7 @@ function submit(): void {
 		const floats: i32 = i32(counts[bucket]) * 4;
 		if (floats > 0) {
 			context.strokeStyle = bucketColor(bucket);
-			context.strokeLines(new Float32Array(data.work.buffer, cursor * 4, floats));
+			context.strokeLines(new Float32Array(data.work.buffer, Number(cursor * 4), Number(floats)));
 			cursor += floats;
 		}
 	}

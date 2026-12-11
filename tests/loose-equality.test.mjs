@@ -48,7 +48,7 @@ test(nativeEqualityCase.name, () => {
 	assert.deepEqual(logs(run(runtime, [compile(nativeEqualityCase.source).input])), nativeEqualityCase.logs);
 });
 test('loose equality has a version gate and strict-only programs retain their earlier package version', () => {
-	const app = compile('let value:any=1;console.log(value=="1",value!="2");');
+	const app = compile('function compare(value:number|string){console.log(value=="1",value!="2");}compare(1);');
 	assert.equal(app.binary.readUInt16LE(4), 32);
 	const downgraded = Buffer.from(app.binary);
 	downgraded.write('UVMV', 0); downgraded.writeUInt16LE(31, 4); downgraded.writeUInt16LE(31, 6);
@@ -63,18 +63,18 @@ test('loose equality has a version gate and strict-only programs retain their ea
 });
 test('proven scalar UI equality is pure while asserted mutable values cannot invoke coercion in bindings', () => {
 	const prefix = `import {createDisplay} from '@silicts/display';import {render,View,Text,state} from '@silicts/ui';`;
-	const app = compile(prefix + `function App(){const count=state(0);return <View style={{width:(1 as any)=='1'?120:80}}><Text>{count.value==0?'zero':'nonzero'}</Text><Text>{count.value!=null?'present':'absent'}</Text></View>;}render(App,{display:createDisplay()});`);
+	const app = compile(prefix + `function App(){const count=state(0);return <View style={{width:1==1?120:80}}><Text>{count.value==0?'zero':'nonzero'}</Text><Text>{count.value!=null?'present':'absent'}</Text></View>;}render(App,{display:createDisplay()});`);
 	assert.equal(app.binary.readUInt16LE(4), 37);
 	const result = run(runtime, [app.input]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.ok(result.replies.every(reply => !reply.faulted), JSON.stringify(result.replies));
 	assert.match(JSON.stringify(result.replies), /zero/);
-	assert.throws(() => compile(prefix + `let value:any={valueOf(){return 0;}};function App(){return <Text>{(value as number)==0?'zero':'nonzero'}</Text>;}render(App,{display:createDisplay()});`), /[Rr]eactive|[Pp]ure|mutable|[Ee]ffect/);
+	assert.throws(() => compile(prefix + `let value:any={valueOf(){return 0;}};function App(){return <Text>{(value as number)==0?'zero':'nonzero'}</Text>;}render(App,{display:createDisplay()});`), /[Rr]eactive|[Pp]ure|mutable|[Ee]ffect|any|assertion/);
 });
 
-const asyncSource = `let calls=0;const value:any={valueOf(){calls++;return 3;}};
-	async function check(){await Promise.resolve();console.log('async',value==3,calls);const bad:any={valueOf(){throw 'coercion';}};return bad==0;}
-	check().then(()=>console.log('unexpected'),error=>console.log('rejected',error)).finally(()=>console.log('equality done'));`;
+const asyncSource = `function equal(a:number|{valueOf():number},b:number|{valueOf():number}){return a==b;}let calls=0;const value={valueOf(){calls++;return 3;}};
+	async function check(){await Promise.resolve();console.log('async',equal(value,3),calls);const bad={valueOf():number{throw new Error('coercion');}};return equal(bad,0);}
+	check().then(()=>console.log('unexpected'),error=>console.log('rejected',error.message)).finally(()=>console.log('equality done'));`;
 const asyncLogs = ['async true 1', 'rejected coercion', 'equality done'];
 async function observe(executable, args) {
 	const child = spawn(executable, args, { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -107,6 +107,43 @@ test('loose equality invokes hooks after await and rejects the enclosing async f
 	assert.deepEqual(await observe(runtime, [compile(asyncSource).input]), asyncLogs);
 });
 
+
+// Keep type-only fixture declarations at module scope: runtime functions cannot
+// contain these declarations in SilicTS. Prefix only type names so each case's
+// runtime locals, closures and effect order stay isolated in its own function.
+function combinedFixtureSource(fixtures) {
+	const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
+	return fixtures.map((fixture, id) => {
+		const unit = ts.createSourceFile('equality-fixture.ts', fixture.source, ts.ScriptTarget.Latest, true);
+		const isType = node => ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node);
+		const names = new Map(unit.statements.filter(isType).map(node => [node.name.text, 'EqualityCase' + id + '_' + node.name.text]));
+		const result = ts.transform(unit, [context => source => {
+			const visit = node => {
+				if (ts.isIdentifier(node) && names.has(node.text)) {
+					const parent = node.parent;
+					if (isType(parent) && parent.name === node ||
+						ts.isTypeReferenceNode(parent) && parent.typeName === node ||
+						ts.isExpressionWithTypeArguments(parent) && parent.expression === node)
+						return ts.factory.createIdentifier(names.get(node.text));
+				}
+				return ts.visitEachChild(node, visit, context);
+			};
+			return ts.visitNode(source, visit);
+		}]);
+		try {
+			const transformed = result.transformed[0], types = [], body = [];
+			for (const statement of transformed.statements) {
+				const text = printer.printNode(ts.EmitHint.Unspecified, statement, transformed);
+				(isType(statement) ? types : body).push(text);
+			}
+			return types.join('\n') + '\nfunction equalityCase' + id + '(){\n' + body.join('\n') + '\n}\nequalityCase' + id + '();';
+		} finally { result.dispose(); }
+	}).join('\n');
+}
+test('combined loose equality native fixtures compile before LLVM', () => {
+	compile(combinedFixtureSource([...looseEqualityCases, nativeEqualityCase]));
+});
+
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 test('LLVM O0/O2 loose equality matches JavaScript and interpreter effects, budgets and async rejection', {
@@ -120,14 +157,14 @@ test('LLVM O0/O2 loose equality matches JavaScript and interpreter effects, budg
 		build = false;
 		return { ...app, ...result };
 	}
-	const combined = [...looseEqualityCases, nativeEqualityCase].map((fixture, id) => `function equalityCase${id}(){${fixture.source}}equalityCase${id}();`).join('\n');
+	const combined = combinedFixtureSource([...looseEqualityCases, nativeEqualityCase]);
 	const expected = [...looseEqualityCases.flatMap(fixture => oracle(fixture.source)), ...nativeEqualityCase.logs];
 	for (const opt of ['0', '2']) await t.test(`LLVM O${opt}`, async () => {
 		const app = await native(combined, opt);
 		const interpreted = run(app.runtime, [app.input]), compiled = run(app.output);
 		assert.deepEqual(logs(compiled), expected);
 		assert.deepEqual(compiled, interpreted);
-		const budget = await native(`let calls=0;const value:any={valueOf(){calls++;return 2;}};console.log(value==2,calls);`, opt);
+		const budget = await native(`function equal(a:number|{valueOf():number},b:number|{valueOf():number}){return a==b;}let calls=0;const value={valueOf(){calls++;return 2;}};console.log(equal(value,2),calls);`, opt);
 		const complete = run(budget.runtime, [budget.input]);
 		assert.deepEqual(logs(complete), ['true 1']);
 		const count = complete.replies[0].metrics.instructions;
@@ -137,4 +174,15 @@ test('LLVM O0/O2 loose equality matches JavaScript and interpreter effects, budg
 		const suspended = await native(asyncSource, opt);
 		assert.deepEqual(await observe(suspended.output, []), asyncLogs);
 	});
+});
+
+test('loose equality rejects top types, sparse arrays, arbitrary throws and prototype rewiring before lowering', () => {
+ for (const source of [
+  'const value:any=1;console.log(value==2);',
+  'const value:unknown=1;console.log(value==2);',
+  "throw 'not an Error';",
+  'const values=[1,,3];console.log(values);',
+  'const value={};Object.setPrototypeOf(value,null);console.log(value);',
+  'const value=Object.create({valueOf(){return 4;}});console.log(value);',
+ ]) assert.throws(()=>compile(source),/any|unknown|Error|[Ss]parse|[Hh]ole|prototype|setPrototypeOf|Object.create|parameter of type 'null'/);
 });

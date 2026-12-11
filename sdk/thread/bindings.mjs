@@ -4,10 +4,6 @@ const source = name => fileURLToPath(new URL(name, import.meta.url));
 const native = source('./native.d.ts');
 const handles = [{ source: source('./types.ts'), type: 'NativeThreadHandle', kind: 'threadHandle' }];
 export const SDK_MODULES = Object.freeze({ '@uvm/thread': source('./index.ts') });
-// These declarations have no observable static initialization. Their methods
-// must not pull thread support into a program that only imports an unused type.
-export const PURE_CLASSES = Object.freeze(['ThreadResult', 'Thread', 'Shared', 'Mutex', 'Notify', 'Signal', 'SignalQueue']
-	.map(name => ({ source: source('./index.ts'), export: name, pruneStaticMembers: name === 'Thread' })));
 export const CALLBACK_CONTRACTS = Object.freeze([{
 	source: source('./index.ts'), type: 'Thread', member: 'spawn', parameter: 0,
 	transferableTypes: ['Thread', 'ThreadResult', 'Shared', 'Mutex', 'Notify', 'Signal', 'SignalQueue'],

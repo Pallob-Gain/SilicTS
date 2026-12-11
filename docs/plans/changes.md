@@ -1,0 +1,1085 @@
+<!-- SilicTS planning document. Project license not selected. -->
+
+# Change log: native-performance work
+
+This file records every change made in the native-performance work so far and every change still in progress. With it, a successor can review, finish, merge or revert each piece. Read [README.md](README.md) first for the direction, the settled decisions and the rules. The plan for future stages is in [roadmap.md](roadmap.md).
+
+**Conventions**
+- Times are local time (UTC-6) on 2026-12-11 unless marked UTC.
+- Sizes are in bytes (B). "App image" is the ESP-IDF application image (`applicationBytes` in `firmware.json`). The voice-assistant partition is 4,194,304 B.
+- Benchmark figures are medians in microseconds per operation (µs/op), with the empty-loop cost subtracted, unless stated otherwise.
+- **Unverified** means that a number or claim comes from an agent's transcript or partial log, and that no finished report or independent check confirms it.
+- Each stage's verbatim report is in [status/reports/](status/reports/), and its task prompt is in the workflow scripts in [status/workflows/](status/workflows/). Those copies are refreshed by a local helper; see the README section "Continuing after the previous agent stopped".
+- Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
+- **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
+
+## 1. Summary
+
+The state below is as of about 12:10, with the test results updated at 12:50 and 12:58 (section 11 has the entries). Nothing is committed. The base commit is `448b9fda5` on branch `dev`.
+
+| Workstream | Location | Base | Status | Patch | Tests | Board |
+|---|---|---|---|---|---|---|
+| Phase 1: stripped fixed image, no boot checksum passes | main checkout `E:/Software projects/Other projects/SilicTS` | HEAD `448b9fda5` | done; reviewed; 11 findings fixed | `E:/Software projects/Other projects/SilicTS/out/overnight/phase-1.patch` (27 files) | cargo 773/0/3; AOT 20/20; related node 85/85; typecheck passes. The lead reran cargo (all passed) and AOT (20/20). Full `npm test` not run. | all PASS (six builds checked on the board; see 3.8) |
+| Benchmark example (`examples/benchmark`) | main checkout | — | done; part of the phase-1 board check | not in phase-1.patch; see section 4 | none | measured on the board (baseline in 3.9) |
+| Phase 2: batched ticks, fast-only fixed dispatch, guard rules, HTTP server gate | main checkout, on top of phase 1 | base tree `58a09847fc286616fefad011c1ed2b5c1c142370` | implemented; reviewed; fix round in progress (agent `ae93d997e939afdf9`) | not saved yet; target `out/overnight/phase-2.patch` | fix round: cargo 792/0/3; AOT 21/21; node batch 1 67/67; node batch 2 64 tests, 52 pass, 6 fail, 6 cancelled (timeouts under load from three trees; see 5.5); batch 3 rerun one file at a time still running at 12:50 (**unverified**: no fix report yet) | deferred (COM46 absent); seven builds pass verify-firmware |
+| Phase 3a, task 1: board configuration experiments | worktree `E:/Software projects/Other projects/SilicTS-p3` | base tree `58a09847…` | done; recommends "f4" | only the env-gated builder hooks in `tools/firmware.mjs` | related builder tests 34/34 | measured on the board (19 variants) |
+| Phase 3a, task 2: runtime hot paths | same worktree | base tree `58a09847…` | edits in place; not reviewed; **no written report** | not saved yet; target `out/overnight/phase-3a.patch` | cargo 785/0/3 (three runs, from logs). AOT and node runs never finished. | deferred |
+| Phase 3a, task 3: class and for-of compiler fixes | same worktree | base tree `58a09847…` | in progress (agent `a54b91ad9d9a027b0`) | as above | class-libraries 27/27; final interpreter node batch (20 files) 199/199 at 12:41; `test:aot` still running at 12:58, 12 subtests passed so far (**unverified**: no report yet; see 6.3) | deferred |
+| Stage P: whole-program type flow and pruning | worktree `E:/Software projects/Other projects/SilicTS-s1` | base tree `58a09847…` | in progress (agent `a8c78196b14813f37`) | not saved yet; target `out/overnight/phase-s1a.patch` | related "batch A" rerun: 438 tests, 438 pass, 0 fail (55 files, language-compatibility excluded); `test:aot` ended about 12:57 with 20 tests, 16 pass, 2 fail, 2 cancelled, exit 1: the 1,200,000 ms timeout again, no assertion failure (**unverified**: no report yet; see 7.4) | none needed |
+| Stage S1a: sound typing rules | same worktree | — | not started | — | — | — |
+
+The base tree `58a09847fc286616fefad011c1ed2b5c1c142370` (recorded in `out/overnight/p3-base-tree.txt` and `out/overnight/s1-base-tree.txt`) is HEAD `448b9fda5` plus `out/overnight/phase-1.patch` plus `examples/benchmark/main.ts`. It does **not** include the benchmark npm scripts in `package.json` (see section 4).
+
+## 2. Where things are
+
+### Trees
+- **Main checkout** `E:/Software projects/Other projects/SilicTS` (branch `dev`): phase 1, the benchmark example, phase 2, and `docs/plans/`. All uncommitted.
+- **Worktree** `E:/Software projects/Other projects/SilicTS-p3` (detached at `448b9fda5`): phase 3a.
+  - `.cache` is a junction to the main checkout's `.cache`.
+  - `node_modules`, `target` and the music and voice-assistant `config.ts` files are copies.
+- **Worktree** `E:/Software projects/Other projects/SilicTS-s1` (detached at `448b9fda5`): stages P and S1a.
+  - `.cache` is a real folder, but most of its subfolders are junctions to the main checkout's `.cache`.
+  - `node_modules`, `target` and three example `config.ts` files are copies.
+- **Before you delete either worktree:** remove its junctions with `cmd /c rmdir <link>`, which removes only the link. Never delete recursively through a junction; that would delete the main checkout's toolchain cache.
+
+### Getting a reviewable diff without touching the real index
+Run these from Git Bash:
+
+```sh
+export GIT_OPTIONAL_LOCKS=0 GIT_INDEX_FILE=/c/path/to/a/temporary-index
+git -C "<tree>" read-tree HEAD
+git -C "<tree>" add -A -- . ':!out' ':!docs/plans'
+git -C "<tree>" diff --cached --binary 58a09847fc286616fefad011c1ed2b5c1c142370 -- . ':!docs/plans' > <name>.patch
+```
+
+`read-tree HEAD` starts the temporary index from the commit, so tracked files that match `.gitignore` are not reported as deleted. Delete the temporary index file afterwards.
+
+For the main checkout, `diff --cached HEAD` gives phase 1 and phase 2 together. Against the base tree you get phase 2 plus the benchmark npm scripts. The helper `out/overnight/snapshot-state.mjs` writes the same diffs about every 10 minutes to `out/overnight/live/{main,main-phase2-only,p3,s1}.patch`.
+
+**The live patches are not phase patches.** The helper excludes only `docs/plans/status/`, so `main.patch` and `main-phase2-only.patch` also contain the rest of `docs/plans/`. Strip `docs/plans/` from a live patch before applying it to another tree. The helper also reads the Claude session folder under `C:/Users/pallo/.claude/projects/`, which a non-Claude successor will not update; its tree patches still work, but its workflow-stage sections in `status/live-status.md` then stop changing.
+
+**Overlaps between the trees** (files changed by more than one workstream), computed from the 12:40 live patches `out/overnight/live/{main-phase2-only,p3,s1}.patch`, with `docs/plans/` left out:
+
+| File | Changed by |
+|---|---|
+| `tools/firmware.mjs` | phase 2 (main) and phase 3a (scratch env hooks) |
+| `AGENTS.md` | phase 1 and phase 2 (main) and P (s1) |
+| `docs/firmware-size-audit.md` | phase 1 and phase 2 (main) and P (s1) |
+| `compiler/async.mjs` | phase 3a (super in arrows; class environment capture) and P (skips pruned nodes) |
+| `compiler/index.mjs` | phase 3a (+13/−1) and P (+11/−5) |
+| `docs/classes-guide.md` | phase 3a (+3/−1) and P (+12) |
+
+`compiler/classes.mjs` is changed only by phase 3a so far, but P's task also names it (roadmap 6.1). The trees keep changing: regenerate this table before merging, for example with `git apply --numstat` on each live patch and a comparison of the file lists.
+
+The runtime files that phase 3a changes (`values.rs`, `collections.rs`, `gc.rs`, `gc_tests.rs`, `object_shapes.rs`) have no content change in the main checkout. Some of them show as modified in `git status` only because the stat cache is stale; see 5.8.
+
+### Builds (all in `E:/Software projects/Other projects/SilicTS/out/`, never committed)
+
+| Build | Directory | App image | Notes |
+|---|---|---:|---|
+| voice assistant before phase 1 | `out/voice-assistant-device` | 4,155,168 | packageValidation v2, networkSelection v1 |
+| voice assistant, phase 1 | `out/voice-assistant-stripped` | 3,958,304 | the phase-1 reference |
+| voice assistant, phase 2 task B | `out/voice-assistant-p2b` | 3,769,392 | |
+| voice assistant, phase 2 task C | `out/voice-assistant-p2c` | 3,730,032 | |
+| voice assistant, phase 2 fix round | `out/voice-assistant-p2` | 3,658,528 | overwrote task A's 3,827,088 B build at 11:14 |
+| phase-1 examples | `out/p1/{benchmark,widgets-test,smart-hub-test,music,wifi-server,timers,music-test}` | see 3.7 | flashed and checked on the board |
+| phase-2 task A benchmark | `out/p2a/benchmark` | 930,880 | |
+| phase-2 task C wifi-server | `out/p2c/wifi-server` | 2,912,928 | |
+| phase-2 fix-round examples | `out/p2/{benchmark,widgets-test,smart-hub-test,music,wifi-server,timers}` | see 5.7 | not flashed |
+| phase-3a builds | `E:/Software projects/Other projects/SilicTS-p3/out/fw/*` | see 6.1 and 6.2 | 19 config variants, music variants, probes, `t2-after`, `t2-i32` |
+
+**Keep the reference builds.** `npm.cmd run build:voice-assistant` writes `out/voice-assistant.uvm` and `out/voice-assistant-device`, so running it in the main checkout overwrites the pre-phase-1 reference build. Build into a new folder with the explicit `silicts build`/`silicts firmware` commands instead. Never run `npm.cmd run sim:voice-assistant` or `silicts run` on a voice-assistant package: it starts billed OpenAI calls.
+
+## 3. Phase 1: stripped fixed firmware image (done)
+
+**Workflow:** `strip-fixed-firmware-image` ([script](status/workflows/strip-fixed-firmware-image-wf_68655289-f26.js); reports in [status/reports/strip-fixed-firmware-image/](status/reports/strip-fixed-firmware-image/)).
+
+**Patch:** `E:/Software projects/Other projects/SilicTS/out/overnight/phase-1.patch`, 189,501 B, 27 files. It is still uncommitted in the main checkout, underneath phase 2.
+
+### 3.1 Purpose
+The goal was to stop fixed AOT firmware from carrying and re-checking the whole `.uvm` package on the device.
+- The builder derives a **stripped fixed image** (`application.fixed`, magic `SFXI`) from the verified package. The image drops instruction bytes and exception records.
+- The firmware links only that image.
+- Every checksum pass at boot (whole image, body, embedded payloads) moves to the builder. The ESP-IDF bootloader's SHA-256 check of the application image protects the linked bytes.
+
+### 3.2 Files changed
+
+| File | +/− lines | Change |
+|---|---|---|
+| [AGENTS.md](../../AGENTS.md) | 3/3 | Fixed-AOT, UVM26 and UVM27 paragraphs: the stripped image, `precomputed-sparse-v2`, checksum passes moved to the builder, bootloader SHA-256, the embedded-font CRC exception. |
+| [aot/src/lib.rs](../../aot/src/lib.rs) | 79/25 | `emit_fixed_registration_with_registries` takes the derived image. `emit_fixed_image` writes `include_bytes!` plus compile-time asserts of the image length and its 16-byte header, the ABI and `FIXED_EXECUTION_VERSION`. The builder checks that each scalar kernel ends at RETURN. SAFETY text added. |
+| [aot/src/main.rs](../../aot/src/main.rs) | 137/44 | New `--emit-fixed-image FILE`. The image is published only after all checks. `check_fixed_image` parses the derived image once with the fixed loader and compares embedded images and fonts. `whole_package_crc32` removed. |
+| [aot/tests/fixed_firmware.rs](../../aot/tests/fixed_firmware.rs) | 218/29 | Tests for the emitted image, `include_bytes!`, the version asserts and GUI embedded-font offsets. |
+| [docs/board-and-driver-guide.md](../../docs/board-and-driver-guide.md) | 2/2 | Describes the stripped image and the bootloader hash. |
+| [docs/board-driver-validation.md](../../docs/board-driver-validation.md) | 1/1 | Same. |
+| [docs/firmware-guide.md](../../docs/firmware-guide.md) | 27/15 | Fixed AOT section rewritten: stripped image, compile-time assertion, `BOOTLOADER_SKIP_VALIDATE_*` rejected, verify-firmware re-derives the image. |
+| [docs/firmware-size-audit.md](../../docs/firmware-size-audit.md) | 47/1 | New section "stripped fixed AOT image (2026-12-11)" with the size table. |
+| [docs/font-assets-guide.md](../../docs/font-assets-guide.md) | 1/1 | Embedded-font CRC wording. |
+| [docs/spec/aot-abi-v5.md](../../docs/spec/aot-abi-v5.md) | 82/34 | New section "Fixed execution descriptor version 2" with the image layout. |
+| [docs/spec/package-v26.md](../../docs/spec/package-v26.md) | 6/4 | Fixed validation boundary rewritten; the older hardware-only loader is labelled legacy. |
+| [docs/spec/package-v27.md](../../docs/spec/package-v27.md) | 1/1 | `load_fixed_font` CRC rule. |
+| [platforms/esp32s3/src/lib.rs](../../platforms/esp32s3/src/lib.rs) | 3/2 | Comment only. |
+| [platforms/lvgl/README.md](../../platforms/lvgl/README.md) | 1/1 | Font CRC wording. |
+| [runtime/src/aot.rs](../../runtime/src/aot.rs) | 28/19 | `FIXED_EXECUTION_VERSION` = 2 and `FIXED_IMAGE_MAGIC` = `SFXI`. `FixedExecution` drops its version fields. The RETURN check is skipped for fixed images. `aot_ir` uses `function.code`. |
+| [runtime/src/assets.rs](../../runtime/src/assets.rs) | 34/6 | `Assets::read<const CHECKED: bool>`; `Location::Embedded { checksum: Option<u32> }`; new `fixed_image` field. |
+| [runtime/src/board_policy.rs](../../runtime/src/board_policy.rs) | 1/0 | A test adds `fixed_image: false`. |
+| [runtime/src/fonts.rs](../../runtime/src/fonts.rs) | 66/15 | `Fonts::read<const CHECKED>`. Embedded faces of a fixed image skip the CRC; external faces keep it. New test `fixed_image_fonts_borrow_linked_faces_without_crc_and_check_external_faces`. |
+| [runtime/src/lib.rs](../../runtime/src/lib.rs) | 187/162 | `Function::instruction` and `fixed_code` removed. `Reader.fixed_image`; `skip()` replaces `fixed_bytes`. `PACKAGE_MAGICS` table (37 entries) with `LATEST_PACKAGE_VERSION = PACKAGE_MAGICS.len()`. `fixed_image()` derivation, `Package::from_bytes_with_fixed_image`, `load_fixed_font` docs. |
+| [runtime/src/resources.rs](../../runtime/src/resources.rs) | 8/3 | `read_table<const CHECKED>`. |
+| [runtime/src/tests.rs](../../runtime/src/tests.rs) | 0/1 | Removes `fixed_code`. |
+| [runtime/src/tests_fixed_aot.rs](../../runtime/src/tests_fixed_aot.rs) | 295/62 | Parity, image layout, loader rejection, bounded parsing, shifted offsets. |
+| [tests/fixed-firmware.test.mjs](../../tests/fixed-firmware.test.mjs) | 130/16 | `validateFixedImageLink` cases. |
+| [tests/font-firmware.test.mjs](../../tests/font-firmware.test.mjs) | 29/4 | Exact shift assertion: 8 × instructions + 2 + 16 × handlers. |
+| [tools/firmware-package-policy.mjs](../../tools/firmware-package-policy.mjs) | 100/16 | Adds `FIXED_IMAGE_MAGIC`, `FIXED_EXECUTION_VERSION`, `SKIPPED_IMAGE_VALIDATION`, `isFixedImageOf`, `validateFixedImageLink`, `validateFirmwareImageIntegrityConfig` and `validateFirmwareImageHash`. `firmwarePackageValidation(mode, bytes, image)` now writes version 3; `legacyPackageValidation` keeps the old one. `pixel_checksum` is rejected for image-integrity plans. |
+| [tools/firmware.mjs](../../tools/firmware.mjs) | 10/3 | Passes `--emit-fixed-image`, validates the image-integrity configuration and hash, writes manifest `packageValidation`. |
+| [tools/verify-firmware.mjs](../../tools/verify-firmware.mjs) | 21/6 | Reads `application.fixed` and re-derives it with `--emit-fixed-image` in a temporary folder. Runs `validateFixedImageLink` and reports `fixedImageBytes` and `imageIntegrity`. |
+
+### 3.3 Package, ABI and format changes
+- **New linked artifact:** `application.fixed`, described in [AOT ABI v5, "Fixed execution descriptor version 2"](../../docs/spec/aot-abi-v5.md).
+  - 16-byte header:
+    - bytes 0..4: magic `SFXI`;
+    - bytes 4..6: source package version (1..37);
+    - bytes 6..8: `FIXED_EXECUTION_VERSION` = 2;
+    - bytes 8..12: body length;
+    - bytes 12..16: CRC32 of the source package (used by tools only).
+  - Body: no instruction bytes, no exception records.
+  - No package loader accepts the image; only the unsafe fixed entry point reads it.
+- **Device checks:** the device checks the image's length and header only at compile time, through asserts in the generated registration. At run time there are no checksum passes over the image, body or embedded payloads. External assets, fonts and resources keep their length and CRC checks.
+- **Manifest:** `packageValidation` is now version 3, with `executionMetadata: "precomputed-sparse-v2"` and `imageIntegrity: "bootloader-sha256"`. The builder and verify-firmware reject `BOOTLOADER_SKIP_VALIDATE_*`.
+- **Unchanged:** `.uvm` package versions. Desktop and simulator loaders keep every check.
+
+### 3.4 Docs and AGENTS.md
+These are listed in the table above: AGENTS.md (three paragraphs), the firmware guide, the size audit, the font guide, aot-abi-v5, package-v26, package-v27, the LVGL README, and the board-and-driver guide and validation doc.
+
+### 3.5 Tests added
+- `runtime/src/tests_fixed_aot.rs`: image parity, layout, loader rejection, bounded parsing, shifted offsets.
+- `runtime/src/fonts.rs`: one font test.
+- `aot/tests/fixed_firmware.rs`: image emission and asserts.
+- `tests/fixed-firmware.test.mjs`: `validateFixedImageLink`.
+- `tests/font-firmware.test.mjs`: the exact shift.
+- A test cross-checks `PACKAGE_MAGICS` against `compiler/bytecode.mjs`.
+
+### 3.6 Test results
+
+| Run | Result | Source |
+|---|---|---|
+| `cargo test --workspace` | 773 passed, 0 failed, 3 ignored | fix report, [04-fix-review-findings.md](status/reports/strip-fixed-firmware-image/04-fix-review-findings.md) |
+| `UVM_REQUIRE_LLVM=1 npm.cmd run test:aot` | 20/20 | same |
+| Related node tests (fixed-firmware, font-firmware, font-policy, language-v34, filesystem-firmware, firmware-console, firmware-options, firmware-validation, source-debug, upload-firmware, register-allocation, assets) | 85/85 | same |
+| `npm.cmd run typecheck` | passes | same; rerun independently by the board-check verifier |
+| Lead's own rerun, 02:35 | cargo: all passed; test:aot 20/20; verify-firmware on `out/voice-assistant-stripped` exit 0 | `out/overnight-report.md` (copy: [status/overnight-report.md](status/overnight-report.md)) |
+| Full `npm test` | not run | deferred to the end of the sequence of stages |
+
+The test logs are evidence not preserved.
+
+### 3.7 Measurements
+
+**Voice assistant**
+
+| Item | Before (`out/voice-assistant-device`) | Phase 1 (`out/voice-assistant-stripped`) | Change |
+|---|---:|---:|---:|
+| App image | 4,155,168 | 3,958,304 (94.37% of the partition; 236,000 free) | −196,864 |
+| Linked package data | 216,350 (`.uvm`) | 24,596 (`.fixed`) | −191,754 |
+| Static internal RAM | 167,243 / 358,144 | 167,243 / 358,144 | 0 |
+| IRAM | 16,384 / 16,384 | 16,384 / 16,384 | 0 |
+| DIRAM | 150,859 / 341,760 | 150,859 / 341,760 | 0 |
+| External assets | 865,852 | 865,852 | 0 |
+
+The implementer's first build was 3,959,312 B. The review fixes (removing `pixel_checksum`) brought it to 3,958,304 B.
+
+**Phase-1 example builds** (`out/p1/`, built by the board-check workflow; all pass verify-firmware)
+
+| Build | App image | Package | Fixed image | Static internal RAM | Built with |
+|---|---:|---:|---:|---|---|
+| benchmark | 955,136 | 22,135 | 2,549 | 87,403 / 358,144 | `--console usb` |
+| widgets-test | 1,109,888 | 8,123 | 5,913 | 93,471 / 358,144 | `--test-mode --assets external` |
+| smart-hub-test | 1,172,176 | 25,622 | 14,404 | 93,383 / 358,144 | `--test-mode --assets external` |
+| music | 4,210,336 | 229,461 | 28,003 | 168,035 / 358,144 | `--assets external --public-dir examples/music/public` |
+| music-test | 4,240,336 | same package | 28,003 | — | the music build with `--test-mode` |
+| wifi-server | 2,995,920 | 164,884 (see note) | 17,578 | 155,011 / 358,144 | `--public-dir examples/wifi-server/public --assets external` |
+| timers | 745,264 | 2,007 | 837 | 87,403 / 358,144 | `--console usb` |
+
+**Note on the wifi-server package size:** section 7.4 gives a wifi-server package baseline of 164,912 B, measured by the stage-P agent in the SilicTS-s1 worktree. The two figures come from different trees and builds and are not comparable; re-measure both with the same command before using either as a baseline.
+
+Every build used `node tools/silicts.mjs build <entry> --target ES3C28P … -o out/p1/<name>.uvm`, then `node tools/silicts.mjs firmware out/p1/<name>.uvm -o out/p1/<name> --console usb [--test-mode]`, then `node tools/verify-firmware.mjs out/p1/<name>`.
+
+### 3.8 Board check (all PASS)
+The board-check workflow is [board-check-phase1](status/workflows/board-check-phase1-wf_3d180ada-a83.js), with reports in [status/reports/board-check-phase1/](status/reports/board-check-phase1/). The third report is an independent re-check of the raw evidence.
+
+| Check | Verdict | Detail |
+|---|---|---|
+| Six builds succeed | PASS | package and firmware exit 0 |
+| verify-firmware, six builds plus music-test | PASS | native-only; build-time hardware, execution and font validation; `precomputed-sparse-v2`; `bootloader-sha256` |
+| Test-mode and console-input flags | PASS | true for widgets-test, smart-hub-test and music-test; false for the rest |
+| Stripped image linked, not the package | PASS | every `firmware.bin` contains the `SFXI` image and not the `.uvm` |
+| benchmark | PASS | 25 rounds of 20 BENCH lines each, one boot, no fault |
+| timers | PASS | full sequence; a 400 ms pause measured 403,122 µs (403,123 µs on a second boot) |
+| widgets-test | PASS | snapshots identical to the Dec 9 run; after the commands: name "Hello board", experience 72, team false, loggedIn false; `click 18` gave the expected "widget is disabled" error |
+| smart-hub-test | PASS | 284 widgets; page 0 → 1 → 0; charging true, battery 72, 30 min, 3600 Wh |
+| music (production image) | PASS, boot only | one boot, mount log line, no warnings |
+| music-test (radio) | PASS, inferred in part | Wi-Fi connected; radio streams (snapshots show Playing, LIVE, elapsed 0:03 then 0:11). About 22,347 B internal RAM free after Wi-Fi starts (largest block 21,504), the same as Dec 9. |
+| wifi-server HTTP | PASS | six 200 responses and one 404; bodies byte-identical to `examples/wifi-server/public`; `/api/status` showed no reboot |
+| No panic, abort or reset loop | PASS | all captures |
+| Uploads | PASS | each log says `Board: ES3C28P` and "Hash of data verified" |
+
+The verifier found four overstated claims, none of them a functional failure:
+- The build warnings were more than "unused imports", but none are new compared with Dec 9.
+- The desktop ratio of class allocation to `JSON.parse` is 12.0×, not "about 11×".
+- "Rounds start exactly 3 s apart" cannot be checked from the capture.
+- The wifi-server console silence during requests cannot be checked from the capture.
+
+Tests were not run in that workflow. The raw captures are evidence not preserved, except the benchmark files copied to [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/).
+
+### 3.9 Board benchmark baseline (`out/p1/benchmark`)
+- **Run:** 25 rounds, medians in µs/op, empty-loop cost subtracted except on its own row.
+- **Raw data:** [design/phase1-baseline-evidence/bench-board.txt](design/phase1-baseline-evidence/bench-board.txt) and [bench-board-median.tsv](design/phase1-baseline-evidence/bench-board-median.tsv).
+
+| Case | Median | Min | Max | Desktop interpreter, round 1 |
+|---|---:|---:|---:|---:|
+| empty-loop (raw step) | 0.686 | 0.686 | 0.686 | 0.225 |
+| direct-call | 0.488 | 0.488 | 0.489 | 0.2 |
+| closure-call | 135.361 | 134.58 | 140.853 | 0.506 |
+| method-call | 696.512 | 685.033 | 700.523 | 1.321 |
+| class-field-read | 155.311 | 147.76 | 155.755 | 0.648 |
+| class-field-write | 138.106 | 137.523 | 139.923 | 0.749 |
+| object-field-read | 34.449 | 32.045 | 34.516 | 0.652 |
+| array-index-read | 41.077 | 41.065 | 41.085 | 0.415 |
+| array-index-write | 44.54 | 44.394 | 44.549 | 0.483 |
+| array-push-pop | 127.62 | 125.504 | 127.74 | 1.604 |
+| array-for-of (per element) | 890.088 | 882.428 | 893.217 | 6.295 |
+| string-equals | 46.246 | 46.22 | 46.296 | 0.147 |
+| string-switch-6 | 120.116 | 119.979 | 120.192 | 0.589 |
+| string-concat | 82.076 | 82.033 | 82.143 | 0.276 |
+| map-get | 49.023 | 48.979 | 49.145 | 0.312 |
+| buffer-index-read | 16.098 | 16.094 | 16.104 | 0.115 |
+| buffer-readInt16LE | 23.804 | 23.802 | 23.808 | 0.209 |
+| class-allocation | 6943.377 | 6814.314 | 6952.127 | 36.318 |
+| json-parse | 701.314 | 697.023 | 737.523 | 3.029 |
+| round-ms (ms per round, not a speed figure) | 1705.66 | 1611.854 | 1715.476 | 1271.638 |
+
+The desktop column is round 1 of [bench-desktop.txt](design/phase1-baseline-evidence/bench-desktop.txt): the release desktop runtime interpreting `out/p1/benchmark-desktop.uvm`.
+
+**Caveat:** there is no board run from before phase 1, so phase 1's own effect on speed is unknown.
+
+### 3.10 Review findings and how they were resolved
+Two reviews ran: safety, and consistency. They reported 11 findings in total; all were fixed.
+
+The safety review reported findings 1–2 and the consistency review findings 3–11 ([02-review-safety.md](status/reports/strip-fixed-firmware-image/02-review-safety.md), [03-review-consistency.md](status/reports/strip-fixed-firmware-image/03-review-consistency.md)).
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | important | Nothing tied the linked `application.fixed` to its registration any more. | The registration embeds the image length and 16-byte header as compile-time asserts; a stale pairing fails to compile. |
+| 2 | nit | AGENTS.md (UVM27) and `docs/font-assets-guide.md` still described on-device length/CRC checks for `load_fixed_font`. | Wording fixed together with finding 3. |
+| 3 | important | Several docs (AGENTS.md, the font guide, the LVGL README) said the MCU always checks font CRCs. Embedded faces of a stripped image skip it. | Wording fixed: embedded faces of a stripped image skip the CRC; external faces keep it. |
+| 4 | important | The `load_fixed_font` doc comment still promised CRC checks. | Doc and Safety section rewritten. |
+| 5 | nit | The size audit said `pixel_checksum` stays linked. | `pixel_checksum` became const-generic and is absent from fixed builds; only `crc32_update` remains (external storage). |
+| 6 | nit | aot-abi-v5 said handler counts are compared. | Wording fixed. |
+| 7 | nit | package-v26 contradicted itself about the whole-file CRC. | Section rewritten; the old loader labelled legacy. |
+| 8 | nit | verify-firmware's new checks were untested. | Moved into `validateFixedImageLink` with tests. |
+| 9 | nit | `LATEST_PACKAGE_VERSION` was hard-coded. | Derived from `PACKAGE_MAGICS`, cross-checked against `compiler/bytecode.mjs`; the builder parses the derived image. |
+| 10 | nit | rustfmt differences in the new code. | Fixed in the changed lines. |
+| 11 | nit | The font test assertion was too weak. | Exact shift asserted. |
+
+### 3.11 Known issues and limits
+- `crc32_update` is still linked, because external assets, fonts and resources use it.
+- The builder's check of the derived image does not compare embedded resources: `Package` has no public resource-read API. `tests_fixed_aot.rs` covers resource offsets.
+- Nothing checks that `application.o` matches the registration. This gap existed before phase 1.
+- There is no pre-phase-1 board benchmark, so phase 1 has no speed A/B.
+
+### 3.12 How to revert
+Phase 2 is built on phase 1 in the same working tree, so phase 1 cannot be reverted alone without first removing phase 2 (section 5.10).
+
+With phase 2 removed, `git apply -R out/overnight/phase-1.patch` in the main checkout reverts phase 1. Then delete `examples/benchmark/` if it is no longer wanted, and the benchmark scripts in `package.json`.
+
+Any revert discards uncommitted work. Save the patches first and get the user's approval.
+
+## 4. Benchmark example (added by the phase-1 board check)
+
+**Files**
+- [examples/benchmark/main.ts](../../examples/benchmark/main.ts): new, 370 lines, untracked. It is included in the base tree `58a09847…`.
+- [package.json](../../package.json): +4 lines, scripts `build:benchmark:package`, `build:benchmark` and `sim:benchmark`. These are **not** in the base tree or `phase-1.patch`, so they appear in every phase-2 diff against the base tree. The worktrees do not have them.
+
+**What it does:** a microbenchmark with 19 cases plus `round-ms`.
+- Each case grows its operation count until one timed run lasts at least 50,000 µs (`TARGET_MICROS`).
+- Each result subtracts the empty loop's cost per step.
+- Every case logs `BENCH <round> <case> <µs/op>`; on the board each line has the prefix `console.log: `.
+- A round runs every 3,000 ms (`setInterval(runRound, 3000)`).
+
+**How to use it**
+- Board: `npm.cmd run build:benchmark`. This builds `out/benchmark-device` with `--console usb` and never flashes.
+- Desktop, headless: `npm.cmd run sim:benchmark`.
+- Take medians over at least 25 rounds.
+
+## 5. Phase 2: native quick wins (fix round in progress)
+
+**Workflow:** `phase2-native-quick-wins` ([script](status/workflows/phase2-native-quick-wins-wf_d687caeb-ee9.js); reports in [status/reports/phase2-native-quick-wins/](status/reports/phase2-native-quick-wins/)).
+- Current run: `wftg83mjv`. It was restarted at 11:00 with board work deferred.
+- Location: main checkout, on top of phase 1.
+- Diff against the base tree `58a09847…`: 51 files, excluding `docs/plans/`. That count includes `package.json` (section 4).
+
+### 5.1 Purpose
+Stage S0.1–S0.3 of the typed-lowering design:
+- **Task A:** remove per-instruction runtime calls from fast native code, and make fixed firmware fast-only.
+- **Task B:** stop fast code falling back to strict code on guards that can never pass.
+- **Task C:** link the ESP-IDF HTTP server only when the application uses it.
+
+**Postponed** (flash-only wins that typed lowering makes obsolete): resume-switch trimming and single-copy run-once functions.
+
+### 5.2 Task A: batched ticks and fast-only fixed dispatch
+- **Agent:** `a3f773a300ae01295`.
+- **Report:** [01-impl-ticks-and-dispatch.md](status/reports/phase2-native-quick-wins/01-impl-ticks-and-dispatch.md).
+
+**Design**
+- Unlimited-budget (fast) native code never calls `uvm_aot_tick`.
+- Before every effectful helper, it stores its position in the invocation's `#[repr(C)]` position record `{function, pc}`, returned by `uvm_aot_enter`. The fix round later made this a PC-only store (5.5).
+- It defers instruction charges in a native counter of at most 256. The counter is settled by `uvm_aot_checkpoint` at compiler-placed check sites (every loop, and at most 256 instructions apart on every path), by `uvm_aot_return_counted`, or by `uvm_aot_account` on every other exit and before a strict continuation. As a result, `metrics.instructions` still matches the interpreter.
+- It observes thread failure, cancellation and watchdog expiry at function entry and at checkpoints.
+
+**Fixed firmware is fast-only**
+- `emit_fixed_llvm` exports each fast body directly, with no `uvm_aot_fast_enabled` dispatch.
+- It emits an internal strict copy only where fast code can continue in one.
+- The registration declares `CompiledProgram::fast_only()`. Mounting with a nonzero instruction budget is rejected, and workers inherit the budget.
+- The manifest records `nativeDispatch: "fast-only"`. verify-firmware checks it (`validateFirmwareNativeDispatch`).
+
+**Bug fixed on the way:** an unsigned reload branched to `guard_fallback`.
+
+**Results**
+
+| Measure | Before | After |
+|---|---:|---:|
+| Voice-assistant app image | 3,958,304 | 3,827,088 (91.24%) |
+| `uvm_aot_tick` calls in voice-assistant fast code | 17,404 | 0 |
+| Voice-assistant fast-code `uvm_aot_checkpoint` calls | 5,768 | 137 |
+| Voice-assistant strict copies | 225 | 167 |
+| Benchmark app image | 955,136 | 930,880 |
+| Static internal RAM | 167,243 | 167,243 |
+
+**Tests:** cargo 777 passed / 0 failed / 3 ignored; test:aot 20/20; node 36/36 + 25/25 + 35/35.
+
+### 5.3 Task B: guard rules
+- **Agent:** `ab0560ae5e20b9e35`.
+- **Report:** [02-impl-guard-rules.md](status/reports/phase2-native-quick-wins/02-impl-guard-rules.md).
+
+**Design**
+- New [aot/src/values.rs](../../aot/src/values.rs) (515 lines) computes per-value use requirements:
+  - `never_number`, a greatest fixpoint: non-number constants, comparison and NOT results, text results and concatenations never hold a Number;
+  - speculated numbers;
+  - requirements per value, with liveness, so a reused register never passes one value's requirement to another.
+- A value that never holds a Number imposes no Number requirement on the other operand of ADD/EQ/LT/LE.
+- ADD and EQ require Number only when an operand is speculated or required to be a Number.
+- A recognised default-parameter prologue with a scalar literal guards its parameter as that kind or `undefined`, using the new helper `uvm_aot_is_undefined`, and applies the literal natively.
+- `compiler/registers.mjs` gains `defaultTests`, kept in step with `values.rs`.
+- **Deviation from the task:** LT/LE still require Number on both operands unless one never holds a Number. The reason given: the VM orders only numbers, primitives and BigInts, so this guard cannot always fail.
+
+**Results** (voice assistant, p2 → p2b)
+
+| Measure | Before | After |
+|---|---:|---:|
+| Functions whose fast code always falls back at entry | 27 (the lead's baseline said 24) | 0 |
+| Functions with an always-failing read guard partway | 25 | 1 |
+| Strict copies | 167 | 142 |
+| Read guards | 329 | 248 |
+| App image | 3,827,088 | 3,769,392 |
+
+**Tests:** cargo 789/0/3 (18 suites); test:aot 21/21; node 80/80; aot crate unit tests 47.
+
+**Side effect:** the agent ran `cargo fmt -p uvm-aot -p uvm-runtime` once by mistake.
+- It restored 29 files byte-identically.
+- rustfmt-only hunks remain in `runtime/src/lib.rs`, `execution.rs`, `aot.rs`, `threading.rs`, `tests.rs`, `assets.rs` and `resources.rs`. They are harmless but enlarge the diff.
+
+### 5.4 Task C: HTTP server gate
+- **Agent:** `a46e575f99f3091ff`.
+- **Report:** [03-impl-http-gate.md](status/reports/phase2-native-quick-wins/03-impl-http-gate.md).
+
+**What changed**
+- `platforms/esp32s3/main/uvm_network.c` and `uvm_network_transports.h` compile the server only under `UVM_WITH_HTTP_SERVER`. The HTTPS listener dispatch moved to `step()`.
+- Server limits moved to two new overlays, `sdkconfig.http-server.defaults` and `sdkconfig.https-server.defaults`.
+- The server is selected only by linked HTTP server operations, WebSocket upgrades or `silicts.tls.httpListen`.
+- The manifest records `networkSelection` version 2: `{version: 2, tcp, httpServer}`.
+- verify-firmware requires `httpd_start` only for version-1 manifests or `httpServer: true`. Firmware without the server must define no `httpd_*` symbol, unless a project native library is linked.
+
+**Results**
+
+| Measure | Before (p2b) | After (p2c) |
+|---|---:|---:|
+| Voice-assistant app image | 3,769,392 | 3,730,032 (−39,360) |
+| Voice-assistant static internal RAM | 167,243 | 165,395 (−1,848) |
+| `httpd_*` / `http_parser*` symbols | 63 / 6 | 0 / 0 |
+| wifi-server app image (`out/p2c/wifi-server`) | 2,995,920 (p1) | 2,912,928; still links the server, as it should |
+
+**Tests:** cargo 789/0/3; test:aot 21/21; node 33/33 + 148/148.
+
+### 5.5 Reviews and the fix round
+
+**Correctness review** (`aedae7b4636a7835d`; [04-review-correctness.md](status/reports/phase2-native-quick-wins/04-review-correctness.md)): one important finding, a performance regression rather than a bug.
+- Task B's ADD/EQ rule stopped pure numeric helpers from being proven scalar kernels. A probe with `add/same/sum3/twice` got 4 kernels in phase 1 and 1 after task B. Music `Reader_take` and `ClientStreamResponse_constructor` were affected.
+- All parity probes (interpreter against desktop native: logs, failure position and instruction totals) matched exactly.
+
+**Performance review** (`af77067f4edf89ccb`; [05-review-performance.md](status/reports/phase2-native-quick-wins/05-review-performance.md)): three nits, no correctness defects.
+1. Every effect re-stores the function ID as well as the PC (`aot/src/scalar.rs:2286`). In p2c, 12,339 of 18,515 effects cannot change it.
+2. The `docs/firmware-guide.md` strict-copy list omits the failed-result-guard case.
+3. aot-abi-v8 and AGENTS.md omit the register re-guard on async/generator resume.
+
+**Fix round** (stage `fix:review-findings`). There have been three attempts:
+- `a9b6cd6ec464267c9`: cut off by the usage limit at about 09:00.
+- `acfc5ef4e8509689c`: 10:44–11:02.
+- `ae93d997e939afdf9`: running since 11:02.
+
+Changes visible in the tree so far:
+- **Kernel proofs:** they require Number on ADD/EQ operands (`Proof::Kernel`). Callers apply a callee kernel's parameter kinds only when the argument already has numeric evidence.
+- **PC-only stores:** fast code stores only the PC (the stats script counts `fnstores=0`). The runtime gives the position's function back after a completed same-Machine call, a property kernel or a caught exception (`reclaim_position` in `runtime/src/execution.rs` and `async_execution.rs`). A callback scalar kernel restores the caller's whole position.
+- **New test** in `tests/native-calls.test.mjs`: "addition and equality helpers stay inlined kernels without guarding unknown callers".
+- **Docs:** fixed in `docs/firmware-guide.md`, `docs/spec/aot-abi-v8.md` and AGENTS.md. New size-audit section "PC-only position stores and ADD/EQ kernels (2026-12-11)".
+
+Fix-round tests, from the agent's logs (**unverified**: the report is not written yet):
+
+| Run | Result |
+|---|---|
+| `cargo test --workspace` | 792 passed, 0 failed, 3 ignored, 18 suites |
+| `UVM_REQUIRE_LLVM=1 npm.cmd run test:aot` | first run: 2 failed and 2 cancelled after the 1,200,000 ms timeout while other jobs loaded the machine; rerun alone: 21/21 |
+| node batch 1: register-allocation, fixed-firmware, firmware-validation, language-v34, source-debug, emitted-source-debug, thread-stacks, firmware-features, firmware-network-policy | 67/67 |
+| node batch 2: native-calls, native-records, native-scalar-reads, async-aot, iterator-generators-aot, native-aot-numeric, threads-aot, labelled-async-loops-aot, buffer-aot | ended at 12:30: 64 tests, 52 pass, 6 fail, 6 cancelled (EXIT 1); see below |
+| node batch 3: the timed-out files rerun one at a time | started about 12:30. `iterator-generators-aot` alone: its main test again hit its own 1,200,000 ms timeout after 12 of 14 subtests passed (each took 69-138 s); the other two were cancelled. `native-aot-numeric` was running at 12:58 with 5 subtests passed |
+
+**Batch 2 failures.** Every failure is a timeout (600,000 ms or 1,200,000 ms) or a "parent finished" cancellation. They happened while AOT-heavy tests were running in all three trees at once. There are 12 failed or cancelled tests in three files:
+
+| File | Tests |
+|---|---|
+| `tests/iterator-generators-aot.test.mjs` (6) | async protocol versus async from sync values and close; LLVM custom iterator protocols and synchronous generators match Node and the interpreter at O0/O2 (timed out); symbol descriptors spread and isolated string enumeration; generator expression reentry and iterator close; labelled nested protocol loops close and fresh bindings; reachable declarations retain protocols through defaults callbacks namespaces and recursive generators |
+| `tests/native-aot-numeric.test.mjs` (4) | native scalar lowering preserves numeric semantics and managed boundaries (timed out); async resume guards preserve initialized dynamic locals and rejection handlers; sparse scalar flushes preserve dirty values across joins, backedges and clean resumes; an optimized infinite numeric loop remains interruptible by the watchdog |
+| `tests/native-records.test.mjs` (2) | native records preserve object behavior while specializing own scalar slots (timed out); property helper specialization preserves the original call-depth limit |
+
+No assertion failed, so these look load-induced, but that is **not established**. Batch 3 ran each file alone in this tree, but the S1 and phase-3a trees were running `test:aot` at the same time, and `iterator-generators-aot` still exceeded its timeout: its 12 finished subtests add up to the full 1,201.8 s. A slower native compile after phase 2 (checkpoint placement, strict continuations) would look the same, so compare the per-subtest durations with a run on the base tree under the same load, or on an idle machine. Before accepting phase 2, rerun each of the three files alone with `--test-concurrency=1` while no other tree runs AOT tests, and record the counts here.
+
+These logs are in the scratch folder: evidence not preserved. The fix report will be copied to `status/reports/phase2-native-quick-wins/` when it exists.
+
+### 5.6 Files changed in phase 2 (main checkout against the base tree)
+
+| File | +/− | Change (task) |
+|---|---|---|
+| [AGENTS.md](../../AGENTS.md) | 6/4 | Fast-only fixed firmware (A); per-value guard requirements and the default-parameter prologue (B); stored positions and the deferred counter replace per-instruction ticks (A, fix); HTTP server gate (C); registers.mjs roles kept in step with `values.rs` (B); pointer to `docs/plans` (lead) |
+| [aot/src/lib.rs](../../aot/src/lib.rs) | 225/126 | `emit_fixed_llvm` fast-only emission; strict copies only where reachable; `.fast_only()` registration; check-site placement; requirement wiring (A, B, fix) |
+| [aot/src/main.rs](../../aot/src/main.rs) | 12/4 | `--fixed-firmware` emits fast-only code (A) |
+| [aot/src/property.rs](../../aot/src/property.rs) | 12/2 | fast property kernels leave through `%exit`, so deferred charges are settled (A) |
+| [aot/src/scalar.rs](../../aot/src/scalar.rs) | 1668/171 | position stores, deferred counter, checkpoint/account/return_counted, default-parameter prologue, kernel proof rule, unit tests (A, B, fix) |
+| [aot/src/values.rs](../../aot/src/values.rs) | 515/0, new | per-value use requirements and liveness (B) |
+| [aot/tests/fixed_firmware.rs](../../aot/tests/fixed_firmware.rs) | 14/3 | fast-only registration, no budget dispatch (A) |
+| [compiler/registers.mjs](../../compiler/registers.mjs) | 40/12 | `defaultTests`; comment on per-value guards (B) |
+| [docs/firmware-features.md](../../docs/firmware-features.md) | 21/7 | `networkSelection` v2, HTTP server group (C) |
+| [docs/firmware-guide.md](../../docs/firmware-guide.md) | 34/7 | fast-only fixed firmware; HTTP server group (A, C, fix) |
+| [docs/firmware-size-audit.md](../../docs/firmware-size-audit.md) | 182/3 | sections for A, B, C and the fix round |
+| [docs/http-client-guide.md](../../docs/http-client-guide.md) | 1/1 | server linked only for server imports (C) |
+| [docs/network-protocols-guide.md](../../docs/network-protocols-guide.md) | 5/2 | same (C) |
+| [docs/networking-guide.md](../../docs/networking-guide.md) | 3/2 | same (C) |
+| [docs/spec/aot-abi-v5.md](../../docs/spec/aot-abi-v5.md) | 13/7 | fixed execution is fast-only (A) |
+| [docs/spec/aot-abi-v8.md](../../docs/spec/aot-abi-v8.md) | 195/6 | new sections on stored positions and the deferred counter, specialization guards, fast-only fixed firmware; new helpers (A, B, fix) |
+| [package.json](../../package.json) | 4/0 | benchmark scripts; belongs to section 4, not phase 2 |
+| [platforms/esp32s3/README.md](../../platforms/esp32s3/README.md) | 4/1 | HTTP server group (C) |
+| [platforms/esp32s3/main/uvm_network.c](../../platforms/esp32s3/main/uvm_network.c) | 80/19 | `UVM_WITH_HTTP_SERVER` gate; HTTPS listener dispatch in `step()` (C) |
+| [platforms/esp32s3/main/uvm_network_transports.h](../../platforms/esp32s3/main/uvm_network_transports.h) | 10/3 | gate (C) |
+| [platforms/esp32s3/sdkconfig.http-server.defaults](../../platforms/esp32s3/sdkconfig.http-server.defaults) | 6/0, new | server limits (C) |
+| [platforms/esp32s3/sdkconfig.https-server.defaults](../../platforms/esp32s3/sdkconfig.https-server.defaults) | 4/0, new | HTTPS server limits (C) |
+| [platforms/esp32s3/sdkconfig.network.defaults](../../platforms/esp32s3/sdkconfig.network.defaults) | 2/3 | server settings moved out (C) |
+| [platforms/esp32s3/sdkconfig.tls.defaults](../../platforms/esp32s3/sdkconfig.tls.defaults) | 0/1 | same (C) |
+| [runtime/src/aot.rs](../../runtime/src/aot.rs) | 143/11 | `uvm_aot_enter`, `uvm_aot_account`, `uvm_aot_return_counted`, `uvm_aot_is_undefined`; `Position`; `CompiledProgram::fast_only()`; some rustfmt hunks (A, B) |
+| [runtime/src/aot_property_tests.rs](../../runtime/src/aot_property_tests.rs) | 32/22 | tests (A) |
+| [runtime/src/aot_scalar_tests.rs](../../runtime/src/aot_scalar_tests.rs) | 166/23 | tests (A, B) |
+| [runtime/src/assets.rs](../../runtime/src/assets.rs) | 5/1 | rustfmt only (B's side effect) |
+| [runtime/src/async_execution.rs](../../runtime/src/async_execution.rs) | 33/29 | positions across await/resume; `reclaim_position` (A, fix) |
+| [runtime/src/execution.rs](../../runtime/src/execution.rs) | 369/131 | position and failure handling, `Machine::is_undefined`, `reclaim_position`; fast-only budget rejection; rustfmt hunks (A, B, fix) |
+| [runtime/src/generator_execution.rs](../../runtime/src/generator_execution.rs) | 4/4 | failure position via `aot::Position` (A) |
+| [runtime/src/lib.rs](../../runtime/src/lib.rs) | 164/52 | mount rejects a nonzero budget for fast-only code; rustfmt hunks (A, B) |
+| [runtime/src/resources.rs](../../runtime/src/resources.rs) | 12/2 | rustfmt only |
+| [runtime/src/tests.rs](../../runtime/src/tests.rs) | 23/3 | rustfmt only |
+| [runtime/src/tests_fixed_aot.rs](../../runtime/src/tests_fixed_aot.rs) | 35/0 | `fast_only_registrations_reject_explicit_budgets_before_mounting` (A) |
+| [runtime/src/threading.rs](../../runtime/src/threading.rs) | 27/8 | workers inherit the budget; failure positions (A) |
+| [tests/aot.test.mjs](../../tests/aot.test.mjs) | 46/1 | parity cases for guard rules and default parameters (B) |
+| [tests/firmware-features.test.mjs](../../tests/firmware-features.test.mjs) | 61/8 | HTTP server selection (C) |
+| [tests/firmware-network-policy.test.mjs](../../tests/firmware-network-policy.test.mjs) | 39/8 | `httpd_*` symbol policy (C) |
+| [tests/fixed-firmware.test.mjs](../../tests/fixed-firmware.test.mjs) | 23/1 | `validateFirmwareNativeDispatch` (A) |
+| [tests/native-calls.test.mjs](../../tests/native-calls.test.mjs) | 21/0 | ADD/EQ helpers stay inlined kernels (fix) |
+| [tests/native-metadata.test.mjs](../../tests/native-metadata.test.mjs) | 3/1 | selection version 2 (C) |
+| [tests/network-cancellation-native.test.mjs](../../tests/network-cancellation-native.test.mjs) | 3/1 | same (C) |
+| [tests/network-firmware.test.mjs](../../tests/network-firmware.test.mjs) | 60/5 | server gate (C) |
+| [tests/register-allocation.test.mjs](../../tests/register-allocation.test.mjs) | 22/2 | guards case; `omitted_` allocas (B) |
+| [tools/firmware-config.mjs](../../tools/firmware-config.mjs) | 7/1 | `validateFirmwareProtocolConfig(config, features, selection)` (C) |
+| [tools/firmware-features.mjs](../../tools/firmware-features.mjs) | 41/6 | `firmwareNetworkSelection` v2; `firmwareNetworkSdkconfigOverlays` (C) |
+| [tools/firmware-network-policy.mjs](../../tools/firmware-network-policy.mjs) | 27/5 | server symbol checks (C) |
+| [tools/firmware-package-policy.mjs](../../tools/firmware-package-policy.mjs) | 36/0 | `validateFirmwareNativeDispatch` (A) |
+| [tools/firmware.mjs](../../tools/firmware.mjs) | 14/12 | overlays, `networkSelection` and `nativeDispatch` in the manifest (A, C) |
+| [tools/verify-firmware.mjs](../../tools/verify-firmware.mjs) | 10/5 | native-dispatch check; `httpd_start` only for v1 or `httpServer` (A, C) |
+
+### 5.7 Fix-round builds
+- **What:** seven ES3C28P builds, all exit 0 and all pass verify-firmware. Not flashed.
+- **Command template:** the same as phase 1, with outputs under `out/p2/`. The voice assistant was built into `out/voice-assistant-p2` with `--assets external --console usb`.
+
+| Build | p1 app image | p2 app image | Change | Static internal RAM, p2 | Manifest |
+|---|---:|---:|---:|---|---|
+| benchmark | 955,136 | 925,392 | −29,744 | 87,403 (unchanged) | fast-only |
+| widgets-test | 1,109,888 | 1,103,264 | −6,624 | 93,471 (unchanged) | fast-only |
+| smart-hub-test | 1,172,176 | 1,111,952 | −60,224 | 93,383 (unchanged) | fast-only |
+| music | 4,210,336 | 3,844,528 | −365,808 | 166,179 (p1: 168,035) | `{version 2, tcp true, httpServer false}` |
+| wifi-server | 2,995,920 | 2,852,128 | −143,792 | 155,011 (unchanged) | `{version 2, tcp false, httpServer true}` |
+| timers | 745,264 | 744,528 | −736 | 87,403 (unchanged) | fast-only |
+| voice assistant | 3,958,304 | 3,658,528 (87.23%) | −299,776 | 165,395 (p1: 167,243) | `{version 2, tcp false, httpServer false}` |
+
+The package files are byte-for-byte the same size as phase 1's; phase 2 changes only native code and the firmware selection. The build and verify logs are evidence not preserved; the builds themselves are in `out/`.
+
+### 5.8 Known issues and limits
+- **No board measurements of phase 2 yet.** The tick and guard wins are measured as instruction and IR counts and image sizes, not as speed.
+- **ADD/EQ of unknown values no longer speculate in function bodies.** If callers always pass numbers, this may be slower on the board. It should be measured.
+- **LT/LE keep their Number requirement** (the task B deviation).
+- **142 strict copies remain** in the voice assistant after task B (fix round count not reported). Typed lowering (S1c) is meant to remove them.
+- **rustfmt-only hunks** from task B's accidental whole-crate format inflate the diff.
+- **Stale "M" entries in `git status`:** nine files show as modified with no content change. They are `aot/src/ir.rs`, `runtime/src/collections.rs`, `gc_tests.rs`, `generator_state.rs`, `host_services_tests.rs`, `host_view.rs`, `peripherals.rs`, `values_equality.rs` and `values_snapshot.rs`. `git diff` shows nothing for them, and they must not be counted as phase-2 changes. Checked again at 12:55: each file is byte-identical to its `HEAD` blob (same SHA-1 of the raw bytes, same CRLF line count), so there is no line-ending change to restore. The committed blobs contain CRLF and `core.autocrlf` is `true`; Git leaves such files unconverted on `add`, and none of them appears in the live patches. A plain `git status` (without `GIT_OPTIONAL_LOCKS=0`) normally refreshes the index stat cache and should clear the "M"; that was not tried, to avoid writing the index while other agents work in the checkout.
+
+### 5.9 Still to do in phase 2
+- Finish the batch-3 rerun of the timed-out files (5.5) and write the fix report. Agent `ae93d997e939afdf9` was doing this at 12:58; `iterator-generators-aot` had already timed out again (5.5). If it stopped, rerun `tests/iterator-generators-aot.test.mjs`, `tests/native-aot-numeric.test.mjs` and `tests/native-records.test.mjs` one at a time with `UVM_REQUIRE_LLVM=1 node --test --test-concurrency=1 <file>`, while no other tree runs AOT tests.
+- Board check and evidence check (deferred). See section 8.1.
+- The lead saves `out/overnight/phase-2.patch`. The phase-2 script does not write it.
+
+### 5.10 How to revert phase 2
+1. Save the phase-2 diff, for example `out/overnight/live/main-phase2-only.patch`, or make a fresh one as in section 2.
+2. Note that this diff also contains `docs/plans/` and the benchmark npm scripts. Exclude `docs/plans/` when you make the patch, and keep the `package.json` hunk unless you mean to remove the scripts.
+3. Run `git apply -R --binary <that patch>` in the main checkout. This returns the tree to the base tree (phase 1 plus the benchmark).
+4. Rebuild `target/` and the firmware afterwards.
+
+This discards uncommitted work, so get the user's approval first.
+
+## 6. Phase 3a: board configuration and hot paths (in progress)
+
+**Workflow:** `phase3a-hot-paths` ([script](status/workflows/phase3a-hot-paths-wf_e89f89bf-378.js); reports in [status/reports/phase3a-hot-paths/](status/reports/phase3a-hot-paths/)).
+- **Current run:** `werlx7rq4`, restarted at 11:00 with board work deferred.
+- **Location:** worktree `E:/Software projects/Other projects/SilicTS-p3`. Its diff against `58a09847…` was 15 files at 12:10 and 22 files at 12:40 (`out/overnight/live/p3.patch`; the full list is in 6.3).
+- **Origin:** the plan comes from the board hot-spot investigation. Its root causes are summarised in `out/overnight-report.md` (copy: [status/overnight-report.md](status/overnight-report.md), 07:20 entry), and its plan, critique and profile are copied in [design/](design/).
+
+### 6.1 Task 1: board configuration experiments (done)
+- **Agent:** `ac5e622434be59133`.
+- **Report:** [01-impl-config-experiments.md](status/reports/phase3a-hot-paths/01-impl-config-experiments.md).
+- **Evidence:** the full 19-variant table, the sdkconfig and CMake fragments and the scripts are in [design/board-config-evidence/](design/board-config-evidence/).
+
+**How it was run**
+- All variants are production `--console usb` builds of the benchmark, made from the worktree at the phase-1 code state.
+- The benchmark package is byte-identical to `out/p1/benchmark.uvm`, and the rebuilt default reproduces p1.
+- Medians are over rounds 2–21. Spread within one run is ±1–2%.
+
+**Variant names**
+- I32: 32 KB instruction cache.
+- D64 / D16: 64 KB / 16 KB data cache.
+- XIP: execute from PSRAM.
+- PERF: whole ESP-IDF at -O2 with silent assertions.
+- heapO2: only the IDF `heap` component at -O2.
+- O2: Rust opt-level 2. "O2" alone means the `uvm-runtime` and `uvm-esp32s3` packages; "O2 all" means the whole Rust tree including std.
+- **f4 = I32 + heapO2 + O2 all.**
+
+**Medians in µs/op: default (= p1) against f4**
+
+| Case | a default | b I32 | f4 | f4 change |
+|---|---:|---:|---:|---:|
+| empty-loop | 0.69 | 0.69 | 0.68 | 0% |
+| direct-call | 0.49 | 0.49 | 0.49 | 0% |
+| closure-call | 135 | 86.3 | 68.4 | −49% |
+| method-call | 696 | 216 | 176 | −75% |
+| class-field-read | 155 | 93.8 | 75.9 | −51% |
+| class-field-write | 138 | 98.5 | 79.5 | −42% |
+| object-field-read | 34.4 | 34.5 | 29.0 | −16% |
+| array-index-read | 41.1 | 40.9 | 32.9 | −20% |
+| array-index-write | 44.5 | 44.4 | 35.2 | −21% |
+| array-push-pop | 128 | 123 | 100 | −22% |
+| array-for-of | 890 | 470 | 374 | −58% |
+| string-equals | 46.2 | 46.2 | 38.3 | −17% |
+| string-switch-6 | 120 | 120 | 101 | −16% |
+| string-concat | 82.1 | 82.1 | 67.2 | −18% |
+| map-get | 49.0 | 49.0 | 40.0 | −18% |
+| buffer-index-read | 16.1 | 16.1 | 12.9 | −20% |
+| buffer-readInt16LE | 23.8 | 23.8 | 19.4 | −18% |
+| class-allocation | 6889 | 4217 | 3669 | −47% |
+| json-parse | 701 | 310 | 251 | −64% |
+
+**Flash and RAM costs** (benchmark)
+
+| Variant | App image (Δ against default) | Static internal used / capacity | Internal heap at boot (Δ) |
+|---|---|---|---|
+| a default | 955,264 | 87,403 / 358,144 | 382,972 |
+| b I32 | 955,232 (−32) | 87,403 / 341,760 | 366,588 (−16,384) |
+| b2 I32 + D64 | 955,200 (−64) | 87,403 / 341,760 | 333,820 (−49,152) |
+| c XIP | 956,784 (+1,520) | 88,491 / 358,144 | 381,860 (−1,112); PSRAM pool 8,192 KiB → 7,296 KiB + 29 KiB; boot +24 ms |
+| d PERF | 944,960 (−10,304) | 84,339 / 358,144 | 386,196 (+3,224) |
+| d2 heapO2 | 956,400 (+1,136) | 88,051 / 358,144 | 382,460 (−512) |
+| e Rust O2 | 1,008,464 (+53,200) | 87,403 / 358,144 | 382,972 |
+| **f4** | **1,016,400 (+61,136, +6.4%)** | 88,051 / 341,760 | **366,076 (−16,896)** |
+| f5 = f4 + XIP | 1,017,952 (+62,688) | 89,139 / 341,760 | 364,964, plus about 0.9 MB of PSRAM |
+
+**Other measured costs**
+- **Rust O2 on music:** +79.7 KB (4,240,400 → 4,320,112 for the test-mode build).
+- **Owner stack:** the lowest free owner stack at the deepest probe (30 nested frames) is 23,432 B at opt-level s, 22,120 B with per-package O2 and 21,192 B with f4.
+
+**Music RAM with I32** (test-mode builds, radio streaming)
+
+| Measure | Default | I32 |
+|---|---:|---:|
+| Free internal RAM after Wi-Fi starts | 22,347 B | 20,315 B |
+| Minimum during playback | 347 B | 363 B |
+
+The playback minimum is set by the 128 KB internal/DMA reserve, which the cache size does not touch.
+
+**Verdicts**
+- Adopt f4 for all firmware. The user has settled this; see the README.
+- Make XIP optional.
+- Reject D64 and D16. D16 gave no RAM back in IDF 5.5.1.
+- Consider `ASSERTIONS_SILENT` later as a flash and RAM saving (the user's call).
+- **Builder:** default to the 32 KB I-cache, fall back to 16 KB with a printed note only when the static heap headroom drops below a floor, and keep a `--icache 16k` override.
+
+**Repository change:** three env-gated scratch hooks in the worktree's `tools/firmware.mjs` (+5/−1); the diff is in [design/board-config-evidence/scripts/firmware-hooks.diff](design/board-config-evidence/scripts/firmware-hooks.diff).
+- `UVM_FIRMWARE_SDKCONFIG_EXTRA`: one sdkconfig fragment, merged last.
+- `UVM_FIRMWARE_PROJECT_CMAKE_EXTRA`: CMake appended after `project()`.
+- `UVM_FIRMWARE_CARGO_CONFIG`: `;`-separated `--config` values for cargo.
+
+They are scratch mechanisms. The phase-3a fix stage decides whether to keep them; adopting f4 properly needs real builder options.
+
+**Tests:** related builder tests 34/34 (firmware-console, firmware-options, firmware-validation, firmware-memory). No Rust or compiler code changed in this task.
+
+**Board state afterwards:** the board was left on `out/fw/a-default`. It was later disconnected: a flash attempt at about 10:52 already failed, and COM46 has been absent since.
+
+### 6.2 Task 2: runtime hot paths (edits in; not reviewed; no written report)
+**Agents**
+- `a9767180743356bc7` (08:14–09:03, cut off by the usage limit) made all the edits.
+- `accd628f28507a4ca` (10:45–11:02) made no edits. It reran tests and tried to flash `t2-after`, which failed because the board was absent.
+- `af3d868444f9f01d9` (11:02–11:15) made no Rust edits. It added a layout probe to `tests/library-aot.test.mjs` and then **ended without a written report**. Its "report", [02-impl-runtime-hot-paths.md](status/reports/phase3a-hot-paths/02-impl-runtime-hot-paths.md), is only a placeholder saying it was waiting for background runs.
+
+What follows is reconstructed from the diff and the transcripts; no report confirms it.
+
+**Task items** (numbers refer to the hot-spot plan and its critique in [design/](design/))
+- #1a: O(1) bound-based storage accounting with a release-mode exact refresh.
+- #1c: lazy `room()` pruning.
+- #3: class instances start Shaped, with the shape-cap prune rate limit and the root transition table fix.
+- #12a/#12b: cheaper GC gate and graph hashing.
+- M4: a `&str` put path.
+- #9: JSON parser allocation cuts.
+
+**Files** (worktree paths)
+
+| File | +/− | Change |
+|---|---|---|
+| `runtime/src/values.rs` | 757/54 | `storage_bound`, `bound_growths` and `BOUND_REFRESH` = 256: storage growth checks against a running bound with an exact rescan every 256 growths. Oracle test `bound_growth_decisions_match_exact_scans`. Class instances start Shaped. `put_data`. JSON parser: direct UTF-8, borrowed strings, small-integer fast path. |
+| `runtime/src/object_shapes.rs` | 294/23 | root transition table; `push_data`; prune rate limit |
+| `runtime/src/gc.rs` | 65/22 | `LocalMap` node ids instead of SipHash maps; `quiet_until` gate |
+| `runtime/src/gc_tests.rs` | 192/0 | random cyclic-graph collection test |
+| `runtime/src/collections.rs` | 2/10 | iterator results use `put_data` |
+| `tests/library-aot.test.mjs` | 56/0 | layout probe (added by `af3d868444f9f01d9` with a Python edit) |
+| `docs/memory-stability.md` | 10/0 | bound-based accounting |
+| `docs/object-layout-guide.md` | 11/0 | Shaped class instances, root transitions |
+| `docs/native-async-guide.md`, `docs/native-evolution-plan.md`, `docs/ssr-guide.md` | 1/1 each | wording |
+
+The task asked the agents not to touch `runtime/src/{aot,async_execution,execution,lib,threading,generator_execution}.rs`. They did not.
+
+**Desktop A/B** (12 runs, medians in µs/op; desktop runtime on `examples/benchmark`; from `a9767180743356bc7`'s scratch file, evidence not preserved)
+
+| Case | Interpreter before | Interpreter after | Desktop AOT before | Desktop AOT after |
+|---|---:|---:|---:|---:|
+| class-field-read | 0.655 | 0.627 | 0.774 | 0.271 |
+| class-field-write | 0.744 | 0.727 | 0.883 | 0.310 |
+| object-field-read | 0.668 | 0.633 | 0.282 | 0.281 |
+| array-push-pop | 1.622 | 0.540 | 1.794 | 0.662 |
+| array-for-of | 6.189 | 1.429 | 6.000 | 1.248 |
+| class-allocation | 31.424 | 20.891 | 34.620 | 22.308 |
+| json-parse | 2.758 | 0.952 | 2.772 | 0.974 |
+| method-call | 1.298 | 1.242 | 1.471 | 1.481 |
+| string-equals | 0.151 | 0.149 | 0.413 | 0.385 |
+
+Other cases changed by less than 10%. The exception is the desktop AOT empty-loop and direct-call figures, which are below 0.01 µs and are noise.
+
+**Tests** (logs in `E:/Software projects/Other projects/SilicTS-p3/out/`)
+
+| Log | Result |
+|---|---|
+| `t2-cargo-test.log` (08:46), `t2r-cargo-test.log` (10:53), `t3-cargo-test.log` (11:11) | each 785 passed, 0 failed, 3 ignored, 18 suites |
+| `t2-test-aot.log`, `t2r-test-aot.log`, `t3-test-aot.log` | incomplete: cut off after 16, 4 and 4 passing subtests; no failures seen |
+| `t2-node-tests.log`, `t2r-node-tests.log`, `t3-node-tests.log` | incomplete: 39, 31 and 28 passing; no failures seen |
+
+test:aot and the node tests are therefore **not confirmed**.
+
+**Builds**
+- `out/fw/t2-after` (default config): app image 955,936, static internal 87,267 / 358,144. verify-firmware passed (`out/t3-verify-t2-after.json`).
+- `out/fw/t2-i32`: 955,904. verify-firmware passed (`out/t3-verify-t2-i32.json`).
+- `out/fw/t2-f4`: interrupted, no `firmware.json`.
+- None of them was flashed.
+
+### 6.3 Task 3: class and for-of compiler fixes (in progress)
+- **Agent:** `a54b91ad9d9a027b0`, running since 11:15.
+- **Files so far** (worktree):
+  - `compiler/classes.mjs` (+279/−24): undecorated classes get direct "plain" lowering (`record.plain`, `plainDefinition`, a hidden-slot array for the base class, private brands, auto-accessor storage and computed keys; `windowOp`/`direct` emit value operations without temporary moves). Decorated classes keep the old lowering.
+  - `compiler/control-flow.mjs` (+50/−6): for-of over a run-time Array as an index loop.
+  - `compiler/async.mjs` (2/2): an arrow function that uses `super` now captures `this`. The agent's probes showed `super.method()` inside an arrow returning the wrong value in both the baseline and the new compiler (Node printed "base b!", the VM printed undefined or faulted). That makes this a fix of a bug that predates phase 3a (from the transcript, **unverified**).
+- **Tests so far:** class-libraries 27/27 at 11:34 (**unverified**). At about 12:08 the agent was probing for-of corner cases against Node with its oracle script.
+- **Left:** finish both items, add tests (class, language, iterator, interpreter-against-AOT parity), measure the voice-assistant package and the bytecode count of `new Point(...)`, and update `docs/classes-guide.md` and any iteration docs.
+
+**Update at 12:50** (from the 12:40 live patch and the agent's transcript; **unverified** until its report exists). The worktree now differs from the base tree in 22 files. Added since 12:10, with +/− lines:
+
+| File | +/− | Change |
+|---|---|---|
+| `compiler/index.mjs` | 13/1 | new `parameterSymbol(node)`: a constructor parameter property's name binds the parameter, not the class property |
+| `compiler/library.mjs` | 1/1 | capture lookup uses `parameterSymbol` |
+| `compiler/async.mjs` | 2/2 | also: the lexical class environment is captured only when `compiler.classes.needsEnvironment(...)` says so |
+| `docs/classes-guide.md` | 3/1 | parameter-property ordering (ES2022); undecorated classes compile directly |
+| `docs/collections-guide.md` | 2/0 | a `for...of` over an array-typed source indexes it when the value is an array at run time |
+| `tests/class-libraries.test.mjs` | 131/2 | undecorated-class cases: computed keys, privates, static blocks, fresh brands, auto-accessors, derived fields after `super`, symbol-keyed generators, parameter properties, no decorator bookkeeping; LLVM layout and private-state parity |
+| `tests/collection-fixtures.mjs` | 35/0 | for-of over arrays: mutation, holes, reassigned source, destructuring and member targets, closures, labels |
+| `tests/loops.test.mjs` | 22/0 | instructions per element of an array `for-of` (about 12.4 without custom protocols and 23.5 with them, against about 27 and 61 for the iterator lowering, as written in the test) |
+
+The other counts at 12:40: `compiler/classes.mjs` 289/24, `compiler/control-flow.mjs` 72/6, `tests/library-aot.test.mjs` 118/0 (it was 56/0 at 12:10). The runtime and doc files of task 2 are unchanged.
+
+- **Voice-assistant package** at about 12:33: 187,983 B, 277 functions, 20,434 instructions; class definitions 8 functions with 1,154 instructions, constructors 8 functions with 222 instructions. The base is 216,350 B.
+- **Tests:** the final interpreter node batch (20 files, including class-libraries, library, language-v33/v34, collections, iterator-generators, loops, json, threads and native-calls) passed 199/199 at 12:41. `UVM_REQUIRE_LLVM=1 npm.cmd run test:aot` was still running at 12:58, with 12 subtests of the main test passed and no failure so far.
+- The report, the reviews and the fix stage are still to come.
+
+### 6.4 Known issues and limits
+- **No review yet.** The runtime changes are unreviewed, and their AOT and node test runs never finished.
+- **Scratch hooks:** the builder hooks in `tools/firmware.mjs` must not be merged as they are.
+- **Merge overlaps:** `tools/firmware.mjs` with phase 2; `compiler/async.mjs`, `compiler/index.mjs` and `docs/classes-guide.md` with P (section 2 has the current table).
+- **No board measurement** of the runtime or compiler changes.
+
+### 6.5 How to revert
+Phase 3a lives only in its worktree; not merging it reverts it. To discard the worktree:
+1. Remove its `.cache` junction with `cmd /c rmdir "E:\Software projects\Other projects\SilicTS-p3\.cache"`.
+2. Run `git worktree remove --force "E:/Software projects/Other projects/SilicTS-p3"`.
+
+Ask the user first: the worktree holds uncommitted work, and copies of secret `config.ts` files that should be deleted with it.
+
+## 7. Stages P and S1a: type flow, pruning, sound types (in progress)
+
+**Workflow:** `stage-s1a-p-sound-types` ([script](status/workflows/stage-s1a-p-sound-types-wf_ffade44e-d97.js)).
+- **Current run:** `wt94d74iu`.
+- **Location:** worktree `E:/Software projects/Other projects/SilicTS-s1`. Its diff against `58a09847…` is 14 files (12:40 live patch).
+- **Agents:** the first attempt, `a78049af73b5a6255`, was cut off at about 09:00. `a8c78196b14813f37` has been running since 10:45.
+- **Reports:** none written yet.
+
+### 7.1 Purpose
+- **Stage P:** a whole-program, context-insensitive, field-based type flow (`compiler/typeflow.mjs`), solved as a least fixpoint together with reachability.
+  - It finds class sets per variable, field, parameter, return and element.
+  - Pruning removes never-instantiated classes and dead members.
+  - It exports the call graph and effect summaries for S1a smart downcasts and S2a layouts.
+- **Stage S1a** (not started): the sound typing rules as compile errors, SDK and example migration, and `docs/sound-types.md`.
+
+### 7.2 Files changed so far (worktree)
+
+| File | +/− | Change |
+|---|---|---|
+| `compiler/typeflow.mjs` | 1536/0, new | the analysis, pruning and exported results |
+| `tests/typeflow.test.mjs` | 325/0, new | type-flow and pruning tests |
+| `compiler/index.mjs` | 11/5 | runs `analyzeTypeFlow`; `prune` option; returns `typeFlow`; replaces `PURE_CLASSES` pruning |
+| `compiler/modules.mjs` | 0/50 | removes `unusedPureClass*` |
+| `compiler/async.mjs` | 4/0 | pruned classes and members capture nothing |
+| `compiler/iterators.mjs` | 1/0 | skips pruned nodes |
+| `sdk/catalog.mjs` | 0/1 | removes `PURE_CLASSES` |
+| `sdk/thread/bindings.mjs` | 0/4 | removes the `PURE_CLASSES` list |
+| `tools/silicts.mjs` | 6/2 | `build --no-prune` |
+| `tests/thread-compiler.test.mjs` | 1/1 | expects `UVMQ` instead of `UVMY`: pruning removes unused Thread statics, so no packed metadata is selected |
+| `docs/classes-guide.md` | 12/0 | new section "Unused classes and members" |
+| `docs/firmware-size-audit.md` | 43/0 | pruning measurements (overlaps phases 1 and 2, which also add sections) |
+| `docs/modules-guide.md` | 1/1 | links that section |
+| `AGENTS.md` | 1/0 | new paragraph on `compiler/typeflow.mjs` and pruning |
+
+### 7.3 Package and format changes
+- There is no new package version.
+- Pruning can lower the version a program selects, when the only feature that needed a higher version was in pruned code. Example: a thread test's package goes from `UVMY` to `UVMQ`.
+- `--no-prune` must reproduce the unpruned package.
+
+### 7.4 Measurements so far (**unverified**, from the agent's transcript)
+
+| Example | Package before → pruned | Functions | Instructions |
+|---|---|---|---|
+| voice assistant | 216,350 → 188,813 | 277 → 228 | 23,903 → 20,839 |
+| music | 229,461 → 218,910 | 325 → 313 | — |
+| echo-bot | 127,045 → 101,568 | 200 → 137 | — |
+| audio | 15,673 → 14,020 | — | — |
+| filesystem | 36,012 → 35,367 | — | — |
+| thread | 32,487 → 31,711 | — | — |
+| wifi-server | 164,912 → 164,099 | — | — |
+
+- **`--no-prune` check:** every example's `--no-prune` package was reported identical to its baseline **except echo-bot** (127,045 against 137,989 B). The section the agent added to `docs/firmware-size-audit.md` in the worktree gives the reason: echo-bot "no longer gets the thread-only allow-list" (the removed `PURE_CLASSES` list), so its unpruned package grows to 137,989 B and pruning takes it to 101,568 B. That is the agent's own explanation (**unverified**); see section 9.
+- **VA firmware** (from the same doc section, **unverified**; phase-1 code base, no phase-2 changes): `--no-prune` 3,958,464 B (94.38%) → pruned 3,703,792 B (88.31%), −254,672 B. `.flash.text` −238,408 B, `.flash.rodata` −16,256 B, linked `.fixed` image 24,596 → 21,603 B, static internal RAM unchanged at 167,243 B. 49 functions are removed: the TLS `Server` class, 28 Canvas2D `Context` methods, seven `Context` getters and three setters, an object-spread helper, `Device.close`, `Device.setVolume`, `Parser.digit` and the TLS and UDP `Socket.info` methods. No device was flashed.
+- **Typeflow tests:** one run had a failure ("dynamic keys keep every member…"); later runs passed.
+- **Related tests, first "batch A" run** (ended about 12:07): 477 tests, 464 pass, 11 fail, 2 cancelled.
+  - `tests/canvas-context.test.mjs` failed several tests with "A callback capture must reference a lexical variable in the enclosing scope".
+  - `tests/language-compatibility.test.mjs` timed out (1,200,000 ms) while other trees were running AOT tests.
+  - `tests/thread-compiler.test.mjs` expected `UVMY` and got `UVMQ`; the agent then changed the test (7.2), and the file passed 9/9.
+- **Batch A rerun** with the final code, about 12:19–12:31: 55 test files, 438 tests, 438 pass, 0 fail. It included `canvas-context`, so that failure is fixed in the current code. `language-compatibility` was left out of the rerun.
+- **Not known yet:** whether `tests/language-compatibility.test.mjs` fails on the base tree as well. Run it alone with `--test-concurrency=1`, once in the S1 worktree and once on the base tree, before accepting stage P.
+- **`UVM_REQUIRE_LLVM=1 npm.cmd run test:aot`** ended about 12:57: 20 tests, 16 pass, 2 fail, 2 cancelled, exit 1. The main test "LLVM AOT executes the same verified packages as the interpreter" hit its 1,200,000 ms timeout after 15 subtests passed; "native executable relocates with external assets" was cancelled, and "benchmark protocol excludes serialization" and "invalid packages never produce an executable" could not start. This is the same pattern as phase 2's first `test:aot` run (5.5), which passed 21/21 when rerun alone. Rerun it alone before accepting stage P.
+
+### 7.5 Left in this workflow
+- **Stage P:** finish the voice-assistant firmware build into `out/s1/voice-assistant`. The Git Bash attempt failed with ESP-IDF's "MSys/Mingw is not supported"; it was retried from PowerShell and is running. Then finish batch A and write the report.
+- **S1a part 1, `impl:sound-rules-S1a`:**
+  - `compiler/sound.mjs` enforces every rule of design section 4.1 at every assignability site:
+    - no `any`;
+    - `as` only as an upcast or `as const`, plus smart downcasts proven by type flow;
+    - contravariant method parameters; invariant mutable fields and elements;
+    - numeric kinds disjoint from `number`;
+    - nominal classes;
+    - narrowing only for const locals and never-reassigned parameters;
+    - no `!:`;
+    - two-phase constructors;
+    - no holes;
+    - no non-Promise thenables;
+    - `yield` typed `TNext | undefined`.
+  - Also: the SilicTS lib without `any`, `at()`, `tests/sound-types.test.mjs` and a violation list in the scratch folder.
+- **S1a part 2, `impl:migration-S1a`:** migrate the SDK, examples, tests and docs without weakening rules.
+  - Emitted bytecode must be unchanged except for pruning and `at()`.
+  - Write `docs/sound-types.md`, update the libraries, classes, numeric-types and async guides, and add the AGENTS.md paragraph.
+- **Review:** a soundness adversary with at least 60 new probes that tries to get a wrongly-kinded value past the compiler, including pruning soundness. A consistency and usability review: about 30 idiomatic programs, false positives, error messages, docs.
+- **Fix:** close every hole with a rule.
+- **Verify:**
+  - rerun the tests;
+  - compare every example package with the baseline;
+  - build seven firmware images and run verify-firmware;
+  - write `E:/Software projects/Other projects/SilicTS/out/overnight/phase-s1a.patch` and list its overlaps;
+  - rerun five of the strongest probes.
+
+### 7.6 How to revert
+The work lives only in its worktree. To discard it:
+1. Remove the junctions inside its `.cache` folder with `cmd /c rmdir`, one link at a time.
+2. Run `git worktree remove --force "E:/Software projects/Other projects/SilicTS-s1"`.
+
+Get the user's approval first.
+
+## 8. In-progress work: what each remaining stage was asked to do
+
+The complete prompts are in the scripts in [status/workflows/](status/workflows/). Here they are in summary.
+
+**Which scripts matter.** Only three scripts hold unfinished work: `phase2-native-quick-wins-wf_d687caeb-ee9.js`, `phase3a-hot-paths-wf_e89f89bf-378.js` and `stage-s1a-p-sound-types-wf_ffade44e-d97.js`. The others are kept for reference. The design, audit, size, board-check, typed-lowering and `review-ffi-std-websocket` runs are finished (every stage "done" in `status/live-status.md`). `ffi-simulator-*`, `gpt-live-protocol-and-fit`, `review-console-input-removal`, `review-owner-wait`, `review-voice-assistant`, `runtime-change-regression-review` and `voice-assistant-feasibility` are older work from before this effort; `status/live-status.md` does not track them, and they need no continuing.
+
+**Stale entries in `status/live-status.md`.** `sound-types-design (wf_8a1c54f5-a24)` shows four stages "in progress or cut off". That run was superseded by `wf_ff19dc8f-5db`, whose stages are all done (reports in [status/reports/wf_ff19dc8f-5db/](status/reports/wf_ff19dc8f-5db/)). `handoff-plan-docs (wf_73c523d4-79c)` is the documentation task that wrote this folder. Neither needs continuing.
+
+**Running a stage without the Claude workflow runner.** Each `agent(...)` call in a script is one stage. Its prompt is the template string passed to it, with `${COMMON}` (defined at the top of the script) prepended; read both. Do the task yourself in the named tree, then do the review, fix, board and verify prompts that follow it in the same script, in order. Board and verify stages run only when the script is given `args.board`; run them by hand once the user says the board is connected. Scratch paths in the prompts are mapped to their copies in [design/README.md, "Scratch-path map"](design/README.md#scratch-path-map).
+
+**Before you edit a tree, make sure no agent is still working in it.** Check that no `node`, `cargo`, `clang` or `idf.py` process runs from it, for example in PowerShell `Get-CimInstance Win32_Process | Where-Object CommandLine -like '*SilicTS-p3*'`, and that none of its files changed in the last 15 minutes.
+
+Every stage shares these rules:
+- never commit, stash or change branches;
+- never read `examples/*/config.ts`; worktrees may copy them byte-for-byte without printing;
+- follow AGENTS.md;
+- per-stage tests are `cargo test --workspace`, `UVM_REQUIRE_LLVM=1 npm.cmd run test:aot` and the related node files, not the full `npm test`;
+- use `npm.cmd` on Windows.
+
+While the board is absent, every stage builds firmware and runs `node tools/verify-firmware.mjs`, and lists board checks as DEFERRED.
+
+### 8.1 Phase 2 (`phase2-native-quick-wins`)
+1. **Fix (running):**
+   - Verify each review finding and fix the real ones.
+   - Run the per-phase tests: cargo, test:aot and node files including register-allocation, fixed-firmware, firmware-validation, language-v34 and source-debug.
+   - Rebuild `out/p2/{benchmark,widgets-test,smart-hub-test,music,wifi-server,timers}` and `out/voice-assistant-p2`, and run verify-firmware on each.
+   - Report sizes against `out/p1/*` and 3,958,304 B.
+
+   **Left:** the batch-3 rerun of the three files that timed out in batch 2 (5.5), then the report.
+2. **Board (deferred; runs only with `args.board`):**
+   - Flash with `node tools/upload-firmware.mjs out/p2/<name> --port COM46 --baud 460800`, holding `out/com46.lock`, and confirm `Board: ES3C28P`.
+   - Capture the benchmark for at least 60 s and compare its medians with the phase-1 medians. If needed, flash `out/p1/benchmark` again and alternate.
+   - Check timers, widgets-test, smart-hub-test, music and wifi-server against the phase-1 behaviour.
+   - Report PASS/FAIL/BLOCKED with evidence, and the table (case, p1, p2, change %).
+   - Leave the board on the benchmark or timers firmware.
+3. **Verify (deferred):**
+   - Recompute the medians from the raw BENCH lines and confirm every PASS against the evidence.
+   - List the phase-2 files: the diff against HEAD minus the phase-1 files.
+   - Report residual risks.
+4. **Lead:** save `out/overnight/phase-2.patch`.
+
+### 8.2 Phase 3a (`phase3a-hot-paths`)
+1. **Compiler fixes (running):** see 6.3. The same opcodes are kept, and UVM37 is unchanged.
+2. **Review:**
+   - A correctness and parity reviewer looks at quota decisions, GC, enumeration order, accessors on Shaped instances, field initialization order, private brands, for-of corner cases, JSON edge cases and thread transfer, using probe programs run in the interpreter, in desktop AOT and in Node.
+   - A performance and consistency reviewer checks the claimed wins, new hot-path costs, docs and AGENTS.md wording, rustfmt and tabs, and the config recommendation.
+3. **Fix:**
+   - Apply the fixes and run the tests.
+   - Rebuild into `E:/Software projects/Other projects/SilicTS-p3/out/p3a/`: benchmark (default config), `benchmark-best` (f4, if clearly better), widgets-test, smart-hub-test, music, wifi-server and timers. Run verify-firmware on each.
+   - Write `E:/Software projects/Other projects/SilicTS/out/overnight/phase-3a.patch`, excluding `out/`, `.cache` and scratch mechanisms, and list the overlaps with the main checkout.
+4. **Board (deferred):**
+   - Benchmark for at least 60 s, compared with p1 and with the config agent's default rebuild, to separate code wins from layout noise; also `benchmark-best`.
+   - The same example checks as phase 1.
+5. **Verify (deferred):** independent re-check of the evidence and test counts.
+
+### 8.3 Stages P and S1a (`stage-s1a-p-sound-types`)
+See 7.5. Order: P (running) → S1a part 1 → S1a part 2 → Review (two reviewers in parallel) → Fix → Verify. Verify writes `out/overnight/phase-s1a.patch`. No board stage.
+
+### 8.4 After these three
+This order is from the README and `out/overnight-report.md` (copy: [status/overnight-report.md](status/overnight-report.md)); the details are in [roadmap.md](roadmap.md).
+1. Merge phase 2, then 3a, then P + S1a.
+2. Run the tests and a combined board check.
+3. Adopt f4 as a builder setting.
+4. Continue with stage 3b and S1b.
+
+The full `npm test` runs once at the end of that sequence.
+
+## 9. Differences between agent reports and the actual trees (found while writing this file)
+
+1. **Always-fail baseline count:** Task B recounted the voice-assistant "always falls back at entry" baseline as 27; the lead's task text said 24. The difference comes from the counting method, not from a code change.
+2. **Overwritten build:** `out/voice-assistant-p2` no longer holds Task A's build. Task A reported 3,827,088 B; the folder now holds the fix-round build, 3,658,528 B, written at 11:14. Anyone checking Task A's numbers against that folder will see a mismatch.
+3. **Phase-2 file lists in the reports are incomplete:**
+   - `tests/native-calls.test.mjs`, added by the fix round;
+   - the rustfmt-only hunks in `runtime/src/tests.rs`, `assets.rs` and `resources.rs`;
+   - `package.json`, whose benchmark scripts show up in the phase-2 diff against the base tree but belong to the phase-1 board check.
+4. **Stale `git status` entries:** nine files show as modified in the main checkout's `git status` but have no content diff (5.8). Do not include them in phase-2 patches or reviews.
+5. **`package.json` is in no base:** its benchmark scripts are neither in `phase-1.patch` nor in the base tree `58a09847…`, so the worktrees lack them.
+6. **Phase-3a runtime testing is weaker than it looks:** only cargo (785/0/3) is confirmed. Every test:aot and node log stops partway. The "report" of `af3d868444f9f01d9` is a placeholder.
+7. **Unreported test change:** `tests/library-aot.test.mjs` (+56) in the phase-3a worktree was added by `af3d868444f9f01d9` and is described in no report.
+8. **New file since the earlier reading:** the S1 worktree now also changes `tests/thread-compiler.test.mjs` (expects `UVMQ`).
+9. **`--no-prune` difference:** the S1 agent's check found echo-bot's `--no-prune` package (137,989 B) larger than its baseline (127,045 B). This contradicts the requirement that `--no-prune` reproduces the unpruned package. At 12:40 the agent's size-audit text explains it: removing the thread SDK's `PURE_CLASSES` allow-list means `--no-prune` no longer prunes echo-bot's thread classes (7.4). The S1a Verify stage must confirm that explanation, and the roadmap's acceptance wording ("`--no-prune` reproduces the unpruned package") should then say "the unpruned package of the new compiler".
+10. **Pre-existing bug fixed in phase 3a:** the compiler agent fixed a `super`-in-arrow bug in `compiler/async.mjs` (6.3). It predates phase 3a and should be called out in that phase's report and patch description.
+11. **Config experiments touched the board:** they flashed COM46 while it was present, and the board was left on `out/fw/a-default`. The later `t2-after` flash attempt failed because COM46 was absent. Nothing was flashed after the board went away.
+
+## 10. How to keep this file current
+
+**This file is the change log for the native-performance work.** For every change that lands (a stage finishes, a patch is saved or merged, a board check runs, or a decision changes what was done), append an entry to section 11 and update the summary table in section 1 and the affected phase section. Do not delete history: mark superseded facts instead.
+
+**If you are not Claude** (for example Codex continuing after Claude stopped): the snapshot helper only re-reads the Claude session's transcripts, which stop changing when Claude stops, so `status/live-status.md` will no longer show your progress. Record your own progress here, in section 11, at least at the start and end of each stage and whenever you stop. The helper still refreshes the tree patches in `out/overnight/live/` if you run it.
+
+**Each entry states:**
+- the date and local time;
+- the workstream and stage;
+- the tree and base;
+- the files changed, with a one-line description each;
+- package, ABI or format changes;
+- docs and AGENTS.md changes;
+- tests run, with exact counts and log locations;
+- builds, with app image and static RAM;
+- board results and where the raw captures are;
+- review findings and their resolution;
+- known issues;
+- how to revert.
+
+**Further rules**
+- Mark anything not confirmed by a finished report or an independent check as **unverified**.
+- Copy needed text evidence into `docs/plans/design/` or a new folder under `docs/plans/`. Never copy binaries, packages, ELF files, `.bin` or `.uvm` files, `config.ts` files, or any log line that contains a Wi-Fi network name or a key.
+- After writing, search the new text for credentials and remove any.
+- Record plan changes in [roadmap.md](roadmap.md), not here.
+
+## 11. Entries
+
+- **2026-12-11 12:10:** this file was written from the trees, the workflow journals and the reports. It covers phase 1, the benchmark example, phase 2 (fix round running), phase 3a (task 3 running) and stage P (running). The next entries should record the phase-2 fix report, the phase-3a review and fix, and the S1 reports as they land.
+- **2026-12-11 12:50:** cold-start review of `docs/plans/` applied (documentation only; no code changed). Sources: the 12:40 live patches, the scratch test logs (evidence not preserved) and the agents' transcripts; everything below is **unverified** until each stage's report exists.
+  - **Phase 2 (5.5, 5.9):** node batch 2 ended at 12:30 with 64 tests, 52 pass, 6 fail, 6 cancelled. All 12 failed or cancelled tests are timeouts or "parent finished" cancellations in `iterator-generators-aot`, `native-aot-numeric` and `native-records`, under load from three trees. Batch 3 reruns them one file at a time; it was still running at 12:50 with no failure so far.
+  - **Phase 3a (6.3):** the worktree has 22 changed files. The final interpreter node batch passed 199/199 at 12:41; the VA package is 187,983 B; `test:aot` was running.
+  - **Stage P (7.2, 7.4):** 14 changed files, adding `docs/firmware-size-audit.md`. The batch A rerun passed 438/438 (55 files, `language-compatibility` excluded); the earlier `canvas-context` failure is gone. The VA firmware measured by the agent shrinks from 3,958,464 to 3,703,792 B on the phase-1 base. The echo-bot `--no-prune` difference has an explanation from the agent. `test:aot` was running.
+  - **Overlaps (section 2):** recomputed. New: `docs/firmware-size-audit.md` (main and s1), `compiler/index.mjs` and `docs/classes-guide.md` (p3 and s1).
+  - **Other fixes:** the overnight journal was copied to [status/overnight-report.md](status/overnight-report.md); `read-tree HEAD` was added to the diff recipe; the live patches were noted to include `docs/plans/`; the wifi-server package sizes were marked as not comparable; PSRAM units were corrected to KiB.
+- **2026-12-11 12:58:** test logs read again (scratch logs, evidence not preserved; **unverified**).
+  - **Phase 2 (5.5):** batch 3's one-file rerun of `iterator-generators-aot` timed out again at 1,200,000 ms with 12 of 14 subtests passed and 2 cancelled, while the other trees ran `test:aot`. Load is still the likely cause, but a slower native compile after phase 2 is not ruled out; compare durations with the base tree.
+  - **Stage P (7.4):** `test:aot` ended with 16 pass, 2 fail, 2 cancelled: the main test's 1,200,000 ms timeout, no assertion failure. Rerun alone.
+  - **Phase 3a (6.3):** `test:aot` still running, 12 subtests passed.
+  - **Line endings (5.8):** the `runtime/src/*.rs` files listed as line-ending-only are byte-identical to `HEAD`; nothing to restore.
+  - **Navigation:** [design/README.md](design/README.md) gained a scratch-path map and notes on the design's numbers and §11 links; [design/typed-lowering-design.md](design/typed-lowering-design.md) gained one provenance note in §0.1; section 8 of this file now says which workflow scripts matter, which `status/live-status.md` entries are stale, and how to run a stage by hand.
+- **2026-12-11 13:30 (Claude stopped; handover to Codex).** The user asked Claude to stop and hand over. All workflows, monitors and the snapshot helper were stopped; no agent is running in any tree.
+  - **Phase 2:** the fix stage finished (report `status/reports/phase2-native-quick-wins/06-fix-review-findings.md`): all four review findings fixed; cargo 792/0/3; `test:aot` 21/21 alone. Patch: `out/overnight/phase-2.patch` (against the worktree base tree, without `docs/plans/`). Board check pending.
+  - **Phase 3a:** the compiler step (#6 decorator-free classes, #4 for-of index loop) was cut off in its final AOT parity run, with no report. Its logs, copied to `out/overnight/logs/p3a-compiler/`, show two possibly real AOT failures: the for-of mutation/holes test and the async enumeration/switch capture test. Some node-batch failures may be load.
+  - **Stage P:** cut off while running batch B, with no report. Logs are in `out/overnight/logs/s1-typeflow/`: batch A rerun 438/438, `language-compatibility` 39/39, `test-aot-rest` 5/5.
+  - [NEXT.md](NEXT.md) lists the exact remaining steps.
+
+- **2026-12-11 (Codex resumed).** User confirmed Claude workflows, watchers and snapshot helper are stopped. Continuing from NEXT.md in the existing main, SilicTS-p3 and SilicTS-s1 trees; base commit remains 448b9fda5.
+  - Phase 3a: investigating the two unfinished AOT failures first; one tree at a time owns the heavy test slot. Independent read-only review covers storage accounting/shaped classes/GC.
+  - Stage P: auditing the existing type-flow implementation and reconstructing its pending tests before continuing strict-typing S1a.
+  - Phase 2: preserving completed implementation and review fixes; isolated iterator-generators-aot rerun remains queued.
+  - No commits, flashing, serial access or billed voice-assistant runs. Board checks remain DEFERRED until the user confirms the device is connected. Current work adds no package or ABI change.
+
+- **2026-12-11 (Codex review and direction).** The user reiterated the agreed direct typed-native route: ordinary language operations should become native operations without runtime dispatch/type lookup; kernel services remain. No additional dynamic-runtime tuning is being added.
+  - Read-only Phase 3a runtime review against 58a09847fc286616fefad011c1ed2b5c1c142370 found no concrete correctness defect in storage-bound accounting, shaped class stores, JSON decoding or GC changes. This is a code-review result, not new test or board evidence.
+  - Corrected roadmap claims: #1c lazy room() pruning was not implemented. Existing weak-registry scans also determine GC thresholds; a capacity-only shortcut would alter collection scheduling. Deferred in favor of typed-native work.
+  - #12b changes graph hashing only. Existing try_reserve calls occur when capacity is exhausted; no reserve-policy optimization is claimed.
+  - Current compiler investigations and Stage P soundness fixes are prerequisites, not a change to the agreed runtime-kernel boundary. No package/ABI change, build or board result in this entry.
+
+- **2026-12-11 (board availability).** User confirmed they are at the office without the board and authorized firmware compilation/verification. Hardware checks remain DEFERRED; no COM46 access or flashing.
+
+- **2026-12-11 (S1a integration review).** Added [S1a integration checklist](design/s1a-integration-checklist.md): complete cast evidence, constructor effects, explicit trusted library identity, at() result normalization and stage boundaries. This is planning evidence only; S1a implementation is not yet enabled. The static-spread question stays open and AOT guards remain until typed IR and verification justify removal. No code, package or ABI change.
+
+- **2026-12-11 (Phase 3a isolated core validation).** In SilicTS-p3, UVM_REQUIRE_LLVM=1 tests/aot.test.mjs with test concurrency 1 passed 20/20, with 0 failures, cancellations or skips (601.7 seconds). Log: SilicTS-p3/out/codex-handoff/aot-initial.log. No production source changes were needed. The two new for-of fixtures and async enumeration fixture belong to collections-aot; their separate focused parity run is still pending. No hardware performance claim or board check.
+
+- **2026-12-11 (review checkpoint; implementation paused).** User asked to review runtime helpers and confirm the architecture. No S1a implementation, merges, firmware builds or commits have started. All validation processes are stopped.
+  - **Phase 3a:** isolated core AOT 20/20 (601.7 s); three targeted collection fixtures plus parent 4/4 (125.7 s); two new class/layout fixtures 2/2 (84.3 s). Required LLVM, concurrency 1, Node/interpreter/native O0/O2 parity where applicable. No production source change or for-of fix was necessary. Logs: SilicTS-p3/out/codex-handoff/{aot-initial,collections-focused,classes-focused}.log. Formal final reviews, firmware builds and integration remain pending.
+  - **Stage P:** only SilicTS-s1/compiler/typeflow.mjs and tests/typeflow.test.mjs changed. Fixes cover erased-assertion key pruning, construction effects, constructor replacement objects and computed delete-key effects. Added conservative summary metadata with proofComplete:false; it is not sound-cast evidence. Two focused regressions passed. Earlier full typeflow run was 16/17: the old aggressive voice-assistant pruning expectation no longer holds after conservative dynamic-key handling. Final edits/tests have NOT been validated; complete this before accepting Stage P. Reviewer independently confirmed pruned/unpruned constructor replacement and computed-delete outputs with the existing interpreter.
+  - **Still queued:** main checkout iterator-generators-aot isolated rerun; Stage P final focused suite, baseline package/snapshot comparisons and pending AOT batch. Board checks remain DEFERRED. No fresh size or MCU-performance claim.
+
+- **2026-12-11 (work resumed after architecture confirmation).** User explicitly approved completing the pending Claude work and continuing the agreed typed-native plan. Final acceptance requires emitted MCU language operations to avoid shared interpreter execution helpers; native allocation/scheduling/drivers remain kernel services. Verification must inspect generated IR and linked firmware, not infer architecture from timing alone.
+  - Main checkout: isolated iterator-generators-aot rerun started, the only heavy AOT job.
+  - SilicTS-p3: finishing review, phase patch and build runner; no new runtime tuning.
+  - SilicTS-s1: final conservative pruning tests/package evidence; inactive S1a standard-library groundwork prepared separately to preserve the Stage P comparison. No soundness enforcement or guard removal activated yet.
+
+- **2026-12-11 (Stage P validation; S1a groundwork).** SilicTS-s1 focused typeflow suite 20/20 and application snapshots 10/10 passed (30/30 total, 70.84 s). All 42 examples compile; current no-prune package sizes match archived comparisons and the preserved voice-assistant no-prune package is byte-identical. Current VA package reduction is 3,742 bytes (216,350 to 212,608); final firmware saving is not yet measured. Evidence: SilicTS-s1/out/codex-handoff/typeflow-review.md and stage-p-packages.json. Integration/AOT batches remain queued.
+  - Added planned S1a sequence access in compiler/sequence-at.mjs, compiler/library.mjs and compiler/buffers.mjs, plus tests/sequence-at.test.mjs and library-guide documentation. Array/string at() evaluates operands once, uses relative indices and returns undefined outside bounds. Buffer/PackedArray absence is normalized from the old selector null to source-level undefined; successful packed values keep exact bits. Existing opcodes only: no new runtime entry point, ABI or package format. Four focused Node/interpreter tests passed; AOT validation queued.
+  - Soundness-pass and no-any standard-library implementation are underway independently; enforcement is not yet wired into compiler/index.mjs. Current Stage P summaries explicitly are not proof for removing AOT guards.
+
+### 2026-12-11: completed isolated Phase 2 check and integrated Phase 3a
+
+- Main isolated iterator-generators-aot passed 15/15 (14 fixtures plus parent), O0/O2, 630.1 seconds; log: out/codex-handoff/phase2-iterator-generators-aot.log.
+- Applied reviewed out/overnight/phase-3a.patch into main after a clean git apply --check. The pre-merge files are saved in out/codex-handoff/main-before-phase3a.json; the real index is untouched and nothing is committed.
+- Stage P integration snapshots passed 9/9 in the s1 worktree. Its remaining original AOT/batch checks are running serially before soundness activation.
+- S1a groundwork includes an inactive compiler/builtins.mjs registry that binds trust to the actual selected declaration symbols/content, not arbitrary .d.ts filenames. No firmware/runtime behavior has changed from this groundwork.
+- Physical timing/RAM gates remain pending: the user has no board at the office. This integration is not a claim that final typed native lowering or hardware performance validation is complete.
+
+### 2026-12-11: integrated build verification and S1a migration checkpoint
+
+- Main Phase 2 + Phase 3a: cargo test --workspace passed 804 tests, 0 failures, 3 ignored (71.8 seconds). Log: out/codex-handoff/main-p2-p3-rust.log.
+- ES3C28P benchmark firmware compiled and passed verify-firmware: 880,864 application bytes, no external assets, GUI/network/storage/audio/thread support omitted. Widgets firmware compiled and passed verification: 1,103,056 application bytes plus 949,180 external asset bytes; GUI linked, networking omitted. Both use fast-only dispatch; physicalExecutionTested is false. Builds are under out/p2-p3/; logs under out/codex-handoff/.
+- Stage P isolated core AOT passed 20/20; final targeted class/collection/iterator suite passed 63/63. The inherited broad batch was stopped intentionally after 40 passing checks and no assertion failures: its duplicate long matrices are deferred to the final merged suite. It is not recorded as a full pass. Additional bounded actual-key proofs and their regressions are being finalized before refreshing the phase patch.
+- S1a SDK migrations in the s1 worktree give thread/HTTP native handles compile-time payload/kind identity, remove fabricated Canvas casts, and remove any from UI/timer declarations. Thread and Canvas probes preserve emitted packages byte-for-byte; HTTP handle-only changes also preserve bytes. The HTTP JSON response boundary now explicitly rejects JSON.stringify(undefined), adding 125 bytes in the focused package. No extra native dispatch or binding version is introduced. Soundness enforcement and the noLib switch remain inactive until migration checks pass.
+- The user clarified the direct-memory acceptance example is Uint8Array, not raw ArrayBuffer. S1b/S1c must emit direct byte loads/stores, retain only unproven bounds checks, and remove bounds checks when verified range facts permit it. Inspect LLVM/MCU code for per-element helper calls, boxing and redundant conversions; compare with equivalent safe native loops. Current Uint8Array language reads remain ordinary number; PackedArray<u8> reads are u8. Do not claim the current transitional AOT path already meets this acceptance criterion.
+- No commits, serial access, flashing or hardware performance claims. Final removal of shared interpreter execution helpers still depends on verified typed IR and native lowering.
+
+### 2026-12-11: Stage P integration and enforced S1a worktree checks
+
+- Main includes Stage P after preserving Phase 3a capture rules; combined typeflow/application checks passed35/35. Seven frozen-source no-prune packages match their saved baselines byte-for-byte. Additional bounded actual-string-key proofs remove no extra bytes from those seven applications. Stage P is not a complete type proof.
+- S1a in SilicTS-s1 now selects sdk/lib/silicts.d.ts with noLib and enforces validateSoundTypes before generation, including exact builtin/native-binding identities and strict optional/override/return options. Main does not yet contain S1a. The SDK-only preview reaches zero diagnostics; example and test migrations and independent reviews are ongoing. No package/ABI change or native guard removal in this stage.
+- Canvas retains readonly native-projected operations with actual receiver identity; private save/restore storage is proven from its fresh-record origin without runtime wrappers. Known nullable SDK handles use stable const snapshots. Shared.update now returns the stored frozen snapshot through the existing read boundary, correcting its former mutable callback-result assertion. This correctness change is not byte-identical.
+- HTTP buffer snapshots preserve Node/interpreter behavior in10 focused offline checks and preserve the22478-byte fixture. WebSocket headers now reject explicit non-string values at the boundary; valid wire output is unchanged, focused fixture+135B. No network or device access was used.
+- The JSON benchmark retains its consumed numeric id validation outside the measured loop. The compiler now recognizes checked unknown values narrowed to object & Record<K,unknown>; scalar brands and native storage keep specialized classification. Focused integration exposed further source-check false positives and legacy fixtures requiring migration; these are not recorded as a full pass.
+- Buffer baseline:11783-byte package,749648-byte verified app,86795-byte static internal RAM, no external assets or GUI/network/storage/audio. Interpreter matches Node28/28 lines. Indexed accesses still call uvm_aot_buffer_op (131 buffer helper sites total); direct byte loads remain a typed-native acceptance requirement. Evidence: out/codex-handoff/buffer-native-baseline.md. No MCU timing measurement.
+- User reiterated: spend more compiler time to eliminate removable MCU work, preserve safety and use selective inlining. No commits, serial access or flashing.
+
+- **2026-12-11 (COM3 basic board available).** User connected an ESP32-S3-N16R8 basic dev board on COM3 USB OTG and authorized basic tests. It has no display/audio hardware. Port enumeration confirms COM3. A minimal isolated board profile and bounded capture helper are prepared under out/com3-native/; first buffer firmware build is running. This supersedes the no-hardware status only for those basic checks; no ES3C28P GUI/audio result is implied. S1a focused O0/O2 LLVM parity passed1/1 (44.0s), log SilicTS-s1/out/s1a/source-integration-aot.log.
+
+- COM3 buffer build/verification passed:726144 application bytes,76987 static internal RAM, no GUI/network/filesystem/audio/peripheral drivers. Upload stopped during the read-only chip probe with no flash write: esptool reported no serial data. A direct probe confirmed the cause; user asked to enter download mode. Corrected uploader failure reporting to retain esptool stdout when stderr is empty, so this error is visible.
+
+### Codex S1a final source pass and COM3 availability (2026-12-11)
+
+- The user connected a basic ESP32-S3-N16R8 at COM3 on USB OTG, without display/audio. A minimal external board profile and verified buffer firmware are saved under out/com3-native. The application image is 726144 bytes with 76987 bytes static internal RAM; no GUI, networking, filesystem, audio or peripheral driver group is selected. The upload stopped at the esptool flash-ID probe with no serial response; no flash was written. Manual download-mode readiness is pending. COM46 display/audio gates remain deferred.
+- S1a now enforces source rules before lowering. Exact SDK/native identity hardening passed the focused trust checks. All 42 examples pass the compile/pruning inventory (public configuration templates; no application execution), and the pruned packages never exceed their corresponding no-prune sizes. Native-capable state<T> now names NativeNumeric explicitly in its generic constraint.
+- The final combined source suite found one checker crash at an assignment target without a property receiver (248/249 passed). It is being corrected before integration; the isolated AOT suite and remaining source-fixture migrations are running. These are source-proof prerequisites, not evidence of helper-free native field/index access.
+
+- S1a isolated core AOT completed:20/20 passed with UVM_REQUIRE_LLVM=1 (522.9s). Native/interpreter parity includes UI events, examples, scalar operations, exception/finally completion, budgets, watchdogs, serial payload lifetime and external-asset relocation. Buffer/async source and interpreter checks28/28 passed, including the full buffer example against Node. No hardware timing or guard-free field/index claim is made.
+
+### COM8 board check and typing-policy pause
+
+The user directed the retry to COM8. Upload and flash hashes succeeded; detected16MiB flash and8MiB PSRAM. Both buffer startup/reset runs match all28 Node reference lines; no timing claim. Root paused dependent S1a source migrations/merge after the user stated no unknown types, which is stricter than the saved unknown-at-boundaries design. Scope clarification is pending; all agents and command sessions are stopped. Main and all uncommitted work remain intact.
+
+
+## Approved strict-type contract (2026-12-11)
+
+The user approved rejecting both any and unknown in application code and SDK APIs. Concrete types, resolved generics and explicit closed unions are required before native generation. Compiler analysis may use unresolved placeholders internally, but must resolve them or diagnose before emission. No catch-all replacement alias is permitted. External data is validated into declared types; errors use concrete contracts. S1a migration has resumed in SilicTS-s1; main merge remains gated on validation. This is source-contract enforcement, not evidence that typed native lowering or guard removal is complete.
+
+
+### S1a merge gate: strict contracts and SSR correction
+
+The user asked when SilicTS-s1 will merge. The integration point is the completed S1a source-contract milestone, before S1b typed IR and S1c native lowering. All42 examples compile with public configuration overlays; no private configs were read and no example services were started. The final combined source batch passed344/348: loose-equality native fixture nesting and genuine-generator completion expectations caused the failures, and their focused corrections pass. The SDK/project checker and Error catch projection remain concrete; no any/unknown escape hatch was added.
+
+A final native declaration audit found that SSR snapshot<T>(T):T|Error was not honest: its old JSON normalization changed native numeric kinds, nonfinite values, optional fields and class objects. A bounded version2 snapshot correction is in progress before freezing S1a: preserve successful data types and isolation, reject unsupported props, keep quotas and cleanup. This is a semantic safety correction, not a claim that S1a removes native runtime language helpers. Main integration and post-merge AOT/firmware checks remain pending. No commits.
+
+
+### S1a main integration
+
+Applied the reviewed delta from frozen StageP tree bfe76effd75008afff1ebe5d965c87962f767845, rather than copying S1 compiler files over main.93 files applied cleanly; AGENTS.md, SSR guide and three test fixtures were reconciled with both sides preserved. Main Phase3 direct class construction, async handling, for-of and storage accounting remain. Before-merge files and the patch are retained in out/s1a-main-merge; the real Git index and commits were untouched.
+
+Main SDK/project checks report zero diagnostics with public configuration overlays; all42 examples compile. Focused source/interpreter tests322/322 and classes39/39 pass. An obsolete Music renderer fixture was migrated to explicit i32/u8 state values. A snapshot metadata test was corrected to use Registry operations instead of bypassing Phase3 accounting; the production accounting assertion was preserved. Final Rust/native execution/firmware logs remain the completion gate.
+
+
+### S1a merge validation completed
+
+Main is now the active tree for S1b. SilicTS-s1 remains a backup; the initial integration patch is not a replacement for subsequent fixes in main. No commit, index update, serial access or firmware upload was performed.
+
+Main validation: SDK/project zero diagnostics; 42/42 example compilations with public config overlays; 322/322 focused source/interpreter tests; 39/39 class tests; Rust workspace 806 passed and 3 intentionally ignored. Core AOT completed with one failing scalar-guard fixture plus its parent failure: the fixture still used prohibited any/unsafe calls, and valid explicit undefined/default arguments exposed a checker bug. The corrected fixture preserves all native assertions and passes its isolated LLVM rerun. A separate source rejection test covers the now-prohibited calls. The checker correction admits undefined only where an initializer replaces it, including tuple spreads, and excludes replaced undefined from generic inference; all 217 sound-type tests pass and independent probes found no new soundness hole. Core cases therefore pass across the full run and targeted rerun, not a claimed fresh full-matrix rerun.
+
+SSR LLVM parity passes at O0/O2 and reset, including exact native snapshot values and async isolation. Snapshot v2 rejects v1 packages, which must be rebuilt. Buffer firmware built and passed verify-firmware: 726128 application bytes (previous baseline 726144), 76987 static internal RAM bytes (unchanged), 11797 package bytes, zero external assets; no GUI/network/storage/audio selected. Physical execution was not tested for this build, and no speed gain is claimed. Logs and verification: out/s1a-main-merge/.
+
+The full npm suite and GUI/audio board checks remain final sequence gates. Next work is verified typed IR and native lowering; shared language-operation helpers have not been removed by S1a.
+
+
+### Local checkpoint authorized after S1a integration
+
+The user authorized a local commit of the completed native-performance and S1a changes, explicitly without publishing. This checkpoint retains the verified implementation, regression tests, SDK/example migrations and continuation documentation. Raw workflow/status artifacts, board captures and generated outputs remain local outside the commit. The preceding validation results apply; no new development, flashing or broad test run was started for this commit. Resume with S1b in main after the pending display-board checks.

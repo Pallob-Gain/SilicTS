@@ -1,9 +1,9 @@
 // SilicTS bounded owner-thread cycle collection. Project license not selected.
 // Ordinary acyclic values retain their reference-counted fast path. Collection
 // subtracts known owning edges from Rc counts; every outside owner is a root.
+use super::object_shapes::LocalMap;
 use super::{async_state, collections, values, ErrorValue, NativeState, Runtime, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::Rc;
 
@@ -37,6 +37,9 @@ pub struct MemoryStatistics {
 #[derive(Default)]
 pub(super) struct State {
     attempted_at: u64,
+    // Below this managed allocation count, and with no pressure flag set, the
+    // collection rule cannot start a collection (see collect_cycles_if_needed).
+    quiet_until: u64,
     pub attempts: u64,
     pub completed: u64,
     pub deferred: u64,
@@ -249,7 +252,9 @@ struct Record {
 #[derive(Default)]
 struct Graph {
     nodes: Vec<Record>,
-    ids: HashMap<(u8, usize), usize>,
+    // Owner-local addresses need no keyed hash. Capacity growth, and with it
+    // the scratch figure the collector limits and reports, is unchanged.
+    ids: LocalMap<(u8, usize), usize>,
     edges: Vec<usize>,
     queue: Vec<usize>,
 }
@@ -494,22 +499,39 @@ impl NativeState {
             + self.asynchronous.promises.len()
             + self.generator_gc_stats().0
     }
-    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
-        let allocations = self
-            .values
+    fn gc_allocations(&self) -> u64 {
+        self.values
             .allocations
             .saturating_add(self.asynchronous.allocations)
-            .saturating_add(self.generator_gc_stats().1);
+            .saturating_add(self.generator_gc_stats().1)
+    }
+    /// The GC boundary of ordinary-value instructions. Inside the quiet window
+    /// it costs one comparison and three flag loads.
+    #[inline(always)]
+    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+        if self.gc_allocations() < self.gc.quiet_until
+            && !self.values.gc_requested.get()
+            && !self.asynchronous.gc_requested.get()
+            && !self.buffers.gc_requested
+        {
+            return false;
+        }
+        self.collect_cycles_when_due()
+    }
+    #[cold]
+    #[inline(never)]
+    fn collect_cycles_when_due(&mut self) -> bool {
+        let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
+        let containers = self.values.objects.len()
+            + self.values.arrays.len()
+            + self.values.tables.len()
+            + self.values.iterators.len();
         // Being close to a node quota does not itself mean the graph changed.
         // Retry that pressure only after another allocation; otherwise every
         // managed read on a large, fully reachable heap would rescan it.
         let node_pressure = allocations != self.gc.attempted_at
-            && (self.values.objects.len()
-                + self.values.arrays.len()
-                + self.values.tables.len()
-                + self.values.iterators.len()
-                >= 1008
+            && (containers >= 1008
                 || self.asynchronous.cells.len() >= 248
                 || self.asynchronous.closures.len() >= 248
                 || self.asynchronous.promises.len() >= 248
@@ -518,23 +540,44 @@ impl NativeState {
             || self.asynchronous.gc_requested.get()
             || self.buffers.gc_requested
             || node_pressure;
-        if count == 0 {
-            return false;
-        }
-        if !pressure
-            && (count < 64
-                || allocations.saturating_sub(self.gc.attempted_at) < ALLOCATION_INTERVAL)
+        if count == 0
+            || !pressure
+                && (count < 64
+                    || allocations.saturating_sub(self.gc.attempted_at) < ALLOCATION_INTERVAL)
         {
+            // Every tracked list grows by at most one entry per managed
+            // allocation and otherwise only shrinks, and the attempt count
+            // changes only by collecting. Until `allocations` reaches the
+            // window's end, no node threshold, count or interval rule can
+            // change this decision; pressure flags are checked on every call.
+            let headroom = [
+                1008usize.saturating_sub(containers),
+                248usize.saturating_sub(self.asynchronous.cells.len()),
+                248usize.saturating_sub(self.asynchronous.closures.len()),
+                248usize.saturating_sub(self.asynchronous.promises.len()),
+                248usize.saturating_sub(self.generator_gc_stats().0),
+            ]
+            .into_iter()
+            .min()
+            .unwrap_or(0)
+            .max(1);
+            let skipping = self
+                .gc
+                .attempted_at
+                .saturating_add(ALLOCATION_INTERVAL)
+                .max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
+            self.gc.quiet_until = if allocations < self.gc.attempted_at {
+                0
+            } else {
+                skipping.min(allocations.saturating_add(headroom as u64))
+            };
             return false;
         }
         self.collect_cycles().reclaimed_nodes != 0
     }
     pub(super) fn collect_cycles(&mut self) -> CollectionStats {
-        self.gc.attempted_at = self
-            .values
-            .allocations
-            .saturating_add(self.asynchronous.allocations)
-            .saturating_add(self.generator_gc_stats().1);
+        self.gc.quiet_until = 0;
+        self.gc.attempted_at = self.gc_allocations();
         self.gc.attempts = self.gc.attempts.saturating_add(1);
         self.values.gc_requested.set(false);
         self.asynchronous.gc_requested.set(false);

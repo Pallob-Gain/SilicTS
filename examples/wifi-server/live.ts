@@ -13,10 +13,10 @@ function ledCommand(text: string): LedCommand | null {
 	const value = parsed.value;
 	if (!parsed.ok || value === null || typeof value !== 'object' || Array.isArray(value)
 		|| Object.keys(value).length !== 3) return null;
-	const command = value as unknown as LedCommand;
-	if (command.type !== 'led' || typeof command.led !== 'boolean' || typeof command.id !== 'number'
-		|| !Number.isFinite(command.id) || command.id % 1 !== 0 || command.id < 1 || command.id > 9007199254740991) return null;
-	return command;
+	const type = value.type, led = value.led, id = value.id;
+	if (type !== 'led' || typeof led !== 'boolean' || typeof id !== 'number'
+		|| !Number.isFinite(id) || id % 1 !== 0 || id < 1 || id > 9007199254740991) return null;
+	return { type, led, id };
 }
 
 class StatusChannel {
@@ -29,7 +29,7 @@ class StatusChannel {
 		await previous;
 		if (this.stopped || this.socket.closed) return;
 		await this.socket.send(JSON.stringify({ type, id, led: this.led.read(), uptimeUs: timer.getMicroseconds(),
-			requests: this.requests(), address: this.network.address, simulated: this.network.simulated }), 5000);
+			requests: this.requests(), address: this.network.address, simulated: this.network.simulated })!, 5000);
 	}
 	// One reader and one self-scheduled push can queue at most two writes.
 	// Always await a command acknowledgement; never replay a lost command.

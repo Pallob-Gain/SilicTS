@@ -7,6 +7,6 @@ export const SDK_MODULES = Object.freeze({
 
 export const NATIVE_BINDINGS = Object.freeze([{
 	source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'snapshot',
-	id: 'silicts.ssr.snapshot', version: 1, minimumVersion: 13,
+	id: 'silicts.ssr.snapshot', version: 2, minimumVersion: 13,
 	parameters: ['value'], result: 'value', effect: 'snapshot',
 }]);

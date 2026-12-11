@@ -1,0 +1,369 @@
+// SilicTS microbenchmark: microseconds per basic language operation.
+// Project license not selected.
+import { timer } from '@silicts/system';
+import type { JsonValue } from '@silicts/json';
+
+// Each case grows its operation count until one timed run lasts at least
+// TARGET_MICROS, so a round stays near two seconds on an ESP32-S3 and on a
+// desktop alike. Reported values subtract the empty loop's cost per step.
+const TARGET_MICROS = 50000;
+/** A multiple of ARRAY_SIZE, so array passes always cover whole arrays. */
+const MAX_OPERATIONS = 1048576;
+const ARRAY_SIZE = 256;
+const ROUND_INTERVAL_MS = 3000;
+
+interface Holder {
+	count: number;
+	left: string;
+	right: string;
+	word: string;
+	key: string;
+	text: string;
+}
+
+class Point {
+	x: number;
+	y: number;
+	z: number;
+	constructor(x: number, y: number, z: number) {
+		this.x = x;
+		this.y = y;
+		this.z = z;
+	}
+}
+
+class Scaler {
+	twice(value: number): number {
+		return value * 2;
+	}
+}
+
+function twice(value: number): number {
+	return value * 2;
+}
+
+const holder: Holder = {
+	count: 3,
+	left: 'hello',
+	right: 'world',
+	word: 'gamma',
+	key: 'kitchen',
+	text: '{"id":7,"name":"lamp","on":true}',
+};
+const point = new Point(1, 2, 3);
+const scaler = new Scaler();
+const values: number[] = [];
+const scratch: number[] = [];
+for (let index = 0; index < ARRAY_SIZE; index++) {
+	values.push(index);
+	scratch.push(0);
+}
+const stack: number[] = [];
+const rooms = new Map<string, number>();
+const roomNames = ['hall', 'office', 'kitchen', 'garage', 'porch', 'attic', 'cellar', 'garden'];
+for (let index = 0; index < roomNames.length; index++) rooms.set(roomNames[index], index);
+const bytes = Buffer.alloc(ARRAY_SIZE);
+for (let index = 0; index < ARRAY_SIZE; index++) bytes[index] = index;
+
+/** Keeps every result live so no timed loop is dead code. */
+let sink = 0;
+
+function emptyLoop(count: number): number {
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += i;
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function directCall(count: number): number {
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += twice(i);
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function closureCall(count: number): number {
+	let captured = 0;
+	const add = (value: number): void => {
+		captured += value;
+	};
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) add(i);
+	const elapsed = timer.getMicroseconds() - started;
+	sink += captured;
+	return elapsed;
+}
+
+function methodCall(count: number): number {
+	const target = scaler;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += target.twice(i);
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function classFieldRead(count: number): number {
+	const target = point;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += target.x;
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function classFieldWrite(count: number): number {
+	const target = point;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		target.y = i;
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum + target.y;
+	return elapsed;
+}
+
+function objectFieldRead(count: number): number {
+	const target = holder;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += target.count;
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function arrayIndexRead(count: number): number {
+	const list = values;
+	const passes = count / ARRAY_SIZE;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let pass = 0; pass < passes; pass++) {
+		for (let i = 0; i < ARRAY_SIZE; i++) sum += list[i];
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function arrayIndexWrite(count: number): number {
+	const list = scratch;
+	const passes = count / ARRAY_SIZE;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let pass = 0; pass < passes; pass++) {
+		for (let i = 0; i < ARRAY_SIZE; i++) {
+			list[i] = pass;
+			sum += i;
+		}
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum + list[ARRAY_SIZE - 1];
+	return elapsed;
+}
+
+function arrayPushPop(count: number): number {
+	const list = stack;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		list.push(i);
+		sum += list.pop() ?? 0;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function arrayForOf(count: number): number {
+	const list = values;
+	const passes = count / ARRAY_SIZE;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let pass = 0; pass < passes; pass++) {
+		for (const value of list) sum += value;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function stringEquals(count: number): number {
+	const word = holder.word;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		if (word === 'gamma') sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+/** The word matches the last of six cases, so every comparison runs. */
+function stringSwitch(count: number): number {
+	const word = holder.word;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		switch (word) {
+			case 'alpha':
+				sum += 1;
+				break;
+			case 'beta':
+				sum += 2;
+				break;
+			case 'delta':
+				sum += 3;
+				break;
+			case 'epsilon':
+				sum += 4;
+				break;
+			case 'zeta':
+				sum += 5;
+				break;
+			case 'gamma':
+				sum += i;
+				break;
+		}
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function stringConcat(count: number): number {
+	const left = holder.left;
+	const right = holder.right;
+	let joined = '';
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		joined = left + right;
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum + joined.length;
+	return elapsed;
+}
+
+function mapGet(count: number): number {
+	const map = rooms;
+	const key = holder.key;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += map.get(key) ?? 0;
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function bufferIndexRead(count: number): number {
+	const data = bytes;
+	const passes = count / ARRAY_SIZE;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let pass = 0; pass < passes; pass++) {
+		for (let i = 0; i < ARRAY_SIZE; i++) sum += data[i];
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function bufferReadInt16(count: number): number {
+	const data = bytes;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) sum += data.readInt16LE(4);
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+function classAllocation(count: number): number {
+	let latest = point;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		latest = new Point(i, 1, 2);
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum + latest.z;
+	return elapsed;
+}
+
+function jsonParse(count: number): number {
+	const text = holder.text;
+	let latest: JsonValue = null;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		latest = JSON.parse(text);
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	// Validate the consumed field once, outside the timed parsing loop.
+	if (typeof latest !== 'object' || latest === null || !('id' in latest) || typeof latest.id !== 'number') {
+		throw new Error('Parsed benchmark device has no numeric id');
+	}
+	sink += sum + latest.id;
+	return elapsed;
+}
+
+/** Returns microseconds per operation from the first run reaching TARGET_MICROS. */
+function measure(run: (count: number) => number, first: number): number {
+	let count = first;
+	while (true) {
+		const elapsed = run(count);
+		if (elapsed >= TARGET_MICROS || count >= MAX_OPERATIONS) return elapsed / count;
+		let grow = 100;
+		if (elapsed > 0) grow = Math.ceil((TARGET_MICROS * 1.2) / elapsed);
+		grow = Math.max(2, Math.min(100, grow));
+		count = Math.min(count * grow, MAX_OPERATIONS);
+	}
+}
+
+let round = 0;
+
+function report(name: string, micros: number): void {
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(micros * 1000) / 1000);
+}
+
+function runRound(): void {
+	round++;
+	const started = timer.getMicroseconds();
+	const loop = measure(emptyLoop, 16);
+	report('empty-loop', loop);
+	report('direct-call', measure(directCall, 16) - loop);
+	report('closure-call', measure(closureCall, 16) - loop);
+	report('method-call', measure(methodCall, 16) - loop);
+	report('class-field-read', measure(classFieldRead, 16) - loop);
+	report('class-field-write', measure(classFieldWrite, 16) - loop);
+	report('object-field-read', measure(objectFieldRead, 16) - loop);
+	report('array-index-read', measure(arrayIndexRead, ARRAY_SIZE) - loop);
+	report('array-index-write', measure(arrayIndexWrite, ARRAY_SIZE) - loop);
+	report('array-push-pop', measure(arrayPushPop, 16) - loop);
+	report('array-for-of', measure(arrayForOf, ARRAY_SIZE) - loop);
+	report('string-equals', measure(stringEquals, 16) - loop);
+	report('string-switch-6', measure(stringSwitch, 16) - loop);
+	report('string-concat', measure(stringConcat, 16) - loop);
+	report('map-get', measure(mapGet, 16) - loop);
+	report('buffer-index-read', measure(bufferIndexRead, ARRAY_SIZE) - loop);
+	report('buffer-readInt16LE', measure(bufferReadInt16, 16) - loop);
+	report('class-allocation', measure(classAllocation, 16) - loop);
+	report('json-parse', measure(jsonParse, 16) - loop);
+	report('round-ms', (timer.getMicroseconds() - started) / 1000);
+}
+
+runRound();
+setInterval(runRound, ROUND_INTERVAL_MS);

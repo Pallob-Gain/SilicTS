@@ -18,12 +18,12 @@ import { MusicApp } from './app';
 import { parseWav, spectrumBands } from './sources';
 import { writeAll, finishPrefetch } from './playback';
 import { openDecoder, radioReader, fileReader, feed } from './compressed';
-import type { EncodedAudio } from './compressed';
+import type { EncodedAudio, FeedControl } from './compressed';
 import { formatTime } from './time';
 import { drawSpectrum, clearSpectrum } from './canvas';
 import { controlWake } from './control-wake';
 
-const TOTAL_SLOTS: usize = 6;
+const TOTAL_SLOTS = 6;
 // UI callbacks only assign these bounded request states; the playback loop
 // below consumes them between audio chunks (sequential audio operations).
 const playing = state(false);
@@ -41,7 +41,7 @@ const duration = state('0:00');
 const seekable = state(true);
 const volume = state<u8>(60);
 const status = state('Ready — press ▶');
-const slots = stateTuple(new Array(TOTAL_SLOTS).fill(''));
+const slots = stateTuple(TOTAL_SLOTS, '');
 
 function App() {
 	return <MusicApp playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
@@ -92,7 +92,7 @@ function sleep(ms: number): Promise<void> {
 
 
 function playedMicroseconds(bytes: usize, sampleRate: number): number {
-	return Math.floor(bytes * 1000000 / (sampleRate * 2));
+	return Math.floor(Number(bytes) * 1000000 / (sampleRate * 2));
 }
 
 function totalBytesOf(track: Track): usize {
@@ -105,13 +105,13 @@ function seekOffset(track: Track, percent: i32): usize {
 }
 
 function slotLabel(index: usize): string {
-	if (index >= playlist.length) return '';
+	if (index >= usize(playlist.length)) return '';
 	const marker = index === trackIndex ? '▶ ' : '   ';
-	return marker + (index + 1) + '. ' + playlist[index].title;
+	return marker + String(index + 1) + '. ' + playlist[index].title;
 }
 
 function updateSlots(): void {
-	for (let i: usize = 0; i < TOTAL_SLOTS; i++) {
+	for (let i: usize = 0; i < usize(TOTAL_SLOTS); i++) {
 		slots[i].value = slotLabel(i);
 	}
 }
@@ -134,8 +134,8 @@ function showProgress(bytesPlayed: usize, track: Track): void {
 	elapsed.value = formatTime(u32(Math.floor(Number(bytesPlayed) / (track.sampleRate * 2))));
 	if (track.kind !== 'station') {
 		const total = totalBytesOf(track);
-		const percent = total > 0 ? Math.floor(bytesPlayed * 100 / total) : 0;
-		position.value = percent > 100 ? 100 : percent;
+		const percent = total > 0 ? Math.floor(Number(bytesPlayed) * 100 / Number(total)) : 0;
+		position.value = u8(percent > 100 ? 100 : percent);
 	}
 }
 
@@ -146,7 +146,7 @@ function applyQueuedSelection(): boolean {
 	if (request >= 0) {
 		trackRequest.value = -1;
 		const requested = usize(request);
-		if (requested < playlist.length && requested !== trackIndex) {
+		if (requested < usize(playlist.length) && requested !== trackIndex) {
 			trackIndex = requested;
 			resumeBytes = 0;
 			switched = true;
@@ -268,7 +268,7 @@ async function playResource(track: Track): Promise<string> {
 			const seek = takeSeek();
 			if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
 			if (chunk.length === 0) break;
-			played += chunk.length;
+			played += usize(chunk.length);
 			chunk = await playResourceChunk(device, chunk, played, track);
 			await paceChunk(device, track, played, baseline);
 		}
@@ -315,7 +315,7 @@ async function playFile(track: Track): Promise<string> {
 				const seek = takeSeek();
 				if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
 				if (chunk.length === 0) break;
-				played += chunk.length;
+				played += usize(chunk.length);
 				chunk = await playFileChunk(device, file, chunk, played, track);
 				await paceChunk(device, track, played, baseline);
 			}
@@ -361,7 +361,7 @@ async function playCompressed(track: Track): Promise<string> {
 	const reader = track.kind === 'station' ? await radioReader(track.host, track.port, track.path) : await fileReader(track.path);
 	let decoder: EncodedAudio | null = null;
 	let feeding: Promise<void> | null = null;
-	const source = {error: '', paused: false, stopped: false, pauseEpoch: 0};
+	const source: FeedControl & {error: string} = {error: '', paused: false, stopped: false, pauseEpoch: 0};
 	try {
 		decoder = await openDecoder(track.kind === 'aac' ? 'aac' : 'mp3', volumeLevel);
 		feeding = feed(reader, decoder, source).catch(error => { source.error = error instanceof Error ? error.message : 'Encoded source failed'; });
@@ -402,12 +402,12 @@ async function playbackLoop(): Promise<void> {
 			// Skip an unplayable track (for example an unreachable station) and
 			// continue with the rest of the playlist after a short backoff.
 			resumeBytes = 0;
-			trackIndex = (trackIndex + 1) % playlist.length;
+			trackIndex = (trackIndex + 1) % usize(playlist.length);
 			updateSlots();
 			await sleep(1000);
 		} else if (reason === 'ended') {
 			resumeBytes = 0;
-			trackIndex = (trackIndex + 1) % playlist.length;
+			trackIndex = (trackIndex + 1) % usize(playlist.length);
 			updateSlots();
 			status.value = 'Track finished';
 		} else if (reason === 'paused') {
@@ -486,7 +486,7 @@ function addBundledTrack(): void {
 	}
 	playlist.push(makeTrack('resource', 'Spinning Wheels', 'SilicTS chiptune',
 		supportedRate(wav.sampleRate), u32(Math.floor(Number(wav.dataBytes) / (Number(wav.sampleRate) * 2))),
-		'', wav.dataOffset, wav.dataBytes, '', 0, bundled.id));
+		'', wav.dataOffset, wav.dataBytes, '', 0, i32(bundled.id)));
 }
 
 async function startup(): Promise<void> {
@@ -499,7 +499,7 @@ async function startup(): Promise<void> {
 		console.log('No readable music drive:', message);
 	}
 	playlist.push(makeTrack('station', settings.station.title, settings.station.artist,
-		16000, 0, settings.station.path, 0, 0, settings.station.host, settings.station.port, -1));
+		16000, 0, settings.station.path, 0, 0, settings.station.host, u16(settings.station.port), -1));
 	showTrack();
 	showProgress(resumeBytes, playlist[trackIndex]);
 	console.log('Music player ready:', playlist.length, 'tracks');

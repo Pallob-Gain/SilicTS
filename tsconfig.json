@@ -1,6 +1,9 @@
 {
 	"compilerOptions": {
 		"strict": true,
+		"noImplicitOverride": true,
+		"noImplicitReturns": true,
+		"exactOptionalPropertyTypes": true,
 		"allowJs": true,
 		"checkJs": true,
 		"noEmit": true,
@@ -76,7 +79,7 @@
 		},
 		"jsx": "preserve",
 		"types": [],
-		"lib": ["ES2022"],
+		"noLib": true,
 		"skipLibCheck": false
 	},
 	"include": ["sdk/**/*.ts", "hardware/**/*.ts", "examples/**/*.ts", "examples/**/*.tsx", "examples/**/*.jsx"],

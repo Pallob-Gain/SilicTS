@@ -33,8 +33,10 @@ pub(super) struct Machine<'a> {
     dependencies: Vec<u64>,
     returned: Option<Value>,
     error: Option<ExecutionError>,
-    failure_function: usize,
-    failure_pc: usize,
+    // Diagnostic position of the last charged instruction. Ticks and
+    // checkpoints write it here; unlimited-budget native code stores it
+    // directly through the pointer returned by `uvm_aot_enter`.
+    failure: aot::Position,
     resume: usize,
     base_depth: usize,
     compiled: Option<&'a CompiledProgram>,
@@ -57,6 +59,65 @@ impl Machine<'_> {
         self.budget == 0
     }
 
+    pub(super) fn failure_function(&self) -> usize {
+        self.failure.function as usize
+    }
+
+    pub(super) fn failure_pc(&self) -> usize {
+        self.failure.pc as usize
+    }
+
+    pub(super) fn set_failure(&mut self, function: usize, pc: usize) {
+        self.failure = aot::Position::at(function, pc);
+    }
+
+    /// Return the diagnostic position's function to the current frame after
+    /// a nested frame or property kernel completed on this Machine (a
+    /// successful call or kernel, or an exception caught here). Unlimited-
+    /// budget native code then stores only the PC before each effect; ticks
+    /// overwrite both fields anyway. The PC stays the nested one, exactly as
+    /// after an interpreted call, until the frame's next store or tick.
+    /// Failing paths keep the nested position, which is the one the
+    /// interpreter reports. (Callback scalar kernels restore the caller's
+    /// whole position instead, and child Machines never change it except to
+    /// report a trap or a generator's throw.)
+    pub(super) fn reclaim_position(&mut self) {
+        self.failure.function = self.function_id as u32;
+    }
+
+    /// The invocation's diagnostic position record. Derived from the raw
+    /// context pointer without creating a reference, so generated code can
+    /// store through it between helper calls while no Rust borrow is live.
+    /// # Safety
+    /// `machine` must be the live context pointer of a native invocation.
+    pub(super) unsafe fn position(machine: *mut Self) -> *mut aot::Position {
+        std::ptr::addr_of_mut!((*machine).failure)
+    }
+
+    /// Add completed instructions whose individual charges native code
+    /// deferred. This observes nothing and cannot fail: it runs on exit paths
+    /// after a status was already decided, and before strict continuations.
+    pub(super) fn account(&mut self, executed: u32) {
+        self.metrics.instructions = self
+            .metrics
+            .instructions
+            .saturating_add(u64::from(executed));
+    }
+
+    /// Charge the deferred instructions of an unlimited-budget native frame,
+    /// including its RETURN, then return like `return_value`.
+    pub(super) fn return_counted(&mut self, register_id: usize, executed: u32) -> i32 {
+        if self.budget != 0 {
+            return self
+                .trap("optimized native checkpoints require an unlimited instruction budget");
+        }
+        if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
+            return self.trap("native checkpoint exceeds 256 instructions");
+        }
+        self.account(executed);
+        self.return_value(register_id)
+    }
+
     pub(super) fn call_depth(&self) -> u32 {
         (self.base_depth + self.suspended.len() + 1) as u32
     }
@@ -69,8 +130,7 @@ impl Machine<'_> {
     }
 
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
-        self.failure_function = self.function_id;
-        self.failure_pc = pc;
+        self.set_failure(self.function_id, pc);
         if self.budget != 0 {
             return self
                 .trap("optimized native checkpoints require an unlimited instruction budget");
@@ -107,6 +167,13 @@ impl Machine<'_> {
         self.registers.get(register_id).is_some_and(Option::is_some)
     }
 
+    pub(super) fn is_undefined(&self, register_id: usize) -> bool {
+        matches!(
+            self.registers.get(register_id),
+            Some(Some(Value::Undefined))
+        )
+    }
+
     pub(super) fn try_number(&self, register_id: usize) -> Option<f64> {
         match self.registers.get(register_id)?.as_ref()? {
             Value::Number(value) => Some(*value),
@@ -140,8 +207,7 @@ impl Machine<'_> {
     }
 
     pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
-        self.failure_function = self.function_id;
-        self.failure_pc = pc;
+        self.set_failure(self.function_id, pc);
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
             return self.trap(error);
@@ -223,7 +289,10 @@ impl Machine<'_> {
             return self.trap("native catch without an application exception");
         };
         match self.assign(register_id, value) {
-            Ok(()) => OK,
+            Ok(()) => {
+                self.reclaim_position();
+                OK
+            }
             Err(error) => self.trap(error),
         }
     }
@@ -334,7 +403,10 @@ impl Machine<'_> {
                     return self.trap("native function returned without a value");
                 };
                 match self.assign(caller.destination, value) {
-                    Ok(()) => OK,
+                    Ok(()) => {
+                        self.reclaim_position();
+                        OK
+                    }
                     Err(error) => self.trap(error),
                 }
             }
@@ -351,8 +423,10 @@ impl Machine<'_> {
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         if (61..=64).contains(&OPCODE) {
-            if self.native.collect_cycles_if_needed() { self.retained_storage=None; }
-            return self.generator_operation::<OPCODE>(a,b,c);
+            if self.native.collect_cycles_if_needed() {
+                self.retained_storage = None;
+            }
+            return self.generator_operation::<OPCODE>(a, b, c);
         }
         if (35..=59).contains(&OPCODE) && self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
@@ -400,7 +474,9 @@ impl Machine<'_> {
                 if self.native.threading.worker()
                     && !matches!(
                         import,
-                        native::Import::ClockMicroseconds | native::Import::SchedulerYield | native::Import::SsrSnapshot
+                        native::Import::ClockMicroseconds
+                            | native::Import::SchedulerYield
+                            | native::Import::SsrSnapshot
                     )
                 {
                     return self.trap(
@@ -412,25 +488,33 @@ impl Machine<'_> {
         // Clock reads return a scalar and cannot add owner-managed payload.
         // External completion/network/thread bytes are still checked separately
         // by retained_storage_bound, including arrivals during a platform read.
-        let fixed_native_storage = OPCODE == 35
-            && matches!(self.imports.get(b), Some(native::Import::ClockMicroseconds));
+        let fixed_native_storage =
+            OPCODE == 35 && matches!(self.imports.get(b), Some(native::Import::ClockMicroseconds));
         // Canvas commands append into capacity charged and reserved at acquire.
         // They cannot grow the command/save-stack allocations; mounted only reads
         // a capability. Other native imports remain conservatively dirty.
         #[cfg(feature = "canvas2d")]
-        let fixed_native_storage = fixed_native_storage || (OPCODE == 35
-            && matches!(
-                self.imports.get(b),
-                Some(native::Import::Canvas(
-                    canvas::Operation::Command | canvas::Operation::Mounted | canvas::Operation::StrokeLines
-                ))
-            ));
+        let fixed_native_storage = fixed_native_storage
+            || (OPCODE == 35
+                && matches!(
+                    self.imports.get(b),
+                    Some(native::Import::Canvas(
+                        canvas::Operation::Command
+                            | canvas::Operation::Mounted
+                            | canvas::Operation::StrokeLines
+                    ))
+                ));
         // Video lookup/marker scanning only borrow existing bytes and return
         // scalars. Acquisition/submission still invalidate the retained bound.
         #[cfg(feature = "native-widgets")]
-        let fixed_native_storage = fixed_native_storage || (OPCODE == 35
-            && matches!(self.imports.get(b), Some(native::Import::Video(
-                video::Operation::FindMarker | video::Operation::Mounted))));
+        let fixed_native_storage = fixed_native_storage
+            || (OPCODE == 35
+                && matches!(
+                    self.imports.get(b),
+                    Some(native::Import::Video(
+                        video::Operation::FindMarker | video::Operation::Mounted
+                    ))
+                ));
         // This is shared by the interpreter and every AOT opcode helper. Only
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
@@ -562,35 +646,59 @@ impl Machine<'_> {
                 // error if this conservative combined bound cannot prove room.
             }
         }
-        let needs_budget=values::needs_storage_budget(operation);
-        #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-        let needs_budget=needs_budget||(operation==1&&self.native.values.protocol_read_needs_budget(args));
-        if needs_budget { self.retained_storage=None; }
-        let other=if needs_budget {*self.live_strings+self.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()}else{0};
+        let needs_budget = values::needs_storage_budget(operation);
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        let needs_budget =
+            needs_budget || (operation == 1 && self.native.values.protocol_read_needs_budget(args));
+        if needs_budget {
+            self.retained_storage = None;
+        }
+        let other = if needs_budget {
+            *self.live_strings
+                + self.register_strings
+                + self.suspended_strings
+                + self.native.non_value_storage_bytes()
+        } else {
+            0
+        };
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         if operation == 193 || operation == 194 {
             let system = &self.native.system;
             #[cfg(feature = "threading")]
             let threading = &self.native.threading;
-            let value = self.native.values.regexp_operation(operation,args,other,|| {
-                #[cfg(feature = "threading")]
-                if let Some(error)=threading.fatal() { return Err(error.into()); }
-                if let Some(error)=system.control.failure() { return Err(error.into()); }
-                Ok(())
-            })?;
-            return self.assign(destination,value);
+            let value = self
+                .native
+                .values
+                .regexp_operation(operation, args, other, || {
+                    #[cfg(feature = "threading")]
+                    if let Some(error) = threading.fatal() {
+                        return Err(error.into());
+                    }
+                    if let Some(error) = system.control.failure() {
+                        return Err(error.into());
+                    }
+                    Ok(())
+                })?;
+            return self.assign(destination, value);
         }
         #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
         if (200..=207).contains(&operation) {
             let system = &self.native.system;
             #[cfg(feature = "threading")]
             let threading = &self.native.threading;
-            let value = self.native.values.regexp_string_operation(operation, args, other, || {
-                #[cfg(feature = "threading")]
-                if let Some(error) = threading.fatal() { return Err(error.into()); }
-                if let Some(error) = system.control.failure() { return Err(error.into()); }
-                Ok(())
-            })?;
+            let value =
+                self.native
+                    .values
+                    .regexp_string_operation(operation, args, other, || {
+                        #[cfg(feature = "threading")]
+                        if let Some(error) = threading.fatal() {
+                            return Err(error.into());
+                        }
+                        if let Some(error) = system.control.failure() {
+                            return Err(error.into());
+                        }
+                        Ok(())
+                    })?;
             return self.assign(destination, value);
         }
         let value = self.native.values.operation(operation, args, other)?;
@@ -656,8 +764,10 @@ impl Machine<'_> {
             4 => {
                 let left = register(&registers, b)?;
                 let right = register(&registers, c)?;
-                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-                if matches!(left,Value::Symbol(_))||matches!(right,Value::Symbol(_)){return Err("cannot implicitly convert a Symbol for arithmetic".into());}
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                if matches!(left, Value::Symbol(_)) || matches!(right, Value::Symbol(_)) {
+                    return Err("cannot implicitly convert a Symbol for arithmetic".into());
+                }
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
                     let mut text = left.display();
                     let suffix = right.display();
@@ -668,20 +778,34 @@ impl Machine<'_> {
                     Some(Value::String(text))
                 } else {
                     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-                    let bigint = matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_));
+                    let bigint =
+                        matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_));
                     #[cfg(not(any(not(target_os = "espidf"), feature = "bigint")))]
                     let bigint = false;
                     if bigint {
                         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-                        { Some(super::bigint::binary(4, left, right)?) }
+                        {
+                            Some(super::bigint::binary(4, left, right)?)
+                        }
                         #[cfg(not(any(not(target_os = "espidf"), feature = "bigint")))]
-                        { unreachable!() }
-                    } else { Some(Value::Number(left.number()? + right.number()?)) }
+                        {
+                            unreachable!()
+                        }
+                    } else {
+                        Some(Value::Number(left.number()? + right.number()?))
+                    }
                 }
             }
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-            5..=8 if matches!(register(&registers, b)?, Value::BigInt(_)) || matches!(register(&registers, c)?, Value::BigInt(_)) => {
-                Some(super::bigint::binary(OPCODE as usize, register(&registers, b)?, register(&registers, c)?)?)
+            5..=8
+                if matches!(register(&registers, b)?, Value::BigInt(_))
+                    || matches!(register(&registers, c)?, Value::BigInt(_)) =>
+            {
+                Some(super::bigint::binary(
+                    OPCODE as usize,
+                    register(&registers, b)?,
+                    register(&registers, c)?,
+                )?)
             }
             5..=8 => {
                 let left = register(&registers, b)?.number()?;
@@ -697,9 +821,18 @@ impl Machine<'_> {
                 register(&registers, b)? == register(&registers, c)?,
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-            10 | 11 if matches!(register(&registers, b)?, Value::BigInt(_)) || matches!(register(&registers, c)?, Value::BigInt(_)) => {
-                let order = super::bigint::compare_values(register(&registers, b)?, register(&registers, c)?)?;
-                Some(Value::Bool(order == Some(std::cmp::Ordering::Less) || (OPCODE == 11 && order == Some(std::cmp::Ordering::Equal))))
+            10 | 11
+                if matches!(register(&registers, b)?, Value::BigInt(_))
+                    || matches!(register(&registers, c)?, Value::BigInt(_)) =>
+            {
+                let order = super::bigint::compare_values(
+                    register(&registers, b)?,
+                    register(&registers, c)?,
+                )?;
+                Some(Value::Bool(
+                    order == Some(std::cmp::Ordering::Less)
+                        || (OPCODE == 11 && order == Some(std::cmp::Ordering::Equal)),
+                ))
             }
             10 | 11 => {
                 let left = register(&registers, b)?.number()?;
@@ -713,7 +846,9 @@ impl Machine<'_> {
             12 => Some(Value::Bool(!register(&registers, b)?.boolean()?)),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             13 if matches!(register(&registers, b)?, Value::BigInt(_)) => {
-                let Value::BigInt(value) = register(&registers, b)? else { unreachable!() };
+                let Value::BigInt(value) = register(&registers, b)? else {
+                    unreachable!()
+                };
                 Some(Value::BigInt(value.neg()?))
             }
             13 => Some(Value::Number(-register(&registers, b)?.number()?)),
@@ -875,7 +1010,9 @@ impl Machine<'_> {
                     if count != 1 {
                         return Err("native call argument count mismatch".into());
                     }
-                    let other = *live_strings + register_strings + suspended_strings
+                    let other = *live_strings
+                        + register_strings
+                        + suspended_strings
                         + native.non_value_storage_bytes();
                     Some(native.values.snapshot(slots[0], other)?)
                 } else if import == native::Import::ResourceInfo {
@@ -885,13 +1022,20 @@ impl Machine<'_> {
                     let Value::String(route) = slots[0] else {
                         return Err("resource route must be a string".into());
                     };
-                    let other = *live_strings + register_strings + suspended_strings
+                    let other = *live_strings
+                        + register_strings
+                        + suspended_strings
                         + native.non_value_storage_bytes();
                     // Firmware links typed native data only when a package imports it.
                     #[cfg(any(not(target_os = "espidf"), feature = "native-data"))]
-                    let info = self.assets.resource_info(route).into_managed(&mut native.values, other)?;
+                    let info = self
+                        .assets
+                        .resource_info(route)
+                        .into_managed(&mut native.values, other)?;
                     #[cfg(all(target_os = "espidf", not(feature = "native-data")))]
-                    let info: Value = Err::<Value, String>(format!("resource info for {route} requires native-data ({other} bytes in use)"))?;
+                    let info: Value = Err::<Value, String>(format!(
+                        "resource info for {route} requires native-data ({other} bytes in use)"
+                    ))?;
                     Some(info)
                 } else if import == native::Import::ResourceReadOwned {
                     let bytes = native::read_resource(&slots[..count], self.assets)?;
@@ -901,11 +1045,17 @@ impl Machine<'_> {
                     let other = *live_strings
                         + register_strings
                         + suspended_strings
-                        + native.retained_storage_bytes()
+                        + native
+                            .retained_storage_bytes()
                             .saturating_sub(native.buffers.storage_bytes());
                     Some(native.buffers.adopt_bytes(bytes, other)?)
                 } else {
-                    Some(native::invoke(import, &slots[..count], native, self.assets)?)
+                    Some(native::invoke(
+                        import,
+                        &slots[..count],
+                        native,
+                        self.assets,
+                    )?)
                 }
             }
             60 => {
@@ -1026,13 +1176,13 @@ impl Machine<'_> {
                 59 => self.perform::<59>(a, b, c),
                 60 => self.perform::<60>(a, b, c),
                 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-                61 => self.perform::<61>(a,b,c),
+                61 => self.perform::<61>(a, b, c),
                 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-                62 => self.perform::<62>(a,b,c),
+                62 => self.perform::<62>(a, b, c),
                 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-                63 => self.perform::<63>(a,b,c),
+                63 => self.perform::<63>(a, b, c),
                 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-                64 => self.perform::<64>(a,b,c),
+                64 => self.perform::<64>(a, b, c),
 
                 _ => self.trap("invalid opcode"),
             };
@@ -1087,8 +1237,7 @@ pub(super) fn invoke_thread(
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure_function: 0,
-        failure_pc: 0,
+        failure: aot::Position::at(0, 0),
         resume: 0,
         base_depth: 0,
         compiled,
@@ -1173,8 +1322,7 @@ pub(super) fn execute_arguments(
         dependencies,
         returned: None,
         error: None,
-        failure_function: entry,
-        failure_pc: 0,
+        failure: aot::Position::at(entry, 0),
         resume: 0,
         base_depth: 0,
         compiled,
@@ -1216,13 +1364,21 @@ pub(super) fn execute_arguments(
     #[cfg(feature = "profiling")]
     machine.native.profiler.leave_to(profile_mark);
     if status == SUSPENDED && machine.error.is_none() {
-        return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+        return Ok((
+            Value::Null,
+            machine.dependencies,
+            machine.failure.pc as usize,
+        ));
     }
     if let Some(promise) = &machine.completion {
         if status == THROWN {
             if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
                 async_state::settle(promise, value, true);
-                return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+                return Ok((
+                    Value::Null,
+                    machine.dependencies,
+                    machine.failure.pc as usize,
+                ));
             }
         }
         if status == OK {
@@ -1235,7 +1391,7 @@ pub(super) fn execute_arguments(
     }
     if status == OK && machine.error.is_none() && machine.suspended.is_empty() {
         if let Some(value) = machine.returned.take() {
-            return Ok((value, machine.dependencies, machine.failure_pc));
+            return Ok((value, machine.dependencies, machine.failure.pc as usize));
         }
     }
     Err(ExecutionFailure {
@@ -1243,8 +1399,8 @@ pub(super) fn execute_arguments(
             .error
             .take()
             .unwrap_or_else(|| ExecutionError::Trap("invalid native execution completion".into())),
-        function: functions[machine.failure_function].name.clone(),
-        pc: machine.failure_pc,
+        function: functions[machine.failure_function()].name.clone(),
+        pc: machine.failure_pc(),
     })
 }
 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -1252,11 +1408,11 @@ include!("generator_execution.rs");
 include!("async_execution.rs");
 include!("promise_execution.rs");
 #[cfg(test)]
-#[path = "aot_scalar_tests.rs"]
-mod aot_scalar_tests;
-#[cfg(test)]
 #[path = "aot_property_tests.rs"]
 mod aot_property_tests;
+#[cfg(test)]
+#[path = "aot_scalar_tests.rs"]
+mod aot_scalar_tests;
 
 #[cfg(test)]
 mod accounting_tests {
@@ -1327,14 +1483,13 @@ mod accounting_tests {
             dependencies: Vec::new(),
             returned: None,
             error: None,
-            failure_function: 0,
-            failure_pc: 0,
+            failure: aot::Position::at(0, 0),
             resume: 0,
             base_depth: 0,
             compiled: None,
             completion: None,
-        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-        generator: None,
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            generator: None,
         };
         test(&mut machine);
     }
@@ -1344,29 +1499,63 @@ mod accounting_tests {
     fn snapshot_accounts_active_suspended_and_non_value_storage_at_exact_quota() {
         for aot in [false, true] {
             let mut native = NativeState::default();
-            let backing = native.buffers.operation(0, &[&Value::Number(4096.)], 0).unwrap();
-            let cell = native.asynchronous.cell(Value::String("retained async text".into())).unwrap();
-            let source = native.values.operation(129, &[&Value::String("{\"a\":[1,2],\"text\":\"copy\"}".into())], 0).unwrap();
+            let backing = native
+                .buffers
+                .operation(0, &[&Value::Number(4096.)], 0)
+                .unwrap();
+            let cell = native
+                .asynchronous
+                .cell(Value::String("retained async text".into()))
+                .unwrap();
+            let source = native
+                .values
+                .operation(
+                    129,
+                    &[&Value::String("{\"a\":[1,2],\"text\":\"copy\"}".into())],
+                    0,
+                )
+                .unwrap();
             let before = native.values.storage_bytes();
             let trial = native.values.snapshot(&source, 0).unwrap();
             let growth = native.values.storage_bytes() - before;
             drop(trial);
-            assert_eq!(native.non_value_storage_bytes() + native.values.storage_bytes(), native.retained_storage_bytes());
+            assert_eq!(
+                native.non_value_storage_bytes() + native.values.storage_bytes(),
+                native.retained_storage_bytes()
+            );
             with_accounting_machine(&mut native, &[native::Import::SsrSnapshot], |machine| {
                 machine.assign(0, source).unwrap();
-                machine.assign(1, Value::String("active frame".into())).unwrap();
+                machine
+                    .assign(1, Value::String("active frame".into()))
+                    .unwrap();
                 machine.suspended_strings = 19;
-                *machine.live_strings = MAX_STRING_STORAGE_BYTES - machine.native.retained_storage_bytes()
-                    - growth - machine.register_strings - machine.suspended_strings;
-                let invoke = |machine: &mut Machine<'_>| if aot {
-                    unsafe { aot::uvm_aot_native_call((machine as *mut Machine<'_>).cast(), 2, 0, 1 << 16) }
-                } else { machine.perform::<35>(2, 0, 1 << 16) };
+                *machine.live_strings = MAX_STRING_STORAGE_BYTES
+                    - machine.native.retained_storage_bytes()
+                    - growth
+                    - machine.register_strings
+                    - machine.suspended_strings;
+                let invoke = |machine: &mut Machine<'_>| {
+                    if aot {
+                        unsafe {
+                            aot::uvm_aot_native_call(
+                                (machine as *mut Machine<'_>).cast(),
+                                2,
+                                0,
+                                1 << 16,
+                            )
+                        }
+                    } else {
+                        machine.perform::<35>(2, 0, 1 << 16)
+                    }
+                };
                 assert_eq!(invoke(machine), OK);
                 assert!(matches!(machine.registers[2], Some(Value::Object(_))));
                 machine.assign(2, Value::Undefined).unwrap();
                 *machine.live_strings += 1;
                 assert_eq!(invoke(machine), TRAP);
-                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
+                assert!(
+                    matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
+                );
                 assert_eq!(machine.native.values.storage_bytes(), before);
                 *machine.live_strings = 0;
             });
@@ -1431,34 +1620,46 @@ mod accounting_tests {
             // Process pressure requested by fixture setup before priming the
             // cache; a real collection must still invalidate the cached bound.
             native.collect_cycles_if_needed();
-            with_accounting_machine(&mut native, &[native::Import::ClockMicroseconds], |machine| {
-                machine.assign(14, Value::String("warm".into())).unwrap();
-                let cached = machine.retained_storage;
-                assert_eq!(cached, Some(machine.native.owner_retained_storage_bytes()));
-                for _ in 0..16 {
-                    let status = if aot {
-                        unsafe {
-                            crate::aot::uvm_aot_native_call(
-                                (machine as *mut Machine<'_>).cast(), 15, 0, 0,
-                            )
-                        }
-                    } else {
-                        machine.perform::<35>(15, 0, 0)
-                    };
-                    assert_eq!(status, OK);
-                    assert!(matches!(machine.registers[15], Some(Value::Number(value)) if value.is_finite() && value >= 0.0));
-                    assert_eq!(machine.retained_storage, cached);
-                    assert_eq!(Some(machine.native.owner_retained_storage_bytes()), cached);
-                }
-                // A later allocation must invalidate the bound despite all
-                // preceding clock reads having preserved it.
-                machine.assign(1, Value::Number(9000.0)).unwrap();
-                assert_eq!(machine.perform::<54>(2, 0, (1 << 16) | 1), OK);
-                assert!(machine.retained_storage.is_none());
-                assert_eq!(machine.perform::<35>(15, 0, 0), OK);
-                assert!(machine.assign(3, Value::String("x".repeat(2000))).unwrap_err().contains("4 MiB"));
-                assert!(machine.registers[3].is_none());
-            });
+            with_accounting_machine(
+                &mut native,
+                &[native::Import::ClockMicroseconds],
+                |machine| {
+                    machine.assign(14, Value::String("warm".into())).unwrap();
+                    let cached = machine.retained_storage;
+                    assert_eq!(cached, Some(machine.native.owner_retained_storage_bytes()));
+                    for _ in 0..16 {
+                        let status = if aot {
+                            unsafe {
+                                crate::aot::uvm_aot_native_call(
+                                    (machine as *mut Machine<'_>).cast(),
+                                    15,
+                                    0,
+                                    0,
+                                )
+                            }
+                        } else {
+                            machine.perform::<35>(15, 0, 0)
+                        };
+                        assert_eq!(status, OK);
+                        assert!(
+                            matches!(machine.registers[15], Some(Value::Number(value)) if value.is_finite() && value >= 0.0)
+                        );
+                        assert_eq!(machine.retained_storage, cached);
+                        assert_eq!(Some(machine.native.owner_retained_storage_bytes()), cached);
+                    }
+                    // A later allocation must invalidate the bound despite all
+                    // preceding clock reads having preserved it.
+                    machine.assign(1, Value::Number(9000.0)).unwrap();
+                    assert_eq!(machine.perform::<54>(2, 0, (1 << 16) | 1), OK);
+                    assert!(machine.retained_storage.is_none());
+                    assert_eq!(machine.perform::<35>(15, 0, 0), OK);
+                    assert!(machine
+                        .assign(3, Value::String("x".repeat(2000)))
+                        .unwrap_err()
+                        .contains("4 MiB"));
+                    assert!(machine.registers[3].is_none());
+                },
+            );
         }
     }
 
@@ -1466,13 +1667,19 @@ mod accounting_tests {
     fn cached_accounting_buffer_from_alias_preserves_bound_but_copies_invalidate() {
         for aot in [false, true] {
             let mut native = NativeState::default();
-            let backing = native.buffers.operation(0, &[&Value::Number(4096.0)], 0).unwrap();
+            let backing = native
+                .buffers
+                .operation(0, &[&Value::Number(4096.0)], 0)
+                .unwrap();
             with_accounting_machine(&mut native, &[], |machine| {
                 let invoke = |machine: &mut Machine<'_>| {
                     if aot {
                         unsafe {
                             crate::aot::uvm_aot_buffer_op(
-                                (machine as *mut Machine<'_>).cast(), 3, 16, 3 << 16,
+                                (machine as *mut Machine<'_>).cast(),
+                                3,
+                                16,
+                                3 << 16,
                             )
                         }
                     } else {
@@ -1487,7 +1694,9 @@ mod accounting_tests {
                 assert_eq!(invoke(machine), OK);
                 assert_eq!(machine.retained_storage, cached);
                 let alias = machine.registers[3].clone().unwrap();
-                let (Value::ArrayBuffer(owner), Value::ByteView(view)) = (&backing, &alias) else { unreachable!() };
+                let (Value::ArrayBuffer(owner), Value::ByteView(view)) = (&backing, &alias) else {
+                    unreachable!()
+                };
                 assert!(std::rc::Rc::ptr_eq(owner, &view.backing));
                 assert_eq!(view.offset, 8);
                 assert_eq!(view.length, 32);
@@ -1499,14 +1708,21 @@ mod accounting_tests {
                 assert_eq!(invoke(machine), OK);
                 assert!(machine.retained_storage.is_none());
                 assert_eq!(machine.native.buffers.storage_bytes(), 4096 + 32);
-                let Value::ByteView(copy) = machine.registers[3].as_ref().unwrap() else { unreachable!() };
+                let Value::ByteView(copy) = machine.registers[3].as_ref().unwrap() else {
+                    unreachable!()
+                };
                 assert!(!std::rc::Rc::ptr_eq(owner, &copy.backing));
                 // String overloads must also retain the full budget path.
                 machine.assign(0, Value::String("copied".into())).unwrap();
                 assert!(machine.retained_storage.is_some());
                 assert_eq!(invoke(machine), OK);
                 assert!(machine.retained_storage.is_none());
-                assert_eq!(buffers::bytes(machine.registers[3].as_ref().unwrap()).unwrap().as_ref(), b"copied");
+                assert_eq!(
+                    buffers::bytes(machine.registers[3].as_ref().unwrap())
+                        .unwrap()
+                        .as_ref(),
+                    b"copied"
+                );
             });
         }
     }
@@ -1522,7 +1738,10 @@ mod accounting_tests {
                     if aot {
                         unsafe {
                             crate::aot::uvm_aot_buffer_op(
-                                (machine as *mut Machine<'_>).cast(), 3, 16, 3 << 16,
+                                (machine as *mut Machine<'_>).cast(),
+                                3,
+                                16,
+                                3 << 16,
                             )
                         }
                     } else {
@@ -1537,20 +1756,39 @@ mod accounting_tests {
                 assert_eq!(invoke(machine), OK, "an alias needs no extra backing quota");
                 assert_eq!(machine.retained_storage, cached);
                 let alias = machine.registers[3].clone().unwrap();
-                machine.assign(1, Value::Number((buffers::MAX_BUFFER_BYTES + 1) as f64)).unwrap();
+                machine
+                    .assign(1, Value::Number((buffers::MAX_BUFFER_BYTES + 1) as f64))
+                    .unwrap();
                 assert_eq!(invoke(machine), TRAP);
-                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("offset")));
+                assert!(
+                    matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("offset"))
+                );
                 machine.error = None;
                 machine.assign(0, alias).unwrap();
                 machine.assign(1, Value::Null).unwrap();
                 machine.assign(2, Value::Null).unwrap();
-                assert_eq!(invoke(machine), TRAP, "copying the alias exceeds available backing quota");
-                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
+                assert_eq!(
+                    invoke(machine),
+                    TRAP,
+                    "copying the alias exceeds available backing quota"
+                );
+                assert!(
+                    matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
+                );
                 machine.error = None;
                 machine.assign(0, Value::String("x".repeat(1500))).unwrap();
-                assert_eq!(invoke(machine), TRAP, "string encoding must retain scratch/allocation checks");
-                assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB")));
-                assert_eq!(machine.native.buffers.storage_bytes(), MAX_STRING_STORAGE_BYTES - 2048);
+                assert_eq!(
+                    invoke(machine),
+                    TRAP,
+                    "string encoding must retain scratch/allocation checks"
+                );
+                assert!(
+                    matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
+                );
+                assert_eq!(
+                    machine.native.buffers.storage_bytes(),
+                    MAX_STRING_STORAGE_BYTES - 2048
+                );
             });
         }
     }

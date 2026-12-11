@@ -18,7 +18,7 @@ function factory(): () => VideoRef {
  }
  class Ref implements VideoRef {
   private element: Element | null = null;
-  get current(): VideoElement | null { return this.element !== null && this.element.__mounted() ? this.element : null; }
+  get current(): VideoElement | null { const element = this.element; return element !== null && element.__mounted() ? element : null; }
   __attach(widget: number, width: number, height: number): void {
    if (this.element !== null) throw new Error('Video ref is already attached');
    this.element = new Element(native.acquire(widget), width, height);
@@ -27,4 +27,4 @@ function factory(): () => VideoRef {
  return () => new Ref();
 }
 /** Declare at module scope and attach with <Video ref={ref} width={320} height={240}/>. */
-export function createVideoRef(): VideoRef { if (!construct) construct = factory(); return construct(); }
+export function createVideoRef(): VideoRef { const create = construct ?? (construct = factory()); return create(); }

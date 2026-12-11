@@ -15,7 +15,7 @@ export type SharedValue = SharedScalar | readonly SharedValue[] | { readonly [ke
  * instances, accessors and cycles. The sender keeps its own value: sending freezes a snapshot.
  */
 export type SharedData<T> = T extends SharedScalar ? T
-	: T extends (...args: never[]) => unknown ? never
+	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: SharedData<T[K]> }
 	: never;
 /**
@@ -25,7 +25,7 @@ export type SharedData<T> = T extends SharedScalar ? T
  * again shares its block. Byte and Date leaves are returned as fresh copies on each read.
  */
 export type Frozen<T> = T extends SharedScalar ? T
-	: T extends (...args: never[]) => unknown ? never
+	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: Frozen<T[K]> }
 	: T;
 /** A worker entry's result: void, shared data, or a Promise of either. */
@@ -40,4 +40,8 @@ export interface ThreadOptions {
 export interface QueueOptions { capacity: number }
 
 /** Trusted runtime identity. It is never a native pointer or application number. */
-export interface NativeThreadHandle { readonly __threadHandle: unique symbol }
+export interface NativeThreadHandle<T = void> {
+	readonly __threadHandle: unique symbol;
+	/** Compile-time payload identity; no additional native data or field. */
+	readonly __threadData: (value: T) => T;
+}

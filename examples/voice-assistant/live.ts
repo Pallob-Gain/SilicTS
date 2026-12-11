@@ -22,10 +22,10 @@
 // through the recoverable @silicts/json parser, which takes the board about
 // half a second for 3 KiB.
 import { tryParse, limits } from '@silicts/json';
-import type { JsonValue } from '@silicts/json';
+import type { JsonValue, JsonObject } from '@silicts/json';
 import { timer } from '@silicts/system';
 import { connect } from '@silicts/websocket/client';
-import type { ClientWebSocket, RawMessage } from '@silicts/websocket/client';
+import type { ClientWebSocket, RawMessage, Headers } from '@silicts/websocket/client';
 import { BLOCK_BYTES } from './sound';
 import { settings } from './config';
 
@@ -68,8 +68,8 @@ function appendBytes(blocks: number): number {
 	return APPEND_HEAD.length + Math.ceil(BLOCK_BYTES * blocks / 3) * 4 + 2;
 }
 
-export function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : 'unknown error';
+export function errorText(error: Error): string {
+	return error.message;
 }
 
 /** Wakes one waiting loop early. */
@@ -216,23 +216,35 @@ function changed(call: Call): void {
 	raise(call.space);
 }
 
+interface StartResponses {
+	model: string;
+	tools?: { type: string }[];
+}
+interface StartSession {
+	model: string;
+	audio: { format: { type: string; rate: number }; output: { voice: string } };
+	instructions?: string;
+	delegation?: { type: string; responses?: StartResponses };
+	input?: { type: string; role: string; content: { type: string; text: string }[] }[];
+}
+
 /** The session.start event, built from the settings. */
 function startEvent(): string {
 	const openai = settings.openai;
 	const audio = { format: { type: 'audio/pcm', rate: 16000 }, output: { voice: openai.voice } };
-	const session: { [key: string]: JsonValue } = { model: openai.model, audio };
+	const session: StartSession = { model: openai.model, audio };
 	if (openai.instructions !== '') session.instructions = openai.instructions;
 	if (openai.backendModel === '') {
 		session.delegation = { type: 'client' };
 	} else {
-		const responses: { [key: string]: JsonValue } = { model: openai.backendModel };
+		const responses: StartResponses = { model: openai.backendModel };
 		if (openai.webSearch) responses.tools = [{ type: 'web_search' }];
 		session.delegation = { type: 'responses', responses };
 	}
 	if (openai.greeting !== '') {
 		session.input = [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: openai.greeting }] }];
 	}
-	return JSON.stringify({ type: 'session.start', event_id: 'start_1', session });
+	return JSON.stringify({ type: 'session.start', event_id: 'start_1', session })!;
 }
 
 /**
@@ -242,12 +254,14 @@ function startEvent(): string {
 export async function dial(ca: string, listener: Listener): Promise<Call> {
 	const call = createCall(listener);
 	const server = settings.server;
+	const headers: Headers = { Authorization: 'Bearer ' + settings.openai.apiKey };
 	const ws = await connect({
 		host: server.host, port: server.port, path: server.path, ca, serverName: server.serverName !== '' ? server.serverName : server.host,
-		headers: { Authorization: 'Bearer ' + settings.openai.apiKey }, maxMessageBytes: MESSAGE_LIMIT, timeoutMs: 15000,
+		headers, maxMessageBytes: MESSAGE_LIMIT, timeoutMs: 15000,
 	});
 	call.ws = ws;
-	call.receiving = receive(call, ws);
+	const receiving = receive(call, ws);
+	call.receiving = receiving;
 	try {
 		await ws.send(startEvent(), SEND_TIMEOUT_MS);
 		const began = timer.getMicroseconds();
@@ -258,13 +272,13 @@ export async function dial(ca: string, listener: Listener): Promise<Call> {
 		}
 		if (!call.started) {
 			// After a close the receive loop ends promptly, having recorded why.
-			if (call.reason === '' && call.receiving !== null) await call.receiving;
+			if (call.reason === '') await receiving;
 			throw new Error(endReason(call) !== '' ? endReason(call) : 'The connection closed');
 		}
 		return call;
 	} catch (error) {
 		await ws.close();
-		await call.receiving;
+		await receiving;
 		throw error;
 	}
 }
@@ -286,7 +300,7 @@ export function endReason(call: Call): string {
  * Keep why a send ended the connection. A send that failed alone (a queued
  * block that timed out) or after the close did not end it.
  */
-function sendFailed(call: Call, ws: ClientWebSocket, error: unknown): void {
+function sendFailed(call: Call, ws: ClientWebSocket, error: Error): void {
 	const text = errorText(error);
 	if (call.sendError === '' && ws.closed && text !== 'WebSocket is closed') call.sendError = text;
 }
@@ -609,14 +623,14 @@ function transcript(call: Call, user: boolean, text: string): void {
 }
 
 /** A small event as a JSON object, or null. */
-function parse(message: Buffer, length: number): { [key: string]: JsonValue } | null {
+function parse(message: Buffer, length: number): JsonObject | null {
 	const parsed = tryParse(message.toString('utf8', 0, length));
 	const event = parsed.value;
 	if (!parsed.ok || event === null || typeof event !== 'object' || Array.isArray(event)) {
 		console.log('Unreadable message:', parsed.error);
 		return null;
 	}
-	return event as { [key: string]: JsonValue };
+	return event;
 }
 
 function serverError(call: Call, text: string): void {
@@ -645,12 +659,11 @@ function ended(call: Call, reason: string): void {
 	changed(call);
 }
 
-function errorMessage(error: JsonValue): string {
+function errorMessage(error: JsonValue | undefined): string {
 	if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
-		const fields = error as { [key: string]: JsonValue };
-		const message = fields.message;
+		const message = error.message;
 		if (typeof message === 'string' && message !== '') return message;
-		const code = fields.code;
+		const code = error.code;
 		if (typeof code === 'string') return code;
 	}
 	return 'Server error';
@@ -668,14 +681,13 @@ function closedText(reason: string): string {
  * tools, so it tells the model to answer by itself. Responses delegations are
  * answered by the backend model and need nothing from the device.
  */
-async function delegated(call: Call, delegation: JsonValue): Promise<void> {
+async function delegated(call: Call, delegation: JsonValue | undefined): Promise<void> {
 	if (delegation === null || typeof delegation !== 'object' || Array.isArray(delegation)) return;
-	const fields = delegation as { [key: string]: JsonValue };
-	const id = fields.id;
+	const id = delegation.id;
 	const ws = call.ws;
-	if (fields.target !== 'client' || typeof id !== 'string' || ws === null || ws.closed) return;
+	if (delegation.target !== 'client' || typeof id !== 'string' || ws === null || ws.closed) return;
 	await ws.send(JSON.stringify({ type: 'session.thinking.append', delegation_id: id,
-		content: 'This device has no tools or internet access. Answer from your own knowledge, or say briefly that you cannot help. Reply to the user aloud now.' }));
+		content: 'This device has no tools or internet access. Answer from your own knowledge, or say briefly that you cannot help. Reply to the user aloud now.' })!);
 }
 
 /** Decode one session.output_audio.delta into the ring, waiting for room while it is full. */

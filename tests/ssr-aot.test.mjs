@@ -48,6 +48,7 @@ async function observe(executable, args = []) {
 }
 
 const tail = `
+interface PageProps { title: string; active: boolean; items: string[]; url: string; }
 async function checkStream():Promise<void> {
 let byteCount = 0, maximum = 0;
 const sink = { write: async (text:string):Promise<void> => {
@@ -56,13 +57,14 @@ const sink = { write: async (text:string):Promise<void> => {
 } };
 await renderFragment(Large, {}, sink);
 console.log('stream', byteCount > 65536, maximum <= 256);
-try { await render(App, {title:'x',active:false,items:[],url:'javascript:x'}, sink); }
+const invalidUrl: PageProps = {title:'x',active:false,items:[],url:'javascript:x'};
+try { await render(App, invalidUrl, sink); }
 catch (error) { console.log('URL rejected', error instanceof Error); }
 }
 async function checkBackpressure():Promise<void> {
 let resume = ():void => {};
 let writes = 0;
-const data = { title:'old', active:false, items:[], url:'/x' };
+const data: PageProps = { title:'old', active:false, items:[], url:'/x' };
 const pending = render(App, data, { write: async (text:string):Promise<void> => {
 	writes++; if(writes === 1) await new Promise<void>(resolve => { resume = resolve; });
 } });

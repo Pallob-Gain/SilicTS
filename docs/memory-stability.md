@@ -40,6 +40,16 @@ requests a pass. Rewriting a live object property or buffer without growing its
 storage does not repeat that request. Async payload checks retry for increasing
 bytes or a new async allocation; their quota validation still runs every time.
 
+Ordinary growth well below that threshold is checked against a conservative
+upper bound of live managed-value storage, raised by every charged mutation, so
+it does not scan the heap. Growth that could reach the threshold or the quota,
+and every 256th bounded check, rescans exactly. Released values only lower the
+exact figure, so collection requests and quota failures happen at exactly the
+points a scan per mutation would give. Between passes, the trigger check compares
+the allocation count with a precomputed end of its quiet window: the earliest
+allocation at which the count, interval or node-quota rules could start a pass.
+Pressure requests are still checked at every boundary.
+
 Passes run on the runtime owner at execution or event boundaries, before managed
 operations take their borrows. A heap close to its node quota is not repeatedly
 scanned simply because the application reads it. Pure scalar arithmetic does not

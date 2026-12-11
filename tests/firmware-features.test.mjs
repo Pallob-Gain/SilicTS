@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -34,6 +34,15 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 	for (const key of Object.keys(valid)) {
 		assert.throws(() => validateFirmwareProtocolConfig({ ...valid, [key]: undefined }, protocols), /Generated (TLS|UDP|WebSocket) configuration/);
 	}
+	// The HTTP server overlay is required only when the selection links the server.
+	const server = { HTTPD_MAX_REQ_HDR_LEN: 4096, HTTPD_MAX_URI_LEN: 1024, HTTPD_QUEUE_WORK_BLOCKING: false };
+	const http = { networkApis: ['http'] }, selected = { version: 2, tcp: false, httpServer: true };
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig(server, http, selected));
+	for (const changed of [{ HTTPD_MAX_REQ_HDR_LEN: 512 }, { HTTPD_MAX_URI_LEN: undefined }, { HTTPD_QUEUE_WORK_BLOCKING: true }])
+		assert.throws(() => validateFirmwareProtocolConfig({ ...server, ...changed }, http, selected), /Generated HTTP server configuration/);
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['tcp', 'wifi'] }, { version: 2, tcp: true, httpServer: false }));
+	// Version 1 selections predate the overlay; their builds are not rechecked.
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, http, { version: 1, tcp: false }));
 });
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
@@ -72,7 +81,7 @@ test('SSR snapshot is omitted from unrelated firmware; every build has the event
 	assert.equal(plain.sources.includes('uvm_owner.c'), true);
 	assert.equal(plain.cargoFeatures.includes('ssr'), false);
 	assert.equal(plain.cargoFeatures.includes('native-data'), false);
-	const ssr = firmwareComponents(headless, { nativeImports: [{ name: 'silicts.ssr.snapshot', version: 1 }] });
+	const ssr = firmwareComponents(headless, { nativeImports: [{ name: 'silicts.ssr.snapshot', version: 2 }] });
 	assert.deepEqual(ssr.cargoFeatures, ['ssr']);
 	assert.equal(ssr.requires.includes('esp_http_server'), false);
 	assert.equal(ssr.sources.filter(source => source === 'uvm_owner.c').length, 1);
@@ -145,9 +154,15 @@ test('linked network bindings select the network group independently of GUI', ()
 		assert.deepEqual(features, { gui: false, displayDriver: null, touchDriver: null, network: true, networkApis: [name], filesystem: false, filesystemDrivers: [], peripheralDrivers: [], threading: false, audio: false, audioDriver: null });
 		const component = firmwareComponents(features);
 		assert.ok(component.sources.includes('uvm_network.c'));
-		assert.deepEqual(firmwareNetworkSelection(features), { version: 1, tcp: name === 'tcp' });
+		// HTTP server operations and WebSocket upgrades of their requests link the server.
+		const server = name === 'http' || name === 'ws';
+		assert.deepEqual(firmwareNetworkSelection(features), { version: 2, tcp: name === 'tcp', httpServer: server });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), name === 'tcp');
-		assert.ok(component.requires.includes('esp_http_server'));
+		assert.equal(component.defines.includes('UVM_WITH_HTTP_SERVER'), server);
+		assert.equal(component.requires.includes('esp_http_server'), server);
+		assert.equal(component.requires.includes('http_parser'), server);
+		assert.equal(component.sources.includes('uvm_network_http.c'), server);
+		assert.equal(component.sources.includes('uvm_network_request.c'), server);
 		assert.equal(component.requires.includes('esp_lcd'), false);
 	}
 	assert.deepEqual(firmwareFeatures({ nativeImports: [{ name: 'silicts.http.request' }, { name: 'silicts.wifi.connect' }, { name: 'silicts.http.respond' }] }).networkApis, ['http', 'wifi']);
@@ -165,18 +180,51 @@ test('TLS and WebSocket dependencies follow only the linked protocol imports', (
 		assert.equal(plain.defines.includes('UVM_WITH_TLS'), false);
 		assert.equal(plain.defines.includes('UVM_WITH_WEBSOCKET'), false);
 	}
+	// TLS streams alone (clients and raw TLS listeners) link no HTTP server.
 	const secure = component('tls');
 	assert.ok(secure.requires.includes('esp-tls'));
-	assert.ok(secure.requires.includes('esp_https_server'));
+	assert.equal(secure.requires.includes('esp_https_server'), false);
+	assert.equal(secure.requires.includes('esp_http_server'), false);
 	assert.ok(secure.defines.includes('UVM_WITH_TLS'));
+	assert.equal(secure.defines.includes('UVM_WITH_HTTP_SERVER'), false);
+	// An HTTPS listener is the HTTP server over TLS, even before any request
+	// operation is linked.
+	const listenImports = [{ name: 'silicts.tls.httpListen' }];
+	const https = firmwareComponents(firmwareFeatures({ nativeImports: listenImports }), { nativeImports: listenImports });
+	assert.ok(https.requires.includes('esp_https_server'));
+	assert.ok(https.requires.includes('esp_http_server'));
+	assert.ok(https.defines.includes('UVM_WITH_HTTP_SERVER'));
+	assert.deepEqual(firmwareNetworkSelection(firmwareFeatures({ nativeImports: listenImports }), listenImports), { version: 2, tcp: false, httpServer: true });
 	const websocket = component('http', 'ws');
 	assert.ok(websocket.requires.includes('mbedtls'));
 	assert.ok(websocket.defines.includes('UVM_WITH_WEBSOCKET'));
+	assert.ok(websocket.defines.includes('UVM_WITH_HTTP_SERVER'));
 	assert.equal(websocket.requires.includes('esp_https_server'), false);
 	const wss = component('tls', 'ws');
 	assert.ok(wss.defines.includes('UVM_WITH_TLS'));
 	assert.ok(wss.defines.includes('UVM_WITH_WEBSOCKET'));
+	assert.ok(wss.requires.includes('esp_https_server'));
 	assert.equal(new Set(wss.requires).size, wss.requires.length);
+});
+
+test('protocol sdkconfig overlays follow the selected groups, with server limits only for the HTTP server', () => {
+	const overlays = (...names) => firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) }));
+	assert.deepEqual(overlays(), []);
+	assert.deepEqual(overlays('wifi', 'net', 'tcp'), []);
+	assert.deepEqual(overlays('wifi', 'net', 'tls', 'udp'), ['sdkconfig.tls.defaults', 'sdkconfig.udp.defaults']);
+	assert.deepEqual(overlays('http', 'wifi'), ['sdkconfig.http-server.defaults']);
+	assert.deepEqual(overlays('http', 'ws'), ['sdkconfig.http-server.defaults', 'sdkconfig.websocket.defaults']);
+	assert.deepEqual(overlays('http', 'tls', 'ws'), ['sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.https-server.defaults', 'sdkconfig.websocket.defaults']);
+	const listenImports = [{ name: 'silicts.tls.httpListen' }];
+	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: listenImports }), listenImports),
+		['sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.https-server.defaults']);
+	const directory = new URL('../platforms/esp32s3/', import.meta.url);
+	const settings = name => new Set([...readFileSync(new URL(name, directory), 'utf8').matchAll(/^CONFIG_([A-Z0-9_]+)=/gm)].map(match => match[1]));
+	// Each overlay configures only components its group adds to the minimal build.
+	assert.ok([...settings('sdkconfig.http-server.defaults')].every(key => key.startsWith('HTTPD_')));
+	assert.deepEqual([...settings('sdkconfig.https-server.defaults')], ['ESP_HTTPS_SERVER_ENABLE']);
+	for (const name of ['sdkconfig.network.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.udp.defaults'])
+		assert.ok([...settings(name)].every(key => !key.startsWith('HTTPD_') && !key.startsWith('ESP_HTTPS_SERVER')), name);
 });
 
 test('unrelated native operations do not infer GUI or networking; Arduino and DFU retain their dependencies', () => {
@@ -226,20 +274,25 @@ test('legacy feature manifests remain valid while incomplete driver declarations
 });
 
 
-test('direct TCP selection follows imports without removing HTTP socket support', () => {
+test('direct TCP and HTTP server selection follow imports independently', () => {
 	const feature = names => firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) });
 	for (const names of [[], ['wifi'], ['wifi', 'http', 'ws'], ['udp'], ['tls']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 1, tcp: false });
+		const server = names.includes('http');
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 2, tcp: false, httpServer: server });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), false);
+		assert.equal(component.requires.includes('esp_http_server'), server);
 		if (names.length) assert.ok(component.requires.includes('lwip'));
 	}
 	for (const names of [['tcp'], ['wifi', 'tcp'], ['wifi', 'http', 'ws', 'tcp']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 1, tcp: true });
+		const server = names.includes('http');
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 2, tcp: true, httpServer: server });
 		assert.ok(component.defines.includes('UVM_WITH_TCP'));
 		assert.ok(component.requires.includes('lwip'));
-		assert.ok(component.requires.includes('esp_http_server'));
+		// A TCP client or server never needs the IDF HTTP server.
+		assert.equal(component.requires.includes('esp_http_server'), server);
+		assert.equal(component.defines.includes('UVM_WITH_HTTP_SERVER'), server);
 	}
 });
 

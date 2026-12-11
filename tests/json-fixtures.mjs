@@ -45,17 +45,20 @@ console.log('next request', tryParse('{"ok":true}').ok);`,
 		source: `import { tryParse } from '@silicts/json';
 function ascii(): void {
 	const exact = tryParse('"' + 'x'.repeat(16382) + '"');
-	console.log('ascii', exact.ok, typeof exact.value === 'string' && exact.value.length === 16382);
+	const value = exact.value;
+	console.log('ascii', exact.ok, typeof value === 'string' && value.length === 16382);
 	console.log('ascii over', tryParse('"' + 'x'.repeat(16383) + '"').ok);
 }
 function unicode(): void {
 	const exact = tryParse('"' + 'é'.repeat(8191) + '"');
-	console.log('unicode', exact.ok, typeof exact.value === 'string' && exact.value.length === 8191);
+	const value = exact.value;
+	console.log('unicode', exact.ok, typeof value === 'string' && value.length === 8191);
 	console.log('unicode over', tryParse('"' + 'é'.repeat(8192) + '"').ok);
 }
 function escaped(): void {
 	const result = tryParse('"' + '\\\\n'.repeat(256) + '"');
-	console.log('escapes', result.ok, typeof result.value === 'string' && result.value.length === 256);
+	const value = result.value;
+	console.log('escapes', result.ok, typeof value === 'string' && value.length === 256);
 }
 ascii(); unicode(); escaped(); console.log('still alive', tryParse('true').ok);`,
 		logs: ['ascii true true', 'ascii over false', 'unicode true true', 'unicode over false',
@@ -75,8 +78,10 @@ function limitsTest(): void {
 }
 function prototypeTest(): void {
 	const result = tryParse('{"__proto__":{"polluted":true},"constructor":7}');
-	console.log('prototype', result.ok, Object.getPrototypeOf(result.value) === null,
-		Object.hasOwn(result.value as object, '__proto__'));
+	const value = result.value;
+	if (value === null || typeof value !== 'object') throw new Error('Expected a JSON object');
+	console.log('prototype', result.ok, Object.getPrototypeOf(value) === null,
+		Object.hasOwn(value, '__proto__'));
 }
 limitsTest(); prototypeTest(); console.log('alive');`,
 		logs: ['limits 16384 8 256', 'depth true false', 'depth escapes true', 'length true false',

@@ -71,6 +71,6 @@ export async function open(options: AudioOptions = {}): Promise<AudioDevice> {
 	if (rate !== 8000 && rate !== 16000 && rate !== 32000 && rate !== 44100 && rate !== 48000) throw new Error('Unsupported audio sample rate');
 	if (channels !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
 	volume(percent);
-	if (construct === undefined) construct = constructor();
-	return construct(await native.audioOpen(rate, channels, percent), rate, native.isSimulated());
+	const create = construct ?? (construct = constructor());
+	return create(await native.audioOpen(rate, channels, percent), rate, native.isSimulated());
 }

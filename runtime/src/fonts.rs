@@ -114,7 +114,8 @@ pub fn valid_font_path(path: &str) -> bool {
 }
 
 impl Fonts {
-    pub(super) fn read(
+    /// `CHECKED` as in `Assets::read`: fixed images skip embedded faces.
+    pub(super) fn read<const CHECKED: bool>(
         reader: &mut Reader<'_>,
         widgets: usize,
         allow_absent: bool,
@@ -144,7 +145,9 @@ impl Fonts {
             let storage = match reader.u8()? {
                 0 => {
                     let offset = (reader.position + 16) as u64;
-                    if reader.indexed_pixels {
+                    if !CHECKED {
+                        reader.skip(byte_length)?;
+                    } else if reader.indexed_pixels {
                         if reader.pixel_checksum(byte_length)? != checksum {
                             return Err("font checksum mismatch".into());
                         }
@@ -332,7 +335,11 @@ impl Assets {
                 }
             }
         };
-        if bytes.as_ref().len() != d.byte_length || crc32(bytes.as_ref()) != d.checksum {
+        // A fixed image's embedded faces are linked, builder-verified bytes that
+        // the bootloader's image hash covers; external storage keeps its CRC.
+        let linked = self.fixed_image && matches!(d.storage, FontStorage::Embedded { .. });
+        if bytes.as_ref().len() != d.byte_length || (!linked && crc32(bytes.as_ref()) != d.checksum)
+        {
             return Err("font size or checksum mismatch".into());
         }
         Ok(bytes)
@@ -365,23 +372,28 @@ mod tests {
         bytes
     }
     fn decode(bytes: Vec<u8>, indexed: bool) -> Result<Assets> {
+        decode_image(bytes, indexed, false)
+    }
+    fn decode_image(bytes: Vec<u8>, indexed: bool, fixed_image: bool) -> Result<Assets> {
         let length = bytes.len();
         let mut file = vec![0; 16];
         file.extend(bytes);
         let mut source = Cursor::new(file);
         source.set_position(16);
-        let fonts = Fonts::read(
-            &mut Reader {
-                source: &mut source,
-                position: 0,
-                limit: length,
-                boundary_error: "truncated fonts",
-                indexed_pixels: indexed,
-                checksum: u32::MAX,
-            },
-            2,
-            false,
-        )?;
+        let mut reader = Reader {
+            source: &mut source,
+            position: 0,
+            limit: length,
+            boundary_error: "truncated fonts",
+            indexed_pixels: indexed,
+            fixed_image,
+            checksum: u32::MAX,
+        };
+        let fonts = if fixed_image {
+            Fonts::read::<false>(&mut reader, 2, false)
+        } else {
+            Fonts::read::<true>(&mut reader, 2, false)
+        }?;
         Ok(Assets {
             fonts,
             package_source: Some(RefCell::new(Box::new(source))),
@@ -550,6 +562,45 @@ mod tests {
         let mut assets = decode(encoded(&font, false), true).unwrap();
         assets.static_package_bytes = Some(all);
         assert_eq!(assets.load_font(0).unwrap().as_ref().as_ptr(), expected);
+    }
+    #[test]
+    fn fixed_image_fonts_borrow_linked_faces_without_crc_and_check_external_faces() {
+        let font = crate::font_validation::tests::fixture();
+        // The table's CRC disagrees with the face: the checked path rejects it,
+        // while a fixed image skips the linked payload and never recomputes it.
+        let mut table = encoded(&font, false);
+        table[7] ^= 1;
+        assert!(decode(table.clone(), true).is_err());
+        let mut assets = decode_image(table.clone(), true, true).unwrap();
+        let mut all = vec![0; 16];
+        all.extend(&table);
+        let all = Box::leak(all.into_boxed_slice());
+        assets.static_package_bytes = Some(all);
+        assets.fixed_aot = true;
+        assets.fixed_image = true;
+        // SAFETY: the immutable fixture models builder-verified linked bytes.
+        let loaded = unsafe { assets.load_fixed_font(0) }.unwrap();
+        assert_eq!(loaded.as_ref(), font);
+        assert_eq!(loaded.as_ref().as_ptr(), all[28..].as_ptr());
+        // External faces live in a separately flashed partition: length and CRC
+        // checks remain even inside a fixed image.
+        let mut corrupt = font.clone();
+        corrupt[20] ^= 1;
+        for (data, accepted) in [(font.clone(), true), (corrupt, false)] {
+            let mut assets = decode_image(encoded(&font, true), true, true).unwrap();
+            assets.fixed_aot = true;
+            assets.fixed_image = true;
+            assets.static_package_bytes = Some(all);
+            assets.external_source = Some(Box::new(Provider {
+                bytes: data,
+                opened: Rc::new(Cell::new(0)),
+                mapped: Rc::new(Cell::new(0)),
+                dropped: Rc::new(Cell::new(0)),
+                mapping: true,
+            }));
+            // SAFETY: as above; corruption must still be detected externally.
+            assert_eq!(unsafe { assets.load_fixed_font(0) }.is_ok(), accepted);
+        }
     }
     #[test]
     fn font_assets_fixed_path_requires_fixed_identity_and_retains_checksums() {

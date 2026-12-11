@@ -43,7 +43,8 @@ test('HTTP request metadata is written as a bounded typed descriptor without JSO
 		const source = readFileSync(join(includes, 'uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
 		assert.doesNotMatch(source, /cJSON/);
 		const helpers = slice(source, 'static void data_result(', 'static void deadline(');
-		const writer = slice(source, 'static void request_metadata(', 'static void handle_result(');
+		// Request metadata belongs to the HTTP server group, guarded with its helpers.
+		const writer = slice(source, 'static void request_metadata(', 'static void interrupt_request(');
 		// The admission bound is still the escaped JSON size of the old reply, so
 		// accepted requests are unchanged; the device never builds that text.
 		const value = '\b\f\n\r\t\u0001\\"é';
@@ -55,6 +56,7 @@ test('HTTP request metadata is written as a bounded typed descriptor without JSO
 #include <stdlib.h>
 #include <string.h>
 #include "uvm_native_data.h"
+#define UVM_WITH_HTTP_SERVER 1
 #define CHUNK 4096
 #define RESULT_DATA 6
 typedef struct {int result_kind;uint8_t *output;size_t output_len;} job_t;

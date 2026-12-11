@@ -14,7 +14,7 @@ test('unused thread classes do not initialize or link the threading SDK', () => 
 
 test('thread yield remains separate and does not link spawn or synchronization', () => {
 	const binary = compile(`import {Thread} from '@silicts/thread';import {scheduler} from '@silicts/system';Thread.yield();scheduler.yield();`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMY'); // Reachable Thread scalar metadata is packed.
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); // Unused Thread statics (Priority) are pruned: no packed metadata.
 	assert.deepEqual(imports(binary), ['silicts.thread.yield']);
 	assert.ok(binary.includes(Buffer.from('uvm.scheduler.yield')));
 });

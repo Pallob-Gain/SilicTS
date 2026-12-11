@@ -70,7 +70,13 @@ export function validateFirmwareMemoryConfig(config, board) {
 	}
 }
 
-export function validateFirmwareProtocolConfig(config, features) {
+// `selection` is the manifest's network selection; only version 2 decides
+// whether the HTTP server, and so its sdkconfig overlay, is present.
+export function validateFirmwareProtocolConfig(config, features, selection) {
+	if (selection?.httpServer && (config.HTTPD_MAX_REQ_HDR_LEN !== 4096 || config.HTTPD_MAX_URI_LEN !== 1024
+		|| config.HTTPD_QUEUE_WORK_BLOCKING === true)) {
+		throw new Error('Generated HTTP server configuration must allow 4 KiB request headers, 1 KiB URIs and nonblocking control work');
+	}
 	if (features.networkApis.includes('tls') && (config.MBEDTLS_HAVE_TIME_DATE !== true
 		|| config.MBEDTLS_EXTERNAL_MEM_ALLOC !== true || config.MBEDTLS_TLS_SERVER !== true)) {
 		throw new Error('Generated TLS configuration must enable certificate-date checks, server support and PSRAM allocation');

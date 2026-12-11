@@ -1275,6 +1275,7 @@ mod tests {
             limit: bytes.len(),
             boundary_error: "truncated board policy",
             indexed_pixels: false,
+            fixed_image: false,
             checksum: u32::MAX,
         };
         let policy = BoardPolicy::read(&mut reader, &mut 0)?;

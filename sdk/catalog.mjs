@@ -27,7 +27,6 @@ export const NATIVE_BINDINGS = collect('NATIVE_BINDINGS');
 export const RESOURCE_BINDINGS = collect('RESOURCE_BINDINGS');
 export const STATIC_METHOD_BINDINGS = collect('STATIC_METHOD_BINDINGS');
 export const STATIC_CALLBACK_BINDINGS = collect('STATIC_CALLBACK_BINDINGS');
-export const PURE_CLASSES = collect('PURE_CLASSES');
 export const CALLBACK_CONTRACTS = collect('CALLBACK_CONTRACTS');
 // SDK std modules may ship pre-bound native C/C++ libraries: absolute paths of
 // their binding.json manifests (format uvm-native-binding-v1, provider sdk).

@@ -1,8 +1,9 @@
 // SilicTS bounded URL/form decoding. Project license not selected.
 export class HttpError {
+	readonly name = 'HttpError';
 	constructor(public status: number, public message: string) {}
 }
-export interface Fields { [name: string]: string }
+export interface Fields { [name: string]: string | undefined }
 function hex(code: number): number {
 	if (code >= 48 && code <= 57) return code - 48;
 	if (code >= 65 && code <= 70) return code - 55;

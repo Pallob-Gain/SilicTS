@@ -19,11 +19,11 @@ const compoundOps = new Map([
 ]);
 
 function unparen(node) { while (ts.isParenthesizedExpression(node)) node = node.expression; return node; }
-function trusted(symbol) { return symbol?.declarations?.some(node => /[/\\]sdk[/\\]primitives\.d\.ts$/i.test(node.getSourceFile().fileName)); }
 export function isPrimitiveConstant(value) { return value !== null && typeof value === 'object' && Number.isInteger(value.primitive) && typeof value.bits === 'string'; }
 
 export class PrimitiveLanguage {
 	constructor(compiler) { this.compiler = compiler; }
+	trusted(symbol) { return this.compiler.builtins.isPrimitiveSymbol(symbol); }
 	nameKind(name) {
 		if (name === 'usize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 5 : 7;
 		if (name === 'isize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 6 : 8;
@@ -31,7 +31,7 @@ export class PrimitiveLanguage {
 	}
 	typeKind(type) {
 		if (!type) return 0;
-		if (trusted(type.aliasSymbol)) return this.nameKind(type.aliasSymbol.name);
+		if (this.trusted(type.aliasSymbol)) return this.nameKind(type.aliasSymbol.name);
 		if (type.isUnion?.()) {
 			const kinds = type.types.map(item => this.typeKind(item));
 			return kinds.length && kinds.every(kind => kind && kind === kinds[0]) ? kinds[0] : 0;
@@ -42,7 +42,7 @@ export class PrimitiveLanguage {
 			// brand property while dropping TypeScript's cosmetic aliasSymbol.
 			if (type.types.some(item => item.flags & ts.TypeFlags.NumberLike)) {
 				for (const property of type.getProperties()) {
-					if (!trusted(property)) continue;
+					if (!this.trusted(property)) continue;
 					const declaration = property.valueDeclaration ?? property.declarations[0];
 					const brand = this.compiler.checker.getTypeOfSymbolAtLocation(property, declaration);
 					const parts = (brand.isUnion() ? brand.types : [brand]).filter(item => !(item.flags & ts.TypeFlags.Undefined));
@@ -201,7 +201,7 @@ export class PrimitiveLanguage {
 		const node = unparen(input), checker = this.compiler.checker;
 		if (ts.isCallExpression(node)) {
 			const symbol = checker.getSymbolAtLocation(node.expression);
-			const constructor = trusted(symbol) && this.nameKind(symbol.name);
+			const constructor = this.trusted(symbol) && this.nameKind(symbol.name);
 			if (constructor) {
 				if (node.arguments.length !== 1 || node.typeArguments?.length || ts.isSpreadElement(node.arguments[0])) fn.fail(node, 'Native numeric conversion requires one value');
 				const value = this.constant(fn, node.arguments[0], constructor) ?? this.convert(fn, fn.expression(node.arguments[0]), constructor, node);
@@ -280,7 +280,7 @@ export class PrimitiveLanguage {
 		}
 		if (ts.isCallExpression(value)) {
 			const symbol = this.compiler.checker.getSymbolAtLocation(value.expression);
-			if (trusted(symbol) && this.nameKind(symbol.name) === kind && value.arguments.length === 1) value = value.arguments[0];
+			if (this.trusted(symbol) && this.nameKind(symbol.name) === kind && value.arguments.length === 1) value = value.arguments[0];
 		}
 		const result = this.constantValue(value, kind);
 		if (result === undefined) this.compiler.fail(value, 'Native numeric state requires a literal initializer');

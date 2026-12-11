@@ -55,7 +55,7 @@ Separate firmware artifact checks passed for the final widgets build, the extern
 
 ## Fixed AOT: validate static hardware during the build
 
-The follow-up optimization uses the same packages, clocks, selected drivers and non-profiling build settings. The compiler and firmware builder still reject invalid configuration; the Rust AOT tool fully validates one package snapshot before generating native code. Its generated fixed loader checks the embedded bytes against the build's length and whole-file CRC32, retains bounded decoding and live operation checks, and omits repeated general hardware validation. Safe loaders, the simulator and explicit VM firmware retain full validation. See the [firmware guide](firmware-guide.md#fixed-aot-configuration-validation) for the trust boundary.
+The follow-up optimization uses the same packages, clocks, selected drivers and non-profiling build settings. The compiler and firmware builder still reject invalid configuration; the Rust AOT tool fully validates one package snapshot before generating native code. Its generated fixed loader (originally checking the embedded package against the build's length and whole-file CRC32; it now links a stripped image covered by the bootloader's application hash instead) retains bounded decoding and live operation checks, and omits repeated general hardware validation. Safe loaders, the simulator and explicit VM firmware retain full validation. See the [firmware guide](firmware-guide.md#fixed-aot-configuration-validation) for the trust boundary.
 
 | Application image | Before optimization | Fixed AOT | Reduction |
 | --- | ---: | ---: | ---: |

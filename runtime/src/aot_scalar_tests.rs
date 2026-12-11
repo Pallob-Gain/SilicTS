@@ -52,8 +52,7 @@ fn with_function_machine(
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure_function: 0,
-        failure_pc: 0,
+        failure: aot::Position::at(0, 0),
         resume: 0,
         base_depth: 0,
         compiled,
@@ -253,6 +252,39 @@ fn scalar_entry_guards_do_not_change_the_generic_fallback_state() {
 }
 
 #[test]
+fn undefined_guard_accepts_only_initialized_undefined_without_effects() {
+    with_machine(
+        vec![
+            None,
+            Some(Value::Undefined),
+            Some(Value::Null),
+            Some(Value::String("undefined".into())),
+            Some(Value::Number(0.0)),
+            Some(Value::Bool(false)),
+        ],
+        0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            machine.error = Some(ExecutionError::Trap("existing error".into()));
+            machine.metrics.instructions = 17;
+            let before = machine.registers.clone();
+            assert_eq!(uvm_aot_is_undefined(ctx, 1), 1);
+            // Absent (omitted direct-call argument), out-of-range and every
+            // other kind, including null and falsy values, are not undefined.
+            for register in [0, 2, 3, 4, 5, 6, u32::MAX] {
+                assert_eq!(uvm_aot_is_undefined(ctx, register), 0);
+            }
+            assert_eq!(machine.registers, before);
+            assert_eq!(machine.metrics.instructions, 17);
+            assert!(matches!(
+                &machine.error,
+                Some(ExecutionError::Trap(message)) if message == "existing error"
+            ));
+        },
+    );
+}
+
+#[test]
 fn register_presence_distinguishes_missing_slots_from_initialized_non_scalar_values() {
     with_machine(
         vec![
@@ -345,6 +377,98 @@ fn optimized_checkpoints_reject_budgets_invalid_positions_and_unbounded_regions(
             assert_eq!(machine.metrics.instructions, 0);
         });
     }
+}
+
+#[test]
+fn fast_frames_store_positions_and_settle_deferred_charges() {
+    with_machine(vec![Some(Value::Number(4.0))], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let position = uvm_aot_enter(ctx, 0, 0);
+        assert!(!position.is_null());
+        assert_eq!(*position, Position::at(0, 0));
+        assert_eq!(machine.metrics.instructions, 0);
+        // Native code records a position with plain stores, no helper call;
+        // a later trap reports exactly that position.
+        (*position).pc = 0;
+        (*position).function = 0;
+        assert_eq!(position, Machine::position(machine));
+        // Deferred charges are settled without observing control...
+        machine.native.system.control.cancel();
+        uvm_aot_account(ctx, 5);
+        assert_eq!(machine.metrics.instructions, 5);
+        assert!(machine.error.is_none());
+        // ...and a counted return charges the frame, including its RETURN.
+        assert_eq!(uvm_aot_return_counted(ctx, 0, 3), OK);
+        assert_eq!(machine.metrics.instructions, 8);
+        assert_eq!(machine.returned, Some(Value::Number(4.0)));
+        // Entry observes cancellation and charges nothing.
+        assert!(uvm_aot_enter(ctx, 0, 0).is_null());
+        assert_eq!(machine.metrics.instructions, 8);
+        assert!(
+            matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "application execution cancelled")
+        );
+    });
+    for (function, pc) in [(1, 0), (0, 1)] {
+        with_machine(vec![None], 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert!(uvm_aot_enter(ctx, function, pc).is_null());
+            assert!(
+                matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "instruction pointer out of bounds")
+            );
+        });
+    }
+    with_machine(vec![Some(Value::Number(1.0))], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_return_counted(ctx, 0, 257), TRAP);
+        assert_eq!(machine.metrics.instructions, 0);
+        assert!(machine.returned.is_none());
+    });
+    with_machine(vec![Some(Value::Number(1.0))], 10, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert!(uvm_aot_enter(ctx, 0, 0).is_null());
+        assert_eq!(uvm_aot_return_counted(ctx, 0, 1), TRAP);
+        assert_eq!(machine.metrics.instructions, 0);
+    });
+}
+
+#[test]
+fn completed_nested_frames_give_the_position_back_to_the_caller() {
+    // Fast code stores only PCs, so a callee (or kernel) that completes on
+    // this Machine must leave the caller's function in the record.
+    let functions = [
+        function(
+            vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)],
+            3,
+        ),
+        function(vec![instruction(27, 0, 0, 0), instruction(16, 0, 0, 0)], 1),
+    ];
+    let registers = vec![Some(Value::Number(2.0)), None, None];
+    with_function_machine(&functions, registers, 0, None, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let position = uvm_aot_enter(ctx, 0, 0);
+        assert!(!position.is_null());
+        assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+        assert_eq!(uvm_aot_enter(ctx, 1, 0), position);
+        (*position).pc = 1;
+        assert_eq!(uvm_aot_return_counted(ctx, 0, 1), OK);
+        assert_eq!(*position, Position::at(1, 1));
+        assert_eq!(uvm_aot_finish_call(ctx, OK), OK);
+        assert_eq!(*position, Position::at(0, 1));
+        // An exception keeps the thrower's position (an uncaught throw reports
+        // it) until a handler in this frame catches it.
+        assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+        assert!(!uvm_aot_enter(ctx, 1, 0).is_null());
+        assert_eq!(uvm_aot_throw(ctx, 0), THROWN);
+        assert_eq!(uvm_aot_finish_call(ctx, THROWN), THROWN);
+        assert_eq!(*position, Position::at(1, 0));
+        assert_eq!(uvm_aot_catch(ctx, 2), OK);
+        assert_eq!(*position, Position::at(0, 0));
+        // A failed completion keeps the callee's position, as the interpreter.
+        assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+        assert!(!uvm_aot_enter(ctx, 1, 0).is_null());
+        assert_eq!(uvm_aot_finish_call(ctx, OK), TRAP);
+        assert_eq!(*position, Position::at(1, 0));
+    });
 }
 
 unsafe extern "C" fn scalar_add(ctx: *mut Context) -> i32 {
@@ -1058,34 +1182,45 @@ fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
     });
 }
 
-
 #[test]
 fn language_constants_preserve_identity_and_never_pass_native_scalar_guards() {
     let mut package = crate::tests::fixture();
     let large = crate::bigint::BigInt::parse("18446744073709551616").unwrap();
     package.constants.push(Value::BigInt(large.clone()));
     let original = package.aot_ir();
-    assert_eq!(original.constants.last(), Some(&Constant::BigInt("18446744073709551616".into())));
-    *package.constants.last_mut().unwrap() = Value::BigInt(large.add(&crate::bigint::BigInt::from_i64(1)).unwrap());
+    assert_eq!(
+        original.constants.last(),
+        Some(&Constant::BigInt("18446744073709551616".into()))
+    );
+    *package.constants.last_mut().unwrap() =
+        Value::BigInt(large.add(&crate::bigint::BigInt::from_i64(1)).unwrap());
     assert_ne!(original.fingerprint, package.aot_ir().fingerprint);
     let mut bytes = b"RXP1".to_vec();
-    bytes.extend_from_slice(&[0,0,0,0,1,0,0,0,4,0]); bytes.extend_from_slice(b"(?:)"); bytes.extend_from_slice(&[0;8]);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 4, 0]);
+    bytes.extend_from_slice(b"(?:)");
+    bytes.extend_from_slice(&[0; 8]);
     let program = Rc::new(crate::regexp::Program::decode(&bytes).unwrap());
-    package.constants.push(Value::RegExpProgram(program.clone()));
+    package
+        .constants
+        .push(Value::RegExpProgram(program.clone()));
     let original = package.aot_ir();
-    assert_eq!(original.constants.last(), Some(&Constant::RegExp(bytes.clone())));
+    assert_eq!(
+        original.constants.last(),
+        Some(&Constant::RegExp(bytes.clone()))
+    );
     bytes[4] = 1;
-    *package.constants.last_mut().unwrap() = Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+    *package.constants.last_mut().unwrap() =
+        Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
     assert_ne!(original.fingerprint, package.aot_ir().fingerprint);
-    for value in [Value::BigInt(large),Value::RegExpProgram(program)] {
-        with_machine(vec![Some(value)],0,|machine|unsafe {
+    for value in [Value::BigInt(large), Value::RegExpProgram(program)] {
+        with_machine(vec![Some(value)], 0, |machine| unsafe {
             let context = (machine as *mut Machine<'_>).cast::<Context>();
             let mut number = 17.0;
-            assert_eq!(uvm_aot_try_get_number(context,0,&mut number),0);
-            assert_eq!(number,17.0);
+            assert_eq!(uvm_aot_try_get_number(context, 0, &mut number), 0);
+            assert_eq!(number, 17.0);
             let mut bits = 17;
-            assert_eq!(uvm_aot_try_get_primitive(context,0,7,&mut bits),0);
-            assert_eq!(bits,17);
+            assert_eq!(uvm_aot_try_get_primitive(context, 0, 7, &mut bits), 0);
+            assert_eq!(bits, 17);
             assert!(machine.error.is_none());
         });
     }
@@ -1098,15 +1233,23 @@ fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_de
     kernel.instructions = 7;
     kernel.return_pc = 2;
     kernel.depth = 3;
-    let wide = Value::Primitive(primitives::Primitive::new(7,u64::MAX).unwrap());
-    with_compiled_machine(vec![None],0,Some(&compiled),|machine| {
+    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
         machine.base_depth = 29;
-        assert!(machine.try_scalar_call(0,&[wide.clone()]).is_none());
-        assert_eq!(machine.metrics.instructions,0);
-        assert_eq!(machine.registers,vec![None]);
+        assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
+        assert_eq!(machine.metrics.instructions, 0);
+        assert_eq!(machine.registers, vec![None]);
         machine.base_depth = 28;
-        assert_eq!(machine.try_scalar_call(0,&[wide.clone()]).unwrap().unwrap(),wide);
-        assert_eq!(machine.metrics.instructions,7);
-        assert_eq!(machine.failure_pc,2);
+        assert_eq!(
+            machine
+                .try_scalar_call(0, &[wide.clone()])
+                .unwrap()
+                .unwrap(),
+            wide
+        );
+        assert_eq!(machine.metrics.instructions, 7);
+        // A completed callback kernel leaves the caller's position, as the
+        // child Machine that runs the callback without a kernel would.
+        assert_eq!(machine.failure, Position::at(0, 0));
     });
 }

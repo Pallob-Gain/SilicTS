@@ -15,6 +15,10 @@ fn fixed(bytes: &'static [u8]) -> Result<Package> {
 }
 
 fn policy_package(available: bool) -> Vec<u8> {
+    policy_package_with_resource(available, None)
+}
+
+fn policy_package_with_resource(available: bool, resource: Option<&[u8]>) -> Vec<u8> {
     let mut package = tests_v3::serial_package();
     package.callables = Some(vec![None; package.functions.len()]);
     let hardware = package.hardware.as_mut().unwrap();
@@ -38,7 +42,20 @@ fn policy_package(available: bool) -> Vec<u8> {
     for _ in &package.functions {
         bytes.extend_from_slice(&[0, 255]);
     }
-    bytes.extend_from_slice(&[0; 2]); // resources
+    match resource {
+        None => bytes.extend_from_slice(&[0; 2]), // resources
+        Some(data) => {
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            for text in ["/payload.bin", "application/octet-stream"] {
+                bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(text.as_bytes());
+            }
+            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&crc32(data).to_le_bytes());
+            bytes.push(0); // embedded
+            bytes.extend_from_slice(data);
+        }
+    }
     bytes.extend_from_slice(&[0, 0]); // touch and display orientation
     bytes.extend_from_slice(&[0; 2]); // native widgets
     bytes.push(0); // touch calibration
@@ -179,7 +196,7 @@ fn fixed_aot_decoder_preserves_bounds_checksums_and_instruction_verification() {
 
 // Build descriptors from the checked public IR, independently of the generator.
 // Tests leak immutable fixture data to model a linked firmware's static lifetime.
-pub(super) fn compact(bytes: &[u8]) -> Result<Package> {
+fn descriptor(bytes: &[u8]) -> Result<&'static aot::FixedExecution> {
     let checked = Package::from_bytes(bytes)?;
     let ir = checked.aot_ir();
     let functions: Vec<aot::FixedFunction> = ir
@@ -209,29 +226,42 @@ pub(super) fn compact(bytes: &[u8]) -> Result<Package> {
             }
         })
         .collect();
-    let metadata = Box::leak(Box::new(aot::FixedExecution {
-        version: aot::FIXED_EXECUTION_VERSION,
-        abi_version: aot::ABI_VERSION,
+    Ok(Box::leak(Box::new(aot::FixedExecution {
         fingerprint: ir.fingerprint,
         functions: Box::leak(functions.into_boxed_slice()),
-    }));
-    let bytes = freeze(bytes.to_vec());
-    // SAFETY: the ordinary loader above accepted this exact immutable fixture;
-    // all descriptor entries are derived from its unchanged inspection IR.
-    unsafe {
-        Package::from_fixed_aot_execution_with_registries(
-            bytes,
-            bytes.len(),
-            crc32(bytes),
-            metadata,
-            &[],
-            &[],
-        )
+    })))
+}
+
+/// The stripped image the builder derives from a fully checked package.
+fn image(bytes: &[u8]) -> &'static [u8] {
+    freeze(
+        Package::from_bytes_with_fixed_image(bytes.to_vec(), &[], &[])
+            .unwrap()
+            .1,
+    )
+}
+
+fn load_image(image: &'static [u8], metadata: &'static aot::FixedExecution) -> Result<Package> {
+    // SAFETY: callers pass an image derived by the checked builder path and a
+    // descriptor built from the same package's unchanged inspection IR, or
+    // deliberately malformed headers that must fail during bounded parsing.
+    unsafe { Package::from_fixed_aot_execution_with_registries(image, metadata, &[], &[]) }
+}
+
+pub(super) fn compact(bytes: &[u8]) -> Result<Package> {
+    load_image(image(bytes), descriptor(bytes)?)
+}
+
+/// Checked inspection IR without instruction bytes, which fixed images omit.
+fn without_code(mut program: aot::Program) -> aot::Program {
+    for function in &mut program.functions {
+        function.code.clear();
     }
+    program
 }
 
 #[test]
-fn compact_fixed_execution_borrows_code_and_exception_tables() {
+fn compact_fixed_image_omits_code_and_exception_records() {
     for bytes in [
         encode(&tests::fixture()),
         encode(&tests_v3::serial_package()),
@@ -240,31 +270,253 @@ fn compact_fixed_execution_borrows_code_and_exception_tables() {
         encode(&tests_v5::images()),
     ] {
         let checked = Package::from_bytes(&bytes).unwrap();
-        let package = compact(&bytes).unwrap();
+        let stripped = image(&bytes);
+        let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
+        // Parity is against the original verified package, minus the bytecode.
         assert_eq!(package.description_json(), checked.description_json());
         assert_eq!(
             format!("{:?}", package.aot_ir()),
-            format!("{:?}", checked.aot_ir())
+            format!("{:?}", without_code(checked.aot_ir()))
         );
+        assert_eq!(package.aot_ir().fingerprint, checked.aot_ir().fingerprint);
+        // Header: own magic, source version, image version, body length and
+        // the source CRC32 (for tools only). The body drops 8 bytes per
+        // instruction and, from UVM4, the exception table.
+        assert_eq!(&stripped[..4], b"SFXI");
+        assert_eq!(&stripped[4..6], &bytes[4..6]);
+        assert_eq!(
+            u16::from_le_bytes([stripped[6], stripped[7]]) as u32,
+            aot::FIXED_EXECUTION_VERSION
+        );
+        assert_eq!(
+            u32::from_le_bytes(stripped[8..12].try_into().unwrap()) as usize,
+            stripped.len() - 16
+        );
+        assert_eq!(&stripped[12..16], &crc32(&bytes).to_le_bytes());
+        let instructions: usize = checked.functions.iter().map(|f| f.code.len()).sum();
+        let handlers: usize = checked.functions.iter().map(|f| f.handlers.len()).sum();
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let exceptions = if version >= 4 { 2 + 16 * handlers } else { 0 };
+        assert_eq!(stripped.len(), bytes.len() - 8 * instructions - exceptions);
         for (function, checked_function) in package.functions.iter().zip(&checked.functions) {
             assert!(function.code.is_empty());
             assert!(function.handlers.is_empty());
             assert!(function.handler_at.is_empty());
             assert_eq!(function.instruction_count, checked_function.code.len());
-            assert_eq!(function.fixed_code.len(), function.instruction_count * 8);
             let metadata = function.fixed.unwrap();
             if checked_function.handlers.is_empty() {
                 assert!(metadata.catches.is_empty());
             }
+            // Thread clones share the same static descriptor.
             let cloned = function.clone();
             assert!(std::ptr::eq(cloned.fixed.unwrap(), metadata));
-            assert!(std::ptr::eq(cloned.fixed_code, function.fixed_code));
         }
         assert!(Runtime::new(package, 100)
             .err()
             .unwrap()
             .contains("requires matching native"));
     }
+}
+
+#[test]
+fn fixed_image_is_rejected_by_every_package_loader_and_accepts_nothing_else() {
+    let bytes = policy_package(true);
+    let stripped = image(&bytes);
+    let metadata = descriptor(&bytes).unwrap();
+    assert!(Package::from_bytes(stripped).unwrap_err().contains("magic"));
+    assert!(Package::from_reader(std::io::Cursor::new(stripped))
+        .unwrap_err()
+        .contains("magic"));
+    assert!(
+        Package::from_bytes_with_fixed_image(stripped.to_vec(), &[], &[])
+            .unwrap_err()
+            .contains("magic")
+    );
+    // SAFETY: the old fixed loader must reject the image before trusting it.
+    assert!(unsafe {
+        Package::from_fixed_aot_bytes_with_registries(
+            stripped,
+            stripped.len(),
+            crc32(stripped),
+            &[],
+            &[],
+        )
+    }
+    .unwrap_err()
+    .contains("magic"));
+    assert!(
+        Package::from_source::<false>(&mut std::io::Cursor::new(stripped), true, &[], &[])
+            .unwrap_err()
+            .contains("magic")
+    );
+    // The fixed loader accepts the image and refuses an ordinary package.
+    load_image(stripped, metadata).unwrap();
+    assert!(load_image(freeze(bytes.clone()), metadata)
+        .unwrap_err()
+        .contains("fixed AOT image magic"));
+}
+
+#[test]
+fn fixed_image_versions_follow_the_compiler_magic_table() {
+    // A fixed image may record any version the loader's magic table accepts, and
+    // that table must match every magic the compiler emits, so a new package
+    // format cannot produce an image the device would reject at boot.
+    let compiler = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler/bytecode.mjs"),
+    )
+    .unwrap();
+    for (index, magic) in PACKAGE_MAGICS.iter().enumerate() {
+        let version = index + 1;
+        let magic = std::str::from_utf8(magic).unwrap();
+        if version < 10 {
+            assert_eq!(magic, format!("UVM{version}"));
+        } else {
+            assert!(
+                compiler.contains(&format!("version === {version} ? '{magic}'")),
+                "{magic}"
+            );
+        }
+        assert!(magic.starts_with("UVM"));
+    }
+    assert_eq!(LATEST_PACKAGE_VERSION, PACKAGE_MAGICS.len());
+    assert!(!compiler.contains(&format!("version === {} ?", LATEST_PACKAGE_VERSION + 1)));
+    assert!(!aot::FIXED_IMAGE_MAGIC.starts_with(b"UVM"));
+}
+
+#[test]
+fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
+    let bytes = policy_package(true);
+    let stripped = image(&bytes);
+    let metadata = descriptor(&bytes).unwrap();
+    let changed = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut copy = stripped.to_vec();
+        change(&mut copy);
+        load_image(freeze(copy), metadata)
+    };
+    // Version, length and structure checks remain.
+    let cases: [(&dyn Fn(&mut Vec<u8>), &str); 6] = [
+        (&|b| b[6] ^= 1, "image version"),
+        (
+            &|b| b[4..6].copy_from_slice(&0u16.to_le_bytes()),
+            "image version",
+        ),
+        (
+            &|b| b[4..6].copy_from_slice(&38u16.to_le_bytes()),
+            "image version",
+        ),
+        (&|b| b.push(0), "trailing package bytes"),
+        (
+            &|b| {
+                b.pop();
+            },
+            "truncated",
+        ),
+        (
+            &|b| {
+                let length = b.len() - 16 - 1;
+                b.truncate(length + 16);
+                b[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+            },
+            "truncated",
+        ),
+    ];
+    for (change, message) in cases {
+        let error = changed(change).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+    // The device never computes a checksum: a different source CRC, as with any
+    // byte, is the bootloader image hash's and the builder's responsibility.
+    changed(&|b: &mut Vec<u8>| b[12] ^= 1).unwrap();
+    // Descriptor shape mismatches are still rejected while parsing.
+    let mut checked = Package::from_bytes(&bytes).unwrap().aot_ir();
+    checked.functions.push(checked.functions[0].clone());
+    let extra = Box::leak(Box::new(aot::FixedExecution {
+        fingerprint: metadata.fingerprint,
+        functions: Box::leak(
+            checked
+                .functions
+                .iter()
+                .map(|function| aot::FixedFunction {
+                    instructions: function.code.len() as u32,
+                    handlers: &[],
+                    catches: &[],
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    }));
+    assert!(load_image(stripped, extra)
+        .unwrap_err()
+        .contains("count mismatch"));
+    let wrong_count = Box::leak(Box::new(aot::FixedExecution {
+        fingerprint: metadata.fingerprint,
+        functions: Box::leak(
+            metadata
+                .functions
+                .iter()
+                .map(|function| aot::FixedFunction {
+                    instructions: function.instructions + 1,
+                    handlers: function.handlers,
+                    catches: function.catches,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    }));
+    assert!(load_image(stripped, wrong_count)
+        .unwrap_err()
+        .contains("metadata mismatch"));
+}
+
+#[test]
+fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
+    let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+    for bytes in [
+        encode(&tests_v5::images()),
+        policy_package_with_resource(true, Some(&payload)),
+    ] {
+        let checked = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
+        let stripped = image(&bytes);
+        assert!(stripped.len() < bytes.len());
+        let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
+        assert!(package.assets.fixed_image && package.assets.fixed_aot);
+        for id in 0..checked.asset_descriptors().len() {
+            assert_eq!(
+                package.read_asset(id).unwrap(),
+                checked.read_asset(id).unwrap()
+            );
+            assert!(package.assets.items[id].data.is_empty());
+        }
+        for id in 0..checked.assets.resources.len() {
+            for (offset, length) in [(0, 4096), (4096, 4096), (4990, 100)] {
+                assert_eq!(
+                    package.assets.read_resource(id, offset, length).unwrap(),
+                    checked.assets.read_resource(id, offset, length).unwrap()
+                );
+            }
+        }
+    }
+    // An embedded payload inside the image is trusted as linked: the fixed
+    // loader neither checksums it at parse time nor when it is read.
+    let bytes = encode(&tests_v5::images());
+    let stripped = image(&bytes);
+    let pixels = Package::from_bytes(&bytes).unwrap().read_asset(0).unwrap();
+    let at = match load_image(stripped, descriptor(&bytes).unwrap())
+        .unwrap()
+        .assets
+        .locations[0]
+    {
+        Some(assets::Location::Embedded { offset, checksum }) => {
+            assert_eq!(checksum, None);
+            offset as usize
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(&stripped[at..at + pixels.len()], &pixels[..]);
+    let mut corrupt = stripped.to_vec();
+    corrupt[at] ^= 1;
+    let package = load_image(freeze(corrupt), descriptor(&bytes).unwrap()).unwrap();
+    assert_eq!(package.read_asset(0).unwrap()[0], pixels[0] ^ 1);
 }
 
 #[test]
@@ -306,6 +558,41 @@ fn compact_fixed_preserves_native_budgets_exceptions_and_reset() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn fast_only_registrations_reject_explicit_budgets_before_mounting() {
+    let bytes = encode(&tests::fixture());
+    let registration = |package: &Package| {
+        // SAFETY: these independent ABI test functions implement the exact fixture.
+        unsafe {
+            aot::CompiledProgram::new(
+                package.aot_ir().fingerprint,
+                vec![tests_aot::counter_binding, tests_aot::counter_click],
+            )
+        }
+        .fast_only()
+    };
+    for budget in [1, 100] {
+        let package = compact(&bytes).unwrap();
+        let compiled = registration(&package);
+        assert!(compiled.is_fast_only());
+        let error = match Runtime::new_aot(package, budget, compiled) {
+            Ok(_) => panic!("budget {budget} mounted fast-only code"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("requires an unlimited instruction budget"),
+            "{error}"
+        );
+    }
+    let package = compact(&bytes).unwrap();
+    let compiled = registration(&package);
+    let mut fixed = Runtime::new_aot(package, 0, compiled).unwrap();
+    let mut checked = Runtime::new(Package::from_bytes(&bytes).unwrap(), 0).unwrap();
+    for command in ["snapshot", "click 2", "reset", "dispose", "reset"] {
+        assert_eq!(fixed.command(command), checked.command(command));
     }
 }
 
@@ -380,46 +667,11 @@ fn fixed_exception_segments_preserve_nested_boundaries_and_unprotected_gaps() {
 }
 
 #[test]
-fn compact_fixed_rejects_changed_identity_and_wrong_registration() {
+fn compact_fixed_rejects_wrong_registration() {
     let bytes = freeze(encode(&tests::fixture()));
     let valid = compact(bytes).unwrap();
-    let functions = Box::leak(
-        valid
-            .functions
-            .iter()
-            .map(|f| aot::FixedFunction {
-                instructions: f.instruction_count as u32,
-                handlers: f.fixed.unwrap().handlers,
-                catches: f.fixed.unwrap().catches,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
-    let metadata = Box::leak(Box::new(aot::FixedExecution {
-        version: aot::FIXED_EXECUTION_VERSION,
-        abi_version: aot::ABI_VERSION,
-        fingerprint: valid.identity.get(&valid),
-        functions,
-    }));
-    // SAFETY: the immutable fixture and descriptor were verified above. An
-    // intentionally wrong external identity must fail before trusted decoding.
-    for (length, checksum) in [
-        (bytes.len() + 1, crc32(bytes)),
-        (bytes.len(), crc32(bytes) ^ 1),
-    ] {
-        let error = unsafe {
-            Package::from_fixed_aot_execution_with_registries(
-                bytes,
-                length,
-                checksum,
-                metadata,
-                &[],
-                &[],
-            )
-        }
-        .unwrap_err();
-        assert!(error.contains("identity mismatch"));
-    }
+    let metadata = descriptor(bytes).unwrap();
+    assert_eq!(metadata.fingerprint, valid.identity.get(&valid));
     let wrong = unsafe {
         aot::CompiledProgram::new(
             metadata.fingerprint ^ 1,
@@ -687,7 +939,7 @@ unsafe extern "C" fn scalar_constant_adapter(
 }
 
 #[test]
-fn compact_scalar_registration_reads_borrowed_return_and_keeps_descriptor_checks() {
+fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_checks() {
     let mut fixture = tests_v3::serial_package();
     fixture.hardware.as_mut().unwrap().uarts.clear();
     fixture.functions = vec![tests::function(
@@ -718,6 +970,22 @@ fn compact_scalar_registration_reads_borrowed_return_and_keeps_descriptor_checks
     };
     compiled.validate(&package).unwrap();
     assert!(package.functions[0].code.is_empty());
+    // The builder proves that return_pc is RETURN; only checked packages, which
+    // still hold their instructions, re-check the opcode at registration.
+    let mut not_return = descriptor;
+    not_return.return_pc = 0;
+    not_return.instructions = 1;
+    let register = |kernel| unsafe {
+        aot::CompiledProgram::new_with_scalar_kernels(
+            fingerprint,
+            vec![scalar_constant],
+            vec![Some(kernel)],
+        )
+    };
+    register(not_return).validate(&package).unwrap();
+    let checked = Package::from_bytes(&bytes).unwrap();
+    assert!(register(not_return).validate(&checked).is_err());
+    register(descriptor).validate(&checked).unwrap();
     for instructions in [0, 1, 3] {
         let mut bad = descriptor;
         bad.instructions = instructions;

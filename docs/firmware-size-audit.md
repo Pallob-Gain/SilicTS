@@ -8,6 +8,279 @@ The initial audit below records retained code and the remaining implementation
 sequence. The follow-up section records implemented changes and controlled
 before/after measurements separately from historical artifacts.
 
+## Implemented follow-up: whole-program class pruning (2026-12-11)
+
+`silicts build` omits classes and class members that the whole-program type
+flow in [compiler/typeflow.mjs](../compiler/typeflow.mjs) proves unreachable
+(see [unused classes and members](classes-guide.md#unused-classes-and-members)).
+It replaces the thread SDK's `PURE_CLASSES` allow-list.
+
+The initial implementation used TypeScript literal/number types to narrow
+dynamic property keys. Erased assertions can contradict those types and make
+that pruning incorrect. The corrected pass retains members reachable through
+unproved keys, preserves constructor object replacements and tracks inherited
+construction, field initializer and computed delete-key effects. Native-call
+projection does not by itself make a dynamically reachable method dead.
+The analysis reports `proofComplete: false`: it is not the future strict-typing
+proof needed to remove runtime guards or select native layouts.
+
+Current package-only measurements from the corrected S1 worktree:
+
+| Example | `--no-prune` bytes | Pruned bytes | Saved bytes |
+| --- | ---: | ---: | ---: |
+| Audio | 15,673 | 14,675 | 998 |
+| Echo bot | 137,989 | 124,710 | 13,279 |
+| Filesystem | 36,012 | 35,367 | 645 |
+| Music | 229,461 | 221,325 | 8,136 |
+| Thread | 32,487 | 31,711 | 776 |
+| Voice assistant | 216,350 | 212,608 | 3,742 |
+| Wi-Fi server | 164,912 | 164,099 | 813 |
+
+All 42 examples compile; no pruned package grows. Their current no-prune
+lengths match the preserved earlier no-prune results, and the preserved
+voice-assistant no-prune binary is byte-identical. Other historical binaries
+were not retained, so this rerun establishes equal sizes for those examples,
+not a fresh byte-for-byte comparison. Full current binaries and hashes are
+saved under ignored `out/codex-handoff/` for subsequent comparisons.
+
+Removing the old thread-only allow-list intentionally changes echo-bot's
+no-prune package from 127,045 to 137,989 bytes. The current pruned package is
+124,710 bytes.
+
+The earlier voice-assistant result (188,813-byte package and 254,672-byte
+firmware reduction) predates the correctness fixes and is superseded as a
+current claim. Firmware size, RAM use and MCU performance have not been
+remeasured for the corrected pass; package reduction alone establishes none
+of those outcomes. No board was flashed for this follow-up.
+
+The focused typeflow tests pass 20/20 and existing application/snapshot tests
+pass 10/10. Integration and AOT stage validation remain pending. Evidence:
+`out/codex-handoff/typeflow-review.md`, `stage-p-tests.log`,
+`stage-p-packages.json`, and the saved `noprune/` and `pruned/` packages.
+
+## Implemented follow-up: PC-only position stores and ADD/EQ kernels (2026-12-11)
+
+Fast native code now stores only the PC before each effectful helper. The
+runtime keeps the position record's function naming the running frame: a call,
+property kernel or caught exception that completes on the same Machine gives
+the function back, and a callback scalar kernel restores the caller's whole
+position (see
+[AOT ABI v8](spec/aot-abi-v8.md#unlimited-budget-execution-stored-positions-and-deferred-charges)).
+Scalar kernel proofs again require Number on both ADD/EQ operands (a kernel's
+arguments are checked before any charge, so a mismatch keeps the managed call),
+while a caller guards such an argument only with numeric evidence, so
+`add(a, b) { return a + b; }`, three-operand sums and `a === b` helpers stay
+kernels inlined by numeric loops without guarding string callers.
+
+Same packages, board, `--console usb`, `-O2` and sdkconfig:
+
+| Measure | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Voice assistant application image (`out/voice-assistant-p2c` → `out/voice-assistant-p2`) | 3,730,032 | 3,658,528 (87.23%) | −71,504 bytes |
+| Voice assistant function-ID stores in `application.ll` | 18,515 | 0 | −18,515 |
+| Voice assistant fast `uvm_aot_fn_N` bytes in the ELF | 987,867 | 916,046 | −71,821 bytes |
+| Wi-Fi server application image (`out/p2c/wifi-server` → `out/p2/wifi-server`) | 2,912,928 | 2,852,128 | −60,800 bytes |
+| Static internal RAM (both) | unchanged | unchanged | 0 |
+
+Against the phase-1 builds (`out/p1`, recompiled packages differ only in
+register numbers; voice assistant against `out/voice-assistant-stripped`), with
+every phase-2 change (fast-only code, per-value guards, HTTP server selection
+and the changes above):
+
+| Example | Phase 1 application image | Phase 2 application image | Change | Static internal RAM |
+| --- | ---: | ---: | ---: | --- |
+| benchmark | 955,136 | 925,392 | −29,744 (−3.1%) | 87,403, unchanged |
+| widgets (`--test-mode`) | 1,109,888 | 1,103,264 | −6,624 (−0.6%) | 93,471, unchanged |
+| smart-hub (`--test-mode`) | 1,172,176 | 1,111,952 | −60,224 (−5.1%) | 93,383, unchanged |
+| music | 4,210,336 | 3,844,528 | −365,808 (−8.7%) | 168,035 → 166,179 |
+| wifi-server | 2,995,920 | 2,852,128 | −143,792 (−4.8%) | 155,011, unchanged |
+| timers | 745,264 | 744,528 | −736 (−0.1%) | 87,403, unchanged |
+| voice assistant | 3,958,304 | 3,658,528 | −299,776 (−7.6%) | 167,243 → 165,395 |
+
+All builds pass `tools/verify-firmware.mjs`. No device was flashed; execution
+speed on hardware is not measured here.
+
+## Implemented follow-up: HTTP server selection (2026-12-11)
+
+The ESP-IDF HTTP server is now its own network group (see
+[firmware feature selection](firmware-features.md#current-granularity)). The
+builder defines `UVM_WITH_HTTP_SERVER` and adds `esp_http_server`,
+`http_parser`, `uvm_network_http.c`, `uvm_network_request.c` and
+`sdkconfig.http-server.defaults` only when linked imports include an HTTP server
+operation, a WebSocket upgrade or an HTTPS listener (`silicts.tls.httpListen`);
+`esp_https_server` and `sdkconfig.https-server.defaults` additionally need TLS
+with that listener. Without the group, `uvm_network.c` compiles no server
+handler, request/WebSocket state, HTTP wakeup or HTTPS listener, the resource
+table drops its per-request fields, and an operation of the absent group fails as
+an unknown network operation. `firmware.json` records
+`networkSelection: { version: 2, tcp, httpServer }`, and `verify-firmware`
+rejects any `httpd_*` symbol in firmware without the server (unless a project
+native library may link it) and requires `httpd_start` with it. Version-1
+manifests remain valid and always linked the server.
+
+Voice assistant (TLS, UDP and Wi-Fi clients; WebSocket client in TypeScript), same
+package (`out/voice-assistant-p2b.uvm`, SHA-256 `db81859e...`), board,
+`--console usb`, `-O2` and remaining sdkconfig as `out/voice-assistant-p2b`:
+
+| Measure | `out/voice-assistant-p2b` | `out/voice-assistant-p2c` | Change |
+| --- | ---: | ---: | ---: |
+| Application image | 3,769,392 (89.87%) | 3,730,032 (88.93%) | −39,360 bytes (−1.0%) |
+| Static internal RAM | 167,243 / 358,144 | 165,395 / 358,144 | −1,848 bytes |
+| Defined `httpd_*` / `http_parser*` symbols | 63 / 6 | 0 / 0 | all removed |
+| `libhttp_parser.a` + `libesp_http_server.a` + `libesp_https_server.a` | 10,908 + 9,750 + 1,929 | 0 | −22,587 bytes |
+| `uvm_network.c.obj` flash text / rodata / internal `.bss` | 18,650 / 284 / 16,683 | 13,814 / 32 / 15,136 | −4,836 / −252 / −1,547 bytes |
+| `uvm_network_http.c.obj` + `uvm_network_request.c.obj` | 1,297 | 0 | −1,297 bytes |
+| Fast / strict `uvm_aot_fn_N` bytes in the ELF | 987,867 / 710,563 | 987,867 / 710,563 | unchanged |
+
+idf_size also attributes 8,492 fewer bytes to `libesp_timer.a`
+(`system_time.c.obj`) and 918 fewer to FreeRTOS; those are linker-attribution and
+server-task helper changes, not separate features. The resolved sdkconfig differs
+only by the removed `HTTPD_*` and `ESP_HTTPS_SERVER_*` options.
+
+The Wi-Fi server example (`http`, `wifi`, `ws`), rebuilt into
+`out/p2c/wifi-server` with the phase-1 command, still links the server
+(`networkSelection` `{ version: 2, tcp: false, httpServer: true }`, 62 `httpd_*`
+symbols including `httpd_start`). Its `uvm_network.c.obj` (28,769 bytes, 12,075
+bytes `.bss`), static internal RAM (155,011 bytes) and resolved sdkconfig match
+`out/p1/wifi-server`; its 82,992-byte smaller application image comes from the
+phase-1/2 AOT changes in its recompiled package, not from this selection. Both
+builds pass `tools/verify-firmware.mjs`. No device was flashed.
+
+## Implemented follow-up: per-value specialization guards (2026-12-11)
+
+Fast bodies no longer guard a parameter or completed read on a use that cannot
+make it a Number (see
+[AOT ABI v8](spec/aot-abi-v8.md#specialization-guards-per-value-requirements-and-default-parameters)).
+A string, null, undefined or Boolean operand of ADD/EQ/LT/LE imposes no Number
+requirement on the other operand, ADD and EQ speculate only from an operand
+that is itself a number or required to be one, requirements belong to values
+rather than registers (class setup reuses a temporary that held `1` for the
+receiver, which used to guard every constructor call as a Number), and a
+default-parameter prologue with a literal accepts an omitted argument natively.
+The allocator keeps a prologue's `p === undefined` result in its own register.
+
+Voice assistant, same source, board, `--console usb`, `-O2` and sdkconfig as
+`out/voice-assistant-p2`. The package differs only in register numbers
+(`out/voice-assistant-p2b.uvm`, 216,350 bytes, same functions and PCs):
+
+| Measure | Fast-only (`out/voice-assistant-p2`) | Per-value guards (`out/voice-assistant-p2b`) | Change |
+| --- | ---: | ---: | ---: |
+| Application image | 3,827,088 (91.24%) | 3,769,392 (89.87%) | −57,696 bytes (−1.5%) |
+| Functions whose fast body always falls back at entry | 27 | 0 | −27 |
+| Functions with an always-failing read guard partway | 25 | 1, which does not fail (see below) | −24 |
+| Strict copies in `application.ll` | 167 | 142 | −25 |
+| Strict symbols / bytes in the ELF | 120 / 724,947 | 109 / 710,563 | −14,384 bytes |
+| Fast `uvm_aot_fn_N` bytes in the ELF | 1,026,270 | 987,867 | −38,403 bytes |
+| Entry guards (number/Boolean) | 151 | 92 (5 also accept `undefined`) | −59 |
+| Read guards after properties/buffers | 329 | 248 | −81 |
+| Static internal RAM | 167,243 / 358,144 | 167,243 / 358,144 | unchanged |
+
+"Always" counts functions with a guard on a parameter declared as a
+non-number (string, object, Buffer, callback); "partway" counts functions with
+a read guard on a field declared as a non-number or on an unresolved
+class-machinery value. The one read guard left in that class reads
+`this.values` in `++this.values > 256` in the JSON parser; that field is a
+number counter, so the guard does not fail. Both builds pass
+`tools/verify-firmware.mjs`. No device was flashed; execution speed on
+hardware is not measured here.
+
+## Implemented follow-up: fast-only fixed AOT native code (2026-12-11)
+
+Fixed AOT firmware always runs with an unlimited instruction budget, so its
+native code is now fast-only (see
+[AOT ABI v8](spec/aot-abi-v8.md#unlimited-budget-execution-stored-positions-and-deferred-charges)).
+Each exported function is its unlimited-budget body: no `uvm_aot_fast_enabled`
+dispatch wrapper and no per-instruction `uvm_aot_tick` call. Fast code stores the
+exact function/PC in a plain position record before each effectful helper,
+counts completed instructions natively and charges them at compiler-placed
+checkpoints (one per loop instead of one per pure group, plus at most every 256
+instructions), at returns (`uvm_aot_return_counted`) and on exits
+(`uvm_aot_account`). Functions that previously had no specialized body now
+also get an unspecialized fast body. A per-instruction strict copy remains only
+where the fast body can still enter it: a failed parameter guard or a failed
+register guard when a suspended async or generator frame resumes (both before
+any charge), a failed result guard after a completed property/buffer read, or a
+pure call at the depth limit. The runtime rejects mounting fast-only code with a
+nonzero budget. (This build still stored the function ID with every PC; the
+review follow-up at the top removed those stores.)
+
+Voice assistant, same package (`out/voice-assistant-stripped/application.uvm`,
+SHA-256 `fe3bbc1f...`, 216,350 bytes), board, `--console usb`, `-O2` and
+sdkconfig as the stripped-image build:
+
+| Measure | Stripped image (`out/voice-assistant-stripped`) | Fast-only (`out/voice-assistant-p2`) | Change |
+| --- | ---: | ---: | ---: |
+| Application image | 3,958,304 (94.37% of 4,194,304) | 3,827,088 (91.24%) | −131,216 bytes (−3.3%) |
+| Free application partition | 236,000 | 367,216 | +131,216 bytes |
+| `uvm_aot_fn_*` symbol bytes | 1,865,888 (674 symbols) | 1,751,217 (397 symbols) | −114,671 bytes |
+| Exported native functions | 277 (225 dual-dispatch wrappers) | 277 (no wrappers) | −225 wrappers |
+| Strict per-instruction copies | 225 internal + 52 strict-only exported | 167 internal, entered only from fast code | −58 copies; the 52 strict-only functions now run fast bodies |
+| `uvm_aot_tick` calls in fast code | 17,404 (+736 in strict-only exported functions) | 0 | −18,140 |
+| `uvm_aot_checkpoint` calls in fast code | 5,768 | 137 | −5,631 |
+| `uvm_aot_tick` calls in strict copies | 23,167 | 20,056 | −3,111 |
+| Static internal RAM | 167,243 / 358,144 | 167,243 / 358,144 | unchanged |
+
+The remaining strict copies are kept by parameter guards (56 functions), result
+guards after completed reads (42) or both (69). The fast code adds one
+`uvm_aot_enter` per call, one `uvm_aot_return_counted` per return and an
+`uvm_aot_account` call on each exit path; `uvm_aot_fast_enabled` is no longer
+linked. Both builds pass `tools/verify-firmware.mjs`, the new one with its
+`nativeDispatch: "fast-only"` checks. No device was flashed; execution speed on
+hardware is not measured here.
+
+On the benchmark example (`examples/benchmark`, same package as
+`out/p1/benchmark`), the application image shrinks from 955,136 to 930,880
+bytes. Per loop iteration on the hot path, `class-field-read` goes from 14
+helper calls (5 ticks, 1 effect checkpoint, 3 scalar write-backs, 4 managed
+moves/constants, 1 property read) to 8, `method-call` from 26 to 13 in the loop
+plus 8 to 5 in the called method, and `empty-loop` stays fully native with one
+conditional checkpoint about every 19 iterations.
+
+## Implemented follow-up: stripped fixed AOT image (2026-12-11)
+
+Fixed AOT firmware no longer links the `.uvm` package. The builder fully verifies
+the package as before, then links a stripped image (`application.fixed`, magic
+`SFXI`) without bytecode instruction bytes or exception records, which native code
+and the generated execution descriptor already replace. The device parses it
+within bounds and runs no package checksum: no whole-file CRC32, no body checksum
+and no CRC of embedded payloads. The ESP-IDF bootloader verifies the application
+image, which contains the fixed image, against its appended SHA-256 on every
+boot; the builder and `tools/verify-firmware.mjs` reject
+`BOOTLOADER_SKIP_VALIDATE_*` and require `hash_appended`. The registration
+asserts at compile time that the linked image has the length and header it was
+generated with, and the builder parses the image once with the fixed loader
+before publishing it; neither adds a byte to the device. External assets, fonts
+and resources keep their length/CRC checks, so `crc32_update` stays linked. See
+[fixed execution descriptor version 2](spec/aot-abi-v5.md#fixed-execution-descriptor-version-2).
+
+Voice assistant (`out/voice-assistant.uvm`, 216,350 bytes, ES3C28P, `--console
+usb`), same package, board, options and sdkconfig:
+
+| Measure | Before (`out/voice-assistant-device`) | Stripped image (`out/voice-assistant-stripped`) | Change |
+| --- | ---: | ---: | ---: |
+| Application image | 4,155,168 (99.07% of 4,194,304) | 3,958,304 (94.37%) | −196,864 bytes (−4.74%) |
+| Free application partition | 39,136 | 236,000 | +196,864 bytes |
+| Linked package data | 216,350 (`.uvm`) | 24,596 (`.fixed`) | −191,754 bytes (−88.6%) |
+| Defined code/data symbols | — | — | −4,166 bytes |
+| Static internal RAM | 167,243 / 358,144 (46.70%) | 167,243 / 358,144 (46.70%) | unchanged |
+| External assets | 865,852 | 865,852 | unchanged |
+
+The symbol delta is the fixed loader: `from_execution_source::<false, false>`
+−3,058 bytes, the removed packed-instruction reader and decoder −320, the loader
+entry −131, the per-function handler-count check −186, scalar RETURN re-check −24
+and the descriptor's version fields −8, offset by the bounded payload `skip`
+(+142) and +16 bytes of small changes. The asset, font and resource parsers take
+the fixed-image choice as a const generic, so fixed firmware links only their
+stripped-image variants: −1,144 bytes in those parsers and −151 for the omitted
+embedded-payload checksum routine (`Reader::pixel_checksum`, which
+`tools/verify-firmware.mjs` now requires to be absent), partly offset by three
+path/route validators the smaller parsers no longer inline (+698). The remaining
+944 bytes are removed error strings and alignment. IRAM remains 16,384 / 16,384
+and DIRAM 150,859 / 341,760. `crc32_update` remains linked for external storage
+checks. Both builds pass `tools/verify-firmware.mjs` (the earlier one as a
+version 2 plan). No device was flashed; boot and execution on hardware are not
+re-measured here.
+
 ## Implemented follow-up: peripheral driver selection
 
 ADC, LEDC, MCPWM, PCNT, RMT and GPIO-interrupt adapters now have independent build
@@ -291,7 +564,8 @@ Implemented changes:
   tables from immutable flash. The builder performs bytecode/purity proof and
   exception preparation once. The MCU retains independent package length/CRC,
   compiled identity/ABI checks and live bounds, budgets, cancellation and cleanup.
-  See [AOT ABI v5](spec/aot-abi-v5.md) for the trusted loader contract.
+  See [AOT ABI v5](spec/aot-abi-v5.md) for the trusted loader contract. (Later
+  replaced by the stripped fixed image; see the follow-up at the top.)
 - `fixed-aot` removes the interpreter dispatch only from ESP-IDF AOT firmware.
   Scalar guard fallback remains native compiled code. Simulator and VM firmware
   retain interpreted execution and ordinary package validation.
@@ -505,9 +779,10 @@ The remaining proposal areas below are follow-up work, not completed optimizatio
 - The toolchains use different compiler families/versions for Rust, LLVM AOT and
   ESP-IDF C. Cross-language LTO is not a single compatible switch. Rust-only ThinLTO
   remains a separate controlled size/speed/stack experiment.
-- Wi-Fi versus HTTP component selection, client-only TLS versus HTTPS, and
-  transitive FATFS SD dependencies can be split further. Direct TCP pruning is a
-  bounded first step, not a claim that all network/storage dependencies are minimal.
+- Transitive FATFS SD dependencies can be split further. Direct TCP and HTTP
+  server pruning (see the HTTP server follow-up at the top) leave Wi-Fi, lwIP and
+  the mbedTLS stack as shared groups; this is not a claim that all network/storage
+  dependencies are minimal.
 
 ## GUI performance follow-up (2026-12-03)
 

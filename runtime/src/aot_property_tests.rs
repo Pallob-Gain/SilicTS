@@ -62,8 +62,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure_function: 2,
-        failure_pc: 7,
+        failure: aot::Position::at(2, 7),
         resume: 0,
         base_depth: 0,
         compiled: Some(&compiled),
@@ -82,6 +81,9 @@ fn native_slot_get_set_preserve_identity_and_charge_original_helper_instructions
         assert_eq!(m.try_property_call(0, 4, 2 << 16), OK);
         assert_eq!(m.registers[4], Some(Value::Number(7.)));
         assert_eq!(m.metrics.instructions, 10);
+        // The kernel's return PC as after an interpreted call, but the record
+        // names the caller again: fast code stores only PCs.
+        assert_eq!(m.failure, aot::Position::at(2, GET.return_pc as usize));
         assert_eq!(m.try_property_call(1, 4, 3 << 16), OK);
         assert_eq!(m.metrics.instructions, 21);
         assert_eq!(m.registers[4], Some(Value::Bool(true)));
@@ -255,29 +257,37 @@ fn native_slot_invalidates_after_delete_descriptor_or_prototype_change() {
 #[test]
 fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
     with_machine(|m| {
-        let layout = Rc::new(crate::record_layout::Layout::new(vec![("value".into(),7)]).unwrap());
-        let object = m.native.values.new_record(layout,0).unwrap();
-        let initial = Value::Primitive(primitives::Primitive::new(7,u64::MAX).unwrap());
-        m.native.values.set(&object,"value".into(),initial,0).unwrap();
-        m.assign(0,object.clone()).unwrap();
-        m.assign(4,Value::String("old".repeat(64))).unwrap();
+        let layout = Rc::new(crate::record_layout::Layout::new(vec![("value".into(), 7)]).unwrap());
+        let object = m.native.values.new_record(layout, 0).unwrap();
+        let initial = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+        m.native
+            .values
+            .set(&object, "value".into(), initial, 0)
+            .unwrap();
+        m.assign(0, object.clone()).unwrap();
+        m.assign(4, Value::String("old".repeat(64))).unwrap();
         let before = m.register_strings;
         let mut bits = 0;
-        assert_eq!(m.try_property_scalar(0,4,2 << 16,7,&mut bits),OK);
-        assert_eq!(bits,u64::MAX);
-        assert_eq!(m.registers[4],Some(Value::Undefined));
-        assert_eq!(m.register_strings,before-192);
-        let Value::Object(reference)=&object else {unreachable!()};
+        assert_eq!(m.try_property_scalar(0, 4, 2 << 16, 7, &mut bits), OK);
+        assert_eq!(bits, u64::MAX);
+        assert_eq!(m.registers[4], Some(Value::Undefined));
+        assert_eq!(m.register_strings, before - 192);
+        let Value::Object(reference) = &object else {
+            unreachable!()
+        };
         assert!(reference.borrow().properties.is_packed());
-        let updated = Value::Primitive(primitives::Primitive::new(7,7).unwrap());
-        m.assign(2,updated.clone()).unwrap();
-        assert_eq!(m.try_property_call(1,4,3 << 16),OK);
-        assert_eq!(reference.borrow().properties.native_scalar("value",7),Some(7));
-        assert_eq!(m.registers[4],Some(updated));
-        let charged=m.metrics.instructions;
-        m.assign(2,Value::Number(3.0)).unwrap();
-        assert_eq!(m.try_property_call(1,4,3 << 16),4);
-        assert_eq!(m.metrics.instructions,charged);
+        let updated = Value::Primitive(primitives::Primitive::new(7, 7).unwrap());
+        m.assign(2, updated.clone()).unwrap();
+        assert_eq!(m.try_property_call(1, 4, 3 << 16), OK);
+        assert_eq!(
+            reference.borrow().properties.native_scalar("value", 7),
+            Some(7)
+        );
+        assert_eq!(m.registers[4], Some(updated));
+        let charged = m.metrics.instructions;
+        m.assign(2, Value::Number(3.0)).unwrap();
+        assert_eq!(m.try_property_call(1, 4, 3 << 16), 4);
+        assert_eq!(m.metrics.instructions, charged);
         assert!(reference.borrow().properties.is_packed());
     });
 }

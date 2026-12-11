@@ -10,6 +10,54 @@ const MAX_FIELDS: usize = 64;
 const MAX_SHAPES: usize = 512;
 const MAX_SHAPE_BYTES: usize = 64 * 1024;
 const EMPTY_HASH: u64 = 0xcbf29ce484222325;
+/// Recent first-key transitions from the empty shape. Object literals, class
+/// instances, JSON objects and iterator results all start there.
+const ROOT_TRANSITIONS: usize = 8;
+/// Failing appends at the shape cap between two prunes grow up to this many.
+const MAX_PRUNE_BACKOFF: u16 = 1024;
+
+/// A multiplicative hasher for owner-local keys: managed object addresses and
+/// the FNV hashes shapes already computed. SipHash costs hundreds of cycles per
+/// key on 32-bit microcontrollers. Both tables are bounded (4,096 graph nodes,
+/// 512 shapes), so even keys crafted to collide cost only bounded probing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LocalHasher(usize);
+#[cfg(target_pointer_width = "64")]
+const LOCAL_HASH_SEED: usize = 0x517c_c1b7_2722_0a95;
+#[cfg(not(target_pointer_width = "64"))]
+const LOCAL_HASH_SEED: usize = 0x9e37_79b9;
+impl LocalHasher {
+    #[inline]
+    fn add(&mut self, value: usize) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(LOCAL_HASH_SEED);
+    }
+}
+impl std::hash::Hasher for LocalHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.add(usize::from(*byte));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(usize::from(value));
+    }
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value);
+    }
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add((value ^ (value >> 32)) as usize);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Fold the well-mixed high product bits into the low bucket index.
+        (self.0 ^ (self.0 >> (usize::BITS / 2))) as u64
+    }
+}
+pub(crate) type LocalMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<LocalHasher>>;
 
 #[derive(Debug)]
 pub(crate) struct Shape {
@@ -90,18 +138,6 @@ pub(crate) struct PropertyRef<'a> {
     pub configurable: bool,
 }
 impl PropertyRef<'_> {
-    pub fn to_owned(self) -> Property {
-        Property {
-            key: self.key.into(),
-            value: self.value.into_owned(),
-            getter: self.getter.clone(),
-            setter: self.setter.clone(),
-            accessor: self.accessor,
-            writable: self.writable,
-            enumerable: self.enumerable,
-            configurable: self.configurable,
-        }
-    }
     pub fn bytes(self) -> usize {
         self.key.len()
             + 3 * std::mem::size_of::<Value>()
@@ -382,6 +418,14 @@ impl Properties {
             self.dictionary()[index] = property;
         }
     }
+    /// `replace` with a plain data property, allocating its key only for a
+    /// dictionary, whose descriptor it resets.
+    pub fn replace_data(&mut self, index: usize, key: &str, value: Value) {
+        match self {
+            Self::Dictionary(properties) => properties[index] = Property::data(key.into(), value),
+            _ => self.set_value(index, value),
+        }
+    }
 }
 fn plain(p: &Property) -> bool {
     !p.accessor
@@ -405,12 +449,22 @@ pub(crate) struct Shapes {
     next_id: u32,
     cache: Option<Box<[CacheEntry; 16]>>,
     empty: Option<Rc<Shape>>,
-    entries: HashMap<u64, Vec<Weak<Shape>>>,
+    // The empty shape's single `next` slot would thrash between the first
+    // keys of unrelated records; it keeps a few recent transitions instead.
+    root_next: [Option<Weak<Shape>>; ROOT_TRANSITIONS],
+    root_cursor: u8,
+    entries: LocalMap<u64, Vec<Weak<Shape>>>,
     // Bounded hot metadata keeps repeated record-construction prefixes alive.
     // Shapes contain no Values and therefore retain no application object.
     recent: VecDeque<Rc<Shape>>,
     count: usize,
     bytes: usize,
+    // At the cap, a prune that frees nothing makes the next appends fall back
+    // directly, with exponentially fewer O(shapes) prunes while it stays full.
+    prune_backoff: u16,
+    prune_skip: u16,
+    #[cfg(test)]
+    prunes: usize,
 }
 impl Shapes {
     #[cfg(test)]
@@ -423,6 +477,10 @@ impl Shapes {
         Some(self.next_id)
     }
     fn prune(&mut self) {
+        #[cfg(test)]
+        {
+            self.prunes += 1;
+        }
         self.count = 0;
         self.bytes = 0;
         self.entries.retain(|_, bucket| {
@@ -463,14 +521,45 @@ impl Shapes {
         self.recent.push_back(shape.clone());
         shape
     }
+    fn link_root(&mut self, shape: &Rc<Shape>) {
+        let slot = self
+            .root_next
+            .iter()
+            .position(|slot| slot.as_ref().is_none_or(|weak| weak.strong_count() == 0))
+            .unwrap_or_else(|| {
+                let slot = usize::from(self.root_cursor);
+                self.root_cursor = ((slot + 1) % ROOT_TRANSITIONS) as u8;
+                slot
+            });
+        self.root_next[slot] = Some(Rc::downgrade(shape));
+    }
+    fn link(&mut self, previous: &Shape, shape: &Rc<Shape>) {
+        if previous.keys.is_empty() {
+            self.link_root(shape);
+        } else {
+            *previous.next.borrow_mut() = Some(Rc::downgrade(shape));
+        }
+    }
     fn append(&mut self, previous: &Shape, key: &str) -> Option<Rc<Shape>> {
         if previous.keys.len() >= MAX_FIELDS {
             return None;
         }
-        let cached = previous.next.borrow().as_ref().and_then(Weak::upgrade);
-        if let Some(shape) =
-            cached.filter(|shape| shape.keys.last().is_some_and(|last| &**last == key))
-        {
+        let matches = |shape: &Rc<Shape>| shape.keys.last().is_some_and(|last| &**last == key);
+        let cached = if previous.keys.is_empty() {
+            self.root_next
+                .iter()
+                .flatten()
+                .filter_map(Weak::upgrade)
+                .find(matches)
+        } else {
+            previous
+                .next
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .filter(matches)
+        };
+        if let Some(shape) = cached {
             return Some(self.remember(shape));
         }
         let mut hash = previous.hash;
@@ -489,18 +578,32 @@ impl Shapes {
             })
         });
         if let Some(shape) = existing {
-            *previous.next.borrow_mut() = Some(Rc::downgrade(&shape));
+            self.link(previous, &shape);
             return Some(self.remember(shape));
         }
         let bytes = std::mem::size_of::<Shape>()
             + (previous.keys.len() + 1) * std::mem::size_of::<Rc<str>>()
             + previous.keys.iter().map(|key| key.len()).sum::<usize>()
             + key.len();
-        if self.count >= MAX_SHAPES || self.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES {
+        let full = |shapes: &Self| {
+            shapes.count >= MAX_SHAPES || shapes.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES
+        };
+        if full(self) {
+            // Falling back keeps every property; only the layout is shared less.
+            if self.prune_skip > 0 {
+                self.prune_skip -= 1;
+                return None;
+            }
             self.prune();
-        }
-        if self.count >= MAX_SHAPES || self.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES {
-            return None;
+            if full(self) {
+                self.prune_backoff = self
+                    .prune_backoff
+                    .saturating_mul(2)
+                    .clamp(1, MAX_PRUNE_BACKOFF);
+                self.prune_skip = self.prune_backoff;
+                return None;
+            }
+            self.prune_backoff = 0;
         }
         let id = self.fresh_id()?;
         let mut keys = previous.keys.to_vec();
@@ -518,7 +621,7 @@ impl Shapes {
             .push(Rc::downgrade(&shape));
         self.count += 1;
         self.bytes += bytes;
-        *previous.next.borrow_mut() = Some(Rc::downgrade(&shape));
+        self.link(previous, &shape);
         Some(self.remember(shape))
     }
     pub fn push(&mut self, properties: &mut Properties, property: Property) {
@@ -532,6 +635,18 @@ impl Shapes {
             }
         }
         properties.push(property);
+    }
+    /// `push` of a plain data property whose key is allocated only when the
+    /// layout falls back to a dictionary (or a packed record keeps it).
+    pub fn push_data(&mut self, properties: &mut Properties, key: &str, value: Value) {
+        if let Properties::Shaped { shape, slots } = properties {
+            if let Some(next) = self.append(shape, key) {
+                *shape = next;
+                slots.push(value);
+                return;
+            }
+        }
+        properties.push(Property::data(key.into(), value));
     }
     pub fn cached_slot(
         &mut self,
@@ -680,6 +795,162 @@ mod tests {
         shapes.clear();
         assert!(shapes.cache.is_none());
         assert_eq!(shapes.next_id, 0);
+    }
+    #[test]
+    fn root_transitions_keep_recent_first_keys_without_lookups() {
+        let mut shapes = Shapes::default();
+        let firsts: Vec<String> = (0..ROOT_TRANSITIONS).map(|i| format!("first{i}")).collect();
+        let mut live = Vec::new();
+        for key in &firsts {
+            let mut value = shapes.empty();
+            shapes.push_data(&mut value, key, Value::Number(1.));
+            shapes.push_data(&mut value, "second", Value::Number(2.));
+            live.push(value);
+        }
+        let count = shapes.count;
+        // Every first key is still a direct transition of the empty shape.
+        for (key, previous) in firsts.iter().zip(&live) {
+            let empty = shapes.empty.clone().unwrap();
+            let Properties::Shaped {
+                shape: expected, ..
+            } = &previous
+            else {
+                unreachable!()
+            };
+            let found = shapes
+                .root_next
+                .iter()
+                .flatten()
+                .filter_map(Weak::upgrade)
+                .find(|shape| &*shape.keys[0] == key.as_str())
+                .unwrap();
+            assert_eq!(found.keys.len(), 1);
+            let mut again = shapes.empty();
+            shapes.push_data(&mut again, key, Value::Number(3.));
+            shapes.push_data(&mut again, "second", Value::Number(4.));
+            assert_eq!(again.shape_id(), Some(expected.id));
+            assert!(empty.next.borrow().is_none());
+        }
+        assert_eq!(shapes.count, count);
+        // A ninth first key replaces one slot; its shape is still found
+        // through the shape table and keeps the same identity.
+        let mut ninth = shapes.empty();
+        shapes.push_data(&mut ninth, "ninth", Value::Null);
+        let mut ninth_again = shapes.empty();
+        shapes.push_data(&mut ninth_again, "ninth", Value::Null);
+        assert_eq!(ninth.shape_id(), ninth_again.shape_id());
+        for (key, previous) in firsts.iter().zip(&live) {
+            let mut again = shapes.empty();
+            shapes.push_data(&mut again, key, Value::Number(5.));
+            shapes.push_data(&mut again, "second", Value::Number(6.));
+            assert_eq!(again.shape_id(), previous.shape_id());
+        }
+    }
+    #[test]
+    fn push_data_matches_push_of_a_data_property() {
+        for shaped in [false, true] {
+            let mut by_value = Shapes::default();
+            let mut by_key = Shapes::default();
+            if !shaped {
+                by_value.disable();
+                by_key.disable();
+            }
+            let mut first = by_value.empty();
+            let mut second = by_key.empty();
+            for i in 0..MAX_FIELDS + 3 {
+                let key = format!("k{}", i % (MAX_FIELDS + 2));
+                if first.find(&key).is_some() {
+                    continue;
+                }
+                by_value.push(&mut first, field(&key, i as f64));
+                by_key.push_data(&mut second, &key, Value::Number(i as f64));
+                assert_eq!(first.shape_id().is_some(), second.shape_id().is_some());
+                assert_eq!(first.storage_bytes(), second.storage_bytes());
+            }
+            let flatten = |properties: &Properties| {
+                properties
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.key.to_owned(),
+                            p.value.into_owned(),
+                            p.writable,
+                            p.enumerable,
+                            p.configurable,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flatten(&first), flatten(&second));
+            let mut accessor = Property::data("k1".into(), Value::Undefined);
+            accessor.accessor = true;
+            first.replace(1, accessor.clone());
+            second.replace(1, accessor);
+            first.replace(1, field("k1", 9.));
+            second.replace_data(1, "k1", Value::Number(9.));
+            assert_eq!(flatten(&first), flatten(&second));
+            assert!(!second.get(1).unwrap().accessor);
+        }
+    }
+    #[test]
+    fn full_shape_tables_back_off_prunes_and_recover() {
+        let mut shapes = Shapes::default();
+        let mut live = Vec::new();
+        while shapes.count < MAX_SHAPES {
+            let mut value = shapes.empty();
+            shapes.push_data(&mut value, &format!("live{}", live.len()), Value::Null);
+            live.push(value);
+        }
+        let attempts = 20_000;
+        for i in 0..attempts {
+            let mut value = shapes.empty();
+            shapes.push_data(&mut value, &format!("extra{i}"), Value::Number(i as f64));
+            // Falling back keeps the property; only the layout differs.
+            assert!(value.shape_id().is_none());
+            assert_eq!(*value.get(0).unwrap().value, Value::Number(i as f64));
+        }
+        // Without the backoff every failing append would scan the table.
+        assert!(shapes.prunes < 40, "{}", shapes.prunes);
+        assert_eq!(shapes.prune_backoff, MAX_PRUNE_BACKOFF);
+        // Released shapes are reused within one backoff period.
+        live.clear();
+        shapes.recent.clear();
+        let mut recovered = None;
+        for i in 0..=usize::from(MAX_PRUNE_BACKOFF) + 1 {
+            let mut value = shapes.empty();
+            shapes.push_data(&mut value, &format!("after{i}"), Value::Null);
+            if value.shape_id().is_some() {
+                recovered = Some(i);
+                break;
+            }
+        }
+        assert!(recovered.is_some());
+        assert_eq!(shapes.prune_backoff, 0);
+        assert!(shapes.count < MAX_SHAPES);
+    }
+    #[test]
+    fn local_hasher_mixes_pointer_and_hash_keys_into_bucket_and_tag_bits() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let build = BuildHasherDefault::<LocalHasher>::default();
+        // Aligned addresses differ only above their low bits; both the bucket
+        // (low) and control-tag (top) bits must still vary.
+        let mut low = std::collections::HashSet::new();
+        let mut top = std::collections::HashSet::new();
+        for i in 0..4096usize {
+            for kind in 0..3u8 {
+                let hash = build.hash_one((kind, 0x3fc8_0000 + i * 16));
+                low.insert(hash & 1023);
+                top.insert((hash as usize) >> (usize::BITS - 7));
+            }
+        }
+        assert!(low.len() > 900, "{}", low.len());
+        assert_eq!(top.len(), 128);
+        let mut map: LocalMap<(u8, usize), usize> = LocalMap::default();
+        for i in 0..10_000usize {
+            map.insert(((i % 7) as u8, i * 8), i);
+        }
+        assert!((0..10_000usize).all(|i| map.get(&(((i % 7) as u8), i * 8)) == Some(&i)));
+        assert_eq!(map.get(&(1, 0)), None);
     }
     #[test]
     fn shape_construction_and_access_benchmark() {

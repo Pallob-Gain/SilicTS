@@ -1,0 +1,4 @@
+# SilicTS HTTPS listener. Project license not selected.
+# Merged only when TLS and the HTTP server are both linked: an HTTPS listener
+# is esp_https_server over the shared HTTP server. TLS streams alone omit it.
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y

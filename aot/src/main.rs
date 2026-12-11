@@ -1,15 +1,15 @@
 // uVM AOT compiler command line. Project license not yet selected.
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use uvm_aot::{
-    emit_fixed_registration_with_registries, emit_host_with_registries, emit_llvm,
+    emit_fixed_llvm, emit_fixed_registration_with_registries, emit_host_with_registries, emit_llvm,
     emit_registration_with_registries, ir::Program,
 };
-use uvm_runtime::{Package, MAX_PACKAGE_BYTES};
-mod registry;
+use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
 #[path = "../../platforms/common/asset_files.rs"]
 mod asset_files;
+mod registry;
 
 struct Options {
     input: PathBuf,
@@ -18,6 +18,7 @@ struct Options {
     host_module: PathBuf,
     triple: String,
     registration: Option<PathBuf>,
+    fixed_image: Option<PathBuf>,
     native_registry: Option<PathBuf>,
     native_module: Option<PathBuf>,
     async_native_registry: Option<PathBuf>,
@@ -57,7 +58,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable embedded package. Every font\npayload is validated in this mode even without --validate-fonts.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -81,6 +82,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut host_module = None;
     let mut triple = None;
     let mut registration = None;
+    let mut fixed_image = None;
     let mut native_registry = None;
     let mut native_module = None;
     let mut async_native_registry = None;
@@ -112,6 +114,7 @@ fn parse() -> Result<Option<Options>, String> {
             "--host-module",
             "--target-triple",
             "--emit-registration",
+            "--emit-fixed-image",
             "--native-registry",
             "--native-module",
             "--async-native-registry",
@@ -135,6 +138,9 @@ fn parse() -> Result<Option<Options>, String> {
             "--host-module" if host_module.is_none() => host_module = Some(PathBuf::from(value)),
             "--emit-registration" if registration.is_none() => {
                 registration = Some(PathBuf::from(value))
+            }
+            "--emit-fixed-image" if fixed_image.is_none() => {
+                fixed_image = Some(PathBuf::from(value))
             }
             "--native-registry" if native_registry.is_none() => {
                 native_registry = Some(PathBuf::from(value))
@@ -160,8 +166,8 @@ fn parse() -> Result<Option<Options>, String> {
     }
     let input =
         fs::canonicalize(input).map_err(|error| format!("cannot resolve package: {error}"))?;
-    if llvm.is_none() && !describe {
-        return Err("--emit-llvm or --describe is required".into());
+    if llvm.is_none() && !describe && fixed_image.is_none() {
+        return Err("--emit-llvm, --describe or --emit-fixed-image is required".into());
     }
     if fixed_firmware && (registration.is_none() || host.is_some()) {
         return Err(
@@ -174,6 +180,12 @@ fn parse() -> Result<Option<Options>, String> {
     let llvm = llvm.map(absolute).transpose()?;
     let host = host.map(absolute).transpose()?;
     let registration = registration.map(absolute).transpose()?;
+    // A fixed registration cannot compile without its image, so it always has one.
+    let fixed_image = match (fixed_image, &registration) {
+        (Some(path), _) => Some(absolute(path)?),
+        (None, Some(registration)) if fixed_firmware => Some(registration.with_extension("fixed")),
+        (None, _) => None,
+    };
     let native_registry = native_registry
         .map(fs::canonicalize)
         .transpose()
@@ -227,10 +239,15 @@ fn parse() -> Result<Option<Options>, String> {
     .into_iter()
     .flatten()
     .collect();
-    let outputs: Vec<&Path> = [llvm.as_deref(), host.as_deref(), registration.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let outputs: Vec<&Path> = [
+        llvm.as_deref(),
+        host.as_deref(),
+        registration.as_deref(),
+        fixed_image.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     for (id, output) in outputs.iter().enumerate() {
         if inputs.iter().any(|input| same_path(input, output))
             || outputs[..id]
@@ -248,6 +265,7 @@ fn parse() -> Result<Option<Options>, String> {
         host,
         host_module,
         registration,
+        fixed_image,
         native_registry,
         native_module,
         async_native_registry,
@@ -295,6 +313,10 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 fn write_output(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes(path, text.as_bytes())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path
         .file_name()
         .ok_or("output has no filename")?
@@ -306,8 +328,7 @@ fn write_output(path: &Path, text: &str) -> Result<(), String> {
         .open(&temp)
         .map_err(|error| format!("cannot create AOT temporary output: {error}"))?;
     let result = (|| {
-        file.write_all(text.as_bytes())
-            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
         fs::rename(&temp, path).map_err(|error| format!("cannot publish AOT output: {error}"))
@@ -330,8 +351,8 @@ fn run() -> Result<(), String> {
     }
     let bindings = registry::load(options.native_registry.as_deref())?;
     let async_bindings = registry::load_async(options.async_native_registry.as_deref())?;
-    let (mut package, fixed_identity) = if options.fixed_firmware {
-        // Identity and full verification must use the same bounded snapshot.
+    let (mut package, fixed_image) = if options.fixed_image.is_some() {
+        // The image and full verification must use the same bounded snapshot.
         // Reopening the source after validation would admit a changed board.
         let mut bytes = Vec::new();
         file.take(MAX_PACKAGE_BYTES as u64 + 1)
@@ -340,10 +361,9 @@ fn run() -> Result<(), String> {
         if bytes.len() > MAX_PACKAGE_BYTES {
             return Err("package exceeds 8 MiB".into());
         }
-        let identity = (bytes.len(), whole_package_crc32(&bytes));
-        let package =
-            Package::from_reader_with_registries(Cursor::new(bytes), bindings, async_bindings)?;
-        (package, Some(identity))
+        let (package, image) =
+            Package::from_bytes_with_fixed_image(bytes, bindings, async_bindings)?;
+        (package, Some(image))
     } else {
         (
             Package::from_reader_with_registries(BufReader::new(file), bindings, async_bindings)?,
@@ -351,7 +371,9 @@ fn run() -> Result<(), String> {
         )
     };
     if options.validate_fonts || options.fixed_firmware {
-        let asset_package = options.asset_root.as_ref()
+        let asset_package = options
+            .asset_root
+            .as_ref()
             .map(|root| root.join("application.uvm"))
             .unwrap_or_else(|| options.input.clone());
         package.set_asset_source(Box::new(asset_files::AssetFiles::new(&asset_package)?));
@@ -362,11 +384,26 @@ fn run() -> Result<(), String> {
     if options.describe {
         println!("{}", package.description_json());
     }
+    if let Some(image) = &fixed_image {
+        check_fixed_image(&package, image, bindings, async_bindings)?;
+    }
+    // Publish the image before any registration that include_bytes! it, and
+    // only after every check and code generation step has succeeded.
+    let publish_image = || match (&options.fixed_image, &fixed_image) {
+        (Some(path), Some(image)) => write_bytes(path, image),
+        _ => Ok(()),
+    };
     if options.llvm.is_none() && options.host.is_none() && options.registration.is_none() {
-        return Ok(());
+        return publish_image();
     }
     let program = Program::from_package(&package)?;
-    let llvm = emit_llvm(&program, &options.triple)?;
+    // Fixed firmware registers fast-only code (explicit budgets rejected at
+    // mount), so its LLVM omits budget dispatch and unreachable strict copies.
+    let llvm = if options.fixed_firmware {
+        emit_fixed_llvm(&program, &options.triple)?
+    } else {
+        emit_llvm(&program, &options.triple)?
+    };
     let host = options
         .host
         .as_ref()
@@ -380,31 +417,40 @@ fn run() -> Result<(), String> {
             )
         })
         .transpose()?;
+    let registration = options
+        .registration
+        .as_ref()
+        .map(|_| {
+            if options.fixed_firmware {
+                emit_fixed_registration_with_registries(
+                    &program,
+                    options
+                        .fixed_image
+                        .as_deref()
+                        .ok_or("missing fixed image path")?,
+                    fixed_image.as_deref().ok_or("missing fixed image")?,
+                    options.native_module.as_deref(),
+                    options.async_native_module.as_deref(),
+                )
+            } else {
+                emit_registration_with_registries(
+                    &program,
+                    &options.input,
+                    options.native_module.as_deref(),
+                    options.async_native_module.as_deref(),
+                )
+            }
+        })
+        .transpose()?;
+    publish_image()?;
     if let Some(path) = &options.llvm {
         write_output(path, &llvm)?;
     }
     if let (Some(path), Some(text)) = (&options.host, host) {
         write_output(path, &text)?;
     }
-    if let Some(path) = &options.registration {
-        let registration = if let Some((length, checksum)) = fixed_identity {
-            emit_fixed_registration_with_registries(
-                &program,
-                &options.input,
-                options.native_module.as_deref(),
-                options.async_native_module.as_deref(),
-                length,
-                checksum,
-            )?
-        } else {
-            emit_registration_with_registries(
-                &program,
-                &options.input,
-                options.native_module.as_deref(),
-                options.async_native_module.as_deref(),
-            )?
-        };
-        write_output(path, &registration)?;
+    if let (Some(path), Some(text)) = (&options.registration, registration) {
+        write_output(path, &text)?;
     }
     if !options.describe {
         println!(
@@ -418,15 +464,70 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn whole_package_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+/// The device parses the image without re-verifying it, so parse it here once
+/// with the same fixed loader before publishing: a builder or format-version
+/// mistake then fails the build instead of the boot. Embedded images and fonts
+/// must read back byte for byte from their shifted offsets. External payloads
+/// are not in the image and keep their own checks.
+fn check_fixed_image(
+    package: &Package,
+    image: &[u8],
+    bindings: &'static [uvm_runtime::native::Binding],
+    async_bindings: &'static [uvm_runtime::native_async::Binding],
+) -> Result<(), String> {
+    use uvm_runtime::aot::{FixedExecution, FixedFunction};
+    let functions: Vec<FixedFunction> = package
+        .aot_ir()
+        .functions
+        .iter()
+        .map(|function| FixedFunction {
+            instructions: function.code.len() as u32,
+            handlers: &[],
+            catches: &[],
+        })
+        .collect();
+    // Leaked once per run; this process exits after publishing its outputs.
+    let execution: &'static FixedExecution = Box::leak(Box::new(FixedExecution {
+        fingerprint: 0,
+        functions: Box::leak(functions.into_boxed_slice()),
+    }));
+    let image: &'static [u8] = Box::leak(image.to_vec().into_boxed_slice());
+    // SAFETY: the image was just derived from the package that the checked
+    // loader accepted with these registries. It is only parsed and read here;
+    // nothing is mounted or executed.
+    let fixed = unsafe {
+        Package::from_fixed_aot_execution_with_registries(
+            image,
+            execution,
+            bindings,
+            async_bindings,
+        )
+    }
+    .map_err(|error| format!("derived fixed image does not load: {error}"))?;
+    let mismatch = || String::from("derived fixed image disagrees with the verified package");
+    let assets = package.asset_descriptors();
+    if fixed.asset_descriptors() != assets
+        || fixed.font_descriptors().len() != package.font_descriptors().len()
+    {
+        return Err(mismatch());
+    }
+    for asset in assets {
+        if asset.storage == AssetStorage::Embedded
+            && fixed.read_asset(asset.id)? != package.read_asset(asset.id)?
+        {
+            return Err(mismatch());
         }
     }
-    !crc
+    for font in package.font_descriptors() {
+        if matches!(font.storage, FontStorage::Embedded { .. }) {
+            // SAFETY: as above; the checked package validates the same face.
+            let linked = unsafe { fixed.load_fixed_font(font.id) }?;
+            if linked.as_ref() != package.load_font(font.id)?.as_ref() {
+                return Err(mismatch());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() {

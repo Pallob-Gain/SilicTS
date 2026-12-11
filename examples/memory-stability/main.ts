@@ -7,8 +7,9 @@ class Sample {
 	read: () => number;
 
 	constructor(value: number) {
-		this.payload = new Uint8Array(64);
-		this.payload[0] = value % 251;
+		const payload = new Uint8Array(64);
+		payload[0] = value % 251;
+		this.payload = payload;
 		// Sample -> callback -> captured receiver -> Sample is a reference cycle.
 		this.read = () => this.payload[0];
 	}

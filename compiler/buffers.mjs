@@ -17,8 +17,7 @@ export class BufferLanguage {
 		this.compiler = compiler;
 		this.types = new Map(); this.constructors = new Map();
 		for (const source of compiler.program.getSourceFiles()) {
-			const sdk = /\/sdk\/(buffer|primitives)\.d\.ts$/.test(source.fileName.replaceAll('\\', '/'));
-			if (!sdk && !compiler.program.isSourceFileDefaultLibrary(source)) continue;
+			if (!compiler.builtins.isOwnedSource(source)) continue;
 			for (const statement of source.statements) {
 				if (ts.isInterfaceDeclaration(statement) && names.includes(statement.name.text))
 					this.types.set(compiler.checker.getSymbolAtLocation(statement.name), names.indexOf(statement.name.text));
@@ -274,7 +273,19 @@ export class BufferLanguage {
 			else if (this.string(args[2])) { encoding = length; length = nil; }
 			return this.op(fn, 22, [object, values[0], offset, length, encoding], node);
 		}
-		const operations = { slice: [9, 0, 2], subarray: [10, 0, 2], copyWithin: [13, 2, 3], reverse: [14, 0, 0], at: [30, 1, 1], ...(kind === 10 ? { copy: [23, 1, 4], equals: [24, 1, 1], compare: [25, 1, 1] } : {}) };
+		if (name === 'at') {
+			const args = this.args(fn, node, 0, 1), library = this.compiler.libraryLanguage;
+			const raw = args.length ? fn.expression(args[0]) : this.constant(fn, 0, node);
+			const index = library.op(fn, 35, [raw], node, false);
+			const result = this.op(fn, 30, [object, index], node), absent = fn.register(node);
+			// Older selector 30 uses null for absence; the source API returns undefined.
+			fn.emit(OP.EQ, absent, result, this.constant(fn, null, node));
+			const present = fn.emit(OP.JUMP_FALSE, absent);
+			fn.emit(OP.CONST, result, this.compiler.constant(undefined, node));
+			fn.patch(present);
+			return result;
+		}
+		const operations = { slice: [9, 0, 2], subarray: [10, 0, 2], copyWithin: [13, 2, 3], reverse: [14, 0, 0], ...(kind === 10 ? { copy: [23, 1, 4], equals: [24, 1, 1], compare: [25, 1, 1] } : {}) };
 		const operation = operations[name];
 		if (!operation) fn.fail(node, `Unsupported ${names[kind]}.${name} operation`);
 		const [op, min, count] = operation, args = this.args(fn, node, min, count);
