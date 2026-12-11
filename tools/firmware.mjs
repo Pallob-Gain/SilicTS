@@ -9,6 +9,7 @@ import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport } from './firmware-size.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
+import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layout.mjs';
@@ -121,14 +122,14 @@ async function cargoLock(action) {
 }
 async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput) {
 	const {gui,network}=features;
-	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
-	const cxx=firmwareCxxPolicy({nativeLibraries:native.libraries,driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino});
+	const cxx=firmwareCxxPolicy({nativeLibraries:projectLibraryIds(native.libraries),driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino});
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareCxxSdkconfig(cxx));
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
@@ -271,7 +272,7 @@ export async function buildFirmware(options) {
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	if(options.profile)native.defines.push('UVM_PROFILE');
-	const guiWidgets=firmwareWidgets(description,{nativeLibraries:native.libraries});
+	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries)});
 	if(guiWidgets?.canvas2d)cargoFeatures.push('canvas2d');
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
@@ -321,7 +322,7 @@ export async function buildFirmware(options) {
 	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
 	validateFirmwareMemoryConfig(resolvedConfig,board);
-	const cxxDependencies={nativeLibraries:native.libraries,driverPackages:selectedDrivers,arduino:native.needsArduino};
+	const cxxDependencies={nativeLibraries:projectLibraryIds(native.libraries),driverPackages:selectedDrivers,arduino:native.needsArduino};
 	const cxxRuntime=firmwareCxxPolicy(cxxDependencies);
 	validateFirmwareCxxConfig(resolvedConfig,cxxRuntime,cxxDependencies);
 	validateFirmwareProtocolConfig(resolvedConfig,features);
@@ -362,7 +363,7 @@ export async function buildFirmware(options) {
 	manifest.fontCacheBytesPerInstance=features.gui?Number(process.env.UVM_TTF_CACHE_BYTES??8192):0;
 	manifest.storage=storage;
 	if(threadStacks)manifest.threadStacks=threadStacks;
-	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
+	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	manifest.sizeReport=firmwareSizeReport({
 		idfSize:readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')}),

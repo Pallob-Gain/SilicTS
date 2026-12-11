@@ -93,7 +93,7 @@ static void tls_operation(job_t *j,int op) {
     if(op==UVM_NET_TLS_HTTP_LISTEN){listen_http(j);return;}
     if(op==UVM_NET_TLS_LISTEN) {
         char *config=tls_configuration(j,true);if(!config)return;
-        tcp_listen(j);resource_t *r=j->created?by_id(j->created):NULL;
+        stream_listen(j,"TLS listen requires an IPv4 address and port 0..65535");resource_t *r=j->created?by_id(j->created):NULL;
         if(!r){free(config);return;}
         free(j->output);j->output=NULL;j->output_len=0;j->phase=0;r->kind=TLS_LISTENER;r->tls_config=config;r->secure=true;tls_server_config(r);handle_result(j,r);return;
     }

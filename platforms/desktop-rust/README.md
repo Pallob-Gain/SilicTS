@@ -94,6 +94,39 @@ independently of the worker, including while the application is idle; expiry
 produces a panic snapshot and releases resources. See the system API documentation
 for firmware watchdog handoff behavior.
 
+## Native C/C++ libraries
+
+Libraries bound with `silicts bind` (see the
+[native-library guide](../../docs/native-libraries-guide.md)) run in the simulator
+the same way they run in firmware: the SilicTS tools compile the generated
+`wrapper.cpp` and the library sources for this host into one shared library
+(`silicts-native.dll`, `libsilicts-native.so` or `libsilicts-native.dylib`) and
+write a host native registry next to it. Pass that registry with
+`--native-registry PATH`:
+
+```sh
+target/debug/uvm-simulator out/app.uvm --native-registry path/to/host-natives.tsv
+```
+
+The simulator loads the library once at startup, before GTK and the package, and
+resolves every binding's C symbol; a missing library, symbol or malformed line is
+a startup error that names the registry line. The window's metadata package and
+the execution worker's package share the same descriptors, and native calls run
+on the execution worker like other application code. The library stays loaded
+until the process exits. Without the option no external library is available and
+packages that import one are rejected, exactly as before.
+
+The registry (`uvm-host-natives-v1`) is UTF-8 text with LF line endings and
+tab-separated fields: the header line, an optional `library` line with the
+absolute shared-library path, then at most 256 binding lines of
+`id`, `version`, `library id`, comma-separated parameter types, result type,
+ABI (`1` or `2`), invoke symbol and dispose symbol (or `-`). A registry without a
+`library` line is metadata only; the simulator rejects it, while
+`uvm-runtime PACKAGE --native-registry PATH --inspect` accepts it for inspection.
+`uvm-runtime` file mode supports the same option; generated LLVM AOT executables
+keep linking their libraries statically and reject it. The library is trusted
+build output: loading it runs its initializers in the simulator process.
+
 ## Window and display
 
 The application framebuffer keeps the selected display resolution, with a visible
@@ -198,6 +231,7 @@ and terminal setup. The driver requirement is unchanged by moving the host to Ru
 | `app.rs` | Native window, inspectors, preview controls, serial polling and lifecycle |
 | `serial.rs` | Bounded byte transport, native COM/PTY handles, explicit TCP and pair discovery |
 | `options.rs`, `settings.rs` | Validated launch options and bounded preview sidecars |
+| `../common/native_libraries.rs` | Strict host native registry parsing and one-time shared-library loading (shared with `uvm-runtime`) |
 
 Package versions UVM1 through UVM7 remain unchanged; UVM8 adds external image
 descriptors. The runtime's existing JSON

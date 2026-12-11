@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
-import { installedLibraries } from '../compiler/libraries.mjs';
+import { nativeLibraries, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
 import { primitiveKind } from './native-numerics.mjs';
 
@@ -97,10 +97,13 @@ function arduinoSourceFiles(directory) {
 	const files=fs.readdirSync(directory,{withFileTypes:true}).filter(entry=>entry.isFile()&&/\.(?:c|cc|cpp|cxx)$/.test(entry.name)).map(entry=>path.join(directory,entry.name));
 	const utility=path.join(directory,'utility');if(fs.existsSync(utility))files.push(...sourceFiles(utility));return files;
 }
-function normalizedManifest(id,settings,symbols) {
+function normalizedManifest(id,settings,symbols,{sdk=false}={}) {
 	if(!/^[a-z0-9][a-z0-9-]{0,63}$/.test(id))throw new Error('Library name must contain lowercase letters, digits, and hyphens');
+	if(sdk&&(!id.startsWith(SDK_LIBRARY_PREFIX)||id===SDK_LIBRARY_PREFIX))throw new Error(`SDK native library names must start with ${SDK_LIBRARY_PREFIX}`);
+	if(!sdk&&id.startsWith(SDK_LIBRARY_PREFIX))throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries; choose another --name`);
 	if(!symbols.length||symbols.length>64)throw new Error('A binding requires between 1 and 64 supported exports');
-	return {format:'uvm-native-binding-v1',id,module:`@silicts-libs/${id}`,language:'c++',targets:['host'],...settings,exports:symbols.map(symbol=>{
+	const identity=sdk?{format:'uvm-native-binding-v1',provider:'sdk',id,language:'c++',targets:['host']}:{format:'uvm-native-binding-v1',id,module:`@silicts-libs/${id}`,language:'c++',targets:['host']};
+	return {...identity,...settings,exports:symbols.map(symbol=>{
 		const signature=digest(JSON.stringify({symbol,revision:settings.revision,abi:settings.abiVersion??1})).slice(0,16);
 		return {...symbol,id:`native.${id}.${symbol.name.slice(0,32)}.${signature}`,version:1};
 	})};
@@ -120,23 +123,69 @@ function saveLibrary(project,manifest,lockEntry) {
 	return {...manifest,directory};
 }
 async function clangPath(explicit){return (await import('./aot.mjs')).findClang(explicit);}
-export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2}) {
+function bindingTargets(targets,abiVersion) {
 	if(!Array.isArray(targets)||!targets.length)throw new Error('Native library targets must be a nonempty array of host or esp32s3');
 	for(const target of targets)if(!['host','esp32s3'].includes(target))throw new Error(`Unsupported native library target ${String(target)}; expected host or esp32s3`);
-	targets=[...new Set(targets)];
 	if(![1,2].includes(abiVersion))throw new Error('Native library ABI must be 1 or 2');
+	return [...new Set(targets)];
+}
+async function discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion}) {
 	const numeric={abiVersion,wordBits:targets.includes('esp32s3')?32:process.arch==='ia32'?32:64,longBits:targets.includes('esp32s3')||process.platform==='win32'?32:64};
-	project=path.resolve(project);header=path.resolve(project,header);
-	includeDirectories=includeDirectories.map(file=>path.resolve(project,file));
 	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric});
 	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>/^(?:size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t)$/.test(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType)))))throw new Error('Target-sized native signatures require separate host and ESP32-S3 bindings');
+	return discovered;
+}
+export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2}) {
+	targets=bindingTargets(targets,abiVersion);
+	project=path.resolve(project);header=path.resolve(project,header);
+	includeDirectories=includeDirectories.map(file=>path.resolve(project,file));
+	const id=identifier(name??path.basename(header,path.extname(header)));
+	if(id.startsWith(SDK_LIBRARY_PREFIX))throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries; choose another --name`);
+	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion});
 	const files=[header,...sources.map(file=>path.resolve(project,file))];
 	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(project,file),digest(fs.readFileSync(file))])}));
-	const manifest=normalizedManifest(identifier(name??path.basename(header,path.extname(header))),{header,language,className,abiVersion,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected},discovered.exports);
+	const manifest=normalizedManifest(id,{header,language,className,abiVersion,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected},discovered.exports);
 	return saveLibrary(project,manifest,{provider:'local',header:relative(project,header),sources:files.slice(1).map(file=>relative(project,file)),targets,revision});
+}
+// SDK revisions hash text with LF line endings so every checkout derives the same binding identities.
+const textDigest=file=>digest(Buffer.from(fs.readFileSync(file).toString('latin1').replaceAll('\r\n','\n'),'latin1'));
+function inside(base,file,what) {
+	let real;try{real=fs.realpathSync(file);}catch{throw new Error(`${what} does not exist: ${file}`);}
+	const rel=path.relative(fs.realpathSync(base),real);
+	if(rel.startsWith('..'+path.sep)||rel==='..'||path.isAbsolute(rel))throw new Error(`${what} must be inside ${base}: ${file}`);
+	return rel;
+}
+/**
+ * Bind a std module's native library in place: binding.json, wrapper.cpp and
+ * index.d.ts are written beside the header, with every path relative to that
+ * directory. Nothing is written to the project lockfile or node_modules.
+ */
+export async function bindSdkLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,sdkRoot=path.join(root,'sdk')}) {
+	targets=bindingTargets(targets,abiVersion);
+	project=path.resolve(project);sdkRoot=path.resolve(sdkRoot);header=path.resolve(project,header);
+	if(!fs.existsSync(header)||!fs.statSync(header).isFile())throw new Error(`SDK native header does not exist: ${header}`);
+	inside(sdkRoot,header,'SDK native header');
+	const directory=path.dirname(header),id=identifier(name??path.basename(header,path.extname(header)));
+	if(!id.startsWith(SDK_LIBRARY_PREFIX)||id===SDK_LIBRARY_PREFIX)throw new Error(`SDK native library names must start with ${SDK_LIBRARY_PREFIX}`);
+	if(!['c','c++'].includes(language))throw new Error('Native library language must be c or c++');
+	for(const value of defines)if(!/^[A-Za-z_][A-Za-z0-9_]*(?:=[^\s"'\\]*)?$/.test(value))throw new Error(`Unsupported SDK native definition: ${value}`);
+	// Every SDK library is self-contained in its manifest directory.
+	const local=(file,what)=>{const resolved=path.resolve(project,file);inside(directory,resolved,what);return resolved;};
+	sources=sources.map(file=>local(file,'SDK native source'));
+	for(const file of sources)if(!fs.statSync(file).isFile())throw new Error(`SDK native source must be a file: ${file}`);
+	includeDirectories=includeDirectories.map(file=>local(file,'SDK native include directory'));
+	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion});
+	const files=[header,...sources];
+	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(sdkRoot,file),textDigest(file)])}));
+	const own=file=>relative(directory,file)||'.';
+	const manifest=normalizedManifest(id,{header:own(header),language,className,abiVersion,sources:sources.map(own),includeDirectories:[...new Set(['.',...includeDirectories.map(own)])],defines,targets,revision,rejected:discovered.rejected},discovered.exports,{sdk:true});
+	// The wrapper includes the header by its relative name; the manifest directory is an include directory.
+	write(path.join(directory,'wrapper.cpp'),wrappers(manifest).source);write(path.join(directory,'index.d.ts'),declarations(manifest));writeJson(path.join(directory,'binding.json'),manifest);
+	return {...manifest,directory,sdk:true};
 }
 export async function addArduino(project,name,{version,recipe:recipePath,clang}={}) {
 	project=path.resolve(project);const id=identifier(name);
+	if(id.startsWith(SDK_LIBRARY_PREFIX))throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries`);
 	const known=path.join(root,'native','recipes',`${id}.json`),recipe=recipePath?json(path.resolve(project,recipePath)):fs.existsSync(known)?json(known):null;
 	if(recipe&&(recipe.format!=='uvm-library-recipe-v1'||recipe.name!==name))throw new Error('Recipe does not describe the requested Arduino library');
 	if(recipe&&version&&version!==recipe.version)throw new Error(`This recipe is verified for ${recipe.version}; provide a matching recipe for another version`);
@@ -169,10 +218,10 @@ function registries(libraries,directory) {
 	for(const {library,symbol} of bindings){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;rust+=` Binding { name: ${JSON.stringify(symbol.id)}, version: ${symbol.version}, library: ${JSON.stringify(library.id)}, parameters: &[${symbol.parameters.map(p=>`Type::${rustType(p.type)}`).join(',')}], result: Type::${rustType(symbol.result.type)}, invoke: Invoke::V${library.abiVersion??1}(${prefix}_${symbol.name}), dispose: ${library.className?`Some(${disposeSymbol(library)})`:'None'} },\n`;}
 	rust+='];\n';const registryTsv=path.join(directory,'native-registry.tsv'),registryRust=path.join(directory,'native-registry.rs');write(registryTsv,tsv+(tsv?'\n':''));write(registryRust,rust);return {registryTsv,registryRust,bindings:bindings.map(({symbol})=>symbol.id)};
 }
-export async function nativeRegistryForProject(project,{directory}) {return registries(installedLibraries(path.resolve(project)),path.resolve(directory));}
-export async function prepareNativeBuild(project,{target='host',directory,clang,usedImports=[]}) {
-	project=path.resolve(project);directory=path.resolve(directory);
-	const imported=new Set(usedImports),libraries=installedLibraries(project).filter(library=>library.exports.some(symbol=>imported.has(symbol.id)));
+export async function nativeRegistryForProject(project,{directory}) {return registries(nativeLibraries(path.resolve(project)),path.resolve(directory));}
+/** Libraries providing any imported binding, checked for one build target and for conflicting claims. */
+export function selectNativeLibraries(libraries,{target='host',usedImports=[]}={}) {
+	const imported=new Set(usedImports);libraries=libraries.filter(library=>library.exports.some(symbol=>imported.has(symbol.id)));
 	for(const library of libraries)if(!library.targets.includes(target))throw new Error(`${library.module} has no ${target} native implementation; supported targets: ${library.targets.join(', ')}`);
 	if(libraries.filter(library=>library.exclusiveDisplay).length>1)throw new Error('Multiple native libraries claim exclusive display ownership');
 	const claims=new Map(),controllers=new Set(),versions=new Map();
@@ -181,21 +230,38 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 		for(const controller of library.claimedControllers??[]){const key=`${controller.kind}:${controller.port}`;if(!['spi','i2c','uart'].includes(controller.kind)||!Number.isInteger(controller.port)||controllers.has(key))throw new Error(`Native libraries have an invalid or conflicting controller claim: ${key}`);controllers.add(key);}
 		for(const dependency of library.arduino?[library.arduino.primary,...library.arduino.dependencies]:[]){const previous=versions.get(dependency.name);if(previous&&previous!==dependency.version)throw new Error(`Conflicting Arduino source versions for ${dependency.name}`);versions.set(dependency.name,dependency.version);}
 	}
-	const result={...registries(libraries,directory),objects:[],sources:[],includeDirectories:[path.join(root,'native','include')],defines:[],linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:false,arduinoLibraries:[],exclusiveDisplay:false,claimedPins:[],claimedControllers:[],libraries:libraries.map(library=>library.id)};
+	return libraries;
+}
+/** Wrapper and implementation sources, include directories, definitions and claims of selected libraries. */
+export function nativeBuildInputs(project,libraries) {
+	const result={sources:[],includeDirectories:[path.join(root,'native','include')],defines:[],needsArduino:false,arduinoLibraries:[],exclusiveDisplay:false,claimedPins:[],claimedControllers:[]};
 	for(const library of libraries){result.sources.push(path.join(library.directory,'wrapper.cpp'),...library.sources.map(file=>path.resolve(project,file)));result.includeDirectories.push(...library.includeDirectories.map(file=>path.resolve(project,file)));result.defines.push(...library.defines);result.needsArduino||=!!library.needsArduino;result.arduinoLibraries.push(...(library.arduinoLibraries??[]));result.exclusiveDisplay||=!!library.exclusiveDisplay;result.claimedPins.push(...(library.claimedPins??[]));result.claimedControllers.push(...(library.claimedControllers??[]));}
 	result.arduinoLibraries=[...new Set(result.arduinoLibraries)];
 	result.sources=[...new Set(result.sources)];
 	result.includeDirectories=[...new Set(result.includeDirectories)];result.defines=[...new Set(result.defines)];
-	if(target==='host'&&result.sources.length){const compiler=await clangPath(clang);for(let index=0;index<result.sources.length;index++){const source=result.sources[index],object=path.join(directory,`native-${index}${process.platform==='win32'?'.obj':'.o'}`);run(compiler,['-c',source,'-o',object,'-O2',path.extname(source)==='.c'?'-std=c11':'-std=c++17',...(process.platform==='win32'?['-fms-runtime-lib=dll']:['-fPIC']),...result.includeDirectories.flatMap(file=>['-I',file]),...result.defines.map(value=>`-D${value}`)]);result.objects.push(object);}}
+	return result;
+}
+/** Clang arguments compiling one native source for the desktop host. */
+export function hostCompileArguments(source,object,{includeDirectories,defines},extra=[]) {
+	return ['-c',source,'-o',object,'-O2',path.extname(source)==='.c'?'-std=c11':'-std=c++17',...(process.platform==='win32'?['-fms-runtime-lib=dll']:['-fPIC']),...includeDirectories.flatMap(file=>['-I',file]),...defines.map(value=>`-D${value}`),...extra];
+}
+export async function prepareNativeBuild(project,{target='host',directory,clang,usedImports=[]}) {
+	project=path.resolve(project);directory=path.resolve(directory);
+	const libraries=selectNativeLibraries(nativeLibraries(project),{target,usedImports});
+	const inputs=nativeBuildInputs(project,libraries);
+	const result={...registries(libraries,directory),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id)};
+	if(target==='host'&&result.sources.length){const compiler=await clangPath(clang);for(let index=0;index<result.sources.length;index++){const source=result.sources[index],object=path.join(directory,`native-${index}${process.platform==='win32'?'.obj':'.o'}`);run(compiler,hostCompileArguments(source,object,result));result.objects.push(object);}}
 	return result;
 }
 export async function libraryCommand(args,project=process.cwd()) {
 	const [command,...rest]=args;
 	const options={sources:[],includeDirectories:[],defines:[]},positional=[];
 	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets','--abi':'abiVersion'};
-	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(flag==='targets')(options.targets??=[]).push(value);else if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
+	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(rest[i]==='--sdk'){if(options.sdk)throw new Error('Duplicate library option --sdk');options.sdk=true;}else if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(flag==='targets')(options.targets??=[]).push(value);else if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
 	if(command==='add'&&options.targets)throw new Error('--target is supported by bind; Arduino target support is defined by its recipe');
+	if(command!=='bind'&&options.sdk)throw new Error('--sdk is supported only by bind');
 	if(options.abiVersion!==undefined){if(command!=='bind'||!['1','2'].includes(options.abiVersion))throw new Error('bind --abi must be 1 or 2');options.abiVersion=Number(options.abiVersion);}
-	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],options);else if(command==='bind'&&positional.length===1)result=await bindLibrary(project,{...options,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--target host|esp32s3 ...]');
-	console.log(`Bound ${result.exports.length} functions as ${result.module}`);for(const rejected of result.rejected??[])console.log(`Not bound: ${rejected.name}: ${rejected.reason}`);return result;
+	const {sdk,...settings}=options;
+	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],settings);else if(command==='bind'&&positional.length===1)result=await (sdk?bindSdkLibrary:bindLibrary)(project,{...settings,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--target host|esp32s3 ...] [--sdk]');
+	console.log(result.sdk?`Bound ${result.exports.length} functions as SDK native library ${result.id} in ${result.directory}`:`Bound ${result.exports.length} functions as ${result.module}`);for(const rejected of result.rejected??[])console.log(`Not bound: ${rejected.name}: ${rejected.reason}`);return result;
 }

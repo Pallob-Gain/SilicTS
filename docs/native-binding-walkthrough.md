@@ -178,7 +178,7 @@ Loop test duration (µs): <measured duration>
 
 The measured interval includes the native call and the intervening `console.log`; it is not a fixed expected number. The C++ optimizer may simplify the counting loop, so this small example establishes call and timing behavior rather than a loop-throughput benchmark. A successful firmware link alone does not verify execution or timing on a physical device.
 
-Use firmware linked with the matching library registry. The standard `silicts run` interpreter/GTK host has no implementation of this external native library and rejects its imports. Generating editor types or compiling the `.uvm` does not install native functions into an already-built host.
+Use firmware linked with the matching library registry. This board package's library is bound for ESP32-S3 only, so `silicts run` reports `has no host native implementation` for it. Generating editor types or compiling the `.uvm` does not install native functions into an already-built host.
 
 ### Optional desktop native build
 
@@ -190,6 +190,8 @@ node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o
 node tools/silicts.mjs aot out/native-library-host.uvm -o out/native-library-host.exe --opt 2 --emit-ir out/native-library-host.ll
 "quit" | .\out\native-library-host.exe | ForEach-Object { ($_ | ConvertFrom-Json).logs }
 ```
+
+With the `host` target bound, `node tools/silicts.mjs run out/native-library-host.uvm --gui` (or `--headless`) also runs the package in the interpreter with the library loaded: `run` builds the same sources into a shared library for the computer once and caches it. See [Running native libraries in the simulator](native-libraries-guide.md#running-native-libraries-in-the-simulator).
 
 On Linux/macOS, choose an executable path without `.exe` and run it with the normal JSON-line host commands. The linked desktop host runs the same source functions using the host C/C++ toolchain; it does not emulate ESP32 peripheral timing. Run commands from the project root so the build finds `uvm.lock.json`. Rebinding replaces the previous target list; the ESP32-only `bind:nlib` shortcut will replace a previous dual-target declaration.
 

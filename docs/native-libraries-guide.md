@@ -18,7 +18,7 @@ The example binds five functions, including `loopTest`, and reports the sum, str
 
 For later builds, `npm run build:nlib` regenerates bindings, compiles `out/native-library.uvm` for the Hosyond board, and links the images with the USB console under `out/native-library-device/`. `npm run bind:nlib` runs only binding generation; `npm run build:nlib:package` rebinds and compiles only the package. Firmware generation does not upload to a device. See the [example README](../examples/native-library/README.md) for the separate upload command.
 
-The firmware build adds the wrapper and original sources to a generated ESP-IDF component, cross-compiles them for ESP32-S3, and links them with the LLVM application object and trusted Rust registry. A `.uvm` package contains native import identities, not the library's C/C++ machine code. The ordinary simulator/GTK runtime cannot execute external imports it was not linked with; generating declarations or a package does not add implementations to that host.
+The firmware build adds the wrapper and original sources to a generated ESP-IDF component, cross-compiles them for ESP32-S3, and links them with the LLVM application object and trusted Rust registry. A `.uvm` package contains native import identities, not the library's C/C++ machine code. On the desktop, `silicts run` builds the same sources into a shared library for the computer and the headless runtime or GTK simulator loads it; see [Running native libraries in the simulator](#running-native-libraries-in-the-simulator). A runtime or simulator started directly without `--native-registry` rejects the package's native imports.
 
 ### Native availability and application targets
 
@@ -32,17 +32,46 @@ node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o
 node tools/silicts.mjs aot out/native-library-host.uvm
 ```
 
-Run the executable path printed by AOT. The linked host runs the library implementation and produces startup snapshots (binary frames; `silicts run --headless` prints them as JSON lines); it is a separate native command host, not a GTK simulation of arbitrary external libraries. The ESP32-only `bind:nlib` shortcut replaces a previous dual-target list on its next invocation.
+Run the executable path printed by AOT. The linked host runs the library implementation and produces startup snapshots (binary frames; `silicts run --headless` prints them as JSON lines). `silicts run out/native-library-host.uvm --gui` runs the same package in the GTK simulator with the library loaded, as [described below](#running-native-libraries-in-the-simulator). The ESP32-only `bind:nlib` shortcut replaces a previous dual-target list on its next invocation.
 
 Declaring availability does not port code, add Arduino dependencies, or make header discovery target-specific. The header must parse with the supplied Clang include paths and definitions, and the source must compile and link under each selected platform toolchain. Platform-specific APIs and ownership still require adapters or recipes.
 
 `bind` invokes Clang's AST parser; it does not parse headers with regular expressions. It generates named TypeScript exports and checked C++ wrappers. `--class Name` binds supported public methods on one default-constructed object owned by that application's mount. Free functions require no class argument. Additional options are repeatable `--source`, `--include`, `--define`, and `--target`, plus `--language c`, `--clang PATH`, and `--abi 1|2` (default 2).
 
-Supported automatic ABI2 signatures are `void` results, Boolean values, `float`/`double`, signed/unsigned 8/16/32/64-bit integers, and borrowed input `const char*` strings. Generated declarations use global native numeric types such as `f32`, `f64`, `i32`, and `u64`; wrappers preserve their exact bits. Integer conversions are checked for finite, integral, in-range values before the call. Strings must be valid VM strings, at most 64 KiB, and contain no embedded NUL. String pointers are only valid during the call. See [native-library ABI2](spec/native-library-abi-v2.md).
+Supported automatic ABI2 signatures are `void` results, Boolean values, `float`/`double`, signed/unsigned 8/16/32/64-bit integers, borrowed input `const char*` strings, and the byte buffer conventions [below](#buffer-parameters-and-results). Generated declarations use global native numeric types such as `f32`, `f64`, `i32`, and `u64`; wrappers preserve their exact bits. Integer conversions are checked for finite, integral, in-range values before the call. Strings must be valid VM strings, at most 64 KiB, and contain no embedded NUL. String pointers are only valid during the call. See [native-library ABI2](spec/native-library-abi-v2.md).
 
 `--abi 1` retains the older binary64 `number` interface for floating-point and 8/16/32-bit integer signatures; it does not support exact 64-bit integers. Target-sized C aliases such as `long` must match the binding target, with generated width assertions checking the native build. Bind separately for targets with different widths, or use fixed-width C types for portability.
 
-Overloads, pointers with unspecified ownership, output pointers, references, callbacks, arbitrary structures, and dynamic object factories are rejected and reported. An adapter header exposing simpler functions is the supported way to bind those APIs. The low-level ABI supports borrowed buffers and copied string/buffer results, but automatic pointer/length or ownership inference is intentionally unsupported. Native C++ exceptions become fatal native errors instead of unwinding through Rust. Native failures bypass application `catch` and `finally`, matching other fatal VM traps; explicit TypeScript throws remain catchable.
+Overloads, pointers with unspecified ownership, output pointers, references, callbacks, arbitrary structures, and dynamic object factories are rejected and reported. An adapter header exposing simpler functions is the supported way to bind those APIs. Apart from the buffer conventions below, `bind` does not infer pointer lengths or ownership. Native C++ exceptions become fatal native errors instead of unwinding through Rust. Native failures bypass application `catch` and `finally`, matching other fatal VM traps; explicit TypeScript throws remain catchable.
+
+### Buffer parameters and results
+
+ABI2 `bind` recognizes two byte conventions. `--abi 1` binds neither and reports that the function needs ABI2.
+
+- **Borrowed input bytes.** A `const uint8_t *`, `const unsigned char *` or `const void *` parameter immediately followed by an unsigned length parameter (`size_t`, `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`, `unsigned int`, `unsigned long`, `unsigned long long`, or a typedef of one) becomes one TypeScript parameter accepting `SerialBuffer | ArrayBuffer | ArrayBufferView`. The length parameter disappears from the declaration; the wrapper passes the view's bytes and byte length. The bytes are read-only and valid only until the call returns, so copy anything the library keeps. An empty view passes length 0 with a pointer the library must not read. A view longer than the C length type can represent, such as 256 bytes for a `uint8_t` length, fails with `Native buffer length exceeds its C type`.
+- **Owned results.** A function returning `std::vector<uint8_t>` returns an immutable `SerialBuffer`, and one returning `std::string` returns a `string` that must be valid UTF-8. The wrapper keeps the returned object in that export's `thread_local` storage until the export's next call on the same thread; the runtime copies the bytes before the call returns. Results larger than 65,536 bytes fail with `Native buffer result exceeds 65536 bytes` (or `Native string result ...`). A 65,536-byte result is accepted.
+
+```cpp
+uint32_t checksum(const uint8_t* data, size_t length);
+std::vector<uint8_t> compress(const uint8_t* data, size_t length);
+std::string toHex(const void* data, uint32_t length);
+```
+
+generates:
+
+```ts
+export declare function checksum(data: SerialBuffer | ArrayBuffer | ArrayBufferView): u32;
+export declare function compress(data: SerialBuffer | ArrayBuffer | ArrayBufferView): SerialBuffer;
+export declare function toHex(data: SerialBuffer | ArrayBuffer | ArrayBufferView): string;
+```
+
+Like other native failures, these errors are fatal and bypass application `catch` and `finally`. The binding manifest records a folded parameter as `{ "type": "buffer", "cType": "const uint8_t *", "lengthName": "length", "lengthCType": "size_t" }`, and an owned result as `{ "type": "buffer", "cType": "std::vector<uint8_t>" }` or `{ "type": "string", "cType": "std::string" }`.
+
+The wrapper checks the length against the C type when it is compiled for each target, so a `size_t` length does not prevent one binding for `--target host --target esp32s3`. Exposed target-sized parameters and results still require separate bindings.
+
+Still rejected: a byte pointer that is not immediately followed by an unsigned length (including a signed `int` length), mutable pointers such as `uint8_t *` output buffers, returned pointers, `std::string` or `std::vector` parameters, and vectors of other element types. For an output-buffer API, write an adapter that returns `std::vector<uint8_t>`. A `const char *` parameter keeps its NUL-free string meaning even when a length follows it.
+
+Standard headers such as `<string>` and `<vector>` make Clang's JSON AST large (about 60 to 150 MiB). Discovery accepts up to 384 MiB of AST output.
 
 ## Install an Arduino library
 
@@ -84,3 +113,49 @@ A `has no esp32s3 native implementation` error means the installed binding does 
 Native libraries are trusted machine code. They can allocate memory and access devices outside the VM's instruction and managed-value budgets. Select wrappers and libraries appropriate for the target; an instruction budget cannot interrupt a blocking native call. Their per-mount C++ instance is destroyed on reset, disposal, and panic, separately from platform hardware shutdown. Wrappers must release any hardware resources their libraries acquire during destruction or an explicit adapter cleanup implementation.
 
 The TFT_eSPI adapter turns off the display, ends the library's actual SPI instance, and resets its pins during disposal. Libraries using process-global state through free functions need their own ownership adapter if that state must reset with an application; SilicTS cannot infer a cleanup operation from a C function signature.
+
+## SDK native libraries and the simulator
+
+### Running native libraries in the simulator
+
+`silicts run` executes native libraries in the headless runtime and the GTK simulator the same way the firmware builder links them into firmware. When a package imports a binding of an SDK or project native library, `run` compiles the same generated `wrapper.cpp` and library sources a host AOT build compiles, with the same LLVM Clang 20 flags, and links them into one shared library for this computer: `silicts-native.dll` on Windows, `libsilicts-native.so` on Linux and `libsilicts-native.dylib` on macOS. The runtime or simulator loads it at startup through a registry file passed as `--native-registry PATH`. A package that imports no native library launches exactly as before, without that option or a native build.
+
+```sh
+node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target host --target esp32s3
+node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-library-host.uvm
+node tools/silicts.mjs run out/native-library-host.uvm --headless
+```
+
+Run these commands from the project directory: like `firmware` and `aot`, `run` and `inspect` use the native libraries of the current directory's `uvm.lock.json`, plus the SDK native libraries. Only libraries that declare the `host` target can run on the desktop; an ESP32-S3-only or Arduino library reports `has no host native implementation`. Native code runs inside the runtime or simulator process with the same trust as in firmware, and its per-mount state is disposed on reset, disposal and panic.
+
+The shared library is cached in `.cache/native-host/<key>/` beside `silicts-native.dll` (or its platform name), its registry `native-registry.tsv` and a `build.json` summary. The key covers the platform, CPU architecture, `clang --version`, the path and content of every compiled source, wrapper and header (headers reached only through `#include` come from Clang dependency files), the include directories, definitions and registry rows. Unchanged inputs reuse the library without compiling, so later runs start quickly; a changed source or header builds a new entry. Entries are never overwritten, because Windows locks a loaded library; delete `.cache/native-host/` while no simulator runs to reclaim space. As for firmware, rerun `bind` and rebuild the package after changing a header or source; `run` then selects the matching cache entry by itself.
+
+`inspect`, and the inspection step of `run`, pass a metadata-only registry (`.cache/native-host/metadata/<sha256>.tsv`) of every SDK and project binding signature, so a package is validated without loading native code. If the project's generated bindings are missing, for example on a fresh clone before `bind`, the SDK libraries are still listed; a package that imports a project library then reports the unsupported import together with the original error, such as the request to repeat `bind`.
+
+The registry is UTF-8 text with LF line endings and tab-separated fields: the line `uvm-host-natives-v1`, an optional `library<TAB>ABSOLUTE_PATH` line, then at most 256 binding lines of `ID, VERSION, LIBRARY, PARAMETERS, RESULT, ABI, INVOKE_SYMBOL, DISPOSE_SYMBOL`. Parameters are comma-separated `number`, `boolean`, `string`, `buffer` or, with ABI 2, exact primitive types; the result may also be `void`. The invoke symbol is `uvm_library_<library id with - as _>_<export name>`; the dispose symbol is the generated class-state destructor, or `-` for free functions. Without a library line, hosts accept the file for inspection only and every call fails with `native library is not loaded on this host`.
+
+### SDK native libraries
+
+A std module in `sdk/` may ship a pre-bound native library in its own directory, such as `sdk/MODULE/native/`, holding `binding.json` (format `uvm-native-binding-v1` with `"provider": "sdk"`), `wrapper.cpp`, `index.d.ts` and the C/C++ sources. Every path in an SDK manifest is relative to its directory, uses forward slashes and stays inside that directory, so the generated files are committed with the repository and work in any checkout. SDK library names start with `silicts-`; that prefix is reserved, and project `bind` or `add` rejects it. A library id or binding id defined by both an SDK and a project library is an error.
+
+The module registers the manifest through its `bindings.mjs`, which `sdk/catalog.mjs` collects like the other catalog keys:
+
+```js
+import { fileURLToPath } from 'node:url';
+
+export const NATIVE_LIBRARIES = Object.freeze([fileURLToPath(new URL('./native/binding.json', import.meta.url))]);
+```
+
+An SDK library is held to a stricter contract than a project library: it may use only the C++ standard library and ESP-IDF's always-present components (for example `esp_random()`), without exceptions, RTTI, LVGL, drivers, codecs or Arduino. Firmware therefore keeps its exact component selection, C++ runtime policy and unused-symbol checks while one is linked, so using it costs only its own code; a project library instead keeps every optional LVGL control and relaxes those checks (see [firmware features](firmware-features.md)). The generated wrapper reports C++ exceptions only when the build enables them.
+
+The WebSocket client is the worked example. [sdk/websocket/native/silicts_websocket.cpp](../sdk/websocket/native/silicts_websocket.cpp) builds each masked client frame in one pass, builds and checks the opening handshake (with its SHA-1 key proof) and decodes frame headers; masking keys and nonces come from `esp_random()` on the board or the C++ random device on a computer. [client.ts](../sdk/websocket/client.ts) calls it through the generated `./native/index` declarations, and [sdk/websocket/bindings.mjs](../sdk/websocket/bindings.mjs) registers the manifest. Work that touches every byte, or that would otherwise cost the board many TypeScript operations, belongs in such a library; connection state and protocol control flow stay in TypeScript. SDK library files carry prefixed names (`silicts_websocket.h`) so a project header of a common name cannot shadow them.
+
+The module's TypeScript imports the generated declarations by relative path, for example `import { checksum } from './native/index';`. There is no `@silicts-libs` alias for SDK libraries, and applications use the std module's own API. Every compilation knows the SDK declarations, while firmware, host AOT executables and the simulator compile and link an SDK library only for a package that imports one of its bindings; other packages and their firmware are unchanged.
+
+Generate or refresh an SDK binding with `bind --sdk`:
+
+```sh
+node tools/silicts.mjs bind sdk/MODULE/native/library.h --name silicts-module --source sdk/MODULE/native/library.cpp --target host --target esp32s3 --sdk
+```
+
+The header must be inside the repository's `sdk/` directory; sources and `--include` directories must be inside the header's directory, which is also an include directory, and the generated wrapper includes the header by its relative name. `bind --sdk` writes `binding.json`, `wrapper.cpp` and `index.d.ts` beside the header and changes no lockfile, `.uvm/` directory or `node_modules`. Its revision, and so each binding identity, is computed from paths relative to `sdk/` and file contents with LF line endings, so every checkout of the same sources derives the same identities. Rebind after changing the header or sources, then commit the regenerated files with them.

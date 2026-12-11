@@ -10,7 +10,9 @@ export const SDK_MODULES = Object.freeze({
 	'@uvm/http/stream': source('../http/stream.ts'), '@uvm/https/stream': source('../https/stream.ts'),
 	'@uvm/web': source('../web/index.ts'),
 	'@uvm/udp': source('../udp/index.ts'), '@uvm/tls': source('../tls/index.ts'),
+	'@uvm/sntp': source('../sntp/index.ts'),
 	'@uvm/websocket': source('../websocket/index.ts'),
+	'@uvm/websocket/client': source('../websocket/client.ts'),
 	'@uvm/https': source('../https/index.ts'),
 });
 // Value results are typed native data (version 2). Wi-Fi start, TLS setup and

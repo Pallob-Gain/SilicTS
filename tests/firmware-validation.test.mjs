@@ -41,6 +41,12 @@ test('network firmware replaces conflicting memory settings while preserving the
 	assert.equal(settings.get('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL'),'256');
 	assert.equal(settings.get('CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL'),'131072');
 	assert.equal(settings.get('CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP'),'y');
+	// Streaming windows: a full window of 1440-byte segments fits the receive
+	// mailbox, and one slow reader's window cannot take every Wi-Fi RX buffer.
+	assert.equal(settings.get('CONFIG_LWIP_TCP_WND_DEFAULT'),'32768');
+	assert.equal(settings.get('CONFIG_LWIP_TCP_SND_BUF_DEFAULT'),'32768');
+	assert.equal(settings.get('CONFIG_LWIP_TCP_RECVMBOX_SIZE'),String(Math.ceil(32768/1440)+2));
+	assert.ok(Number(settings.get('CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM'))>=2*Math.ceil(32768/1440));
 	assert.equal(settings.get('CONFIG_ESP_MAIN_TASK_STACK_SIZE'),'65536');
 	assert.equal(settings.get('CONFIG_SPIRAM_MODE_OCT'),'y');
 	assert.equal(settings.get('CONFIG_ESPTOOLPY_FLASHSIZE_8MB'),'y');

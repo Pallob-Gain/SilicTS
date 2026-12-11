@@ -135,8 +135,16 @@ pub struct Simulator {
 }
 
 impl Simulator {
-    fn new(options: Options) -> Result<Self, String> {
-        let mut session = Session::load_async_with_audio(&options.package, options.budget, options.audio.clone())?;
+    fn new(
+        options: Options,
+        natives: &'static [uvm_runtime::native::Binding],
+    ) -> Result<Self, String> {
+        let mut session = Session::load_async_with_natives(
+            &options.package,
+            options.budget,
+            options.audio.clone(),
+            natives,
+        )?;
         let application = session.application.clone();
         let settings_path = settings::path_for(&options.package);
         let saved = match if options.smoke {
@@ -2161,9 +2169,15 @@ pub fn run(options: Options) -> Result<(), String> {
         }
     }
     let capture = screenshot.is_some();
+    // Host native libraries load once, before GTK and any package; every
+    // package load (metadata, owner worker) then shares the same descriptors.
+    let natives = match &options.native_registry {
+        Some(path) => crate::session::load_native_registry(path)?,
+        None => &[],
+    };
     gtk::init().map_err(|error| format!("Cannot initialize GTK4: {error}"))?;
     let smoke = options.smoke;
-    let model = Rc::new(RefCell::new(Simulator::new(options)?));
+    let model = Rc::new(RefCell::new(Simulator::new(options, natives)?));
     let result: Rc<RefCell<Option<Result<Value, String>>>> = Rc::new(RefCell::new(None));
     let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let closing = Rc::new(Cell::new(false));

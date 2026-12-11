@@ -44,6 +44,53 @@ during the synchronous call; results and diagnostics are validated/copied before
 return; state is disposed once per mount. Pointers and callbacks require explicit
 ownership recipes. A library remains trusted native code, not a sandbox.
 
+## Generator buffer conventions
+
+`silicts bind` maps two C++ byte forms onto the existing kind 3 and kind 4
+values. They are conventions of the wrapper generator for ABI2 only; the value
+layout, kinds, registry rows and runtime behavior do not change, and ABI1
+discovery keeps rejecting both forms.
+
+- A `const uint8_t *`, `const unsigned char *` or `const void *` parameter
+  immediately followed by an unsigned integer length parameter (`size_t`,
+  `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`, `unsigned int`,
+  `unsigned long`, `unsigned long long` or a typedef of one) is one `buffer`
+  signature entry, so the application passes one kind 4 argument. The
+  manifest parameter is `{name, type: "buffer", cType, lengthName,
+  lengthCType}` with `cType` set to the canonical pointer type. The wrapper
+  requires kind 4, rejects a nonzero `len` with null `data`, fails with
+  `Native buffer length exceeds its C type` unless `len` survives conversion
+  to `lengthCType`, and calls the function with
+  `reinterpret_cast<cType>(data)` and `static_cast<lengthCType>(len)`. The
+  bytes are borrowed read-only argument bytes, valid only during the call. A
+  zero-length argument may carry any `data` pointer, which must not be read.
+- A function returning `std::vector<uint8_t>` (or `std::vector<unsigned
+  char>`) has result `{type: "buffer", cType: "std::vector<uint8_t>"}`, and
+  one returning `std::string` has `{type: "string", cType: "std::string"}`.
+  The wrapper assigns the returned object to function-local `thread_local`
+  storage that it keeps until the next call of that export on the same thread,
+  then sets `result` to kind 4 or 3 pointing at that storage. Above 65,536
+  bytes it releases the storage and fails with `Native buffer result exceeds
+  65536 bytes` or `Native string result exceeds 65536 bytes`. The runtime
+  copies the result as soon as `invoke` returns and applies its own 64 KiB
+  limit; string results must be valid UTF-8.
+
+The length type is checked where the wrapper is compiled, so it is excluded
+from the target-sized signature check that separates host and ESP32-S3
+bindings. A dangling byte pointer, a signed length, mutable pointers and
+pointer results remain rejected. Wrapper output for signatures without these
+forms is unchanged.
+
+A length typedef declared inside a namespace or class is recorded qualified
+from that scope (`codec::length_t`), following C++ lookup outwards from the
+function, because the wrapper is compiled at global scope. A parameter named
+with a JavaScript or TypeScript reserved word becomes `argument<index>` in the
+manifest and declarations. These forms never take an export away from a header
+bound before them: when a name has exactly one signature without them, that
+signature keeps its export and identity and the newer overloads are rejected;
+and when the newer forms would exceed the 64-export limit, they are rejected
+instead of failing the bind.
+
 `long` and pointer-sized aliases use the declared binding target; generated C++
 size assertions catch incompatible cross-builds. Bind target-sized signatures
 separately for host and ESP32-S3 when sizes differ. Fixed-width C types are the

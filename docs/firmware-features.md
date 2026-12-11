@@ -48,6 +48,11 @@ When a GUI app imports native libraries, the builder conservatively keeps all
 supported LVGL controls: current native recipes do not describe their internal
 LVGL usage. `guiWidgets.nativeLibraries` records this fallback. An installed but
 unused library does not trigger it, and a headless native app still omits LVGL.
+SDK native libraries (ids starting with `silicts-`, such as the WebSocket
+client's framer) never trigger this or the other native-library exemptions
+below: they use no LVGL, drivers, codecs, Arduino, C++ exceptions or RTTI, so
+firmware keeps its exact component selection and symbol checks while one is
+linked.
 
 A direct drawing library such as TFT_eSPI remains a native-library dependency;
 it does not imply use of the SilicTS LVGL renderer. Native dependencies can bring
@@ -151,8 +156,8 @@ The builder guards the C implementations and requests their direct ESP-IDF
 components only when selected. Tiny unsupported-operation bridge stubs preserve
 the Rust platform ABI. Verification checks that unselected IDF peripheral factory
 symbols are absent from the final ELF. Native libraries retain their previous IDF
-header access and can independently link drivers; their presence exempts these
-absence checks. GPIO, UART and SPI/I2C remain shared base platform capabilities.
+header access and can independently link drivers; the presence of a project
+native library exempts these absence checks. GPIO, UART and SPI/I2C remain shared base platform capabilities.
 
 ESP-IDF also supplies shared system components and transitive dependencies. Some
 SDK dependency archives may still compile even though their unused functions are

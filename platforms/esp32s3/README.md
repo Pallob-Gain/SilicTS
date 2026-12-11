@@ -116,7 +116,11 @@ memory. Disposal releases connections, requests, handlers, and Wi-Fi ownership.
 Networking applies `sdkconfig.network.defaults` over the base reference profile:
 allocations larger than 256 bytes prefer PSRAM, 128 KiB of internal memory is
 reserved for task/DMA allocations, and eligible Wi-Fi/lwIP allocations prefer
-PSRAM. The application stack remains 64 KiB. Wi-Fi initialization logs internal
+PSRAM. TCP sockets get 32 KiB receive windows and send buffers instead of IDF's
+5760 bytes, which would cap a 200 ms round trip near 28 KB/s; segments are
+allocated in PSRAM only while data is in flight, and each open socket's receive
+mailbox takes 100 bytes of internal RAM. Wi-Fi gets 64 dynamic RX buffers, so a
+slow reader holding a full window leaves room for other connections. The application stack remains 64 KiB. Wi-Fi initialization logs internal
 free/largest memory blocks, PSRAM and worker-stack usage; see [RAM troubleshooting](../../docs/firmware-guide.md#wi-fi-startup-and-ram).
 
 The current limits are 32 pending operations, eight TCP connections, four TCP

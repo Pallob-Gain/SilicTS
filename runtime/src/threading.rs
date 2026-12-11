@@ -1267,7 +1267,10 @@ impl Graph {
         let values: Vec<Value> = values.into_iter().map(Option::unwrap).collect();
         for (i, node) in self.nodes.iter().enumerate() {
             match (node, &values[i]) {
-                (Node::Cell(id), Value::Cell(cell)) => *cell.borrow_mut() = values[*id].clone(),
+                (Node::Cell(id), Value::Cell(cell)) => {
+                    *cell.borrow_mut() = values[*id].clone();
+                    native.asynchronous.forget_storage_bound();
+                }
                 (Node::Array(items), Value::Array(array)) => {
                     array.borrow_mut().items = items
                         .iter()

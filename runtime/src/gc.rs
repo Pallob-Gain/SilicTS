@@ -539,6 +539,8 @@ impl NativeState {
         self.values.gc_requested.set(false);
         self.asynchronous.gc_requested.set(false);
         self.buffers.gc_requested = false;
+        // Reclaimed cycles lower the exact figure; rescan at the next use.
+        self.values.forget_storage_bound();
         let mut graph = Graph::default();
         let result = graph
             .seed(self)

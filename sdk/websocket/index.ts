@@ -4,6 +4,8 @@ import type { NativeHandle } from '../net/types';
 import { timer } from '../system/index';
 import { HttpError } from '../http/encoding';
 import type { Request, Response } from '../http/index';
+import { timeout, validClose, utf8, closePayload } from './common';
+import type { Message } from './common';
 
 export interface UpgradeOptions {
 	/** Selected subprotocol; it must appear in the client's offer. */
@@ -13,21 +15,9 @@ export interface UpgradeOptions {
 	/** Maximum complete message size, 1..16384 bytes; default 4096. */
 	maxMessageBytes?: number;
 }
-export type Message = { type: 'text'; data: string } | { type: 'binary'; data: Buffer };
+export type { Message } from './common';
 interface Frame { final: boolean; opcode: number; payload: Buffer }
 interface Fragments { bytes: Buffer; size: number; kind: number }
-function timeout(value: number): void {
-	if (!Number.isFinite(value) || value % 1 !== 0 || value < 0 || value > 60000) throw new Error('WebSocket timeout must be 0..60000 milliseconds');
-}
-function validClose(code: number): boolean {
-	return Number.isFinite(code) && code % 1 === 0 &&
-		((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999));
-}
-function utf8(bytes: Buffer): string {
-	const text = bytes.toString();
-	if (!Buffer.from(text).equals(bytes)) throw new Error('Invalid WebSocket UTF-8');
-	return text;
-}
 function validHeader(header: Buffer): boolean {
 	const opcode = header[0] & 15;
 	return (header[0] & 112) === 0 && (header[1] & 128) !== 0 &&
@@ -246,17 +236,13 @@ export class WebSocket {
 	/** Send a close frame and wait up to timeoutMs for the peer, then release transport. */
 	async close(code = 1000, reason = '', timeoutMs = 1000): Promise<void> {
 		timeout(timeoutMs);
-		if (!validClose(code)) throw new Error('Invalid WebSocket close code');
-		const text = Buffer.from(reason);
-		if (text.length > 123) throw new Error('WebSocket close reason exceeds 123 bytes');
+		const payload = closePayload(code, reason);
 		if (this.terminated || this.closing) return;
 		this.closing = true;
 		const boundedTimeout = timeoutMs === 0 ? 1000 : timeoutMs;
 		const alarm = setTimeout(() => { this.terminate(); }, boundedTimeout);
 		try {
 			const deadline = timer.getMicroseconds() + boundedTimeout * 1000;
-			const payload = Buffer.alloc(text.length + 2);
-			payload.writeUInt16BE(code, 0); text.copy(payload, 2);
 			await this.frame(8, payload, true, this.remaining(deadline));
 			if (!this.receiving) {
 				try { await this.receive(this.remaining(deadline)); } catch (_) {}

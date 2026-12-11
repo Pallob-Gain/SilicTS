@@ -63,6 +63,11 @@
 		"sim:echo-bot": "npm run build:echo-bot:package && npm run silicts:run -- out/echo-bot.uvm --gui",
 		"upload:echo-bot": "npm run upload:binary -- --directory out/echo-bot-device --port COM46",
 		"test:echo-bot": "cargo build -p uvm-runtime && node --test tests/echo-bot.test.mjs",
+		
+		"build:voice-assistant:package": "npm run silicts:build -- examples/voice-assistant/main.tsx --target ES3C28P --assets external -o out/voice-assistant.uvm",
+		"build:voice-assistant": "npm run build:voice-assistant:package && npm run silicts:firmware -- out/voice-assistant.uvm -o out/voice-assistant-device --console usb",
+		"sim:voice-assistant": "npm run build:voice-assistant:package && npm run silicts:run -- out/voice-assistant.uvm --gui",
+		"upload:voice-assistant": "npm run upload:binary -- --directory out/voice-assistant-device --port COM46",
 
 		"build:encoder:package": "npm run silicts:build -- examples/encoder/main.ts --target uvm-esp32s3-reference -o out/encoder.uvm",
 		"build:encoder": "npm run build:encoder:package && npm run silicts:firmware -- out/encoder.uvm -o out/encoder-device",

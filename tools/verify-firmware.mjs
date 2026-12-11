@@ -28,6 +28,7 @@ import { validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSym
 import { validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 import { validateFirmwareFontValidation, validateFirmwareFontValidatorSymbols, validateFirmwareFontCacheBytes } from './firmware-font-policy.mjs';
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
+import { projectLibraryIds } from '../compiler/libraries.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -40,6 +41,9 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	check(Array.isArray(manifest.nativeLibraries)&&manifest.nativeLibraries.every(id=>typeof id==='string'),'Invalid firmware native library list');
+	// Only project libraries relax component selection and unused-symbol checks.
+	const projectLibraries=projectLibraryIds(manifest.nativeLibraries);
 	const board=firmwareBoard(manifest.hardware ?? manifest.target);
 	check(board.id===manifest.target,'Frozen board identity disagrees with firmware target');
 	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
@@ -85,13 +89,13 @@ export async function verifyFirmware(directory,tools) {
 		videoDecoder=validateVideoDecoderManifest(manifest.videoDecoder,description);
 		if(description.application?.boardPolicy)driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
 		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
-		if(Object.hasOwn(manifest,'guiWidgets'))guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:manifest.nativeLibraries});
+		if(Object.hasOwn(manifest,'guiWidgets'))guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:projectLibraries});
 		if(features?.filesystem)validateFirmwareHardware(description,{},manifest.console?.transport??'uart');
 		check(JSON.stringify(manifest.storage??[])===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
 	}
 	if(manifest.cxxRuntime!==undefined) {
 		check(resolvedConfig,'C++ runtime policy requires resolved build configuration');
-		validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{nativeLibraries:manifest.nativeLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined});
+		validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{nativeLibraries:projectLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined});
 	}
 	const fontCacheBytesPerInstance=validateFirmwareFontCacheBytes(manifest.fontCacheBytesPerInstance,features);
 	let externalBytes=0;const externalAssets=[];
@@ -146,13 +150,13 @@ export async function verifyFirmware(directory,tools) {
 	// Older manifests predate selective factories/controls and may legitimately
 	// contain unused implementations. Apply absence checks only to new plans.
 	const driverSymbols=Object.hasOwn(manifest.features??{},'displayDriver')
-		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries,driverSnapshots}):undefined;
+		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:projectLibraries,driverSnapshots}):undefined;
 	const peripheralSymbols=Object.hasOwn(manifest.features??{},'peripheralDrivers')
-		?validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:manifest.nativeLibraries}):undefined;
+		?validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:projectLibraries}):undefined;
 	const widgetSymbols=guiWidgets!==undefined
-		?validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:manifest.nativeLibraries}):undefined;
-	if(videoDecoder)validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:manifest.nativeLibraries});
-	if(audioDecoders)validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:manifest.nativeLibraries});
+		?validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries}):undefined;
+	if(videoDecoder)validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries});
+	if(audioDecoders)validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:projectLibraries});
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
 	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start','httpd_start'].every(name=>symbols.includes(` T ${name}`));
 	if(manifest.networkSelection!==undefined)validateFirmwareNetworkSelection(manifest.networkSelection,features,symbols);
@@ -172,7 +176,7 @@ export async function verifyFirmware(directory,tools) {
 	// neither JSON parser may be linked. Manifests from that builder record testMode.
 	if(Object.hasOwn(manifest,'testMode')) {
 		check(!/\bserde_json::/.test(symbols),'Firmware must not link serde_json');
-		if(!manifest.nativeLibraries.length)check(!/\b[Tt] cJSON_/.test(symbols),'Firmware must not link cJSON');
+		if(!projectLibraries.length)check(!/\b[Tt] cJSON_/.test(symbols),'Firmware must not link cJSON');
 		// The text command parser and host-protocol frames serve only the
 		// --test-mode tester; ordinary firmware uses typed lifecycle calls.
 		// Match functions, not generic Vec helpers that identical-code folding

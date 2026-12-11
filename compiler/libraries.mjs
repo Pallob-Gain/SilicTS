@@ -2,8 +2,23 @@
 // Only bounded JSON metadata is consumed; no application or package JS executes.
 import fs from 'node:fs';
 import path from 'node:path';
+import { NATIVE_LIBRARIES } from '../sdk/catalog.mjs';
 
 const primitiveTypes=['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
+const libraryId=/^[a-z0-9][a-z0-9-]{0,63}$/;
+// SDK native libraries own this id prefix; projects cannot bind or add it.
+export const SDK_LIBRARY_PREFIX='silicts-';
+
+/**
+ * The ids of project native libraries among `ids`. A project library may call any
+ * ESP-IDF, LVGL or Arduino API, so firmware keeps every optional component and
+ * relaxes its unused-symbol checks while one is linked. SDK libraries are
+ * reviewed with the repository and use none of those, so firmware selection and
+ * verification stay strict for them.
+ */
+export function projectLibraryIds(ids) {
+	return ids.filter(id => !id.startsWith(SDK_LIBRARY_PREFIX));
+}
 
 export function projectDirectory(fileName = process.cwd()) {
 	let directory = fs.existsSync(fileName) && fs.statSync(fileName).isDirectory() ? path.resolve(fileName) : path.dirname(path.resolve(fileName));
@@ -21,13 +36,27 @@ function json(file) {
 	return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+function checkExports(binding) {
+	const names = new Set();
+	if(![1,2].includes(binding.abiVersion??1))throw new Error('Unsupported native library ABI');
+	const types=['number','boolean','string','buffer',...(binding.abiVersion===2?primitiveTypes:[])];
+	for (const symbol of binding.exports) {
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(symbol.name) || typeof symbol.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(symbol.id)
+			|| names.has(symbol.id) || !Number.isInteger(symbol.version) || symbol.version < 1 || symbol.version > 65535
+			|| !Array.isArray(symbol.parameters) || symbol.parameters.length > 32 || !['void',...types].includes(symbol.result?.type)
+			|| symbol.parameters.some(p => !types.includes(p.type))) throw new Error('Invalid native binding signature');
+		names.add(symbol.id);
+	}
+}
+
 export function installedLibraries(directory) {
 	const lockPath = path.join(directory, 'uvm.lock.json');
 	if (!fs.existsSync(lockPath)) return [];
 	const lock = json(lockPath);
 	if (lock.format !== 'uvm-libraries-v1' || !Array.isArray(lock.libraries) || lock.libraries.length > 64) throw new Error('Invalid uVM native library lockfile');
 	return lock.libraries.map(entry => {
-		if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(entry.id) || typeof entry.manifest !== 'string') throw new Error('Invalid library lock entry');
+		if (!libraryId.test(entry.id) || typeof entry.manifest !== 'string') throw new Error('Invalid library lock entry');
+		if (entry.id.startsWith(SDK_LIBRARY_PREFIX)) throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries; rebind ${entry.id} with another --name`);
 		const expected = `.uvm/libraries/${entry.id}/binding.json`;
 		if (entry.manifest !== expected) throw new Error('Native library manifest must use its generated project path');
 		const file = path.join(directory, expected);
@@ -35,30 +64,92 @@ export function installedLibraries(directory) {
 		const binding = json(file);
 		if (binding.format !== 'uvm-native-binding-v1' || binding.id !== entry.id || !Array.isArray(binding.exports) || binding.exports.length > 64
 			|| !/^@(uvm|silicts)-libs\/[a-z0-9][a-z0-9-]{0,63}$/.test(binding.module)) throw new Error('Invalid native binding manifest');
-		const names = new Set();
-		if(![1,2].includes(binding.abiVersion??1))throw new Error('Unsupported native library ABI');
-		const types=['number','boolean','string','buffer',...(binding.abiVersion===2?primitiveTypes:[])];
-		for (const symbol of binding.exports) {
-			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(symbol.name) || typeof symbol.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(symbol.id)
-				|| names.has(symbol.id) || !Number.isInteger(symbol.version) || symbol.version < 1 || symbol.version > 65535
-				|| !Array.isArray(symbol.parameters) || symbol.parameters.length > 32 || !['void',...types].includes(symbol.result?.type)
-				|| symbol.parameters.some(p => !types.includes(p.type))) throw new Error('Invalid native binding signature');
-			names.add(symbol.id);
-		}
+		checkExports(binding);
 		return { ...binding, manifest: file, directory: path.dirname(file), project: directory };
 	});
 }
 
-export function compilerLibraries(fileName) {
-	const libraries = installedLibraries(projectDirectory(fileName));
-	const modules = {}, natives = [];
+// SDK manifests are committed with the repository, so every path is relative to
+// the manifest directory, uses forward slashes and stays inside that directory.
+function sdkPath(directory, value, what) {
+	if (typeof value !== 'string' || !value || value.length > 256 || value.includes('\\') || value.includes('\0') || /^[A-Za-z]:/.test(value)
+		|| path.posix.isAbsolute(value) || value.split('/').some(part => part === '..' || part === ''))
+		throw new Error(`SDK native library ${what} must be a relative forward-slash path inside its manifest directory: ${String(value)}`);
+	return path.resolve(directory, ...value.split('/'));
+}
+
+let sdkOverride = null;
+/** Test hook: replace the catalog's SDK native libraries (absolute binding.json paths); null restores the catalog. */
+export function overrideSdkLibraries(manifests) { sdkOverride = manifests === null ? null : [...manifests]; }
+
+/** SDK std-module native libraries registered by sdk/catalog.mjs NATIVE_LIBRARIES. */
+export function sdkLibraries(manifests = sdkOverride ?? NATIVE_LIBRARIES) {
+	if (!Array.isArray(manifests) || manifests.length > 64) throw new Error('SDK native libraries must be an array of at most 64 manifests');
+	const ids = new Set();
+	return manifests.map(file => {
+		if (typeof file !== 'string' || !path.isAbsolute(file) || path.basename(file) !== 'binding.json') throw new Error(`SDK native library manifests must be absolute binding.json paths: ${String(file)}`);
+		const directory = path.dirname(file), binding = json(file);
+		if (binding.format !== 'uvm-native-binding-v1' || binding.provider !== 'sdk' || typeof binding.id !== 'string' || !libraryId.test(binding.id)
+			|| !binding.id.startsWith(SDK_LIBRARY_PREFIX) || binding.id === SDK_LIBRARY_PREFIX || binding.module !== undefined
+			|| !Array.isArray(binding.exports) || !binding.exports.length || binding.exports.length > 64
+			|| !['c', 'c++'].includes(binding.language) || (binding.className !== undefined && (typeof binding.className !== 'string' || !/^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/.test(binding.className)))
+			|| !Array.isArray(binding.targets) || !binding.targets.length || binding.targets.some(target => !['host', 'esp32s3'].includes(target))
+			|| !Array.isArray(binding.sources) || binding.sources.length > 1024 || !Array.isArray(binding.includeDirectories) || binding.includeDirectories.length > 64
+			|| !Array.isArray(binding.defines) || binding.defines.some(value => typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*(?:=[^\s"'\\]*)?$/.test(value))
+			|| ['needsArduino', 'arduino', 'arduinoLibraries', 'exclusiveDisplay', 'claimedPins', 'claimedControllers'].some(key => binding[key] !== undefined))
+			throw new Error(`Invalid SDK native library manifest: ${file}`);
+		if (ids.has(binding.id)) throw new Error(`SDK native library ${binding.id} is registered more than once`);
+		ids.add(binding.id);
+		checkExports(binding);
+		for (const symbol of binding.exports) if (!symbol.id.startsWith(`native.${binding.id}.`)) throw new Error(`SDK native export ${symbol.id} must use its library's native.${binding.id}. prefix`);
+		return { ...binding, module: `SDK native library ${binding.id}`, header: sdkPath(directory, binding.header, 'header'),
+			sources: binding.sources.map(file => sdkPath(directory, file, 'source')),
+			includeDirectories: binding.includeDirectories.map(file => file === '.' ? directory : sdkPath(directory, file, 'include directory')),
+			manifest: file, directory, sdk: true };
+	});
+}
+
+/** Reject SDK/project libraries that would register the same library or binding identity. */
+export function checkLibraryCollisions(libraries) {
+	const ids = new Map(), exports = new Map();
+	const owner = library => library.sdk ? `SDK native library ${library.id}` : `project native library ${library.id}`;
 	for (const library of libraries) {
+		if (ids.has(library.id)) throw new Error(`Native library id ${library.id} is defined by both ${owner(ids.get(library.id))} and ${owner(library)}`);
+		ids.set(library.id, library);
+		for (const symbol of library.exports) {
+			if (exports.has(symbol.id)) throw new Error(`Native binding ${symbol.id} is defined by both ${owner(exports.get(symbol.id))} and ${owner(library)}`);
+			exports.set(symbol.id, library);
+		}
+	}
+	return libraries;
+}
+
+/** SDK libraries followed by the project's installed libraries. */
+/**
+ * Project libraries first: their include directories then precede the SDK's,
+ * so an SDK header cannot shadow a project header, and a project's registry
+ * rows keep the positions they have without SDK libraries.
+ */
+export function nativeLibraries(project, { sdk = sdkLibraries() } = {}) {
+	return checkLibraryCollisions([...installedLibraries(project), ...sdk]);
+}
+
+export function compilerLibraries(fileName) {
+	const sdk = sdkLibraries(), project = installedLibraries(projectDirectory(fileName));
+	checkLibraryCollisions([...project, ...sdk]);
+	const modules = {}, natives = [];
+	const descriptors = (library, source) => {
+		for (const symbol of library.exports) natives.push({ source, export: symbol.name, id: symbol.id,
+			version: symbol.version, parameters: symbol.parameters.map(parameter => parameter.type), result: symbol.result.type, effect: 'native-library' });
+	};
+	// SDK std modules import their native declarations by relative path; no alias.
+	for (const library of sdk) descriptors(library, path.join(library.directory, 'index.d.ts'));
+	for (const library of project) {
 		const source = path.join(library.directory, 'index.d.ts');
 		const suffix = library.module.slice(library.module.indexOf('/'));
 		modules[`@silicts-libs${suffix}`] = source;
 		modules[`@uvm-libs${suffix}`] = source;
-		for (const symbol of library.exports) natives.push({ source, export: symbol.name, id: symbol.id,
-			version: symbol.version, parameters: symbol.parameters.map(parameter => parameter.type), result: symbol.result.type, effect: 'native-library' });
+		descriptors(library, source);
 	}
 	return { modules, natives };
 }

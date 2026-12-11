@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use uvm_runtime::native::Binding;
 use uvm_runtime::protocol::{Failure, LOG_LEVELS, Scalar, Snapshot};
 use uvm_runtime::{MAX_PACKAGE_BYTES, MAX_SERIAL_TX_BYTES, Package, Runtime};
 
 #[path = "../../common/asset_files.rs"]
 mod asset_files;
+#[path = "../../common/native_libraries.rs"]
+pub mod native_libraries;
 #[path = "worker.rs"]
 mod worker;
 
@@ -60,7 +63,7 @@ pub struct Session {
 
 impl Session {
     pub fn load(path: &Path, budget: u64) -> Result<Self, String> {
-        let package = load_package(path)?;
+        let package = load_package(path, &[])?;
         let description: Value =
             serde_json::from_str(&package.description_json()).map_err(|error| error.to_string())?;
         let application = description["application"].clone();
@@ -95,12 +98,24 @@ impl Session {
         budget: u64,
         audio: crate::audio::Settings,
     ) -> Result<Self, String> {
-        let package = load_package(path)?;
+        Self::load_async_with_natives(path, budget, audio, &[])
+    }
+    /// As `load_async_with_audio`, resolving external native imports against
+    /// host-loaded library descriptors (see `load_native_registry`). The UI
+    /// thread's asset package and the owner worker's package share them.
+    pub fn load_async_with_natives(
+        path: &Path,
+        budget: u64,
+        audio: crate::audio::Settings,
+        natives: &'static [Binding],
+    ) -> Result<Self, String> {
+        let package = load_package(path, natives)?;
         let metadata = package.description_json();
         let description: Value =
             serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
         let application = description["application"].clone();
-        let worker = worker::Worker::start_with_audio(path.to_owned(), budget, metadata, audio)?;
+        let worker =
+            worker::Worker::start_with_audio(path.to_owned(), budget, metadata, audio, natives)?;
         Ok(Self {
             runtime: None,
             worker: Some(worker),
@@ -503,7 +518,21 @@ impl Session {
 
 
 
-fn load_package(path: &Path) -> Result<Package, String> {
+/// Load the native libraries named by a `--native-registry` file once, before
+/// any package. The simulator executes packages, so the registry must name a
+/// built host library; metadata-only registries serve only `uvm-runtime --inspect`.
+pub fn load_native_registry(path: &Path) -> Result<&'static [Binding], String> {
+    let natives = native_libraries::load(path)?;
+    if !natives.loaded {
+        return Err(format!(
+            "native registry {} has no library; the simulator needs the native libraries built for this host",
+            path.display()
+        ));
+    }
+    Ok(natives.bindings)
+}
+
+fn load_package(path: &Path, natives: &'static [Binding]) -> Result<Package, String> {
     // Reject devices/FIFOs before opening; reads retain pixels in the file and
     // use the normal bounded, checksummed one-image path only when requested.
     let metadata =
@@ -516,7 +545,7 @@ fn load_package(path: &Path) -> Result<Package, String> {
     if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
         return Err("Package must be a regular file no larger than 8 MiB".into());
     }
-    let mut package = Package::from_reader(BufReader::new(file))?;
+    let mut package = Package::from_reader_with_registry(BufReader::new(file), natives)?;
     package.set_filesystem_source(path)?;
     package.set_asset_source(Box::new(asset_files::AssetFiles::new(path)?));
     Ok(package)

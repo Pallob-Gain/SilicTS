@@ -167,21 +167,33 @@ struct Queue {
     closed: bool,
     active: BTreeMap<OperationId, bool>,
     completions: VecDeque<(OperationId, Outcome)>,
-    bytes: usize,
+    /// Queued payload bytes. Changed only while the queue is locked; the owner
+    /// reads it without the lock for its storage quota, which is a snapshot
+    /// either way because producers may complete right after any read.
+    bytes: Arc<AtomicUsize>,
 }
 impl Queue {
+    fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Acquire)
+    }
+    fn add_bytes(&self, bytes: usize) {
+        self.bytes.store(self.bytes() + bytes, Ordering::Release);
+    }
+    fn remove_bytes(&self, bytes: usize) {
+        self.bytes.store(self.bytes() - bytes, Ordering::Release);
+    }
     fn remove(&mut self, id: OperationId) {
         self.active.remove(&id);
         if let Some(index) = self.completions.iter().position(|(key, _)| *key == id) {
             let (_, outcome) = self.completions.remove(index).unwrap();
-            self.bytes -= outcome.bytes();
+            self.remove_bytes(outcome.bytes());
         }
     }
     fn close(&mut self) {
         self.closed = true;
         self.active.clear();
         self.completions.clear();
-        self.bytes = 0;
+        self.bytes.store(0, Ordering::Release);
     }
 }
 
@@ -214,7 +226,7 @@ impl CompletionSender {
         } else if outcome.bytes() > MAX_PAYLOAD_BYTES {
             Some(SendErrorKind::TooLarge)
         } else if queue.completions.len() >= MAX_QUEUED_COMPLETIONS
-            || outcome.bytes() > MAX_QUEUED_BYTES.saturating_sub(queue.bytes)
+            || outcome.bytes() > MAX_QUEUED_BYTES.saturating_sub(queue.bytes())
         {
             Some(SendErrorKind::Full)
         } else {
@@ -223,7 +235,7 @@ impl CompletionSender {
         if let Some(kind) = error {
             return Err(SendError { kind, outcome });
         }
-        queue.bytes += outcome.bytes();
+        queue.add_bytes(outcome.bytes());
         queue.active.insert(self.id, true);
         queue.completions.push_back((self.id, outcome));
         Ok(())
@@ -239,6 +251,8 @@ pub(super) struct State {
     mount: usize,
     next_operation: u64,
     queue: Arc<Mutex<Queue>>,
+    /// The queue's byte count, read without locking it.
+    queued: Arc<AtomicUsize>,
     pending: BTreeMap<OperationId, Pending>,
     request_bytes: usize,
 }
@@ -248,10 +262,13 @@ impl Default for State {
         let mount = NEXT_MOUNT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .unwrap_or(0);
+        let queue = Queue::default();
+        let queued = queue.bytes.clone();
         Self {
             mount,
             next_operation: 0,
-            queue: Arc::new(Mutex::new(Queue::default())),
+            queue: Arc::new(Mutex::new(queue)),
+            queued,
             pending: BTreeMap::new(),
             request_bytes: 0,
         }
@@ -310,7 +327,7 @@ impl State {
             .is_empty()
     }
     pub(super) fn storage_bytes(&self) -> usize {
-        self.request_bytes + self.queue.lock().unwrap_or_else(|e| e.into_inner()).bytes
+        self.request_bytes + self.queued.load(Ordering::Acquire)
     }
     fn remove(&mut self, id: OperationId) -> Option<Pending> {
         self.queue
@@ -363,7 +380,7 @@ impl State {
     fn take_completion(&mut self) -> Option<(OperationId, Outcome)> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (id, outcome) = queue.completions.pop_front()?;
-        queue.bytes -= outcome.bytes();
+        queue.remove_bytes(outcome.bytes());
         queue.active.remove(&id);
         Some((id, outcome))
     }
@@ -993,7 +1010,7 @@ mod tests {
                     let mut queue = state.queue.lock().unwrap();
                     if let Some(index) = queue.completions.iter().position(|(key, _)| *key == id) {
                         let (_, outcome) = queue.completions.remove(index).unwrap();
-                        queue.bytes -= outcome.bytes();
+                        queue.remove_bytes(outcome.bytes());
                         queue.active.remove(&id);
                         return outcome;
                     }
@@ -1035,7 +1052,7 @@ mod tests {
         }
         // Backpressure belongs to the provider worker. The owner can still
         // enqueue/cancel and reset without waiting for a completion queue slot.
-        state.queue.lock().unwrap().bytes = MAX_QUEUED_BYTES;
+        state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
         let mut pending = Vec::new();
         for index in 0..16 {
             pending.push(
@@ -1055,7 +1072,7 @@ mod tests {
             service.cancel(id);
             state.queue.lock().unwrap().remove(id);
         }
-        state.queue.lock().unwrap().bytes = 0;
+        state.queue.lock().unwrap().bytes.store(0, Ordering::Release);
         // Cancelled operations can have reached the OS, but no file capability
         // survives cancellation or consumes the next application's eight slots.
         let deadline = Instant::now() + Duration::from_secs(5);

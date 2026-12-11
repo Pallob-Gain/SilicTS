@@ -1,0 +1,138 @@
+{
+	"format": "uvm-native-binding-v1",
+	"provider": "sdk",
+	"id": "silicts-websocket",
+	"language": "c++",
+	"targets": [
+		"host",
+		"esp32s3"
+	],
+	"header": "silicts_websocket.h",
+	"abiVersion": 2,
+	"sources": [
+		"silicts_websocket.cpp"
+	],
+	"includeDirectories": [
+		"."
+	],
+	"defines": [],
+	"revision": "2721ce12637682d81f68faea6f39444a9c82893f70eaf0059265beadbc6e0207",
+	"rejected": [],
+	"exports": [
+		{
+			"name": "clientFrame",
+			"cName": "clientFrame",
+			"parameters": [
+				{
+					"name": "first",
+					"type": "u8",
+					"cType": "uint8_t",
+					"primitive": 1
+				},
+				{
+					"name": "payload",
+					"type": "buffer",
+					"cType": "const uint8_t *",
+					"lengthName": "length",
+					"lengthCType": "size_t"
+				}
+			],
+			"result": {
+				"type": "buffer",
+				"cType": "std::vector<uint8_t>"
+			},
+			"method": false,
+			"id": "native.silicts-websocket.clientFrame.3bc8ccb3716cee1c",
+			"version": 1
+		},
+		{
+			"name": "frameHeader",
+			"cName": "frameHeader",
+			"parameters": [
+				{
+					"name": "bytes",
+					"type": "buffer",
+					"cType": "const uint8_t *",
+					"lengthName": "length",
+					"lengthCType": "size_t"
+				},
+				{
+					"name": "count",
+					"type": "u32",
+					"cType": "uint32_t",
+					"primitive": 5
+				}
+			],
+			"result": {
+				"type": "f64",
+				"cType": "double",
+				"primitive": 10
+			},
+			"method": false,
+			"id": "native.silicts-websocket.frameHeader.1d993b1d154f8057",
+			"version": 1
+		},
+		{
+			"name": "clientHandshake",
+			"cName": "clientHandshake",
+			"parameters": [
+				{
+					"name": "spec",
+					"type": "buffer",
+					"cType": "const uint8_t *",
+					"lengthName": "length",
+					"lengthCType": "size_t"
+				},
+				{
+					"name": "protocolCount",
+					"type": "u32",
+					"cType": "uint32_t",
+					"primitive": 5
+				},
+				{
+					"name": "headerCount",
+					"type": "u32",
+					"cType": "uint32_t",
+					"primitive": 5
+				}
+			],
+			"result": {
+				"type": "string",
+				"cType": "std::string"
+			},
+			"method": false,
+			"id": "native.silicts-websocket.clientHandshake.342436f49f8dbedd",
+			"version": 1
+		},
+		{
+			"name": "clientHandshakeReply",
+			"cName": "clientHandshakeReply",
+			"parameters": [
+				{
+					"name": "reply",
+					"type": "buffer",
+					"cType": "const uint8_t *",
+					"lengthName": "length",
+					"lengthCType": "size_t"
+				},
+				{
+					"name": "accept",
+					"type": "string",
+					"cType": "const char *"
+				},
+				{
+					"name": "protocols",
+					"type": "string",
+					"cType": "const char *"
+				}
+			],
+			"result": {
+				"type": "string",
+				"cType": "std::string"
+			},
+			"method": false,
+			"id": "native.silicts-websocket.clientHandshakeReply.cd4836d82f6d21c9",
+			"version": 1
+		}
+	]
+}

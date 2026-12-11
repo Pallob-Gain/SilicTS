@@ -600,11 +600,12 @@ __attribute__((unused)) static void socket_info(job_t *j,resource_t *r,bool peer
     if(has_remote){inet_ntop(AF_INET,&remote.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"remoteAddress",ip);uvm_data_field_number(&w,"remotePort",ntohs(remote.sin_port));}
     data_result(j,&w);
 }
-#ifdef UVM_WITH_TCP
-/* Direct TCP SDK operations are independent of HTTP/WS using lwIP sockets. */
-static void tcp_listen(job_t *j) {
+#if defined(UVM_WITH_TCP) || defined(UVM_WITH_TLS)
+/* A nonblocking IPv4 stream listener shared by the direct TCP and TLS servers,
+   so TLS-only firmware links no direct TCP adapter. */
+static void stream_listen(job_t *j,const char *invalid) {
     const char *host=text_arg(j,0);double port=number_arg(j,1);struct sockaddr_in address={.sin_family=AF_INET};
-    if(!host || !integer(port,0,65535) || inet_pton(AF_INET,host,&address.sin_addr)!=1){fail(j,"TCP listen requires an IPv4 address and port 0..65535");return;}
+    if(!host || !integer(port,0,65535) || inet_pton(AF_INET,host,&address.sin_addr)!=1){fail(j,invalid);return;}
     if(count_kind(TCP_LISTENER)+count_kind(TLS_LISTENER)+count_kind(HTTP_SERVER)>=4){fail(j,"Network listener capacity reached");return;}
     int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP),yes=1;address.sin_port=htons((uint16_t)port);
     if(fd<0){fail_errno(j,"TCP socket");return;}
@@ -612,7 +613,11 @@ static void tcp_listen(job_t *j) {
     if(fcntl(fd,F_SETFL,O_NONBLOCK)<0 || bind(fd,(struct sockaddr *)&address,sizeof(address))<0 || listen(fd,CLIENTS)<0){fail_errno(j,"TCP listen");close(fd);return;}
     resource_t *r=allocate(TCP_LISTENER);if(!r){close(fd);fail(j,"Network resource capacity reached");return;}r->fd=fd;handle_result(j,r);
 }
-static void tcp_connect(job_t *j) {
+#endif
+#ifdef UVM_WITH_TCP
+/* Direct TCP SDK operations are independent of HTTP/WS using lwIP sockets. */
+static void direct_tcp_listen(job_t *j) { stream_listen(j,"TCP listen requires an IPv4 address and port 0..65535"); }
+static void direct_tcp_connect(job_t *j) {
     if(j->phase==0) {
         const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
         if(!network_hostname(host,literal)||!integer(port,1,65535)){fail(j,"TCP connect requires an IPv4 address or ASCII hostname and port 1..65535");return;}
@@ -641,8 +646,8 @@ static void tcp_connect(job_t *j) {
     else if(status<0 || expired(j)){release(r);j->created=0;fail(j,"TCP connect timed out or failed");}
     else wait_socket(j,r->fd,true);
 }
-static void tcp_operation(job_t *j,int op) {
-    if(op==UVM_NET_TCP_LISTEN){tcp_listen(j);return;}if(op==UVM_NET_TCP_CONNECT){tcp_connect(j);return;}
+static void direct_tcp_operation(job_t *j,int op) {
+    if(op==UVM_NET_TCP_LISTEN){direct_tcp_listen(j);return;}if(op==UVM_NET_TCP_CONNECT){direct_tcp_connect(j);return;}
     resource_t *r=handle(j,op==UVM_NET_TCP_ACCEPT?TCP_LISTENER:op==UVM_NET_TCP_INFO||op==UVM_NET_TCP_CLOSE?0:TCP_SOCKET);if(!r)return;
     if(r->kind!=TCP_LISTENER && r->kind!=TCP_SOCKET){fail(j,"Expected TCP handle");return;}
     if(op==UVM_NET_TCP_CLOSE){release(r);void_result(j);return;}
@@ -785,7 +790,7 @@ static void step(job_t *j) {
         if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event)network_info(j,event);else if(expired(j)){const uint8_t empty[]={85,77,68,1,0};result(j,RESULT_DATA,empty,sizeof(empty));}}
     }
 #ifdef UVM_WITH_TCP
-    else if(op>=UVM_NET_TCP_LISTEN && op<=UVM_NET_TCP_INFO)tcp_operation(j,op);
+    else if(op>=UVM_NET_TCP_LISTEN && op<=UVM_NET_TCP_INFO)direct_tcp_operation(j,op);
 #endif
     else if(UVM_NET_IS_HTTP(op))http_operation(j,op);
 #ifdef UVM_WITH_UDP

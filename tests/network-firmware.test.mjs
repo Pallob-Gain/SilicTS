@@ -1,7 +1,7 @@
 // SilicTS ESP HTTP parser boundary tests. Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -452,6 +452,38 @@ int main(void) {
 });
 
 
+// Source lines outside every `#ifdef UVM_WITH_TCP` branch, and the names of the
+// functions those branches define.
+function splitDirectTcp(source) {
+	const kept = [], adapter = [], stack = [];
+	for (const line of source.split('\n')) {
+		const directive = /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$/.exec(line);
+		if (directive) {
+			const [, kind, rest] = directive;
+			if (kind.startsWith('if')) stack.push(kind === 'ifdef' && /^\s*UVM_WITH_TCP\b/.test(rest));
+			else if (kind === 'endif') stack.pop();
+			else if (stack.length) stack[stack.length - 1] = false;
+			continue;
+		}
+		(stack.includes(true) ? adapter : kept).push(line);
+	}
+	const names = adapter.flatMap(line => /^static\s+[\w\s*]*?\b(\w+)\s*\(/.exec(line)?.slice(1) ?? []);
+	return { kept: kept.join('\n'), names };
+}
+
+test('TLS and the other transports call nothing from the direct TCP adapter', () => {
+	// TLS-only firmware omits UVM_WITH_TCP, so a call into the adapter would not compile.
+	const directory = join(root, 'platforms/esp32s3/main');
+	const files = readdirSync(directory).filter(name => /^uvm_network.*\.[ch]$/.test(name));
+	const sources = files.map(name => ({ name, ...splitDirectTcp(readFileSync(join(directory, name), 'utf8').replace(/\r\n/g, '\n')) }));
+	const names = sources.flatMap(source => source.names);
+	assert.ok(['direct_tcp_listen', 'direct_tcp_connect', 'direct_tcp_operation'].every(name => names.includes(name)), names.join(', '));
+	for (const { name: file, kept } of sources) {
+		for (const name of names) assert.doesNotMatch(kept, new RegExp(`\\b${name}\\s*\\(`), `${file} calls ${name} outside UVM_WITH_TCP`);
+	}
+	assert.match(readFileSync(join(directory, 'uvm_network_transports.h'), 'utf8'), /stream_listen\(j,"TLS listen requires/);
+});
+
 test('ESP TCP adapter and dispatch disappear together when direct TCP is not linked', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 30000,
@@ -462,14 +494,14 @@ test('ESP TCP adapter and dispatch disappear together when direct TCP is not lin
 	const end = source.indexOf('static const char *status_text', start);
 	const adapter = source.slice(start, end);
 	const dispatch = source.slice(source.indexOf('static void step(job_t *j)'), source.indexOf('static void clear_job('));
-	assert.ok(start > 0 && end > start && adapter.includes('tcp_operation') && dispatch.includes('tcp_operation'));
+	assert.ok(start > 0 && end > start && adapter.includes('direct_tcp_operation') && dispatch.includes('direct_tcp_operation'));
 	for (const enabled of [false, true]) {
 		// Exercise the real preprocessor branches without ESP-only header types.
 		const result = spawnSync(clang, ['-E', '-P', '-x', 'c', ...(enabled ? ['-DUVM_WITH_TCP=1'] : []), '-'], {
 			input: adapter + dispatch, windowsHide: true, encoding: 'utf8', timeout: 10000,
 		});
 		assert.equal(result.status, 0, result.stderr);
-		for (const name of ['tcp_listen', 'tcp_connect', 'tcp_operation']) assert.equal(result.stdout.includes(name), enabled);
+		for (const name of ['direct_tcp_listen', 'direct_tcp_connect', 'direct_tcp_operation']) assert.equal(result.stdout.includes(name), enabled);
 		assert.equal(result.stdout.includes('TCP read size must be 1..4096'), enabled);
 		assert.ok(result.stdout.includes('http_operation'));
 		assert.ok(result.stdout.includes('start_wifi'));

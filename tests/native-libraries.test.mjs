@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { bindLibrary, nativeRegistryForProject, prepareNativeBuild, versionMatches } from '../tools/libraries.mjs';
+import { sdkLibraries } from '../compiler/libraries.mjs';
 import { declarations, nativeType } from '../tools/bindgen.mjs';
 import ts from 'typescript';
 import { decodeOutput } from '../tools/protocol.mjs';
@@ -196,7 +197,8 @@ void State::dispose() { count = 0; }
 		assert.ok(manifest.rejected.some(item=>item.name==='borrowed'&&item.reason.includes('ownership')));
 		assert.ok(manifest.rejected.some(item=>item.name==='overloaded'&&item.reason.includes('overload')));
 		const metadata=await nativeRegistryForProject(directory,{directory:path.join(directory,'metadata')});
-		assert.equal(metadata.bindings.length,5);
+		// The registry also lists the SDK libraries' bindings.
+		assert.equal(metadata.bindings.length,5+sdkLibraries().reduce((count,library)=>count+library.exports.length,0));
 		const empty=await prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unused'),usedImports:[]});
 		assert.deepEqual(empty.sources,[]);
 		await assert.rejects(prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unsupported'),usedImports:[manifest.exports[0].id]}),/no esp32s3 native implementation/);

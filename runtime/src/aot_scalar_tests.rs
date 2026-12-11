@@ -776,6 +776,8 @@ fn owned_call_arguments_and_unused_extras_remain_gc_roots_during_callee() {
         };
         let used_weak = weak(&used);
         let extra_weak = weak(&extra);
+        // The fixture grew both arrays directly; rescan as a charged mutation would.
+        machine.native.values.storage_bytes();
         machine.native.values.gc_requested.set(true);
         let result = machine.call_values(0, vec![used, extra], false).unwrap();
         let stats = machine.native.collect_cycles();

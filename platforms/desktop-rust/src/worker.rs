@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uvm_lvgl::InputEvent;
 use uvm_runtime::host_view::SimulatedInput;
+use uvm_runtime::native::Binding;
 use uvm_runtime::protocol::Snapshot;
 use uvm_runtime::{ExecutionControl, Runtime};
 
@@ -77,6 +78,7 @@ impl Worker {
         budget: u64,
         description: String,
         audio: crate::audio::Settings,
+        natives: &'static [Binding],
     ) -> Result<Self, String> {
         let control = ExecutionControl::default();
         let mailbox = Arc::new((
@@ -94,7 +96,18 @@ impl Worker {
         let shared = mailbox.clone();
         let thread = thread::Builder::new()
             .name("uvm-application".into())
-            .spawn(move || run(path, budget, description, control, shared, send, audio))
+            .spawn(move || {
+                run(
+                    path,
+                    budget,
+                    description,
+                    control,
+                    shared,
+                    send,
+                    audio,
+                    natives,
+                )
+            })
             .map_err(|error| format!("Cannot start application worker: {error}"))?;
         Ok(Self {
             mailbox,
@@ -279,6 +292,7 @@ pub(super) fn control_input(event: InputEvent) -> uvm_runtime::host_view::HostIn
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     path: PathBuf,
     budget: u64,
@@ -287,8 +301,10 @@ fn run(
     shared: Shared,
     send: mpsc::SyncSender<Reply>,
     audio: crate::audio::Settings,
+    natives: &'static [Binding],
 ) {
-    let mounted = load_package(&path).and_then(|package| {
+    // The same host-loaded descriptors as the UI thread's metadata package.
+    let mounted = load_package(&path, natives).and_then(|package| {
         if package.description_json() != description {
             return Err("Package metadata changed while opening; reopen the simulator".into());
         }

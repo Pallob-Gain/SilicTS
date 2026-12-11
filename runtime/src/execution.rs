@@ -268,7 +268,25 @@ impl Machine<'_> {
                 }
             }
         }
-        let mut parameters = vec![None; target.registers];
+        // Reuse the smallest emptied vector that already fits (see
+        // SPARE_REGISTERS); otherwise allocate exactly as without spares, so
+        // nothing is copied or grown.
+        let registers = target.registers;
+        let spares = &mut self.native.spare_registers;
+        let mut fit: Option<(usize, usize)> = None;
+        if SPARE_REGISTERS.contains(&registers) {
+            for (index, spare) in spares.iter().enumerate() {
+                let capacity = spare.capacity();
+                if capacity >= registers && fit.map_or(true, |(_, best)| capacity < best) {
+                    fit = Some((index, capacity));
+                }
+            }
+        }
+        let mut parameters = match fit {
+            Some((index, _)) => spares.remove(index),
+            None => Vec::with_capacity(registers),
+        };
+        parameters.resize(target.registers, None);
         for (parameter, id) in range.enumerate() {
             parameters[parameter] = Some(register(&self.registers, id)?.clone());
         }
@@ -298,7 +316,16 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
         self.suspended_strings -= caller.register_strings;
-        self.registers = caller.registers;
+        let mut spent = std::mem::replace(&mut self.registers, caller.registers);
+        spent.clear();
+        if SPARE_REGISTERS.contains(&spent.capacity()) {
+            // Oldest first: a full pool drops the spare unused the longest, so
+            // vectors that startup calls left behind make room for hot callees.
+            if self.native.spare_registers.len() == SPARE_REGISTER_VECTORS {
+                self.native.spare_registers.remove(0);
+            }
+            self.native.spare_registers.push(spent);
+        }
         self.register_strings = caller.register_strings;
         self.function_id = caller.function;
         match status {
@@ -457,21 +484,34 @@ impl Machine<'_> {
         }
         let args = &slots[..count];
         let needs_storage_budget = buffers::Registry::needs_storage_budget(operation, args);
-        if needs_storage_budget {
+        let value = if needs_storage_budget {
+            // Every other retained payload, bounded without walking the heap.
+            // The registry asks for the exact figure only near a quota
+            // threshold. Detached, it adds nothing to either figure, so both
+            // count every other payload once. The bound is fresh rather than
+            // the cached owner figure, which an earlier operation may have
+            // left behind. Nothing else changes during the operation, so one
+            // scan serves all of its checks.
+            let active = *self.live_strings + self.register_strings + self.suspended_strings;
             self.retained_storage = None;
-        }
-        let other_bytes = if needs_storage_budget {
-            *self.live_strings
-                + self.register_strings
-                + self.suspended_strings
-                + self.native.retained_storage_bytes().saturating_sub(self.native.buffers.storage_bytes())
+            let mut registry = std::mem::take(&mut self.native.buffers);
+            let native = &*self.native;
+            let bound = active + native.retained_storage_bound(&mut None);
+            let scanned = std::cell::Cell::new(None);
+            let exact = || {
+                scanned.get().unwrap_or_else(|| {
+                    let bytes = active + native.retained_storage_bytes();
+                    scanned.set(Some(bytes));
+                    bytes
+                })
+            };
+            let value =
+                registry.operation_with(operation, args, buffers::Other::bounded(bound, &exact));
+            self.native.buffers = registry;
+            value?
         } else {
-            0
+            self.native.buffers.operation(operation, args, 0)?
         };
-        let value = self
-            .native
-            .buffers
-            .operation(operation, args, other_bytes)?;
         let value =
             if self.functions[self.function_id].modern_values && matches!(value, Value::Null) {
                 Value::Undefined

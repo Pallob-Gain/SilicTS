@@ -99,6 +99,12 @@ pub(super) struct Scheduler {
     pub(super) gc_requested: std::cell::Cell<bool>,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
+    /// The last exact storage_bytes() with the clock and allocation count it
+    /// saw. Settling a promise and queueing a task or reaction advance the
+    /// clock; creating a cell, closure or promise counts an allocation; a cell
+    /// store that grows calls forget_storage_bound. Every other change only
+    /// shrinks the payload, so a matching figure remains an upper bound.
+    storage_bound: std::cell::Cell<Option<(usize, u64, u64)>>,
     pub tasks: VecDeque<Task>,
     pub timers: Vec<Timer>,
     pub reactions: VecDeque<Reaction>,
@@ -127,6 +133,28 @@ impl Scheduler {
     }
 
     pub fn storage_bytes(&self) -> usize {
+        let bytes = self.scan_storage_bytes();
+        self.storage_bound
+            .set(Some((bytes, self.clock.get(), self.allocations)));
+        bytes
+    }
+    /// An upper bound on storage_bytes() without a scan while nothing that can
+    /// grow the payload happened since the last exact figure.
+    pub fn storage_bound(&self) -> usize {
+        match self.storage_bound.get() {
+            Some((bytes, clock, allocations))
+                if clock == self.clock.get() && allocations == self.allocations =>
+            {
+                debug_assert!(bytes >= self.scan_storage_bytes(), "async storage grew without a clock, allocation or forget");
+                bytes
+            }
+            _ => self.storage_bytes(),
+        }
+    }
+    pub fn forget_storage_bound(&self) {
+        self.storage_bound.set(None);
+    }
+    fn scan_storage_bytes(&self) -> usize {
         if self.tasks.is_empty()
             && self.promises.is_empty()
             && self.cells.is_empty()
@@ -897,5 +925,27 @@ mod tests {
             completion,
         };
         assert!(ready_order(&a) < ready_order(&b));
+    }
+
+    #[test]
+    fn storage_bound_is_rescanned_after_growth() {
+        let mut scheduler = Scheduler::default();
+        let cell = scheduler.cell(Value::String("abc".into())).unwrap();
+        assert_eq!(scheduler.storage_bytes(), 3);
+        assert_eq!(scheduler.storage_bound(), 3);
+        // A growing cell store forgets the figure, as the cell-store opcode does.
+        let Value::Cell(slot) = &cell else { unreachable!() };
+        *slot.borrow_mut() = Value::String("abcdef".into());
+        scheduler.forget_storage_bound();
+        assert_eq!(scheduler.storage_bound(), 6);
+        // Creating a promise counts an allocation; settling it advances the clock.
+        let promise = scheduler.promise().unwrap();
+        assert_eq!(scheduler.storage_bound(), 6);
+        settle(&promise, Value::String("xy".into()), false);
+        assert_eq!(scheduler.storage_bound(), 8);
+        // A shrinking store keeps the cached figure, which stays an upper bound.
+        *slot.borrow_mut() = Value::Undefined;
+        assert_eq!(scheduler.storage_bound(), 8);
+        assert_eq!(scheduler.storage_bytes(), 2);
     }
 }

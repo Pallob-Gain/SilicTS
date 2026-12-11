@@ -12,13 +12,15 @@ pub struct Options {
     pub hardware: Option<String>,
     pub display: Option<(u32, u32)>,
     pub serial: BTreeMap<u8, String>,
+    /// A `uvm-host-natives-v1` file naming the host-built native libraries.
+    pub native_registry: Option<PathBuf>,
     pub smoke: bool,
     pub gui: bool,
     pub help: bool,
 }
 
 impl Options {
-    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n      [--audio system|silent] [--audio-input default|input:N|NAME]\n      [--audio-output default|output:N|NAME]\n  uvm-simulator --list-audio-devices\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\nSystem audio uses the OS default endpoints; capture/playback open only when requested.\nSmoke tests always use deterministic silent audio.\n";
+    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n      [--audio system|silent] [--audio-input default|input:N|NAME]\n      [--audio-output default|output:N|NAME] [--native-registry PATH]\n  uvm-simulator --list-audio-devices\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\nSystem audio uses the OS default endpoints; capture/playback open only when requested.\nSmoke tests always use deterministic silent audio.\n--native-registry loads C/C++ libraries bound with `silicts bind` and built for this host.\n";
 
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
@@ -30,6 +32,7 @@ impl Options {
             hardware: None,
             display: None,
             serial: BTreeMap::new(),
+            native_registry: None,
             smoke: false,
             gui: false,
             help: false,
@@ -50,7 +53,7 @@ impl Options {
                     "--list-audio-devices" => options.list_audio_devices = true,
                     "--smoke-test" => options.smoke = true,
                     "--hardware" | "--display" | "--budget" | "--serial" | "--asset-cache-mib"
-                    | "--audio" | "--audio-input" | "--audio-output" => {
+                    | "--audio" | "--audio-input" | "--audio-output" | "--native-registry" => {
                         let value = arguments
                             .next()
                             .filter(|value| !value.starts_with("--"))
@@ -99,6 +102,12 @@ impl Options {
                                 options.hardware = Some(value);
                             }
                             "--display" => options.display = Some(parse_display(&value)?),
+                            "--native-registry" => {
+                                if value.is_empty() {
+                                    return Err("Native registry path must not be empty".into());
+                                }
+                                options.native_registry = Some(PathBuf::from(value));
+                            }
                             "--asset-cache-mib" => {
                                 options.asset_cache_mib = value
                                     .parse::<u32>()
@@ -312,6 +321,13 @@ mod tests {
             64
         );
         assert!(parse(&["--help"]).unwrap().help);
+        assert!(parse(&["app.uvm"]).unwrap().native_registry.is_none());
+        assert_eq!(
+            parse(&["app.uvm", "--native-registry", "out/native-registry.tsv"])
+                .unwrap()
+                .native_registry,
+            Some(PathBuf::from("out/native-registry.tsv"))
+        );
         for values in [
             &["app.uvm", "--display", "0x480"][..],
             &["app.uvm", "--budget", "0"],
@@ -323,6 +339,15 @@ mod tests {
             &["app.uvm", "--asset-cache-mib", "65"],
             &["app.uvm", "--asset-cache-mib", "+4"],
             &["app.uvm", "--asset-cache-mib", "1.5"],
+            &["app.uvm", "--native-registry"],
+            &["app.uvm", "--native-registry", ""],
+            &[
+                "app.uvm",
+                "--native-registry",
+                "a.tsv",
+                "--native-registry",
+                "b.tsv",
+            ],
         ] {
             assert!(parse(values).is_err(), "{values:?}");
         }

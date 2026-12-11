@@ -2,6 +2,41 @@
 export const primitiveNames = ['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
 export function primitiveKind(name) { return primitiveNames.indexOf(name) + 1; }
 
+const spaced=value=>String(value??'').replace(/\s+/g,' ').trim();
+const lengthTypes=new Set(['size_t','uint8_t','uint16_t','uint32_t','uint64_t','unsigned','unsigned int','unsigned long','unsigned long int',
+	'unsigned long long','unsigned long long int','unsigned char','unsigned short','unsigned short int']);
+export const bufferPointerTypes=['const uint8_t *','const unsigned char *','const void *'];
+
+/** A read-only byte pointer that ABI2 discovery folds with its following length into one buffer argument. */
+export function bytePointerType(cType, desugared) {
+	for (const value of [cType,desugared]) {
+		const match=/^(?:const (uint8_t|unsigned char|void)|(uint8_t|unsigned char|void) const) ?\*(?: ?const)?$/.exec(spaced(value));
+		if (match) return `const ${match[1]??match[2]} *`;
+	}
+	return null;
+}
+
+export function mutableBytePointer(cType, desugared) {
+	return [cType,desugared].some(value=>/^(?:u?int8_t|(?:un)?signed char|char|void) ?\*(?: ?const)?$/.test(spaced(value)));
+}
+
+/** The C length type that may follow a byte pointer: an unsigned integer, spelled directly or through a typedef. */
+export function bufferLengthType(cType, desugared) {
+	const name=spaced(cType).replace(/^const /,''), canonical=spaced(desugared).replace(/^const /,'');
+	if (lengthTypes.has(name)) return name;
+	return /^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/.test(name)&&lengthTypes.has(canonical)?name:null;
+}
+
+/** Owned byte/text results that generated wrappers copy into per-export storage for the runtime to copy. */
+export function ownedResultType(cType, desugared) {
+	for (const value of [cType,desugared]) {
+		const name=spaced(value).replace(/ ?([<>,]) ?/g,'$1').replace(/^const /,'').replace(/std::(?:__1|__cxx11)::/g,'std::');
+		if (/^std::vector<(?:uint8_t|unsigned char)(?:,std::allocator<(?:uint8_t|unsigned char)>)?>$/.test(name)) return {type:'buffer',cType:'std::vector<uint8_t>'};
+		if (/^std::(?:string|basic_string<char(?:,std::char_traits<char>,std::allocator<char>)?>)$/.test(name)) return {type:'string',cType:'std::string'};
+	}
+	return null;
+}
+
 export function exactNativeType(cType, desugared, {wordBits=64,longBits=process.platform==='win32'?32:64}={}) {
 	const clean=value=>value.replace(/^const\s+/,'').replace(/\s+/g,' ').trim();
 	const name=clean(cType), canonical=clean(desugared);
@@ -23,6 +58,7 @@ export function exactNativeType(cType, desugared, {wordBits=64,longBits=process.
 export function exactWrappers(manifest, {prefix,header,dispose}) {
 	const scalarType=/^[A-Za-z_][A-Za-z0-9_ :]*$/;
 	let source=`// SilicTS generated exact-width wrappers. No project license selected.\n#include "uvm_native.h"\n#include <cstring>\n#include <new>\n#include <string>\n#include <type_traits>\n`;
+	if(manifest.exports.some(binding=>binding.result.type==='buffer'))source+='#include <vector>\n';
 	if(manifest.language==='c')source+='extern "C" {\n';
 	source+=`#include "${header}"\n`;
 	if(manifest.language==='c')source+='}\n';
@@ -50,6 +86,11 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 			} else if(p.type==='boolean') {
 				source+=`if(${arg}.bits>1)return fail(call,"Invalid native boolean");\n`;
 				args.push(`(${arg}.bits!=0)`);
+			} else if(p.type==='buffer'&&p.lengthCType!==undefined) {
+				// Borrowed read-only bytes: valid only during this synchronous call.
+				if(!bufferPointerTypes.includes(p.cType)||!scalarType.test(p.lengthCType))throw new Error('Invalid native buffer parameter');
+				source+=`if(${arg}.len&&!${arg}.data)return fail(call,"Invalid native buffer");\nstatic_assert(std::is_integral<${p.lengthCType}>::value&&std::is_unsigned<${p.lengthCType}>::value,"Native buffer length must be an unsigned integer");\nif(static_cast<size_t>(static_cast<${p.lengthCType}>(${arg}.len))!=${arg}.len)return fail(call,"Native buffer length exceeds its C type");\n`;
+				args.push(`reinterpret_cast<${p.cType}>(${arg}.data)`,`static_cast<${p.lengthCType}>(${arg}.len)`);
 			} else throw new Error('Buffer pointer/length parameters require a dedicated wrapper recipe');
 		}
 		const call=`${binding.method?'state->object.':'::'}${binding.method?binding.name:binding.cName}(${args.join(',')})`;
@@ -59,6 +100,10 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 		else if(primitive||result==='number') {
 			const width=primitive?Number(result.slice(1)):64;
 			source+=`auto result=${call};\nuint${width}_t bits=0;\nstatic_assert(sizeof(result)==sizeof(bits),"Native result width differs from bound target; rebind for this target");\nstd::memcpy(&bits,&result,sizeof(bits));\ncall->result={${primitive?16+primitive:1},static_cast<uint64_t>(bits),nullptr,0};\n`;
+		} else if((result==='buffer'||result==='string')&&binding.result.cType===(result==='buffer'?'std::vector<uint8_t>':'std::string')) {
+			// The owned object lives until this export's next call on this thread; the runtime copies it before returning.
+			const storage=binding.result.cType;
+			source+=`static thread_local ${storage} result_storage;\nresult_storage=${call};\nif(result_storage.size()>65536){${storage}().swap(result_storage);return fail(call,"Native ${result} result exceeds 65536 bytes");}\ncall->result={${result==='buffer'?4:3},0,reinterpret_cast<const uint8_t*>(result_storage.data()),result_storage.size()};\n`;
 		} else throw new Error('Native pointer results require an explicit ownership recipe');
 		source+='return 0;\n#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\n} catch (...) { return fail(call,"Native C++ exception"); }\n#endif\n}\n';
 	}

@@ -22,7 +22,9 @@ Wi-Fi status/events, interface and socket information, and HTTP request metadata
 | `@silicts/https/client` | [sdk/https/client](../sdk/https/client.ts) | Outbound HTTPS with explicit CA trust and peer verification |
 | `@silicts/tls` | [sdk/tls](../sdk/tls/index.ts) | Verified encrypted streams and explicit verification time |
 | `@silicts/udp` | [sdk/udp](../sdk/udp/index.ts) | Bounded IPv4 datagrams |
+| `@silicts/sntp` | [sdk/sntp](../sdk/sntp/index.ts) | One SNTP time query; sets the TLS clock |
 | `@silicts/websocket` | [sdk/websocket](../sdk/websocket/index.ts) | HTTP upgrades, bounded text/binary messages and control frames |
+| `@silicts/websocket/client` | [sdk/websocket/client](../sdk/websocket/client.ts) | Outbound `ws`/`wss` connections with natively masked frames |
 | `@silicts/web` | [sdk/web](../sdk/web/index.ts) | Routing and middleware |
 | `@silicts/ssr` | [sdk/ssr](../sdk/ssr/index.ts) | Request-time HTML rendering; see [SSR](ssr-guide.md) |
 | `@silicts/resources` | [sdk/resources](../sdk/resources/index.ts) | Packaged raw files, metadata, bounded reads |
@@ -150,7 +152,7 @@ The desktop provider allows eight connections, four listeners, 4 KiB HTTP header
 
 Ambiguous framing and duplicate headers are rejected. Chunked request bodies are explicitly unsupported and rejected; chunked response streaming and eligible HTTP/1.1 connection reuse are supported. The ESP32 header enumeration adapter is pinned to ESP-IDF 5.5.1 and checked at compile time. Upgrading IDF requires reviewing that adapter.
 
-WebSockets, HTTPS/TLS and UDP are available as [separate protocol modules](network-protocols-guide.md). Bounded outbound HTTP/HTTPS requests use the [client modules](http-client-guide.md). Full fetch compatibility, WebSocket clients, IPv6, authentication/session middleware, automatic hydration, and a public real-thread API remain later work. The dashboard is a local development server.
+WebSockets, HTTPS/TLS and UDP are available as [separate protocol modules](network-protocols-guide.md). Bounded outbound HTTP/HTTPS requests use the [client modules](http-client-guide.md). Full fetch compatibility, IPv6, authentication/session middleware, automatic hydration, and a public real-thread API remain later work. The dashboard is a local development server.
 
 ## Validation
 

@@ -6,6 +6,7 @@ import ts from 'typescript';
 
 async function fixture() {
 	const source=await readFile(new URL('../sdk/websocket/index.ts',import.meta.url),'utf8');
+	const common=await readFile(new URL('../sdk/websocket/common.ts',import.meta.url),'utf8');
 	const prelude=`
 export const writes=[];let closeCalls=0;
 export const native={
@@ -17,7 +18,7 @@ export function closes(){return closeCalls;}
 const timer={getMicroseconds:()=>performance.now()*1000};
 class HttpError extends Error{}
 `;
-	const clean=source.replace(/^import .*;\r?\n/gm,'');
+	const clean=(common+source).replace(/^import .*;\r?\n/gm,'');
 	const javascript=ts.transpileModule(prelude+clean,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	return import('data:text/javascript;base64,'+Buffer.from(javascript+'\n// '+Math.random()).toString('base64'));
 }

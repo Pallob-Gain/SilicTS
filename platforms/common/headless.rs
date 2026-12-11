@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 #[path = "asset_files.rs"]
@@ -11,6 +12,15 @@ mod asset_files;
 use uvm_runtime::{
     protocol, ExecutionControl, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES,
 };
+
+/// Loads a host native registry (`uvm-host-natives-v1`, see
+/// docs/native-libraries-guide.md): its descriptors and whether its shared
+/// library is loaded. A metadata-only registry has no library and supports only
+/// `--inspect`. Hosts supply the loader so generated AOT executables, which
+/// link their native libraries statically, never contain it.
+#[allow(dead_code)]
+pub type NativeRegistryLoader =
+    fn(&Path) -> Result<(&'static [uvm_runtime::native::Binding], bool), String>;
 
 // Native text input may carry 8 KiB of JSON plus the command and widget ID.
 const MAX_COMMAND_BYTES: usize = 8256;
@@ -225,6 +235,7 @@ struct Options {
     iterations: Option<usize>,
     warmup: usize,
     command: String,
+    native_registry: Option<PathBuf>,
 }
 
 fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, String> {
@@ -233,6 +244,7 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
     let mut iterations = None;
     let mut warmup = 10;
     let mut command = "reset".to_string();
+    let mut native_registry = None;
     let mut seen = std::collections::HashSet::new();
     while let Some(option) = arguments.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
@@ -241,6 +253,14 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
         }
         if option == "--inspect" {
             inspect = true;
+        } else if option == "--native-registry" {
+            native_registry = Some(
+                arguments
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .ok_or("--native-registry requires a registry file path")?,
+            );
         } else if option == "--budget" {
             budget = arguments
                 .next()
@@ -290,15 +310,32 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
         iterations,
         warmup,
         command,
+        native_registry,
     })
 }
 
-fn run_file() -> Result<bool, String> {
+fn run_file(load_natives: Option<NativeRegistryLoader>) -> Result<bool, String> {
     let mut arguments = std::env::args_os().skip(1);
-    let package_path = arguments
-        .next()
-        .ok_or("usage: uvm-runtime PACKAGE [--budget N] [--inspect] [--benchmark N]")?;
+    let package_path = arguments.next().ok_or(
+        "usage: uvm-runtime PACKAGE [--budget N] [--inspect] [--benchmark N] [--native-registry PATH]",
+    )?;
     let options = options(arguments)?;
+    // Native libraries load before the package so its imports resolve against
+    // their descriptors. Without the option the registry stays empty.
+    let registry = match &options.native_registry {
+        None => &[][..],
+        Some(path) => {
+            let load = load_natives.ok_or("--native-registry is not supported by this host")?;
+            let (bindings, loaded) = load(path)?;
+            if !loaded && !options.inspect {
+                return Err(format!(
+                    "native registry {} has no library; it can only be used with --inspect",
+                    path.display()
+                ));
+            }
+            bindings
+        }
+    };
     let metadata = std::fs::metadata(&package_path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
         return Err("package must be a regular file no larger than 8 MiB".into());
@@ -309,11 +346,11 @@ fn run_file() -> Result<bool, String> {
     if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
         return Err("package must be a regular file no larger than 8 MiB".into());
     }
-    let mut package = Package::from_reader(BufReader::new(file))?;
-    package.set_filesystem_source(std::path::Path::new(&package_path))?;
-    package.set_asset_source(Box::new(asset_files::AssetFiles::new(
-        std::path::Path::new(&package_path),
-    )?));
+    let mut package = Package::from_reader_with_registry(BufReader::new(file), registry)?;
+    package.set_filesystem_source(Path::new(&package_path))?;
+    package.set_asset_source(Box::new(asset_files::AssetFiles::new(Path::new(
+        &package_path,
+    ))?));
     if options.inspect {
         let stdout = io::stdout();
         let mut output = stdout.lock();
@@ -448,7 +485,13 @@ fn finish(result: Result<bool, String>) {
 
 #[allow(dead_code)] // Compiled into interpreter and generated AOT hosts.
 pub fn file_main() {
-    finish(run_file());
+    finish(run_file(None));
+}
+
+/// File mode with `--native-registry` support; the host supplies the loader.
+#[allow(dead_code)]
+pub fn file_main_with(load_natives: NativeRegistryLoader) {
+    finish(run_file(Some(load_natives)));
 }
 
 #[allow(dead_code)]
@@ -457,6 +500,12 @@ pub fn embedded_main(
 ) {
     finish((|| {
         let options = options(std::env::args_os().skip(1))?;
+        if options.native_registry.is_some() {
+            return Err(
+                "--native-registry is not supported by linked AOT executables; their native libraries are linked statically"
+                    .into(),
+            );
+        }
         let (mut package, compiled) = factory()?;
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         package.set_filesystem_source(&executable)?;
@@ -556,6 +605,22 @@ mod tests {
         assert!(parse(&["--inspect", "--benchmark", "1"]).is_err());
         assert!(parse(&["--budget", "1", "--budget", "2"]).is_err());
         assert!(parse(&["--benchmark", "2", "--command", "click 3", "--warmup", "0"]).is_ok());
+    }
+
+    #[test]
+    fn native_registry_option_takes_one_path() {
+        let parse = |args: &[&str]| options(args.iter().map(OsString::from));
+        assert!(parse(&[]).unwrap().native_registry.is_none());
+        assert_eq!(
+            parse(&["--native-registry", "natives.tsv", "--inspect"])
+                .unwrap()
+                .native_registry
+                .as_deref(),
+            Some(Path::new("natives.tsv"))
+        );
+        assert!(parse(&["--native-registry"]).is_err());
+        assert!(parse(&["--native-registry", ""]).is_err());
+        assert!(parse(&["--native-registry", "a.tsv", "--native-registry", "b.tsv"]).is_err());
     }
 
     #[test]

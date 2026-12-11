@@ -109,6 +109,11 @@ pub(super) struct Registry {
     // Enabled only during callback-free synchronous builders (JSON, SSR snapshots,
     // and typed native replies). Mutations charge growth before changing storage.
     json_storage_bound: std::cell::Cell<Option<usize>>,
+    // An O(1) upper bound on storage_bytes() for the runtime's owner quota
+    // bound. Each exact scan resets it and check_growth adds every declared
+    // growth, so it can only overstate until the next scan. Growth that skipped
+    // check_growth would already escape the quota itself.
+    storage_bound: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     storage_scans: std::cell::Cell<usize>,
     pub(super) objects: Vec<Weak<RefCell<Object>>>,
@@ -300,9 +305,14 @@ fn uint32(value: &Value) -> Result<u32> {
     })
 }
 fn key(value: &Value) -> Result<String> {
+    key_ref(value).map(std::borrow::Cow::into_owned)
+}
+/// The key of a read: string keys are borrowed, which saves an allocation on
+/// every ordinary property lookup.
+fn key_ref(value: &Value) -> Result<std::borrow::Cow<'_, str>> {
     match value {
-        Value::String(v) => Ok(v.clone()),
-        Value::Number(_) | Value::Primitive(_) => Ok(value.display()),
+        Value::String(v) => Ok(std::borrow::Cow::Borrowed(v)),
+        Value::Number(_) | Value::Primitive(_) => Ok(std::borrow::Cow::Owned(value.display())),
         _ => Err("property keys require strings or numbers".into()),
     }
 }
@@ -509,6 +519,30 @@ impl Registry {
     pub fn storage_bytes(&self) -> usize {
         #[cfg(test)]
         self.storage_scans.set(self.storage_scans.get() + 1);
+        let bytes = self.scan_storage_bytes();
+        self.storage_bound.set(Some(bytes));
+        bytes
+    }
+    /// An upper bound on storage_bytes(), exact after a scan and raised by
+    /// check_growth since. Quota decisions near a limit still need the exact
+    /// figure; this one serves the runtime's conservative owner bound.
+    pub(super) fn storage_bound(&self) -> usize {
+        match self.storage_bound.get() {
+            Some(bound) => {
+                debug_assert!(
+                    bound >= self.scan_storage_bytes(),
+                    "ordinary value storage grew without check_growth"
+                );
+                bound
+            }
+            None => self.storage_bytes(),
+        }
+    }
+    /// Drop the bound after storage was released wholesale, as by a collection.
+    pub(super) fn forget_storage_bound(&self) {
+        self.storage_bound.set(None);
+    }
+    fn scan_storage_bytes(&self) -> usize {
         let objects = self
             .objects
             .iter()
@@ -588,6 +622,8 @@ impl Registry {
             _ => self.storage_bytes(),
         };
         let next_bound = retained.saturating_add(additional);
+        self.storage_bound
+            .set(self.storage_bound.get().map(|bound| bound.saturating_add(additional)));
         let total = next_bound.saturating_add(other);
         if self.json_storage_bound.get().is_some() {
             self.json_storage_bound.set(Some(next_bound));
@@ -828,6 +864,7 @@ impl Registry {
     pub fn clear(&mut self) {
         // Reset/disposal remains the unconditional cleanup boundary, including
         // cycles a bounded automatic collection pass could not reclaim.
+        self.forget_storage_bound();
         let objects: Vec<_> = self.objects.iter().filter_map(Weak::upgrade).collect();
         let arrays: Vec<_> = self.arrays.iter().filter_map(Weak::upgrade).collect();
         let tables: Vec<_> = self.tables.iter().filter_map(Weak::upgrade).collect();
@@ -932,7 +969,7 @@ impl Registry {
                     .unwrap_or(Value::Undefined),
                 #[cfg(feature = "threading")]
                 (Value::Frozen(frozen), _) => frozen.get(args[1])?,
-                _ => get(args[0], &key(args[1])?)?,
+                _ => get(args[0], &key_ref(args[1])?)?,
             },
             2 => self.set(args[0], key(args[1])?, args[2].clone(), other)?,
             3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
@@ -940,8 +977,8 @@ impl Registry {
                     array.borrow().items.get(index).is_some_and(Option::is_some)
                 }
                 #[cfg(feature = "threading")]
-                (Value::Frozen(frozen), _) => frozen.has(&key(args[1])?),
-                _ => has(args[0], &key(args[1])?)?,
+                (Value::Frozen(frozen), _) => frozen.has(&key_ref(args[1])?),
+                _ => has(args[0], &key_ref(args[1])?)?,
             }),
             4 => {
                 let keys = keys(args[0])?;
@@ -1122,7 +1159,7 @@ impl Registry {
             }
             18 | 19 => {
                 if let Value::Object(o) = args[0] {
-                    property(o, &key(args[1])?, |p| {
+                    property(o, &key_ref(args[1])?, |p| {
                         if p.accessor {
                             if op == 18 {
                                 p.getter.clone()
@@ -1417,7 +1454,7 @@ impl Registry {
                 Value::Frozen(frozen) => frozen.is_array(),
                 _ => false,
             }),
-            48 => Value::Bool(has_own(args[0], &key(args[1])?)?),
+            48 => Value::Bool(has_own(args[0], &key_ref(args[1])?)?),
             64..=79 => self.string_operation(op, args, other)?,
             96..=115 => math(op, args)?,
             128 => {
@@ -2389,6 +2426,29 @@ mod tests {
     fn run(r: &mut Registry, op: usize, args: &[Value]) -> Value {
         r.operation(op, &args.iter().collect::<Vec<_>>(), 0)
             .unwrap()
+    }
+    #[test]
+    fn storage_bound_covers_declared_growth_until_the_next_exact_scan() {
+        let mut r = Registry::default();
+        assert_eq!(r.storage_bound(), 0);
+        let object = run(&mut r, 0, &[Value::Null]);
+        let array = run(&mut r, 5, &[n(1.0), s("two")]);
+        run(&mut r, 2, &[object.clone(), s("name"), s("a longer string value")]);
+        run(&mut r, 6, &[array.clone(), s("three")]);
+        let exact = r.scan_storage_bytes();
+        assert!(exact > 0);
+        assert!(r.storage_bound() >= exact);
+        // Released storage keeps the bound high until an exact scan lowers it.
+        drop(array);
+        let released = r.scan_storage_bytes();
+        assert!(released < exact);
+        assert!(r.storage_bound() >= exact);
+        assert_eq!(r.storage_bytes(), released);
+        assert_eq!(r.storage_bound(), released);
+        // A store that cannot grow leaves the bound where it was.
+        run(&mut r, 2, &[object.clone(), s("name"), s("short")]);
+        assert_eq!(r.storage_bound(), released);
+        assert!(r.scan_storage_bytes() <= released);
     }
     #[test]
     fn undefined_truthiness_and_javascript_integer_operations() {

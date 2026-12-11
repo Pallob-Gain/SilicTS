@@ -239,6 +239,9 @@ impl Registry {
             plan.borrow_mut()
                 .append(&replacement, available, checkpoint)?;
             let growth = plan.borrow().storage_bytes().saturating_sub(before);
+            // Keep the maintained bound above the exact figure, as check_growth does.
+            self.storage_bound
+                .set(self.storage_bound.get().map(|bound| bound.saturating_add(growth)));
             if growth > 0
                 && MAX_STRING_STORAGE_BYTES - available + growth >= MAX_STRING_STORAGE_BYTES * 3 / 4
             {

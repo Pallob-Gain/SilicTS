@@ -24,7 +24,7 @@ function help() {
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
   node tools/silicts.mjs add driver PATH_TO_DRIVER_DIRECTORY
-  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2]
+  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2] [--sdk]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
                          [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
@@ -53,12 +53,16 @@ build writes a package-hashed .uvm.map.json sidecar; firmware retains TS line me
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
+bind --sdk binds a std module's library in place beside its header under sdk/ (names start with silicts-, which projects cannot use).
 --assets embedded is the default; external writes image and font sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.
 Legacy direct App.tsx compilation remains available without --target.
 run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
 --gui opens the simulator hardware panel even for an application without a display.
 --headless prints JSON snapshots. inspect validates and describes a package without running startup.
+run and inspect use the current directory's native libraries (bind/add) plus SDK native libraries.
+A package importing any of them makes run compile and link those libraries for this computer with LLVM
+Clang 20 into one shared library, cached under .cache/native-host/, which the runtime or simulator loads.
 Headless runs keep running while timers or ready Promise jobs remain; Ctrl+C stops the process.
 UART applications default to native OS serial: a PTY on Linux, or a setup-required state on Windows.
 --serial UART1=COM11:COM12 opens COM11 for the simulator; open COM12 in your serial monitor.
@@ -365,9 +369,17 @@ async function main() {
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
 	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB (1 MiB for UVM1–4)");
 	const executable = runtimeExecutable(options);
-	const inspected = spawnSync(executable, [options.input, "--inspect"], { cwd: root, windowsHide: true, encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024 });
+	// Native library signatures (SDK and the current project's bind/add) let the
+	// host verify a package's imports without loading any native code.
+	const { writeNativeMetadata, buildHostNatives } = await import("./native-host.mjs");
+	const metadata = writeNativeMetadata(process.cwd());
+	const inspected = spawnSync(executable, [options.input, "--inspect", "--native-registry", metadata.registry], { cwd: root, windowsHide: true, encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024 });
 	if (inspected.error) throw new Error(inspected.error.message);
-	if (inspected.status !== 0) throw new Error(inspected.stderr.trim() || "Package validation failed");
+	if (inspected.status !== 0) {
+		const message = inspected.stderr.trim() || "Package validation failed";
+		if (metadata.projectError && /unsupported native import/i.test(message)) throw new Error(`${message}\nProject native libraries could not be loaded: ${metadata.projectError.message}`);
+		throw new Error(message);
+	}
 	const description = JSON.parse(inspected.stdout);
 	if (description.type !== "package") throw new Error("Runtime returned an invalid package description");
 	if (options.command === "inspect") { process.stdout.write(inspected.stdout); return; }
@@ -381,8 +393,12 @@ async function main() {
 	if (withoutDisplay && options.display) throw new Error("This application has no display; display preview options do not apply");
 	if (withoutDisplay && !options.gui && (options.smoke || options.hardware)) throw new Error("This application has no display; use --gui to open its hardware panel");
 	if (options.hardware && description.application && options.hardware !== description.application.chip) throw new Error(`Package target is ${description.application.target}; --hardware cannot change its compiled target`);
+	// Only a package importing a native library needs the compiled host library.
+	const registered = new Set(metadata.bindings), usedImports = (description.nativeImports ?? []).map(binding => binding.name);
+	const natives = usedImports.some(name => registered.has(name)) ? await buildHostNatives(process.cwd(), { usedImports }) : null;
+	const nativeArgs = natives ? ["--native-registry", natives.registry] : [];
 	if (options.headless || (withoutDisplay && !options.gui)) {
-		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : [])];
+		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : []), ...nativeArgs];
 		await runHeadless(executable, args, options.clicks);
 		return;
 	}
@@ -397,6 +413,7 @@ async function main() {
 	if (options.audioInput !== undefined) args.push('--audio-input', options.audioInput);
 	if (options.audioOutput !== undefined) args.push('--audio-output', options.audioOutput);
 	if (options.smoke) args.push("--smoke-test");
+	args.push(...nativeArgs);
 	checkedProcess(simulatorExecutable(options), args, { stdio: "inherit", ...(options.smoke ? { timeout: 30000 } : {}) });
 }
 

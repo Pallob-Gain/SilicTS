@@ -123,13 +123,61 @@ pub(super) struct Registry {
     backings: Vec<Weak<Backing>>,
     views: Vec<Weak<View>>,
 }
+/// Payload retained outside this registry, as a buffer quota check sees it:
+/// an upper bound, and the exact figure on demand. A check consults the exact
+/// figure only when the bound reaches its threshold, so every pressure and
+/// limit decision is the one an exact scan would make.
+#[derive(Clone, Copy)]
+pub(super) struct Other<'a> {
+    bound: usize,
+    extra: usize,
+    exact: Option<&'a dyn Fn() -> usize>,
+}
+impl<'a> Other<'a> {
+    pub(super) fn exact(bytes: usize) -> Self {
+        Self {
+            bound: bytes,
+            extra: 0,
+            exact: None,
+        }
+    }
+    /// `exact` must return at most `bound`.
+    pub(super) fn bounded(bound: usize, exact: &'a dyn Fn() -> usize) -> Self {
+        Self {
+            bound,
+            extra: 0,
+            exact: Some(exact),
+        }
+    }
+    fn plus(self, bytes: usize) -> Self {
+        Self {
+            bound: self.bound.saturating_add(bytes),
+            extra: self.extra.saturating_add(bytes),
+            ..self
+        }
+    }
+    /// Whether this payload plus `rest` reaches `limit`.
+    fn reaches(self, rest: usize, limit: usize) -> bool {
+        if self.bound.saturating_add(rest) < limit {
+            return false;
+        }
+        self.exact.map_or(true, |exact| {
+            exact()
+                .saturating_add(self.extra)
+                .saturating_add(rest)
+                >= limit
+        })
+    }
+    /// Whether this payload plus `rest` exceeds `limit`.
+    fn exceeds(self, rest: usize, limit: usize) -> bool {
+        self.reaches(rest, limit.saturating_add(1))
+    }
+}
+
 impl Registry {
-    fn scratch(&self, size: usize, other: usize) -> Result<()> {
+    fn scratch(&self, size: usize, other: Other<'_>) -> Result<()> {
         if size > MAX_BUFFER_BYTES
-            || other
-                .saturating_add(self.storage_bytes())
-                .saturating_add(size)
-                > MAX_STRING_STORAGE_BYTES
+            || other.exceeds(self.storage_bytes().saturating_add(size), MAX_STRING_STORAGE_BYTES)
         {
             Err("buffer scratch exceeds live value storage limit (4 MiB)".into())
         } else {
@@ -143,12 +191,12 @@ impl Registry {
             .map(|b| b.length)
             .sum()
     }
-    fn reserve_backing(&mut self, length: usize, other_bytes: usize) -> Result<()> {
+    fn reserve_backing(&mut self, length: usize, other_bytes: Other<'_>) -> Result<()> {
         if length != 0
-            && other_bytes
-                .saturating_add(self.storage_bytes())
-                .saturating_add(length)
-                >= MAX_STRING_STORAGE_BYTES * 3 / 4
+            && other_bytes.reaches(
+                self.storage_bytes().saturating_add(length),
+                MAX_STRING_STORAGE_BYTES * 3 / 4,
+            )
         {
             self.gc_requested = true;
         }
@@ -159,16 +207,15 @@ impl Registry {
         if self.backings.len() >= MAX_BACKINGS {
             return Err("live buffer allocation limit exceeded (256)".into());
         }
-        if other_bytes
-            .saturating_add(self.storage_bytes())
-            .saturating_add(length)
-            > MAX_STRING_STORAGE_BYTES
-        {
+        if other_bytes.exceeds(
+            self.storage_bytes().saturating_add(length),
+            MAX_STRING_STORAGE_BYTES,
+        ) {
             return Err("live value storage exceeds 4 MiB".into());
         }
         Ok(())
     }
-    fn allocate(&mut self, length: usize, other_bytes: usize) -> Result<Rc<Backing>> {
+    fn allocate(&mut self, length: usize, other_bytes: Other<'_>) -> Result<Rc<Backing>> {
         self.reserve_backing(length, other_bytes)?;
         let mut bytes = Vec::new();
         bytes
@@ -209,7 +256,7 @@ impl Registry {
         self.views.push(Rc::downgrade(&view));
         Ok(Value::ByteView(view))
     }
-    fn owned(&mut self, kind: usize, length: usize, other: usize) -> Result<Value> {
+    fn owned(&mut self, kind: usize, length: usize, other: Other<'_>) -> Result<Value> {
         let size = length
             .checked_mul(*WIDTHS.get(kind).ok_or("invalid binary view kind")?)
             .ok_or("buffer length overflow")?;
@@ -221,7 +268,7 @@ impl Registry {
     /// with ordinary Buffer/typed-array allocations and aliases are charged once.
     pub(super) fn adopt_bytes(&mut self, bytes: Vec<u8>, other: usize) -> Result<Value> {
         let length = bytes.len();
-        self.reserve_backing(length, other)?;
+        self.reserve_backing(length, Other::exact(other))?;
         let backing = Rc::new(Backing {
             bytes: RefCell::new(bytes),
             length,
@@ -230,6 +277,9 @@ impl Registry {
         self.view(backing, 10, 0, length)
     }
     pub(super) fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
+        self.copy_bytes_with(source, kind, Other::exact(other))
+    }
+    fn copy_bytes_with(&mut self, source: &[u8], kind: usize, other: Other<'_>) -> Result<Value> {
         let width = *WIDTHS.get(kind).ok_or("invalid binary view kind")?;
         if source.len() % width != 0 {
             return Err("copied binary data has an unaligned byte length".into());
@@ -254,10 +304,23 @@ impl Registry {
         // These operations only inspect or modify existing backing bytes (or
         // return a scalar/string checked by Machine::assign). Keep allocation
         // and scratch-buffer operations on the full combined-budget path.
-        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23 | 32..=33)
+        // The budget walks every retained value, so a numeric read or write
+        // (26/27), comparison (24/25) or at() (30) must not pay for it: audio
+        // and protocol code issue them per sample or per header byte.
+        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23..=27 | 30 | 32..=33)
     }
 
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+        self.operation_with(op, args, Other::exact(other))
+    }
+
+    /// `operation` with the payload outside this registry given as a bound.
+    pub(super) fn operation_with(
+        &mut self,
+        op: usize,
+        args: &[&Value],
+        other: Other<'_>,
+    ) -> Result<Value> {
         if !valid_buffer_operation(op, args.len()) {
             return Err("invalid buffer operation arguments".into());
         }
@@ -490,11 +553,10 @@ impl Registry {
                     }
                     if Rc::ptr_eq(&source.backing, &target.backing) {
                         let size = source.byte_length();
-                        if other
-                            .saturating_add(self.storage_bytes())
-                            .saturating_add(size)
-                            > MAX_STRING_STORAGE_BYTES
-                        {
+                        if other.exceeds(
+                            self.storage_bytes().saturating_add(size),
+                            MAX_STRING_STORAGE_BYTES,
+                        ) {
                             return Err(
                                 "buffer copy scratch exceeds live value storage limit (4 MiB)"
                                     .into(),
@@ -564,10 +626,10 @@ impl Registry {
                 // Native I/O produces immutable byte buffers. Copy bytes in one
                 // operation instead of converting every u8 through a JS number
                 // and integer coercion (software f64 on embedded targets).
-                Value::Buffer(source) => self.copy_bytes(source, 10, other),
+                Value::Buffer(source) => self.copy_bytes_with(source, 10, other),
                 Value::ByteView(source) if matches!(source.kind, 1 | 2 | 10) => {
                     let bytes = source.backing.bytes.borrow();
-                    self.copy_bytes(
+                    self.copy_bytes_with(
                         &bytes[source.offset..source.offset + source.length],
                         10,
                         other,
@@ -578,7 +640,7 @@ impl Registry {
                 Value::String(text) => {
                     self.scratch(text.len().saturating_mul(2), other)?;
                     let data = encode(text, encoding(args[1])?)?;
-                    self.copy_bytes(&data, 10, other.saturating_add(data.capacity()))
+                    self.copy_bytes_with(&data, 10, other.plus(data.capacity()))
                 }
                 Value::ArrayBuffer(backing) => {
                     let offset = index(args[1], 0)?;
@@ -604,7 +666,7 @@ impl Registry {
                 }
                 let result = self.owned(10, index(args[0], 0)?, other)?;
                 if !null(args[1]) {
-                    self.operation(
+                    self.operation_with(
                         11,
                         &[&result, args[1], &Value::Null, &Value::Null, args[2]],
                         other,
@@ -1365,6 +1427,64 @@ mod tests {
     }
 
     #[test]
+    fn bounded_other_storage_decides_like_the_exact_figure() {
+        let mut registry = Registry::default();
+        let n = |value: f64| Value::Number(value);
+        let alloc = [&n(8.0), &Value::Null, &Value::Null];
+        let calls = std::cell::Cell::new(0);
+        let small = || {
+            calls.set(calls.get() + 1);
+            16
+        };
+        // Far from every threshold, the exact figure is never computed.
+        registry
+            .operation_with(17, &alloc, Other::bounded(1024, &small))
+            .unwrap();
+        assert_eq!(calls.get(), 0);
+        // A bound at the limit defers to the exact figure, which has room and
+        // no memory pressure.
+        registry
+            .operation_with(17, &alloc, Other::bounded(MAX_STRING_STORAGE_BYTES, &small))
+            .unwrap();
+        assert!(calls.get() > 0);
+        assert!(!registry.gc_requested);
+        // A real overflow fails and requests collection, as an exact budget does.
+        let full = || MAX_STRING_STORAGE_BYTES;
+        assert!(registry
+            .operation_with(17, &alloc, Other::bounded(MAX_STRING_STORAGE_BYTES, &full))
+            .is_err());
+        assert!(registry.gc_requested);
+        registry.gc_requested = false;
+        assert!(registry
+            .operation(17, &alloc, MAX_STRING_STORAGE_BYTES)
+            .is_err());
+        assert!(registry.gc_requested);
+    }
+
+    #[test]
+    fn scalar_byte_access_skips_the_combined_storage_budget() {
+        let mut registry = Registry::default();
+        let buffer = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
+        // Numeric reads/writes, comparisons and at() leave the payload size
+        // unchanged and return scalars, so they never walk retained storage.
+        for op in [24, 25, 26, 27, 30] {
+            assert!(!Registry::needs_storage_budget(op, &[&buffer]), "op {op}");
+        }
+        // Allocating, copying-out and string-scratch operations keep it.
+        for op in [0, 1, 2, 9, 10, 11, 12, 16, 17, 18, 22, 28, 29, 31] {
+            assert!(Registry::needs_storage_budget(op, &[&buffer]), "op {op}");
+        }
+        // The exempt operations really need no budget: a zero budget works.
+        let wrote = invoke(&mut registry, 27, &[buffer.clone(), n(3), n(2), n(513), Value::Bool(true)]);
+        assert!(matches!(wrote, Value::Number(value) if value == 4.0));
+        let read = invoke(&mut registry, 26, &[buffer.clone(), n(3), n(2), Value::Bool(true)]);
+        assert!(matches!(read, Value::Number(value) if value == 513.0));
+        let other = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
+        assert!(matches!(invoke(&mut registry, 24, &[buffer.clone(), other.clone()]), Value::Bool(false)));
+        assert!(matches!(invoke(&mut registry, 25, &[buffer.clone(), other]), Value::Number(value) if value == 1.0));
+    }
+
+    #[test]
     fn integer_index_shortcut_matches_number_boundary_for_all_kinds() {
         let original =
             |value: &Value, length: usize| -> Result<Option<usize>> {
@@ -1543,7 +1663,7 @@ mod tests {
     fn buffer_from_byte_views_copies_only_view_bounds_without_aliasing() {
         for kind in [1, 2, 10] {
             let mut registry = Registry::default();
-            let backing = registry.allocate(8, 0).unwrap();
+            let backing = registry.allocate(8, Other::exact(0)).unwrap();
             backing
                 .bytes
                 .borrow_mut()
@@ -1567,22 +1687,22 @@ mod tests {
     #[test]
     fn buffer_from_nonbyte_views_keeps_element_conversion_and_dataview_rejection() {
         let mut registry = Registry::default();
-        let words = registry.owned(4, 2, 0).unwrap();
+        let words = registry.owned(4, 2, Other::exact(0)).unwrap();
         set(view(&words).unwrap(), 0, &n(0x1234)).unwrap();
         set(view(&words).unwrap(), 1, &n(0xabff)).unwrap();
         let copy = invoke(&mut registry, 16, &[words, Value::Null, Value::Null]);
         assert_eq!(bytes(&copy).unwrap().as_ref(), &[0x34, 0xff]);
-        let floats = registry.owned(7, 3, 0).unwrap();
+        let floats = registry.owned(7, 3, Other::exact(0)).unwrap();
         for (i, value) in [-1.5, 257.9, f64::NAN].into_iter().enumerate() {
             set(view(&floats).unwrap(), i, &Value::Number(value)).unwrap();
         }
         let copy = invoke(&mut registry, 16, &[floats, Value::Null, Value::Null]);
         assert_eq!(bytes(&copy).unwrap().as_ref(), &[255, 1, 0]);
-        let signed = registry.owned(0, 1, 0).unwrap();
+        let signed = registry.owned(0, 1, Other::exact(0)).unwrap();
         set(view(&signed).unwrap(), 0, &Value::Number(-128.0)).unwrap();
         let copy = invoke(&mut registry, 16, &[signed, Value::Null, Value::Null]);
         assert_eq!(bytes(&copy).unwrap().as_ref(), &[128]);
-        let backing = registry.allocate(4, 0).unwrap();
+        let backing = registry.allocate(4, Other::exact(0)).unwrap();
         let data = registry.view(backing, 9, 0, 4).unwrap();
         assert!(registry
             .operation(16, &[&data, &Value::Null, &Value::Null], 0)
@@ -1597,7 +1717,7 @@ mod tests {
             let source = match kind {
                 None => Value::Buffer(Rc::from(vec![0x5a; 1024])),
                 Some(kind) => {
-                    let backing = registry.allocate(1028, 0).unwrap();
+                    let backing = registry.allocate(1028, Other::exact(0)).unwrap();
                     backing.bytes.borrow_mut().fill(0x5a);
                     registry.view(backing, kind, 2, 1024).unwrap()
                 }
@@ -1795,16 +1915,16 @@ mod tests {
     #[test]
     fn allocation_and_view_limits_are_bounded_and_reclaimable() {
         let mut registry = Registry::default();
-        assert!(registry.allocate(MAX_BUFFER_BYTES + 1, 0).is_err());
+        assert!(registry.allocate(MAX_BUFFER_BYTES + 1, Other::exact(0)).is_err());
         let values = (0..4)
-            .map(|_| registry.allocate(MAX_BUFFER_BYTES, 0).unwrap())
+            .map(|_| registry.allocate(MAX_BUFFER_BYTES, Other::exact(0)).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(registry.storage_bytes(), MAX_STRING_STORAGE_BYTES);
-        assert!(registry.allocate(1, 0).is_err());
+        assert!(registry.allocate(1, Other::exact(0)).is_err());
         drop(values);
         assert_eq!(registry.storage_bytes(), 0);
-        assert!(registry.allocate(1, MAX_STRING_STORAGE_BYTES).is_err());
-        let backing = registry.allocate(0, 0).unwrap();
+        assert!(registry.allocate(1, Other::exact(MAX_STRING_STORAGE_BYTES)).is_err());
+        let backing = registry.allocate(0, Other::exact(0)).unwrap();
         let views = (0..MAX_VIEWS)
             .map(|_| registry.view(backing.clone(), 1, 0, 0).unwrap())
             .collect::<Vec<_>>();

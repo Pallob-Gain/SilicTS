@@ -59,13 +59,84 @@ connection's state. Timeout zero requests no operation deadline for reads and
 writes; `close(..., 0)` instead uses a bounded one-second close. Other timeout
 values are bounded to 60000 milliseconds. Failed operations reject their Promise.
 
-This is a server API following [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455).
-WebSocket clients, compression/extensions, and unlimited message queues are not
-part of this implementation. Browser JavaScript uses its standard `WebSocket`.
+This is a server API following [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455);
+the [client](#websocket-client) is a separate module. Compression/extensions and
+unlimited message queues are not part of either. Browser JavaScript uses its
+standard `WebSocket`.
 
 The Wi-Fi dashboard's `/ws` route requires an HTTP or HTTPS Origin matching the
 request's Host and port. Its browser script reuses that connection for status and falls back to
 HTTP while disconnected. GPIO mutations retain their idempotent HTTP API.
+
+## WebSocket client
+
+`@silicts/websocket/client` connects to a WebSocket server, typically over a
+verified TLS stream (`wss://`):
+
+```ts
+import { connect } from '@silicts/websocket/client';
+
+const socket = await connect({
+	host: 'api.example.com', path: '/v1/events', ca: rootCertificatesPem,
+	headers: { Authorization: 'Bearer ' + token }, maxMessageBytes: 65536,
+});
+try {
+	await socket.send('{"type":"hello"}');
+	const message = await socket.receive(); // text as a string, binary as a Buffer, or null
+	if (message !== null && message.type === 'text') console.log(message.data);
+} finally { await socket.close(); }
+```
+
+`connect` opens a `@silicts/tls` stream (port 443 by default; `serverName`
+defaults to `host` and is also the `Host` header), then performs the opening
+handshake within `timeoutMs` (1..60000, default 10000). `open(stream, host,
+options)` upgrades any open byte stream with `read`, `write` and `close`, such as
+a `@silicts/tcp` socket for plain `ws://`; anything on that path can read the
+frames. Options: `path` (default `/`), `protocols` offered in order, extra
+`headers` (at most 32; upgrade headers are managed), `maxMessageBytes`
+(1..1048576, default 65536). Every option is validated before any byte is sent;
+fields containing line breaks are rejected. The client checks the 101 status, the `Upgrade` and
+`Connection` headers and `Sec-WebSocket-Accept`, and rejects an extension or a
+subprotocol it did not offer. A refused handshake throws an `Error` naming the
+HTTP status and the start of the server's explanation (a JSON `"message"` string
+when the body has one). On any failure the stream is closed.
+
+`send(data, timeoutMs)` sends a string as text and a Buffer as binary;
+`sendText(bytes, timeoutMs)` sends UTF-8 bytes already in a Buffer as text
+without checking them. Sends queue in order, at most eight messages and pings at
+a time, so an application can keep several in flight; the pongs and close frames
+the protocol requires always queue. Each message is at most 1 MiB and is split
+into frames of at most 65522 payload bytes that no other message interleaves
+with. A message whose timeout passes while it waits fails alone; one cut short
+mid-write leaves the stream unusable and terminates it. Keep a sent Buffer
+unchanged until its Promise settles. `flush()` resolves once every queued write
+has gone out or failed.
+
+Every frame is masked with a fresh key from the platform's cryptographic random
+source, as RFC 6455 requires of clients, by the SDK native library
+`silicts-websocket` ([sdk/websocket/native](../sdk/websocket/native/silicts_websocket.cpp)):
+C++ bound with the ordinary [native library](native-libraries-guide.md) tooling.
+The same library builds the handshake request and its key, checks the server's
+reply and decodes frame headers, so neither masking nor SHA-1 costs the board
+per-byte TypeScript work. The desktop runtime
+and simulator load it like any other bound library, which needs LLVM Clang 20 on
+the development machine; firmware links it statically.
+
+`receive(timeoutMs)` returns the next message as an owned string or Buffer, checks
+text as UTF-8, and returns `null` after the server's close or EOF.
+`receiveBytes(timeoutMs)` returns `{ text, data }` without copying: `data` is
+borrowed from the connection and valid only until the next receive, and text is
+not checked as UTF-8. Await one receive at a time; receiving answers pings and the
+closing handshake, so keep receiving while the connection is open. A receive
+timeout throws `WebSocket receive timed out` and leaves the connection and any
+partly received frame intact. A message over `maxMessageBytes`, or a protocol
+error such as a masked or noncanonical server frame, closes the connection with
+1009 or 1002 and throws. `close(code, reason, timeoutMs)` sends a close frame
+after the sends already queued and waits up to `timeoutMs` (default 1000) for the
+server's, then releases the stream; new sends fail once it is called, and data
+arriving meanwhile is dropped, so a message borrowed from `receiveBytes` stays
+intact. `terminate()` releases the stream at once. `closed`, `closeCode`, `closeReason` and the
+selected `protocol` describe the connection.
 
 ## UDP datagrams
 
@@ -132,8 +203,8 @@ The ESP32 must have a valid clock before starting an outbound TLS connection.
 `await setTime(epochMilliseconds)` explicitly supplies trusted Unix time in the
 2020..2100 range. On ESP32 this sets the system calendar clock; on desktop it sets
 only the provider's verification clock, without changing the operating system's
-clock. Desktop otherwise uses its system clock. This API does not implement SNTP
-or establish that a supplied time is trustworthy. ESP-IDF explains certificate
+clock. Desktop otherwise uses its system clock. `setTime` does not establish that
+a supplied time is trustworthy; [SNTP time](#sntp-time) below fetches one. ESP-IDF explains certificate
 time checking in its [mbedTLS configuration](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32s3/api-reference/kconfig.html#config-mbedtls-have-time-date).
 
 `listen({ host, port, certificate, privateKey })` creates a TLS stream listener.
@@ -150,6 +221,34 @@ requests no deadline. Socket
 reads allow 1..4096 bytes; writes split larger buffers into bounded chunks. The
 write timeout applies to each native chunk, while WebSocket sends use one deadline
 for the whole message. Keep a source Buffer unchanged until its write completes.
+
+## SNTP time
+
+`@silicts/sntp` asks an NTP server for the time with one bounded SNTP exchange
+([RFC 4330](https://www.rfc-editor.org/rfc/rfc4330)) over `@silicts/udp`:
+
+```ts
+import { clockIsSet, sync } from '@silicts/sntp';
+
+if (!clockIsSet()) await sync('pool.ntp.org');
+```
+
+`query(server, { port, attempts, timeoutMs })` resolves a hostname or IPv4
+address, sends up to `attempts` (1..8, default 3) 48-byte requests to `port`
+(default 123) and waits up to `timeoutMs` (1..60000, default 2000) for each
+reply. It returns Unix milliseconds and changes no clock. Each request carries a
+random transmit time, and only a reply from the queried address and port that
+echoes it, in server mode, with stratum 1..15 and a time in 2020..2100, is
+accepted; a late answer to an earlier request is skipped. With no acceptable
+reply it throws a recoverable `Error`. `sync(server, options)` runs `query` and
+then `setTime` from `@silicts/tls`, so on ESP32 it also sets the calendar clock
+that `Date.now()` reads. `clockIsSet()` reports whether `Date.now()` is already in
+that range.
+
+SNTP has no authentication: a peer that can forge UDP replies on the path to the
+server can choose the time, and with it which certificates appear valid. Use a
+server you trust on a network you trust. `query` alone links only UDP and DNS;
+`sync` also selects the firmware's TLS support, which owns the clock call.
 
 ## HTTPS and secure WebSockets
 

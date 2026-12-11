@@ -68,7 +68,7 @@ fn take_completed(state: &mut State, id: OperationId) -> Outcome {
         .position(|(key, _)| *key == id)
         .expect("missing simulated audio completion");
     let (_, result) = queue.completions.remove(index).unwrap();
-    queue.bytes -= result.bytes();
+    queue.remove_bytes(result.bytes());
     queue.active.remove(&id);
     result
 }
@@ -175,7 +175,7 @@ fn audio_simulator_cancellation_backpressure_and_reset_do_not_leak_device_handle
     let mut state = State::default();
     let mut service = Service::default();
     service.configure(Some(&audio::test_config()));
-    state.queue.lock().unwrap().bytes = MAX_QUEUED_BYTES;
+    state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
     let id = submit(
         &mut service,
         &mut state,
@@ -187,7 +187,7 @@ fn audio_simulator_cancellation_backpressure_and_reset_do_not_leak_device_handle
     assert!(state.queue.lock().unwrap().completions.is_empty());
     service.cancel(id);
     state.queue.lock().unwrap().remove(id);
-    state.queue.lock().unwrap().bytes = 0;
+    state.queue.lock().unwrap().bytes.store(0, Ordering::Release);
     let handle = open(&mut service, &mut state);
     for _ in 0..8 {
         submit(
@@ -355,7 +355,7 @@ fn audio_close_preserves_executed_results_held_by_completion_backpressure() {
     let mut service = Service::default();
     service.configure(Some(&audio::test_config()));
     let handle = open(&mut service, &mut state);
-    state.queue.lock().unwrap().bytes = MAX_QUEUED_BYTES;
+    state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
     let read = submit(
         &mut service,
         &mut state,
@@ -372,7 +372,7 @@ fn audio_close_preserves_executed_results_held_by_completion_backpressure() {
         vec![handle],
     )
     .unwrap();
-    state.queue.lock().unwrap().bytes = 0;
+    state.queue.lock().unwrap().bytes.store(0, Ordering::Release);
     service.poll();
     assert_eq!(
         take_completed(&mut state, read),

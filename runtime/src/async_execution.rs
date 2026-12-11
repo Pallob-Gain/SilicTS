@@ -575,7 +575,16 @@ impl Machine<'_> {
                     self.native
                         .retained_storage_bound(&mut self.retained_storage)
                 } else {
-                    self.native.retained_storage_bytes()
+                    // A fresh bound of the state after this operation, kept out
+                    // of the cache, which an assign during the operation may
+                    // have refilled before the operation finished growing.
+                    let mut fresh = None;
+                    let retained = self.native.retained_storage_bound(&mut fresh);
+                    if active + retained > MAX_STRING_STORAGE_BYTES {
+                        self.native.retained_storage_bytes()
+                    } else {
+                        retained
+                    }
                 };
                 if invocation && active + retained > MAX_STRING_STORAGE_BYTES {
                     retained = self
@@ -655,6 +664,9 @@ impl Machine<'_> {
                 let value = get(b)?;
                 let grows = value.string_bytes() > cell.borrow().string_bytes();
                 *cell.borrow_mut() = value;
+                if grows {
+                    self.native.asynchronous.forget_storage_bound();
+                }
                 if grows
                     && *self.live_strings
                         + self.register_strings

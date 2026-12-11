@@ -21,7 +21,7 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');
 	assert.ok(connect.includes('lookup_ipv4') && connect.includes('esp_tls_conn_new_async'), 'Exercise the actual TLS connect implementation');
 	const network = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
-	const tcp = network.slice(network.indexOf('static void tcp_connect(job_t *j) {'));
+	const tcp = network.slice(network.indexOf('static void direct_tcp_connect(job_t *j) {'));
 	const tcpStart = tcp.slice(tcp.indexOf('    if(j->phase==0) {'), tcp.indexOf('\n    if(j->phase==2) {'));
 	assert.ok(tcpStart.includes('deadline(j,2,5000)'), 'Exercise the actual TCP connect deadline setup');
 	mkdirSync(join(root, 'out'), { recursive: true });

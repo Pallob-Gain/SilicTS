@@ -98,6 +98,14 @@ pub const MAX_SERIAL_CHUNK_BYTES: usize = 256;
 pub const MAX_SERIAL_RX_BYTES: usize = 4096;
 pub const MAX_SERIAL_TX_BYTES: usize = 65536;
 pub const MAX_CALL_DEPTH: usize = 32;
+/// Frames whose emptied register vectors are kept for reuse, by register
+/// count: the hot property access helpers use 12 and 15. On the board a
+/// register is 24 bytes, so these vectors exceed 256 bytes, which network
+/// firmware places in PSRAM, where such frames lived before; there the spares
+/// hold no internal RAM. Other firmware holds at most two, about 800 bytes.
+/// Smaller and larger frames allocate exactly as without spares.
+const SPARE_REGISTERS: std::ops::RangeInclusive<usize> = 11..=16;
+const SPARE_REGISTER_VECTORS: usize = 2;
 pub const MAX_CALL_ARGUMENTS: usize = 32;
 type Result<T> = std::result::Result<T, String>;
 
@@ -2602,6 +2610,10 @@ struct NativeState {
     ui_events: ui_events::State,
     buffers: buffers::Registry,
     values: values::Registry,
+    /// Emptied register vectors of returned frames, oldest first, reused by
+    /// the next calls so a call does not allocate one. They hold no values.
+    /// See SPARE_REGISTERS.
+    spare_registers: Vec<Vec<Option<Value>>>,
     io: io::State,
     platform: Option<platform::SharedHardware>,
     // None also represents an unmounted/disposed display. A fresh mount starts
@@ -2652,6 +2664,19 @@ impl NativeState {
             + self.ui_callback_storage_bytes()
     }
 
+    // The same owner payloads, with ordinary values at their maintained upper
+    // bound instead of a walk over every object and array. Callers that cannot
+    // prove room with it refresh to the exact figure.
+    fn owner_retained_storage_bound(&self) -> usize {
+        self.asynchronous.storage_bound()
+            + self.generator_storage_bytes()
+            + self.buffers.storage_bytes()
+            + self.values.storage_bound()
+            + self.io.storage_bytes()
+            + self.canvas.storage_bytes()
+            + self.ui_callback_storage_bytes()
+    }
+
     fn generator_storage_bytes(&self)->usize {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         { self.generators.storage_bytes() }
@@ -2677,7 +2702,7 @@ impl NativeState {
     }
 
     fn retained_storage_bound(&self, owner_bound: &mut Option<usize>) -> usize {
-        *owner_bound.get_or_insert_with(|| self.owner_retained_storage_bytes())
+        *owner_bound.get_or_insert_with(|| self.owner_retained_storage_bound())
             + self.external_retained_storage_bytes()
     }
 
