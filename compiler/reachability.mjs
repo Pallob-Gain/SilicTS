@@ -1,0 +1,89 @@
+// SilicTS final executable reachability. Project license not yet selected.
+import { OP } from './opcodes.mjs';
+
+const functionOperand = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL, OP.CLOSURE]);
+
+// A call may have been inlined or replaced by a loop after its callee
+// was queued. Call sites and the arity table are not proof of a live body.
+// All VM, GUI and device entry points must participate before renumbering.
+export function pruneLoweredProgram(program) {
+	if (!program.prune || program.packageVersion !== 38) return;
+	const roots = [program.bindings, program.events, program.propertyBindings, program.dataCallbacks].flat();
+	const callbacks = [
+		...roots.map(entry => [entry, 'fn']),
+		...(program.application.uarts ?? []).flatMap(port => [[port, 'onReadable'], [port, 'onData']]),
+		...program.application.gpios.map(pin => [pin, 'onChange']),
+	];
+	const live = new Set([program.startup]);
+	for (const [entry, field] of callbacks) if (entry[field] != null) live.add(entry[field]);
+	// Set iterators visit appended entries, including recursively reachable closures.
+	for (const id of live) {
+		for (const [op, , target] of program.functions[id].instructions)
+			if (functionOperand.has(op)) live.add(target);
+	}
+	if (live.size === program.functions.length) return;
+
+	const functions = program.functions.filter(fn => live.has(fn.id));
+	const ids = new Map(functions.map((fn, id) => [fn.id, id]));
+	program.startup = ids.get(program.startup);
+	for (const [entry, field] of callbacks) if (entry[field] != null) entry[field] = ids.get(entry[field]);
+	program.callables = program.callables.filter(entry => live.has(entry.fn));
+	for (const entry of program.callables) entry.fn = ids.get(entry.fn);
+	program.handlers = program.handlers.filter(entry => live.has(entry.function));
+	for (const entry of program.handlers) entry.function = ids.get(entry.function);
+	const positions = new Map();
+	const imports = new Set();
+	for (const fn of functions) {
+		const source = program.sourceMap.positions.get(fn.id);
+		fn.id = ids.get(fn.id);
+		if (source) positions.set(fn.id, source);
+		for (const ins of fn.instructions) {
+			if (functionOperand.has(ins[0])) ins[2] = ids.get(ins[2]);
+			else if (ins[0] === OP.NATIVE_CALL) imports.add(ins[2]);
+		}
+	}
+	program.sourceMap.positions = positions;
+	program.functions = functions;
+	if (imports.size !== program.nativeImports.length) {
+		const indices = new Map();
+		program.nativeImports = program.nativeImports.filter((_, i) => {
+			if (!imports.has(i)) return false;
+			indices.set(i, indices.size);
+			return true;
+		});
+		for (const fn of functions) for (const ins of fn.instructions)
+			if (ins[0] === OP.NATIVE_CALL) ins[2] = indices.get(ins[2]);
+	}
+	rebuildConstants(program);
+}
+
+// Relocate only package indices. A user numeric literal can have precisely
+// the same value as a table ID or field slot and must keep its value.
+function rebuildConstants(program) {
+	const old = program.constants;
+	program.constants = [];
+	program.constantIds.clear();
+	const ids = new Map();
+	const relocate = index => {
+		if (!ids.has(index)) ids.set(index, program.constant(old[index]));
+		return ids.get(index);
+	};
+	for (const state of program.states) {
+		state.name = relocate(state.name);
+		state.initial = relocate(state.initial);
+	}
+	for (const widget of program.widgets) widget.text = relocate(widget.text);
+	for (const fn of program.functions) {
+		fn.name = relocate(fn.name);
+		for (const ins of fn.instructions) {
+			const table = program.switchTableLoads?.get(ins);
+			if (table !== undefined) {
+				ins[2] = program.constant({ primitive: 3, bits: String(relocate(table)) });
+			} else if (ins[0] === OP.CONST || ins[0] === OP.STRUCT_NEW) {
+				ins[2] = relocate(ins[2]);
+			} else if (ins[0] === OP.FIELD_GET || ins[0] === OP.FIELD_SET) {
+				ins[3] = (ins[3] & 0xffff0000) | relocate(ins[3] & 0xffff);
+			}
+		}
+	}
+}

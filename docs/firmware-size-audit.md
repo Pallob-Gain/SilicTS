@@ -21,8 +21,9 @@ For fixed AOT firmware, verified operations select the required conversion,
 reflection, prototype and class paths. The builder also specializes the
 platform for the application's GPIO, UART, SPI and I²C needs. A display or
 touch driver may still need pins and buses independently. Unknown native
-library dependencies keep conservative platform support. The linker can
-discard unreferenced function and data sections. A function reached through
+library dependencies keep conservative platform support. The Xtensa build
+uses `-ffunction-sections` and `-fdata-sections`. ESP-IDF links with
+`--gc-sections` so it can discard sections that have no live references. A function reached through
 a registration table remains live, which is why selection happens before
 linking.
 
@@ -65,6 +66,13 @@ the same base type. The inherited getter, instance and static `super` calls
 and final child values were present. The overwritten literal, unreachable
 constructor and unused subclass markers did not occur in any of the three
 artifacts. This fixture linked at 569,088 B with 76,239 B of static RAM.
+
+A second ES3C28P control selected a method by key through a root-typed
+parameter. Both `ping` overrides in a three-level chain called `super.ping()`.
+The getter returned the same root-to-leaf result as the computed call.
+`Object.keys` and `JSON.stringify` kept the inherited `id` before the leaf's
+`state`. An unused sibling's distinct method string was absent from the
+package, ELF and binary.
 
 These numbers measure the linked images. Heap and stack peaks require
 separate measurements. The checks prove absence for the tested markers and

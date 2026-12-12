@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
+import { pruneLoweredProgram } from './reachability.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -871,6 +872,7 @@ class BootstrapCompiler extends Compiler {
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
 			this.fonts = this.fontAssets.finish(this.widgets);
 		} catch (error) { this.fail(this.sourceFile, error.message); }
+		pruneLoweredProgram(this);
 		allocateRegisters(this);
 		return encodePackage(this);
 	}

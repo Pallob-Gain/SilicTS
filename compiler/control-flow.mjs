@@ -137,13 +137,14 @@ export class ControlFlowLanguage {
 	stringDispatch(fn, node, source, cases, table, targets, cache, reuse) {
 		const tableId = this.compiler.constant(table, node);
 		// Use an ordinary constant index so the runtime borrows table bytes.
-		// Constant IDs are append-only, independent of function pruning.
+		// Record the load site so pruning relocates only generated indices.
 		if (source !== fn.registers - 1) {
 			const copy = fn.register(node);
 			fn.emit(OP.MOVE, copy, source);
 			source = copy;
 		}
 		const id = fn.loadConstant({ primitive: 3, bits: String(tableId) }, node);
+		(this.compiler.switchTableLoads ??= new WeakMap()).set(fn.instructions.at(-1), tableId);
 		let index = fn.callValues(OP.VALUE_OP, 211, [source, id], node);
 		if (cache) {
 			fn.emit(OP.MOVE, cache.slot, index);

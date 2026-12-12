@@ -1603,3 +1603,21 @@ builds verified the four-port fixture and the GPIO example without flashing
 them. The Display test image handled two coordinate inputs and brightness
 100 → 80 → 100 with four fault-free snapshots on ES3C28P. Console injection
 does not test the physical touch sensor.
+
+### S2d · final function reachability
+
+The linked benchmark exposed an original generator body after all uses
+had become counting loops. Start from the remaining startup, UI and device
+callbacks and follow the emitted calls and closure creations. The compiler
+now discards unreachable bodies and rebuilds the surviving tables before
+register allocation. A generated switch table ID has its own relocation
+site even if its value is shared with an ordinary numeric constant.
+
+The [three regression cases](../../tests/post-lowering.test.mjs) cover
+surviving direct and saved calls, source lines, handlers, class methods,
+field keys, string switches and UART events. Comparing 42 public example
+packages found one changed entry. The adaptive benchmark lost its inlined
+helper and remained executable. The extended benchmark also lost the
+unreferenced generator, dropping from nine LLVM bodies to eight. The two
+linked inheritance and class fixtures were byte-identical to their tested
+packages.
