@@ -21,7 +21,7 @@ function help() {
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape] [--legacy-lowering]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
                          [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--legacy-lowering]
-                         [--performance-profile baseline|speed] [--icache 16k|32k]
+                         [--performance-profile baseline|speed] [--icache 16k|32k] [--panic-sites device|host]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
@@ -55,6 +55,7 @@ Firmware --opt selects application LLVM optimization (default 2); s/z favor smal
 Firmware --performance-profile speed selects a 32 KiB instruction cache, heap -O2 and Rust opt-level 2.
 The baseline profile keeps 16 KiB and size optimization. --icache overrides either cache choice.
 Firmware --profile enables optional function timing; console profile reports timings, memory and stack.
+Firmware --panic-sites host emits compact fatal typed trap IDs for debug --trace (AOT only, default device).
 Firmware --test-mode adds console snapshot, click, change, input, touch and serial commands for automated
 board tests. Production firmware reads no console input; only --test-mode, --profile and
 UVM_TOUCH_PROFILE=1 builds accept reset, dispose and reboot.

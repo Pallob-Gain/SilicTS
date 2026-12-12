@@ -60,9 +60,14 @@ export function firmwareRustEnvironment(environment,{threading=false,performance
 	else env.RUSTFLAGS=[...(env.RUSTFLAGS?[env.RUSTFLAGS]:[]),...flags].join(' ');
 	return env;
 }
+function firmwarePanicSites({panicSites='device',mode='aot'}) {
+	if(!['device','host'].includes(panicSites))throw new Error('--panic-sites must be device or host');
+	if(panicSites==='host'&&mode!=='aot')throw new Error('--panic-sites host requires --mode aot');
+	return panicSites;
+}
 export function parseFirmware(args) {
-	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot'};
+	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false,panicSites:'device'};
+	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites'};
 	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode','--legacy-lowering':'legacyLowering'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
@@ -75,6 +80,7 @@ export function parseFirmware(args) {
 	if(!options.input)throw new Error('firmware requires a compiled .uvm package');
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
+	firmwarePanicSites(options);
 	aotLoweringArgs(options,options.mode);
 	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
@@ -207,6 +213,7 @@ export async function buildFirmware(options) {
 	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(extname(input).toLowerCase()!=='.uvm'||!['aot','vm'].includes(mode))throw new Error('Invalid firmware input or mode');
 	const loweringArgs=aotLoweringArgs(options,mode);
+	const panicSites=firmwarePanicSites(options);
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
 	const directory=resolve(options.output??join(dirname(input),`${basename(input,'.uvm')}-firmware`));
@@ -275,6 +282,7 @@ export async function buildFirmware(options) {
 	const {features:diagnosticFeatures,consoleInput}=firmwareConsoleFeatures(options,touchProfileSources);
 	cargoFeatures.push(...diagnosticFeatures);
 	if(mode==='aot')cargoFeatures.push('fixed-aot');
+	if(panicSites==='host')cargoFeatures.push('host-panic-sites');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
 		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
@@ -380,6 +388,7 @@ export async function buildFirmware(options) {
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only'},lowering);
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
+	if(panicSites==='host')manifest.debug.panicSites='host-v1';
 	manifest.profiling=Boolean(options.profile);
 	manifest.testMode=Boolean(options.testMode);
 	manifest.consoleInput=consoleInput;

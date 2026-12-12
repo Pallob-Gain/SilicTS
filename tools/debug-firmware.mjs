@@ -6,6 +6,25 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { readSourceMap, sourceLocation, packageHash } from './aot-debug.mjs';
 
+// host-v1 is emitted only for fatal typed traps (runtime/src/typed/panic.rs).
+// Preserve the runtime's decimal spelling, including i64/u64 and negative zero.
+function typedPanic(prefix) {
+	const header = 'console.error: RuntimeError: ';
+	if (prefix.length > 128 || !prefix.startsWith(header) || !prefix.endsWith(' ')) return;
+	const code = prefix.slice(header.length, -1);
+	switch (code) {
+		case 'P1': return 'panic: unwrap of null or undefined';
+		case 'P2': return 'panic: reached unreachable code';
+		case 'P3': return 'panic: missing required key';
+		case 'P4': return 'panic: typed violation';
+	}
+	const payload = /^P([56]) (-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf|NaN)) (\d+)$/.exec(code);
+	if (!payload) return;
+	const [, id, number, length] = payload;
+	return id === '5' ? `panic: index ${number} outside sequence of length ${length}` :
+		`panic: invalid array length ${number} for length ${length}`;
+}
+
 async function bounded(path, max) {
 	const info = await stat(path);
 	if (!info.isFile() || info.size > max) throw new Error(`Invalid or oversized debug input: ${path}`);
@@ -29,7 +48,12 @@ export async function debugFirmware(args) {
 	if (manifest.packageSha256 !== packageHash(binary)) throw new Error('Firmware manifest and application package do not match');
 	const map = await readSourceMap(join(directory, 'application.uvm'), binary);
 	const results = [];
-	function location(fn, pc) {
+	function location(fn, pc, panic) {
+		if (panic) results.push(panic);
+		if (!map && panic) {
+			results.push(`${fn}, pc ${pc} (no source map)`);
+			return;
+		}
 		if (!map) throw new Error('This firmware has no source map; rebuild its .uvm package with current tooling');
 		if (!/^\d+$/.test(String(pc))) throw new Error('--pc must be a non-negative integer');
 		const p = sourceLocation(map, fn, Number(pc));
@@ -41,8 +65,11 @@ export async function debugFirmware(args) {
 	} else if (options['--pc'] !== undefined) throw new Error('--pc requires --function');
 	if (options['--trace']) {
 		const trace = (await bounded(resolve(options['--trace']), 4 * 1024 * 1024)).toString('utf8');
-		for (const match of trace.matchAll(/\([^\n()]*? in ([^\n,]+), pc (\d+)\)/g)) location(match[1], match[2]);
 		for (const line of trace.split(/\r?\n/)) {
+			for (const match of line.matchAll(/\([^()]*? in ([^,]+), pc (\d+)\)/g)) {
+				const panic = manifest.debug?.panicSites === 'host-v1' ? typedPanic(line.slice(0, match.index)) : undefined;
+				location(match[1], match[2], panic);
+			}
 			if (/Backtrace:/i.test(line)) for (const match of line.matchAll(/(0x[0-9a-fA-F]+):0x[0-9a-fA-F]+/g)) addresses.push(match[1]);
 		}
 	}

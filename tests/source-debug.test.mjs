@@ -1,7 +1,7 @@
 // SilicTS source map and native DWARF checks. No project license selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { packageHash, validateSourceMap, sourceLocation, annotateLlvm, readSourceMap } from '../tools/aot-debug.mjs';
@@ -21,6 +21,56 @@ test('profiling is an explicit firmware build option', () => {
 	assert.equal(parseFirmware(['out/app.uvm']).profile, undefined);
 	assert.equal(parseFirmware(['out/app.uvm', '--profile']).profile, true);
 	assert.throws(() => parseFirmware(['out/app.uvm', '--profile', '--profile']), /Repeated/);
+});
+
+test('compact typed panic sites are opt-in and exclusive to fixed firmware', () => {
+	const parse = (...args) => parseFirmware(['out/app.uvm', ...args]);
+	assert.equal(parse().panicSites, 'device');
+	assert.equal(parse('--panic-sites', 'host').panicSites, 'host');
+	assert.equal(parse('--mode', 'vm', '--panic-sites', 'device').panicSites, 'device');
+	assert.throws(() => parse('--panic-sites', 'host', '--mode', 'vm'), /requires --mode aot/);
+	assert.throws(() => parse('--panic-sites', 'off'), /--panic-sites/);
+	assert.throws(() => parse('--panic-sites'), /Missing/);
+	assert.throws(() => parse('--panic-sites', 'host', '--panic-sites', 'device'), /Repeated/);
+});
+
+test('host panic sites expand only marked fatal diagnostics at their exact PC', async t => {
+	mkdirSync('out', { recursive: true });
+	const directory = mkdtempSync(resolve('out', 'panic-debug-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const trace = join(directory, 'trace.log');
+	const file = join(directory, 'firmware.json');
+	const input = join(directory, 'application.uvm');
+	const debug = () => debugFirmware([directory, '--trace', trace]);
+	writeFileSync(input, binary);
+	writeFileSync(file, JSON.stringify({ packageSha256: packageHash(binary), debug: { panicSites: 'host-v1' } }));
+	writeFileSync(trace, 'console.error: RuntimeError: P1 (startup in sum, pc 2)\n');
+	assert.match(await debug(), /panic: unwrap of null or undefined\s+sum, pc 2 \(no source map\)/);
+	writeFileSync(input + '.map.json', JSON.stringify(sourceMap()));
+	const messages = [
+		['P1', 'unwrap of null or undefined'],
+		['P2', 'reached unreachable code'],
+		['P3', 'missing required key'],
+		['P4', 'typed violation'],
+		['P5 18446744073709551615 2', 'index 18446744073709551615 outside sequence of length 2'],
+		['P5 -0.0 0', 'index -0.0 outside sequence of length 0'],
+		['P5 1.5e-8 1', 'index 1.5e-8 outside sequence of length 1'],
+		['P6 -inf 5', 'invalid array length -inf for length 5'],
+		['P6 NaN 2', 'invalid array length NaN for length 2'],
+	];
+	writeFileSync(trace, messages.map(([id]) => 'console.error: RuntimeError: ' + id + ' (async in sum, pc 2)').join('\r\n'));
+	const decoded = await debug();
+	for (const [, message] of messages) assert.ok(decoded.includes('panic: ' + message));
+	assert.equal(decoded.match(/sum \[function 0, pc 2\]\n.*file.ts:2:2/g)?.length, messages.length);
+	writeFileSync(trace, 'console.error: RuntimeError: P2 (startup in sum, pc 1)');
+	assert.match(await debug(), /unreachable code\s+sum, pc 1: compiler-generated/);
+	for (const prefix of ['Error: P1', 'ThrownValue: P2', 'RuntimeError: P5 not-a-number 1', 'RuntimeError: P7']) {
+		writeFileSync(trace, 'console.error: ' + prefix + ' (startup in sum, pc 2)');
+		assert.doesNotMatch(await debug(), /panic:/);
+	}
+	writeFileSync(file, JSON.stringify({ packageSha256: packageHash(binary) }));
+	writeFileSync(trace, 'console.error: RuntimeError: P3 (startup in sum, pc 2)');
+	assert.doesNotMatch(await debug(), /panic:/);
 });
 
 test('source maps reject stale identities and malformed positions', () => {

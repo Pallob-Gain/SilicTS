@@ -42,6 +42,25 @@ instructions without a mapped location stay unmapped; generated SSR source is
 identified as generated. Older packages without a map still build and run.
 Sidecars are build artifacts, not signed attestations; do not edit them manually.
 
+## Compact typed panic messages
+
+Fixed AOT builds default to `--panic-sites device`, which prints readable errors
+over serial. To keep six fatal typed trap descriptions on the host, use
+`--panic-sites host` and save the console output.
+
+```powershell
+node tools/silicts.mjs firmware out/native-calls.uvm -o out/native-calls-device --console usb --panic-sites host
+node tools/silicts.mjs debug out/native-calls-device --trace out/serial.log
+```
+
+For example, `P5 8.0 4` expands to `panic: index 8.0 outside sequence of length 4`.
+The decoder reads `debug.panicSites` from the matching firmware manifest and
+looks up the original function and PC. Without a source map it can still
+expand the message and report the raw location. The setting covers unwrap,
+unreachable, missing key, type violation, indexing and array length traps.
+It leaves application exceptions, console logs, Rust panics and simulator
+diagnostics unchanged.
+
 ## Optional function timing
 
 ```powershell
