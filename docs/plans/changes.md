@@ -1551,3 +1551,9 @@ Pure callbacks can reuse the selected element and the captured length. Typed vie
 ### S5 · immutable BigInt pools
 
 The fixed-image emitter and linked constant loader agree on the inclusive signed 64-bit range. Larger values and owner-dependent descriptors keep the materialized pool. The two linked-image unit tests, emitter boundary test and language feature checks passed. This changes constant placement and does not require BigInt support in programs without BigInts.
+
+### S2d · application reachability
+
+Follow resolved symbols from startup effects and retained declarations. Dead pure module constants, literal tables and callback chains stop rooting classes, captured cells and function bodies. Static function tables follow only the selected members. Keep class bases, runtime object escapes, initializer effects, temporal dead zones, callbacks and computed calls. Use `--no-prune` as a control.
+
+38 targeted checks passed, including the [linked fixture](../../tests/firmware-pruning.test.mjs). Its two live markers were present in application.uvm, firmware.elf and firmware.bin. The unused method, accessor, field, static data, helper and callback markers were absent. The separate platform audit found generic hardware paths in the original linked image.

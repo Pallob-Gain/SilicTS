@@ -272,6 +272,7 @@ export class ClassLanguage {
 			result.set(record.token, local);
 		}
 		const visit = child => {
+			if (this.compiler.unusedClassMembers?.has(child)) return;
 			if (ts.isPrivateIdentifier(child)) {
 				const info = this.privateInfo(child), local = info && fn.localSymbol(info.record.token);
 				if (local) result.set(info.record.token, local);

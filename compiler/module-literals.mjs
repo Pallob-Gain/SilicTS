@@ -38,6 +38,30 @@ export function readsModuleLiteral(compiler, node) {
 	return read(node, 0);
 }
 
+// Candidates for the same reachability pass that follows compiled classes.
+// Retain reads (including possible TDZ faults), checked conversions, spread,
+// computed keys, resource acquisition and applications of user code.
+export function inertModuleValues(compiler) {
+	const candidates = new Set();
+	if (compiler.packageVersion !== 38 || !compiler.prune) return candidates;
+	function inert(node) {
+		node = unparen(node);
+		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
+		if (ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) ||
+			[K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return true;
+		if (ts.isArrayLiteralExpression(node)) return node.elements.every(inert);
+		return ts.isObjectLiteralExpression(node) && node.properties.every(p =>
+			ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) &&
+			p.name.text !== '__proto__' && inert(p.initializer));
+	}
+	for (const decl of compiler.graph.constants.values()) {
+		if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer &&
+			ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) &&
+			!compiler.primitiveLanguage.kind(decl.name) && inert(decl.initializer)) candidates.add(decl);
+	}
+	return candidates;
+}
+
 function numeric(node) {
 	return ts.isNumericLiteral(node) || ts.isPrefixUnaryExpression(node) &&
 		(node.operator === K.PlusToken || node.operator === K.MinusToken) && ts.isNumericLiteral(unparen(node.operand));

@@ -59,11 +59,12 @@ export function analyzeTypeFlow(host, options = {}) {
 }
 
 class TypeFlow {
-	constructor({ checker, graph, projectedMethod = () => undefined }, { prune = true } = {}) {
+	constructor({ checker, graph, inertValues = new Set(), projectedMethod = () => undefined }, { prune = true } = {}) {
 		// Declarations outside the compiled source files (libraries, SDK
 		// declarations and natively implemented modules) are unknown code.
 		this.checker = checker; this.graph = graph; this.sources = new Set(graph.files); this.projectedMethod = projectedMethod;
 		this.prune = prune;
+		this.inertValues = inertValues;
 		this.queue = [];
 		this.interned = new Map();
 		this.variables = new Map();
@@ -1515,6 +1516,7 @@ class TypeFlow {
 		for (const source of sources) for (const statement of source.statements)
 			if (ts.isClassDeclaration(statement) && !hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) topClasses.add(statement);
 		const unusedClasses = new Set();
+		let unusedValues = new Set();
 		if (this.prune) {
 			// Classes the analysis never defined: the compiler still emits code
 			// that names some of them (code that never runs), so keep a class
@@ -1530,13 +1532,14 @@ class TypeFlow {
 			for (;;) {
 				const closure = this.compiledClasses(topClasses, unusedMembers, definedClasses);
 				referenced = closure.referenced;
+				unusedValues = closure.unusedValues;
 				const retained = [...closure.privates].flatMap(name => this.checker.getSymbolAtLocation(name)?.declarations ?? []).filter(member => unusedMembers.has(member));
 				if (!retained.length) break;
 				for (const member of retained) unusedMembers.delete(member);
 			}
 			for (const node of topClasses) if (!definedClasses.has(node) && !referenced.has(node)) unusedClasses.add(node);
 		}
-		return this.report({ unusedMembers, unusedClasses, definedClasses, instantiated });
+		return this.report({ unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated });
 	}
 	deadMember(cls, member, instantiated) {
 		if (ts.isClassStaticBlockDeclaration(member) || ts.isSemicolonClassElement(member) || ts.isIndexSignatureDeclaration(member)) return false;
@@ -1573,20 +1576,38 @@ class TypeFlow {
 	// removed members. A class it names must stay declared.
 	compiledClasses(topClasses, unusedMembers, definedClasses) {
 		const referenced = new Set(), functions = new Set(), privates = new Set();
+		const unusedValues = new Set(this.inertValues), pending = [];
+		// Keep the root set shared. A class seen only inside a discarded closure
+		// must not bring its constructor, captured cells or data back to life.
+		const retain = declaration => {
+			if (unusedValues.delete(declaration)) pending.push(declaration.initializer);
+		};
 		const visit = node => {
-			if (node && ts.isPrivateIdentifier(node) && !(ts.isClassElement(node.parent) && node.parent.name === node)) privates.add(node);
-			if (!node || unusedMembers.has(node) || ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
+			if (!node || unusedMembers.has(node) || this.inertValues.has(node) || this.graph.namespaces.has(node)) return;
+			if (ts.isPrivateIdentifier(node) && !(ts.isClassElement(node.parent) && node.parent.name === node)) privates.add(node);
+			// TypeScript classifies the evaluated base in "extends makeBase()"
+			// as a type node. Only its type arguments are erased.
+			if (ts.isExpressionWithTypeArguments(node)) return visit(node.expression);
+			if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
 				ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isFunctionDeclaration(node) || (ts.isClassDeclaration(node) && topClasses.has(node))) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 				const declaration = this.graph.functionDeclaration(node);
 				if (declaration && this.graph.functions.has(declaration) && !functions.has(declaration)) {
 					functions.add(declaration);
-					for (const parameter of declaration.parameters) visit(parameter);
-					visit(declaration.body);
+					for (const parameter of declaration.parameters) pending.push(parameter);
+					pending.push(declaration.body);
 				}
 				if (ts.isIdentifier(node)) {
-					const target = this.symbolOf(node)?.declarations?.find(item => topClasses.has(item));
-					if (target) keep(target);
+					const symbol = this.symbolOf(node);
+					for (const item of symbol?.declarations ?? []) {
+						if (topClasses.has(item)) keep(item);
+						else if (ts.isVariableDeclaration(item)) retain(item);
+						else if (ts.isSourceFile(item) &&
+							!(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && this.symbolOf(node.parent.name))) {
+							// A namespace used as a value can expose any re-export.
+							for (const value of unusedValues) retain(value);
+						}
+					}
 				}
 			}
 			ts.forEachChild(node, visit);
@@ -1594,13 +1615,14 @@ class TypeFlow {
 		const keep = node => {
 			if (referenced.has(node)) return;
 			referenced.add(node);
-			ts.forEachChild(node, child => { if (!unusedMembers.has(child)) visit(child); });
+			ts.forEachChild(node, child => { pending.push(child); });
 		};
 		for (const node of topClasses) if (definedClasses.has(node)) keep(node);
 		for (const source of this.graph.files) for (const statement of source.statements) visit(statement);
-		return { referenced, privates };
+		while (pending.length) visit(pending.pop());
+		return { referenced, privates, unusedValues };
 	}
-	report({ unusedMembers, unusedClasses, definedClasses, instantiated }) {
+	report({ unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated }) {
 		const flow = this;
 		const describe = node => {
 			const result = { instances: new Set(), constructors: new Set(), functions: new Set(), kinds: new Set(),
@@ -1643,7 +1665,7 @@ class TypeFlow {
 			return summary;
 		};
 		return {
-			unusedMembers, unusedClasses, definedClasses, instantiated, reachable, callGraph,
+			unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated, reachable, callGraph,
 			liveMembers: new Map([...this.live].map(([member, modes]) => [member, new Set(modes)])),
 			classesAt(node) { const site = flow.sites.get(node); return site ? describe(site) : undefined; },
 			callTargets(node) { const record = flow.callSites.get(node); return record ? { functions: new Set(record.functions), unknown: record.unknown } : undefined; },

@@ -10,7 +10,7 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
-import { moduleLiterals, moduleReference, readsModuleLiteral } from './module-literals.mjs';
+import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -754,10 +754,11 @@ class BootstrapCompiler extends Compiler {
 		this.graph.finalize();
 		// Whole-program type flow: reachability, class sets and dead class/member
 		// pruning (disabled by --no-prune; the analysis results stay available).
-		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph,
+		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this),
 			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
 		this.unusedClassMembers = this.typeFlow.unusedMembers;
 		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
+		this.unusedModuleValues = this.typeFlow.unusedValues;
 		this.apiSymbols = this.graph.apiSymbols;
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
@@ -982,7 +983,7 @@ class BootstrapCompiler extends Compiler {
 		if (!(statement.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(statement, 'Use let or const for startup variables');
 		const declarations = statement.declarationList.declarations;
 		for (const declaration of declarations) {
-			if(this.graph.namespaces.has(declaration))continue;
+			if(this.graph.namespaces.has(declaration) || this.unusedModuleValues.has(declaration))continue;
 			if (!ts.isIdentifier(declaration.name) || !declaration.initializer) { startup.variable(declaration,!!(statement.declarationList.flags & ts.NodeFlags.Const)); continue; }
 			this.libraryLanguage.checkAssertion(declaration.initializer);
 			if (this.moduleLiterals) {

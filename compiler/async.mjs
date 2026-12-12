@@ -61,6 +61,8 @@ export class AsyncLanguage {
 	scanCaptures(root) {
 		const reachable = new Set();
 		const visit = node => {
+			if (ts.isExpressionWithTypeArguments(node)) return visit(node.expression);
+			if (this.compiler.graph.namespaces.has(node)) return;
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
 			// Pruned classes and members are never compiled.
 			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node)||this.compiler.unusedModuleValues?.has(node))return;

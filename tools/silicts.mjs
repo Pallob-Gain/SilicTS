@@ -42,7 +42,7 @@ build compiles a main.ts entry and imported TSX to typed UVM${CURRENT_PACKAGE_VE
 Unused classes and members are removed when whole-program type flow proves them unreachable.
 --package-version can pin the current format. Rebuild older packages from source.
 --unchecked-types skips interpreter register checks for profiling. Package verification always runs.
---no-prune keeps every class and class member, for diagnosing a suspected pruning fault.
+--no-prune retains classes, members and module values for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 AOT uses ABI v9. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
