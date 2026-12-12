@@ -57,6 +57,18 @@ Custom synchronous protocols also work in array/call spreads, Map/Set constructo
 
 For a genuine async iterator, `next()` is awaited, but its result's `value` is passed through without an extra await. For a synchronous iterator, each result value is Promise-unwrapped. Rejection during that unwrapping closes an unfinished synchronous iterator before propagating the original rejection. Asynchronous iterator `return()` is awaited on early exits. Request-local state and Promise continuations stay on the existing async owner; no application thread is created.
 
+For a private numeric iterator the compiler can replace its factory,
+`next` call and result object with a completion flag and a value. It saves
+both before the await, including the final completion step. If any consumer
+can observe the iterator identity or a call can throw, the general protocol
+handles that case. A simple counter needs no shared cell when no other
+closure captures it.
+
+An already resumed owner can continue with its current frame when its
+next job is first in the Promise queue. An earlier reaction, a pending
+result or an exhausted job budget still causes suspension. This makes
+private async loops cheaper while preserving ordering with other jobs.
+
 ## Native execution and bounds
 
 LLVM resumes generated native code at verified suspension boundaries. The simulator executes the same package through its interpreter. Firmware generator execution never switches to the interpreter. Suspended frames retain register values directly; there is no serialization or JSON conversion.

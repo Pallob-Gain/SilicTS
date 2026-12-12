@@ -190,6 +190,30 @@ view, an uncertain namespace use, a dynamic key or a getter prevents folding.
 `readonly` and `as const` alone cannot establish those conditions. See the
 [module literal tests](../tests/module-literals.test.mjs).
 
+### Mutable module data confined to startup
+
+A module-local `const` object or an erased copy-only class can still have
+mutable fields. For up to eight proven scalar fields used exclusively by
+synchronous startup, the compiler assigns a private register per used field.
+It allows up to 16 extra registers across the startup function.
+For example, `const totals = { count: 0 }` followed by `totals.count++`
+needs neither a record allocation nor a layout table. Each startup or
+reset creates fresh values. No mutable global is shared between instances.
+
+### Mutable fields shared by private functions
+
+A module-local instance used by several private synchronous functions can
+keep one sealed body. The compiler checks the callers up to startup,
+including initialization order, then passes the same receiver to each
+direct call. A local `const` alias used only for those own fields can share
+the incoming register. A write in one function is visible to the next.
+Reset creates a fresh instance.
+
+This proof excludes exported functions, function values, mutable aliases,
+nested captures, identity-sensitive uses and startup suspension. Such
+cases keep ordinary object lifetime and dispatch. There is no global
+mutable record shared between application instances.
+
 ### Private scalar slots and accessors
 
 A file-local class with 1–31 scalar fields can use a closed layout even with
@@ -218,6 +242,55 @@ inheritance, decorators, escaping instances, reflective access or custom
 initialization. An exact `instanceof` can be folded only after proving the
 receiver and evaluating the left operand. Ordinary class dispatch preserves
 overrides, private brands and observable getter or setter behavior.
+
+### Copy constructors, overrides and loop-carried values
+
+A [constructor plan](../compiler/class-layouts.mjs) can build the base
+fields first and append a derived class's own fields. This requires an
+implicit forwarding constructor or an exact `super(...)` parameter prefix.
+The compiler checks every initializer, argument position and conversion.
+A default expression with effects or a decorated class retains construction
+through the full class environment. Instances that participate in
+`instanceof` keep the prototype needed for that check.
+
+An interface can refer to several implementations. For a closed set of up
+to eight alternatives the compiler can carry a local selector from the
+original conditional or pass one to a private helper. A call then branches
+to the appropriate native method, getter or setter. Shared inherited targets
+collapse to one direct call. A callback escape, dynamic key write or
+unresolved constructor can invalidate that proof.
+
+For a small, nonescaping class the compiler can replace the object with
+local slots, including across a loop.
+
+```ts
+class Point {
+	constructor(public x: number, public y: number) {}
+}
+
+function advance(count: number) {
+	let p = new Point(1, 2);
+	for (let i = 0; i < count; i++) p = new Point(p.y, p.x + 1);
+	return p.x + p.y;
+}
+```
+
+The [loop analysis](../compiler/carried-classes.mjs) keeps the initial
+values for zero iterations. All constructor arguments are evaluated in
+order before writing the new slots. If the first instance is shared, the
+compiler snapshots only fields proven immutable across its aliases.
+A surviving reference to an old instance or a possible write to a shared
+field that the loop reads keeps object storage. The `class-allocation`
+benchmark now includes this optimization. Use an escaping result to
+measure the cost of a materialized instance separately.
+
+A [local array of instances](../compiler/retained-classes.mjs) can use
+fixed field offsets when all its initial elements, pushes and indexed
+writes produce the same proven class layout. The compiler follows aliases
+of the array and its elements, including references to replaced elements.
+These objects retain their identity, allocation accounting and shared
+writes. An escaping array, an incompatible producer or an unproven field
+write cancels the optimization for that array.
 
 ## Measuring the result
 

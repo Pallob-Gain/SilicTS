@@ -14,7 +14,7 @@ fn with_compiled_machine(
     test: impl FnOnce(&mut Machine<'_>),
 ) {
     let mut functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
-    if let Some(kernel) = compiled.and_then(|compiled| compiled.scalar_kernels[0]) {
+    if let Some(kernel) = compiled.and_then(|compiled| compiled.scalar_kernels.get(0).copied()) {
         functions[0].arity = kernel.parameters.len();
     }
     with_function_machine(&functions, registers, budget, compiled, test)
@@ -54,6 +54,7 @@ fn with_function_machine(
         error: None,
         failure: aot::Position::at(0, 0),
         resume: 0,
+        turn_jobs: 0,
         base_depth: 0,
         compiled,
         completion: None,
@@ -955,7 +956,7 @@ fn scalar_callbacks_pack_only_declared_arguments() {
 
     fn exercise<const N: usize>() {
         let mut compiled = scalar_table(decline_scalar, 12);
-        let kernel = compiled.scalar_kernels[0].as_mut().unwrap();
+        let kernel = compiled.scalar_kernels.owned_mut()[0].as_mut().unwrap();
         kernel.parameters = &[11; N];
         kernel.invoke = check::<N>;
         with_compiled_machine(vec![None; N.max(1)], 0, Some(&compiled), |machine| {
@@ -980,6 +981,29 @@ fn scalar_callbacks_pack_only_declared_arguments() {
                     Value::Bool(true)
                 );
                 assert_eq!(machine.metrics.instructions, 2);
+            }
+            // A closure supplies its immutable prefix, the caller supplies
+            // only the trailing register window or an event slice.
+            let end = N.min(2);
+            let (captures, args) = values.split_at_mut(end);
+            for (slot, value) in machine.registers.iter_mut().zip(args.iter()) {
+                *slot = Some(value.clone());
+            }
+            let window = CallbackArgs::Window(0..N - end);
+            assert_eq!(
+                machine.try_scalar_inputs(0, captures, &window).unwrap().unwrap(),
+                Value::Bool(true)
+            );
+            let event = CallbackArgs::Event(args);
+            assert_eq!(
+                machine.try_scalar_inputs(0, captures, &event).unwrap().unwrap(),
+                Value::Bool(true)
+            );
+            if let Some(first) = captures.first_mut() {
+                *first = Value::Bool(false);
+                let count = machine.metrics.instructions;
+                assert!(machine.try_scalar_inputs(0, captures, &window).is_none());
+                assert_eq!(machine.metrics.instructions, count);
             }
         });
     }
@@ -1035,20 +1059,20 @@ fn scalar_registration_rejects_mismatched_version_identity_and_metadata() {
     assert!(compiled.validate(&package).is_ok());
     for field in 0..5 {
         let mut invalid = compiled.clone();
-        let kernel = invalid.scalar_kernels[0].as_mut().unwrap();
+        let kernel = invalid.scalar_kernels.owned_mut()[0].as_mut().unwrap();
         match field {
             0 => kernel.version += 1,
             1 => kernel.instructions = 129,
             2 => kernel.parameters = &[],
             3 => kernel.result = 13,
-            _ => invalid.scalar_kernels.clear(),
+            _ => invalid.scalar_kernels.owned_mut().clear(),
         }
         assert!(invalid.validate(&package).is_err());
     }
     // The compatible constructor has an all-empty scalar table.
     let ordinary = unsafe { CompiledProgram::new(package.aot_ir().fingerprint, vec![scalar_add]) };
     assert!(ordinary.validate(&package).is_ok());
-    assert!(ordinary.scalar_kernels[0].is_none());
+    assert!(ordinary.scalar_kernels.get(0).is_none());
 }
 
 #[test]
@@ -1215,7 +1239,7 @@ fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
             } else if let Value::Promise(promise) = result {
                 assert!(asynchronous);
                 let promise = promise.borrow();
-                let async_state::PromiseState::Fulfilled { value: Value::String(text), .. } = &promise.state else {
+                let async_state::PromiseState::String { value: text, .. } = &promise.state else {
                     panic!("expected fulfilled string");
                 };
                 assert_eq!(
@@ -1545,7 +1569,7 @@ fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
             .unwrap();
         assert!(machine.retained_storage.is_none());
         assert!(matches!(&promise.borrow().state,
-            async_state::PromiseState::Fulfilled { value: Value::String(text), .. } if text == "settled"));
+            async_state::PromiseState::String { value: text, .. } if text == "settled"));
     });
 }
 
@@ -1596,7 +1620,7 @@ fn language_constants_preserve_identity_and_never_pass_native_scalar_guards() {
 #[test]
 fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_depth_fault() {
     let mut compiled = scalar_table(echo_scalar, 7);
-    let kernel = compiled.scalar_kernels[0].as_mut().unwrap();
+    let kernel = compiled.scalar_kernels.owned_mut()[0].as_mut().unwrap();
     kernel.instructions = 7;
     kernel.return_pc = 2;
     kernel.depth = 3;

@@ -215,8 +215,14 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 		!validSelectors(operations) || !Array.isArray(languageFeatures)) return [];
 	const disabled = [];
 	const uses = (first, last) => operations.some(op => op >= first && op <= last);
-	// Keep selector 5 for implicit rest arguments and 2 for generator results.
-	// Neither requires array mutations, transformations, or key enumeration.
+	// Rest arguments enter selector 5 implicitly. Generator results use
+	// new_object/put_data directly, independent of the generic 0 and 2 arms.
+	if (!operations.includes(0)) disabled.push('fixed-no-object-new');
+	if (!operations.includes(1)) disabled.push('fixed-no-property-get');
+	if (!operations.includes(2)) disabled.push('fixed-no-property-set');
+	if (!uses(18, 19)) disabled.push('fixed-no-accessor-probes');
+	if (!uses(34, 36)) disabled.push('fixed-no-conversions');
+	if (!uses(37, 43)) disabled.push('fixed-no-bitwise');
 	if (!uses(6, 9)) disabled.push('fixed-no-array-ends');
 	if (!uses(10, 16)) disabled.push('fixed-no-array-transforms');
 	if (!uses(3, 4) && !operations.includes(17) && !operations.includes(48))
@@ -224,7 +230,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	if (!operations.includes(44)) disabled.push('fixed-no-pow');
 	if (!uses(64, 79)) disabled.push('fixed-no-string-methods');
 	if (!uses(96, 115)) disabled.push('fixed-no-math');
-	if (!uses(160, 179) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
+	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
 		disabled.push('fixed-no-collections');
 	return disabled;
 }

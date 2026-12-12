@@ -1,11 +1,13 @@
 // SilicTS receiver-aware iterator protocols and abrupt completion cleanup. No project license selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { VALUE } from './library.mjs';
 
 export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ERROR:222 });
 export class IteratorLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.protocols=false;
+		this.inlineSources = new WeakMap();
 		const visit=node=>{
 			// Declarations have no evaluation effects until reached. Reuse capture analysis,
 			// including aliases/defaults/callbacks; keep expressions and methods conservative.
@@ -13,6 +15,7 @@ export class IteratorLanguage {
 			if(compiler.unusedClassMembers?.has(node)||compiler.unusedClasses?.has(node))return;
 			if(node.asteriskToken&&(ts.isFunctionDeclaration(node)||ts.isFunctionExpression(node)||ts.isMethodDeclaration(node)))this.protocols=true;
 			if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&compiler.libraryLanguage.global(node.expression,'Symbol'))this.protocols=true;
+			if (ts.isForOfStatement(node) && node.awaitModifier) this.planAsyncSteps(node);
 			ts.forEachChild(node,visit);
 		};
 		for(const source of compiler.graph.files)visit(source);
@@ -30,6 +33,180 @@ export class IteratorLanguage {
 	builtinType(type){
 		const collection=this.compiler.collectionLanguage,kind=collection.kind(type),buffer=this.compiler.bufferLanguage.kind(type);
 		return ['map','set','iterator'].includes(kind)||this.lib.array(type)||this.lib.string(type)||(buffer>0&&buffer<9)||[10,12].includes(buffer);
+	}
+	// Prove both objects private. The source can only be used by this
+	// loop and the factory must return a fresh object with only next().
+	// In particular, a type annotation alone never excludes protocol
+	// replacement, the sync fallback, getters or an observable return().
+	privateAsyncIterator(node) {
+		if (this.compiler.packageVersion !== 38) return;
+		let source = node.expression, block = node.parent;
+		if (ts.isIdentifier(source)) {
+			const symbol = this.compiler.resolveSymbol(source), decl = symbol?.valueDeclaration;
+			if (symbol?.declarations?.length !== 1 || !decl || !ts.isVariableDeclaration(decl) ||
+				!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent) ||
+				!(decl.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(decl.parent.parent) ||
+				!ts.isBlock(decl.parent.parent.parent)) return;
+			// Include shorthand properties, captured reads and nested writes.
+			// False positives for shadowed names simply keep full dispatch.
+			const otherUse = child => ts.isIdentifier(child) && child.text === source.text &&
+				child !== decl.name && child !== source || ts.forEachChild(child, otherUse);
+			block = decl.parent.parent.parent;
+			if (otherUse(block)) return;
+			source = decl.initializer;
+		}
+		if (!ts.isObjectLiteralExpression(source) || source.properties.length !== 1) return;
+		const factory = source.properties[0];
+		if (!ts.isMethodDeclaration(factory) || factory.modifiers?.length || factory.asteriskToken ||
+			factory.parameters.length || factory.body?.statements.length !== 1 || !ts.isComputedPropertyName(factory.name)) return;
+		const key = factory.name.expression;
+		if (!ts.isPropertyAccessExpression(key) || key.questionDotToken || key.name.text !== 'asyncIterator' ||
+			!ts.isIdentifier(key.expression) || !this.lib.global(key.expression, 'Symbol')) return;
+		const ret = factory.body.statements[0];
+		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isObjectLiteralExpression(ret.expression) ||
+			ret.expression.properties.length !== 1) return;
+		const next = ret.expression.properties[0];
+		if (!ts.isMethodDeclaration(next) || !next.body || next.asteriskToken || next.parameters.length ||
+			!ts.isIdentifier(next.name) || next.name.text !== 'next' ||
+			!next.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		const exposesReceiver = child => child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword ||
+			(ts.isIdentifier(child) && child.text === 'arguments') || ts.forEachChild(child, exposesReceiver);
+		if (exposesReceiver(next.body)) return;
+		// A sequence of guarded literal returns followed by a final literal
+		// return always fulfills with an object and a real boolean done flag.
+		// Other bodies keep result checks, including getters and thenables.
+		const steps = [];
+		const plainResult = next.body.statements.length > 0 && next.body.statements.every((statement, i, all) => {
+			let guard;
+			if (i !== all.length - 1) {
+				if (!ts.isIfStatement(statement) || statement.elseStatement) return false;
+				guard = statement.expression;
+				statement = statement.thenStatement;
+				if (ts.isBlock(statement) && statement.statements.length === 1) statement = statement.statements[0];
+			}
+			if (!ts.isReturnStatement(statement) || !statement.expression || !ts.isObjectLiteralExpression(statement.expression)) return false;
+			const fields = statement.expression.properties;
+			if (fields.length !== 2 || !fields.every(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name))) return false;
+			const done = fields.find(p => p.name.text === 'done')?.initializer;
+			const value = fields.find(p => p.name.text === 'value')?.initializer;
+			if (!done || !value || ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(done.kind)) return false;
+			steps.push({ guard, done: done.kind === ts.SyntaxKind.TrueKeyword, value });
+			return true;
+		});
+		return { plainResult, source, block, steps };
+	}
+	// Inline only a private factory whose next() cannot suspend or reject.
+	// Each expression below uses ordinary numbers in already initialized
+	// lexical bindings. Leave calls, properties, assertions and primitive
+	// conversions on the asynchronous method path, including their errors.
+	planAsyncSteps(node) {
+		const proof = this.privateAsyncIterator(node);
+		if (!proof?.plainResult || proof.steps.length > 4) return;
+		const { source, block, steps } = proof;
+		if (!ts.isBlock(block) || !ts.isFunctionLike(block.parent) || block.parent.body !== block ||
+			!block.parent.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		if (source !== node.expression && source.end > node.pos) return;
+		for (let parent = node.parent; parent !== block; parent = parent.parent) {
+			if (!parent || ts.isFunctionLike(parent) || ts.isClassLike(parent)) return;
+		}
+		const captures = new Set();
+		const local = (id, write = false) => {
+			if (!ts.isIdentifier(id)) return false;
+			const symbol = this.compiler.resolveSymbol(id), decl = symbol?.valueDeclaration;
+			if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+				!ts.isVariableStatement(decl.parent.parent) || decl.parent.parent.parent !== block ||
+				decl.end > source.pos || !(decl.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
+				!decl.initializer || !ts.isNumericLiteral(decl.initializer) ||
+				(decl.type && decl.type.kind !== ts.SyntaxKind.NumberKeyword) ||
+				!(this.compiler.checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.NumberLike)) return false;
+			captures.add(symbol);
+			return true;
+		};
+		const k = ts.SyntaxKind;
+		let budget = 12;
+		const number = expr => {
+			if (--budget < 0) return false;
+			if (ts.isParenthesizedExpression(expr)) return number(expr.expression);
+			if (ts.isNumericLiteral(expr)) return true;
+			if (ts.isIdentifier(expr)) return local(expr);
+			if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
+				return [k.PlusPlusToken, k.MinusMinusToken].includes(expr.operator) && local(expr.operand, true);
+			return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken].includes(expr.operatorToken.kind) &&
+				number(expr.left) && number(expr.right);
+		};
+		for (const step of steps) {
+			const { guard, done, value } = step;
+			if (guard && (!ts.isBinaryExpression(guard) || ![k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken,
+				k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken].includes(guard.operatorToken.kind) ||
+				!number(guard.left) || !number(guard.right))) return;
+			if (done && ts.isIdentifier(value) && this.lib.global(value, 'undefined')) step.value = undefined;
+			else if (!number(value)) return;
+		}
+		this.inlineSources.set(source, steps);
+		// Eliding both factory closures makes their private captures ordinary
+		// registers. Preserve cells shared with any other callable, including
+		// object shorthand and functions scheduled between two steps.
+		for (const symbol of captures) {
+			const elsewhere = (child, nested = false) => {
+				if (child === source) return false;
+				if (nested && ts.isIdentifier(child) && child.text === symbol.name) return true;
+				const inside = nested || ts.isFunctionLike(child) || ts.isClassLike(child);
+				return ts.forEachChild(child, item => elsewhere(item, inside));
+			};
+			if (!elsewhere(block)) this.compiler.asyncLanguage.captured.delete(symbol);
+		}
+	}
+	inlineAsyncLoop(fn, node, steps) {
+		const done = fn.register(node), value = fn.register(node), ready = [];
+		const start = fn.instructions.length;
+		for (const step of steps) {
+			const skip = step.guard && fn.emit(OP.JUMP_FALSE, fn.condition(step.guard));
+			fn.emit(OP.CONST, done, this.compiler.constant(step.done, node));
+			// Snapshot the yielded number before the microtask checkpoint.
+			// Even a final value is evaluated for effects. Its consumer never
+			// observes the slot, so keep the same numeric type on both paths.
+			if (step.value) fn.emit(OP.MOVE, value, fn.expression(step.value));
+			else fn.emit(OP.CONST, value, this.compiler.constant(0, node));
+			if (step.guard) {
+				ready.push(fn.emit(OP.JUMP));
+				fn.patch(skip);
+			}
+		}
+		for (const jump of ready) fn.patch(jump);
+		// A boolean always resumes unchanged. Keep its native type across
+		// the checkpoint instead of branching on an opaque await result.
+		fn.emit(OP.AWAIT, fn.register(node), done, 0, node);
+		const enter = fn.emit(OP.JUMP_FALSE, done), exits = [fn.emit(OP.JUMP)];
+		fn.patch(enter);
+		return { record: { noClose: true }, start, value, exits };
+	}
+	privateAsyncLoop(fn, node, source, proof) {
+		this.use(fn, node);
+		const steps = this.inlineSources.get(proof.source);
+		if (steps) return this.inlineAsyncLoop(fn, node, steps);
+		const own = (object, key) => this.lib.op(fn, VALUE.GET, [object, key], node, false);
+		const method = own(source, this.symbol(fn, 2, node));
+		const iterator = this.invoke(fn, method, source, [], node);
+		const next = own(iterator, fn.loadConstant('next', node));
+		const doneKey = proof.plainResult ? undefined : fn.loadConstant('done', node);
+		const valueKey = fn.loadConstant('value', node);
+		const start = fn.instructions.length;
+		const pending = this.invoke(fn, next, iterator, [], node), result = fn.register(node);
+		// Keep one real await per step, including completion and rejection.
+		// A true async iterator never awaits its result.value a second time.
+		fn.emit(OP.AWAIT, result, pending);
+		if (!proof.plainResult) this.require(fn, result, ITERATION.IS_OBJECT, 'Iterator next must return an object', node);
+		let done;
+		if (proof.plainResult) {
+			done = fn.register(node);
+			fn.emit(OP.FIELD_GET, done, result, (12 << 16) | this.compiler.constant('done', node), node);
+		} else {
+			done = this.lib.truthy(fn, this.lib.get(fn, result, doneKey, node), node);
+		}
+		const enter = fn.emit(OP.JUMP_FALSE, done), exits = [fn.emit(OP.JUMP)];
+		fn.patch(enter);
+		const value = proof.plainResult ? own(result, valueKey) : this.lib.get(fn, result, valueKey, node);
+		return { record: { noClose: true }, start, exits, value };
 	}
 	prepare(fn,source,node,awaiting=false,type) {
 		const collection=this.compiler.collectionLanguage;
@@ -93,6 +270,8 @@ export class IteratorLanguage {
 	}
 	value(fn,step,node){return step.value??this.lib.get(fn,step.result,fn.loadConstant('value',node),node);}
 	iterate(fn,record,node,body){
+		if(record.builtin&&!record.awaiting&&this.compiler.packageVersion===38)
+			return this.compiler.collectionLanguage.iterate(fn,record.iterator,node,body);
 		const start=fn.instructions.length,step=this.next(fn,record,node),enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);fn.patch(enter);
 		if(record.builtin)body(this.value(fn,step,node));
 		else {this.compiler.requireExceptions(node);fn.finallyRegion(node,()=>body(this.value(fn,step,node)),frame=>this.close(fn,record,frame,node));}

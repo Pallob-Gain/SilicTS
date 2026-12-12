@@ -64,6 +64,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         error: None,
         failure: aot::Position::at(2, 7),
         resume: 0,
+        turn_jobs: 0,
         base_depth: 0,
         compiled: Some(&compiled),
         completion: None,
@@ -257,7 +258,7 @@ fn native_slot_invalidates_after_delete_descriptor_or_prototype_change() {
 #[test]
 fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
     with_machine(|m| {
-        let layout = Rc::new(crate::record_layout::Layout::new(vec![("value".into(), 7)]).unwrap());
+        let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("value".into(), 7)]).unwrap());
         let object = m.native.values.new_record(layout, 0).unwrap();
         let initial = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
         m.native

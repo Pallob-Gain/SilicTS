@@ -39,7 +39,7 @@ impl super::Package {
             // back to an ordinary object, its prototype and fields can only
             // refer to older nodes. FIELD_SET checks the scalar kind and
             // cannot introduce a reference edge after construction.
-            || !self.constants.iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_)))
+            || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_)))
             || !self.states.iter().all(|s| leaf(&s.initial))
             || !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
             || self.on_data.iter().flatten().any(Option::is_some)
@@ -71,7 +71,7 @@ impl super::Package {
                     // promises. Views retain only their backing and dense
                     // lists accept only numbers. No store can close a cycle.
                     // Keep an explicit upper bound on the buffer ABI as well.
-                    54 => op.b <= 37,
+                    54 => matches!(op.b, 0..=55 | 57),
                     55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
                     72..=74 | 81..=84 => true,
                     _ => false,
@@ -272,11 +272,21 @@ impl Node {
                 match &v.state {
                     PromiseState::Fulfilled { value: result, .. }
                     | PromiseState::Rejected { value: result, .. } => value(result)?,
+                    PromiseState::Object { value: object, .. } => {
+                        drop(value);
+                        visitor(Self::Object(object.clone()))?;
+                    }
+                    PromiseState::Array { value: array, .. } => {
+                        drop(value);
+                        visitor(Self::Array(array.clone()))?;
+                    }
                     PromiseState::Adopt { next, .. } => {
                         drop(value);
                         visitor(Self::Promise(next.clone()))?;
                     }
-                    PromiseState::Pending { .. } | PromiseState::Number { .. }
+                    PromiseState::Empty { .. } | PromiseState::String { .. }
+                    | PromiseState::Buffer { .. }
+                    | PromiseState::Pending { .. } | PromiseState::Number { .. }
                     | PromiseState::Bool { .. } | PromiseState::Primitive { .. } => {}
                 }
                 // The scheduler owns adoption processing and unhandled rejection

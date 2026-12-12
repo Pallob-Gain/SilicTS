@@ -1,0 +1,232 @@
+// SilicTS private async iterator lowering. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import ts from 'typescript';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { instructionOffset } from './package-sections.mjs';
+import { compareTyped } from './typed-executors.mjs';
+
+const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
+	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+
+async function check(t, source) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', packageVersion: 38 });
+	const { id } = sourceMap.functions.find(fn => fn.name === 'consume');
+	const base = instructionOffset(binary, id);
+	const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
+
+	const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+	const oracle = spawnSync(process.execPath, ['--input-type=module', '-e', js.outputText],
+		{ encoding: 'utf8', windowsHide: true, timeout: 5000 });
+	assert.ifError(oracle.error);
+	assert.equal(oracle.status, 0, oracle.stderr);
+	const expected = oracle.stdout.trimEnd().split(/\r?\n/);
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'inline-async-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'app.uvm');
+	await writeFile(file, binary);
+	const result = spawnSync(runtime, [file], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+	assert.ifError(result.error);
+	assert.equal(result.status, 0, result.stderr);
+	const frames = decodeOutput(result.stdout);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
+	return ops;
+}
+
+test('completion values with a checked unwrap keep the original panic site', () => {
+	const { binary, sourceMap } = compileSourceArtifact(`
+async function consume() {
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				return { done: true, value: undefined! };
+			} };
+		}
+	};
+	for await (const value of stream) console.log(value);
+}
+await consume();
+`, { fileName: 'checked.ts', packageVersion: 38 });
+	assert.ok(sourceMap.functions.some(({ id }) => {
+		const start = instructionOffset(binary, id);
+		for (let i = 0; i < binary.readUInt32LE(start - 4); i++)
+			if (binary[start + i * 8] === OP.UNWRAP) return true;
+		return false;
+	}));
+});
+
+test('typed native await preserves ready job order, nested entry and rejection cleanup',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function child() {
+	await 0;
+	console.log('child');
+}
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				if (index === 16) return { done: true, value: undefined };
+				return { done: false, value: index++ };
+			} };
+		}
+	};
+	let sum = 0;
+	for await (const n of stream) {
+		sum += n;
+		if (n === 2) {
+			child();
+			Promise.resolve(7).then(value => console.log('reaction', value));
+			console.log('parent');
+		}
+		if (n === 3) console.log('next', n);
+	}
+	console.log('sum', sum);
+	try {
+		const n = await Promise.resolve(12);
+		console.log('fulfilled', n);
+		await Promise.reject(new Error('expected'));
+	} catch (e) {
+		console.log(e.message);
+	} finally {
+		console.log('cleanup');
+	}
+}
+const pending = consume();
+console.log('start');
+await pending;
+`, ['start', 'parent', 'child', 'reaction 7', 'next 3', 'sum 120', 'fulfilled 12', 'expected', 'cleanup'],
+	ir => assert.match(ir, /call i32 @uvm_aot_await\(/)));
+
+test('numeric async iterator has a scalar loop with one await and no captured counter', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				if (index === 16) return { done: true, value: undefined };
+				return { done: false, value: index++ };
+			} };
+		}
+	};
+	let total = 0;
+	for await (const value of stream) total += value;
+	console.log(total, index);
+}
+const task = consume();
+console.log('start');
+await task;
+console.log('end');
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	assert.ok(ops.includes(OP.POLL));
+	for (const op of [OP.CELL, OP.CELL_GET, OP.CELL_SET, OP.CLOSURE, OP.PROMISE_NEW, OP.PROMISE_RESOLVE,
+		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
+});
+
+test('async iterator snapshots each value before reactions and shares live captures, including the final step', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, number>> {
+				if (index >= 6) return { value: ++index, done: true };
+				if (index === 0) return { value: index++, done: false };
+				return { done: false, value: index++ * 2 };
+			} };
+		}
+	};
+	Promise.resolve(3).then(value => { console.log('job', index); index = value; });
+	try {
+		for await (const n of stream) {
+			console.log('step', n, index);
+			if (n === 0) continue;
+			if (index === 6) Promise.resolve(1).then(value => { console.log('last', index); index += value; });
+		}
+	} finally {
+		console.log('done', index);
+	}
+}
+await consume();
+`);
+	assert.ok(ops.includes(OP.CELL));
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	assert.ok(!ops.includes(OP.INVOKE_METHOD));
+});
+
+test('a shadowed loop-local name does not redirect the private next binding', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let i = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				if (i > 3) { return { done: true, value: undefined }; }
+				return { done: false, value: ++i };
+			} };
+		}
+	};
+	{
+		let i = 40;
+		for await (const n of stream) {
+			console.log(n, ++i);
+			if (n === 2) break;
+		}
+	}
+	console.log('index', i);
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	assert.ok(!ops.includes(OP.INVOKE_METHOD));
+});
+
+test('a later declaration keeps the original closure and its initialization order', async t => {
+	const ops = await check(t, `
+async function consume() {
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				if (index === 2) return { done: true, value: undefined };
+				return { done: false, value: index++ };
+			} };
+		}
+	};
+	let index = 0;
+	for await (const value of stream) console.log(value, index);
+}
+await consume();
+`);
+	assert.ok(ops.includes(OP.INVOKE_METHOD));
+	assert.ok(ops.includes(OP.CELL));
+});
+
+test('a call inside next that can throw still rejects asynchronously', async t => {
+	const ops = await check(t, `
+function fail(): number { throw new Error('rejected'); }
+async function consume() {
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				return { done: false, value: fail() };
+			} };
+		}
+	};
+	try { for await (const n of stream) console.log(n); }
+	catch (e) { if (e instanceof Error) console.log(e.message); else throw e; }
+}
+const task = consume();
+console.log('before rejection');
+await task;
+`);
+	assert.ok(ops.includes(OP.INVOKE_METHOD));
+});

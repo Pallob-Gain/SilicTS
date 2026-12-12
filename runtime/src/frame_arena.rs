@@ -10,6 +10,14 @@ pub(super) struct Registers {
     base: usize,
 }
 
+// At most 32 frames of 256 registers. Two indices fit the same space
+// as the old base pointer on Xtensa. Neither borrows a Vec address.
+#[derive(Clone, Copy)]
+pub(super) struct Caller {
+    start: u16,
+    end: u16,
+}
+
 impl From<Vec<Option<Value>>> for Registers {
     fn from(slots: Vec<Option<Value>>) -> Self {
         Self { slots, base: 0 }
@@ -35,11 +43,16 @@ impl Registers {
     /// The verifier and push_frame have already bounded depth, argument
     /// window, number of registers and logical storage. Grow only at a new
     /// high water mark, without geometric over-allocation on the device.
-    pub(super) fn enter(&mut self, args: std::ops::Range<usize>, size: usize) -> Result<usize> {
-        let caller = self.base;
-        let next = self.slots.len();
-        self.slots.try_reserve_exact(size).map_err(|_| "call frame allocation failed")?;
-        self.slots.extend_from_within(caller + args.start..caller + args.end);
+    pub(super) fn enter(&mut self, args: std::ops::Range<usize>, size: usize, borrow: bool) -> Result<Caller> {
+        let end = self.slots.len();
+        debug_assert!(end <= crate::MAX_CALL_DEPTH * 256);
+        let caller = Caller { start: self.base as u16, end: end as u16 };
+        let overlap = if borrow && args.end == self.len() { args.len() } else { 0 };
+        let next = end - overlap;
+        self.slots.try_reserve_exact(size - overlap).map_err(|_| "call frame allocation failed")?;
+        if overlap == 0 {
+            self.slots.extend_from_within(self.base + args.start..self.base + args.end);
+        }
         self.slots.resize_with(next + size, || None);
         self.base = next;
         Ok(caller)
@@ -47,9 +60,9 @@ impl Registers {
 
     /// Drop every local before writing the result into the restored caller.
     /// The backing allocation remains available to all subsequent calls.
-    pub(super) fn leave(&mut self, caller: usize) {
-        self.slots.truncate(self.base);
-        self.base = caller;
+    pub(super) fn leave(&mut self, caller: Caller) {
+        self.slots.truncate(caller.end as usize);
+        self.base = caller.start as usize;
     }
 
     pub(super) fn suspend(&mut self) -> Vec<Option<Value>> {
@@ -69,8 +82,8 @@ mod tests {
         let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut regs = Registers::from(vec![Some(Value::Cell(root.clone()))]);
-            regs.enter(0..1, 5).unwrap();
-            regs.enter(0..1, 8).unwrap();
+            regs.enter(0..1, 5, false).unwrap();
+            regs.enter(0..1, 8, false).unwrap();
             panic!("interrupt nested calls");
         }));
         assert!(result.is_err());
@@ -78,12 +91,28 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_suffix_keeps_one_root_across_nested_growth_and_exit() {
+        let cell = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let mut regs = Registers::from(vec![None, Some(Value::Cell(cell.clone()))]);
+        let outer = regs.enter(1..2, 4, true).unwrap();
+        assert_eq!(regs.slots.len(), 5);
+        assert_eq!(std::rc::Rc::strong_count(&cell), 2);
+        let inner = regs.enter(0..1, 256, false).unwrap();
+        assert_eq!(std::rc::Rc::strong_count(&cell), 3);
+        regs.leave(inner);
+        regs.leave(outer);
+        assert_eq!(regs.len(), 2);
+        assert!(matches!(&regs[1], Some(Value::Cell(v)) if std::rc::Rc::ptr_eq(v, &cell)));
+        assert_eq!(std::rc::Rc::strong_count(&cell), 2);
+    }
+
+    #[test]
     fn nested_frames_reuse_storage_drop_roots_and_suspend_only_the_parent() {
         let mut regs = Registers::from(vec![Some(Value::Number(5.)), None]);
-        let outer = regs.enter(0..1, 30).unwrap();
+        let outer = regs.enter(0..1, 30, false).unwrap();
         let text = crate::Str::from("child");
         regs[1] = Some(Value::String(text.clone()));
-        let inner = regs.enter(1..2, 7).unwrap();
+        let inner = regs.enter(1..2, 7, false).unwrap();
         let pointer = regs.slots.as_ptr();
         assert!(matches!(&regs[0], Some(Value::String(s)) if s.as_ptr() == text.as_ptr()));
         regs[1] = Some(Value::Bool(true));
@@ -92,7 +121,7 @@ mod tests {
         assert!(matches!(regs[1], Some(Value::String(_))));
         regs.leave(outer);
         assert_eq!(&*regs, &[Some(Value::Number(5.)), None]);
-        let caller = regs.enter(0..0, 35).unwrap();
+        let caller = regs.enter(0..0, 35, false).unwrap();
         assert_eq!(regs.slots.as_ptr(), pointer);
         assert!(regs.iter().all(Option::is_none));
         regs.leave(caller);

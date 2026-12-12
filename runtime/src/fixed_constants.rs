@@ -1,0 +1,126 @@
+// SilicTS linked, immutable fixed-AOT constants. Project license not selected.
+use super::{aot::{FixedLayout, FixedString}, primitives::Primitive, text::Str, Value};
+
+/// Compile-time materialization of a pool containing only immutable scalars,
+/// well-known symbols, linked strings and fixed record layouts. Its fields are deliberately private.
+pub struct FixedConstants<const N: usize> {
+    values: [Value; N],
+    bytes: usize,
+    string_bytes: usize,
+}
+
+// SAFETY: the only constructor below creates scalars or Str::fixed over
+// shared immutable FixedString records, or LayoutRef::Fixed over immutable
+// FixedLayout tables. It never constructs an Rc, RefCell
+// or any other owner-local value. No API can mutate or replace a slot. The
+// normal Value type, including strings allocated by the owner, stays !Sync.
+unsafe impl<const N: usize> Sync for FixedConstants<N> {}
+
+pub(super) struct LinkedConstants {
+    pub values: &'static [Value],
+    pub bytes: usize,
+    pub string_bytes: usize,
+}
+
+impl<const N: usize> FixedConstants<N> {
+    /// Evaluated by rustc on a host-verified image. A mismatched descriptor
+    /// fails when compiling the registration. This consumes no startup stack.
+    pub const fn from_image(bytes: &'static [u8], strings: &'static [FixedString]) -> Self {
+        Self::from_tables(bytes, strings, &[])
+    }
+
+    pub const fn from_tables(
+        bytes: &'static [u8],
+        strings: &'static [FixedString],
+        layouts: &'static [FixedLayout],
+    ) -> Self {
+        const fn read(bytes: &[u8], at: &mut usize, width: usize) -> u64 {
+            let mut bits = 0;
+            let mut shift = 0;
+            while shift < width * 8 {
+                bits |= (bytes[*at] as u64) << shift;
+                *at += 1;
+                shift += 8;
+            }
+            bits
+        }
+        let mut at = 16;
+        assert!(N > 0 && read(bytes, &mut at, 2) as usize == N);
+        let mut values = [const { Value::Null }; N];
+        let mut string_bytes = 0;
+        let mut next_string = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        let mut next_layout = 0;
+        #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+        let next_layout = 0;
+        let mut i = 0;
+        while i < N {
+            let value = match read(bytes, &mut at, 1) {
+                0 => Value::Null,
+                1 => Value::Number(f64::from_bits(read(bytes, &mut at, 8))),
+                2 => Value::Bool(read(bytes, &mut at, 1) != 0),
+                3 => {
+                    let text = &strings[next_string];
+                    let len = read(bytes, &mut at, 4) as usize;
+                    assert!(len == text.utf8_len() && len <= bytes.len() - at);
+                    string_bytes += len;
+                    at += len;
+                    next_string += 1;
+                    Value::String(Str::fixed(text))
+                }
+                4 => Value::Undefined,
+                5 => Value::Primitive(Primitive {
+                    kind: read(bytes, &mut at, 1) as u8,
+                    bits: read(bytes, &mut at, 8),
+                }),
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                8 => {
+                    // The builder stripped field bytes after validation. Only
+                    // the tag remains at the original constant index.
+                    let layout = &layouts[next_layout].layout;
+                    next_layout += 1;
+                    Value::RecordLayout(super::record_layout::LayoutRef::Fixed(layout))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                9 => Value::Symbol(read(bytes, &mut at, 1) as u8),
+                _ => panic!("owner-local constant in linked scalar pool"),
+            };
+            // const evaluation cannot call Drop. Every replaced value is Null.
+            std::mem::forget(std::mem::replace(&mut values[i], value));
+            i += 1;
+        }
+        assert!(next_string == strings.len() && next_layout == layouts.len());
+        Self { values, bytes: at - 16, string_bytes }
+    }
+
+    pub(super) fn linked(&'static self) -> LinkedConstants {
+        LinkedConstants { values: &self.values, bytes: self.bytes, string_bytes: self.string_bytes }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_preserves_primitive_bits_embedded_nuls_and_utf16_metrics() {
+        static IMAGE: &[u8] = &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            7, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 2, 1,
+            3, 5, 0, 0, 0, 0, 240, 159, 152, 128,
+            4, 5, 7, 255, 255, 255, 255, 255, 255, 255, 255, 9, 1, 42,
+        ];
+        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, 35, 5)];
+        static POOL: FixedConstants<7> = FixedConstants::from_image(IMAGE, STRINGS);
+        let linked = POOL.linked();
+        assert_eq!(linked.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.string_bytes, 5);
+        assert!(matches!(linked.values[0], Value::Null));
+        assert!(matches!(linked.values[1], Value::Number(n) if n.to_bits() == (-0f64).to_bits()));
+        assert!(matches!(linked.values[2], Value::Bool(true)));
+        assert!(matches!(&linked.values[3], Value::String(s) if s.utf16_len() == 3));
+        assert!(matches!(linked.values[4], Value::Undefined));
+        assert!(matches!(linked.values[5], Value::Primitive(Primitive { kind: 7, bits: u64::MAX })));
+        assert!(matches!(linked.values[6], Value::Symbol(1)));
+    }
+}

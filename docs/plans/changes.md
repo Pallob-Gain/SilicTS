@@ -1292,3 +1292,155 @@ Focused reruns in `out/home-s1/repair-*.log` cover all 98 failures. Of those, 91
 The final public-template check found zero source diagnostics. The offline matrix compiled and verified all 42 example packages, emitting 1,422 fixed Xtensa LLVM function bodies. Only selected examples were linked and exercised on hardware. Keep the raw local logs, private configuration and test artifacts outside the commit.
 
 General mixed heap fields, mutable module statics, virtual dispatch tables, general reference SSA, callback trampolines, wider suspended payloads and per-type cycle candidates remain open. The verification report makes remaining helper calls visible. These results establish selected native paths and their measured costs. Whole-program native parity remains unproven.
+
+### 2026-12-12 — Compiler proofs, retained objects, JSON and iterators
+
+This working tree builds on `b113b641c`. Rebuild packages and firmware
+together. The complete figures are in [ES3C28P measurements](es3c28p-typed-checks.md#compiler-driven-native-paths-on-december-12-2026).
+The [extended entry](../../examples/benchmark/extended.ts) keeps distinct
+objects alive, changes Map keys, checks iterator sums, and builds dynamic
+JSON inputs outside the timed region.
+
+**Selection at build time**
+
+- S2a recognizes closed class families, constructors whose fields can be
+  carried directly through a loop, instances held by a private array and
+  startup-only mutable fields. A verified scalar allocation charges the
+  owner once and writes the layout using LLVM stores. Escaping identity
+  and retained aliases are tested separately from local substitution.
+- S2b validates bounded literal JSON at compile time. Dynamic input uses
+  precomputed schema actions and ordered stores when possible. Mixed
+  records can hold packed scalars and a bounded number of managed fields.
+  Plain strings collect metrics while searching for the closing quote.
+- S2c handles exact-width loads and stores on eligible packed arrays and
+  ordinary views. Stable Map lookups are evaluated on their first actual
+  execution. Map and Set preserve insertion order during mutation. A
+  private projection of a built-in iterator skips the result wrapper.
+- S2d adds feature exclusions for unused object operations, probes,
+  conversions and bitwise operations. Fixed firmware verifies the linked
+  call tables and the selection of property helpers.
+- S3a supports forward branches with exact path costs in private scalar
+  calls. A host proof allows the caller's final read-only argument slots
+  to overlap the callee's prefix. Handler writes, transfers, returns,
+  early releases and suspension can disqualify a call. Argument placement
+  increased the proof coverage from 2 to 15 of 3,294 remaining managed
+  preparation sites across the example matrix. These static counts
+  exclude inlined and already-native calls and do not indicate frequency.
+- S3b allows scalar closure adapters where all producers agree about
+  immutable captures. The general closure and callback paths remain for
+  values with unknown lifetime or mutable shared identity.
+- S4 retains real await ordering and error handling for private async
+  iterators. A closed count generator can lower to an ordinary loop.
+  General delegates retain protocol behavior, including cleanup and
+  observable iterator results.
+- S5 links immutable fixed tables and eligible constant pools, reuses
+  bounded storage, and releases selected allocation owners from the
+  verifier's liveness results. The broad temporary-release experiment
+  was rejected after the board showed a regression.
+
+**Verification boundaries**
+
+- A final offline pass produced 42 verified packages, 1,418 fixed functions
+  and 42 Xtensa object files at `-O2`. Public templates supplied example
+  configuration. This checks code generation before linking. Only the
+  benchmark images were flashed in this pass.
+- Both ES3C28P benchmarks completed 25 measured rounds after warmup.
+  Comparing the two extended runs isolates later work. It cannot measure
+  the full change from the prior commit because the entry was new.
+- The fast host-test link uses prebuilt non-LTO Rust libraries only under
+  Node's test runner with `CARGO_PROFILE_RELEASE_LTO=off`. It records
+  `testHostLto: false` in that test manifest. Normal native CLI and
+  ESP32-S3 release settings remain unchanged.
+- Remaining general cases, including reference SSA, persistent mutable
+  statics and full callback specialization, are tracked in the
+  [roadmap](roadmap.md#65-s2a-typed-heap-structs-classes-interfaces-methods).
+  Peak application RAM and live service measurements require separate
+  instrumented runs.
+
+#### Integrated test results for this checkpoint
+
+The single `npm test` run passed the strict type check. Rust reported
+1,024 passed and three ignored. Node reported 1,723 passed, one failed
+and one skipped out of 1,725. The pinned ES8311 archive was absent from
+the local cache. The failure was the old test's hard-coded buffer-operation
+filter. It omitted the new checked write selector 57 and expected 37.
+The corrected test asserts the exact selectors for Buffer, Uint16Array
+and PackedArray. Both tests in `tests/typed-panic-aot.test.mjs` passed
+on a focused rerun, including original panic messages, source PCs, reset
+and handler bypass across interpreter and both native execution modes.
+
+The final numeric-array branch layout was adjusted during this pass.
+The separate final matrix and device checks used that change.
+The full suite was not repeated after the test correction.
+
+### 2026-12-12 — Ready async continuations, numeric keys and independent range proofs
+
+[ES3C28P measurements](es3c28p-typed-checks.md#native-iterators-and-collections-on-december-12-2026)
+cover both benchmark entries, timed with the speed profile. The final
+extended round measured 185.838 ms, down from 225.824 ms. The 16-value
+async loop includes 17 awaits. It measured 86.500 µs per value, down
+from 626.063 µs. Both final images stayed inside the 3% timing gate.
+The board was left running the adaptive benchmark.
+
+- **S2a** passes a module-local instance directly through closed synchronous
+  calls. Its immediate field-only alias can reuse the incoming register.
+  Repeated sealed replacements avoid a retained-heap rescan after a checked
+  reservation. Escaping aliases still observe each distinct object.
+- **S2b** scans four ASCII bytes at a time where possible. A special byte
+  preserves the cursor for the normal escape, control or UTF-8 logic.
+  Typed objects borrow matching keys and delay duplicate bookkeeping.
+- **S2c** widens a still-changing numeric range and its consumers without
+  discarding independent integer proofs. The final points loop uses integer
+  counter arithmetic and retains binary64 for a reused accumulator.
+  Native lookups can consume changing numeric keys. Built-in cursor
+  projections reuse the quota bound when they cannot increase the charge.
+  Tiny tables grow through 1, 2, 4 and 8 entries with an exact-fit fallback.
+- **S2d** omits the feature-gated scalar allocation reference for field-only
+  programs. The field ABI stays available when the program needs it.
+- **S3a–S3b** allow nested scalar branch functions with exact executed-path
+  charges and bounded call depth. Immutable captures can become leading
+  scalar arguments. An LLVM source audit of the 42 example entries still
+  found 3,287 managed preparation sites, including 15 borrowed windows.
+  These are static sites before optimization. They do not count executed
+  calls, and general reference SSA remains open.
+- **S4** proves a private numeric async iterator, snapshots each result before
+  its await and preserves the final step. A resumed task can keep its native
+  frame if its continuation is next. A decline leaves the job unconsumed.
+  The compiler can defer the remaining loop spills to the suspension branch.
+  Queued work, cancellation, worker failures, job limits, GC, quota and
+  profiling continue to apply.
+- **S5** links fixed record layout references directly into eligible constant
+  pools. Ordinary packages still validate each layout. Two exact-size scalar
+  blocks can coexist within the existing 256-byte per-owner cache limit.
+
+#### Verification of the native continuation changes
+
+The 42 example entries generated 1,418 fixed functions and 42
+optimized Xtensa objects. A separate registration check used embedded
+display assets, a retained class array and an ordinary object with native
+field reads. It confirmed that layout constants reached the flash pool
+and that field access alone omitted the packed allocator. The two
+benchmarks and [muted Music playback](es3c28p-typed-checks.md#music-playback-memory)
+ran on hardware. Music gained 6,100 bytes of minimum free internal memory.
+Its application grew by 60,912 bytes with the same external assets.
+
+The [seeded differential check](../../tools/typed-fuzz.mjs) compares Node,
+the checked simulator, fixed-shape native execution and budgeted native
+execution across reset. Seeds 0, 5359416 and 4294967295 passed. Its
+host-only non-LTO link used a separately built matching Rust library.
+To reproduce one seed in PowerShell with the normal host build, run
+
+```powershell
+$env:SILICTS_FUZZ_SEED = '5359416'
+$env:UVM_REQUIRE_LLVM = '1'
+node --test tools/typed-fuzz.mjs
+```
+
+The final `npm test` run passed the strict check, 1,038 Rust tests
+and 1,737 Node tests with no failures. Three opt-in Rust tests for live
+microphone and speaker endpoints stayed disabled. The only skipped Node
+test required the pinned ES8311 archive. The builder downloaded the
+archive from Espressif and verified its SHA-256 before a focused
+`node --test tests/audio-codec.test.mjs` run passed. The complete run
+used normal host linking. Use PowerShell environment assignments and a
+separate matching Cargo target directory for non-LTO host checks.

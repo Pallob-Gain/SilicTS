@@ -30,7 +30,7 @@ Brand checks 175–177 are pure. Other collection operations, including mutable 
 
 ## Collection semantics and bounds
 
-Map/Set keys use SameValueZero, with reference identity for managed objects. Tables preserve insertion order and use bounded linear lookup. Existing-value updates preserve entry order; reinsertion after deletion appends. Live iterators skip deletions and observe additions until exhaustion. Monotonic entry identities avoid retaining deleted entries as tombstones.
+Map/Set keys use SameValueZero, with reference identity for managed objects. Tables preserve insertion order. The current runtime can index larger tables within the managed memory budget. Existing-value updates preserve entry order; reinsertion after deletion appends. Live iterators skip deletions and observe additions until exhaustion. Monotonic entry identities avoid retaining deleted entries as tombstones.
 
 Array iteration observes current length and yields undefined for holes. Strings iterate Unicode code points. Numeric typed-array and Buffer views iterate their visible elements. For-in snapshots own names at each prototype level, rechecks descriptors when visited, suppresses inherited names shadowed by non-enumerable properties and does not invoke getters. Prototype traversal retains its 64-level bound. Custom Symbol protocols and async iterators are not defined by this format.
 

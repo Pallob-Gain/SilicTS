@@ -62,7 +62,13 @@ async function checkBinaryIndices(runtime, dir) {
 	assert.deepEqual(failure.logs, ['2 42 2', '0 3']);
 	assert.equal(failure.failure.message, 'panic: index 0.0 outside sequence of length 0');
 
-	for (const initializer of ['Buffer.alloc(2)', 'new Uint16Array(2)', 'new PackedArray<u16>(2)']) {
+	// The checked UVM38 selector carries a view-kind hint. The panic PC
+	// must still name the exact access that failed, including subtypes.
+	for (const [initializer, read, write] of [
+		['Buffer.alloc(2)', 36, 57],
+		['new Uint16Array(2)', 42, 51],
+		['new PackedArray<u16>(2)', 36, 37],
+	]) {
 		const setup = `import { Buffer } from '@silicts/buffer'; const values = ${initializer};`;
 		const compile = (body, packageVersion = 38) =>
 			compileSource(setup + body, { fileName: join(dir, 'indices.ts'), packageVersion });
@@ -84,11 +90,11 @@ async function checkBinaryIndices(runtime, dir) {
 				const offset = start + pc * 8;
 				if (binary[offset] === OP.BUFFER_OP) selectors.push(binary.readUInt16LE(offset + 2));
 			}
-			assert.deepEqual(selectors.filter(b => [7, 8, 30, 36, 37].includes(b)),
-				version === 38 ? [37, 36, 30, 30] : [8, 7, 30, 30], initializer);
+			assert.deepEqual(selectors.filter(b => [7, 8, 30, 57].includes(b) || (b >= 36 && b <= 55)),
+				version === 38 ? [write, read, 30, 30] : [8, 7, 30, 30], initializer);
 			assert.deepEqual((await execute(binary, 0)).logs, ['17 17 true'], initializer);
 		}
-		for (const [body, selector, index] of [['console.log(values[-1]);', 36, -1], ['values[2] = 17;', 37, 2]]) {
+		for (const [body, selector, index] of [['console.log(values[-1]);', read, -1], ['values[2] = 17;', write, 2]]) {
 			const binary = compile(body);
 			const fault = await execute(binary, 1);
 			assert.ok(fault.faulted && fault.disposed, initializer);

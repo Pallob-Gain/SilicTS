@@ -91,6 +91,18 @@ const source = `
 		return result;
 	}
 	console.log(copyLoop(), order, secondLoop());
+	function makeOffset() {
+		let initial = 7;
+		const snapshot = initial;
+		initial++;
+		return (n:number) => snapshot + n;
+	}
+	function makeScaled() {
+		const x = u16(10), y = u16(3);
+		return (z:u16):u16 => x*y+z;
+	}
+	const offset = makeOffset(), scaled = makeScaled();
+	console.log(offset(2), scaled(u16(1)), offset === makeOffset());
 	function accumulate(count: number, positive: boolean) {
 		let total = 0;
 		for (let i = 0; i < count; i++) total += positive ? i : -i;
@@ -141,6 +153,21 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	const legacy = compile(source, 37);
 	assert.ok(legacy.functions.every(f => f.code.every(ins => ins.op < 65)));
 	assert.ok(legacy.body('sum').some(ins => ins.op === OP.INVOKE_METHOD));
+});
+
+test('closure producers prove only the immutable scalar prefix, independently of argument types', () => {
+	const { binary, functions, body } = compile(source);
+	for (const [name, expected] of [['makeOffset',[REP.NUMBER]], ['makeScaled',[REP.U16,REP.U16]]]) {
+		const creator = body(name);
+		const op = creator.find(i => i.op === OP.CLOSURE);
+		assert.ok(op && op.c >>> 16 === expected.length);
+		assert.ok(!creator.some(i => i.op === OP.CELL || i.op === OP.CELL_SET));
+		const target = functions[op.b];
+		assert.ok(!target.code.some(i => i.op === OP.CELL_GET));
+		const pos = target.signature;
+		assert.deepEqual(Array.from({ length: binary[pos] }, (_, i) => binary.readUInt16LE(pos + 4 + 2*i)),
+			[...expected, REP.DYN]);
+	}
 });
 
 test('async checks use the argument window and never become signature claims', () => {
@@ -335,10 +362,13 @@ test('direct targets follow construction and keep polymorphism when an override 
 	const viaSuper = method('ViaSuper');
 	assert.ok(body('withSuper').some(i => i.op === OP.CALL && i.b === viaSuper));
 	assert.ok(functions[viaSuper].code.some(i => i.op === OP.CALL && i.b === base));
-	for (const name of ['dispatch', 'mixed']) {
-		assert.deepEqual(direct(name), []);
-		assert.ok(body(name).some(i => i.op === OP.INVOKE_METHOD));
+	// The selected branch or caller supplies the exact implementation.
+	for (const name of ['mixed', 'dispatch']) {
+		assert.deepEqual(direct(name), [base, child]);
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
+	const dispatchId = functions.find(f => f.name === 'dispatch').id;
+	assert.deepEqual(body('startup').filter(i=>i.op===OP.CALL && i.b===dispatchId).map(i=>i.c>>>16),[2,2]);
 });
 
 test('signatures, polls, and fatal UNBOX are enforced by checked and native executors', { timeout: 300000 }, async t => {
@@ -374,9 +404,18 @@ test('signatures, polls, and fatal UNBOX are enforced by checked and native exec
 	const id = functions.find(f => f.name === 'accumulate').id;
 	assert.ok(!ir.includes(`@uvm_aot_fn_${id}_strict(`));
 	assert.match(ir, /entry_trap_1:/);
-	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '8', 'ok fallback'];
+	const capture = body('makeOffset').find(i => i.op === OP.CLOSURE).b;
+	for (const name of ['makeOffset', 'makeScaled']) {
+		const target = body(name).find(i => i.op === OP.CLOSURE).b;
+		assert.ok(ir.includes(`define i32 @uvm_aot_scalar_adapter_${target}(`), name);
+	}
+	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '9 31 false', '8', 'ok fallback'];
 	assert.deepEqual(frame(runtime, [input]).logs, expected);
 	assert.deepEqual(frame(output, []).logs, expected);
+	const forgedCapture = Buffer.from(binary);
+	forgedCapture.writeUInt16LE(REP.BOOL, functions[capture].signature + 4);
+	await publish(forgedCapture);
+	assert.match(execute(runtime, [input, '--unchecked-types']).stderr, /signature mismatch/);
 	const forged = Buffer.from(binary);
 	forged.writeUInt16LE(REP.STRING, functions.find(f => f.name === 'twice').signature + 4);
 	await publish(forged);

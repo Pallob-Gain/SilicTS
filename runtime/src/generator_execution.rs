@@ -1,4 +1,9 @@
 // SilicTS synchronous generator execution shared by interpreter and LLVM. No project license selected.
+enum GeneratorArguments {
+	Owned(Vec<Value>),
+	Window(std::ops::Range<usize>),
+}
+
 enum GeneratorStep {
 	Done(Value),
 	Yield(Value),
@@ -8,10 +13,12 @@ enum GeneratorStep {
 impl Machine<'_> {
 	fn generator_result(&mut self,value:Value,done:bool)->std::result::Result<Value,ExecutionError>{
 		self.retained_storage=None;
-		let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.values.storage_bytes())+value.string_bytes();
+		let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()+value.string_bytes();
 		let result=self.native.values.new_object(None,other)?;
-		self.native.values.operation(2,&[&result,&Value::String("value".into()),&value],other)?;
-		self.native.values.operation(2,&[&result,&Value::String("done".into()),&Value::Bool(done)],other)?;
+		// Fresh ordinary result with own data properties in iteration order.
+		let Value::Object(object) = &result else { unreachable!() };
+		self.native.values.put_data(object, "value", value, other)?;
+		self.native.values.put_data(object, "done", Value::Bool(done), other)?;
 		Ok(result)
 	}
 	fn generator_run(&mut self,owner:Rc<std::cell::RefCell<generator_state::Generator>>,registers:Vec<Option<Value>>,resume:usize)->std::result::Result<(i32,Value),ExecutionError>{
@@ -23,23 +30,39 @@ impl Machine<'_> {
 			assets:self.assets,functions:self.functions,imports:self.imports,constants:self.constants,states:self.states,changed:self.changed,
 			budget:self.budget,metrics:self.metrics,live_strings:self.live_strings,native:self.native,function_id:function,registers:registers.into(),
 			register_strings:strings,retained_storage:None,suspended:Vec::new(),suspended_strings:self.suspended_strings+self.register_strings,
-			dependencies:vec![0;self.dependencies.len()],returned:None,error:None,failure:aot::Position::at(function,resume),resume,
-			base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
+			dependencies:std::mem::take(&mut self.dependencies),returned:None,error:None,failure:aot::Position::at(function,resume),resume,
+			turn_jobs:0,base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
 		};
 		let status=child.run_current();let result=child.returned.take().unwrap_or(Value::Undefined);let error=child.error.take();
-		for(ours,theirs)in self.dependencies.iter_mut().zip(&child.dependencies){*ours|=*theirs;}
+		self.dependencies = std::mem::take(&mut child.dependencies);
 		let failed_function=child.failure_function();let failed_pc=child.failure_pc();drop(child);
 		if status==TRAP||status==THROWN{owner.borrow_mut().clear();self.set_failure(failed_function,failed_pc);return Err(error.unwrap_or_else(||"invalid generator completion".into()));}
 		if status!=OK&&status!=aot::YIELDED{owner.borrow_mut().clear();return Err("generator attempted an unsupported suspension".into());}
 		Ok((status,result))
 	}
-	fn generator_create(&mut self,function:usize,mut values:Vec<Value>)->std::result::Result<Value,ExecutionError>{
+	fn generator_create(&mut self,function:usize,mut args:GeneratorArguments)->std::result::Result<Value,ExecutionError>{
 		let target=self.functions.get(function).ok_or("invalid generator function")?;
 		if !target.is_generator||target.is_async{return Err("generator call requires a synchronous generator function".into());}
 		let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.generators.storage_bytes());
 		let owner=self.native.generators.allocate(function,target.registers,other)?;
 		let mut registers=vec![None;target.registers];
-		for(index,register)in registers.iter_mut().take(target.arity).enumerate(){*register=Some(values.get_mut(index).map(|v|std::mem::replace(v,Value::Undefined)).unwrap_or(Value::Undefined));}
+		// Direct calls borrow a verified register window. Indirect calls
+		// already own their argument vector. Do not stage either one again.
+		let inputs = &mut registers[..target.arity];
+		match &mut args {
+			GeneratorArguments::Window(range) => {
+				for (slot, id) in inputs.iter_mut().zip(range.clone()) {
+					*slot = Some(register(&self.registers, id)?.clone());
+				}
+				inputs[range.len().min(target.arity)..].fill(Some(Value::Undefined));
+			}
+			GeneratorArguments::Owned(values) => {
+				for (slot, value) in inputs.iter_mut().zip(values.iter_mut()) {
+					*slot = Some(std::mem::replace(value, Value::Undefined));
+				}
+				inputs[values.len().min(target.arity)..].fill(Some(Value::Undefined));
+			}
+		}
 		let(status,_)=self.generator_run(owner.clone(),registers,0)?;
 		if status!=aot::YIELDED||owner.borrow().phase!=generator_state::Phase::Start{owner.borrow_mut().clear();return Err("generator initialization did not reach its start boundary".into());}
 		Ok(Value::Generator(owner))
@@ -97,10 +120,17 @@ impl Machine<'_> {
 				}
 				61|64=>{
 					let range=arguments(c,self.registers.len()).ok_or("invalid generator arguments")?;
-					let values=range.map(|id|register(&self.registers,id).cloned()).collect::<Result<Vec<_>>>()?;
-					Ok(Some(if OPCODE==61{self.generator_create(b,values)?}else{
-						if values.len()!=2||b>2{return Err("invalid generator resume arguments".into());}
-						self.generator_resume(values[0].clone(),b as u8,values[1].clone())?
+					Ok(Some(if OPCODE == 61 {
+						// Check unused trailing arguments before allocating a frame.
+						if self.registers[range.clone()].iter().any(Option::is_none) {
+							for id in range.clone() { register(&self.registers, id)?; }
+						}
+						self.generator_create(b, GeneratorArguments::Window(range))?
+					} else {
+						if range.len()!=2||b>2{return Err("invalid generator resume arguments".into());}
+						let receiver = register(&self.registers, range.start)?.clone();
+						let value = register(&self.registers, range.start + 1)?.clone();
+						self.generator_resume(receiver, b as u8, value)?
 					}))
 				}
 				62|63=>{

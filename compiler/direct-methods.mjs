@@ -1,5 +1,6 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
+import { receiverChoice } from './class-choices.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -53,7 +54,7 @@ const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
-export function directMethodSites(compiler, records) {
+export function directMethodSites(compiler, records, numberProducer) {
 	const sites = new Map(), layouts = new Map(), origins = new Map();
 	if (!records.size) return sites;
 	const inputs = closedInputs(compiler);
@@ -194,6 +195,42 @@ export function directMethodSites(compiler, records) {
 		}
 	}
 
+	// A private helper has a closed set of actual argument expressions.
+	// One tiny hidden selector can serve every virtual use of the same
+	// parameter. Its identity comes from concrete producers at the caller,
+	// independent of the parameter type or a narrowing inside the helper.
+	const parameters = new Map();
+	function parameterChoice(access, key) {
+		const selector = declaration(access.expression);
+		if (!selector || !ts.isParameter(selector) || inputs.written.has(selector)) return;
+		const fn = selector.parent, calls = inputs.callers.get(fn);
+		if (!calls || calls.length < 2 || fn.parameters.length >= 32 ||
+			ts.findAncestor(access, ts.isFunctionLike) !== fn) return;
+		if (!parameters.has(selector)) {
+			parameters.set(selector, undefined);
+			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [];
+			for (const call of calls) {
+				const members = origin(call.arguments[index]);
+				if (!members) return;
+				let ordinal = table.indexOf(members);
+				if (ordinal < 0) {
+					if (table.length >= 8) return;
+					ordinal = table.push(members) - 1;
+				}
+				tag.set(call, ordinal);
+			}
+			if (table.length < 2) return;
+			// Two alternatives use a single JUMP_FALSE, where true is arm 0.
+			if (table.length === 2) for (const [call, index] of tag) tag.set(call, index === 0);
+			parameters.set(selector, { table, tag });
+		}
+		const plan = parameters.get(selector);
+		if (!plan) return;
+		const arms = plan.table.map(members => members.get(key));
+		if (arms.every(Boolean) && new Set(arms).size > 1)
+			return { selector, arms, key, tag: plan.tag };
+	}
+
 	// A lexical super call starts on the home class's base prototype even
 	// when a further subclass overrides the same method. Never substitute
 	// the derived receiver's lookup or treat static super as an instance.
@@ -210,13 +247,14 @@ export function directMethodSites(compiler, records) {
 	// A type-erased view can hide a method behind a data field. Independently
 	// exclude keys written via such views until the heap has sealed layouts.
 	// Numeric indices on arrays cannot overwrite ordinary member names.
-	const written = new Set();
+	const written = new Set(), branches = new Map();
+	const choiceFacts = { origin, declaration, written: inputs.written };
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
 		// A selector's declared literal type can disagree with its value
 		// after a write through an asserted view. Require a real producer.
 		if (ts.isStringLiteralLike(key)) written.add(key.text);
-		else if (compiler.typedHeap.numberProducer(key)) numericKeys = true;
+		else if (numberProducer(key)) numericKeys = true;
 		else arbitraryKeys = true;
 	}
 	function visit(node) {
@@ -234,11 +272,18 @@ export function directMethodSites(compiler, records) {
 			// A proven setter call cannot install an own field. All writes
 			// through unknown views still invalidate the key for everyone.
 			const assigning = ts.isAssignmentTarget(target);
-			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set) {
+			const call = node.parent;
+			const choice = !member && members && !base && !ts.isDeleteExpression(target.parent) &&
+				(receiverChoice(node, node.expression, name, choiceFacts) ?? parameterChoice(node, name));
+			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
+			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
+				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
+				choice.arms.every(s => s.method?.parameters.length === call.arguments.length))
+				branches.set(node, choice);
+			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set && !accessors) {
 				if (ts.isPropertyAccessExpression(node)) written.add(node.name.text);
 				else writeKey(node.argumentExpression);
 			}
-			const call = node.parent;
 			if (member?.method) {
 				if (ts.isCallExpression(call) && call.expression === node && !ts.isOptionalChain(call)) sites.set(node, member);
 			} else if (member && (!base || member.get && (!assigning || member.set))) {
@@ -259,13 +304,18 @@ export function directMethodSites(compiler, records) {
 		const name = (slot.method ?? slot.get ?? slot.set).name.text;
 		if (written.has(name) || numericKeys && String(Number(name)) === name) sites.delete(access);
 	}
+	for (const [access, { key }] of branches) {
+		if (written.has(key) || numericKeys && String(Number(key)) === key) branches.delete(access);
+	}
+	compiler.methodChoices = branches;
+
 	// Resolve a pure forwarding adapter separately at each caller. When a
 	// private helper receives distinct interface implementations at different
 	// sites, its common member set is empty. Each individual caller may still
 	// have *one* concrete target. Do not clone the body or add type tests.
 	const forwarders = new Map();
 	for (const [fn, calls] of inputs.callers) {
-		if (calls.length < 2 || !fn.body || fn.typeParameters?.length || fn.body.statements.length !== 1) continue;
+		if (!calls.length || !fn.body || fn.typeParameters?.length || fn.body.statements.length !== 1) continue;
 		const [ret] = fn.body.statements;
 		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isCallExpression(ret.expression)) continue;
 		const call = ret.expression, access = call.expression;
@@ -283,13 +333,15 @@ export function directMethodSites(compiler, records) {
 		for (const site of calls) {
 			const slot = origin(site.arguments[0])?.get(access.name.text);
 			const method = slot?.method;
-			if (!method || method.typeParameters?.length || method.parameters.length !== call.arguments.length ||
-				method.parameters.some((p, i) => p.initializer || p.questionToken || p.dotDotDotToken ||
-					!ts.isIdentifier(p.name) || checker.getTypeAtLocation(p.name) !== checker.getTypeAtLocation(fn.parameters[i + 1].name))) break;
-			plans.push({ site, method });
+			const choice = !method && receiverChoice(site, site.arguments[0], access.name.text, choiceFacts);
+			const methods = choice ? choice.arms.map(s => s.method) : [method];
+			if (methods.some(m => !m || m.typeParameters?.length || m.parameters.length !== call.arguments.length ||
+				m.parameters.some((p, i) => p.initializer || p.questionToken || p.dotDotDotToken ||
+					!ts.isIdentifier(p.name) || checker.getTypeAtLocation(p.name) !== checker.getTypeAtLocation(fn.parameters[i + 1].name)))) break;
+			plans.push({ site, method, choice, methods });
 		}
-		if (plans.length !== calls.length || new Set(plans.map(p => p.method)).size > 8) continue;
-		for (const { site, method } of plans) forwarders.set(site, { method, call, fn });
+		if (plans.length !== calls.length || new Set(plans.flatMap(p => p.methods)).size > 8) continue;
+		for (const { site, method, choice } of plans) forwarders.set(site, { method, choice, call, fn });
 	}
 	compiler.methodForwarders = forwarders;
 	return sites;

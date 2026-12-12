@@ -1,0 +1,32 @@
+# ESP32-S3 language benchmarks
+
+Use [main.ts](main.ts) for the existing adaptive microbenchmarks. Use [extended.ts](extended.ts) to distinguish work that the compiler can eliminate from work that creates observable objects or consumes changing inputs.
+
+## Reproduce the speed build
+
+Run these commands from the repository root with the [firmware toolchain](../../README.md) installed. Substitute `main.ts` and a distinct output name for the adaptive suite.
+
+```sh
+node tools/silicts.mjs build examples/benchmark/extended.ts --target ES3C28P -o out/extended.uvm
+node tools/silicts.mjs firmware out/extended.uvm -o out/extended-device --console usb --performance-profile speed
+node tools/verify-firmware.mjs out/extended-device --output out/extended-report.json
+```
+
+To replace the application on a connected ES3C28P, select its serial port in the following command.
+
+```sh
+npm run upload:binary -- --directory out/extended-device --port COM46
+```
+
+Capture the USB console at 115200 baud. Each line contains `BENCH <round> <case> <value>`. Discard round 1, then take a separate median for each case over 25 complete rounds. An assertion, reset or missed round invalidates that run. Compare identical boards, build profiles and entry points.
+
+## Reading the results
+
+- Extended measurements are microseconds per operation **including loop cost**. Map insertion and Set insertion include table growth. Lookups change keys across the table. Membership tests mix hits and misses. Iteration reports time per entry.
+- `map-keys-next` consumes `keys.next().value`. The compiler can remove the wrapper when only its value is read. A stored iterator result must still have independent identity.
+- `class-local-read` sums fields of a local instance. `class-escaping-store` creates 256 distinct instances and stores them in a prefilled array. It checks the sum and identity after timing. Use this case to evaluate actual heap construction.
+- The JSON cases build the input outside the timed region. Payload sizes are UTF-8 bytes. Each parse must produce a fresh value. The generator and asynchronous iterator cases include exhaustion and verify the accumulated sum.
+- Most adaptive cases subtract an empty loop. Add the corresponding `empty-loop` back when comparing very small values. A negative adjusted value means the compiled loops had different costs. The adaptive `class-allocation` example only observes the final point, and `map-get` uses an invariant key.
+- `round-ms` is elapsed milliseconds. The adaptive suite changes batch sizes. Compare individual cases across builds.
+
+See [the board measurements](../../docs/plans/es3c28p-typed-checks.md) for the compiler and firmware comparisons.

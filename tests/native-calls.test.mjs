@@ -71,11 +71,11 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const directory = mkdtempSync(join(root, 'out', 'native-calls-'));
 	let sequence = 0, build = true;
-	async function compile(source, opt = '2') {
+	async function compile(source, opt = '2', { fixedShape = false, packageVersion } = {}) {
 		const id = sequence++;
 		const input = join(directory, `${id}.uvm`), ir = join(directory, `${id}.ll`);
-		writeFileSync(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop' }));
-		const result = await buildAot({ input, output: join(directory, `${id}.exe`), emitIr: ir, clang, opt }, { build, quiet: true });
+		writeFileSync(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion }));
+		const result = await buildAot({ input, output: join(directory, `${id}.exe`), emitIr: ir, clang, opt, fixedShape }, { build, quiet: true });
 		build = false;
 		return { ...result, input, ir };
 	}
@@ -134,6 +134,46 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 		const snapshot = equal(app);
 		assert.equal(snapshot.faulted, true);
 		assert.match(snapshot.failure.message, /32 frames/);
+	});
+	await t.test('nested scalar branches charge only the calls and paths actually executed', async () => {
+		const source = `
+			function inc(n:number):number { return n+1; }
+			function choose(b:boolean,n:number):number { if(b) return inc(n); return n; }
+			function adjust(b:boolean,n:number):number { return choose(b,n)*2; }
+			function calc(a:boolean,b:boolean,n:number):number {
+				if(a) return adjust(b,n)+inc(n);
+				return choose(b,n);
+			}
+			console.log(calc(false,false,2),calc(false,true,2),calc(true,false,2),calc(true,true,2));`;
+		const fixed = await compile(source, '2', { packageVersion: 38, fixedShape: true });
+		assert.deepEqual(equal(fixed).logs, ['2 3 7 9']);
+		const ir = readFileSync(fixed.ir, 'utf8');
+		const bodies = [...ir.matchAll(/define internal [^\n]* @uvm_aot_scalar_kernel_\d+\([^\n]*ptr %pending\)[^{]*\{([\s\S]*?)\n\}/g)];
+		assert.equal(bodies.length, 3);
+		for (const [, body] of bodies) {
+			assert.match(body, /call .*@uvm_aot_scalar_kernel_/);
+			assert.doesNotMatch(body, /@uvm_aot_(?:prepare_call|finish_call|set_number|move)\(/);
+		}
+		const budgeted = await compile(source, '2', { packageVersion: 38 });
+		const total = equal(budgeted).metrics.instructions;
+		for (const budget of [1, Math.floor(total/2), total-1, total, total+1])
+			equal(budgeted, ['--budget', String(budget)]);
+	});
+	await t.test('conditional native calls can return on a shallow path at the stack limit', async () => {
+		const app = await compile(`
+			function inc(n:number):number { return n+1; }
+			function choose(b:boolean,n:number):number { if(b) return inc(n); return n; }
+			function descend(count:number,b:boolean,n:number):number {
+				if(count===0) { const offset=n*2; return choose(b,n)+offset; }
+				return descend(count-1,b,n);
+			}
+			if(descend(29,false,3)!==9) throw new Error('shallow arm failed');
+			console.log(descend(29,true,3));`, '2', { packageVersion: 38, fixedShape: true });
+		const snapshot = equal(app);
+		assert.equal(snapshot.faulted, true);
+		assert.equal(snapshot.failure.function, 'choose');
+		assert.match(snapshot.failure.message, /32 frames/);
+		assert.match(readFileSync(app.ir, 'utf8'), /depth_return_\d+:/);
 	});
 });
 

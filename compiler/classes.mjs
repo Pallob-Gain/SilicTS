@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
-import { directMethodSites } from './direct-methods.mjs';
+import { emitReceiverChoice, dispatchChoice } from './class-choices.mjs';
 import { typedHeapSites } from './typed-heap.mjs';
 import { reserveLayout } from './records.mjs';
 
@@ -77,9 +77,21 @@ export class ClassLanguage {
 		}
 		if (this.compiler.packageVersion === 38) {
 			this.compiler.typedHeap = typedHeapSites(this.compiler, this);
-			this.directSites = directMethodSites(this.compiler, this.records);
+			this.directSites = this.compiler.typedHeap.methodSites;
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
-			for (const { method } of this.compiler.methodForwarders?.values() ?? []) this.directOwners.add(method.parent);
+			this.selectors = new Map();
+			const register = choice => {
+				const plans = this.selectors.get(choice.selector) ?? [];
+				plans.push(choice);
+				this.selectors.set(choice.selector, plans);
+				for (const slot of choice.arms)
+					this.directOwners.add((slot.method ?? slot.get).parent);
+			};
+			for (const choice of this.compiler.methodChoices?.values() ?? []) register(choice);
+			for (const { method, choice } of this.compiler.methodForwarders?.values() ?? []) {
+				if (choice) register(choice);
+				else this.directOwners.add(method.parent);
+			}
 			this.directTargets = new Map();
 			for (const node of this.compiler.typedHeap.erased)
 				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(node.name));
@@ -846,7 +858,67 @@ export class ClassLanguage {
 		fn.emit(OP.MOVE, fn.thisRegister, result); fn.emit(OP.CONST, fn.constructorContext.ready, this.compiler.constant(true));
 		this.initializeInstance(fn, fn.classContext); return fn.thisRegister;
 	}
+	// Each startup owns its register file. Never use process-global mutable
+	// storage, or keep a pointer to these slots after startup returns.
+	promoteModuleFields(fn, declaration) {
+		const heap = this.compiler.typedHeap;
+		// A private consumer's proven const alias needs no second slot.
+		// The incoming reference lives in this activation's argument window.
+		const receiver = heap?.moduleAliases.get(declaration);
+		if (receiver) {
+			const local = fn.localSymbol(receiver);
+			if (!local || local.mutable || local.cell || local.register === undefined || fn.local(declaration.name)) return false;
+			fn.bind(declaration.name, { register: local.register, mutable: false });
+			return true;
+		}
+		const plan = heap?.moduleFields.get(declaration);
+		if (!plan || fn !== this.compiler.asyncLanguage.startup || fn.fixedRegisters || fn.local(declaration.name)) return false;
+		const { node, keys, sites } = plan;
+		const literal = ts.isObjectLiteralExpression(node);
+		if (!literal && !heap.layouts.has(node)) return false;
+		// Keep startup register pressure bounded even if hundreds of module
+		// objects live to the last statement. Each replaces one object slot.
+		const used = new Set(sites.map(([, field]) => field.key));
+		const extra = (fn.moduleExtraSlots ?? 0) + used.size - 1;
+		if (extra > 16) return false;
+		fn.moduleExtraSlots = extra;
+		const slots = new Map();
+		for (const [index, key] of keys.entries()) {
+			const source = literal ? node.properties[index] : heap.inputs.get(node)[index];
+			const value = literal && ts.isShorthandPropertyAssignment(source)
+				? this.lib.shorthand(fn, source) : fn.expression(literal ? source.initializer : source);
+			if (!used.has(key)) continue; // Preserve even an unread initializer's effects.
+			const slot = fn.register(source);
+			fn.emit(OP.MOVE, slot, value, 0, source);
+			slots.set(key, slot);
+		}
+		fn.recordSlots ??= new Map();
+		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
+		return true;
+	}
+	// Only private, non-captured synchronous functions receive a selector.
+	// Public method signatures and callbacks keep their original arity.
+	parameterDispatch(declaration) {
+		if (!this.selectors?.size) return;
+		const slots = [];
+		for (const selector of declaration.parameters) {
+			if (slots.length + declaration.parameters.length >= 32) break;
+			const choice = this.selectors.get(selector)?.find(plan => plan.tag &&
+				(this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')));
+			if (choice) slots.push({ selector, tag: choice.tag });
+		}
+		if (slots.length) return slots;
+	}
+	choiceTargets(choice, slot) {
+		if (!choice) return;
+		const targets = choice.arms.map(arm => this.directTargets.get(arm[slot]));
+		if (targets.every(Boolean)) return targets;
+	}
 	expression(fn, node) {
+		const plans = this.selectors?.get(node);
+		if (plans && !fn.fixedRegisters && plans.some(plan =>
+			this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')))
+			return emitReceiverChoice(fn, node, plans[0].arms.length);
 		if (node.kind === ts.SyntaxKind.ThisKeyword) {
 			if (fn.thisRegister === undefined) fn.fail(node, 'this requires a method or function receiver');
 			this.assertThis(fn, node); return fn.thisRegister;
@@ -859,7 +931,8 @@ export class ClassLanguage {
 			if (closed) {
 				const sealed = this.compiler.typedHeap.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				return this.lib.struct(fn, node, closed, prototype, node.arguments.map(arg => fn.expression(arg)));
+				const inputs = this.compiler.typedHeap.inputs.get(node) ?? node.arguments;
+				return this.lib.struct(fn, node, closed, prototype, inputs.map(arg => fn.expression(arg)));
 			}
 			// Operation 27 accepts only a class, whose own prototype property is a
 			// non-configurable, non-writable data property (operation 26), so it is
@@ -877,7 +950,8 @@ export class ClassLanguage {
 				// Retain the class prototype for instanceof and inherited members.
 				// The body only copies the arguments in source order.
 				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
-				return this.lib.struct(fn, node, layout, prototype, node.arguments.map(arg => fn.expression(arg)));
+				const inputs = this.compiler.typedHeap.inputs.get(node);
+				return this.lib.struct(fn, node, layout, prototype, inputs.map(arg => fn.expression(arg)));
 			}
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);
@@ -926,7 +1000,31 @@ export class ClassLanguage {
 		if (base && (!getter || slot.set && !setter)) return;
 		return { getter, setter, base, slot };
 	}
+	choiceReference(fn, node, choice) {
+		const getters = this.choiceTargets(choice, 'get');
+		if (!getters || fn.fixedRegisters || fn.expressionValues?.size) return;
+		const setters = this.choiceTargets(choice, 'set');
+		this.lib.use(fn, node);
+		const object = fn.expression(node.expression), tag = fn.receiverTags?.get(choice.selector);
+		const type = this.compiler.checker.getTypeAtLocation(node.expression);
+		return {
+			object,
+			get: () => {
+				if (tag === undefined) return this.lib.readMember(fn, node, type, object, fn.loadConstant(choice.key, node));
+				const value = dispatchChoice(fn, node, tag, getters, object, []);
+				fn.checkScalarRead(node, value, type);
+				return value;
+			},
+			set: value => {
+				if (tag !== undefined && setters) dispatchChoice(fn, node, tag, setters, object, [value]);
+				else this.set(fn, object, choice.key, value, node);
+				return value;
+			},
+		};
+	}
 	accessorReference(fn, node) {
+		const choice = this.compiler.methodChoices?.get(node);
+		if (choice) return this.choiceReference(fn, node, choice);
 		const direct = this.directAccessor(node);
 		if (!direct) return;
 		const { getter, setter, base, slot } = direct;
@@ -997,16 +1095,24 @@ export class ClassLanguage {
 		const plan = this.compiler.methodForwarders?.get(node);
 		if (!plan || plan.fn !== declaration) return;
 		const target = this.directTargets.get(plan.method);
-		if (!target) return;
+		const dispatch = this.choiceTargets(plan.choice, 'method');
+		if (!target && (!dispatch || !this.canDispatch(fn, node.arguments[0], plan.choice))) return;
 		this.lib.use(fn, node);
 		this.lib.checkArguments(plan.call);
 		// Even a receiver-free implementation must evaluate its receiver
 		// before the other arguments, including any throwing constructor.
 		const args = this.lib.arguments(fn, node.arguments, declaration, node);
+		if (dispatch) return dispatchChoice(fn, node, fn.receiverTags.get(plan.choice.selector), dispatch, args[0], args.slice(1));
 		if (!target.receivesThis) args.shift();
 		fn.calls.add(target.id);
 		fn.callSites.push({ function: target.id, node });
 		return fn.callValues(OP.CALL, target.id, args, node);
+	}
+	canDispatch(fn, receiver, choice) {
+		if (fn.fixedRegisters || fn.expressionValues?.size) return false;
+		// An inline receiver emits its selector while evaluating the object.
+		// An earlier alias must already have emitted it in this very frame.
+		return fn.receiverTags?.has(choice.selector) || inside(choice.selector, receiver);
 	}
 	directMethod(node) {
 		const method = this.directSites?.get(node.expression)?.method, target = method && this.directTargets.get(method);
@@ -1014,8 +1120,23 @@ export class ClassLanguage {
 			return { method, target };
 	}
 	call(fn, node) {
+		const projection = this.compiler.typedHeap?.fieldCalls.get(node);
+		if (projection?.receiver) {
+			this.lib.use(fn, node);
+			this.lib.checkArguments(node);
+			return this.lib.inlineFieldCall(fn, node, projection);
+		}
 		if (this.compiler.typedHeap?.projections.methods.has(node.expression))
 			return this.lib.fieldReference(fn, node.expression).get();
+		const choice = this.compiler.methodChoices?.get(node.expression);
+		const targets = this.choiceTargets(choice, 'method');
+		if (targets && this.canDispatch(fn, node.expression.expression, choice)) {
+			this.lib.use(fn, node);
+			this.lib.checkArguments(node);
+			const receiver = fn.expression(node.expression.expression);
+			const args = node.arguments.map(arg => fn.expression(arg));
+			return dispatchChoice(fn, node, fn.receiverTags.get(choice.selector), targets, receiver, args);
+		}
 		const direct = this.directMethod(node);
 		if (direct) {
 			const { method, target } = direct;

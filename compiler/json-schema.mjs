@@ -1,9 +1,10 @@
 // SilicTS UVM38 typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
+import { reserveLayout } from './records.mjs';
 
 const N = Object.freeze({
 	NULL: 0, BOOL: 1, NUMBER: 2, STRING: 3, PRIMITIVE: 4, ARRAY: 5, OBJECT: 6, RECORD: 7,
-	TEXT: 8, UNION: 9, DYNAMIC: 10, TUPLE: 11, BOOLEAN: 12, NUMERIC: 13, BASE64: 14,
+	TEXT: 8, UNION: 9, DYNAMIC: 10, TUPLE: 11, BOOLEAN: 12, NUMERIC: 13, BASE64: 14, PLANNED_OBJECT: 15,
 });
 const MAX_NODES = 256, MAX_DEPTH = 32, MAX_BYTES = 65536;
 const token = [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.NUMBER, N.ARRAY, N.OBJECT, N.OBJECT,
@@ -79,7 +80,7 @@ export function jsonSchema(compiler, call, resultForm) {
 export function requestSchema(compiler, call, declaration) {
 	if (compiler.packageVersion !== 38 || call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement))
 		compiler.fail(call, 'Request.json requires UVM38 and at most one literal options object');
-	return buildJsonSchema(compiler, call.typeArguments?.[0] ?? declaration.typeParameters[0].default, call.arguments[0]);
+	return buildJsonSchema(compiler, call.typeArguments?.[0] ?? declaration.typeParameters[0].default, call.arguments[0]).schema;
 }
 
 function buildJsonSchema(compiler, source, options) {
@@ -174,7 +175,113 @@ function buildJsonSchema(compiler, source, options) {
 		return id;
 	}
 	add(checker.getTypeFromTypeNode(source), '$', 1);
-	return { jsonSchema: Array.from(encode(nodes, mode, message => compiler.fail(source, message))) };
+	const schema = { jsonSchema: Array.from(encode(nodes, mode, message => compiler.fail(source, message))) };
+	return { schema, nodes };
+}
+
+// Only choose valid, flat, closed records. Keep the original decimal
+// token and member order, which JSON.parse + Object.keys would lose for
+// 64-bit integers and numeric-looking names. Unsupported inputs, including
+// duplicates, must still run the original parser and its ordered failures.
+const member = /[ \t\n\r]*"([^"\\\x00-\x1f]+)"[ \t\n\r]*:[ \t\n\r]*("[^"\\\x00-\x1f]*"|true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)[ \t\n\r]*([,}])/y;
+
+function primitiveToken(kind, token, value) {
+	if (kind <= 8) {
+		// Unsigned "-0" and integer-looking floats are rejected by the
+		// device's exact decimal reader. Never wrap an invalid external value.
+		const signed = !(kind & 1);
+		if (!/^-?\d{1,20}$/.test(token) || (!signed && token[0] === '-')) return;
+		const width = 8 << ((kind - 1) >> 1);
+		const integer = BigInt(token);
+		if ((signed ? BigInt.asIntN : BigInt.asUintN)(width, integer) !== integer) return;
+		return BigInt.asUintN(width, integer).toString();
+	}
+	// Decimal -> f64 -> f32 need not match a direct decimal -> f32
+	// conversion. Restrict f32 to an exact final narrowing.
+	const bytes = Buffer.alloc(8);
+	if (kind === 9) {
+		if (Math.fround(value) !== value) return;
+		bytes.writeFloatLE(value);
+		return String(bytes.readUInt32LE());
+	}
+	if (kind === 10) {
+		bytes.writeDoubleLE(value);
+		return String(bytes.readBigUInt64LE());
+	}
+}
+
+export function literalJsonRecord(compiler, call, nodes) {
+	const input = call.arguments[0];
+	if (compiler.packageVersion !== 38 || call.arguments.length !== 1 || !ts.isStringLiteralLike(input) ||
+		call.questionDotToken || call.expression.questionDotToken) return;
+	const text = input.text;
+	// A 4 KiB input, one container and at most 16 members are strictly
+	// inside every relevant input, depth, decoded value and key budget.
+	if (text[0] !== '{' || text.length > 4096 || !text.isWellFormed() || Buffer.byteLength(text) > 4096) return;
+	const root = nodes?.at(-1);
+	if (nodes && (root.tag !== N.OBJECT || root.fields.length > 16 || root.fields.some(f => f.optional))) return;
+	const fields = [], values = [], seen = new Set();
+	let offset = 1, bytes = 0, managed = 0;
+	for (;;) {
+		member.lastIndex = offset;
+		const match = member.exec(text);
+		if (!match || fields.length >= 16) return;
+		offset = member.lastIndex;
+		const [, key, token, delimiter] = match;
+		if (seen.has(key) || key === '__proto__') return;
+		seen.add(key);
+		const field = root?.fields.find(f => f.key === key);
+		if (root && !field) return;
+		const expected = field && nodes[field.id];
+		let value = JSON.parse(token);
+		const tag = value === null ? N.NULL : typeof value === 'boolean' ? N.BOOL :
+			typeof value === 'number' ? N.NUMBER : N.STRING;
+		if (tag === N.NUMBER && !Number.isFinite(value)) return;
+		let kind = tag === N.NUMBER ? 11 : tag === N.BOOL ? 12 : 13;
+		if (expected?.tag === N.PRIMITIVE && tag === N.NUMBER) {
+			kind = expected.kind;
+			const bits = primitiveToken(kind, token, value);
+			if (bits === undefined) return;
+			value = { primitive: kind, bits };
+		} else if (expected && expected.tag !== tag) return;
+		if (kind === 13) {
+			if (++managed > 2) return;
+		} else {
+			const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
+			bytes = ((bytes + width - 1) & -width) + width;
+		}
+		fields.push([key, kind]);
+		values.push(value);
+		if (delimiter === '}') break;
+	}
+	if (offset !== text.length || (root && fields.length !== root.fields.length) ||
+		(managed && (bytes > 32 || fields.length - managed < 2))) return;
+	const layout = reserveLayout(compiler, fields);
+	if (layout) return { layout, values };
+}
+
+
+// Each object field has room for a sorted ordinal because the schema never
+// exceeds 256 nodes. Compare UTF-8 bytes, matching Rust str order even for
+// non-BMP names. An unknown key is never accepted on a hash alone.
+function planObject(fields, nodes) {
+	const flat = fields.length <= 64 && fields.some(f => nodes[f.id].tag === N.STRING) &&
+		fields.every(({ key, id, optional }) => !optional && !/[\x00-\x1f"\\]/u.test(key) &&
+			[N.NUMBER, N.STRING, N.BOOL, N.PRIMITIVE].includes(nodes[id].tag));
+	// A required record with nested values can use one final shape while
+	// children retain their own limits. Numeric-only records stay packed.
+	const direct = fields.length >= 2 && fields.length <= 64 &&
+		fields.every(f => !f.optional) &&
+		fields.some(f => ![N.NUMBER, N.BOOL, N.PRIMITIVE, N.BOOLEAN, N.NUMERIC].includes(nodes[f.id].tag));
+	if (!flat && !direct && fields.length < 8) return;
+	const order = fields.map(({ key }, index) => ({ index, bytes: Buffer.from(key) }))
+		.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
+	return fields.map(({ key, id, optional }, i) => ({
+		key, id, ordinal: order[i].index,
+		// 0 / 1 = general required / optional. Flat records consist solely
+		// of required leaves with an explicit action for every slot.
+		action: flat ? nodes[id].tag === N.BOOL ? 5 : nodes[id].tag : Number(optional),
+	}));
 }
 
 // Child IDs precede their parent. The final node is the root.
@@ -197,6 +304,15 @@ function encode(nodes, mode, fail) {
 	}
 	u8(1); u8(mode); u16(nodes.length);
 	for (const node of nodes) {
+		const plan = node.tag === N.OBJECT ? planObject(node.fields, nodes) : undefined;
+		if (plan) {
+			u8(N.PLANNED_OBJECT);
+			u16(plan.length);
+			for (const { key, id, ordinal, action } of plan) {
+				string(key, 4096); u8(id); u8(ordinal); u8(action);
+			}
+			continue;
+		}
 		u8(node.tag);
 		switch (node.tag) {
 			case N.PRIMITIVE: u8(node.kind); break;

@@ -231,6 +231,11 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
     let result = fixture.run(&args);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(read("app.rs").contains("TYPED_ABI_VERSION == 9"));
+    assert!(read("app.rs").contains("static FIXED_CONSTANTS:"));
+    assert!(read("app.rs").contains("Package::from_fixed_aot_with_constants("));
+    assert!(read("app.rs").contains("CompiledProgram::new_with_fixed_kernels("));
+    assert!(read("app.rs").contains("let functions: &'static [NativeFunction]"));
+    assert!(!read("app.rs").contains("vec!["));
     assert!(read("app.rs").contains(".with_typed_features(1)?.fast_only();"));
     let fixed = read("app.ll");
     assert!(fixed.contains("AOT ABI 9,"));

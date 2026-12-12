@@ -210,6 +210,18 @@ impl FixedField {
         Self { key: std::borrow::Cow::Borrowed(key), kind, offset }
     }
 
+    // Kind 13 has its own ordinal in the managed side of a mixed record.
+    // It is never a native byte offset, scalar opcode kind, or raw pointer.
+    pub(crate) const fn place(kind: u8, bytes: usize, roots: u8) -> Option<(u16, usize, u8)> {
+        if kind == 13 {
+            if roots >= 2 { return None; }
+            return Some((roots as u16, bytes, roots + 1));
+        }
+        let Some(width) = Self::width(kind) else { return None };
+        let offset = (bytes + width - 1) & !(width - 1);
+        Some((offset as u16, offset + width, roots))
+    }
+
     pub(crate) const fn width(kind: u8) -> Option<usize> {
         match kind {
             1 | 2 | 12 => Some(1),
@@ -223,8 +235,8 @@ impl FixedField {
 
 #[derive(Debug)]
 pub struct FixedLayout {
-    pub(crate) fields: &'static [FixedField],
-    pub(crate) byte_len: usize,
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(crate) layout: super::record_layout::Layout,
 }
 
 impl FixedLayout {
@@ -232,19 +244,22 @@ impl FixedLayout {
     /// native loads here, at Rust compile time. No check runs on the device.
     pub const fn new(fields: &'static [FixedField]) -> Self {
         assert!(!fields.is_empty() && fields.len() <= 64);
-        let mut bytes = 0;
+        let (mut bytes, mut roots) = (0, 0);
         let mut i = 0;
         while i < fields.len() {
-            let Some(width) = FixedField::width(fields[i].kind) else {
+            let Some((offset, next, count)) = FixedField::place(fields[i].kind, bytes, roots) else {
                 panic!("invalid fixed layout kind");
             };
-            bytes = (bytes + width - 1) & !(width - 1);
-            assert!(fields[i].offset as usize == bytes);
-            bytes += width;
+            assert!(fields[i].offset == offset);
+            bytes = next;
+            roots = count;
             i += 1;
         }
-        assert!(bytes <= 512);
-        Self { fields, byte_len: (bytes + 7) & !7 }
+        assert!(bytes <= 512 && (roots == 0 || bytes > 0 && bytes <= 32));
+        Self {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots),
+        }
     }
 
     /// Used by registration generation and host readback only.
@@ -272,6 +287,7 @@ impl FixedLayout {
     }
 }
 
+pub use super::fixed_constants::FixedConstants;
 pub use super::text::FixedString;
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
@@ -457,12 +473,47 @@ pub struct Program {
     pub functions: Vec<Function>,
 }
 
+// A function-ID lookup stays O(1). Most functions have no scalar adapter,
+// so store only a nullable pointer per ID and omit the trailing empty suffix.
+#[derive(Clone, Debug)]
+pub(crate) enum ScalarAdapters {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+    Owned(Vec<Option<ScalarKernel>>),
+    Linked(&'static [Option<&'static ScalarKernel>]),
+}
+
+impl ScalarAdapters {
+    #[cfg(test)]
+    pub(crate) fn owned_mut(&mut self) -> &mut Vec<Option<ScalarKernel>> {
+        let Self::Owned(table) = self else { panic!("expected owned adapters") };
+        table
+    }
+    #[inline]
+    pub(crate) fn get(&self, id: usize) -> Option<&ScalarKernel> {
+        match self {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+            Self::Owned(entries) => entries.get(id)?.as_ref(),
+            Self::Linked(entries) => *entries.get(id)?,
+        }
+    }
+    fn valid_length(&self, count: usize) -> bool {
+        match self {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+            Self::Owned(entries) => entries.len() == count,
+            Self::Linked(entries) => entries.len() <= count,
+        }
+    }
+}
+
 /// Trusted, statically linked native functions for one verified program.
 #[derive(Clone, Debug)]
 pub struct CompiledProgram {
     pub(crate) fingerprint: u64,
-    pub(crate) functions: Vec<NativeFunction>,
-    pub(crate) scalar_kernels: Vec<Option<ScalarKernel>>,
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+    pub(crate) functions: std::borrow::Cow<'static, [NativeFunction]>,
+    #[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+    pub(crate) functions: &'static [NativeFunction],
+    pub(crate) scalar_kernels: ScalarAdapters,
     // Sparse immutable metadata remains in flash and is shared by thread clones.
     property_kernels: &'static [(u32, PropertyKernel)],
     // Zero selects ABI v8. The ABI v9 feature word is checked at attach.
@@ -493,12 +544,13 @@ impl CompiledProgram {
     /// match `Package::aot_ir()`. Native pointers must remain valid for the entire
     /// runtime lifetime. The fingerprint detects mistakes; it authenticates
     /// neither native code nor untrusted packages.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
     pub unsafe fn new(fingerprint: u64, functions: Vec<NativeFunction>) -> Self {
         Self {
             fingerprint,
-            scalar_kernels: vec![None; functions.len()],
+            scalar_kernels: ScalarAdapters::Owned(vec![None; functions.len()]),
             property_kernels: &[],
-            functions,
+            functions: functions.into(),
             features: 0,
             fast_only: false,
         }
@@ -508,7 +560,9 @@ impl CompiledProgram {
     /// # Safety
     /// The `new` contract applies. Each adapter must have the declared exact
     /// scalar signature and execute the complete indicated nontrapping prefix,
-    /// ending at RETURN, without allocation, callbacks, captures or side effects.
+    /// ending at RETURN, without allocation, callbacks, cell reads or side effects.
+    /// Verified immutable capture scalars, if any, prefix the adapter parameters.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
     pub unsafe fn new_with_scalar_kernels(
         fingerprint: u64,
         functions: Vec<NativeFunction>,
@@ -517,8 +571,8 @@ impl CompiledProgram {
         Self {
             fingerprint,
             property_kernels: &[],
-            functions,
-            scalar_kernels,
+            functions: functions.into(),
+            scalar_kernels: ScalarAdapters::Owned(scalar_kernels),
             features: 0,
             fast_only: false,
         }
@@ -531,6 +585,7 @@ impl CompiledProgram {
     /// helper, including its fallback branch. Runtime guards preserve aliases,
     /// descriptors, quotas, cancellation and original instruction accounting.
     /// Matching a source name or TypeScript annotation is not a valid proof.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
     pub unsafe fn new_with_kernels(
         fingerprint: u64,
         functions: Vec<NativeFunction>,
@@ -539,11 +594,32 @@ impl CompiledProgram {
     ) -> Self {
         Self {
             fingerprint,
-            functions,
-            scalar_kernels,
+            functions: functions.into(),
+            scalar_kernels: ScalarAdapters::Owned(scalar_kernels),
             property_kernels,
             features: 0,
             fast_only: false,
+        }
+    }
+
+    /// Link the firmware's immutable call tables directly from flash.
+    ///
+    /// # Safety
+    /// The same contract as new_with_kernels applies to every function and
+    /// adapter. An omitted suffix of the adapter table means no adapters.
+    pub unsafe fn new_with_fixed_kernels(
+        fingerprint: u64,
+        functions: &'static [NativeFunction],
+        scalar_kernels: &'static [Option<&'static ScalarKernel>],
+        property_kernels: &'static [(u32, PropertyKernel)],
+    ) -> Self {
+        Self {
+            fingerprint,
+            functions: functions.into(),
+            scalar_kernels: ScalarAdapters::Linked(scalar_kernels),
+            property_kernels,
+            features: 0,
+            fast_only: true,
         }
     }
 
@@ -584,7 +660,7 @@ impl CompiledProgram {
 
     pub(crate) fn validate(&self, package: &Package) -> Result<(), String> {
         if self.functions.len() != package.functions.len()
-            || self.scalar_kernels.len() != self.functions.len()
+            || !self.scalar_kernels.valid_length(self.functions.len())
             || self.property_kernels.len() > self.functions.len()
             || match self.features {
                 0 => self.fingerprint != package.identity.get(package),
@@ -596,8 +672,8 @@ impl CompiledProgram {
         {
             return Err("native code does not match the verified package".into());
         }
-        for (function, kernel) in package.functions.iter().zip(&self.scalar_kernels) {
-            let Some(kernel) = kernel else {
+        for (id, function) in package.functions.iter().enumerate() {
+            let Some(kernel) = self.scalar_kernels.get(id) else {
                 continue;
             };
             let count = kernel.instructions as usize;
@@ -621,7 +697,7 @@ impl CompiledProgram {
                 || (kernel.depth > 1 && count <= kernel.return_pc as usize + 1)
                 || function.is_async
                 || function.is_generator
-                || function.captures != 0
+                || (function.captures != 0 && self.features & FEATURE_TYPED == 0)
                 || function.receives_this
                 || function.rest_index.is_some()
                 || function.handler_count() != 0
@@ -728,7 +804,7 @@ impl Package {
             abi_version: ABI_VERSION,
             fingerprint: self.identity.get(self),
             constants: self
-                .constants
+                .constants()
                 .iter()
                 .map(|constant| match constant {
                     super::Value::Undefined => Constant::Undefined,
@@ -887,8 +963,8 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         // Preserve the v8 identity byte for byte, including rollback builds.
         hash.number(ABI_VERSION as usize);
     }
-    hash.number(package.constants.len());
-    for value in &package.constants {
+    hash.number(package.constants().len());
+    for value in package.constants() {
         hash.value(value);
     }
     hash.number(package.states.len());
@@ -1052,6 +1128,23 @@ pub unsafe extern "C" fn uvm_aot_packed_window(
     ptr
 }
 
+/// Exact typed-view lease. A mismatch returns a null pointer and length zero.
+/// # Safety
+/// The caller must keep the owner rooted and unchanged, with exclusive access
+/// until the next checked access or region exit. No calls, heap effects,
+/// suspension or reentry may intervene except non-reentrant checkpoints.
+/// Only native-endian unaligned accesses of the given kind at in-range
+/// element indices are permitted. Length must point to a writable u32.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_numeric_window(
+    ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
+) -> *mut u8 {
+    let (ptr, count) = machine(ctx).numeric_window(receiver as usize, kind)
+        .unwrap_or((std::ptr::null_mut(), 0));
+    length.write(count);
+    ptr
+}
+
 /// Acquire a writable numeric Buffer/DataView window after a checked write.
 /// # Safety
 /// Keep the receiver register rooted and immutable. No other access to the
@@ -1077,6 +1170,14 @@ pub unsafe extern "C" fn uvm_aot_byte_store_window(
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_tick(ctx: *mut Context, function: u32, pc: u32) -> i32 {
     machine(ctx).tick(function as usize, pc as usize)
+}
+
+/// Release a compiler-proven set of dead owning slots.
+/// # Safety
+/// The caller must pass a live native frame and its verified register mask.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_release(ctx: *mut Context, first: u32, mask: u32) {
+    machine(ctx).release_slots(first as usize, mask);
 }
 
 /// Enter an unlimited-budget native frame at `pc` (0, or a verified
@@ -1433,6 +1534,10 @@ pub unsafe extern "C" fn uvm_aot_catch(ctx: *mut Context, register: u32) -> i32 
     machine(ctx).catch_value(register as usize)
 }
 
+/// Host-emitted ABI 9 hint only. Never a package operand. The callee
+/// cannot assign, transfer, release or return a borrowed argument slot.
+pub const BORROW_SUFFIX: usize = 1 << 31;
+
 /// Prepare bounded managed parameters before a direct native function call.
 /// # Safety
 /// See the module's native execution contract.
@@ -1687,6 +1792,8 @@ pub const MOVE_LAST_STRING: usize = 1;
 /// The destination is also retained. Only leaf values without outgoing
 /// application references or external finalizers may use this transfer.
 pub const MOVE_LAST_LEAF: usize = 2;
+/// The source is dead at the successor. Transfer ownership and its charge.
+pub const MOVE_OWNED: usize = 3;
 operation!(uvm_aot_move, 3);
 operation!(uvm_aot_add, 4);
 operation!(uvm_aot_sub, 5);
@@ -1728,6 +1835,9 @@ operation!(uvm_aot_cell_get, 38);
 operation!(uvm_aot_cell_set, 39);
 operation!(uvm_aot_invoke, 40);
 operation!(uvm_aot_async_call, 41);
+/// Private fixed-code operand. A decline must leave the continuation untouched:
+/// the caller still has native locals to spill before the ordinary c=0 await.
+pub const AWAIT_READY_ONLY: usize = 1;
 operation!(uvm_aot_await, 42);
 operation!(uvm_aot_promise_new, 43);
 operation!(uvm_aot_promise_resolve, 44);
@@ -1742,6 +1852,72 @@ operation!(uvm_aot_date_parse, 52);
 operation!(uvm_aot_date_utc, 53);
 operation!(uvm_aot_buffer_op, 54);
 operation!(uvm_aot_value_op, 55);
+
+macro_rules! json_operation {
+    ($name:ident, $selector:literal, $feature:literal) => {
+        /// The verified operands name the input and optional schema registers.
+        /// # Safety
+        /// See the module's native execution contract.
+        #[cfg(any(not(target_os = "espidf"), feature = $feature))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, input: u32, schema: u32) -> i32 {
+            machine(ctx).json_native::<$selector>(dst as usize, input as usize, schema as usize)
+        }
+    };
+}
+
+json_operation!(uvm_aot_json_parse, 129, "json-parse");
+json_operation!(uvm_aot_json_parse_typed, 209, "json-decode");
+json_operation!(uvm_aot_json_decode, 210, "json-decode");
+
+macro_rules! collection_read {
+    ($name:ident, $selector:literal) => {
+        /// Operands are register offsets in the current verified frame.
+        /// # Safety
+        /// See the module's native execution contract.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, source: u32, key: u32) -> i32 {
+            machine(ctx).collection_read::<$selector>(dst as usize, source as usize, key as usize)
+        }
+    };
+}
+
+collection_read!(uvm_aot_map_get, 161);
+collection_read!(uvm_aot_map_has, 163);
+collection_read!(uvm_aot_set_has, 169);
+collection_read!(uvm_aot_cursor_next, 214);
+collection_read!(uvm_aot_cursor_done, 215);
+collection_read!(uvm_aot_cursor_key, 216);
+collection_read!(uvm_aot_cursor_value, 217);
+
+macro_rules! number_lookup {
+    ($name:ident, $selector:literal) => {
+        /// The verified key temporary is passed directly, without a frame slot write.
+        /// # Safety
+        /// See the module's native execution contract. Output must address
+        /// aligned storage disjoint from ctx. Read it only on OK.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            ctx: *mut Context, dst: u32, source: u32, key: f64, tag: u32, out: *mut u64,
+        ) -> i32 {
+            let mut bits = 0;
+            let result = machine(ctx).number_lookup::<$selector>(
+                dst as usize, source as usize, key, tag, &mut bits,
+            );
+            if result == OK {
+                out.write(bits);
+            }
+            result
+        }
+    };
+}
+
+number_lookup!(uvm_aot_map_get_number, 161);
+number_lookup!(uvm_aot_map_has_number, 163);
+number_lookup!(uvm_aot_set_has_number, 169);
+
 operation!(uvm_aot_invoke_array, 56);
 operation!(uvm_aot_invoke_method, 57);
 operation!(uvm_aot_invoke_method_array, 58);
@@ -1752,6 +1928,27 @@ operation!(uvm_aot_tag_test, 68);
 // BOX uses uvm_aot_move. The representation change is a host-side fact.
 operation!(uvm_aot_unbox, 70);
 operation!(uvm_aot_struct_new, 72);
+
+/// Allocate the backing words for a compiler-proven sealed scalar record.
+/// Null signifies a trap at STRUCT_NEW. The owner frame retains the record.
+/// # Safety
+/// Only trusted paired AOT code may use this entry. Write every field once
+/// at its verified offset and width before any service call or branch out
+/// of the initialization block. Never access the address afterwards.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_alloc_scalar(
+    ctx: *mut Context, dst: u32, layout: u32,
+) -> *mut u8 {
+    let owner = machine(ctx);
+    match owner.alloc_scalar(dst as usize, layout as usize) {
+        Ok(address) => address,
+        Err(message) => {
+            owner.scalar_trap(message);
+            std::ptr::null_mut()
+        }
+    }
+}
 operation!(uvm_aot_field_get, 73);
 operation!(uvm_aot_field_set, 74);
 operation!(uvm_aot_seq_get, 81);

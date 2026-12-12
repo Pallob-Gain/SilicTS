@@ -897,7 +897,7 @@ So far the worktree has:
 
 ### 6.5 S2a: typed heap, structs, classes, interfaces, methods
 
-**Status:** Sealed scalar classes and records, direct field and accessor calls, private fields, nonescaping mixed record locals and readonly module fields are implemented. Interface adapters can resolve targets per caller. General escaping mixed records, mutable module statics and virtual dispatch tables remain open.
+**Status** — Closed scalar class instances use fixed field offsets, including eligible instances retained in arrays. A sealed construction site can reserve one body and emit native stores. The compiler can replace suitable local, loop-carried and startup-only module objects with registers and resolve finite constructor choices. Mixed records can combine packed scalars with managed references. Eligible private consumers of a module instance share a direct receiver, including a single local `const` alias. General persistent module storage, unrestricted mixed layouts and full virtual dispatch tables remain open.
 
 **Goal:** objects have fixed layouts in one typed heap used by both executors, and calls are direct. This replaces property lookup, shapes and dictionaries for typed code.
 
@@ -969,11 +969,11 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.6 S2b: typed JSON decode
 
-**Status:** The [typed decoder](../collections-guide.md#typed-json-input) handles UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. Equivalent schemas share storage. General mixed object sinks and live service measurements remain open.
+**Status** — The [typed decoder](../collections-guide.md#typed-json-input) accepts UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. The compiler shares schemas, selects ordered direct stores for eligible records and prebuilds bounded flat literal records. A four-byte ASCII scan, borrowed key comparisons and lazy duplicate tracking reduce work on dynamic input. Byte, shape and quota checks still apply. Live service measurements remain open.
 
 ### 6.7 S2c: native lists, bytes, strings, loops
 
-**Status:** Dense numbers, numeric map and reduce callbacks, direct push, checked byte loads and stores, native PackedArray reads for all ten primitive kinds and literal switches are implemented. A dominating length test can remove the duplicate bounds comparison for eligible reads. General callbacks, wider ordinary typed arrays, packed stores and broader bounds proofs remain open.
+**Status** — Dense lists, numeric callback loops, packed reads and writes and ordinary numeric buffer views have native paths. Proven windows preserve subview offsets and skip redundant bounds checks. Map and Set use insertion-ordered cursors and an adaptive index. The compiler can project a private next result, cache a loop-invariant lookup at first use and pass changing single-use numeric keys to native lookups. A growing sum no longer discards proven integer bounds for independent counters. Generic callbacks, observable iterator results and aliasing or resizing loops retain checked paths.
 
 **Goal:** arrays, buffers and strings are accessed like C++: dense, with known element kinds and hoisted bounds checks. See items [9](#9-strings) and [10](#10-arrays).
 
@@ -1015,7 +1015,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.8 S2d: gate legacy machinery out of UVM38 fixed firmware
 
-**Status:** Fixed firmware can omit unused collections, array transforms and ends, reflection, structured native replies, string and math operations and selected class operations. Ordinary objects and unproven calls still require general lookup.
+**Status** — Fixed firmware omits unreachable operations including unused object creation, get/set, accessor probes, conversions, bitwise operations and collections. Fixed registrations share immutable tables. Field-only programs can omit the packed allocator. Verification rejects unrequested property helpers. Dynamic property use and observable prototypes still require their implementation.
 
 **Goal and win:** UVM38 fixed images stop linking shapes, packed records, prototype chains, property kernels, bridges and ABI v8 helpers. Est. −40-150 KB of `uvm_runtime`.
 
@@ -1032,7 +1032,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.9 S3a: native calling convention, SSA references, Rule L
 
-**Status:** Selected scalar kernels use private calls, contiguous windows avoid argument copies and synchronous calls share an arena. [Liveness](../spec/package-v38.md#reference-lifetimes) supports final transfers and suspension releases. General reference SSA and wider borrowing require more quota and unwind validation.
+**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. General reference SSA, broader borrowing and shared unwind ladders remain open.
 
 **Goal:** native references live in SSA registers, with inline retain and release, +0 borrowed parameters, `fastcc` typed calls, and string constants as flash addresses.
 
@@ -1062,7 +1062,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
   - a new `tests/quota-parity.test.mjs` (the same allocation index fails in both executors);
   - collector stress;
   - depth-32 parity;
-  - `tools/typed-fuzz.mjs`;
+  - [seeded differential checks](../../tools/typed-fuzz.mjs) against Node, checked interpretation and native execution,
   - `tests/thread-stacks.test.mjs`.
 - **Board:** the call, field, allocation and string cases; native stack high water; the size audit.
 
@@ -1072,7 +1072,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.10 S3b: typed closures, cells, callbacks, native shims, LVGL bindings
 
-**Status:** Eligible local arrows use direct calls or inline numeric capture operations. Widget handlers transfer captures and inputs directly to callee slots. Bindings and owner turns reuse masks. Generated callback entry points, typed cells and general native shims remain open.
+**Status** — Selected local arrows and read-only scalar captures use direct native entries with capture arguments and shared function bodies. Widget handlers transfer captures and inputs directly to callee slots. Bindings and owner turns reuse masks. Mutable capture cells, general typed callback entry points and direct native shims for all signatures remain open.
 
 **Win (est.):** closure call about 1 µs; `timer.getMicroseconds` 19 µs → 60-150 cycles; widget binding refresh without `display()` allocation.
 
@@ -1102,7 +1102,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.11 S4: typed async and generator frames
 
-**Status:** Sparse frames pack exact-width scalar runs. Suspension masks preserve success, rejection and cleanup inputs. Small settled results can remain inline. Eligible plain generators use cursor steps. General protocol calls still create results.
+**Status** — Sparse resumable frames pack scalars at their verified widths. Small settlements stay inline. Eligible counted generators lower to loops, and proven private async iteration skips redundant protocol work while retaining a real await. A resumed owner can reuse its frame when no Promise job is ahead of it. Verified scalar loops defer spills until suspension or a managed consumer. General protocols, escaping results and unproved continuations retain managed state.
 
 **Win (est.):**
 - no boxing on resume (77-117 registers in the VA's `open`, `reply` and `talk`);
@@ -1129,7 +1129,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.12 S5: measured refinements
 
-**Status:** The speed profile supports bounded reuse of scalar and numeric list blocks. Fixed strings, layouts and suspension masks live in flash. [Board measurements](es3c28p-typed-checks.md) cover Xtensa binary64 scaling and the combined changes. General pools and additional statics remain open.
+**Status** — The speed profile reuses bounded scalar and numeric list blocks and an eligible JSON record. Fixed firmware borrows immutable registration tables, strings, layouts and suspension masks. Pools containing only scalar literals, linked strings, symbols and record descriptors are built at compile time. Two same-sized scalar blocks may share the existing 256-byte reuse budget. [Board measurements](es3c28p-typed-checks.md) cover the actual costs. General pooling, composite constant tables, additional string-enum promotion and host-only panic text remain open.
 
 | Refinement | Win (est.) |
 |---|---|

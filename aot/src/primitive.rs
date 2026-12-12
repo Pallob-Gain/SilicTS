@@ -216,6 +216,7 @@ mod tests {
                 arity: 0,
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
+                releases: Vec::new(),
                 clock_import: None,
                 captures: 0,
                 is_async: false,

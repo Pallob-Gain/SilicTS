@@ -2,6 +2,10 @@
 import ts from 'typescript';
 import { reserveLayout } from './records.mjs';
 import { projectClasses } from './scalar-classes.mjs';
+import { constructorPlans } from './class-layouts.mjs';
+import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
+import { retainedClasses } from './retained-classes.mjs';
+import { directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
 const K = ts.SyntaxKind;
@@ -44,10 +48,13 @@ function chainRead(node) {
 // allocation while the binding is still in its temporal dead zone. A call
 // before the declaration can enter a hoisted function that constructs it.
 function dataClass(node) {
-	return ts.isClassDeclaration(node) && node.name && !node.heritageClauses?.length &&
+	return ts.isClassDeclaration(node) && node.name &&
+		!node.heritageClauses?.some(c => c.token !== K.ImplementsKeyword) &&
 		!node.modifiers?.length && node.members.every(member =>
 			ts.isConstructorDeclaration(member) || ts.isSemicolonClassElement(member) ||
-			ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) && !member.initializer &&
+			ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && !member.modifiers?.length &&
+				!!member.body && !member.asteriskToken ||
+			ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) &&
 			!member.questionToken && !member.modifiers?.some(m => m.kind !== K.ReadonlyKeyword && m.kind !== K.PublicKeyword));
 }
 function inert(node) {
@@ -86,6 +93,54 @@ function eraseDataClasses(compiler, uses, constructors, closed) {
 	return { erased, layouts };
 }
 
+// A const module binding can carry mutable fields. Pass the same instance
+// to private consumers if the entire call chain starts after initialization.
+// A reference as a value, a deferred callback or an earlier call would need
+// the original cell, including its temporal-dead-zone check.
+function moduleConsumers(compiler, root, pending, sites, uses) {
+	const source = root.getSourceFile(), consumers = new Set();
+	const owner = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent));
+	const symbol = compiler.resolveSymbol(root.name);
+	let references = uses.get(symbol)?.length ?? 0;
+	// A local const alias is just another register in the consumer. Count
+	// its initializer once, require every other reference to be an own-field
+	// access, and never follow a second alias or a captured local.
+	for (const alias of pending.slice(1)) {
+		const fn = owner(alias), local = compiler.resolveSymbol(alias.name), reads = uses.get(local);
+		if (!fn || !ts.isVariableStatement(alias.parent.parent) || !(alias.parent.flags & ts.NodeFlags.Const) ||
+			!ts.isIdentifier(alias.initializer) || compiler.resolveSymbol(alias.initializer) !== symbol ||
+			!reads?.length || compiler.asyncLanguage.captured.has(local) ||
+			reads.some(read => read.pos < alias.end || owner(read) !== fn)) return;
+		references += reads.length;
+	}
+	if (references !== sites.length + pending.length - 1) return;
+	function reachedAfterInit(node) {
+		if (node.getSourceFile() !== source) return false;
+		const fn = owner(node);
+		if (!fn) return node.pos >= root.end;
+		if (!ts.isFunctionDeclaration(fn) || fn.parent !== source || !fn.name || !fn.body ||
+			fn.modifiers?.length || fn.asteriskToken || fn.typeParameters || !compiler.graph.functions.has(fn) ||
+			compiler.asyncLanguage.namedValues.has(fn) || fn.parameters.some(p =>
+				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) return false;
+		consumers.add(fn);
+		return true;
+	}
+	for (const [site] of sites) if (!ts.isIdentifier(site.expression) || !reachedAfterInit(site)) return;
+	let startup = false;
+	for (const fn of consumers) {
+		const symbol = compiler.resolveSymbol(fn.name), calls = uses.get(symbol);
+		if (symbol?.declarations?.length !== 1 || !calls?.length) return;
+		for (const id of calls) {
+			const call = id.parent;
+			if (!ts.isCallExpression(call) || call.expression !== id || chainRead(call) ||
+				call.arguments.some(ts.isSpreadElement) || compiler.graph.functionDeclaration(id) !== fn ||
+				!reachedAfterInit(call)) return;
+			if (!owner(call)) startup = true;
+		}
+	}
+	if (startup) return consumers;
+}
+
 // A one-argument data projection can be replaced at a closed call site.
 // Its parameter annotation is only a cross-check. The caller has to prove
 // each own property, its writers and every alias of the concrete receiver.
@@ -120,6 +175,44 @@ function projection(compiler, call, argument, own) {
 	if (left?.kind === NUMBER && right?.kind === NUMBER) return { decl, left, right, op };
 }
 
+// Inline a single numeric expression only after proving all fields from the
+// actual receiver, the exact method body and every alias and write. Reads
+// happen after evaluating the arguments, including any argument side effects.
+function methodProjection(compiler, call, method, receiver, own, scalar) {
+	if (!method || chainRead(call) || call.typeArguments || method.typeParameters || method.asteriskToken ||
+		method.modifiers?.some(m => m.kind === K.AsyncKeyword) || method.body?.statements.length !== 1 ||
+		method.parameters.length !== call.arguments.length || method.parameters.length > 2) return;
+	const checker = compiler.checker;
+	const params = new Map();
+	for (const [index, param] of method.parameters.entries()) {
+		if (!ts.isIdentifier(param.name) || param.name.text === 'this' || param.initializer ||
+			param.questionToken || param.dotDotDotToken || ts.isSpreadElement(call.arguments[index]) ||
+			checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.Number ||
+			scalar(call.arguments[index]) !== NUMBER) return;
+		params.set(compiler.resolveSymbol(param.name), index);
+	}
+	const stmt = method.body.statements[0], sig = checker.getSignatureFromDeclaration(method);
+	if (!sig || checker.getReturnTypeOfSignature(sig).flags !== ts.TypeFlags.Number ||
+		!ts.isReturnStatement(stmt) || !stmt.expression) return;
+	const expression = inner(stmt.expression);
+	if (!ts.isBinaryExpression(expression)) return;
+	const op = expression.operatorToken.kind;
+	if (![K.PlusToken, K.MinusToken, K.AsteriskToken].includes(op)) return;
+	function operand(raw) {
+		const node = inner(raw);
+		if (ts.isNumericLiteral(node) && scalar(node) === NUMBER) return { literal: Number(node.text) };
+		if (ts.isIdentifier(node)) {
+			const arg = params.get(compiler.resolveSymbol(node));
+			if (arg !== undefined) return { arg };
+		}
+		const key = keyOf(node);
+		if (key && node.expression.kind === K.ThisKeyword && !node.questionDotToken && own.get(key) === NUMBER &&
+			checker.getTypeAtLocation(node).flags === ts.TypeFlags.Number) return { key, kind: NUMBER };
+	}
+	const left = operand(expression.left), right = operand(expression.right);
+	if (left && right && (left.key || right.key)) return { decl: method, receiver, left, right, op };
+}
+
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a
 // closed family of concrete allocations, stable data descriptors and exact
 // values on every write. Never derive that proof from a structural annotation.
@@ -131,27 +224,11 @@ export function typedHeapSites(compiler, classes) {
 		return primitive.typeKind(type) || (type.flags & ts.TypeFlags.NumberLike ? NUMBER :
 			type.flags & ts.TypeFlags.BooleanLike ? BOOL : 0);
 	}
-	function copiesFor(node) {
-		if (!ts.isIdentifier(node.expression) || !node.arguments?.length || node.arguments.length > 31 ||
-			node.arguments.some(ts.isSpreadElement)) return;
-		const declaration = compiler.resolveSymbol(node.expression)?.valueDeclaration;
-		if (!declaration || !ts.isClassDeclaration(declaration) || !ts.isSourceFile(declaration.parent)) return;
-		const record = classes.records.get(declaration);
-		const copies = record && classes.initialFieldCopies(record);
-		if (!copies || copies.length !== node.arguments.length || copies.length !== record.constructor.parameters.length) return;
-		const layout = [];
-		for (const [index, copy] of copies.entries()) {
-			const param = record.constructor.parameters[index], key = copy.left.name.text;
-			const kind = kindOf(checker.getTypeAtLocation(copy.left));
-			if (!kind || !validKey(key) || param.questionToken || param.name.text !== copy.right.text) return;
-			// A native copy in the constructor converts its input. Do not
-			// bypass that conversion (or its trap) on an opaque argument.
-			if (kind < NUMBER && scalar(node.arguments[index]) !== kind) return;
-			layout.push([key, kind]);
-		}
-		constructors.set(node, layout);
-	}
+	const inputs = new Map(), moduleFields = new Map(), sharedInstances = new Map();
+	let startupSuspends = false;
 	function visit(node) {
+		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
+			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);
 		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
 			(node.expression.name.text === 'map' || node.expression.name.text === 'reduce') &&
@@ -165,7 +242,8 @@ export function typedHeapSites(compiler, classes) {
 				if (!classUses.has(decl)) classUses.set(decl, []);
 				classUses.get(decl).push(node);
 			}
-			if (decl && binding(decl) && decl.name !== node) {
+			if (decl && decl.name !== node && (binding(decl) ||
+				ts.isFunctionDeclaration(decl) && compiler.graph.functions.has(decl))) {
 				if (!uses.has(symbol)) uses.set(symbol, []);
 				uses.get(symbol).push(node);
 			}
@@ -209,7 +287,7 @@ export function typedHeapSites(compiler, classes) {
 		scalars.set(symbol, kind);
 		return kind;
 	}
-	function shape(node) {
+	function shape(node, receiver, previous) {
 		const own = new Map();
 		if (ts.isObjectLiteralExpression(node)) {
 			for (const field of node.properties) {
@@ -220,8 +298,11 @@ export function typedHeapSites(compiler, classes) {
 				own.set(key, scalar(ts.isPropertyAssignment(field) ? field.initializer : field.name));
 			}
 		} else if (constructors.has(node)) {
-			for (const [index, [key, kind]] of constructors.get(node).entries())
-				own.set(key, scalar(node.arguments[index]) === kind ? kind : 0);
+			for (const [index, [key, kind]] of constructors.get(node).entries()) {
+				const value = inputs.get(node)[index];
+				const actual = receiver ? nextFieldKind(compiler, value, receiver, previous, { scalar, inner, keyOf }) : scalar(value);
+				own.set(key, actual === kind ? kind : 0);
+			}
 		}
 		if (own.size) return own;
 	}
@@ -277,7 +358,7 @@ export function typedHeapSites(compiler, classes) {
 				if (ts.isBinaryExpression(access) && access.left === target && access.operatorToken.kind === K.EqualsToken &&
 					ts.isExpressionStatement(access.parent)) {
 					instances.push(inner(access.right));
-					const other = shape(inner(access.right));
+					const other = shape(inner(access.right), symbol, own);
 					if (!other || other.size !== own.size) return;
 					for (const [key, kind] of own) if (other.get(key) !== kind) return;
 					continue;
@@ -294,7 +375,16 @@ export function typedHeapSites(compiler, classes) {
 					continue;
 				}
 				const key = keyOf(access);
-				if (!key || access.expression !== target || !own.has(key)) return;
+				if (!key || access.expression !== target) return;
+				if (!own.has(key)) {
+					const method = methodSites.get(access)?.method, call = access.parent;
+					if (!method || !ts.isCallExpression(call) || call.expression !== access ||
+						(counts.get(method) ?? 0) + projected.length >= 2) return;
+					const plan = methodProjection(compiler, call, method, target, own, scalar);
+					if (!plan) return;
+					projected.push([call, plan]);
+					continue;
+				}
 				const property = outer(access), parent = property.parent;
 				if (asserted(parent) ||
 					ts.isDeleteExpression(parent) || ts.isCallExpression(parent) && parent.expression === property ||
@@ -329,12 +419,28 @@ export function typedHeapSites(compiler, classes) {
 			projections.set(call, plan);
 			counts.set(plan.decl, (counts.get(plan.decl) ?? 0) + 1);
 		}
+		if (exact && !observesPrototype && instances.length > 1 && own.size <= 8)
+			carriedClasses(compiler, root, pending, sites, localRecords, uses, { inner, outer });
 		// Scalar replacement of a small block-local record. Each occurrence
 		// must be one of the proved field accesses in this function. Counts
 		// exclude identity tests, aliases, constructor escapes and captures.
 		// Stay out of catch/finally and resumable scopes. A duplicated
 		// finalizer or a resumed function can have a different local frame.
 		const references = uses.get(compiler.resolveSymbol(root.name)) ?? [];
+		// Scalar replacement requires a single activation. Shared instances
+		// retain an actual layout and pass their reference to proven consumers.
+		if (!startupSuspends && exact && !observesPrototype && instances.length === 1 &&
+			own.size <= 8 && sites.some(([site]) => ts.isAssignmentTarget(outer(site))) &&
+			root.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(root.parent.parent) &&
+			ts.isSourceFile(root.parent.parent.parent)) {
+			if (compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name))) {
+				if (ts.isNewExpression(instances[0])) sharedInstances.set(root, { node: instances[0], pending, sites });
+			} else if (pending.length === 1 && references.length === sites.length &&
+				sites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
+				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
+					ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isTryStatement(parent))))
+				moduleFields.set(root, { node: instances[0], keys: [...own.keys()], sites });
+		}
 		const localSites = localReads.length ? [...sites, ...localReads] : sites;
 		// All recorded reads and writes must be accounted for. Never add
 		// reference slots to the scalar-only heap fallback.
@@ -357,14 +463,52 @@ export function typedHeapSites(compiler, classes) {
 			if (exact) sealed.add(node);
 		}
 	}
-	for (const node of allocations) copiesFor(node);
+	const planFor = constructorPlans(compiler, classes, classUses, kindOf, scalar, validKey);
+	for (const node of allocations) {
+		const plan = planFor(node);
+		if (!plan) continue;
+		constructors.set(node, plan.fields);
+		inputs.set(node, plan.inputs);
+	}
+	// A captured const is a value when every closure is created after its
+	// initializer in the same activation. Hoisted declarations, deeper
+	// captures, class environments and TDZ reads keep the shared cell.
+	// Only copy exact scalar producers into escaping closures. The separate
+	// module proof below may also forward a non-escaping instance reference.
+	const copiedCaptures = new Set();
+	for (const symbol of compiler.asyncLanguage.captured) {
+		const decl = symbol.valueDeclaration, reads = uses.get(symbol);
+		if (!decl || !binding(decl) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+			!decl.initializer || !reads?.length || !scalar(decl.name)) continue;
+		const statement = decl.parent.parent, block = statement.parent;
+		if (!ts.isVariableStatement(statement) || !ts.isBlock(block)) continue;
+		const owner = ts.findAncestor(block, ts.isFunctionLike);
+		if (!owner || ts.isClassElement(owner)) continue;
+		if (reads.every(read => {
+			if (read.pos < statement.end || ts.isAssignmentTarget(outer(read))) return false;
+			let nested = false;
+			for (let node = read.parent; node; node = node.parent) {
+				if (node === block) return true;
+				if (ts.isClassLike(node)) return false;
+				if (!ts.isFunctionLike(node)) continue;
+				if (nested || node.pos < statement.end ||
+					!(ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return false;
+				nested = true;
+			}
+			return false;
+		})) copiedCaptures.add(symbol);
+	}
+	const numberProducer = node => scalar(node) === NUMBER;
+	const methodSites = directMethodSites(compiler, classes.records, numberProducer);
 	for (const root of roots) prove(root);
+	if (constructors.size) retainedClasses(compiler, roots, {
+		inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
+	});
 	// Only unobservable storage may lose Array's holes and named properties.
 	// All aliases must retain the same plain number element type. A cast,
 	// opaque callback, spread, export or use by a reflective API cancels the whole
 	// allocation. Check scalar provenance independently of the declaration.
 	const lists = new Set(), listLoops = new Set(), listMaps = new Set(), listReductions = new Set(), listPops = new Set(), listPushes = new Set();
-	const numberProducer = node => scalar(node) === NUMBER;
 	function registerCallback(call) {
 		if (call.expression.name.text === 'reduce') {
 			listReductions.add(call);
@@ -465,8 +609,22 @@ export function typedHeapSites(compiler, classes) {
 		}
 	}
 	for (const root of roots) proveNumberList(root);
-	const heap = { constructors, fields, sealed, localRecords, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
+	const heap = { constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
 		...eraseDataClasses(compiler, classUses, constructors, closed) };
+	heap.moduleReceivers = new Map();
+	heap.moduleAliases = new Map();
+	for (const [root, { node, pending, sites }] of sharedInstances) {
+		if (!heap.layouts.has(node) || !sealed.has(node)) continue;
+		const consumers = moduleConsumers(compiler, root, pending, sites, uses);
+		if (!consumers) continue;
+		const symbol = compiler.resolveSymbol(root.name);
+		copiedCaptures.add(symbol);
+		for (const alias of pending.slice(1)) heap.moduleAliases.set(alias, symbol);
+		for (const fn of consumers) {
+			if (!heap.moduleReceivers.has(fn)) heap.moduleReceivers.set(fn, new Set());
+			heap.moduleReceivers.get(fn).add(symbol);
+		}
+	}
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,
 	});

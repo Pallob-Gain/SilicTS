@@ -768,6 +768,7 @@ class BootstrapCompiler extends Compiler {
 		this.generatorLanguage = new GeneratorLanguage(this);
 		this.classes.prepare?.();
 		if (this.packageVersion === 38) {
+			for (const symbol of this.typedHeap.copiedCaptures) this.asyncLanguage.captured.delete(symbol);
 			const { values, objects, reads } = moduleLiterals(this);
 			this.moduleLiterals = values;
 			this.moduleObjects = objects;
@@ -827,7 +828,9 @@ class BootstrapCompiler extends Compiler {
 			if(!fn.generator)this.primitiveLanguage.functionReturn(fn, declaration);
 			if (compile) { compile(fn); continue; }
 			if (this.components.declarations.has(declaration)) this.fail(declaration, 'Rendered components cannot be called as runtime functions');
-			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, { register: fn.register(declaration), cell: true, mutable: local.mutable });
+			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, {
+				register: fn.register(declaration), cell: !this.typedHeap?.copiedCaptures.has(symbol), mutable: local.mutable,
+			});
 			const capturedThisCell = fn.captureThis ? fn.register(declaration) : undefined;
 			if (fn.receivesThis) fn.thisRegister = fn.register(declaration);
 			const parameters = [];
@@ -838,6 +841,9 @@ class BootstrapCompiler extends Compiler {
 				parameters.push({ parameter, register });
 			}
 			fn.scalarParameters(declaration);
+			if (fn.parameterDispatch) {
+				fn.receiverTags = new Map(fn.parameterDispatch.map(({ selector }) => [selector, fn.register(selector)]));
+			}
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const { parameter, register } of parameters) {
@@ -907,8 +913,23 @@ class BootstrapCompiler extends Compiler {
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
 		fn.callSites.push({ function: callee.id, node });
+		const receivers = this.typedHeap?.moduleReceivers.get(declaration);
+		if (receivers && !callee.receivesThis && callee.captureSymbols?.length &&
+			callee.captureSymbols.every(symbol => receivers.has(symbol))) {
+			// The queued body already reserves the leading argument slots.
+			// All calls are direct, so pass the sealed instances in that order.
+			const prefix = callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
+			callee.captureCount = 0;
+			const args = this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
+			return fn.callValues(OP.CALL, callee.id, [...prefix, ...args], node);
+		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
 		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
+		for (const dispatch of callee.parameterDispatch ?? []) {
+			const tag = dispatch.tag.get(node);
+			if (tag === undefined) this.fail(node, 'Missing closed receiver selector for direct call');
+			args.push(fn.loadConstant(tag, node));
+		}
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
 		return fn.inlineArithmetic(callee, declaration, args, node) ??
 			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
@@ -1803,7 +1824,12 @@ class FunctionCompiler {
 	}
 	expression(node, primitiveKind = 0, skipPrimitive = false) {
 		const previous=this.sourceNode;this.sourceNode=node;
-		try{return this.compileExpression(node,primitiveKind,skipPrimitive);}finally{this.sourceNode=previous;}
+		try {
+			const read = this.loops.at(-1)?.tableRead;
+			if (read?.node === node && !primitiveKind && !skipPrimitive)
+				return this.compiler.collectionLanguage.cachedRead(this, read);
+			return this.compileExpression(node, primitiveKind, skipPrimitive);
+		} finally { this.sourceNode = previous; }
 	}
 	compileExpression(node, primitiveKind = 0, skipPrimitive = false) {
 		if (!skipPrimitive) {
@@ -1965,7 +1991,8 @@ class FunctionCompiler {
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
-		if (constant && this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
+		if (this.compiler.classes?.promoteModuleFields(this, declaration)) return;
+		if (this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
 		if (!this.local(declaration.name) && this.compiler.asyncLanguage?.captured.has(this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 			this.compiler.asyncLanguage.use(this, declaration);
 			const register = this.register(declaration); this.emit(OP.CELL, register, 65535);
@@ -1984,6 +2011,8 @@ class FunctionCompiler {
 	}
 	discardExpression(node) {
 		node = unwrapValue(node, this.compiler.packageVersion === 38);
+		const assign = this.recordAssignments?.get(node);
+		if (assign) return assign();
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
 			this.discardExpression(node.left); this.discardExpression(node.right);
 		} else this.expression(node);
@@ -2019,9 +2048,11 @@ class FunctionCompiler {
 		// Initializer closures retain their own environment, independently of
 		// the first iteration's condition and body.
 		if (isFor) this.iterationBindings(node.initializer);
+		const tableRead = this.compiler.collectionLanguage?.loopRead(this, node);
 		const start = this.instructions.length, condition = isFor ? node.condition : node.expression;
 		let exit = !isDo && condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
 		const loop = this.compiler.controlFlowLanguage.loopScope(this, node);
+		if (tableRead) loop.tableRead = tableRead;
 		this.loops.push(loop);
 		this.statement(node.statement);
 		this.loops.pop();

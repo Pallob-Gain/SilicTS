@@ -22,7 +22,7 @@ use frame_arena::Registers;
 
 struct SuspendedFrame {
     function: usize,
-    base: usize,
+    base: frame_arena::Caller,
     register_strings: usize,
     destination: usize,
 }
@@ -56,6 +56,8 @@ pub(super) struct Machine<'a> {
     // directly through the pointer returned by `uvm_aot_enter`.
     failure: aot::Position,
     resume: usize,
+    // Only an owner-resumed async frame may consume the next microtask in place.
+    turn_jobs: u16,
     base_depth: usize,
     compiled: Option<&'a CompiledProgram>,
     completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
@@ -230,6 +232,29 @@ impl Machine<'_> {
         }
     }
 
+    pub(super) fn release_slots(&mut self, first: usize, mut mask: u32) {
+        while mask != 0 {
+            let r = first + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(old) = self.registers[r].take() {
+                self.register_strings -= old.string_bytes();
+                #[cfg(feature = "reuse-json-block")]
+                if let Value::Object(object) = old {
+                    self.native.values.recycle_json(object);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    fn release_interpreted(&mut self, pc: usize) {
+        let rows = &self.functions[self.function_id].releases;
+        for row in rows[rows.partition_point(|row| (row.pc as usize) < pc)..].iter()
+            .take_while(|row| row.pc as usize == pc) {
+            self.release_slots(row.first as usize, row.dead);
+        }
+    }
+
     pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
         self.set_failure(self.function_id, pc);
         #[cfg(feature = "threading")]
@@ -364,7 +389,8 @@ impl Machine<'_> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
-        let range = arguments(window, self.registers.len()).ok_or("invalid call arguments")?;
+        let borrow = window & aot::BORROW_SUFFIX != 0;
+        let range = arguments(window & !aot::BORROW_SUFFIX, self.registers.len()).ok_or("invalid call arguments")?;
         let target = self.functions.get(callee).ok_or("invalid call target")?;
         if destination >= self.registers.len() || range.len() > target.registers {
             return Err("invalid call arguments".into());
@@ -393,7 +419,7 @@ impl Machine<'_> {
         // Reserve both halves before switching frames. Once enter succeeds
         // the caller descriptor must be installed without another allocation.
         self.suspended.try_reserve(1).map_err(|_| "call frame allocation failed")?;
-        let base = self.registers.enter(range, target.registers)?;
+        let base = self.registers.enter(range, target.registers, borrow)?;
         self.suspended.push(SuspendedFrame {
             function: self.function_id,
             base,
@@ -571,6 +597,9 @@ impl Machine<'_> {
             // Reading a captured cell only clones existing roots. A returned
             // string is still charged by assign; cell writes remain dirty.
             && OPCODE != 38
+            // A queued suspension invalidates explicitly. An in-place scalar
+            // resumption can only release roots from the current frame.
+            && OPCODE != 42
             // Synchronous invocation transfers the bound through the callee's
             // mutation guards; async/rest/resolver paths invalidate it before
             // allocating scheduler or rest storage.
@@ -595,10 +624,10 @@ impl Machine<'_> {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
         if OPCODE == 55 && matches!(b, 209 | 210) {
-            return match self.decode_json(a, b, c) {
-                Ok(status) => status,
-                Err(error) => self.trap(error),
+            let Some(args) = arguments(c, self.registers.len()).filter(|range| range.len() == 2) else {
+                return self.trap("invalid JSON decode arguments");
             };
+            return self.json_schema(a, b, args.start, args.start + 1);
         }
         if OPCODE == 55 {
             return match self.value_operation(a, b, c) {
@@ -659,6 +688,10 @@ impl Machine<'_> {
         buffers::packed_window(register(&self.registers, receiver).ok()?, kind)
     }
 
+    pub(super) fn numeric_window(&self, receiver: usize, kind: u32) -> Option<(*mut u8, u32)> {
+        buffers::numeric_window(register(&self.registers, receiver).ok()?, kind)
+    }
+
     pub(super) fn byte_store_window(&self, receiver: usize) -> Option<(*mut u8, u32)> {
         buffers::byte_store_window(register(&self.registers, receiver).ok()?)
     }
@@ -682,6 +715,33 @@ impl Machine<'_> {
         self.native.values.sequence_set(target, index, value, other)
     }
 
+    // No user code, call, yield or safepoint between allocation and the
+    // fixed emitter's stores. The old destination stays live through quota
+    // checks, exactly as it does for the interpreter's STRUCT_NEW.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize) -> Result<*mut u8> {
+        let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else {
+            return Err(typed::panic::typed_violation());
+        };
+        if self.native.collect_cycles_if_needed() { self.retained_storage = None; }
+        let charge = typed::heap::charge(layout);
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        // A scalar body contains no dynamic references. Grow the cached
+        // owner bound by its exact charge, refreshing queues on each call.
+        let other = if active + bound + charge < MAX_STRING_STORAGE_BYTES * 3 / 4 {
+            self.retained_storage = self.retained_storage.map(|n| n + charge);
+            0
+        } else {
+            self.retained_storage = None;
+            active + self.native.non_value_storage_bytes()
+        };
+        let record = self.native.values.reserve_native_struct(layout, other)?;
+        let address = record.init_address();
+        self.assign(dst, Value::Heap(record))?;
+        Ok(address)
+    }
+
     // A successful lease is scoped to a native region with an invariant
     // receiver and no other heap operations. See uvm_aot_scalar_field_slot.
     pub(super) fn scalar_field_slot(&self, receiver: usize, operand: usize) -> Option<*mut u8> {
@@ -701,6 +761,8 @@ impl Machine<'_> {
         let slot = match properties {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Properties::Packed(fields) => return fields.scalar_slot(index, kind),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Properties::Mixed(fields) => return fields.scalar_slot(index, kind),
             Properties::Shaped { slots, .. } => slots.get_mut(index)?,
             Properties::Dictionary(fields) => {
                 let field = fields.get_mut(index)?;
@@ -752,7 +814,7 @@ impl Machine<'_> {
             &target, key, self.function_id as u32, self.failure_pc() as u32,
         ).or_else(|| target.properties.find(key)).ok_or_else(typed::panic::typed_violation)?;
         if let Some((_, bits)) = incoming {
-            if target.properties.is_packed() {
+            if target.properties.is_packed() || target.properties.scalar_kind_at(slot, kind) {
                 if !target.properties.set_native_scalar_at(slot, kind, bits) {
                     return Err(typed::panic::typed_violation());
                 }
@@ -823,6 +885,17 @@ impl Machine<'_> {
                 55 if b == 211 => self.switch_result(c),
                 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 55 if b == 213 => self.number_pop_or(c),
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+                55 if matches!(b, 161 | 163 | 169) && c >> 16 == 2 => {
+                    let base = c & 0xffff;
+                    let owner = register(slots, base)?;
+                    let key = register(slots, base + 1)?;
+                    match b {
+                        161 => collections::lookup::<161>(owner, key),
+                        163 => collections::lookup::<163>(owner, key),
+                        _ => collections::lookup::<169>(owner, key),
+                    }
+                }
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
                 54 if b == 3 && c >> 16 == 1 => {
                     let length = buffers::element_length(register(slots, c & 0xffff)?)?;
@@ -837,7 +910,7 @@ impl Machine<'_> {
                         register(slots, base + 2)?, register(slots, base + 3)?];
                     self.native.buffers.operation(26, &args, 0)
                 }
-                54 if matches!(b, 7 | 36) => {
+                54 if matches!(b, 7 | 36 | 38..=46) => {
                     let args = arguments(c, slots.len()).ok_or("invalid buffer arguments")?;
                     if args.len() != 2 {
                         return Err("invalid buffer operation arguments".into());
@@ -845,7 +918,7 @@ impl Machine<'_> {
                     let value = buffers::read_index(
                         register(slots, args.start)?,
                         register(slots, args.start + 1)?,
-                        b == 36,
+                        b != 7,
                     )?;
                     Ok(self.buffer_result(value))
                 }
@@ -856,6 +929,28 @@ impl Machine<'_> {
             Ok(value) => value,
             Err(error) => return self.trap(error),
         };
+        self.commit_scalar(a, value, tag, out)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    pub(super) fn number_lookup<const OP: usize>(
+        &mut self, dst: usize, source: usize, key: f64, tag: u32, out: &mut u64,
+    ) -> i32 {
+        // Preserve VALUE_OP's collection point before borrowing the receiver.
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let value = register(&self.registers, source)
+            .and_then(|owner| collections::lookup_number::<OP>(owner, key));
+        match value {
+            Ok(value) => self.commit_scalar(dst, value, tag, out),
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[inline]
+    fn commit_scalar(&mut self, a: usize, value: Value, tag: u32, out: &mut u64) -> i32 {
         let bits = aot::produced_scalar(&value, tag);
         if let Err(error) = self.assign(a, value) {
             return self.trap(error);
@@ -914,15 +1009,57 @@ impl Machine<'_> {
         self.assign(destination, self.buffer_result(value))
     }
 
+    // Direct calls omit the general VALUE_OP argument window. Preserve its
+    // collection point before borrowing any register, including on failure.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+    #[inline]
+    pub(super) fn json_native<const OP: usize>(
+        &mut self, destination: usize, input: usize, _schema: usize,
+    ) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        if OP == 209 || OP == 210 {
+            return self.json_schema(destination, OP, input, _schema);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+        if OP == 129 {
+            return match self.json_raw(destination, input) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        self.trap("invalid native JSON operation")
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+    fn json_raw(&mut self, destination: usize, source: usize) -> Result<()> {
+        let Value::String(text) = register(&self.registers, source)? else {
+            return Err("expected a string".into());
+        };
+        self.retained_storage = None;
+        let other = *self.live_strings + self.register_strings + self.suspended_strings
+            + self.native.non_value_storage_bytes();
+        let value = self.native.values.parse_json(text, other)?;
+        self.assign(destination, value)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline]
+    fn json_schema(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> i32 {
+        match self.decode_json(destination, op, source, schema) {
+            Ok(status) => status,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // The decoder never re-enters application code. Only a schema or input
     // failure can reach a catch block. Budget failures remain terminal traps.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    fn decode_json(&mut self, destination: usize, op: usize, window: usize) -> Result<i32> {
-        let args = arguments(window, self.registers.len())
-            .filter(|range| range.len() == 2)
-            .ok_or("invalid JSON decode arguments")?;
-        let input = register(&self.registers, args.start)?;
-        let Value::JsonSchema(schema) = register(&self.registers, args.start + 1)? else {
+    fn decode_json(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> Result<i32> {
+        let input = register(&self.registers, source)?;
+        let Value::JsonSchema(schema) = register(&self.registers, schema)? else {
             return Err("JSON decoding requires a verified schema".into());
         };
         self.retained_storage = None;
@@ -1034,6 +1171,56 @@ impl Machine<'_> {
         })
     }
 
+    // Fixed LLVM binds each read to a concrete collection entry point.
+    // Match VALUE_OP's collection point and assignment quotas without
+    // creating a 32-argument window or invoking the general dispatcher.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    pub(super) fn collection_read<const OP: usize>(
+        &mut self, destination: usize, source: usize, key: usize,
+    ) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match self.read_collection::<OP>(destination, source, key) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn read_collection<const OP: usize>(
+        &mut self, destination: usize, source: usize, key: usize,
+    ) -> Result<()> {
+        let owner = register(&self.registers, source)?;
+        let value = if matches!(OP, 161 | 163 | 169) {
+            collections::lookup::<OP>(owner, register(&self.registers, key)?)?
+        } else {
+            // A numeric table step or an existing container alias adds no
+            // retained bytes. Check the combined bound before advancing. Any
+            // miss leaves the cursor intact for exact preflight below.
+            if matches!(OP, 214 | 216) {
+                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+                if active.saturating_add(bound) <= MAX_STRING_STORAGE_BYTES {
+                    if let Some(item) = collections::scalar_cursor::<OP>(owner) {
+                        return self.assign(destination, item);
+                    }
+                }
+            }
+            let other = if values::needs_storage_budget(OP) {
+                self.retained_storage = None;
+                *self.live_strings + self.register_strings + self.suspended_strings
+                    + self.native.non_value_storage_bytes()
+            } else {
+                0
+            };
+            self.native.values.cursor::<OP>(owner, other)?
+        };
+        self.assign(destination, value)
+    }
+
     fn value_operation(
         &mut self,
         destination: usize,
@@ -1052,6 +1239,17 @@ impl Machine<'_> {
         let range =
             arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
         let count = range.len();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        match (operation, count) {
+            (161, 2) => return self.read_collection::<161>(destination, range.start, range.start + 1),
+            (163, 2) => return self.read_collection::<163>(destination, range.start, range.start + 1),
+            (169, 2) => return self.read_collection::<169>(destination, range.start, range.start + 1),
+            (214, 1) => return self.read_collection::<214>(destination, range.start, 0),
+            (215, 1) => return self.read_collection::<215>(destination, range.start, 0),
+            (216, 1) => return self.read_collection::<216>(destination, range.start, 0),
+            (217, 1) => return self.read_collection::<217>(destination, range.start, 0),
+            _ => {}
+        }
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         if (operation == 6 && count == 2) || (operation == 7 && count == 1) {
             if let Value::List(list) = register(&self.registers, range.start)? {
@@ -1072,19 +1270,14 @@ impl Machine<'_> {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
         if operation == 129 && count == 1 {
-            if let Value::String(text) = register(&self.registers, range.start)? {
-                self.retained_storage = None;
-                let other = *self.live_strings + self.register_strings + self.suspended_strings
-                    + self.native.non_value_storage_bytes();
-                let value = self.native.values.parse_json(text, other)?;
-                return self.assign(destination, value);
-            }
+            return self.json_raw(destination, range.start);
         }
         let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
         for (slot, id) in slots.iter_mut().zip(range) {
             *slot = register(&self.registers, id)?;
         }
         let args = &slots[..count];
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
         if operation == 2 {
             let array_store = values::scalar_array_store(args);
             let object_store = values::existing_data_store(args);
@@ -1242,6 +1435,12 @@ impl Machine<'_> {
             }
             3 => {
                 let source = register(&registers, b)?;
+                if c == aot::MOVE_OWNED && a != b {
+                    let charge = source.string_bytes();
+                    self.transfer_value(a, b)?;
+                    self.register_strings -= charge;
+                    return Ok(());
+                }
                 // An opaque slot may contain a handle, closure or cycle root.
                 // Only transfer leaf storage. Views retain their backing, and
                 // the verifier keeps this destination alive through frame exit.
@@ -1669,6 +1868,8 @@ impl Machine<'_> {
             if self.tick(self.function_id, pc) != OK {
                 return TRAP;
             }
+            #[cfg(not(target_os = "espidf"))]
+            self.release_interpreted(pc);
             let Instruction { opcode, a, b, c } = self.functions[self.function_id].code[pc];
             let status = match opcode {
                 14 => {
@@ -1812,7 +2013,7 @@ pub(super) fn invoke_thread(
         assets: &package.assets,
         functions: &package.functions,
         imports: &package.native_imports,
-        constants: &package.constants,
+        constants: package.constants(),
         states: &mut states,
         changed: &mut changed,
         budget,
@@ -1820,7 +2021,7 @@ pub(super) fn invoke_thread(
         live_strings: &mut live_strings,
         native,
         function_id: 0,
-        registers: vec![None; package.functions[0].registers].into(),
+        registers: Registers::default(),
         register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
@@ -1830,6 +2031,7 @@ pub(super) fn invoke_thread(
         error: None,
         failure: aot::Position::at(0, 0),
         resume: 0,
+        turn_jobs: 0,
         base_depth: 0,
         compiled,
         completion: None,
@@ -1917,7 +2119,9 @@ pub(super) fn execute_bound(
     compiled: Option<&CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
     let Inputs { captures, arguments, dependencies } = inputs;
-    if captures.len() + arguments.len() != functions[entry].arity {
+    if captures.len() != functions[entry].captures
+        || captures.len() + arguments.len() != functions[entry].arity
+    {
         return Err(ExecutionFailure {
             error: "application callback argument count mismatch".into(),
             function: functions[entry].name.to_string(),
@@ -1946,6 +2150,7 @@ pub(super) fn execute_bound(
         error: None,
         failure: aot::Position::at(entry, 0),
         resume: 0,
+        turn_jobs: 0,
         base_depth: 0,
         compiled,
         completion: None,
@@ -2126,6 +2331,7 @@ mod accounting_tests {
             error: None,
             failure: aot::Position::at(0, 0),
             resume: 0,
+            turn_jobs: 0,
             base_depth: 0,
             compiled: None,
             completion: None,
@@ -2133,6 +2339,30 @@ mod accounting_tests {
             generator: None,
         };
         test(&mut machine);
+    }
+
+    #[test]
+    fn borrowed_argument_charge_and_caller_survive_an_exception() {
+        let mut child = function(vec![instruction(16, 2, 0, 0)], 3);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
+        let mut native = NativeState::default();
+        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(14, Value::Cell(root.clone())).unwrap();
+            m.assign(15, Value::String("held".into())).unwrap();
+            let window = aot::BORROW_SUFFIX | (2 << 16) | 14;
+            m.push_frame(1, 14, window).unwrap();
+            assert_eq!(Rc::strong_count(&root), 2);
+            assert_eq!((m.register_strings, m.suspended_strings), (4, 4));
+            assert_eq!(m.throw_value(1), THROWN);
+            assert_eq!(m.finish_call(THROWN), THROWN);
+            assert_eq!(m.catch_value(2), OK);
+            assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+            assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert_eq!(m.registers[15], Some(Value::String("held".into())));
+        });
+        assert_eq!(Rc::strong_count(&root), 1);
     }
 
     #[test]
@@ -2186,7 +2416,7 @@ mod accounting_tests {
         let prototype = native.values.new_object(None, 0).unwrap();
         let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
         let constants = [
-            Value::RecordLayout(Rc::new(layout)),
+            Value::RecordLayout(record_layout::LayoutRef::new(layout)),
             Value::String("wide".into()),
             prototype.clone(),
             wide.clone(),
@@ -2231,6 +2461,70 @@ mod accounting_tests {
     }
 
     #[test]
+    fn collection_scalar_cursor_checks_combined_quota_before_advancing() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            m.value_operation(0, 160, 0).unwrap(); // new Map()
+            m.assign(1, Value::Number(4.0)).unwrap();
+            m.assign(2, Value::Number(9.0)).unwrap();
+            m.value_operation(3, 162, 3 << 16).unwrap();
+            m.assign(1, Value::Number(3.0)).unwrap(); // entries
+            m.value_operation(3, 173, 2 << 16).unwrap();
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            *m.live_strings = room + 1;
+            assert!(m.read_collection::<216>(2, 3, 0).unwrap_err().contains("storage"));
+            assert_eq!(m.registers[2], Some(Value::Number(9.0)));
+            *m.live_strings = room;
+            m.read_collection::<216>(2, 3, 0).unwrap();
+            assert_eq!(m.registers[2], Some(Value::Number(4.0)));
+            assert!(m.retained_storage.is_some());
+            m.read_collection::<217>(2, 3, 0).unwrap();
+            assert_eq!(m.registers[2], Some(Value::Number(9.0)));
+        });
+    }
+
+    #[test]
+    fn collection_scalar_reads_keep_nullish_and_mismatched_values_without_retry() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let optional_number = 11 | aot::SCALAR_OPTIONAL;
+            let mut bits = 0;
+            m.value_operation(0, 160, 0).unwrap(); // new Map()
+            m.assign(1, Value::Number(1.0)).unwrap();
+            assert_eq!(m.produce_scalar::<55>(2, 161, 2 << 16, optional_number, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(m.registers[2], Some(Value::Undefined));
+            m.assign(2, Value::Number(-0.0)).unwrap();
+            m.value_operation(3, 162, 3 << 16).unwrap();
+            assert_eq!(m.number_lookup::<163>(2, 0, 1.0, 12, &mut bits), OK);
+            assert_eq!(bits, 1);
+            assert_eq!(m.number_lookup::<161>(2, 0, -0.0, optional_number, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(m.registers[2], Some(Value::Undefined));
+            assert_eq!(m.number_lookup::<161>(2, 0, 1.0, optional_number, &mut bits), OK);
+            assert_eq!(bits, (-0.0f64).to_bits());
+            assert_eq!(m.produce_scalar::<55>(2, 163, 2 << 16, 12, &mut bits), OK);
+            assert_eq!(bits, 1);
+            assert_eq!(m.produce_scalar::<55>(2, 161, 2 << 16, optional_number, &mut bits), OK);
+            assert_eq!(bits, (-0.0f64).to_bits());
+            m.assign(2, Value::Bool(false)).unwrap();
+            m.value_operation(3, 162, 3 << 16).unwrap();
+            assert_eq!(m.number_lookup::<161>(2, 0, 1.0, optional_number, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(m.registers[2], Some(Value::Bool(false)));
+            // Destination overwrites the key. A fallback must consume the
+            // delivered value rather than retrying with the overwritten key.
+            assert_eq!(m.produce_scalar::<55>(1, 161, 2 << 16, optional_number, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(m.registers[1], Some(Value::Bool(false)));
+            m.value_operation(0, 167, 0).unwrap(); // new Set()
+            m.value_operation(3, 168, 2 << 16).unwrap();
+            assert_eq!(m.number_lookup::<169>(2, 0, 0.0, 12, &mut bits), OK);
+            assert_eq!(bits, 0); // false is a distinct key
+            assert_eq!(m.produce_scalar::<55>(0, 169, 2 << 16, 12, &mut bits), OK);
+            assert_eq!(bits, 1);
+            assert_eq!(m.registers[0], Some(Value::Bool(true)));
+            assert_eq!(m.produce_scalar::<55>(0, 169, 2 << 16, 12, &mut bits), TRAP);
+        });
+    }
+
+    #[test]
     fn string_switch_scalar_preserves_destination_and_checks_the_table() {
         let mut native = NativeState::default();
         let table = [1, 4, 0, 0, 4, 4, 0, 0, 1, 1, 1, 0, 1, 2, 2, 0, 1, 3, 3, 0, 1,
@@ -2255,7 +2549,7 @@ mod accounting_tests {
     #[test]
     fn uvm38_heap_uses_only_own_data_even_after_a_layout_miss() {
         let mut native = NativeState::default();
-        let layout = Rc::new(record_layout::Layout::new(vec![("x".into(), 1)]).unwrap());
+        let layout = record_layout::LayoutRef::new(record_layout::Layout::new(vec![("x".into(), 1)]).unwrap());
         let prototype = native.values.new_object(None, 0).unwrap();
         let Value::Object(parent) = &prototype else { panic!() };
         native.values.put_data(parent, "y", Value::Number(8.0), 0).unwrap();
@@ -2501,7 +2795,7 @@ mod accounting_tests {
                     "record" => {
                         let layout = record_layout::Layout::new(vec![("x".into(), 11)]).unwrap();
                         native.values.new_struct(
-                            &Rc::new(layout), &Value::Undefined, &[Some(Value::Number(42.0))], 0,
+                            &record_layout::LayoutRef::new(layout), &Value::Undefined, &[Some(Value::Number(42.0))], 0,
                         ).unwrap()
                     }
                     "list" => native.values.operation(212, &[&Value::Number(2.0)], 0).unwrap(),
@@ -2660,6 +2954,51 @@ mod accounting_tests {
                     }
                 });
             }
+        }
+    }
+
+    #[test]
+    fn immediate_await_respects_initial_suspension_and_the_owner_job_limit() {
+        let mut code = vec![instruction(42, 0, 0, 0); 1026];
+        code.push(instruction(16, 0, 0, 0));
+        let mut f = function(code, 1);
+        f.arity = 1;
+        f.is_async = true;
+        f.modern_values = true;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![f];
+        unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+            use crate::aot::*;
+            for pc in uvm_aot_resume_pc(ctx)..=1026 {
+                let tick = uvm_aot_tick(ctx, 0, pc);
+                if tick != OK { return tick; }
+                if pc == 1026 { return uvm_aot_return(ctx, 0); }
+                let status = uvm_aot_await(ctx, 0, 0, aot::AWAIT_READY_ONLY as u32);
+                if status == aot::SCALAR_DECLINED {
+                    return uvm_aot_await(ctx, 0, 0, 0);
+                }
+                if status != OK { return status; }
+            }
+            TRAP
+        }
+        let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+        for compiled in [None, Some(&abi)] {
+            let mut native = NativeState::default();
+            let mut metrics = Metrics::default();
+            execute_arguments(
+                &package.functions, 0, &[Value::Number(-0.0)], &[], &[], &mut [], &mut [],
+                0, &mut metrics, &mut 0, &mut native, &package.assets, compiled,
+            ).unwrap();
+            assert_eq!(native.asynchronous.tasks[0].pc, 1);
+            let completion = native.asynchronous.tasks[0].completion.clone();
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, compiled).unwrap();
+            assert_eq!(native.asynchronous.tasks.len(), 1);
+            assert_eq!(native.asynchronous.tasks[0].pc, 1025);
+            assert!(matches!(async_state::settlement(&completion), async_state::Settlement::Pending));
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, compiled).unwrap();
+            assert!(native.asynchronous.tasks.is_empty());
+            assert!(matches!(async_state::settlement(&completion),
+                async_state::Settlement::Fulfilled(Value::Number(n)) if n.to_bits() == (-0.0f64).to_bits()));
         }
     }
 

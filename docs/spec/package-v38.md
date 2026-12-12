@@ -62,6 +62,16 @@ The verifier checks every register bound, including the third read of `SEQ_SET` 
 
 The first argument of `STRUCT_NEW` is a class prototype, null for an ordinary literal or undefined for a sealed scalar record. Sealed allocations require the compiler to prove every field initializer and alias use. An ordinary layout hint allows the runtime to preserve a different incoming value by materializing normal properties. Sealed initialization rejects any incompatible value before publication.
 
+A tag-8 layout can designate up to two managed fields with kind 13.
+Their offsets count traced slots in declaration order, separately from
+the aligned numeric byte offsets. A mixed layout requires 1 through 32
+numeric bytes before final padding. Kind 13 cannot be used in a scalar
+field instruction or a sealed allocation. The compiler selects this
+layout for plain literals with at least two scalar fields and at most 31
+fields in total. Other literals use normal shapes. The collector traces
+each managed value and a change of scalar type materializes ordinary
+properties on the same object, preserving aliases.
+
 Both field operations use the layout kind numbering (primitive kinds 1–10, number 11, boolean 12). The package verifier rejects any nonzero high byte. Only [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops) may add a one-based field position to that byte after verification. Reads and writes require the receiver to have the requested own data property with the exact kind. Writes also require a writable slot. Invalid operations are terminal typed violations. A shape on a structural parameter alone gives no such proof. The [object layout guide](../object-layout-guide.md) covers storage, escape analysis and native loops.
 
 ### Compiled JSON schemas
@@ -86,6 +96,55 @@ Every node starts with a `u8` tag. Multibyte operands use little-endian byte ord
 | 12 | Boolean literal | `u8` flag (0 or 1) |
 | 13 | Numeric literal | Finite IEEE 754 `f64` |
 | 14 | SDK `Base64` | None. The input is a JSON string and the output is a mutable Buffer. |
+| 15 | Object with a compiled field plan | `u16` count, followed by a key string, `u8` child, `u8` sorted ordinal and `u8` action for each field in declaration order. |
+
+#### Literal input
+
+The compiler can construct a fresh ordinary `STRUCT_NEW` for
+`JSON.parse('{"x":1,"y":2}')` and its explicitly typed equivalent.
+Only a direct, complete string literal with a nonempty flat record of
+at most 16 distinct, unescaped keys and at most 4 KiB of UTF-8 qualifies.
+The record must fit a scalar or bounded mixed layout. A typed record
+must match every required key with no extras. Integer fields use the
+original decimal digits, including 64-bit values, with no wrapping.
+Floating-point fields require finite numbers. An uncertain f32 narrowing
+keeps the decoder. Fresh records preserve ordinary data properties, wire
+order and the usual enumeration of numeric keys.
+
+Invalid, duplicate, optional, dynamic and unsupported inputs and the
+result-returning `decode` API keep runtime decoding. Error order and input
+limits stay on those paths. Each optimized evaluation still pays normal
+container, property and live string charges. Source text and schema data
+omitted from the executable no longer consume storage quota.
+
+#### Compiled field plans
+
+The compiler uses the spare high byte of a child index for a key permutation.
+For each sorted position, its ordinal identifies the declared field with that
+rank in UTF-8 byte order. All indices must be valid and the resulting key
+sequence must be strictly increasing. This proves that every field occurs
+exactly once. The runtime checks the next expected wire key first. With at
+least eight fields it can binary-search out-of-order names. JSON property
+enumeration still follows input order.
+
+A general plan uses action 0 for required and 1 for optional fields. A flat
+plan uses only 2 for `number`, 3 for `string`, 4 for a primitive numeric
+kind and 5 for `boolean`. Each action must agree with its child node.
+Flat plans contain up to 64 required fields, including at least one string,
+with keys that need no JSON escaping. Scalar-only objects retain packed
+layout eligibility. Both encodings use the same number of bytes as tag 6.
+
+For an exact flat match the decoder builds the final value slots and charges
+the full logical record once. It shares immutable key metadata within one
+registry. An incomplete match leaves the decoder input and budgets untouched
+for the ordinary validation path. Untyped input can reuse the last flat key
+sequence only after validating every key and scalar again.
+
+A required nested record can share its final shape while its children
+decode. Each populated slot is still charged before the next child.
+If a key arrives out of order, the decoder preserves the populated prefix
+and resumes ordinary insertion in wire order. Optional or absent members
+never become invented properties.
 
 Object, tuple and union counts cannot exceed 256. Declared keys must be unique and at most 4,096 UTF-8 bytes each. A union needs at least two branches. Each branch must be selectable by token kind, distinct literal value or a shared required literal discriminator on object variants. A Base64 branch and another string branch would be ambiguous. An undeclared member is syntax-checked and skipped unless flag 1 requests rejection. Repeated declared keys fail. Optional fields may be absent, while explicit null requires a nullable schema.
 
@@ -115,6 +174,29 @@ A literal numeric default on `list.pop() ?? defaultValue` can use `VALUE_OP` 213
 
 Eligible `for...of` loops reread length so additions during iteration remain visible. A capture-free arithmetic `map` over a proven dense list snapshots length once and computes a separate result. The result has compact storage only when its own use proof succeeds. A capture-free arithmetic `reduce` over the same proven storage requires a numeric initial accumulator and preserves left-to-right order. Other callbacks keep the ordinary implementation.
 
+### Private built-in collection cursors
+
+Synchronous consumers can use these `VALUE_OP` selectors. Each accepts one
+built-in iterator register in `c = (1 << 16) | source` and writes to `a`.
+
+| Selector in `b` | Result |
+| --- | --- |
+| 214 | Advance once and return the item, or `undefined` at exhaustion. |
+| 215 | Read whether the iterator is exhausted without advancing. |
+| 216 | Advance a Map or Set entry iterator and return its key, skipping the temporary pair array. |
+| 217 | Read the current entry's value without advancing. Set entries repeat the key. |
+
+After 214 or 216 the compiler checks 215 so a yielded `undefined` still runs
+the body. A projected pair uses 216, 215 and then 217 only on the live branch.
+The compiler reads both components before binding user variables or invoking
+a callback. Selector 217 checks the source, mode and insertion identity and
+traps if the iterator lacks a current entry. Direct two-element bindings
+require a proven built-in source and no defaults, rest or nested bindings.
+A visible pair remains a fresh array. Direct built-in `next().value` and
+`next().done` projections can use 214 and 215. A visible `next()` result
+uses 174 and remains a fresh object. Custom protocols and asynchronous loops keep
+their own advancement and closing behavior.
+
 ### Plain generator cursors
 
 The [compiler](../../compiler/control-flow.mjs) can avoid allocating an `IteratorResult` per iteration of a synchronous `for...of` when it traces the source to an eligible generator call with no `yield*`. Both UVM38 cursor modes of `GENERATOR_RESUME` (64) read one register using `c = (1 << 16) | source`. They operate on the same generator instance.
@@ -124,7 +206,28 @@ The [compiler](../../compiler/control-flow.mjs) can avoid allocating an `Iterato
 | 3 | Advance once with `undefined`. Return the yielded value or `undefined` on completion. Discard the generator's final return value. |
 | 4 | Read the Boolean completed state without advancing. |
 
-The loop tests mode 4 before consuming the value, so `yield undefined` still runs the body. Abrupt loop exits retain iterator closing. Explicit `next`, `return` and `throw` keep their two-register windows and observable result objects. Delegation, custom protocols and `for await...of` keep their existing paths.
+The loop tests mode 4 before consuming the value, so `yield undefined` still runs the body. Abrupt loop exits retain iterator closing. Explicit `next`, `return` and `throw` keep their two-register windows and observable result objects. Delegation and observable custom protocols use their full iterator methods.
+
+### Private iteration
+
+A direct, single-use call to a capture-free generator can become an ordinary
+counting loop. Its body must contain just one `for` with a private numeric
+counter, a literal start, a comparison against its sole number parameter,
+a unit increment or decrement, and only `yield counter`. The compiler saves
+the evaluated parameter once. Loop polls and per-iteration lexical bindings
+remain. Aliased generators, added effects, sent values and cleanup code
+prevent this transformation.
+
+For `for await...of`, the compiler can prove that an unaliased object
+literal defines the built-in `Symbol.asyncIterator` key and returns a fresh
+object exposing exactly one method, `async next()`. The method must never
+expose its receiver. Only in that case can the loop omit synchronous
+fallback and an unobservable `return` lookup. Each step still invokes the
+actual method and awaits its result, including completion and rejection.
+A result proven to be an ordinary two-field literal with a Boolean
+`done` needs no getter dispatch. More general results retain validation,
+truthiness and getter ordering. Completed steps skip `value`, and yielded
+Promises keep their identity.
 
 ### Type tests and checkpoints
 
@@ -157,6 +260,14 @@ For direct member reads through an index signature excluding undefined, the comp
 
 Typed arrays, packed arrays and Buffer retain opcode 54 (`BUFFER_OP`). The destination is `a`, the selector is `b`, and `c` encodes the consecutive argument window as `(count << 16) | first`. Selector 36 reads `[view, index]`. Selector 37 writes `[view, index, value]` and returns the assignment value. The loader requires the exact arity and an in-bounds window. Both selectors trap on an invalid element index. View lengths are fixed, so an index equal to the length also traps. Existing view conversion rules, selector 30 for `.at()` and legacy selectors 7 and 8 remain available.
 
+Selectors 38 through 46 and 47 through 55 carry the ordinary view kind for reads
+and writes respectively, in the order Int8, Uint8, Uint8Clamped, Int16, Uint16,
+Int32, Uint32, Float32 and Float64. Selector 57 covers Buffer writes. A selector
+is a specialization hint. Only a successful checked operation followed by an
+exact kind and subview check can produce a native window. A mismatched kind,
+index or unsafe conversion follows the checked operation. Packed reads and
+writes keep exact-width bits, including 64-bit values above the safe Number range.
+
 ## Verification
 
 The [compiler](../../compiler/types.mjs) derives representations on virtual registers and allows disjoint live ranges to share a slot only if both the existing allocator constraints and the representation match. It recomputes the table on the final physical code.
@@ -187,7 +298,9 @@ The [host verifier](../../runtime/src/typed/verify.rs) derives the same facts fr
 
 Both implementations start with opaque inputs and results. Each of four simultaneous rounds derives register facts from the preceding signatures, merges every direct `CALL` argument by parameter position and merges all `RETURN` sources. Missing or conflicting evidence stays opaque. The final register table uses the fourth round. This bounds proof cost and prevents recursive code from supplying its own evidence. A longer call chain can stay conservative.
 
-Startup, events, bindings, serial and GPIO callbacks, closures, functions taking a receiver or rest parameter, captured functions, async functions and generators keep opaque signatures. For [known class instances](../../compiler/direct-methods.mjs) the compiler can still choose a direct call. It follows construction through immutable aliases and conditional branches, walks the actual base chain and requires every possible target to select the same method declaration. Parameters with only a base annotation, writable callback fields, ambiguous overrides, interfering writes and decorated targets retain ordinary dispatch. Receiver evaluation precedes argument evaluation.
+Startup, events, bindings, serial and GPIO callbacks, closures, functions taking a receiver or rest parameter, async functions and generators keep opaque user arguments and return types. In each round the compiler and verifier independently merge every `CLOSURE` window into the target's capture prefix. The loader requires the exact capture count at every producer and disallows direct calls to captured functions. At an event boundary captures and application arguments must independently match their expected counts. A proven immutable local scalar may occupy a capture slot directly. Cells, mixed inputs and missing evidence stay opaque. An async resume uses its existing frame.
+
+For [known class instances](../../compiler/direct-methods.mjs) a shared inherited target needs one direct call. With two through eight distinct implementations, the compiler can preserve the original branch selection in a private register and dispatch to direct calls. A private helper whose every caller proves the receiver can receive a hidden selector in its ordinary argument window. It counts toward the 32-slot limit. The compiler preserves receiver and argument evaluation order. A base annotation alone, writable callback fields, open receiver sets, interfering writes and decorated targets retain ordinary dispatch.
 
 A function or method, including an async one, can start with in-place `UNBOX r, r, tag` checks on required, explicitly typed `number` and `boolean` parameters. The compiler selects parameters with scalar consumers whose incoming representation remains opaque after the four proof rounds. It skips known text concatenations and limits added checks to keep eligible scalar call trees within the 128-instruction budget. Each call counts separately. A back edge to the original first instruction skips the entry checks. The interpreter executes these as ordinary checks. An optimized native body can fuse an ordered, single-entry prefix with its initial loads when every inferred kind matches exactly. A mismatch runs only the failed assertion at its original PC, accounting for the prefix through that instruction. For async functions, these checks execute only on fresh entry. The parameter window follows captures and the receiver. Resume uses the verified continuation and saved frame. This local proof leaves the async signature opaque. Generators, rest parameters, destructured parameters, optional parameters and nonliteral defaults disable the required-argument prefix. Captured parameters cannot receive an entry check.
 
@@ -228,7 +341,9 @@ Inspect the proposed Rule L release table for a full, verified UVM38 package wit
 cargo run --quiet -p uvm-aot -- out/example.uvm --describe-lifetimes
 ```
 
-The command writes JSON and does no code generation. `active: false` means the general Rule L release policy remains disabled. Only the diagnostic emits the full table. Two narrower policies run during execution, covering final-use moves and release at suspension.
+The command writes JSON and does no code generation. `active: false` means the general Rule L release policy remains disabled. Only the diagnostic emits the full table. The default schedule activates final-use transfers, suspension cleanup and allocation-owner releases (`allocationOwners`). An experiment that released all temporary values individually slowed the ES3C28P benchmark.
+
+The verifier follows fresh container, record, closure and asynchronous roots through assignments. The owner stays alive during calls, and a failed call preserves the old destination if its handler needs it. On normal return or catch entry, dead owners can be released together. The interpreter and LLVM consume the same schedule. Ordinary copies of live sources keep their overwrite or frame-exit lifetime. On speed builds a unique plain JSON object may donate its empty header and up to 256 bytes of empty field storage. Outstanding aliases or weak observers prevent reuse. Every parse still validates the input and receives a fresh logical object and quota charge.
 
 Each function’s `stringMoves` array lists a narrower optimization in use today. The [host verifier](../../runtime/src/typed/liveness.rs) proves that a `MOVE` or `BOX` transfers an exact string into a distinct string or dynamic slot. No reachable continuation may read or overwrite the source or suspend the frame. This includes exceptional paths. The desktop interpreter and ABI v9 transfer the allocation into the destination. Both charge the source bytes until frame exit, including during nested calls, preserving the old quota trap points. Async and generator tails can qualify only after their final reachable suspension. ABI v8 and the ESP-IDF interpreter keep the copy path.
 
@@ -249,7 +364,7 @@ Rows refer to the slots **after** the edge's writes. Assigning into a register a
 
 ### Releases at suspension
 
-After verification, the [host analysis](../../runtime/src/typed/liveness.rs) computes one release mask per reachable `AWAIT` (42), `GENERATOR_START` (62) or `GENERATOR_YIELD` (63) that has dead reference-capable slots. It considers **all** `Dyn` and `String` slots, including stale values whose last use was earlier. The diagnostic `Suspend` rows above assume earlier releases and can therefore list fewer slots.
+After verification, the [host analysis](../../runtime/src/typed/liveness.rs) computes one release mask per reachable `AWAIT` (42), `GENERATOR_START` (62) or `GENERATOR_YIELD` (63) that has dead slots. It covers the whole declared frame, including native scalars, managed references and stale values whose last use was earlier. The diagnostic `Suspend` rows above assume earlier releases and can therefore list fewer slots.
 
 The executor first secures the awaited promise or yielded value. It clears a slot only if every possible continuation either overwrites it before reading or never reads it. Fulfillment writes the await destination. Rejection writes only the innermost handler's catch register, so a catch or finally path can keep the old destination alive. Generator start preserves live inputs. Resuming a yield supplies both the incoming value and its resume kind before branching through the generator's cleanup code.
 

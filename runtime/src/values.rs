@@ -155,6 +155,10 @@ pub(super) struct Registry {
     #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
     iterator_methods: Vec<Option<Rc<super::async_state::Callable>>>,
     shapes: Shapes,
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+    last_json_shape: Option<Weak<super::object_shapes::Shape>>,
+    #[cfg(feature = "reuse-json-block")]
+    json_spare: Option<(Rc<RefCell<Object>>, Vec<Value>)>,
     pub(super) gc_requested: std::cell::Cell<bool>,
     // Enabled only during callback-free synchronous builders (JSON, SSR snapshots,
     // and typed native replies). Mutations charge growth before changing storage.
@@ -193,13 +197,19 @@ pub(super) struct Registry {
 pub fn valid_value_operation(op: usize, count: usize) -> bool {
     // A checked package must not admit selectors whose implementation was omitted.
     // The same guard protects live fixed-AOT dispatch after trusted build validation.
-    if cfg!(all(target_os = "espidf", feature = "fixed-no-array-ends")) && (6..=9).contains(&op)
+    if cfg!(all(target_os = "espidf", feature = "fixed-no-object-new")) && op == 0
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-property-get")) && op == 1
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-property-set")) && op == 2
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-accessor-probes")) && (18..=19).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-conversions")) && (34..=36).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-bitwise")) && (37..=43).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-ends")) && (6..=9).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-array-transforms")) && (10..=16).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-property-reflection")) && matches!(op, 3 | 4 | 17 | 48)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-pow")) && op == 44
         || cfg!(all(target_os = "espidf", feature = "fixed-no-string-methods")) && (64..=79).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-math")) && (96..=115).contains(&op)
-        || cfg!(all(target_os = "espidf", feature = "fixed-no-collections")) && (160..=179).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-collections")) && matches!(op, 160..=179 | 214..=217)
         || (200..=207).contains(&op)
         && !cfg!(any(not(target_os = "espidf"), feature = "regexp-strings"))
         || matches!(op, 209 | 210) && !cfg!(any(not(target_os = "espidf"), feature = "json-decode"))
@@ -269,7 +279,7 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         134 | 138 | 192 => count == 1,
         135..=137 | 139 => count == 2,
         193..=196 => count == 2,
-        160..=179 => super::collections::valid_operation(op, count),
+        160..=179 | 214..=217 => super::collections::valid_operation(op, count),
         _ => false,
     }
 }
@@ -284,7 +294,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217
     )
 }
 
@@ -401,7 +411,7 @@ pub(super) fn numeric_array_index(key: &Value) -> Option<usize> {
 }
 
 /// A guarded replacement whose slot is already included in retained storage.
-/// Committing it cannot add payload bytes or a managed reference. The Machine
+/// Committing it cannot add payload bytes or introduce a cycle. The Machine
 /// must check its current combined storage bound before committing; this is not
 /// a general allocation bypass and must not be used for growing array writes.
 pub(super) struct ScalarArrayStore<'a> {
@@ -426,11 +436,13 @@ pub(super) fn scalar_array_store<'a>(args: &[&'a Value]) -> Option<ScalarArraySt
     let [Value::Array(array), key, value] = args else {
         return None;
     };
-    if !matches!(
-        value,
-        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(_)
-    ) {
-        return None;
+    match value {
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(_) => {}
+        // A sealed scalar body has no children. Construction already charged
+        // the owner for its storage. This slot merely holds another alias.
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        Value::Heap(_) => {}
+        _ => return None,
     }
     let index = if let Value::String(key) = key {
         array_index(key)?
@@ -854,8 +866,13 @@ impl Registry {
         // plain data slots shadow every prototype property, so a slot hit has
         // the same result as the prototype walk. Changing the prototype later
         // still deopts to a dictionary.
+        let properties = self.shapes.empty();
+        Ok(self.publish_object(properties, prototype))
+    }
+
+    fn publish_object(&mut self, properties: Properties, prototype: Option<Rc<RefCell<Object>>>) -> Value {
         let o = Rc::new(RefCell::new(Object {
-            properties: self.shapes.empty(),
+            properties,
             prototype,
             constructor: None,
             private: Vec::new(),
@@ -863,11 +880,110 @@ impl Registry {
             symbols: None,
         }));
         self.register_object(&o);
-        Ok(Value::Object(o))
+        Value::Object(o)
     }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(super) fn schema_shape<'a>(
+        &mut self, plan: &super::object_shapes::SchemaShape, keys: impl ExactSizeIterator<Item = &'a str> + Clone,
+    ) -> Option<Rc<super::object_shapes::Shape>> {
+        self.shapes.schema_shape(plan, keys)
+    }
+
+    // The last tracked object can donate an empty header only when the
+    // registry holds its sole weak reference. Never revive a published weak
+    // identity or retain user data between requests. Cap retained capacity
+    // independently of input length, even after a very large document.
+    #[cfg(feature = "reuse-json-block")]
+    pub(super) fn recycle_json(&mut self, mut object: Rc<RefCell<Object>>) {
+        if self.json_spare.is_some()
+            || Rc::strong_count(&object) != 1 || Rc::weak_count(&object) != 1
+            || self.objects.last().is_none_or(|weak| weak.as_ptr() != Rc::as_ptr(&object))
+        { return; }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.scalar_tail != 0 { return; }
+        {
+            let Ok(header) = object.try_borrow() else { return };
+            let Properties::Shaped { slots, .. } = &header.properties else { return };
+            if slots.capacity() > 256 / std::mem::size_of::<Value>()
+                || header.prototype.is_some() || header.constructor.is_some() || !header.private.is_empty()
+            { return; }
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            if header.symbols.is_some() { return; }
+        }
+        self.objects.pop();
+        let Some(header) = Rc::get_mut(&mut object) else { return };
+        let data = std::mem::take(header.get_mut());
+        if let Properties::Shaped { mut slots, .. } = data.properties {
+            slots.clear();
+            self.json_spare = Some((object, slots));
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(super) fn json_slots(&mut self, count: usize) -> Vec<Value> {
+        #[cfg(feature = "reuse-json-block")]
+        if let Some((_, spare)) = self.json_spare.as_mut() {
+            if count <= spare.capacity() { return std::mem::take(spare); }
+        }
+        Vec::with_capacity(count)
+    }
+
+    // Only a complete flat record with validated, unique keys can be
+    // published in one step. There are no children to allocate or callbacks
+    // to run between growth checks. Retain the exact logical object charge.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(super) fn new_json_slots(
+        &mut self, shape: Rc<super::object_shapes::Shape>, slots: Vec<Value>,
+        text_and_keys: usize, other: usize,
+    ) -> Result<Value> {
+        let properties = Properties::Shaped { shape, slots };
+        let charge = 3 * VALUE_BYTES * properties.len() + text_and_keys;
+        debug_assert_eq!(properties.storage_bytes(), charge);
+        self.room(OBJECT_BYTES + charge, other)?;
+        #[cfg(feature = "reuse-json-block")]
+        if let Some((mut header, _)) = self.json_spare.take() {
+            if let Some(value) = Rc::get_mut(&mut header) {
+                value.get_mut().properties = properties;
+                self.register_object(&header);
+                return Ok(Value::Object(header));
+            }
+        }
+        Ok(self.publish_object(properties, None))
+    }
+
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    pub(super) fn new_record(&mut self, layout: Rc<super::record_layout::Layout>, other: usize) -> Result<Value> {
+    pub(super) fn new_record(&mut self, layout: super::record_layout::LayoutRef, other: usize) -> Result<Value> {
+        // Incomplete legacy builders cannot publish managed slots.
+        if layout.mixed() { return self.new_object(None, other); }
         self.allocate_record(Properties::packed(layout), None, other)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn reserve_native_struct(
+        &mut self, layout: &super::record_layout::LayoutRef, other: usize,
+    ) -> Result<super::typed::heap::ObjRef> {
+        self.reserve_struct_quota(layout, other)?;
+        Ok(self.heap.reserve(layout))
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    fn reserve_struct_quota(
+        &mut self, layout: &super::record_layout::Layout, other: usize,
+    ) -> Result<()> {
+        // A malformed sealed marker must never route roots to raw storage.
+        if layout.mixed() { return Err(super::typed::panic::typed_violation()); }
+        // No weak list or cycle scan for sealed scalar-only bodies. A
+        // conservative slot count avoids pruning on every allocation.
+        let slots = self.container_slots();
+        let charge = super::typed::heap::charge(layout);
+        if slots >= MAX_CONTAINERS {
+            self.room(charge, other)?;
+        } else {
+            self.check_growth(charge, other)?;
+            self.note_container_pressure(slots);
+        }
+        Ok(())
     }
 
     // STRUCT_NEW publishes a fully initialized object. The initializer window
@@ -875,22 +991,13 @@ impl Registry {
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn new_struct(
         &mut self,
-        layout: &Rc<super::record_layout::Layout>,
+        layout: &super::record_layout::LayoutRef,
         prototype: &Value,
         fields: &[Option<Value>],
         other: usize,
     ) -> Result<Value> {
         if matches!(prototype, Value::Undefined) {
-            // No weak list or cycle scan for sealed scalar-only bodies. A
-            // conservative slot count avoids pruning on every allocation.
-            let slots = self.container_slots();
-            let charge = super::typed::heap::charge(layout);
-            if slots >= MAX_CONTAINERS {
-                self.room(charge, other)?;
-            } else {
-                self.check_growth(charge, other)?;
-                self.note_container_pressure(slots);
-            }
+            self.reserve_struct_quota(layout, other)?;
             let record = self.heap.allocate(layout, fields)?;
             return Ok(Value::Heap(record));
         }
@@ -902,22 +1009,40 @@ impl Registry {
         if fields.len() != layout.len() {
             return Err(super::typed::panic::typed_violation());
         }
-        let mut packed = super::record_layout::Packed::new(layout.clone());
-        for (field, value) in layout.fields().iter().zip(fields) {
-            let value = value.as_ref().ok_or("uninitialized register")?;
-            if !packed.push(&field.key, value) {
-                // Storage hints must never coerce values. Define own data
-                // slots directly, even when a prototype has a setter.
-                let result = self.new_object(prototype, other)?;
-                let receiver = object(&result)?;
-                for (field, value) in layout.fields().iter().zip(fields) {
-                    let value = value.as_ref().ok_or("uninitialized register")?;
-                    self.put_data(receiver, &field.key, value.clone(), other)?;
+        if layout.mixed() {
+            let mut mixed = super::record_layout::Mixed::new(layout.clone());
+            let mut complete = true;
+            for (i, value) in fields.iter().enumerate() {
+                if !mixed.set(i, value.as_ref().ok_or("uninitialized register")?) {
+                    complete = false;
+                    break;
                 }
-                return Ok(result);
+            }
+            if complete {
+                // Mixed records always use the ordinary managed registry.
+                // In particular, they never enter the scalar-only GC suffix.
+                return self.allocate_record(Properties::Mixed(mixed), prototype, other);
+            }
+        } else {
+            let mut packed = super::record_layout::Packed::new(layout.clone());
+            for (field, value) in layout.fields().iter().zip(fields) {
+                if !packed.push(&field.key, value.as_ref().ok_or("uninitialized register")?) {
+                    break;
+                }
+            }
+            if packed.len() == fields.len() {
+                return self.allocate_record(Properties::Packed(packed), prototype, other);
             }
         }
-        self.allocate_record(Properties::Packed(packed), prototype, other)
+        // Storage hints must never coerce values. Define own data slots
+        // directly, even when a prototype has a setter.
+        let result = self.new_object(prototype, other)?;
+        let receiver = object(&result)?;
+        for (field, value) in layout.fields().iter().zip(fields) {
+            let value = value.as_ref().ok_or("uninitialized register")?;
+            self.put_data(receiver, &field.key, value.clone(), other)?;
+        }
+        Ok(result)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -1019,6 +1144,24 @@ impl Registry {
     ) -> Result<()> {
         self.check_growth(key.len() + 3 * VALUE_BYTES + value.string_bytes(), other)?;
         let mut object = owner.borrow_mut();
+        if let Properties::Shaped { shape, slots } = &mut object.properties {
+            // Only an unpublished, required-field decode may have a shape
+            // larger than its populated prefix. Storage scans iterate slots.
+            if let Some(expected) = shape.keys().get(slots.len()) {
+                if &**expected == key {
+                    slots.push(value);
+                    return Ok(());
+                }
+                // Input order is observable. Rebuild just the accepted
+                // prefix, moving values without replaying parsing or charges.
+                let planned = shape.clone();
+                let prefix = std::mem::take(slots);
+                object.properties = self.shapes.empty();
+                for (key, slot) in planned.keys().iter().zip(prefix) {
+                    self.shapes.push_data(&mut object.properties, key, slot);
+                }
+            }
+        }
         debug_assert!(object.properties.find(key).is_none());
         let packed = object.properties.is_packed();
         self.shapes.push_data(&mut object.properties, key, value);
@@ -1102,7 +1245,7 @@ impl Registry {
                 // verify the owner markers before skipping descriptor copies.
                 let direct = {
                     let object = o.borrow();
-                    object.properties.is_packed() && object.prototype.is_none() && object.constructor.is_none()
+                    object.properties.has_fixed_layout() && object.prototype.is_none() && object.constructor.is_none()
                 };
                 if direct {
                     self.put_data(o, key, value.clone(), other)?;
@@ -1219,6 +1362,8 @@ impl Registry {
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
         self.iterator_methods.clear();
         self.shapes.clear();
+        #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+        { self.last_json_shape = None; }
         #[cfg(feature = "reuse-list-block")]
         self.lists.clear_spare();
         self.objects.clear();
@@ -1292,6 +1437,7 @@ impl Registry {
                 self.room(super::typed::list::cost(len), other)?;
                 Value::List(self.lists.new_list(len)?)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-new")))]
             0 => self.new_object(
                 match args[0] {
                     Value::Null | Value::Undefined => None,
@@ -1299,6 +1445,7 @@ impl Registry {
                 },
                 other,
             )?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-get")))]
             1 => match (args[0], numeric_array_index(args[1])) {
                 (Value::Array(array), Some(index)) => array
                     .borrow()
@@ -1311,6 +1458,7 @@ impl Registry {
                 (Value::Frozen(frozen), _) => frozen.get(args[1])?,
                 _ => get(args[0], &key_ref(args[1])?)?,
             },
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
             2 => self.set_key(args[0], &key_ref(args[1])?, args[2].clone(), other)?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
             3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
@@ -1517,6 +1665,7 @@ impl Registry {
                 }
                 args[0].clone()
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-accessor-probes")))]
             18 | 19 => {
                 if let Value::Object(o) = args[0] {
                     property(o, &key_ref(args[1])?, |p| {
@@ -1783,6 +1932,7 @@ impl Registry {
             }
             32 => Value::Bool(truthy(args[0])),
             33 => Value::Bool(matches!(args[0], Value::Undefined | Value::Null)),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
             34 => match args[0] {
                 Value::Undefined => fixed_text!("undefined"),
                 Value::Bool(_) => fixed_text!("boolean"),
@@ -1796,12 +1946,14 @@ impl Registry {
                 Value::Object(o) if o.borrow().is_class() => fixed_text!("function"),
                 _ => fixed_text!("object"),
             },
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
             35 => Value::Number(match args[0] {
                 Value::Primitive(v) => v.float(),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 Value::BigInt(v) => v.to_number(),
                 value => number(value)?,
             }),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
             36 => match args[0] {
                 Value::String(_) | Value::Number(_) | Value::Undefined | Value::Null | Value::Bool(_) => display_text(args[0]),
                 Value::Object(_) => fixed_text!("[object Object]"),
@@ -1820,6 +1972,7 @@ impl Registry {
                     super::bigint::binary(op, args[0], args[1])?
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-bitwise")))]
             37..=43 => {
                 let a = uint32(args[0])?;
                 let b = if args.len() > 1 { uint32(args[1])? } else { 0 };
@@ -1917,7 +2070,7 @@ impl Registry {
                 }
             }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-            160..=179 => self.collection_operation(op, args, other)?,
+            160..=179 | 214..=217 => self.collection_operation(op, args, other)?,
             _ => return Err("unsupported ordinary value operation".into()),
         };
         if result.string_bytes() > MAX_STRING_BYTES {
@@ -2785,6 +2938,44 @@ impl<'a> JsonParser<'a> {
             }
         }
     }
+    // Untyped input has no schema. Match a recent flat object's full key
+    // sequence before publishing a new object with the same immutable shape.
+    // Nested input, duplicates, reordering, escapes and malformed values keep
+    // their original parser and allocation order on any mismatch.
+    fn repeated_object(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Option<Result<Value>> {
+        if registry.exact_growth() {
+            return None;
+        }
+        let shape = registry.last_json_shape.as_ref()?.upgrade()?;
+        let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
+        let keys = shape.keys();
+        let mut slots = Vec::new();
+        let mut charge = 0;
+        for (index, key) in keys.iter().enumerate() {
+            if index != 0 && !cursor.take(b',') {
+                return None;
+            }
+            if cursor.text().ok()?.as_ref() != key.as_ref() || !cursor.take(b':') {
+                return None;
+            }
+            cursor.space();
+            if !matches!(cursor.bytes.get(cursor.pos), Some(b'"' | b'n' | b'f' | b't' | b'-' | b'0'..=b'9')) {
+                return None;
+            }
+            // A scalar cannot reenter user code or allocate a container.
+            let item = cursor.value(registry, other, depth + 1).ok()?;
+            charge += key.len() + item.string_bytes();
+            if index == 0 {
+                slots = registry.json_slots(keys.len());
+            }
+            slots.push(item);
+        }
+        if !cursor.take(b'}') {
+            return None;
+        }
+        self.pos = cursor.pos;
+        Some(registry.new_json_slots(shape, slots, charge, other))
+    }
     fn value(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Result<Value> {
         if depth > 32 {
             return Err("JSON nesting exceeds 32 levels".into());
@@ -2792,9 +2983,15 @@ impl<'a> JsonParser<'a> {
         self.space();
         let byte = *self.bytes.get(self.pos).ok_or("unexpected JSON end")?;
         match byte {
-            b'"' => Ok(Value::String(self.text()?.as_ref().into())),
+            b'"' => match crate::Str::json_string(self.text, &mut self.pos, usize::MAX) {
+                Some(value) => Ok(Value::String(value)),
+                None => Ok(Value::String(self.text()?.as_ref().into())),
+            },
             b'{' => {
                 self.pos += 1;
+                if let Some(result) = self.repeated_object(registry, other, depth) {
+                    return result;
+                }
                 let value = registry.new_object(None, other)?;
                 if self.take(b'}') {
                     return Ok(value);
@@ -2802,12 +2999,14 @@ impl<'a> JsonParser<'a> {
                 let Value::Object(object) = &value else {
                     unreachable!()
                 };
+                let mut flat = true;
                 loop {
                     let key = self.text()?;
                     if !self.take(b':') {
                         return Err("invalid JSON object separator".into());
                     }
                     let item = self.value(registry, other, depth + 1)?;
+                    flat &= !matches!(&item, Value::Object(_) | Value::Array(_));
                     // A parsed object has no prototype and only plain data
                     // properties, so assignment is a plain put; a duplicate key
                     // replaces its value in place.
@@ -2817,6 +3016,11 @@ impl<'a> JsonParser<'a> {
                     }
                     if !self.take(b',') {
                         return Err("invalid JSON object delimiter".into());
+                    }
+                }
+                if flat {
+                    if let Properties::Shaped { shape, .. } = &object.borrow().properties {
+                        registry.last_json_shape = Some(Rc::downgrade(shape));
                     }
                 }
                 Ok(value)
@@ -2868,16 +3072,24 @@ impl<'a> JsonParser<'a> {
                 if self.bytes[self.pos] == b'-' {
                     self.pos += 1;
                 }
+                // The common integer case fits an MCU word. Accumulate while
+                // scanning and avoid 64-bit multiply and a second pass.
+                let begin = self.pos;
+                let mut small = 0u32;
                 if self.bytes.get(self.pos) == Some(&b'0') {
                     self.pos += 1;
                 } else {
-                    let begin = self.pos;
-                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    while let Some(&digit @ b'0'..=b'9') = self.bytes.get(self.pos) {
+                        small = small.wrapping_mul(10).wrapping_add(u32::from(digit - b'0'));
                         self.pos += 1;
                     }
                     if begin == self.pos {
                         return Err("invalid JSON number".into());
                     }
+                }
+                if self.pos - begin <= 9 && !matches!(self.bytes.get(self.pos), Some(b'.' | b'e' | b'E')) {
+                    let magnitude = f64::from(small);
+                    return Ok(Value::Number(if begin != start { -magnitude } else { magnitude }));
                 }
                 if self.bytes.get(self.pos) == Some(&b'.') {
                     self.pos += 1;
@@ -2945,6 +3157,43 @@ mod tests {
         r.operation(op, &args.iter().collect::<Vec<_>>(), 0)
             .unwrap()
     }
+    #[test]
+    fn mixed_layout_preserves_slots_aliases_exact_quota_and_mismatch_fallback() {
+        let mut r = Registry::default();
+        let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![
+            ("id".into(), 11), ("name".into(), 13), ("on".into(), 12),
+        ]).unwrap());
+        let init = [Some(n(-0.0)), Some(s("lamp")), Some(Value::Bool(true))];
+        let cost = OBJECT_BYTES + 9 * VALUE_BYTES + 8 + 4;
+        let quota = MAX_STRING_STORAGE_BYTES - cost;
+        assert!(r.new_struct(&layout, &Value::Undefined, &init, 0).is_err());
+        assert!(r.reserve_native_struct(&layout, 0).is_err());
+        assert!(r.new_struct(&layout, &Value::Null, &init, quota + 1).is_err());
+        assert_eq!(r.storage_bytes(), 0);
+        let value = r.new_struct(&layout, &Value::Null, &init, quota).unwrap();
+        let alias = value.clone();
+        let owner = object(&value).unwrap();
+        assert_eq!(r.storage_bytes(), cost);
+        assert!(matches!(owner.borrow().properties, Properties::Mixed(_)));
+        assert_eq!(owner.borrow().properties.native_scalar_at(0, 11), Some((-0.0f64).to_bits()));
+        assert!(!owner.borrow_mut().properties.set_native_scalar_at(1, 11, 7));
+        assert!(r.set_key(&alias, "name", s("lamps"), quota).is_err());
+        assert_eq!(run(&mut r, 1, &[value.clone(), s("name")]), s("lamp"));
+        r.set_key(&alias, "name", s("lamps"), 0).unwrap();
+        r.set_key(&alias, "on", Value::Bool(false), 0).unwrap();
+        assert_eq!(r.storage_bytes(), cost + 1);
+        assert!(matches!(owner.borrow().properties, Properties::Mixed(_)));
+        assert_eq!(run(&mut r, 128, &[value.clone()]), s(r#"{"id":0,"name":"lamps","on":false}"#));
+        r.set_key(&value, "id", s("dynamic"), 0).unwrap();
+        assert!(matches!(owner.borrow().properties, Properties::Dictionary(_)));
+        assert_eq!(run(&mut r, 1, &[alias, s("id")]), s("dynamic"));
+
+        let wider = [Some(s("not numeric")), Some(s("lamp")), Some(Value::Bool(true))];
+        let ordinary = r.new_struct(&layout, &Value::Null, &wider, 0).unwrap();
+        assert!(!matches!(object(&ordinary).unwrap().borrow().properties, Properties::Mixed(_)));
+        assert_eq!(run(&mut r, 1, &[ordinary, s("id")]), s("not numeric"));
+    }
+
     #[test]
     fn storage_bound_covers_declared_growth_until_the_next_exact_scan() {
         let mut r = Registry::default();
@@ -3255,7 +3504,7 @@ mod tests {
         let mut packed = Registry::default();
         let mut ordinary = Registry::default();
         ordinary.shapes.disable();
-        let layout = Rc::new(super::super::record_layout::Layout::new(vec![("2".into(),11), ("x".into(),11), ("1".into(),11)]).unwrap());
+        let layout = crate::record_layout::LayoutRef::new(super::super::record_layout::Layout::new(vec![("2".into(),11), ("x".into(),11), ("1".into(),11)]).unwrap());
         let one = packed.new_record(layout, 0).unwrap();
         let alias = one.clone();
         let two = ordinary.new_object(None, 0).unwrap();
@@ -3287,7 +3536,7 @@ mod tests {
     #[test]
     fn packed_layout_hints_never_coerce_false_assertions_or_hide_partial_fields() {
         let mut registry = Registry::default();
-        let layout = Rc::new(super::super::record_layout::Layout::new(vec![("a".into(),7), ("b".into(),12)]).unwrap());
+        let layout = crate::record_layout::LayoutRef::new(super::super::record_layout::Layout::new(vec![("a".into(),7), ("b".into(),12)]).unwrap());
         let value = registry.new_record(layout.clone(), 0).unwrap();
         assert_eq!(get(&value, "a").unwrap(), Value::Undefined);
         let wide = Value::Primitive(super::super::primitives::Primitive::new(7,u64::MAX).unwrap());
@@ -3963,6 +4212,64 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn json_spare_reuses_only_unique_unobserved_storage_and_preserves_quota() {
+        let mut registry = Registry::default();
+        let sample = r#"{"x":"alpha","n":12}"#;
+        let Value::Object(owner) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+        let address = Rc::as_ptr(&owner);
+        let bytes = registry.storage_bytes();
+        registry.recycle_json(owner.clone());
+        assert!(registry.json_spare.is_none());
+        registry.recycle_json(owner);
+        assert_eq!(registry.storage_bytes(), 0);
+        assert!(registry.json_spare.as_ref().unwrap().1.is_empty());
+        let updated = r#"{"x":"omega","n":34}"#;
+        let value = registry.parse_json(updated, MAX_STRING_STORAGE_BYTES - bytes).unwrap();
+        let Value::Object(ref revived) = value else { unreachable!() };
+        assert_eq!(Rc::as_ptr(revived), address);
+        assert_eq!(registry.operation(128, &[&value], 0).unwrap(), Value::String(updated.into()));
+        let observer = Rc::downgrade(revived);
+        let Value::Object(revived) = value else { unreachable!() };
+        registry.recycle_json(revived);
+        assert!(registry.json_spare.is_none());
+        assert!(observer.upgrade().is_none());
+        assert!(registry.parse_json(updated, MAX_STRING_STORAGE_BYTES - bytes + 1).is_err());
+    }
+
+    #[test]
+    fn repeated_json_shapes_preserve_mutation_fallback_and_quota_errors() {
+        let mut registry = Registry::default();
+        let input = r#"{"id":7,"name":"lamp","on":true}"#;
+        let first = registry.parse_json(input, 0).unwrap();
+        let cost = registry.storage_bytes();
+        let second = registry.parse_json(input, 0).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(registry.storage_bytes(), cost * 2);
+        let Value::Object(first) = &first else { unreachable!() };
+        registry.put_data(first, "name", Value::String("other".into()), 0).unwrap();
+        assert_eq!(registry.operation(128, &[&second], 0).unwrap(), Value::String(input.into()));
+        drop(second);
+        let quota = MAX_STRING_STORAGE_BYTES - registry.storage_bytes() - cost;
+        assert!(registry.parse_json(input, quota).is_ok());
+        assert!(registry.parse_json(input, quota + 1).unwrap_err().contains("4 MiB"));
+        for next in [
+            r#"{"id":0,"name":"lamp","on":null}"#,
+            r#"{"id":7,"name":"lamp","on":true,"id":11}"#,
+            r#"{"id":7,"name":"lamp","on":[true]}"#,
+            r#"{"id":7,"name":"lamp","on":truu}"#,
+            r#"{"id":7,"name":"lamp","on":true}bad"#,
+            r#"{"id":7,"name":"lamp","o\u006e":"\uD800"}"#,
+            r#"{"id":7,"on":true,"name":"lamp"}"#,
+        ] {
+            let mut warmed = Registry::default();
+            drop(warmed.parse_json(input, 0).unwrap());
+            let observed = warmed.parse_json(next, 0).and_then(|v| warmed.operation(128, &[&v], 0));
+            assert_eq!(observed, json_observation(next, 0, false).0, "{next}");
+        }
+    }
+
     #[test]
     fn json_budget_matches_exact_accounting_at_quota_and_pressure_boundaries() {
         let repeated = "x".repeat(300);
@@ -4464,6 +4771,46 @@ mod tests {
                 .unwrap(),
             n(2.0)
         );
+    }
+
+    #[test]
+    fn scalar_array_store_preserves_sealed_identity_and_charges_one_body() {
+        let mut registry = Registry::default();
+        let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
+        let charge = crate::typed::heap::charge(&layout);
+        let count = usize::from(BOUND_REFRESH);
+        let array = registry.new_array(vec![Some(n(0.0)); count], 0).unwrap();
+        let base = registry.storage_bytes();
+        registry.storage_scans.set(0);
+        for i in 0..count {
+            let point = registry
+                .new_struct(&layout, &Value::Undefined, &[Some(n(i as f64))], 0)
+                .unwrap();
+            let key = n(i as f64);
+            scalar_array_store(&[&array, &key, &point]).unwrap().commit_no_result();
+        }
+        assert_eq!(registry.storage_scans.get(), 0);
+        assert_eq!(registry.heap.live(), count);
+        assert_eq!(registry.storage_bound(), base + charge * count);
+        assert_eq!(registry.storage_bytes(), base + charge * count);
+        let first = registry.operation(1, &[&array, &n(0.0)], 0).unwrap();
+        let second = registry.operation(1, &[&array, &n(1.0)], 0).unwrap();
+        assert_ne!(first, second);
+        assert!(scalar_array_store(&[&array, &n(count as f64), &first]).is_none());
+        let alias = scalar_array_store(&[&array, &n(1.0), &first]).unwrap().commit();
+        assert_eq!(alias, first);
+        assert_eq!(registry.heap.live(), count);
+        drop(second);
+        assert_eq!(registry.heap.live(), count - 1);
+        let Value::Heap(point) = &alias else { unreachable!() };
+        point.access("x", 11, Some(9.0f64.to_bits())).unwrap();
+        let Value::Heap(stored) = registry.operation(1, &[&array, &n(1.0)], 0).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(stored.access("x", 11, None).unwrap(), n(9.0));
+        drop((array, first, alias, stored));
+        assert_eq!(registry.heap.live(), 0);
+        assert_eq!(registry.storage_bytes(), 0);
     }
 
     #[test]

@@ -10,9 +10,9 @@ use std::rc::Rc;
 const HEADER: usize = 8 + 4 + 12 + 4;
 const WIDTH: usize = std::mem::size_of::<f64>();
 
-// The speed profile retains one empty Vec, never a List or a managed value.
+// Cache empty backing vectors only, never a List or a managed value.
 #[cfg(feature = "reuse-list-block")]
-const MAX_SPARE: usize = 256 / WIDTH;
+const MAX_SPARE: usize = super::reuse::MAX_WORDS;
 
 pub(crate) fn cost(len: usize) -> usize {
     HEADER + WIDTH * len
@@ -23,7 +23,7 @@ struct Counter {
     bytes: Cell<usize>,
     live: Cell<usize>,
     #[cfg(feature = "reuse-list-block")]
-    spare: RefCell<Vec<Cell<f64>>>,
+    spare: RefCell<super::reuse::Blocks<Vec<Cell<f64>>>>,
     #[cfg(feature = "reuse-list-block")]
     draining: Cell<bool>,
 }
@@ -56,15 +56,14 @@ impl Lists {
             .0
             .as_ref()
             .map(|owner| {
-                let spare = owner.spare.take();
-                // Map results have a known length. Array literals start empty
-                // and grow by push. Only the first live list can take surplus
-                // capacity, so many tiny live lists cannot multiply that slack.
-                if spare.capacity() == len || (len == 0 && owner.live.get() == 0) {
-                    spare
+                let mut spare = owner.spare.borrow_mut();
+                // Map results require an exact length. Only a new empty
+                // list with no live siblings may borrow surplus capacity.
+                if len == 0 && owner.live.get() == 0 {
+                    spare.take_any()
                 } else {
-                    Vec::new()
-                }
+                    spare.take(len)
+                }.unwrap_or_default()
             })
             .unwrap_or_default();
         #[cfg(not(feature = "reuse-list-block"))]
@@ -103,7 +102,7 @@ impl Drop for List {
             // The last Rc is gone. No live alias or active AOT window can
             // still use the backing. new_list initializes every slot again.
             data.clear();
-            self.owner.spare.replace(std::mem::take(data));
+            self.owner.spare.borrow_mut().put(std::mem::take(data));
         }
     }
 }
@@ -231,25 +230,25 @@ mod tests {
         let alias = list.clone();
         list.store(2, &Value::Number(7.0), &registry, 0).unwrap();
         drop(list);
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
         let other = allocate(&mut registry);
         assert_ne!(other.window().0, address);
         assert_eq!(alias.get(2), Some(Value::Number(7.0)));
         drop(other);
         drop(alias);
         assert_eq!(
-            owner.spare.borrow().as_ptr().cast::<f64>(),
+            owner.spare.borrow().recent().as_ptr().cast::<f64>(),
             address.cast_const()
         );
         let baseline = registry.storage_bytes();
         assert!(registry
             .operation(212, &[&Value::Number(16.0)], usize::MAX)
             .is_err());
-        assert_eq!(owner.spare.borrow().capacity(), 16);
+        assert_eq!(owner.spare.borrow().retained(), 16);
         for _ in 0..64 {
             let current = allocate(&mut registry);
             assert_eq!(current.window().0, address);
-            assert_eq!(owner.spare.borrow().capacity(), 0);
+            assert_eq!(owner.spare.borrow().retained(), 0);
             assert_eq!(registry.storage_bytes(), baseline + cost(16));
             for index in 0..16 {
                 assert!(matches!(current.get(index), Some(Value::Number(n)) if n.to_bits() == 0));
@@ -274,7 +273,7 @@ mod tests {
         let owner = large.owner.clone();
         large.truncate(1);
         drop(large);
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
 
         let full = lists.new_list(MAX_SPARE).unwrap();
         let address = full.window().0;
@@ -293,15 +292,15 @@ mod tests {
         }
         assert_eq!(empty.window(), (address, MAX_SPARE as u32));
         drop(lists.new_list(MAX_SPARE).unwrap());
-        assert_eq!(owner.spare.borrow().capacity(), MAX_SPARE);
+        assert_eq!(owner.spare.borrow().retained(), MAX_SPARE);
         let sibling = lists.new_list(0).unwrap();
         assert_eq!(sibling.data.borrow().capacity(), 0);
         drop((empty, sibling));
         assert_eq!(lists.bytes(), 0);
-        assert_eq!(owner.spare.borrow().capacity(), MAX_SPARE);
+        assert_eq!(owner.spare.borrow().retained(), MAX_SPARE);
         let smaller = lists.new_list(2).unwrap();
         assert_eq!(smaller.data.borrow().capacity(), 2);
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
     }
 
     #[cfg(feature = "reuse-list-block")]
@@ -316,21 +315,42 @@ mod tests {
         };
         let owner = old.owner.clone();
         drop(make(&mut registry));
-        assert_eq!(owner.spare.borrow().capacity(), 8);
+        assert_eq!(owner.spare.borrow().retained(), 8);
         registry.clear();
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
         assert_eq!(owner.bytes.get(), cost(8));
         let fresh = make(&mut registry);
         drop(old);
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
         assert_eq!(owner.bytes.get(), cost(8));
         drop(fresh);
         assert_eq!(owner.bytes.get(), 0);
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
         drop(make(&mut registry));
-        assert_eq!(owner.spare.borrow().capacity(), 8);
+        assert_eq!(owner.spare.borrow().retained(), 8);
         registry.clear();
-        assert_eq!(owner.spare.borrow().capacity(), 0);
+        assert_eq!(owner.spare.borrow().retained(), 0);
+    }
+
+    #[cfg(feature = "reuse-list-block")]
+    #[test]
+    fn alternating_list_lengths_reuse_two_sizes_under_the_same_byte_cap() {
+        let mut lists = Lists::default();
+        let first = lists.new_list(4).unwrap();
+        let owner = first.owner.clone();
+        let a = first.window().0;
+        drop(first);
+        let b = lists.new_list(16).unwrap().window().0;
+        for _ in 0..16 {
+            assert_eq!(lists.new_list(4).unwrap().window().0, a);
+            assert_eq!(lists.new_list(16).unwrap().window().0, b);
+            assert_eq!(owner.spare.borrow().retained(), 20);
+            assert_eq!(lists.bytes(), 0);
+        }
+        drop(lists.new_list(MAX_SPARE).unwrap());
+        assert_eq!(owner.spare.borrow().retained(), MAX_SPARE);
+        lists.clear_spare();
+        assert_eq!(owner.spare.borrow().retained(), 0);
     }
 
     #[test]

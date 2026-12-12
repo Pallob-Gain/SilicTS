@@ -165,7 +165,7 @@ test('fixed execution links omit general proof work without rejecting live guard
 	for (const name of ['uvm_runtime::prepare_handlers', 'uvm_runtime::verify_function_full', 'uvm_runtime::verify_binding_calls', 'uvm_runtime::aot::fingerprint',
 		'uvm_runtime::typed::read', 'uvm_runtime::typed::verify::verify_registers',
 		'<uvm_runtime::typed::reps::Rep>::decode', '<uvm_runtime::Function>::check_register',
-		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<false, true>', '<uvm_runtime::Package>::from_execution_source::<true, true>']) {
+		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<true, true, false>', '<uvm_runtime::Package>::from_execution_source::<false, true>', '<uvm_runtime::Package>::from_execution_source::<true, true>']) {
 		const symbols = `42001000 t ${name}\n`;
 		assert.throws(() => validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'build-time' }), /retained build-time execution validators/);
 		assert.deepEqual(validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'load-time' }), [name]);
@@ -178,6 +178,7 @@ test('fixed execution links omit general proof work without rejecting live guard
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols(checksum, { execution: 'load-time' }), []);
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols([
 		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false>',
+		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, true>',
 		'42001000 t <core::option::Option<usize>>::map::<<uvm_runtime::Package>::from_execution_source<false, true>::{closure#3}>',
 		'42001000 t uvm_runtime::crc32_update',
 		'42001000 t <uvm_runtime::Reader>::skip',
@@ -234,6 +235,15 @@ entry:
 		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 9, legacyLowering: false, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
+	const borrowed = registration.replace('new_with_kernels(', 'new_with_fixed_kernels(');
+	assert.throws(() => validate({ registration: borrowed }), /immutable native call tables/);
+	const tables = "    let functions: &'static [NativeFunction] = &[\n    let scalar_kernels: &'static [Option<&'static ScalarKernel>] = &[\n";
+	assert.equal(validate({ registration: tables + borrowed }), 'fast-only');
+	for (const name of ['uvm_aot_try_property_call', 'uvm_aot_try_property_scalar']) {
+		const symbols = '42000100 t ' + name + '\n';
+		assert.throws(() => validate({ symbols }), /unused property kernel/);
+		assert.equal(validate({ symbols, llvm: llvm.replace('ret i32 0', '%k = call i32 @' + name + '(ptr %ctx)\n  ret i32 0') }), 'fast-only');
+	}
 	const withHeap = llvm + '; AOT feature HEAP\ndeclare i32 @uvm_aot_field_get(ptr, i32, i32, i32)\n';
 	const heapRegistration = registration.replace('typed_features(1)', 'typed_features(3)');
 	assert.equal(validate({ llvm: withHeap, registration: heapRegistration }), 'fast-only');

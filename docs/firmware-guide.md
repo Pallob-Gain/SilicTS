@@ -114,6 +114,20 @@ calls are unchanged. `tools/verify-firmware.mjs` re-derives the image from
 `application.uvm`, compares it with the copy linked into `firmware.bin` and
 checks the registration's image assertion.
 
+The fixed registration now borrows its native call tables from flash.
+For UVM38 images containing only primitive, string and well-known symbol
+constants, Rust builds the entire value table at compile time. The device
+skips that constant prefix in one seek. Descriptors that require an owner
+still use bounded decoding. The generated value table costs flash in
+exchange for avoiding a startup allocation and parse. Application binaries
+still include the host-verifiable stripped image.
+
+The builder independently omits generic object creation, reads, writes,
+accessor probes, conversions and bitwise dispatch when their selectors are
+absent from the verified package. Direct typed operations and generator
+result construction have their own entry points. VM builds retain the full
+dispatcher.
+
 Fixed AOT native code is fast-only. Firmware always runs with an unlimited
 instruction budget, so each exported native function is its unlimited-budget
 body: no `uvm_aot_fast_enabled` dispatch and no `uvm_aot_tick` call per
@@ -227,14 +241,20 @@ needed for a safe automatic choice.
 | Data cache | 32 KiB | 32 KiB |
 | ESP-IDF heap component | `-Os` | `-O2` |
 | Rust firmware and its standard library | `opt-level = "s"` | `opt-level = 2` |
-| Closed scalar records in AOT builds | Release every block | Retain at most one free block per owner |
+| Closed scalar records in AOT builds | Release every block | Cache two sizes within 256 bytes per owner |
+| Dense numeric lists in AOT builds | Release every backing buffer | Cache two sizes within 256 bytes per owner |
 
-The speed profile selects `reuse-scalar-block` only with packed records. The
-allocator can reuse the last released block for another record of the same
-aligned size. It retains at most 256 bytes of record storage per owner on
-ESP32-S3, plus the cache handle and allocator overhead. A live alias prevents
-reuse. All declared fields are initialized on every allocation and the
-logical quota is returned on the last release in either profile.
+The speed profile selects `reuse-scalar-block` with packed records and
+`reuse-list-block` with dense numeric lists. Each pool can retain up to two
+released sizes within its own 256-byte backing limit on ESP32-S3. That
+limit includes the scalar reference counters. Cache handles, descriptors
+and allocator metadata are additional. The owner also caches two scalar
+layouts to avoid rebuilding descriptors in alternating constructors.
+
+A live alias prevents reuse. Reused fields and list elements are initialized
+before access. A list with known length uses an exact capacity. Only an
+empty list with no live siblings can borrow spare capacity for later pushes.
+The logical quota returns on the last release in either profile.
 
 ```powershell
 node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-speed --performance-profile speed

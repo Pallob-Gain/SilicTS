@@ -21,7 +21,11 @@ pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
         1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2,
         2, 4, 4, 5, 2, 1, 2, 3,
     ];
-    if operation == 18 {
+    if (38..=46).contains(&operation) {
+        arguments == 2
+    } else if matches!(operation, 47..=55 | 57) {
+        arguments == 3
+    } else if operation == 18 {
         (1..=32).contains(&arguments)
     } else {
         ARITIES
@@ -308,7 +312,7 @@ impl Registry {
         // The budget walks every retained value, so a numeric read or write
         // (26/27), comparison (24/25) or at() (30) must not pay for it: audio
         // and protocol code issue them per sample or per header byte.
-        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23..=27 | 30 | 32..=33 | 36..=37)
+        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23..=27 | 30 | 32..=33 | 36..=55 | 57)
     }
 
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
@@ -397,7 +401,7 @@ impl Registry {
             4 => Ok(Value::Number(bytes(args[0])?.as_ref().len() as f64)),
             5 => Ok(Value::Number(view(args[0])?.offset as f64)),
             6 => Ok(Value::ArrayBuffer(view(args[0])?.backing.clone())),
-            7 | 36 => read_index(args[0], args[1], op == 36),
+            7 | 36 | 38..=46 => read_index(args[0], args[1], op != 7),
             30 => {
                 let source = view(args[0])?;
                 indexed(source)?;
@@ -411,9 +415,9 @@ impl Registry {
                 }
                 get(source, n as usize)
             }
-            8 | 37 => {
+            8 | 37 | 47..=55 | 57 => {
                 let target = view(args[0])?;
-                let index = indexed_position(args[1], target.length, op == 37)?;
+                let index = indexed_position(args[1], target.length, op != 8)?;
                 let value = if primitive_kind(target.kind).is_some() {
                     args[2].clone()
                 } else {
@@ -424,7 +428,7 @@ impl Registry {
                 }
                 if let Some(index) = index {
                     set(target, index, &value)?;
-                } else if op == 37 {
+                } else if op != 8 {
                     return Err(crate::typed::panic::index(number(1)?, target.length));
                 }
                 Ok(args[2].clone())
@@ -1106,6 +1110,17 @@ pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32
     let data = view.backing.bytes.try_borrow().ok()?;
     let bytes = data.get(view.offset..view.offset.checked_add(size)?)?;
     Some((bytes.as_ptr(), u32::try_from(view.length).ok()?))
+}
+
+/// The view tag is a specialization hint. A mismatch always declines,
+/// including same-width signed, floating-point and clamped aliases.
+pub(super) fn numeric_window(target: &Value, kind: u32) -> Option<(*mut u8, u32)> {
+    let Value::ByteView(view) = target else { return None };
+    if view.kind != kind as usize || view.kind == 9 || view.length == 0 { return None; }
+    let size = view.length.checked_mul(view.width())?;
+    let mut data = view.backing.bytes.try_borrow_mut().ok()?;
+    let bytes = data.get_mut(view.offset..view.offset.checked_add(size)?)?;
+    Some((bytes.as_mut_ptr(), u32::try_from(view.length).ok()?))
 }
 
 /// Exclusive byte window for a checked, effect-isolated numeric writer.

@@ -159,20 +159,28 @@ export class BufferLanguage {
 		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
 		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
-		return [fn.expression(node.expression), fn.expression(node.argumentExpression)];
+		const ref = [fn.expression(node.expression), fn.expression(node.argumentExpression)];
+		ref.viewKind = kind;
+		return ref;
 	}
 	// Keep the existing contiguous argument window and AOT scalar reload.
 	// Internal construction and bounded callback loops use the older selectors.
 	indexRead(fn, ref, node) {
 		const typed = this.compiler.packageVersion === 38;
-		const value = this.op(fn, typed ? 36 : 7, ref, node);
+		// Preserve the common byte and exact packed selectors. For other
+		// numeric views keep the width hint through register allocation.
+		const hint = ref.viewKind === 0 || (ref.viewKind >= 3 && ref.viewKind <= 8);
+		const value = this.op(fn, typed ? (hint ? 38 + ref.viewKind : 36) : 7, ref, node);
 		if (typed) {
 			const access = unwrap(node);
 			fn.checkScalarRead(access, value, this.compiler.checker.getTypeAtLocation(access.expression), true);
 		}
 		return value;
 	}
-	indexWrite(fn, ref, value, node) { return this.op(fn, this.compiler.packageVersion === 38 ? 37 : 8, [...ref, value], node); }
+	indexWrite(fn, ref, value, node) {
+		const op = ref.viewKind <= 8 ? 47 + ref.viewKind : ref.viewKind === 10 ? 57 : 37;
+		return this.op(fn, this.compiler.packageVersion === 38 ? op : 8, [...ref, value], node);
+	}
 	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.indexRead(fn, ref, node) : undefined; }
 	update(fn, node) {
 		const ref = this.reference(fn, node.operand);

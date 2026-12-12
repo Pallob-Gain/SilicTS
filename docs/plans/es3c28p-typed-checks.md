@@ -449,3 +449,275 @@ last build remain unmeasured.
   outside this check.
 - The muted, offline Music build used a public template. No radio, live
   Wi-Fi, Voice Assistant, Echo Bot or listening test was performed.
+
+## Compiler-driven native paths on December 12, 2026
+
+The ES3C28P ran both [benchmark entries](../../examples/benchmark/README.md)
+at 240 MHz with USB, the speed profile, 32 KiB instruction cache and profiling
+disabled. Each upload verified three segments. Results are medians of rounds
+2–26 in **µs per operation including the loop**. Negative percentages mean
+less elapsed time. No live network, GUI or audio work ran on this board.
+
+### Adaptive benchmark
+
+The starting point is the published `bench-packed` run above. Each sample
+adds back its own empty-loop cost before aggregation, except for the
+already inclusive map transform and the empty loop itself. The new run
+is `bench-native5`.
+
+| Case | Previous | Current | Change |
+|---|---:|---:|---:|
+| `empty-loop` | 0.657 | 0.648 | -1.4% |
+| `direct-call` | 0.712 | 0.715 | +0.4% |
+| `closure-call` | 0.653 | 0.652 | -0.2% |
+| `method-call` | 0.712 | 0.715 | +0.4% |
+| `class-field-read` | 0.703 | 0.702 | -0.1% |
+| `class-field-write` | 0.719 | 0.718 | -0.1% |
+| `object-field-read` | 0.703 | 0.702 | -0.1% |
+| `array-index-read` | 0.438 | 0.387 | -11.6% |
+| `array-index-write` | 0.608 | 0.607 | -0.2% |
+| `array-push-pop` | 7.378 | 7.404 | +0.4% |
+| `array-for-of` | 0.398 | 0.390 | -2.0% |
+| `string-equals` | 2.964 | 2.980 | +0.5% |
+| `string-switch-6` | 4.740 | 4.750 | +0.2% |
+| `string-concat` | 3.727 | 3.727 | 0.0% |
+| `map-get` | 12.516 | 0.670 | -94.6% |
+| `buffer-index-read` | 0.549 | 0.548 | -0.2% |
+| `buffer-readInt16LE` | 0.714 | 0.714 | 0.0% |
+| `class-allocation` | 25.357 | 0.649 | -97.4% |
+| `json-parse` | 69.170 | 44.176 | -36.1% |
+| `json-typed` | 68.966 | 42.549 | -38.3% |
+| `array-map-inclusive` | 1.941 | 1.906 | -1.8% |
+| `clock-read` | 3.187 | 3.192 | +0.2% |
+
+The invariant Map case performs the lookup on first execution and reuses
+its value when the compiler proves this safe. The original class case only
+needs the most recent fields. Both permit elimination of repeated work.
+Use the extended changing-key and retained-object cases below to assess
+the cost of actual operations.
+
+Two experiments affected the final design.
+
+- Releasing every dead temporary raised adjusted concatenation time from
+  3.070 to 16.536 µs. Releasing allocation owners selectively restored it to
+  3.079 µs, or 3.727 µs including the loop in both builds.
+- The intermediate `bench-native4` build increased array reads from 0.438
+  to 0.458 µs. The Xtensa hot loop had extra spills. Marking cached numeric
+  reads as likely and writing the diagnostic PC on the checked edge reduced
+  this to 0.387 µs with an identical input package and application size.
+  All 22 adaptive cases finished within 3% of the starting result or faster.
+
+### Extended benchmark
+
+These comparisons start with `bench-ext1`, an **intermediate build** after
+the first table and cursor changes. The extended entry did not exist at the
+published checkpoint. `bench-ext3` contains the subsequent compiler changes.
+Its IR has no numeric-list window reads affected by the final adaptive
+array tuning. See the [interpretation notes](../../examples/benchmark/README.md#reading-the-results)
+for what each timed span includes.
+
+| Case | First extended run | Current | Change |
+|---|---:|---:|---:|
+| `map-set-8` | 42.250 | 38.625 | -8.6% |
+| `set-add-8` | 34.625 | 31.500 | -9.0% |
+| `map-get-8` | 10.688 | 8.465 | -20.8% |
+| `map-has-8` | 6.933 | 6.437 | -7.2% |
+| `set-has-8` | 6.927 | 6.451 | -6.9% |
+| `map-for-of-8` | 21.469 | 20.033 | -6.7% |
+| `set-for-of-8` | 16.574 | 14.863 | -10.3% |
+| `map-keys-next-8` | 102.500 | 25.000 | -75.6% |
+| `map-set-64` | 21.969 | 19.344 | -11.9% |
+| `set-add-64` | 18.500 | 17.422 | -5.8% |
+| `map-get-64` | 10.682 | 8.408 | -21.3% |
+| `map-has-64` | 7.070 | 6.521 | -7.8% |
+| `set-has-64` | 7.061 | 6.528 | -7.5% |
+| `map-for-of-64` | 17.850 | 17.148 | -3.9% |
+| `set-for-of-64` | 12.629 | 12.002 | -5.0% |
+| `map-keys-next-64` | 65.906 | 12.875 | -80.5% |
+| `map-set-256` | 22.516 | 18.852 | -16.3% |
+| `set-add-256` | 19.434 | 17.109 | -12.0% |
+| `map-get-256` | 11.705 | 8.438 | -27.9% |
+| `map-has-256` | 10.001 | 6.462 | -35.4% |
+| `set-has-256` | 9.991 | 6.460 | -35.3% |
+| `map-for-of-256` | 17.463 | 16.910 | -3.2% |
+| `set-for-of-256` | 12.260 | 11.695 | -4.6% |
+| `map-keys-next-256` | 61.504 | 11.684 | -81.0% |
+| `class-local-read` | 1.027 | 0.988 | -3.8% |
+| `class-escaping-store` | 85.152 | 17.664 | -79.3% |
+| `json-parse-32B` | 49.438 | 35.031 | -29.1% |
+| `json-typed-32B` | 31.828 | 30.719 | -3.5% |
+| `json-parse-128B` | 52.906 | 49.047 | -7.3% |
+| `json-typed-128B` | 51.031 | 45.813 | -10.2% |
+| `json-parse-1024B` | 203.734 | 181.750 | -10.8% |
+| `json-typed-1024B` | 227.563 | 177.188 | -22.1% |
+| `generator-for-of` | 46.211 | 6.594 | -85.7% |
+| `async-for-await` | 821.563 | 626.063 | -23.8% |
+
+The asynchronous iterator still pays for real asynchronous work.
+The 1 KiB JSON case grows the string inside the same three-field object.
+It does not establish throughput for arbitrary schemas or nested objects.
+
+### Resource comparison
+
+| Build | Application bytes | External asset bytes | Static internal RAM bytes |
+|---|---:|---:|---:|
+| Adaptive, previous | 893,616 | 0 | 87,475 |
+| Adaptive, current | 919,056 | 0 | 87,475 |
+| Extended, first | 897,184 | 0 | 87,475 |
+| Extended, current | 881,584 | 0 | 87,475 |
+
+The adaptive image grew by 25,440 bytes (2.85%) and the extended image
+shrank by 15,600 bytes (1.74%). These are different programs. The linker
+figures exclude live heap, PSRAM and stack use. Neither peak RAM nor the
+impact on Music, Widgets or Voice Assistant can be inferred from them.
+
+## Native iterators and collections on December 12, 2026
+
+The ES3C28P on COM46 ran the speed profile at 240 MHz with a 32 KiB
+instruction cache. Each number is the median of rounds 2 through 26.
+Units are microseconds per operation except `round-ms`, which measures the
+whole round in milliseconds. The controls are the previous working tree
+measurements above on the same hardware, not a C++ baseline.
+
+### Extended results
+
+`bench-ext3` compared with `bench-ranges`. All 34 individual results
+stayed within the 3% regression limit or improved. The changing-key tests
+exercise actual lookups. The 8-entry set insertion is the only increase.
+
+| Case | Previous | Current | Change |
+|---|---:|---:|---:|
+| `map-set-8` | 38.625 | 34.375 | -11.0% |
+| `set-add-8` | 31.500 | 32.375 | +2.8% |
+| `map-get-8` | 8.465 | 7.539 | -10.9% |
+| `map-has-8` | 6.437 | 5.402 | -16.1% |
+| `set-has-8` | 6.451 | 5.387 | -16.5% |
+| `map-for-of-8` | 20.033 | 17.207 | -14.1% |
+| `set-for-of-8` | 14.863 | 11.947 | -19.6% |
+| `map-keys-next-8` | 25.000 | 19.375 | -22.5% |
+| `map-set-64` | 19.344 | 18.422 | -4.8% |
+| `set-add-64` | 17.422 | 16.734 | -3.9% |
+| `map-get-64` | 8.408 | 7.492 | -10.9% |
+| `map-has-64` | 6.521 | 5.438 | -16.6% |
+| `set-has-64` | 6.528 | 5.419 | -17.0% |
+| `map-for-of-64` | 17.148 | 14.563 | -15.1% |
+| `set-for-of-64` | 12.002 | 9.371 | -21.9% |
+| `map-keys-next-64` | 12.875 | 9.828 | -23.7% |
+| `map-set-256` | 18.852 | 18.051 | -4.2% |
+| `set-add-256` | 17.109 | 16.355 | -4.4% |
+| `map-get-256` | 8.438 | 7.492 | -11.2% |
+| `map-has-256` | 6.462 | 5.386 | -16.7% |
+| `set-has-256` | 6.460 | 5.370 | -16.9% |
+| `map-for-of-256` | 16.910 | 14.283 | -15.5% |
+| `set-for-of-256` | 11.695 | 9.068 | -22.5% |
+| `map-keys-next-256` | 11.684 | 9.023 | -22.8% |
+| `class-local-read` | 0.988 | 0.559 | -43.4% |
+| `class-escaping-store` | 17.664 | 15.063 | -14.7% |
+| `json-parse-32B` | 35.031 | 34.938 | -0.3% |
+| `json-typed-32B` | 30.719 | 29.938 | -2.5% |
+| `json-parse-128B` | 49.047 | 41.391 | -15.6% |
+| `json-typed-128B` | 45.813 | 36.344 | -20.7% |
+| `json-parse-1024B` | 181.750 | 95.516 | -47.4% |
+| `json-typed-1024B` | 177.188 | 88.734 | -49.9% |
+| `generator-for-of` | 6.594 | 0.719 | -89.1% |
+| `async-for-await` | 626.063 | 86.500 | -86.2% |
+| `round-ms` | 225.824 | 185.838 | -17.7% |
+
+The timer for async iteration includes the first suspension, 16 values
+and the final completion check. The denominator is 16. These are elapsed
+times, including scheduler cooperation. The first intermediate image
+reported 72.688 µs per value. The next intermediate image measured
+73.188 and 84.563 µs on two runs of the same binary. The final image
+measured 86.500 µs. These results establish a substantial improvement
+over 626.063 µs. They do not isolate a timing benefit for deferred spills
+alone. A competing Promise job still takes precedence.
+
+The first two builds raised the local class loop to 1.047 and 1.043 µs.
+Disassembly of the second build showed unchanged instructions in the
+timed loop. One growing recurrence had prevented integer narrowing
+throughout this function. Widening only the unstable ranges lets LLVM
+use an unsigned comparison and native integer additions. The sum shared
+with the retained-object test still uses binary64. An 8-entry set took
+34.625 µs per insert before the growth change and 34.375 on repeat.
+Reserving capacities of 1, 2, 4 and 8 reduced the final median to 32.375.
+Small tables may hold up to three extra charged entries while growing
+through those sizes. They retry with exact capacity near the quota.
+
+### Adaptive results
+
+`bench-native5` compared with `bench-ranges-main`. The adaptive benchmark
+subtracts its empty loop. The table adds the same round's loop back
+before taking the median, except for the inclusive transform, empty loop
+and whole round. The invariant map read and replaceable class allocation
+can be optimized away. Use the changing-key and retained tests above
+when estimating work that must execute.
+
+| Case | Previous | Current | Change |
+|---|---:|---:|---:|
+| `empty-loop` | 0.648 | 0.648 | 0.0% |
+| `direct-call` | 0.715 | 0.715 | 0.0% |
+| `closure-call` | 0.652 | 0.652 | 0.0% |
+| `method-call` | 0.715 | 0.715 | 0.0% |
+| `class-field-read` | 0.702 | 0.702 | 0.0% |
+| `class-field-write` | 0.718 | 0.718 | 0.0% |
+| `object-field-read` | 0.702 | 0.702 | 0.0% |
+| `array-index-read` | 0.387 | 0.387 | 0.0% |
+| `array-index-write` | 0.607 | 0.607 | 0.0% |
+| `array-push-pop` | 7.404 | 7.524 | +1.6% |
+| `array-for-of` | 0.390 | 0.390 | 0.0% |
+| `string-equals` | 2.980 | 2.972 | -0.3% |
+| `string-switch-6` | 4.750 | 4.878 | +2.7% |
+| `string-concat` | 3.727 | 3.727 | 0.0% |
+| `map-get` | 0.670 | 0.671 | +0.1% |
+| `buffer-index-read` | 0.548 | 0.548 | 0.0% |
+| `buffer-readInt16LE` | 0.714 | 0.714 | 0.0% |
+| `class-allocation` | 0.649 | 0.649 | 0.0% |
+| `json-parse` | 44.176 | 44.012 | -0.4% |
+| `json-typed` | 42.549 | 42.157 | -0.9% |
+| `array-map-inclusive` | 1.906 | 1.891 | -0.8% |
+| `clock-read` | 3.192 | 3.192 | 0.0% |
+| `round-ms` | 1490.560 | 1481.149 | -0.6% |
+
+### Image and memory costs
+
+| Build | Application bytes | External assets | Static internal RAM |
+|---|---:|---:|---:|
+| Extended before | 881,584 | 0 | 87,475 |
+| Extended after | 871,152 | 0 | 87,475 |
+| Adaptive before | 919,056 | 0 | 87,475 |
+| Adaptive after | 922,912 | 0 | 87,475 |
+
+The extended application shrank by 10,432 bytes. The adaptive image grew
+by 3,856 bytes. These linker totals exclude dynamic heap, stack and PSRAM
+peaks. No live service, display or audio performance is inferred from
+these two programs.
+
+### Music playback memory
+
+The hardware check used the earlier `music-s2` configuration and the new
+`music-ranges` build. Both used the public example settings, disabled the
+drive scan, muted the bundled PCM track and selected test mode on USB.
+All four flash segments verified. A console capture after reset showed
+Ready, Playing at 0:05, then Paused at 0:09. The table compares the same
+12-second sample during playback. Higher free space is better.
+
+| Metric, bytes | Previous | Current | Change |
+|---|---:|---:|---:|
+| Internal free | 96,611 | 102,679 | +6,068 |
+| Largest free internal block | 94,208 | 102,400 | +8,192 |
+| Minimum free internal memory | 86,627 | 92,727 | +6,100 |
+| PSRAM free | 7,726,448 | 7,795,180 | +68,732 |
+| Main stack minimum free | 35,540 | 35,684 | +144 |
+| Static internal RAM | 166,939 | 166,939 | 0 |
+| Application flash | 2,712,096 | 2,773,008 | +60,912 |
+| External assets | 1,810,920 | 1,810,920 | 0 |
+
+After pausing, main stack headroom measured 35,636 bytes. Free PSRAM
+is a point sample. The internal minimum includes startup. This check
+does not measure audible quality, network traffic or physical taps.
+
+The flash increase comprises 46,256 bytes of read-only data and 14,660
+bytes of text, rounded at the image boundary. The new linked table for
+994 constants alone occupies 23,864 bytes of read-only space. It lets
+the application borrow constant metadata from flash. The timing and
+memory differences include all intervening compiler and runtime changes.

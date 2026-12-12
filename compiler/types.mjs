@@ -161,14 +161,17 @@ export function programTypes(program) {
 			const reps = analyze(fn, id);
 			for (const [op, a, b, c] of fn.instructions) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
-				if (op !== OP.CALL) continue;
-				const base = c & 0xffff, target = inputs[b];
-				for (let i = 0; i < target.length; ++i) target[i] = mergeRep(target[i], reps[base + i]);
+				// CLOSURE supplies the verified capture prefix. Its callers
+				// cannot choose the captures, only the arguments that follow.
+				if (op !== OP.CALL && op !== OP.CLOSURE) continue;
+				const base = c & 0xffff, target = inputs[b], count = c >>> 16;
+				for (let i = 0; i < count; ++i) target[i] = mergeRep(target[i], reps[base + i]);
 			}
 		}
 		for (const [id, input] of inputs.entries()) {
 			if (excluded.has(id) || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
-			if (excluded.has(id) || input[0] === UNSEEN) input.fill(REP.DYN);
+			if (input[0] === UNSEEN) input.fill(REP.DYN);
+			else if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
 		}
 		parameters = inputs;
 		results = outputs;

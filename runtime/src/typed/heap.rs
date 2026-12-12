@@ -5,7 +5,7 @@
 //! quota counter. No pointer to application data is part of a scalar body.
 //! Releasing the last reference immediately returns the logical quota.
 use crate::aot::FixedField as Field;
-use crate::record_layout::Layout;
+use crate::record_layout::{Layout, LayoutRef};
 use crate::{aot, primitives::Primitive, Result, Value};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,22 +14,24 @@ use std::rc::Rc;
 struct Totals {
     bytes: Cell<usize>,
     live: Cell<usize>,
-    // A single free block per owner, shared by every layout. It holds
-    // no descriptor or reference fields and cannot form an ownership cycle.
+    // Blocks contain scalar bits only and cannot form ownership cycles.
     #[cfg(feature = "reuse-scalar-block")]
-    spare: std::cell::RefCell<Option<Rc<[Cell<u64>]>>>,
+    spare: std::cell::RefCell<super::reuse::Blocks<Rc<[Cell<u64>]>>>,
 }
 
 #[derive(Debug)]
 struct Descriptor {
-    layout: Rc<Layout>,
+    layout: LayoutRef,
     totals: Rc<Totals>,
 }
 
-// One cached descriptor avoids an allocation in repeated construction.
-// Changing it cannot affect existing aliases, which own their descriptor.
+// Cache repeated layouts outside Totals to avoid an Rc cycle. The speed
+// profile keeps a second descriptor for alternating known classes.
 #[derive(Default)]
-pub(crate) struct Heap(Option<Rc<Descriptor>>);
+pub(crate) struct Heap(
+    Option<Rc<Descriptor>>,
+    #[cfg(feature = "reuse-scalar-block")] Option<Rc<Descriptor>>,
+);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ObjRef {
@@ -54,42 +56,13 @@ impl Heap {
     // The registry reserves a container and charge(layout) bytes first.
     pub(crate) fn allocate(
         &mut self,
-        layout: &Rc<Layout>,
+        layout: &LayoutRef,
         fields: &[Option<Value>],
     ) -> Result<ObjRef> {
         if fields.len() != layout.len() {
             return Err(super::panic::typed_violation());
         }
-        if self
-            .0
-            .as_ref()
-            .is_none_or(|d| !Rc::ptr_eq(&d.layout, layout))
-        {
-            let totals = self
-                .0
-                .as_ref()
-                .map(|d| d.totals.clone())
-                .unwrap_or_default();
-            self.0 = Some(Rc::new(Descriptor {
-                layout: layout.clone(),
-                totals,
-            }));
-        }
-        let descriptor = self.0.as_ref().unwrap().clone();
-        let totals = &descriptor.totals;
-        let count = layout.byte_len() / 8;
-        let fresh = || (0..count).map(|_| Cell::new(0)).collect();
-        #[cfg(feature = "reuse-scalar-block")]
-        let words = totals.spare.borrow_mut().take()
-            .filter(|block| block.len() == count)
-            .unwrap_or_else(fresh);
-        #[cfg(not(feature = "reuse-scalar-block"))]
-        let words = fresh();
-        // All observable fields are initialized below, even after a layout
-        // change. Padding is never copied to a caller or used for equality.
-        totals.bytes.set(totals.bytes.get() + charge(layout));
-        totals.live.set(totals.live.get() + 1);
-        let record = ObjRef { words, descriptor };
+        let record = self.reserve(layout);
         for (field, value) in layout.fields().iter().zip(fields) {
             let value = value.as_ref().ok_or("uninitialized register")?;
             let bits = aot::scalar_bits(value, field.kind.into())
@@ -97,6 +70,35 @@ impl Heap {
             record.write(field, bits);
         }
         Ok(record)
+    }
+
+    // The fixed emitter writes every field before the next service boundary.
+    pub(crate) fn reserve(&mut self, layout: &LayoutRef) -> ObjRef {
+        if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
+            #[cfg(feature = "reuse-scalar-block")]
+            std::mem::swap(&mut self.0, &mut self.1);
+            if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
+                #[cfg(feature = "reuse-scalar-block")]
+                let previous = &self.1;
+                #[cfg(not(feature = "reuse-scalar-block"))]
+                let previous = &self.0;
+                let totals = previous.as_ref().map(|d| d.totals.clone()).unwrap_or_default();
+                self.0 = Some(Rc::new(Descriptor { layout: layout.clone(), totals }));
+            }
+        }
+        let descriptor = self.0.as_ref().unwrap().clone();
+        let totals = &descriptor.totals;
+        let count = layout.byte_len() / 8;
+        let fresh = || (0..count).map(|_| Cell::new(0)).collect();
+        #[cfg(feature = "reuse-scalar-block")]
+        let words = totals.spare.borrow_mut().take(count + 1).unwrap_or_else(fresh);
+        #[cfg(not(feature = "reuse-scalar-block"))]
+        let words = fresh();
+        // All observable fields are initialized below, even after a layout
+        // change. Padding is never copied to a caller or used for equality.
+        totals.bytes.set(totals.bytes.get() + charge(layout));
+        totals.live.set(totals.live.get() + 1);
+        ObjRef { words, descriptor }
     }
 }
 
@@ -106,11 +108,10 @@ impl Drop for ObjRef {
             let totals = &self.descriptor.totals;
             totals.live.set(totals.live.get() - 1);
             // No owner can see the old address after the last reference
-            // drops. Limit the cache to one allocation of at most 256 MCU
-            // bytes, including the two Rc counters. Quota still ends here.
+            // drops. The 256-byte combined cap includes the Rc counters.
             #[cfg(feature = "reuse-scalar-block")]
-            if self.words.len() <= 31 {
-                *totals.spare.borrow_mut() = Some(self.words.clone());
+            if self.words.len() < super::reuse::MAX_WORDS {
+                totals.spare.borrow_mut().put_clone(&self.words);
             }
             totals
                 .bytes
@@ -120,6 +121,10 @@ impl Drop for ObjRef {
 }
 
 impl ObjRef {
+    pub(crate) fn init_address(&self) -> *mut u8 {
+        self.words.as_ptr().cast_mut().cast::<u8>()
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.words, &other.words)
     }
@@ -194,7 +199,7 @@ mod tests {
     #[test]
     fn reuse_is_bounded_excludes_live_aliases_and_reinitializes_every_field() {
         let mut heap = Heap::default();
-        let l = Rc::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let l = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         let values = [Some(Value::Number(12.5))];
         let a = heap.allocate(&l, &values).unwrap();
         let old = a.slot("x", 11).unwrap();
@@ -204,7 +209,7 @@ mod tests {
         assert_ne!(b.slot("x", 11).unwrap(), old);
         drop(alias);
         assert_eq!(heap.live(), 1);
-        let other = Rc::new(Layout::new(vec![("a".into(), 12), ("b".into(), 12)]).unwrap());
+        let other = LayoutRef::new(Layout::new(vec![("a".into(), 12), ("b".into(), 12)]).unwrap());
         let c = heap.allocate(&other, &[Some(Value::Bool(true)), Some(Value::Bool(false))]).unwrap();
         assert_eq!(c.slot("a", 12).unwrap(), old);
         assert_eq!(c.access("a", 12, None).unwrap(), Value::Bool(true));
@@ -213,16 +218,74 @@ mod tests {
         drop((b, c));
         assert_eq!(heap.live(), 0);
         assert_eq!(heap.bytes(), 0);
-        let wide = Rc::new(Layout::new(vec![("l".into(), 11), ("r".into(), 11)]).unwrap());
+        let wide = LayoutRef::new(Layout::new(vec![("l".into(), 11), ("r".into(), 11)]).unwrap());
         let d = heap.allocate(&wide, &[values[0].clone(), values[0].clone()]).unwrap();
         assert_eq!(d.words.len(), 2);
         assert_eq!(heap.bytes(), 24);
     }
 
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn paired_bodies_reuse_both_blocks_without_evicting_them_on_bulk_release() {
+        let mut heap = Heap::default();
+        let shape = |n| LayoutRef::new(Layout::new((0..n).map(|i| (i.to_string(), 11)).collect()).unwrap());
+        let point = shape(3);
+        let a = heap.reserve(&point);
+        let b = heap.reserve(&point);
+        let c = heap.reserve(&point);
+        let old = [a.init_address(), b.init_address()];
+        let owner = a.descriptor.totals.clone();
+        drop((a, b, c));
+        assert_eq!(owner.spare.borrow().retained(), 8);
+        for _ in 0..16 {
+            let first = heap.reserve(&point);
+            let second = heap.reserve(&point);
+            assert!(old.contains(&first.init_address()));
+            assert!(old.contains(&second.init_address()));
+            assert!(!first.same(&second));
+            assert_eq!(owner.spare.borrow().retained(), 0);
+            assert_eq!(heap.bytes(), 64);
+        }
+        let wide = shape(16);
+        let pair = (heap.reserve(&wide), heap.reserve(&wide));
+        drop(pair);
+        // One 17-word block fits together with the remaining small block.
+        assert_eq!(owner.spare.borrow().retained(), 17 + 4);
+        assert_eq!(heap.live(), 0);
+        assert_eq!(heap.bytes(), 0);
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn alternating_layouts_reuse_descriptors_and_blocks_within_one_budget() {
+        let mut heap = Heap::default();
+        let shape = |n| LayoutRef::new(Layout::new((0..n).map(|i| (i.to_string(), 11)).collect()).unwrap());
+        let small = shape(1);
+        let wide = shape(5);
+        let mut allocate = |layout: &LayoutRef| {
+            let a = heap.reserve(layout);
+            let pair = (Rc::as_ptr(&a.descriptor), a.words.as_ptr());
+            let owner = a.descriptor.totals.clone();
+            drop(a);
+            assert_eq!(owner.live.get(), 0);
+            assert!(owner.spare.borrow().retained() <= super::super::reuse::MAX_WORDS);
+            pair
+        };
+        let first = allocate(&small);
+        let second = allocate(&wide);
+        for _ in 0..16 {
+            assert_eq!(allocate(&small), first);
+            assert_eq!(allocate(&wide), second);
+        }
+        allocate(&shape(31));
+        allocate(&shape(16));
+        assert_eq!(heap.bytes(), 0);
+    }
+
     #[test]
     fn aliases_share_a_single_body_and_release_the_exact_charge() {
         let mut heap = Heap::default();
-        let layout = Rc::new(
+        let layout = LayoutRef::new(
             Layout::new(vec![("a".into(), 1), ("flag".into(), 12), ("n".into(), 7)]).unwrap(),
         );
         let inputs = [
@@ -248,7 +311,7 @@ mod tests {
         assert!(a.slot("n", 4 << 8 | 7).is_none());
         assert!(a.access("a", 2 << 8 | 1, Some(0)).is_err());
         assert!(a.access("a", 12, Some(0)).is_err());
-        let other = Rc::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let other = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         assert!(heap.allocate(&other, &inputs[..1]).is_err());
         assert_eq!(heap.live(), 1);
         let b = heap.allocate(&other, &[Some(Value::Number(-0.0))]).unwrap();

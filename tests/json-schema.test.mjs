@@ -47,6 +47,83 @@ test('typed JSON emits two-argument operations, sharing strip schemas and preser
 	]));
 });
 
+test('fresh JSON.parse literal records use exact slots without runtime parsers', () => {
+	const { binary, sourceMap } = compileSourceArtifact(`
+		interface Packet { id: u64; debt: i64; label: string; ready: boolean }
+		function packet() {
+			return JSON.parse<Packet>('{"label":"on","debt":-9223372036854775808,"id":18446744073709551615,"ready":true}');
+		}
+		function raw() { return JSON.parse('{"first":1,"4":-0,"1":3,"text":"hello"}'); }
+		console.log(packet().id, raw() === raw());
+	`, { fileName: 'schema.ts', packageVersion: 38 });
+	for (const name of ['packet', 'raw']) {
+		const offset = instructionOffset(binary, sourceMap.functions.find(f => f.name === name).id);
+		const ops = Array.from({ length: binary.readUInt32LE(offset - 4) }, (_, i) => binary[offset + i * 8]);
+		assert.equal(ops.filter(op => op === OP.STRUCT_NEW).length, 1);
+		assert.ok(!ops.includes(OP.VALUE_OP));
+	}
+	assert.ok(binary.includes(Buffer.from([5, 7, ...Buffer.alloc(8, 255)])));
+	assert.ok(binary.includes(Buffer.from([5, 8, ...Buffer.alloc(7), 128])));
+	assert.ok(!binary.includes(Buffer.from('{"first"')));
+});
+
+test('invalid JSON, duplicate keys, extra fields and uncertain primitive conversions retain the decoder', () => {
+	const { calls } = inspect(`
+		const a = JSON.parse('{"x":1,"x":2}');
+		const b = JSON.parse('{"x":1,}');
+		const c = JSON.parse('{"x":1e999}');
+		const d = JSON.parse<{x: u8}>('{"x":-0}');
+		const e = JSON.parse<{x: u64}>('{"x":18446744073709551616}');
+		const f = JSON.parse<{x: i16}>('{"x":1.0}');
+		const g = JSON.parse<{x: f32}>('{"x":0.1}');
+		const h = JSON.parse<{x: number}>('{"x":1,"other":2}');
+		const i = JSON.parse<{x: boolean}>('{"x":0}');
+		const input = '{"x":1}';
+		const j = JSON.parse<{x: number}>(input);
+		const k = JSON.parse(input);
+	`);
+	assert.deepEqual(calls.map(([op]) => op), [129,129,129,209,209,209,209,209,209,209,129]);
+});
+
+test('flat mixed records select slot actions and larger objects carry UTF-8 sorted dispatch', () => {
+	const {schemas: [flat, indexed]} = inspect(`
+		interface Device { id: number; name: string; on: boolean; word: u64 }
+		const device = JSON.parse<Device>('{}');
+		type Frame = { y?: number; b: boolean; '𐀀': number; a: number;
+			'': number; c: number; z: boolean; f: number };
+		const frame = JSON.parse<Frame>('{}');
+	`);
+	assert.deepEqual(flat, [
+		1, 0, 5, 0, 2, 3, 1, 4, 7, 15, 4, 0,
+		2, 0, ...Buffer.from('id'), 0, 0, 2,
+		4, 0, ...Buffer.from('name'), 1, 1, 3,
+		2, 0, ...Buffer.from('on'), 2, 2, 5,
+		4, 0, ...Buffer.from('word'), 3, 3, 4,
+	]);
+	assert.deepEqual(indexed.slice(0, 9), [1, 0, 3, 0, 2, 1, 15, 8, 0]);
+	const ordinals = [], actions = [];
+	for (let i = 9; i < indexed.length;) {
+		i += 2 + indexed[i] + (indexed[i + 1] << 8);
+		ordinals.push(indexed[i + 1]);
+		actions.push(indexed[i + 2]);
+		i += 3;
+	}
+	assert.deepEqual(ordinals, [3, 1, 5, 7, 0, 6, 4, 2]);
+	assert.deepEqual(actions, [1, 0, 0, 0, 0, 0, 0, 0]);
+});
+
+test('nested required fields carry one ordered plan while pure numeric records stay packed', () => {
+	const {schemas: [nested, scalar]} = inspect(`
+		type Event = { x: string; y: number[]; z: number };
+		const event = JSON.parse<Event>('{}');
+		const point = JSON.parse<{ x: number; y: number }>('{}');
+	`);
+	assert.deepEqual(nested.slice(-21), [
+		15, 3, 0, 1, 0, 120, 0, 0, 0, 1, 0, 121, 2, 1, 0, 1, 0, 122, 1, 2, 0,
+	]);
+	assert.equal(scalar.at(-15), 6);
+});
+
 test('Base64 requires the canonical SDK type and a distinct string token', () => {
 	const { schemas } = inspect(`
 		import type { Base64 as Binary } from '@silicts/json';

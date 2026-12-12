@@ -49,7 +49,7 @@ test('LLVM recoverable JSON preserves parsing, errors, limits, and cleanup at O0
 			const code = await readFile(ir, 'utf8');
 			// tryParse passes the input string and JsonValue schema directly to
 			// the recoverable decoder (210), without a temporary byte buffer.
-			assert.match(code, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 210, i32 \d+\)/);
+			assert.match(code, /call i32 @uvm_aot_json_decode\(ptr %ctx, i32 \d+, i32 \d+, i32 \d+\)/);
 			assert.doesNotMatch(code, /call i32 @uvm_aot_buffer_op/);
 			assert.doesNotMatch(code, /@uvm_aot_interpret|@uvm_aot_dispatch/);
 		}

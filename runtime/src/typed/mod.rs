@@ -8,6 +8,8 @@ pub(crate) mod heap;
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 pub(crate) mod list;
 pub(crate) mod panic;
+#[cfg(any(feature = "reuse-scalar-block", feature = "reuse-list-block"))]
+mod reuse;
 mod reps;
 #[cfg(not(target_os = "espidf"))]
 mod liveness;

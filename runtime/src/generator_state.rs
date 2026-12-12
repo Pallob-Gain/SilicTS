@@ -21,12 +21,12 @@ pub(super) struct Generator {
 impl Generator {
 	pub fn storage_bytes(&self)->usize {
 		std::mem::size_of::<Self>()+self.register_capacity*std::mem::size_of::<Option<Value>>()
-			+self.registers.values().map(Value::string_bytes).sum::<usize>()
+			+self.registers.ordinary_values().map(Value::string_bytes).sum::<usize>()
 			+self.yielded.as_ref().map_or(0,Value::string_bytes)
 	}
 	pub fn clear(&mut self){self.phase=Phase::Completed;self.registers=SavedRegisters::default();self.register_capacity=0;self.yielded=None;}
 	pub fn visit_values<E>(&self,visitor:&mut impl FnMut(&Value)->std::result::Result<(),E>)->std::result::Result<(),E>{
-		for value in self.registers.values(){visitor(value)?;}
+		self.registers.visit_values(visitor)?;
 		if let Some(value)=&self.yielded{visitor(value)?;}Ok(())
 	}
 }
@@ -57,6 +57,8 @@ mod tests {
         native.values.operation(2,&[&object,&Value::String("generator".into()),&Value::Generator(generator.clone())],native.generators.storage_bytes()).unwrap();
         let mut slots = vec![None; 128];
         slots[1..64].fill(Some(Value::Number(-0.0)));
+        // Duplicate edges must both be counted when tracing the packed lane.
+        slots[125] = Some(object.clone());
         slots[126] = Some(object.clone());
         generator.borrow_mut().registers = SavedRegisters::save(slots, true);
         generator.borrow_mut().phase = Phase::Start;
@@ -66,7 +68,7 @@ mod tests {
         let generator=native.generators.allocate(0,16,0).unwrap();
         generator.borrow_mut().registers=SavedRegisters::save(vec![Some(Value::String("retained".into()))], true);
         assert!(native.generators.storage_bytes()>0);native.release_managed_values();
-        assert_eq!(native.generators.storage_bytes(),0);assert_eq!(generator.borrow().phase,Phase::Completed);assert!(generator.borrow().registers.values().next().is_none());
+        assert_eq!(native.generators.storage_bytes(),0);assert_eq!(generator.borrow().phase,Phase::Completed);assert!(generator.borrow().registers.ordinary_values().next().is_none());
     }
     #[test]
     fn packed_generator_retains_logical_quota_until_release() {

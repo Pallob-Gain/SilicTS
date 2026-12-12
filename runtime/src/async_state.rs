@@ -55,6 +55,26 @@ pub(super) enum PromiseState {
         value: super::primitives::Primitive,
         handled: bool,
     },
+    Empty {
+        null: bool,
+        handled: bool,
+    },
+    String {
+        value: super::Str,
+        handled: bool,
+    },
+    Buffer {
+        value: Rc<[u8]>,
+        handled: bool,
+    },
+    Array {
+        value: Rc<RefCell<super::values::Array>>,
+        handled: bool,
+    },
+    Object {
+        value: Rc<RefCell<super::values::Object>>,
+        handled: bool,
+    },
     Fulfilled {
         value: Value,
         handled: bool,
@@ -71,6 +91,12 @@ impl PromiseState {
             Value::Number(value) => Self::Number { value, handled },
             Value::Bool(value) => Self::Bool { value, handled },
             Value::Primitive(value) => Self::Primitive { value, handled },
+            Value::Null => Self::Empty { null: true, handled },
+            Value::Undefined => Self::Empty { null: false, handled },
+            Value::String(value) => Self::String { value, handled },
+            Value::Buffer(value) => Self::Buffer { value, handled },
+            Value::Array(value) => Self::Array { value, handled },
+            Value::Object(value) => Self::Object { value, handled },
             value => Self::Fulfilled { value, handled },
         }
     }
@@ -82,6 +108,11 @@ impl PromiseState {
             | Self::Number { handled, .. }
             | Self::Bool { handled, .. }
             | Self::Primitive { handled, .. }
+            | Self::Empty { handled, .. }
+            | Self::String { handled, .. }
+            | Self::Buffer { handled, .. }
+            | Self::Array { handled, .. }
+            | Self::Object { handled, .. }
             | Self::Fulfilled { handled, .. }
             | Self::Rejected { handled, .. } => handled,
         };
@@ -126,6 +157,10 @@ impl Promise {
 // f64 and u64 have distinct tags even though the bits occupy the same width.
 // Absent indices are uninitialized, distinct from runs of explicit undefined.
 const LANE_BYTES: usize = std::mem::size_of::<Value>();
+const LANE_REFS: usize = LANE_BYTES / std::mem::size_of::<usize>();
+// Option<Rc<T>> is a single pointer for these sized types. A reference
+// lane moves each root without cloning, collapsing, or erasing its type.
+type RefLane<T> = [Option<Rc<T>>; LANE_REFS];
 #[derive(Debug)]
 pub(super) enum SavedSlot {
     // Inclusive first and last indices. Only Undefined repeats in this form.
@@ -135,6 +170,11 @@ pub(super) enum SavedSlot {
     U16(u8, u8, u8, [u16; LANE_BYTES / 2]),
     U32(u8, u8, u8, [u32; LANE_BYTES / 4]),
     U64(u8, u8, u8, [u64; LANE_BYTES / 8]),
+    Cell(u8, RefLane<RefCell<Value>>),
+    Object(u8, RefLane<RefCell<super::values::Object>>),
+    Array(u8, RefLane<RefCell<super::values::Array>>),
+    Callable(u8, RefLane<Callable>),
+    Promise(u8, RefLane<RefCell<Promise>>),
 }
 
 // Adding numeric lanes must not cost a byte in existing sparse frames.
@@ -145,6 +185,11 @@ const _: () = assert!(
 impl SavedSlot {
     const HOLE: u8 = 13;
     const UNDEFINED: u8 = 14;
+    const CELL: u8 = 15;
+    const OBJECT: u8 = 16;
+    const ARRAY: u8 = 17;
+    const CALLABLE: u8 = 18;
+    const PROMISE: u8 = 19;
 
     // Same scalar tags as scalar_parts. A noncanonical primitive stays in
     // an ordinary slot rather than losing high bits on a narrow store.
@@ -153,6 +198,11 @@ impl SavedSlot {
         match value {
             None => Self::HOLE,
             Some(Value::Undefined) => Self::UNDEFINED,
+            Some(Value::Cell(_)) => Self::CELL,
+            Some(Value::Object(_)) => Self::OBJECT,
+            Some(Value::Array(_)) => Self::ARRAY,
+            Some(Value::Callable(_)) => Self::CALLABLE,
+            Some(Value::Promise(_)) => Self::PROMISE,
             Some(Value::Number(_)) => 11,
             Some(Value::Bool(_)) => 12,
             Some(Value::Primitive(p)) => match p.kind {
@@ -170,6 +220,7 @@ impl SavedSlot {
         let tag = Self::tag(&input[0]);
         let capacity = match tag {
             Self::HOLE | Self::UNDEFINED => input.len(),
+            Self::CELL | Self::OBJECT | Self::ARRAY | Self::CALLABLE | Self::PROMISE => LANE_REFS,
             1 | 2 | 12 => LANE_BYTES,
             3 | 4 => LANE_BYTES / 2,
             5 | 6 | 9 => LANE_BYTES / 4,
@@ -198,7 +249,22 @@ impl SavedSlot {
             }
             data
         }
+        macro_rules! refs {
+            ($variant:ident) => {{
+                let mut data = std::array::from_fn(|_| None);
+                for (destination, slot) in data.iter_mut().zip(run) {
+                    let Some(Value::$variant(owner)) = slot.take() else { unreachable!() };
+                    *destination = Some(owner);
+                }
+                Self::$variant(first, data)
+            }};
+        }
         match tag {
+            Self::CELL => refs!(Cell),
+            Self::OBJECT => refs!(Object),
+            Self::ARRAY => refs!(Array),
+            Self::CALLABLE => refs!(Callable),
+            Self::PROMISE => refs!(Promise),
             1 | 2 | 12 => Self::U8(first, last, tag, words(run, |v| v as u8)),
             3 | 4 => Self::U16(first, last, tag, words(run, |v| v as u16)),
             5 | 6 | 9 => Self::U32(first, last, tag, words(run, |v| v as u32)),
@@ -222,7 +288,19 @@ impl SavedSlot {
                 });
             }
         }
+        fn roots<T>(
+            registers: &mut [Option<Value>], first: u8, data: RefLane<T>, wrap: fn(Rc<T>) -> Value,
+        ) {
+            for (slot, root) in registers[first as usize..].iter_mut().zip(data.into_iter().flatten()) {
+                *slot = Some(wrap(root));
+            }
+        }
         match self {
+            Self::Cell(i, data) => roots(registers, i, data, Value::Cell),
+            Self::Object(i, data) => roots(registers, i, data, Value::Object),
+            Self::Array(i, data) => roots(registers, i, data, Value::Array),
+            Self::Callable(i, data) => roots(registers, i, data, Value::Callable),
+            Self::Promise(i, data) => roots(registers, i, data, Value::Promise),
             Self::Value(first, last, value) => {
                 registers[first as usize] = Some(value);
                 for item in &mut registers[first as usize + 1..last as usize + 1] {
@@ -317,9 +395,9 @@ impl SavedRegisters {
         Ok(registers)
     }
 
-    // GC and quota scans only need roots and charged payloads. Numeric lanes
-    // and extra Undefined slots contain neither, so scans never expand them.
-    pub fn values(&self) -> impl Iterator<Item = &Value> {
+    // Only ordinary slots can carry direct charges. Each packed reference
+    // points at a separately registered node, preserving its original charge.
+    pub fn ordinary_values(&self) -> impl Iterator<Item = &Value> {
         let (dense, sparse): (&[_], &[_]) = match self {
             Self::Dense(registers) => (registers, &[]),
             Self::Sparse { slots, .. } => (&[], slots),
@@ -331,6 +409,41 @@ impl SavedRegisters {
                 SavedSlot::Value(_, _, value) => Some(value),
                 _ => None,
             }))
+    }
+
+    // Trace every edge, including repeated aliases. A temporary Value is
+    // needed only during cycle collection, never on suspend or restore.
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    pub fn visit_values<E>(&self, visit: &mut impl FnMut(&Value) -> std::result::Result<(), E>)
+        -> std::result::Result<(), E>
+    {
+        macro_rules! visit_refs {
+            ($lane:ident, $variant:ident) => {
+                for owner in $lane.iter().flatten() {
+                    visit(&Value::$variant(owner.clone()))?;
+                }
+            };
+        }
+        match self {
+            Self::Dense(slots) => {
+                for value in slots.iter().flatten() { visit(value)?; }
+            }
+            Self::Sparse { slots, .. } => {
+                for slot in slots {
+                    match slot {
+                        SavedSlot::Value(_, _, value) => visit(value)?,
+                        SavedSlot::Cell(_, data) => visit_refs!(data, Cell),
+                        SavedSlot::Object(_, data) => visit_refs!(data, Object),
+                        SavedSlot::Array(_, data) => visit_refs!(data, Array),
+                        SavedSlot::Callable(_, data) => visit_refs!(data, Callable),
+                        SavedSlot::Promise(_, data) => visit_refs!(data, Promise),
+                        SavedSlot::U8(..) | SavedSlot::U16(..)
+                        | SavedSlot::U32(..) | SavedSlot::U64(..) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -443,10 +556,7 @@ impl Scheduler {
                 PromiseState::Number { .. }
                 | PromiseState::Bool { .. }
                 | PromiseState::Primitive { .. }
-                | PromiseState::Fulfilled {
-                    value: Value::Null | Value::Undefined,
-                    ..
-                } if reuse && spare.is_none() && Rc::weak_count(p) == 0 => {
+                | PromiseState::Empty { .. } if reuse && spare.is_none() && Rc::weak_count(p) == 0 => {
                     spare = Some(p.clone());
                     false
                 }
@@ -508,16 +618,17 @@ impl Scheduler {
             }
         }
         for p in &self.promises {
-            if let PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } =
-                &p.borrow().state
-            {
-                bytes += value.string_bytes();
-            }
+            bytes += match &p.borrow().state {
+                PromiseState::String { value, .. } => value.byte_len(),
+                PromiseState::Buffer { value, .. } => value.len(),
+                PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } => value.string_bytes(),
+                _ => 0,
+            };
         }
         for task in &self.tasks {
             bytes += task
                 .registers
-                .values()
+                .ordinary_values()
                 .map(Value::string_bytes)
                 .sum::<usize>();
         }
@@ -596,6 +707,28 @@ impl Scheduler {
         self.promises.push(p.clone());
         self.allocations = self.allocations.saturating_add(1);
         Ok(p)
+    }
+
+    // An await registered now would follow every already runnable Promise job.
+    // Timers and new host completions cannot interrupt this microtask checkpoint.
+    pub fn has_ready_microtask(&self) -> bool {
+        self.tasks.iter().any(|task| ready_order(task).is_some())
+            || self.reaction_job().is_some()
+            || self.adoption_job().is_some()
+    }
+
+    // The temporary Promise of a bare scalar await has no observable identity
+    // or payload charge. Keep the quota, ordering and GC accounting identical
+    // to creating it, settling it and immediately consuming the only waiter.
+    pub fn consume_scalar_await(&mut self) -> Result<()> {
+        self.prune_promises();
+        if self.promises.len() >= MAX_ASYNC {
+            return Err("live promise limit exceeded (256)".into());
+        }
+        self.next_order();
+        self.next_order();
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(())
     }
 
     pub fn register_wait(&self, waiting: &RefCell<Promise>) -> (u64, u64) {
@@ -815,6 +948,11 @@ pub(super) fn settlement(p: &Rc<RefCell<Promise>>) -> Settlement {
         PromiseState::Number { value, .. } => Settlement::Fulfilled(Value::Number(*value)),
         PromiseState::Bool { value, .. } => Settlement::Fulfilled(Value::Bool(*value)),
         PromiseState::Primitive { value, .. } => Settlement::Fulfilled(Value::Primitive(*value)),
+        PromiseState::Empty { null, .. } => Settlement::Fulfilled(if *null { Value::Null } else { Value::Undefined }),
+        PromiseState::String { value, .. } => Settlement::Fulfilled(Value::String(value.clone())),
+        PromiseState::Buffer { value, .. } => Settlement::Fulfilled(Value::Buffer(value.clone())),
+        PromiseState::Array { value, .. } => Settlement::Fulfilled(Value::Array(value.clone())),
+        PromiseState::Object { value, .. } => Settlement::Fulfilled(Value::Object(value.clone())),
         PromiseState::Fulfilled { value, .. } => Settlement::Fulfilled(value.clone()),
         PromiseState::Rejected { value, .. } => Settlement::Rejected(value.clone()),
     }
@@ -900,9 +1038,10 @@ mod tests {
         let SavedRegisters::Sparse { len, slots } = &saved else {
             panic!("expected sparse frame")
         };
-        assert_eq!((*len, slots.len()), (256, 5));
+        assert_eq!((*len, slots.len()), (256, 4));
+        assert!(matches!(&slots[0], SavedSlot::Cell(0, _)));
         assert_eq!(Rc::strong_count(&cell), 3);
-        assert_eq!(saved.values().map(Value::string_bytes).sum::<usize>(), 5);
+        assert_eq!(saved.ordinary_values().map(Value::string_bytes).sum::<usize>(), 5);
         let restored = saved.restore().unwrap();
         assert_eq!(restored.len(), 256);
         for (i, slot) in restored.iter().enumerate() {
@@ -951,8 +1090,8 @@ mod tests {
         assert!(slots.iter().any(|s| matches!(s, SavedSlot::U16(..))));
         assert!(slots.iter().any(|s| matches!(s, SavedSlot::U32(..))));
         assert!(slots.iter().any(|s| matches!(s, SavedSlot::U64(..))));
-        assert_eq!(saved.values().map(Value::string_bytes).sum::<usize>(), 5);
-        assert_eq!(saved.values().filter(|v| matches!(v, Value::Cell(_))).count(), 2);
+        assert_eq!(saved.ordinary_values().map(Value::string_bytes).sum::<usize>(), 5);
+        assert_eq!(saved.ordinary_values().filter(|v| matches!(v, Value::Cell(_))).count(), 2);
         assert_eq!(Rc::strong_count(&cell), 5);
         let restored = saved.restore().unwrap();
         assert_eq!(restored.len(), registers.len());
@@ -1042,7 +1181,10 @@ mod tests {
         );
         roots.extend(s.promises.iter().cloned().map(Value::Promise));
         for task in &s.tasks {
-            roots.extend(task.registers.values().cloned());
+            task.registers.visit_values(&mut |value| {
+                roots.push(value.clone());
+                Ok::<(), ()>(())
+            }).unwrap();
         }
         for reaction in &s.reactions {
             roots.push(Value::Promise(reaction.waiting.clone()));
@@ -1108,7 +1250,12 @@ mod tests {
                             PromiseState::Adopt { next, .. } => {
                                 roots.push(Value::Promise(next.clone()))
                             }
+                            PromiseState::String { value, .. } => roots.push(Value::String(value.clone())),
+                            PromiseState::Buffer { value, .. } => roots.push(Value::Buffer(value.clone())),
+                            PromiseState::Array { value, .. } => roots.push(Value::Array(value.clone())),
+                            PromiseState::Object { value, .. } => roots.push(Value::Object(value.clone())),
                             PromiseState::Pending { .. }
+                            | PromiseState::Empty { .. }
                             | PromiseState::Number { .. }
                             | PromiseState::Bool { .. }
                             | PromiseState::Primitive { .. } => {}
@@ -1383,6 +1530,61 @@ mod tests {
     }
 
     #[test]
+    fn typed_reference_lanes_move_all_roots_without_changing_identity_or_charges() {
+        let mut native = crate::NativeState::default();
+        let cell = native.asynchronous.cell(Value::String("x".into())).unwrap();
+        let object = native.values.new_object(None, 0).unwrap();
+        let array = native.values.new_array(Vec::new(), 0).unwrap();
+        let callback = native.asynchronous.callable(Callable::Function {
+            function: 0, captures: vec![cell.clone()],
+        }).unwrap();
+        let promise = Value::Promise(native.asynchronous.promise().unwrap());
+        let mut registers = vec![None; 96];
+        for (i, root) in [cell, object, array, callback, promise].into_iter().enumerate() {
+            registers[i * LANE_REFS..(i + 1) * LANE_REFS].fill(Some(root));
+        }
+        let saved = SavedRegisters::save(registers.clone(), true);
+        let SavedRegisters::Sparse { slots, .. } = &saved else { panic!() };
+        assert_eq!(slots.len(), 5);
+        assert_eq!(saved.ordinary_values().count(), 0);
+        let mut observed = Vec::new();
+        saved.visit_values(&mut |value| {
+            observed.push(value.clone());
+            Ok::<(), ()>(())
+        }).unwrap();
+        assert_eq!(observed.len(), 5 * LANE_REFS);
+        assert!(observed.iter().eq(registers.iter().flatten()));
+        assert_eq!(saved.restore().unwrap(), registers);
+    }
+
+    #[test]
+    fn typed_promise_references_preserve_identity_and_direct_charges_through_adoption() {
+        let mut native = crate::NativeState::default();
+        let inputs = [
+            Value::Undefined, Value::Null, Value::String("é".into()),
+            Value::Buffer(Rc::from([1u8, 2, 3])),
+            native.values.new_object(None, 0).unwrap(),
+            native.values.new_array(Vec::new(), 0).unwrap(),
+        ];
+        let scheduler = &mut native.asynchronous;
+        for input in inputs {
+            let source = scheduler.settled_promise(input.clone(), false).unwrap();
+            let adopted = scheduler.promise().unwrap();
+            settle(&adopted, Value::Promise(source.clone()), false);
+            for _ in 0..2 {
+                let (i, _) = scheduler.adoption_job().unwrap();
+                scheduler.run_adoption(i);
+            }
+            for p in [&source, &adopted] {
+                assert!(!matches!(p.borrow().state, PromiseState::Fulfilled { .. }));
+                let Settlement::Fulfilled(value) = settlement(p) else { panic!() };
+                assert_eq!(value, input);
+            }
+            assert_storage(scheduler, 2 * input.string_bytes());
+        }
+    }
+
+    #[test]
     fn typed_promise_slots_preserve_scalar_bits_and_release_the_pending_clock() {
         use super::super::primitives::Primitive;
         let mut scheduler = Scheduler::default();
@@ -1484,7 +1686,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(&replacement), address);
         assert!(matches!(
             replacement.borrow().state,
-            PromiseState::Fulfilled { handled: false, .. }
+            PromiseState::String { handled: false, .. }
         ));
         assert_eq!(replacement.borrow().order, 4);
         assert_eq!(s.allocations, 3);

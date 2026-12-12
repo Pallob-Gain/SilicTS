@@ -316,6 +316,7 @@ export async function buildFirmware(options) {
 	if(mode==='aot' && buildOptions.performance.profile==='speed') {
 		if(cargoFeatures.includes('packed-records'))cargoFeatures.push('reuse-scalar-block');
 		if(cargoFeatures.includes('number-lists'))cargoFeatures.push('reuse-list-block');
+		if(cargoFeatures.includes('json-parse') || cargoFeatures.includes('json-decode'))cargoFeatures.push('reuse-json-block');
 	}
 	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
 	cargoFeatures.push(...firmwareFixedValueFeatures(lowering,description.valueOperations,description.languageFeatures));

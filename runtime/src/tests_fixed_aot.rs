@@ -416,6 +416,24 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     let stripped = load_image(image(&bytes), metadata).unwrap();
     assert!(stripped.aot_typed_fingerprint().is_none());
     tagged.validate(&stripped).unwrap();
+
+    let wire = image(&bytes);
+    let pool = Box::leak(Box::new(aot::FixedConstants::<8>::from_image(wire, metadata.strings)));
+    // SAFETY: this pool and the fixed descriptor above belong to the
+    // verified fixture and startup implements its two instructions.
+    let flashed = unsafe {
+        Package::from_fixed_aot_with_constants(wire, metadata, &[], &[], pool)
+    }.unwrap();
+    assert_eq!(flashed.constants.capacity(), 0);
+    assert!(std::ptr::eq(flashed.constants(), pool.linked().values));
+    assert_eq!(flashed.constants(), checked.constants());
+    assert_eq!(flashed.aot_ir().constants, checked.aot_ir().constants);
+    let linked = unsafe {
+        aot::CompiledProgram::new_with_fixed_kernels(typed, &[startup], &[], &[])
+    }.with_typed_features(aot::FEATURE_TYPED).unwrap();
+    linked.validate(&flashed).unwrap();
+    assert!(linked.is_fast_only());
+    assert!(std::ptr::eq(linked.functions.as_ptr(), linked.clone().functions.as_ptr()));
     // A changed proof has a different typed fingerprint even with the
     // identical old raw identity. The checked loader would reject the edit.
     checked.functions[0].register_reps.as_mut().unwrap()[0] = typed::Rep::Number;
@@ -1125,6 +1143,16 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
         )
     };
     compiled.validate(&package).unwrap();
+    let adapter = Box::leak(Box::new(descriptor));
+    let adapters = Box::leak(Box::new([Some(&*adapter)]));
+    // SAFETY: identical functions and adapters to the owned registration.
+    let borrowed = unsafe {
+        aot::CompiledProgram::new_with_fixed_kernels(
+            fingerprint, &[scalar_constant], adapters, &[],
+        )
+    };
+    borrowed.validate(&package).unwrap();
+    assert!(std::ptr::eq(borrowed.scalar_kernels.get(0).unwrap(), adapter));
     assert!(package.functions[0].code.is_empty());
     // The builder proves that return_pc is RETURN; only checked packages, which
     // still hold their instructions, re-check the opcode at registration.
@@ -1205,9 +1233,21 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         let Value::RecordLayout(layout) = &fixed.constants[ir.constants.len() + index] else {
             panic!("missing layout");
         };
-        assert!(std::ptr::eq(layout.fields(), linked.fields));
+        assert!(std::ptr::eq(&**layout, &linked.layout));
         assert_eq!(layout.byte_len(), [24, 8][index]);
     }
+    let descriptor = registration(LAYOUTS);
+    let constants = Box::leak(Box::new(aot::FixedConstants::<10>::from_tables(
+        stripped, descriptor.strings, descriptor.layouts,
+    )));
+    // SAFETY: stripped and descriptor were both produced from the verified
+    // image and ordered layout list above.
+    let flashed = unsafe {
+        Package::from_fixed_aot_with_constants(stripped, descriptor, &[], &[], constants)
+    }.unwrap();
+    assert_eq!(flashed.constants.capacity(), 0);
+    assert!(std::ptr::eq(flashed.constants(), constants.linked().values));
+    assert_eq!(flashed.aot_ir().constants, checked.aot_ir().constants);
     assert!(load_image(stripped, registration(&LAYOUTS[..1])).unwrap_err()
         .contains("layout count mismatch"));
     assert!(load_image(image(&typed_package()), registration(LAYOUTS)).unwrap_err()

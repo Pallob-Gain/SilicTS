@@ -1,4 +1,39 @@
 // uVM shared resumable execution services. Project license not selected.
+// Keep arguments in the caller's register window or the event's stack slice.
+// Window indices, never borrows into a running frame, survive a call. Spread
+// and rest still own their materialized arguments and can transfer each root.
+enum CallbackArgs<'a> {
+    Window(std::ops::Range<usize>),
+    Event(&'a mut [Value]),
+    Owned(Vec<Value>),
+}
+
+impl CallbackArgs<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Window(range) => range.len(),
+            Self::Event(values) => values.len(),
+            Self::Owned(values) => values.len(),
+        }
+    }
+
+    fn get<'a>(&'a self, slots: &'a Registers, index: usize) -> Option<&'a Value> {
+        match self {
+            Self::Window(range) => slots[range.clone()].get(index)?.as_ref(),
+            Self::Event(values) => values.get(index),
+            Self::Owned(values) => values.get(index),
+        }
+    }
+
+    fn take(&mut self, slots: &Registers, index: usize) -> Option<Value> {
+        match self {
+            Self::Owned(values) => Some(std::mem::replace(values.get_mut(index)?, Value::Undefined)),
+            Self::Event(values) => Some(std::mem::replace(values.get_mut(index)?, Value::Undefined)),
+            Self::Window(_) => self.get(slots, index).cloned(),
+        }
+    }
+}
+
 impl Machine<'_> {
     /// Guarded data-only canonical property call. All declining paths retain
     /// the original callee, including its exact quota/depth/failure locations.
@@ -101,7 +136,7 @@ impl Machine<'_> {
         // Packed fields are checked against their actual stored kind. The
         // scalar bridge reads raw bits directly and keeps them native until the
         // caller's next effect boundary; no tagged numeric Value is created.
-        let packed = borrowed.properties.is_packed();
+        let packed = borrowed.properties.has_fixed_layout();
         let slot = self.native.values.cached_property_slot(&borrowed, key,
             self.function_id as u32, self.failure_pc() as u32);
         let Some(slot) = slot else { return DECLINED; };
@@ -210,34 +245,51 @@ impl Machine<'_> {
 
     /// Scalar callbacks never allocate a managed callee frame. The adapter only
     /// sees copied scalars; unsuccessful guards leave the ordinary call intact.
+    #[cfg(test)]
     fn try_scalar_call(
         &mut self,
         function: usize,
         values: &[Value],
     ) -> Option<std::result::Result<Value, ExecutionError>> {
+        self.try_scalar_inputs(function, &[], &CallbackArgs::Owned(values.to_vec()))
+    }
+
+    fn try_scalar_inputs(
+        &mut self,
+        function: usize,
+        captures: &[Value],
+        values: &CallbackArgs<'_>,
+    ) -> Option<std::result::Result<Value, ExecutionError>> {
         if !self.fast_enabled() {
             return None;
         }
-        let kernel = self.compiled?.scalar_kernels.get(function)?.as_ref()?;
-        if values.len() < kernel.parameters.len() {
+        let kernel = self.compiled?.scalar_kernels.get(function)?;
+        if captures.len() + values.len() < kernel.parameters.len() {
             return None;
         }
+        // The closure owner remains live for this call. Each capture is
+        // copied once to the adapter input, before ordinary arguments.
+        let raw = |i, tag| {
+            let value = if i < captures.len() {
+                &captures[i]
+            } else {
+                values.get(&self.registers, i - captures.len())?
+            };
+            Self::scalar_argument(value, tag)
+        };
         // Use the declared arity. Callers can supply extra values, such as
         // the array index for a callback that only consumes the element.
         match kernel.parameters {
             [] => self.invoke_scalar_kernel(function, kernel, &[]),
             &[tag] => {
-                let arguments = [Self::scalar_argument(&values[0], tag)?];
+                let arguments = [raw(0, tag)?];
                 self.invoke_scalar_kernel(function, kernel, &arguments)
             }
             &[left, right] => {
-                let arguments = [
-                    Self::scalar_argument(&values[0], left)?,
-                    Self::scalar_argument(&values[1], right)?,
-                ];
+                let arguments = [raw(0, left)?, raw(1, right)?];
                 self.invoke_scalar_kernel(function, kernel, &arguments)
             }
-            _ => self.try_large_scalar_call(function, kernel, values),
+            _ => self.try_large_scalar_call(function, kernel, captures, values),
         }
     }
 
@@ -256,11 +308,17 @@ impl Machine<'_> {
         &mut self,
         function: usize,
         kernel: &aot::ScalarKernel,
-        values: &[Value],
+        captures: &[Value],
+        values: &CallbackArgs<'_>,
     ) -> Option<std::result::Result<Value, ExecutionError>> {
         let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
         let required = arguments.get_mut(..kernel.parameters.len())?;
-        for ((argument, value), &tag) in required.iter_mut().zip(values).zip(kernel.parameters) {
+        for (index, (argument, &tag)) in required.iter_mut().zip(kernel.parameters).enumerate() {
+            let value = if index < captures.len() {
+                &captures[index]
+            } else {
+                values.get(&self.registers, index - captures.len())?
+            };
             *argument = Self::scalar_argument(value, tag)?;
         }
         self.invoke_scalar_kernel(function, kernel, required)
@@ -389,16 +447,42 @@ impl Machine<'_> {
     fn call_values(
         &mut self,
         function: usize,
-        mut values: Vec<Value>,
+        values: Vec<Value>,
+        force_async: bool,
+    ) -> std::result::Result<Value, ExecutionError> {
+        self.call_inputs(function, &[], None, CallbackArgs::Owned(values), force_async)
+    }
+
+    fn call_inputs(
+        &mut self,
+        function: usize,
+        captures: &[Value],
+        receiver: Option<Value>,
+        mut values: CallbackArgs<'_>,
         force_async: bool,
     ) -> std::result::Result<Value, ExecutionError> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-        if self.functions[function].is_generator { return self.generator_create(function, values); }
-        if !force_async {
-            if let Some(result) = self.try_scalar_call(function, &values) {
+        if self.functions[function].is_generator {
+            let args = match values {
+                CallbackArgs::Window(range) if captures.is_empty() && receiver.is_none() =>
+                    GeneratorArguments::Window(range),
+                CallbackArgs::Owned(values) if captures.is_empty() && receiver.is_none() =>
+                    GeneratorArguments::Owned(values),
+                _ => {
+                    let mut all = Vec::with_capacity(captures.len() + usize::from(receiver.is_some()) + values.len());
+                    all.extend(captures.iter().cloned());
+                    all.extend(receiver);
+                    all.extend((0..values.len()).filter_map(|i| values.take(&self.registers, i)));
+                    GeneratorArguments::Owned(all)
+                }
+            };
+            return self.generator_create(function, args);
+        }
+        if !force_async && receiver.is_none() {
+            if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
                 return result;
             }
         }
@@ -421,22 +505,21 @@ impl Machine<'_> {
             None
         };
         let mut registers = vec![None; target.registers];
-        for i in 0..target.arity {
-            // This argument vector is already owned. Transfer each used value
-            // into the child frame without another String copy/Rc increment.
-            // Unused extras remain rooted here until the call's original end.
-            registers[i] = Some(
-                values
-                    .get_mut(i)
-                    .map(|value| std::mem::replace(value, Value::Undefined))
-                    .unwrap_or(if target.modern_values {
-                        Value::Undefined
-                    } else {
-                        Value::Null
-                    }),
-            );
+        // The closure stays rooted through execution. Fill the callee once,
+        // keeping unused owned extras alive until the original return point.
+        let inputs = &mut registers[..target.arity];
+        let prefix = captures.len() + usize::from(receiver.is_some());
+        for (slot, value) in inputs.iter_mut().zip(captures.iter().cloned().chain(receiver)) {
+            *slot = Some(value);
         }
-        let strings = registers.iter().flatten().map(Value::string_bytes).sum();
+        for (i, slot) in inputs.iter_mut().skip(prefix).enumerate() {
+            *slot = Some(values.take(&self.registers, i).unwrap_or(if target.modern_values {
+                Value::Undefined
+            } else {
+                Value::Null
+            }));
+        }
+        let strings = inputs.iter().flatten().map(Value::string_bytes).sum();
         self.native.asynchronous.depth += 1;
         let mut child = Machine {
             assets: self.assets,
@@ -455,11 +538,14 @@ impl Machine<'_> {
             retained_storage,
             suspended: Vec::new(),
             suspended_strings: self.suspended_strings + self.register_strings,
-            dependencies: vec![0; self.dependencies.len()],
+            // Child reads only set bits. Reuse the caller's accumulated
+            // mask and restore it on every return, including throw and trap.
+            dependencies: std::mem::take(&mut self.dependencies),
             returned: None,
             error: None,
             failure: aot::Position::at(function, 0),
             resume: 0,
+            turn_jobs: 0,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
             completion: completion.clone(),
@@ -469,9 +555,7 @@ impl Machine<'_> {
         let status = child.run_current();
         let value = child.returned.take().unwrap_or(Value::Null);
         let error = child.error.take();
-        for (ours, theirs) in self.dependencies.iter_mut().zip(&child.dependencies) {
-            *ours |= *theirs;
-        }
+        self.dependencies = std::mem::take(&mut child.dependencies);
         let failed_function = child.failure_function();
         let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
@@ -511,27 +595,27 @@ impl Machine<'_> {
         callable: Value,
         values: Vec<Value>,
     ) -> std::result::Result<Value, ExecutionError> {
-        self.invoke_receiver(callable, Value::Undefined, values)
+        self.invoke_inputs(callable, Value::Undefined, CallbackArgs::Owned(values))
     }
-    fn invoke_receiver(
+    fn invoke_inputs(
         &mut self,
         callable: Value,
         receiver: Value,
-        values: Vec<Value>,
+        mut values: CallbackArgs<'_>,
     ) -> std::result::Result<Value, ExecutionError> {
         let Value::Callable(callable) = callable else {
             return Err("value is not callable".into());
         };
         match &*callable {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-            async_state::Callable::GeneratorMethod(kind) => self.generator_resume(receiver, *kind, values.into_iter().next().unwrap_or(Value::Undefined)),
+            async_state::Callable::GeneratorMethod(kind) => self.generator_resume(receiver, *kind, values.take(&self.registers, 0).unwrap_or(Value::Undefined)),
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
             async_state::Callable::IteratorMethod(kind) => self.iterator_method(*kind, receiver),
             async_state::Callable::Resolver { promise, reject } => {
                 self.retained_storage = None;
                 async_state::settle(
                     promise,
-                    values.into_iter().next().unwrap_or(
+                    values.take(&self.registers, 0).unwrap_or(
                         if self.functions[self.function_id].modern_values {
                             Value::Undefined
                         } else {
@@ -554,44 +638,106 @@ impl Machine<'_> {
                 {
                     return Err("call arguments and captures exceed 32".into());
                 }
-                if captures.is_empty() {
-                    if let Some(result) = self.try_scalar_call(*function, &values) {
-                        return result;
-                    }
-                }
-                if target.is_async || target.rest_index.is_some() {
-                    self.retained_storage = None;
-                }
-                let mut all = captures.clone();
-                if target.modern_values {
-                    if values.len() + captures.len() + usize::from(target.receives_this)
-                        > MAX_CALL_ARGUMENTS
-                    {
-                        return Err("call arguments and captures exceed 32".into());
-                    }
-                    if target.receives_this {
-                        all.push(receiver);
-                    }
-                    let fixed = target.rest_index.unwrap_or(target.arity) - all.len();
-                    all.extend(
-                        (0..fixed).map(|i| values.get(i).cloned().unwrap_or(Value::Undefined)),
-                    );
-                    if target.rest_index.is_some() {
-                        let tail: Vec<&Value> = values.iter().skip(fixed).collect();
-                        let other = *self.live_strings
-                            + self.register_strings
-                            + self.suspended_strings
-                            + self.native.non_value_storage_bytes();
-                        all.push(self.native.values.operation(5, &tail, other)?);
-                    }
-                } else {
-                    all.extend(values);
-                }
+                let receiver = (target.modern_values && target.receives_this).then_some(receiver);
+                let Some(rest) = target.rest_index else {
+                    return self.call_inputs(*function, captures, receiver, values, false);
+                };
+                self.retained_storage = None;
+                let mut all = Vec::with_capacity(target.arity);
+                all.extend(captures.iter().cloned());
+                all.extend(receiver);
+                let fixed = rest - all.len();
+                all.extend((0..fixed).map(|i| values.take(&self.registers, i).unwrap_or(Value::Undefined)));
+                let tail: Vec<&Value> = (fixed..values.len())
+                    .filter_map(|i| values.get(&self.registers, i))
+                    .collect();
+                let other = *self.live_strings
+                    + self.register_strings
+                    + self.suspended_strings
+                    + self.native.non_value_storage_bytes();
+                all.push(self.native.values.operation(5, &tail, other)?);
                 self.call_values(*function, all, false)
             }
         }
     }
+    // Only the poll owner can take this path. Initial calls must return to
+    // their callers first, even for a primitive or an already fulfilled input.
+    // The next job can reuse the current native frame iff nothing precedes it.
+    fn resume_ready_await(&mut self, destination: usize, operand: usize) -> Result<bool> {
+        if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
+            || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
+        {
+            return Ok(false);
+        }
+        let input = register(&self.registers, operand)?;
+        let scheduler = &mut self.native.asynchronous;
+        let value = match input {
+            Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Undefined | Value::Null => {
+                if scheduler.has_ready_microtask() {
+                    return Ok(false);
+                }
+                scheduler.consume_scalar_await()?;
+                input.clone()
+            }
+            Value::Promise(promise) => {
+                let async_state::Settlement::Fulfilled(value) = async_state::settlement(promise) else {
+                    return Ok(false);
+                };
+                // Keep quota-bearing payloads on the normal transfer path.
+                if value.string_bytes() != 0 || scheduler.has_ready_microtask() {
+                    return Ok(false);
+                }
+                scheduler.register_wait(promise);
+                value
+            }
+            _ => return Ok(false),
+        };
+        let pc = self.failure_pc();
+        self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
+        self.registers[destination] = Some(value);
+        if self.register_strings != 0 {
+            // Includes moved-from slots whose charge was held until suspension.
+            self.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
+        }
+        self.turn_jobs -= 1;
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave();
+        if let Err(error) = between_jobs(self.native) {
+            self.set_failure(0, 0);
+            return Err(error);
+        }
+        // Match a real resume's entry checkpoint before running any effect.
+        self.set_failure(self.function_id, pc + 1);
+        #[cfg(feature = "threading")]
+        if let Some(error) = self.native.threading.fatal() {
+            return Err(error.into());
+        }
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let active = *self.live_strings + self.register_strings;
+        if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
+            && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
+        {
+            return Err("live string storage exceeds 4 MiB".into());
+        }
+        #[cfg(feature = "profiling")]
+        {
+            let depth = self.call_depth() as usize;
+            self.native.profiler.enter(self.function_id, true, depth);
+        }
+        Ok(true)
+    }
+
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if OPCODE == 42 {
+            match self.resume_ready_await(a, b) {
+                Ok(true) => return OK,
+                Ok(false) if c == aot::AWAIT_READY_ONLY => return aot::SCALAR_DECLINED,
+                Ok(false) => self.retained_storage = None,
+                Err(error) => return self.trap(error),
+            }
+        }
         let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
@@ -658,6 +804,15 @@ impl Machine<'_> {
                 .map(get)
                 .collect()
         };
+        let input_window = |window| -> Result<std::ops::Range<usize>> {
+            let range = arguments(window, self.registers.len())
+                .ok_or("invalid async argument window")?;
+            // Preserve eager failure even for surplus arguments that the callee ignores.
+            if self.registers[range.clone()].iter().any(Option::is_none) {
+                return Err("uninitialized register".into());
+            }
+            Ok(range)
+        };
         let value = match OPCODE {
             36 => {
                 let captures = args(c)?;
@@ -707,32 +862,34 @@ impl Machine<'_> {
                 }
                 return Ok(None);
             }
-            40 => {
+            40 | 57 => {
                 let callable = get(b)?;
-                let values = args(c)?;
-                self.invoke_values(callable, values)?
-            }
-            56..=58 => {
-                let callable = get(b)?;
-                let (receiver, values) = if OPCODE == 56 {
-                    (Value::Undefined, self.array_arguments(&get(c)?)?)
+                let mut range = input_window(c)?;
+                let receiver = if OPCODE == 57 {
+                    get(range.next().ok_or("missing method receiver")?)?
                 } else {
-                    let values = args(c)?;
-                    let receiver = values[0].clone();
-                    if OPCODE == 58 {
-                        (receiver, self.array_arguments(&values[1])?)
-                    } else {
-                        (receiver, values[1..].to_vec())
-                    }
+                    Value::Undefined
                 };
-                self.invoke_receiver(callable, receiver, values)?
+                self.invoke_inputs(callable, receiver, CallbackArgs::Window(range))?
+            }
+            56 | 58 => {
+                let callable = get(b)?;
+                let (receiver, source) = if OPCODE == 56 {
+                    (Value::Undefined, get(c)?)
+                } else {
+                    let mut range = input_window(c)?;
+                    (get(range.next().ok_or("missing method receiver")?)?,
+                        get(range.next().ok_or("missing argument array")?)?)
+                };
+                let values = self.array_arguments(&source)?;
+                self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
             }
             41 => {
-                let values = args(c)?;
+                let range = input_window(c)?;
                 if !self.functions[b].is_async {
                     return Err("async call requires async function".into());
                 }
-                self.call_values(b, values, true)?
+                self.call_inputs(b, &[], None, CallbackArgs::Window(range), true)?
             }
             42 => {
                 if !self.suspended.is_empty() {
@@ -780,7 +937,7 @@ impl Machine<'_> {
                             promise: promise.clone(),
                             reject: true,
                         })?;
-                match self.invoke_values(executor, vec![resolve, reject]) {
+                match self.invoke_inputs(executor, Value::Undefined, CallbackArgs::Event(&mut [resolve, reject])) {
                     Ok(_) => {}
                     Err(ExecutionError::Thrown(v)) => async_state::settle(&promise, v, true),
                     Err(error) => return Err(error),
@@ -840,7 +997,7 @@ impl Machine<'_> {
                 Value::Number(date::parse(&s))
             }
             53 => Value::Number(date::utc(&args(c)?)?),
-            59 => self.promise_operation(b, args(c)?)?,
+            59 => self.promise_operation(b, c)?,
             _ => return Err("invalid async operation".into()),
         };
         Ok(Some(value))
@@ -859,6 +1016,17 @@ impl Machine<'_> {
             .map(|v| v.clone().unwrap_or(Value::Undefined))
             .collect())
     }
+}
+
+// Cooperate without polling host events or executing application callbacks.
+fn between_jobs(native: &mut NativeState) -> Result<()> {
+    if let Some(platform) = &native.platform {
+        platform.borrow_mut().async_checkpoint()?;
+    }
+    if let Some(error) = native.system.control.failure() {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 pub(super) fn poll(
@@ -882,22 +1050,13 @@ pub(super) fn poll(
     };
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
     let mut ran_timer = false;
-    for job in 0..1024 {
-        if job != 0 {
-            // Stay inside this microtask checkpoint: returning to the host here
-            // could deliver new I/O before the queued Promise jobs drain. An OS
-            // cooperation hook may block briefly without running application
-            // callbacks or changing their order. Never preempt a sync segment.
-            if let Some(platform) = &native.platform {
-                platform
-                    .borrow_mut()
-                    .async_checkpoint()
-                    .map_err(|error| fail(error.into(), 0, 0))?;
-            }
-            if let Some(error) = native.system.control.failure() {
-                return Err(fail(error.into(), 0, 0));
-            }
+    const TURN_LIMIT: u16 = 1024;
+    let mut remaining = TURN_LIMIT;
+    while remaining != 0 {
+        if remaining != TURN_LIMIT {
+            between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
         }
+        remaining -= 1;
         let ready_task = native
             .asynchronous
             .tasks
@@ -924,7 +1083,7 @@ pub(super) fn poll(
                     assets: &package.assets,
                     functions: &package.functions,
                     imports: &package.native_imports,
-                    constants: &package.constants,
+                    constants: package.constants(),
                     states,
                     changed,
                     budget,
@@ -932,7 +1091,8 @@ pub(super) fn poll(
                     live_strings,
                     native,
                     function_id: 0,
-                    registers: vec![None; package.functions[0].registers].into(),
+                    // The reaction only invokes its callee. No startup frame is executed.
+                    registers: Registers::default(),
                     register_strings: 0,
                     retained_storage: None,
                     suspended: Vec::new(),
@@ -942,6 +1102,7 @@ pub(super) fn poll(
                     error: None,
                     failure: aot::Position::at(0, 0),
                     resume: 0,
+                    turn_jobs: 0,
                     base_depth: 0,
                     compiled,
                     completion: None,
@@ -1001,7 +1162,7 @@ pub(super) fn poll(
                 .position(|t| t.frame_due);
             let (callback, arguments) = if let Some(index) = frame {
                 let timer = native.asynchronous.timers.remove(index);
-                (timer.callback, vec![Value::Number(native.asynchronous.frame_time)])
+                (timer.callback, Some(Value::Number(native.asynchronous.frame_time)))
             } else {
                 if ran_timer {
                     break;
@@ -1026,12 +1187,13 @@ pub(super) fn poll(
                 } else {
                     native.asynchronous.timers.remove(index);
                 }
-                (callback, Vec::new())
+                (callback, None)
             };
-            // A placeholder function only supplies scratch registers for invoke; its code is never dispatched.
+            // Queued events have no caller registers. Retain the existing
+            // logical owner frame for depth, diagnostics and async ordering.
             (
                 0,
-                vec![None; package.functions[0].registers],
+                Vec::new(),
                 0,
                 None,
                 Some((callback, arguments)),
@@ -1042,7 +1204,7 @@ pub(super) fn poll(
             assets: &package.assets,
             functions: &package.functions,
             imports: &package.native_imports,
-            constants: &package.constants,
+            constants: package.constants(),
             states,
             changed,
             budget,
@@ -1060,14 +1222,19 @@ pub(super) fn poll(
             error: None,
             failure: aot::Position::at(function, pc),
             resume: pc,
+            turn_jobs: remaining,
             base_depth: 0,
             compiled,
             completion: completion.clone(),
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
-        if let Some((callback, arguments)) = callback {
-            if let Err(error) = machine.invoke_values(callback, arguments) {
+        if let Some((callback, mut arguments)) = callback {
+            if let Err(error) = machine.invoke_inputs(
+                callback,
+                Value::Undefined,
+                CallbackArgs::Event(arguments.as_mut_slice()),
+            ) {
                 return Err(fail(
                     error,
                     machine.failure_function(),
@@ -1076,6 +1243,7 @@ pub(super) fn poll(
             }
         } else {
             let status = machine.run_current();
+            remaining = machine.turn_jobs;
             if status == TRAP {
                 return Err(fail(
                     machine
@@ -1109,10 +1277,7 @@ pub(super) fn poll(
         .asynchronous
         .check_storage()
         .map_err(|e| fail(e.into(), 0, 0))?;
-    if native.asynchronous.adoption_job().is_none()
-        && native.asynchronous.reaction_job().is_none()
-        && !native.asynchronous.tasks.iter().any(|t| t.waiting.borrow().ready())
-    {
+    if !native.asynchronous.has_ready_microtask() {
         if let Some(value) = native.asynchronous.rejected() {
             return Err(fail(ExecutionError::Thrown(value), 0, 0));
         }

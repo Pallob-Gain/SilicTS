@@ -196,7 +196,10 @@ export class AsyncLanguage {
 		callee.restIndex=rest<0?255:callee.captureCount+Number(receivesThis)+rest;
 		if(receivesThis||captureThis||rest>=0||parameters.some(parameter=>parameter.initializer||parameter.questionToken||!ts.isIdentifier(parameter.name))) compiler.minimumVersion=Math.max(compiler.minimumVersion,13);
 		functions.set(declaration, callee);
-		compiler.callables.push({ fn: callee.id, arity: callee.captureCount + Number(receivesThis) + parameters.length });
+		if (!callee.captureCount && !receivesThis && !callee.async && !callee.generator)
+			callee.parameterDispatch = compiler.classes?.parameterDispatch(declaration);
+		compiler.callables.push({ fn: callee.id, arity: callee.captureCount + Number(receivesThis) +
+			parameters.length + (callee.parameterDispatch?.length ?? 0) });
 		compiler.callableQueue.push({ declaration, fn: callee, captures });
 		if (callee.async || captures.size) this.use(fn, node);
 		return callee;
@@ -205,9 +208,23 @@ export class AsyncLanguage {
 		const plan = this.localArrows.get(declaration);
 		if (!plan) return false;
 		const callee = plan.inline ? undefined : this.function(fn, plan.arrow, declaration);
-		if (callee && (callee.captureCount || callee.receivesThis)) return false;
+		if (callee?.receivesThis || callee?.captureThis) return false;
+		const prefix = [];
+		if (callee?.captureCount) {
+			// The same proof used to copy a scalar into a closure excludes
+			// future, mutable and nested bindings. The arrow never escapes,
+			// so pass those slots as leading parameters of one shared body.
+			// The queued compiler already binds them in captureSymbols order.
+			for (const symbol of callee.captureSymbols) {
+				const local = fn.localSymbol(symbol);
+				if (!this.compiler.typedHeap?.copiedCaptures.has(symbol) || !local ||
+					local.cell || local.mutable || local.register === undefined) return false;
+				prefix.push(local.register);
+			}
+			callee.captureCount = 0;
+		}
 		this.use(fn, declaration);
-		fn.bind(declaration.name, { mutable: false, directArrow: { callee, inline: plan.inline } });
+		fn.bind(declaration.name, { mutable: false, directArrow: { callee, prefix, inline: plan.inline } });
 		return true;
 	}
 	closure(fn, declaration, node = declaration) {
@@ -215,7 +232,9 @@ export class AsyncLanguage {
 		const callee = this.function(fn, declaration, node);
 		const values = (callee.captureSymbols ?? []).map(symbol => {
 			const local = fn.localSymbol(symbol);
-			if (!local?.cell) fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
+			const copied = this.compiler.typedHeap?.copiedCaptures.has(symbol);
+			if (!local || (copied ? local.cell || local.mutable : !local.cell))
+				fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
 			return local.register;
 		});
 		if(callee.captureThis){const cell=fn.register(node);fn.emit(OP.CELL,cell,fn.thisRegister);values.push(cell);}

@@ -99,6 +99,7 @@ pub struct Function {
     /// Empty for raw inspection IR. Never emitted into the firmware image.
     pub(crate) verified_tags: Vec<Option<u8>>,
     pub(crate) suspensions: Vec<aot::SuspendMask>,
+    pub(crate) releases: Vec<aot::SuspendMask>,
     pub(crate) clock_import: Option<usize>,
     pub captures: usize,
     pub is_async: bool,
@@ -113,6 +114,33 @@ pub struct Function {
 }
 
 impl Function {
+    /// A successful ownership MOVE empties its source in the MOVE itself.
+    /// At a join another incoming path may still need the release.
+    fn fuse_transfers(&mut self) {
+        if self.releases.is_empty() { return; }
+        let mut target = vec![false; self.blocks.len()];
+        for block in &self.blocks {
+            match block.operation {
+                Operation::Jump { target: t } | Operation::Branch { when_false: t, .. } => target[t] = true,
+                _ => {}
+            }
+            if let Some(catch) = block.catch { target[catch.block] = true; }
+        }
+        self.releases.retain_mut(|row| {
+            let pc = row.pc as usize;
+            if pc == 0 || target[pc] { return true; }
+            if let Operation::Value { opcode: 3, b, c: aot::MOVE_OWNED, .. } = self.blocks[pc-1].operation {
+                if b / 32 == row.first as usize / 32 { row.dead &= !(1 << (b % 32)); }
+            }
+            row.dead != 0
+        });
+    }
+
+    pub(crate) fn releases_at(&self, pc: usize) -> impl Iterator<Item = &aot::SuspendMask> {
+        let first = self.releases.partition_point(|row| (row.pc as usize) < pc);
+        self.releases[first..].iter().take_while(move |row| row.pc as usize == pc)
+    }
+
     /// Raw IR has neither verified tags nor the loader-resolved SDK import.
     /// Never classify an external registry entry by its name or return type.
     pub(crate) fn clock_binding(&self, op: Operation) -> Option<&'static str> {
@@ -136,6 +164,39 @@ pub struct Program {
     /// source annotations or from the mutable managed frame.
     pub constants: Vec<aot::Constant>,
     pub functions: Vec<Function>,
+}
+
+impl Program {
+    /// Keep a suffix of the caller's registers as the callee's parameter
+    /// prefix. There is no data pointer across growth of the frame arena.
+    /// All edges, including unwinding, must leave every argument intact.
+    pub(crate) fn call_window(&self, caller: &Function, target: usize, args: usize) -> usize {
+        let count = args >> 16;
+        if self.abi_version != aot::TYPED_ABI_VERSION
+            || count == 0 || count > uvm_runtime::MAX_CALL_ARGUMENTS
+            || (args & 0xffff) + count != caller.registers || caller.verified_tags.is_empty()
+        {
+            return args;
+        }
+        let callee = &self.functions[target];
+        if callee.is_async || callee.is_generator || callee.verified_tags.is_empty()
+            || callee.arity != count || callee.rest_index.is_some()
+            || callee.releases.iter().any(|m| (m.first as usize) < count
+                && (m.first as usize) + (m.dead.trailing_zeros() as usize) < count)
+        {
+            return args;
+        }
+        for block in &callee.blocks {
+            if block.catch.is_some_and(|c| c.register < count)
+                || crate::values::writes(block.operation).into_iter().flatten().any(|r| r < count)
+                || matches!(block.operation, Operation::Return { register } if register < count)
+                || matches!(block.operation, Operation::Value { opcode: 3, b, c, .. } if b < count && c != 0)
+            {
+                return args;
+            }
+        }
+        args | aot::BORROW_SUFFIX
+    }
 }
 
 // Use only verified package facts here. An inspection Program may be edited,
@@ -223,6 +284,7 @@ impl Program {
                 .map(|reg| package.aot_register_tag(id, reg))
                 .collect();
             function.clock_import = clock_import;
+            function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
             for block in &mut function.blocks {
@@ -244,6 +306,7 @@ impl Program {
                     };
                 }
             }
+            function.fuse_transfers();
         }
         Ok(program)
     }
@@ -253,6 +316,7 @@ impl Program {
     pub fn from_legacy_package(package: &Package) -> Result<Self, String> {
         let mut program = Self::lower(package.aot_ir())?;
         for (id, function) in program.functions.iter_mut().enumerate() {
+            function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
         }
         Ok(program)
@@ -365,6 +429,7 @@ impl Program {
                 arity: function.arity,
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
+                releases: Vec::new(),
                 clock_import: None,
                 captures: function.captures,
                 is_async: function.is_async,
@@ -404,10 +469,14 @@ impl Program {
                 if !(1..=64).contains(&fields.len()) {
                     return Err("invalid AOT packed record field count".into());
                 }
+                if fields.iter().any(|(_, kind)| *kind == 13) {
+                    // Match host layout validation even on raw inspection IR.
+                    aot::FixedLayout::offsets(fields)?;
+                }
                 let mut key_bytes = 0usize;
                 for (index, (key, kind)) in fields.iter().enumerate() {
                     key_bytes = key_bytes.saturating_add(key.len());
-                    if key.is_empty() || key_bytes > 4096 || !(1..=12).contains(kind)
+                    if key.is_empty() || key_bytes > 4096 || !(1..=13).contains(kind)
                         || fields[..index].iter().any(|(previous, _)| previous == key)
                     {
                         return Err("invalid AOT packed record field".into());
@@ -492,14 +561,14 @@ impl Program {
                             register(c)?;
                         }
                         // Only the verified package can set this operand. Its
-                        // source proof excludes any further use or suspension.
+                        // source proof excludes reads before a fresh definition.
                         // BOX also lowers to MOVE, with an opaque destination.
                         if opcode == 3 && c != 0 {
                             let valid = self.abi_version == aot::TYPED_ABI_VERSION && a != b
                                 && matches!(
                                     (c, function.verified_tags[a], function.verified_tags[b]),
                                     (aot::MOVE_LAST_STRING, None | Some(3), Some(3))
-                                    | (aot::MOVE_LAST_LEAF, None, None)
+                                    | (aot::MOVE_LAST_LEAF | aot::MOVE_OWNED, None, None)
                                 );
                             if !valid {
                                 return Err("invalid verified AOT MOVE operand".into());

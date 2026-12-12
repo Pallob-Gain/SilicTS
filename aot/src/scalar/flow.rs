@@ -1,0 +1,175 @@
+// SilicTS direct scalar calls with forward branches. Project license not selected.
+//! Prove definition dominance and exact result types on every path before
+//! removing the callee frame. A variable cost propagates through the call DAG.
+use super::{emit_kernel_call, emit_scalar, pure, Function, Kernel, Kind, Operation, Program};
+use crate::values::{reads, writes};
+use std::fmt::Write;
+use uvm_runtime::aot::{MAX_SCALAR_KERNEL_DEPTH, MAX_SCALAR_KERNEL_INSTRUCTIONS};
+
+pub(super) struct Bounds {
+    pub instructions: usize,
+    pub depth: usize,
+    pub branching: bool,
+}
+
+pub(super) fn check(
+    program: &Program,
+    f: &Function,
+    kinds: &[Kind],
+    nonzero: &[bool],
+    kernels: &[Option<Kernel>],
+) -> Option<Bounds> {
+    // Bound all expanded bodies, even if some paths are mutually exclusive.
+    // Both the checkpoint planner and the inline size policy use this bound.
+    let mut bounds = Bounds {
+        instructions: f.blocks.len(),
+        depth: 1,
+        branching: false,
+    };
+    let mut incoming = vec![None; f.blocks.len()];
+    let mut args = vec![false; f.registers];
+    args[..f.arity].fill(true);
+    incoming[0] = Some(args);
+    let mut result = None;
+    for b in &f.blocks {
+        let pc = b.pc;
+        let mut defined = incoming[pc].take()?;
+        let mut ok = true;
+        reads(b.operation, |r| ok &= defined[r]);
+        if !ok {
+            return None;
+        }
+        for r in writes(b.operation).into_iter().flatten() {
+            if !kinds[r].native() {
+                return None;
+            }
+            defined[r] = true;
+        }
+        let mut forward = |target: usize| {
+            if target <= pc {
+                return None;
+            }
+            let edge = incoming.get_mut(target)?;
+            if let Some(previous) = edge {
+                for (old, new) in previous.iter_mut().zip(&defined) {
+                    *old &= *new;
+                }
+            } else {
+                *edge = Some(defined.clone());
+            }
+            Some(())
+        };
+        match b.operation {
+            Operation::Return { register } => {
+                let kind = kinds[register];
+                if !kind.native() || result.is_some_and(|prev| prev != kind) {
+                    return None;
+                }
+                result = Some(kind);
+            }
+            Operation::Jump { target } => {
+                bounds.branching = true;
+                forward(target)?;
+            }
+            Operation::Branch {
+                register,
+                when_false,
+            } if kinds[register] == Kind::Bool => {
+                bounds.branching = true;
+                forward(when_false)?;
+                forward(pc + 1)?;
+            }
+            Operation::Call { target, destination, arguments } => {
+                let callee = kernels.get(target)?.as_ref()?;
+                if callee.call_kind(arguments, kinds) != kinds[destination] {
+                    return None;
+                }
+                bounds.branching |= callee.branching;
+                bounds.depth = bounds.depth.max(callee.depth + 1);
+                bounds.instructions = bounds.instructions.checked_add(callee.instructions)?;
+                if bounds.depth > MAX_SCALAR_KERNEL_DEPTH
+                    || bounds.instructions > MAX_SCALAR_KERNEL_INSTRUCTIONS
+                {
+                    return None;
+                }
+                forward(pc + 1)?;
+            }
+            Operation::Poll | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } => {
+                forward(pc + 1)?
+            }
+            Operation::Value {
+                opcode: 0 | 3..=13 | 60,
+                ..
+            } if pure(b.operation, kinds, program, nonzero) => forward(pc + 1)?,
+            _ => return None,
+        }
+    }
+    result.map(|_| bounds)
+}
+
+// Count whole basic blocks. LLVM promotes the private counter to phis and
+// folds equal path costs. The checkpoint planner uses the conservative sum
+// of all instructions, but only work on the executed path reaches %pending.
+pub(super) fn emit(
+    out: &mut String,
+    program: &Program,
+    blocks: &[crate::ir::Block],
+    kinds: &[Kind],
+    result: Kind,
+    kernels: &[Option<Kernel>],
+) {
+    let mut starts = vec![false; blocks.len()];
+    starts[0] = true;
+    for b in blocks {
+        match b.operation {
+            Operation::Branch { when_false, .. } => {
+                starts[when_false] = true;
+                starts[b.pc + 1] = true;
+            }
+            Operation::Jump { target } => starts[target] = true,
+            _ => {}
+        }
+    }
+    let ty = result.llvm();
+    writeln!(
+        out,
+        "  %work = alloca i32\n  store i32 0, ptr %work\n  br label %flow0"
+    )
+    .unwrap();
+    let mut count = 0;
+    for b in blocks {
+        let pc = b.pc;
+        let next = pc + 1;
+        if starts[pc] {
+            writeln!(out, "flow{pc}:").unwrap();
+            count = 0;
+        }
+        count += 1;
+        if let Operation::Call { target, destination, arguments } = b.operation {
+            let callee = kernels[target].as_ref().unwrap();
+            emit_kernel_call(out, pc, target, destination, arguments, kinds, callee);
+            // Variable-cost children update the same pending counter. A
+            // fixed-cost child contributes only if its containing block ran.
+            if !callee.branching {
+                count += callee.instructions;
+            }
+        } else if !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
+            emit_scalar(out, b.operation, kinds, &program.constants, pc, None);
+        }
+        if !matches!(
+            b.operation,
+            Operation::Jump { .. } | Operation::Branch { .. } | Operation::Return { .. }
+        ) && !starts[next]
+        {
+            continue;
+        }
+        writeln!(out, "  ; silicts-pc {pc}\n  %prev{pc} = load i32, ptr %work\n  %cost{pc} = add i32 %prev{pc}, {count}\n  store i32 %cost{pc}, ptr %work").unwrap();
+        match b.operation {
+            Operation::Jump { target } => writeln!(out, "  br label %flow{target}"),
+            Operation::Branch { register, when_false } => writeln!(out, "  %take{pc} = load i1, ptr %r{register}\n  br i1 %take{pc}, label %flow{next}, label %flow{when_false}"),
+            Operation::Return { register } => writeln!(out, "  %pending{pc} = load i32, ptr %pending\n  %total{pc} = add i32 %pending{pc}, %cost{pc}\n  store i32 %total{pc}, ptr %pending\n  %value{pc} = load {ty}, ptr %r{register}\n  ret {ty} %value{pc}"),
+            _ => writeln!(out, "  br label %flow{next}"),
+        }.unwrap();
+    }
+    out.push_str("}\n");
+}

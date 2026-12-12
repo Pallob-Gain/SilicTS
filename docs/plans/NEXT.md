@@ -2,17 +2,20 @@
 
 # Native-performance checkpoint
 
+## Working agreement
+
+Continue through the final roadmap stage and its verification unless the user asks to pause or a genuine blocker requires their input. Progress reports, passing checkpoints and local commits are intermediate steps. Keep updates brief and reserve the full `npm test` run for the final stage. Prefer compile-time proofs and prioritize MCU performance, then RAM, then flash.
+
 ## Current work on dev
 
-This checkpoint builds on S1c (`94451eb2a`) and includes the native optimizations described below. Rebuild the compiler, runtime, sidecars and firmware together. The [change log](changes.md#11-entries) and the [ES3C28P measurements](es3c28p-typed-checks.md) cover the current implementation.
+The current working tree builds on `b113b641c`. Rebuild the compiler, runtime, sidecars and firmware together. See the [implementation log](changes.md#11-entries), [roadmap](roadmap.md#65-s2a-typed-heap-structs-classes-interfaces-methods) and [ES3C28P checks](es3c28p-typed-checks.md). Use [both benchmarks](../../examples/benchmark/README.md) when comparing allocations and lookups. The [current measurements](es3c28p-typed-checks.md#native-iterators-and-collections-on-december-12-2026) compare the two benchmark entries with their own prior images. The [integrated checks](changes.md#verification-of-the-native-continuation-changes) passed, including the separately rerun codec test. The three live computer audio tests were left disabled.
 
-- S2a–S2d include sealed scalar classes, direct calls through forwarding helpers, compile-time module fields, shared JSON schema nodes, native byte stores, exact-width packed reads, loop bounds proofs and selective firmware dependencies. Broader virtual dispatch, mutable module statics and escaping mixed layouts remain open.
-- S3a–S3b include final-use transfers, scalar kernels, local numeric arrows and callback loops. Reactive bindings reuse their dependency masks and captured widget arguments enter the callee directly. General reference SSA, borrowed calls and generated callback entry points remain open.
-- S4 stores exact scalar runs in sparse resumable frames, removes verified dead roots on suspension and keeps small settled payloads inline. Eligible plain generator loops use direct steps. Wider reference payloads and general continuations remain open.
-- S5 includes bounded reuse for scalar objects and number lists, immutable literal and layout tables, a synchronous frame arena and Xtensa arithmetic specialization. General pools and the remaining fixed tables still need measurements.
-- The host can prove selected packages acyclic and omit the collector on fixed firmware. Field and capture warnings are advisory. Broader per-type analysis and candidate-only collection remain open. Weak reference semantics are still a design decision.
-- The full npm sequence ran once. All 98 initial Node failures have passing focused reruns or updated strict-contract tests. The final offline Rust workspace run passed 1,001 tests with three ignored. The offline matrix covered 42 examples and 1,422 generated functions. See [validation notes](changes.md#final-integrated-checks).
-- ES3C28P verified all ten packed scalar results and the updated benchmark. Inspect `aotHelpers` in the [firmware verification report](../firmware-guide.md) to find remaining managed call sites. Start with the high-frequency sites identified by measurements. Preserve documented heap, aliasing and unwind rules. Live Voice Assistant and Echo Bot checks need the user present. Keep credentials out of logs and use public configuration templates for unattended compilation.
+- S2a–S2b cover proven class and accessor calls, scalar replacement of eligible loop-carried objects, direct native initialization of sealed records, retained array elements, mixed layouts, compiler-selected JSON stores and bounded literal decoding. Private synchronous consumers of a module instance can share a single sealed receiver. Other mutable module state and complex virtual dispatch still use managed storage.
+- S2c–S2d cover native read/write windows, independent integer proofs, ordered Map and Set cursors, direct numeric lookups, safe loop-invariant reads and additional fixed-image feature exclusions. Keep subview bounds and iterator mutation behavior in the test matrix.
+- S3a–S3b include path-dependent accounting for nested native calls, read-only argument windows, selective owner releases and lifted scalar captures. The full temporary release policy slowed unrelated loops on hardware. Keep it disabled while investigating reference SSA, wider borrows and general callback shims.
+- S4 includes scalar suspension storage, inline settlements, counted generators and private async iterator steps. Custom iteration still observes `await`, errors and cleanup. For the 16-value async fixture, native continuation reuse and private iterator lowering brought the median from 626.063 to 86.500 µs per value. The test includes a final completion await and scheduler time.
+- S5 includes static call tables and eligible constant pools with record layouts, bounded block reuse and one reusable JSON record. [Muted Music](es3c28p-typed-checks.md#music-playback-memory) gained 6,100 bytes of minimum free internal memory. Its application grew by 60,912 bytes. Live-service peaks and other applications still need separate measurements.
+- Track cycle detection and candidate-only collection separately. Use public configuration templates for unattended compilation. Live Voice Assistant and Echo Bot tests need the user present. Never put credentials in logs.
 
 ## S1c on the main checkout
 

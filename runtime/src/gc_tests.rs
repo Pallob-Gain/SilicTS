@@ -841,9 +841,40 @@ fn gc_traces_named_array_properties_and_clears_them_on_disposal() {
 }
 
 #[test]
+fn gc_mixed_record_keeps_managed_slots_traced_before_and_after_shape_changes() {
+    for change in [false, true] {
+        let mut native = NativeState::default();
+        let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![
+            ("counter".into(), 11), ("left".into(), 13), ("ready".into(), 12), ("right".into(), 13),
+        ]).unwrap());
+        let inputs = [Some(Value::Number(42.0)), Some(Value::Null), Some(Value::Bool(true)), Some(Value::Null)];
+        let value = native.values.new_struct(&layout, &Value::Null, &inputs, 0).unwrap();
+        let Value::Object(owner) = &value else { panic!() };
+        let weak = Rc::downgrade(owner);
+        assert!(!owner.borrow().scalar_leaf());
+        assert_eq!(native.tracked_gc_nodes(), 1);
+        for key in ["left", "right"] {
+            native.values.set_key(&value, key, value.clone(), 0).unwrap();
+        }
+        assert!(matches!(owner.borrow().properties, crate::object_shapes::Properties::Mixed(_)));
+        if change {
+            native.values.set_key(&value, "counter", Value::String("changed".into()), 0).unwrap();
+            assert!(matches!(owner.borrow().properties, crate::object_shapes::Properties::Dictionary(_)));
+        }
+        let alias = value.clone();
+        drop(value);
+        assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+        drop(alias);
+        assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(native.values.storage_bytes(), 0);
+    }
+}
+
+#[test]
 fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliases() {
     let mut native = NativeState::default();
-    let layout = Rc::new(crate::record_layout::Layout::new(vec![("field".into(), 11)]).unwrap());
+    let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("field".into(), 11)]).unwrap());
     let value = native.values.new_record(layout, 0).unwrap();
     native.values.set(&value, "field".into(), Value::Number(1.0), 0).unwrap();
     let Value::Object(object) = &value else { unreachable!() };
@@ -863,7 +894,7 @@ fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliase
 }
 
 fn scalar_record(native: &mut NativeState, prototype: &Value) -> Value {
-    let layout = Rc::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
+    let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
     native.values.new_struct(&layout, prototype, &[Some(Value::Number(1.0))], 0).unwrap()
 }
 
@@ -1164,12 +1195,12 @@ fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
     // Never ignore cold functions or an opcode without an explicit proof.
     p.functions.push(function(vec![op(55, 0, 32, 0)], 1));
     assert!(p.acyclic_collector_proof());
-    for (opcode, selector) in [(54, 37), (55, 6), (55, 7), (55, 211), (55, 212), (55, 213),
+    for (opcode, selector) in [(54, 37), (54, 38), (54, 55), (54, 57), (55, 6), (55, 7), (55, 211), (55, 212), (55, 213),
         (72, 0), (73, 0), (74, 0), (81, 0), (82, 0), (83, 0), (84, 0)] {
         p.functions[2].code[0] = op(opcode, 0, selector, 0);
         assert!(p.acyclic_collector_proof(), "{opcode} / {selector}");
     }
-    for (opcode, selector) in [(36, 0), (37, 0), (40, 0), (42, 0), (54, 38), (55, 0), (55, 5),
+    for (opcode, selector) in [(36, 0), (37, 0), (40, 0), (42, 0), (54, 56), (54, 58), (55, 0), (55, 5),
         (55, 76), (55, 160), (55, 210), (57, 0), (75, 0), (255, 0)] {
         p.functions[2].code[0] = op(opcode, 0, selector, 0);
         assert!(!p.acyclic_collector_proof(), "{opcode} / {selector}");

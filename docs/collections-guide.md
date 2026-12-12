@@ -91,6 +91,21 @@ and [package operations](spec/package-v38.md#dense-number-lists) for details.
 
 ## Map and Set
 
+A numeric or boolean `map.get(key) ?? literal` can feed native arithmetic
+or a branch directly. The literal applies only when the value is nullish.
+For a synchronous `for` loop with a single scalar lookup and an invariant
+receiver and key, SilicTS may reuse that result for the rest of the loop.
+This also works for `map.has(key)` and `set.has(key)`. It evaluates the
+lookup the first time the expression runs, so skipped branches and empty
+loops perform no lookup. Entering the loop again starts fresh. Mutations,
+calls to user code, suspension and changing keys keep per-iteration reads.
+
+For a changing numeric key the fixed compiler can pass a single-use
+`number` directly to the native lookup for `Map.get`, `Map.has` or
+`Set.has`. The receiver stays live in the owner frame. The lookup still
+compares candidate keys, including signed zeros, NaNs and exact integer
+keys. Hash equality alone cannot establish a match.
+
 | API | Supported operations |
 | --- | --- |
 | `Map` | Empty constructor or constructor from a supported iterable of entry objects/arrays; get, set, has, delete, clear, size |
@@ -105,7 +120,11 @@ Keys use SameValueZero equality: NaN equals NaN, +0 and -0 share an entry, and o
 
 Use direct method calls such as `map.get(key)`. Extracted collection methods, arbitrary extra properties, Map/Set subclassing, WeakMap/WeakSet, set-algebra methods, iterator helper methods, and general iterable Promise combinators are outside this subset. Invalid operations retain the runtime's fatal-trap policy. Mutable collection access and iteration are effects, so they cannot run inside reactive UI binding expressions.
 
-Map/Set key lookup remains bounded and linear, suitable for small embedded registries rather than large datasets. Iterators locate the next monotonic entry sequence with binary search: each next-entry lookup is O(log n), avoiding a scan from the beginning for every step. No hash table or additional index is retained. Updating a value preserves its sequence; deletion and clear preserve the order of surviving sequence identities, while reinsertion gets a new identity. This retains live-iteration behavior when entries change between calls to `next()`. Objects, arrays, maps, sets, and iterators share the 1,024-live-container limit and 4 MiB managed payload budget. Tables allow at most 65,536 live entries, with the byte budget usually reached sooner. Capacity remains charged after clear; deleted entries do not retain their values. Reference counting releases acyclic values; bounded owner-thread cycle collection handles eligible unreachable cycles. Deferred graphs remain charged, and reset/disposal/panic cleanup releases the owner graph. See [managed memory](memory-stability.md) for collection limits and scheduling.
+Small maps and sets start with a linear scan. Entry capacity initially grows through 1, 2, 4 and 8. Spare entries count toward the managed limit. If the larger reservation would exceed the budget, the insertion retries with the minimum required capacity. From eight entries, the table builds an index of 16-bit positions when the managed budget allows. Lookups usually take constant time. Collisions still require exact key comparisons. Entries stay in insertion order, so deleting one shifts its successors and repairs the affected index positions. Updating a value keeps its position. Reinserting a deleted key appends it.
+
+A private cursor that returns a projection without growing the charged payload can reuse the owner's storage bound. A quota rejection leaves the cursor in place. A live iterator advances in constant time until a deletion shifts the previous entry. It then uses a binary search over insertion identities to resume in order. For a known built-in source, synchronous `for (const [key, value] of map)` can avoid both the result object and the temporary pair. A direct `keys.next().value` or `keys.next().done` reads the requested field without creating a wrapper. Saving `keys.next()` still creates an independent result object.
+
+Objects, arrays, maps, sets, and iterators share the 1,024-live-container limit and 4 MiB managed payload budget. Tables allow at most 65,536 live entries, with the byte budget usually reached sooner. Capacity remains charged after clear; deleted entries do not retain their values. Reference counting releases acyclic values; bounded owner-thread cycle collection handles eligible unreachable cycles. Deferred graphs remain charged, and reset/disposal/panic cleanup releases the owner graph. See [managed memory](memory-stability.md) for collection limits and scheduling.
 
 ## Typed JSON input
 

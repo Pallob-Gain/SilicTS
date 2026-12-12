@@ -13,8 +13,33 @@ use std::borrow::Cow;
 #[derive(Debug)]
 pub(crate) struct Layout {
     fields: Cow<'static, [Field]>,
-    byte_len: usize,
+    byte_len: u16,
+    roots: u8,
     storage_bytes: usize,
+}
+/// Owner-created schemas use reference counting. A descriptor embedded in
+/// a fixed image has program lifetime and never needs a refcount or a copy.
+#[derive(Clone, Debug)]
+pub(crate) enum LayoutRef {
+    Local(Rc<Layout>),
+    Fixed(&'static Layout),
+}
+impl LayoutRef {
+    pub(crate) fn new(layout: Layout) -> Self {
+        Self::Local(Rc::new(layout))
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other)
+    }
+}
+impl std::ops::Deref for LayoutRef {
+    type Target = Layout;
+    fn deref(&self) -> &Layout {
+        match self {
+            Self::Local(layout) => layout,
+            Self::Fixed(layout) => layout,
+        }
+    }
 }
 impl Layout {
     pub fn new(fields: Vec<(String, u8)>) -> Result<Self> {
@@ -22,10 +47,11 @@ impl Layout {
             return Err("packed record layout requires 1 through 64 fields".into());
         }
         let mut output: Vec<Field> = Vec::with_capacity(fields.len());
-        let mut bytes = 0usize;
+        let (mut bytes, mut roots) = (0usize, 0u8);
         let mut keys = 0usize;
         for (key, kind) in fields {
-            let width = Field::width(kind).ok_or("invalid packed record field kind")?;
+            let (offset, next, count) = Field::place(kind, bytes, roots)
+                .ok_or("invalid packed record field kind")?;
             keys = keys.saturating_add(key.len());
             if key.is_empty() || keys > MAX_KEY_BYTES {
                 return Err(
@@ -35,33 +61,29 @@ impl Layout {
             if output.iter().any(|field| &*field.key == key) {
                 return Err("duplicate packed record field".into());
             }
-            bytes = (bytes + width - 1) & !(width - 1);
-            output.push(Field {
-                key: Cow::Owned(key),
-                kind,
-                offset: bytes as u16,
-            });
-            bytes += width;
+            output.push(Field { key: Cow::Owned(key), kind, offset });
+            bytes = next;
+            roots = count;
         }
         let byte_len = (bytes + 7) & !7;
         if byte_len > 512 {
             return Err("packed record storage exceeds 512 bytes".into());
+        }
+        if roots > 0 && !(1..=32).contains(&bytes) {
+            return Err("mixed record requires 1 through 32 numeric bytes".into());
         }
         let storage_bytes = std::mem::size_of::<Self>()
             + output.len() * std::mem::size_of::<Field>()
             + keys;
         Ok(Self {
             fields: Cow::Owned(output),
-            byte_len,
+            byte_len: byte_len as u16,
+            roots,
             storage_bytes,
         })
     }
-    pub(crate) fn linked(layout: &super::aot::FixedLayout) -> Self {
-        Self {
-            fields: Cow::Borrowed(layout.fields),
-            byte_len: layout.byte_len,
-            storage_bytes: std::mem::size_of::<Self>(),
-        }
+    pub(crate) const fn linked(fields: &'static [Field], byte_len: u16, roots: u8) -> Self {
+        Self { fields: Cow::Borrowed(fields), byte_len, roots, storage_bytes: 0 }
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -70,7 +92,10 @@ impl Layout {
         self.fields.len()
     }
     pub fn byte_len(&self) -> usize {
-        self.byte_len
+        self.byte_len as usize
+    }
+    pub fn mixed(&self) -> bool {
+        self.roots != 0
     }
     pub fn storage_bytes(&self) -> usize {
         self.storage_bytes
@@ -104,13 +129,14 @@ fn value_bits(value: &Value, kind: u8) -> Option<u64> {
 /// each field fits in one word; checked offsets allow aligned native loads.
 #[derive(Debug)]
 pub(crate) struct Packed {
-    pub layout: Rc<Layout>,
+    pub layout: LayoutRef,
     words: Box<[u64]>,
     initialized: u16,
     key_bytes: u16,
 }
 impl Packed {
-    pub fn new(layout: Rc<Layout>) -> Self {
+    pub fn new(layout: LayoutRef) -> Self {
+        assert!(!layout.mixed(), "raw scalar body cannot contain references");
         let words = vec![0; layout.byte_len() / 8].into_boxed_slice();
         Self {
             layout,
@@ -247,6 +273,101 @@ impl Packed {
     }
 }
 
+// A single allocation for a small escaping record. The two regions are
+// disjoint Rust fields, so numeric stores can never overwrite managed data.
+// References use ordinary Value ownership, drop and collector traversal.
+#[derive(Debug)]
+struct Body<const N: usize, const R: usize> {
+    words: [u64; N],
+    roots: [Value; R],
+}
+#[derive(Debug)]
+enum Payload {
+    Small(Box<Body<2, 1>>),
+    Regular(Box<Body<4, 2>>),
+}
+#[derive(Debug)]
+pub(crate) struct Mixed {
+    pub layout: LayoutRef,
+    data: Payload,
+}
+const _: () = assert!(std::mem::size_of::<Mixed>() <= std::mem::size_of::<Packed>());
+impl Mixed {
+    pub fn new(layout: LayoutRef) -> Self {
+        assert!(layout.mixed());
+        let data = if layout.roots == 1 && layout.byte_len() <= 16 {
+            Payload::Small(Box::new(Body { words: [0; 2], roots: [Value::Undefined] }))
+        } else {
+            Payload::Regular(Box::new(Body { words: [0; 4], roots: [Value::Undefined, Value::Undefined] }))
+        };
+        Self { layout, data }
+    }
+    #[inline]
+    fn parts(&self) -> (&[u64], &[Value]) {
+        match &self.data {
+            Payload::Small(data) => (&data.words, &data.roots),
+            Payload::Regular(data) => (&data.words, &data.roots),
+        }
+    }
+    #[inline]
+    fn parts_mut(&mut self) -> (&mut [u64], &mut [Value]) {
+        match &mut self.data {
+            Payload::Small(data) => (&mut data.words, &mut data.roots),
+            Payload::Regular(data) => (&mut data.words, &mut data.roots),
+        }
+    }
+    pub fn storage_bytes(&self) -> usize {
+        self.layout.len() * 3 * std::mem::size_of::<Value>()
+            + self.layout.fields.iter().map(|field| field.key.len()).sum::<usize>()
+            + self.parts().1.iter().map(Value::string_bytes).sum::<usize>()
+    }
+    pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
+        use crate::object_shapes::PropertyValue;
+        let field = &self.layout.fields[index];
+        let (words, roots) = self.parts();
+        if field.kind == 13 {
+            return PropertyValue::Borrowed(&roots[field.offset as usize]);
+        }
+        let bits = Packed::read_field(words, field);
+        PropertyValue::Owned(match field.kind {
+            11 => Value::Number(f64::from_bits(bits)),
+            12 => Value::Bool(bits != 0),
+            kind => Value::Primitive(Primitive { kind, bits }),
+        })
+    }
+    pub fn set(&mut self, index: usize, value: &Value) -> bool {
+        let field = &self.layout.fields[index];
+        if field.kind == 13 {
+            let root = field.offset as usize;
+            self.parts_mut().1[root] = value.clone();
+            return true;
+        }
+        let Some(bits) = value_bits(value, field.kind) else { return false };
+        self.set_native_scalar_at(index, field.kind, bits)
+    }
+    pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
+        kind != 13 && self.layout.fields.get(index).is_some_and(|f| f.kind == kind)
+    }
+    pub fn native_scalar_at(&self, index: usize, kind: u8) -> Option<u64> {
+        self.scalar_kind_at(index, kind)
+            .then(|| Packed::read_field(self.parts().0, &self.layout.fields[index]))
+    }
+    pub fn set_native_scalar_at(&mut self, index: usize, kind: u8, bits: u64) -> bool {
+        if !canonical_bits(kind, bits) || !self.scalar_kind_at(index, kind) { return false; }
+        let field = &self.layout.fields[index];
+        match &mut self.data {
+            Payload::Small(data) => Packed::write_field(&mut data.words, field, bits),
+            Payload::Regular(data) => Packed::write_field(&mut data.words, field, bits),
+        }
+        true
+    }
+    pub(crate) fn scalar_slot(&mut self, index: usize, kind: u8) -> Option<*mut u8> {
+        if !self.scalar_kind_at(index, kind) { return None; }
+        let offset = self.layout.fields[index].offset as usize;
+        Some(self.parts_mut().0.as_mut_ptr().cast::<u8>().wrapping_add(offset))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +383,7 @@ mod tests {
         .into_iter()
         .map(|(key, kind)| (key.into(), kind))
         .collect();
-        let layout = Rc::new(Layout::new(fields).unwrap());
+        let layout = LayoutRef::new(Layout::new(fields).unwrap());
         assert_eq!(
             layout
                 .fields()
@@ -296,7 +417,7 @@ mod tests {
     #[test]
     fn native_store_checks_width_without_reading_or_changing_other_fields() {
         for kind in 1..=12 {
-            let layout = Rc::new(Layout::new(vec![("value".into(), kind)]).unwrap());
+            let layout = LayoutRef::new(Layout::new(vec![("value".into(), kind)]).unwrap());
             let mut data = Packed::new(layout);
             assert!(!data.scalar_kind_at(0, kind));
             assert!(!data.set_native_scalar_at(0, kind, 0));
@@ -337,6 +458,40 @@ mod tests {
                 assert_eq!(data.native_scalar_at(0, kind), Some(bits));
             }
         }
+    }
+    #[test]
+    fn mixed_layout_separates_reference_ordinals_from_verified_byte_offsets() {
+        use crate::aot::FixedLayout;
+        static FIELDS: &[Field] = &[
+            Field::new("a", 1, 0), Field::new("b", 13, 0), Field::new("c", 7, 8),
+            Field::new("d", 13, 1), Field::new("e", 9, 16),
+        ];
+        static FIXED: FixedLayout = FixedLayout::new(FIELDS);
+        let fields = vec![("a".into(), 1), ("b".into(), 13), ("c".into(), 7), ("d".into(), 13), ("e".into(), 9)];
+        assert_eq!(FixedLayout::offsets(&fields).unwrap(), [0, 0, 8, 1, 16]);
+        for layout in [LayoutRef::new(Layout::new(fields).unwrap()), LayoutRef::Fixed(&FIXED.layout)] {
+            assert!(layout.mixed());
+            assert_eq!(layout.byte_len(), 24);
+            let mut mixed = Mixed::new(layout);
+            assert!(mixed.set(1, &Value::String("one".into())));
+            assert!(mixed.set(3, &Value::String("two".into())));
+            assert!(mixed.set_native_scalar_at(0, 1, 255));
+            assert!(!mixed.set_native_scalar_at(0, 1, 256));
+            assert!(mixed.set_native_scalar_at(2, 7, u64::MAX));
+            assert!(mixed.set_native_scalar_at(4, 9, 0x8000_0000));
+            assert!(mixed.scalar_slot(1, 13).is_none());
+            assert!(mixed.scalar_slot(1, 7).is_none());
+            assert!(mixed.scalar_slot(3, 13).is_none());
+            assert!(mixed.scalar_slot(2, 7).is_some());
+            assert_eq!(mixed.native_scalar_at(0, 1), Some(255));
+            assert_eq!(mixed.native_scalar_at(2, 7), Some(u64::MAX));
+            assert_eq!(mixed.native_scalar_at(4, 9), Some(0x8000_0000));
+            assert_eq!(*mixed.get(1), Value::String("one".into()));
+            assert_eq!(*mixed.get(3), Value::String("two".into()));
+        }
+        assert!(Layout::new(vec![("a".into(), 13)]).is_err());
+        assert!(Layout::new(vec![("a".into(), 13), ("b".into(), 11), ("c".into(), 13), ("d".into(), 13)]).is_err());
+        assert!(Layout::new((0..6).map(|i| (i.to_string(), if i == 0 { 13 } else { 11 })).collect()).is_err());
     }
     #[test]
     fn layout_rejects_unbounded_or_ambiguous_metadata() {

@@ -232,10 +232,13 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		// Clang parses and verifies LLVM IR before optimization and native emission.
 		run(clang, ['--target=' + triple, '-Wno-override-module', '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
 		const compiled = performance.now();
+		// Host parity tests can reuse the already compiled runtime. Keep the
+		// normal CLI, firmware build and application LLVM optimization intact.
+		const linkMode = process.env.NODE_TEST_CONTEXT && process.env.CARGO_PROFILE_RELEASE_LTO === 'off' ? 'off' : 'thin';
 		run(rustc, ['--edition=2021', '--crate-name', 'uvm_aot_application', host,
 			'--extern', `uvm_runtime=${library}`, '-L', `dependency=${join(target, 'release', 'deps')}`,
 			...cargoNativePaths,
-			'-C', 'opt-level=2', '-C', 'codegen-units=1', '-C', 'lto=thin', '-C', 'strip=symbols', '-C', `link-arg=${object}`,
+			'-C', 'opt-level=2', '-C', 'codegen-units=1', '-C', 'lto=' + linkMode, '-C', 'strip=symbols', '-C', `link-arg=${object}`,
 			...(native?.objects ?? []).flatMap(file => ['-C', `link-arg=${file}`]),
 			...(native?.linkLibraries ?? []).flatMap(name => ['-l', name]),
 			...(native?.linkArgs ?? []).flatMap(argument => ['-C', `link-arg=${argument}`]), '-o', executable]);
@@ -246,6 +249,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
 			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering,
+			...(linkMode === 'off' ? { testHostLto: false } : {}),
 			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
 			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
 			nativeLibraries: native?.libraries ?? [],

@@ -9,7 +9,7 @@ fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
     use crate::{record_layout::Layout, verify_binding, verify_function_with_hardware};
     let layout = Layout::new(vec![("x".into(), 11)]).unwrap();
     let constants = [
-        Value::RecordLayout(std::rc::Rc::new(layout)),
+        Value::RecordLayout(crate::record_layout::LayoutRef::new(layout)),
         Value::String("x".into()),
         Value::String(String::new().into()),
         Value::String("é".repeat(2049).into()),

@@ -13,17 +13,20 @@ import { instructionOffset } from './package-sections.mjs';
 const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
-async function check(t, source, pairs) {
+async function check(t, source, pairs, awaits) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'cursor.ts', packageVersion: 38 });
 	const cursors = [];
+	let suspensions = 0;
 	for (const { id } of sourceMap.functions) {
 		const base = instructionOffset(binary, id), count = binary.readUInt32LE(base - 4);
 		for (let pc = 0; pc < count; pc++) {
 			const p = base + pc * 8;
+			if (binary[p] === OP.AWAIT) suspensions++;
 			if (binary[p] === OP.GENERATOR_RESUME && binary.readUInt16LE(p + 2) >= 3)
 				cursors.push([binary.readUInt16LE(p + 2), binary.readUInt32LE(p + 4)]);
 		}
 	}
+	if (awaits !== undefined) assert.equal(suspensions, awaits);
 	assert.equal(cursors.length, pairs * 2);
 	for (let i = 0; i < cursors.length; i += 2) {
 		const window = cursors[i][1];
@@ -43,10 +46,14 @@ async function check(t, source, pairs) {
 	assert.ifError(result.error);
 	assert.equal(result.status, 0, result.stderr);
 	const frames = decodeOutput(result.stdout);
-	assert.equal(frames.length, 2);
-	for (const frame of frames) {
-		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-		assert.deepEqual(frame.logs, oracle.stdout.trimEnd().split(/\r?\n/));
+	const expected = oracle.stdout.trimEnd().split(/\r?\n/);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	if (awaits !== undefined) {
+		// Async work may emit several snapshots per run.
+		assert.deepEqual(frames.flatMap(f => f.logs), [...expected, ...expected]);
+	} else {
+		assert.equal(frames.length, 2);
+		for (const frame of frames) assert.deepEqual(frame.logs, expected);
 	}
 }
 
@@ -113,6 +120,156 @@ function leave() {
 }
 console.log('result', leave());
 `, 5));
+
+
+test('private count generators fuse while argument snapshots and per-item bindings remain distinct', t => check(t, `
+function* forward(end: number): Generator<number, void, undefined> {
+	for (let i = 0; i < end; i++) yield i;
+}
+function* back(end: number): Generator<number, void, undefined> {
+	for (let i = 4; i >= end; --i) { yield i; }
+}
+let end = 5;
+const callbacks: (() => number)[] = [];
+for (const i of forward(end++)) {
+	end = 0;
+	if (i === 2) continue;
+	callbacks.push(() => i);
+}
+console.log(callbacks[0](), callbacks[3](), end);
+for (const i of back(2)) console.log(i);
+for (const i of forward(1.25)) console.log(i);
+for (const i of back(9)) console.log('unexpected', i);
+for (const i of forward(5)) { if (i === 2) break; console.log(i); }
+const publicCursor = forward(4);
+console.log(publicCursor.next().value);
+for (const i of publicCursor) console.log(i);
+function* withEffects(n: number): Generator<number, void, undefined> {
+	for (let i = 0; i < n; ++i) { console.log('side effect'); yield i; }
+}
+for (const i of withEffects(1)) console.log(i);
+`, 2));
+
+test('private async iterator retains one real await, successful steps and Promise identity', t => check(t, `
+async function consume() {
+	let index = 0;
+	const promised = Promise.resolve(9);
+	function same(value: number | Promise<number>) { return value === promised; }
+	const source = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<Promise<number>, undefined>> {
+					if (index++ === 2) return { done: true, value: undefined };
+					return { done: false, value: promised };
+				}
+			};
+		}
+	};
+	for await (const item of source) console.log(index, same(item));
+	console.log('end', index);
+}
+const pending = consume();
+console.log('before jobs');
+await pending;
+console.log('complete');
+`, 0, 2));
+
+test('private async next keeps result accessors, abrupt completion and rejection order', t => check(t, `
+async function consume() {
+	let step = 0;
+	const source = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, undefined>> {
+					if (step++ > 0) throw new Error('stop');
+					return { get done(): false { console.log('done'); return false; },
+						get value() { console.log('value'); return 4; } };
+				}
+			};
+		}
+	};
+	try { for await (const n of source) console.log('n', n); }
+	catch (error) { if (error instanceof Error) console.log(error.message); else throw error; }
+}
+await consume();
+console.log('complete');
+`, 0, 2));
+
+test('aliased sources and observable async return methods retain protocol lookup and close', t => check(t, `
+async function consume() {
+	const source = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 1 }; } };
+		}
+	};
+	const alias = source;
+	console.log(alias === source);
+	for await (const n of source) { console.log(n); break; }
+	const observable = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 2 }; },
+				async return(): Promise<IteratorReturnResult<undefined>> {
+					console.log('returned'); return { done: true, value: undefined };
+				}
+			};
+		}
+	};
+	for await (const n of observable) { console.log(n); break; }
+}
+await consume();
+console.log('complete');
+`, 0, 11));
+
+test('shadowed protocol symbols and generator helpers use their own definitions', t => check(t, `
+const key: typeof Symbol.asyncIterator = Symbol.asyncIterator;
+function* numbers(limit: number): Generator<number, void, undefined> {
+	for (let i = 0; i < limit; ++i) yield i;
+}
+async function run() {
+	const Symbol: { asyncIterator: typeof key } = { asyncIterator: key };
+	const stream: AsyncIterable<number> = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, undefined>> {
+					return { done: false, value: 8 };
+				}
+			};
+		}
+	};
+	for await (const n of stream) { console.log(n); break; }
+	const numbers = (end: number) => [end + 1, end + 2];
+	for (const n of numbers(2)) console.log(n);
+}
+await run();
+`, 0, 6));
+
+test('private async iterator preserves capture mutations, nested awaits, continue, and early return', t => check(t, `
+async function consume() {
+	let value = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, undefined>> {
+					await Promise.resolve();
+					console.log('step', value);
+					return { done: false, value: ++value };
+				}
+			};
+		}
+	};
+	try {
+		for await (const item of stream) {
+			if (item === 1) { value = 7; continue; }
+			return item;
+		}
+	} finally {
+		console.log('finally', value);
+	}
+	return -1;
+}
+console.log(await consume());
+`, 0, 3));
 
 test('mutable factories, delegated yields and custom iterator methods stay on the protocol path', t => check(t, `
 function* base(): Generator<number, void, undefined> { yield 1; }

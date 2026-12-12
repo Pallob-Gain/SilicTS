@@ -96,12 +96,45 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
     })
 }
 
+// Raw ABI v8 keeps its own operation contract. UVM38 fixes both the read
+// operation and the argument register numbers at compile time.
+fn direct_value_name(selector: usize) -> Option<&'static str> {
+    Some(match selector {
+        129 => "json_parse",
+        209 => "json_parse_typed",
+        210 => "json_decode",
+        161 => "map_get",
+        163 => "map_has",
+        169 => "set_has",
+        214 => "cursor_next",
+        215 => "cursor_done",
+        216 => "cursor_key",
+        217 => "cursor_value",
+        _ => return None,
+    })
+}
+
+fn native_operation(typed: bool, opcode: u8, b: usize, c: usize) -> Option<(&'static str, usize, usize)> {
+    if typed && opcode == 55 {
+        if let Some(name) = direct_value_name(b) {
+            let source = c & 0xffff;
+            let second = if c >> 16 == 2 { source + 1 } else { 0 };
+            return Some((name, source, second));
+        }
+    }
+    Some((operation_name(opcode)?, b, c))
+}
+
 // Additive entry points keep ABI v8's opaque frame and status contract. Emit
 // declarations and registration signature checks only when really required.
 fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     let mut used = [false; 256];
+    let mut reads = [false; 256];
     for block in program.functions.iter().flat_map(|function| &function.blocks) {
         match block.operation {
+            Operation::Value { opcode: 55, b, .. }
+                if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                    && direct_value_name(b).is_some() => reads[b] = true,
             Operation::Panic { .. } => used[66] = true,
             Operation::Value { opcode, .. } if opcode > 64 => used[opcode as usize] = true,
             _ => {}
@@ -110,12 +143,20 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     (65..=u8::MAX)
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
+        .chain((129..=217).filter(move |&op| reads[op]).filter_map(direct_value_name))
 }
 
 fn typed_heap(program: &Program) -> bool {
     program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION &&
         program.functions.iter().flat_map(|function| &function.blocks).any(|block|
             matches!(block.operation, Operation::Value { opcode: 72..=74, .. }))
+}
+
+// Field access can target an ordinary object in an image without packed
+// storage. Only STRUCT_NEW may call the feature-gated scalar allocator.
+fn constructs_records(program: &Program) -> bool {
+    program.functions.iter().flat_map(|function| &function.blocks).any(|block|
+        matches!(block.operation, Operation::Value { opcode: 72, .. }))
 }
 
 fn typed_transfers(program: &Program, dispatch: Dispatch) -> bool {
@@ -250,6 +291,7 @@ mod size_tests {
                 arity: 0,
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
+                releases: Vec::new(),
                 clock_import: None,
                 captures: 0,
                 is_async: false,
@@ -354,7 +396,7 @@ fn emit_llvm_inner(
     if dispatch == Dispatch::Dual {
         out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\n");
     }
-    out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
+    out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare void @uvm_aot_release(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
     let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     if !typed {
         out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\n");
@@ -380,7 +422,7 @@ fn emit_llvm_inner(
                 writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
             }
             out.push_str("declare ptr @uvm_aot_byte_window(ptr, i32, ptr)\ndeclare ptr @uvm_aot_byte_store_window(ptr, i32, ptr)\n");
-            out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\n");
+            out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\ndeclare ptr @uvm_aot_numeric_window(ptr, i32, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_number_window(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_get_number(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_value_scalar(ptr, i32, i32, i32, i32, ptr)\n");
@@ -388,6 +430,9 @@ fn emit_llvm_inner(
         out.push_str("declare ptr @uvm_aot_enter_slots(ptr, i32, ptr, i32, ptr, ptr)\ndeclare ptr @uvm_aot_enter_scalars(ptr, i32, i32, ptr, ptr)\ndeclare i32 @uvm_aot_finish_call_scalar(ptr, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_at_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_buffer_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_primitive_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     if typed_heap(program) {
+        if constructs_records(program) {
+            out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n");
+        }
         out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     primitive::declarations(&mut out);
@@ -395,6 +440,9 @@ fn emit_llvm_inner(
     for name in operations {
         let attr = if name == "panic" { " cold" } else { "" };
         writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32){attr}").unwrap();
+        if matches!(name, "map_get" | "map_has" | "set_has") {
+            writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, i32, double, i32, ptr)").unwrap();
+        }
     }
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
@@ -517,6 +565,12 @@ fn emit_llvm_inner(
     Ok(out)
 }
 
+fn emit_releases(out: &mut String, f: &ir::Function, pc: usize) {
+    for row in f.releases_at(pc) {
+        writeln!(out, "  call void @uvm_aot_release(ptr %ctx, i32 {}, i32 {})", row.first, row.dead).unwrap();
+    }
+}
+
 /// Explicit-budget lowering: one `uvm_aot_tick` before every original
 /// instruction, preserving exact budget exhaustion and failure PCs.
 fn emit_strict(
@@ -528,6 +582,7 @@ fn emit_strict(
     limit: usize,
     typed: Option<&Program>,
 ) -> Result<(), String> {
+    let program = typed;
     let typed = typed.map(|p| budgeted::Islands::new(p, function));
     let attributes = if typed.is_some() { "strictfp " } else { "" };
     writeln!(out, "\ndefine {definition}(ptr %ctx) {attributes}{{\nentry:").unwrap();
@@ -555,16 +610,20 @@ fn emit_strict(
             &format!("op_{pc}"),
         );
         writeln!(out, "op_{pc}:").unwrap();
+        emit_releases(out, function, pc);
         if typed.as_ref().is_some_and(|body| body.emit(out, pc, &next)) {
             if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
             continue;
         }
         match block.operation {
             Operation::Value { opcode, a, b, c } => {
-                let name = operation_name(opcode).ok_or("control opcode in AOT value operation")?;
+                // Keep the selector for exception routing. Direct native
+                // operands are source registers, including for JSON.parse<T>.
+                let (name, source, second) = native_operation(typed.is_some(), opcode, b, c)
+                    .ok_or("control opcode in AOT value operation")?;
                 writeln!(
                     out,
-                    "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})"
+                    "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {source}, i32 {second})"
                 )
                 .unwrap();
                 if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
@@ -612,6 +671,7 @@ fn emit_strict(
                 if property_kernels[target].is_some() {
                     property::emit_try(out, pc, target, destination, arguments, &next, false);
                 }
+                let arguments = program.map_or(arguments, |p| p.call_window(function, target, arguments));
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 check_status(
                     out,
@@ -906,7 +966,10 @@ fn emit_registration_impl(
         Registration::Firmware(image) => (Some(image), Dispatch::FastOnly),
     };
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
-    let kernels = scalar::kernels(program);
+    // Branching kernels are private native calls. Their path-dependent
+    // instruction charge cannot be represented by a fixed-cost adapter.
+    let kernels: Vec<_> = scalar::kernels(program).into_iter()
+        .map(|kernel| kernel.filter(|k| !k.branching)).collect();
     let property_kernels = property::kernels(program);
     // Every scalar kernel ends at its original RETURN. Checked here, so fixed
     // firmware, which carries no instruction bytes, never has to re-read it.
@@ -939,11 +1002,15 @@ fn emit_registration_impl(
         }
     }
     out.push_str("}\n");
+    if program.functions.iter().any(|f| !f.releases.is_empty()) {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) = uvm_runtime::aot::uvm_aot_release;\n");
+    }
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
         for clock in clock_bindings(program) {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, *mut f64) -> i32 = uvm_runtime::aot::uvm_aot_{clock};").unwrap();
         }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_byte_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_numeric_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_packed_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_byte_store_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut f64 = uvm_runtime::aot::uvm_aot_number_window;\n");
@@ -953,6 +1020,9 @@ fn emit_registration_impl(
             features |= uvm_runtime::aot::FEATURE_HEAP;
             out.push_str("const _: () = assert!(uvm_runtime::aot::FEATURE_HEAP == 2);\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_scalar_field_slot;\n");
+            if constructs_records(program) {
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\n");
+            }
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_field_get_scalar;\n");
         }
         writeln!(
@@ -981,10 +1051,24 @@ fn emit_registration_impl(
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+        if matches!(name, "map_get" | "map_has" | "set_has") {
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
+        }
     }
+    // Only these constants are immutable across owners. Tables with any
+    // managed descriptors retain the bounded owner-local materializer.
+    use uvm_runtime::aot::Constant;
+    let flash_pool = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && program.constants.iter().all(|value| matches!(value,
+            Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
+            | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
+            | Constant::RecordLayout(_)));
     if let Some(image) = fixed {
         emit_fixed_execution(&mut out, program, image)?;
         emit_fixed_image(&mut out, package_path, image);
+        if flash_pool {
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_tables(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts);", program.constants.len()).unwrap();
+        }
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");
     let loader = if fixed.is_some() {
@@ -998,7 +1082,11 @@ fn emit_registration_impl(
         } else {
             "&[]"
         };
-        format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")
+        if flash_pool {
+            format!("unsafe {{ Package::from_fixed_aot_with_constants(bytes, &FIXED_EXECUTION, {registry}, {async_registry}, &FIXED_CONSTANTS) }}?")
+        } else {
+            format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")
+        }
     } else {
         match (registry_module.is_some(), async_registry_module.is_some()) {
             (true, true) => "Package::from_reader_with_registries(std::io::Cursor::new(bytes), native_bindings::BINDINGS, native_async_bindings::BINDINGS)?",
@@ -1017,19 +1105,26 @@ fn emit_registration_impl(
         )
         .unwrap();
     }
-    writeln!(
-        out,
-        "    let package = {loader};\n    let functions: Vec<NativeFunction> = vec!["
-    )
-    .unwrap();
+    writeln!(out, "    let package = {loader};").unwrap();
+    out.push_str(if fixed.is_some() {
+        "    let functions: &'static [NativeFunction] = &[\n"
+    } else {
+        "    let functions: Vec<NativeFunction> = vec![\n"
+    });
     for id in 0..program.functions.len() {
         writeln!(out, "        uvm_aot_fn_{id},").unwrap();
     }
     out.push_str("    ];\n    // SAFETY: the trusted build must derive this table and native object from\n    // an unmodified Program::from_package result for these exact package bytes.\n    // It must link the matching generated functions and runtime ABI. The public\n    // text emitters and fingerprint alone do not prove this requirement.\n");
-    out.push_str("    let scalar_kernels = vec![\n");
-    for (id, kernel) in kernels.iter().enumerate() {
+    let (constructor, borrow, count) = if fixed.is_some() {
+        out.push_str("    let scalar_kernels: &'static [Option<&'static ScalarKernel>] = &[\n");
+        ("new_with_fixed_kernels", "&", kernels.iter().rposition(Option::is_some).map_or(0, |last| last + 1))
+    } else {
+        out.push_str("    let scalar_kernels = vec![\n");
+        ("new_with_kernels", "", kernels.len())
+    };
+    for (id, kernel) in kernels[..count].iter().enumerate() {
         if let Some(kernel) = kernel {
-            writeln!(out, "        Some(ScalarKernel {{ version: 2, parameters: &{:?}, result: {}, instructions: {}, return_pc: {}, depth: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions, kernel.return_pc, kernel.depth).unwrap();
+            writeln!(out, "        Some({borrow}ScalarKernel {{ version: 2, parameters: &{:?}, result: {}, instructions: {}, return_pc: {}, depth: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions, kernel.return_pc, kernel.depth).unwrap();
         } else {
             out.push_str("        None,\n");
         }
@@ -1045,6 +1140,6 @@ fn emit_registration_impl(
         Dispatch::Dual => "",
         Dispatch::FastOnly => ".fast_only()",
     };
-    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }}{typed_features}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::{constructor}({}u64, functions, scalar_kernels, property_kernels) }}{typed_features}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

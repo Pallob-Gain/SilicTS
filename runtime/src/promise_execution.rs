@@ -1,14 +1,5 @@
 // SilicTS bounded Promise reactions shared by bytecode and LLVM. No project license selected.
 impl Machine<'_> {
-    fn ordinary(&mut self, operation: usize, args: &[Value]) -> Result<Value> {
-        let other = *self.live_strings
-            + self.register_strings
-            + self.suspended_strings
-            + self.native.non_value_storage_bytes();
-        self.native
-            .values
-            .operation(operation, &args.iter().collect::<Vec<_>>(), other)
-    }
     fn aggregate_error(values: Value) -> Value {
         Value::Error(Rc::new(ErrorValue {
             name: "AggregateError",
@@ -19,29 +10,34 @@ impl Machine<'_> {
     fn promise_operation(
         &mut self,
         kind: usize,
-        args: Vec<Value>,
+        window: usize,
     ) -> std::result::Result<Value, ExecutionError> {
         use async_state::ReactionAction;
+        let args = arguments(window, self.registers.len())
+            .filter(|range| valid_promise_operation(kind, range.len()))
+            .ok_or("invalid promise argument window")?;
+        let source = register(&self.registers, args.start)?;
         let completion = self.native.asynchronous.promise()?;
         if kind <= 1 {
-            let Value::Promise(waiting) = &args[0] else {
+            let Value::Promise(waiting) = source else {
                 return Err("Promise method requires a Promise receiver".into());
             };
+            let callback = register(&self.registers, args.start + 1)?.clone();
             let action = if kind == 0 {
                 ReactionAction::Then {
-                    fulfilled: args[1].clone(),
-                    rejected: args[2].clone(),
+                    fulfilled: callback,
+                    rejected: register(&self.registers, args.start + 2)?.clone(),
                     completion: completion.clone(),
                 }
             } else {
                 ReactionAction::Finally {
-                    callback: args[1].clone(),
+                    callback,
                     completion: completion.clone(),
                 }
             };
             self.native.asynchronous.reaction(waiting.clone(), action)?;
         } else {
-            let Value::Array(array) = &args[0] else {
+            let Value::Array(array) = source else {
                 return Err("Promise combinator requires an ordinary array".into());
             };
             let input_count = array.borrow().items.len();
@@ -50,15 +46,9 @@ impl Machine<'_> {
             {
                 return Err("Promise combinator exceeds pending reaction limit (256)".into());
             }
-            let values = self.ordinary(5, &[])?;
-            self.ordinary(
-                2,
-                &[
-                    values.clone(),
-                    Value::String("length".into()),
-                    Value::Number(input_count as f64),
-                ],
-            )?;
+            let active = *self.live_strings + self.register_strings + self.suspended_strings;
+            let other = active + self.native.non_value_storage_bytes();
+            let values = self.native.values.new_array(vec![None; input_count], other)?;
             let group = Rc::new(std::cell::RefCell::new(async_state::Aggregate {
                 kind,
                 remaining: input_count,
@@ -72,16 +62,19 @@ impl Machine<'_> {
                     async_state::settle(&completion, values, false);
                 }
             }
+            // No callback can run during registration. All reaction links
+            // and the shared result array are zero-charge references. Only
+            // an immediate input's direct payload can grow the owner total.
+            // Recheck concurrent producer queues and refresh near quota.
+            let mut owner = None;
             for index in 0..input_count {
                 let additional = array.borrow().items[index]
                     .as_ref()
                     .map_or(0, Value::string_bytes);
-                if *self.live_strings
-                    + self.register_strings
-                    + self.suspended_strings
-                    + self.native.retained_storage_bytes()
-                    + additional
+                if active + additional + self.native.retained_storage_bound(&mut owner)
                     > MAX_STRING_STORAGE_BYTES
+                    && active + additional + self.native.refresh_retained_storage_bound(&mut owner)
+                        > MAX_STRING_STORAGE_BYTES
                 {
                     return Err("live string storage exceeds 4 MiB".into());
                 }
@@ -89,6 +82,7 @@ impl Machine<'_> {
                     .clone()
                     .unwrap_or(Value::Undefined);
                 let waiting = self.native.asynchronous.settled_promise(value, false)?;
+                owner = owner.map(|bytes| bytes + additional);
                 self.native.asynchronous.reaction(
                     waiting,
                     ReactionAction::Collect {
@@ -120,7 +114,7 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    match self.invoke_values(callback, vec![value]) {
+                    match self.invoke_inputs(callback, Value::Undefined, CallbackArgs::Event(&mut [value])) {
                         Ok(result) => async_state::settle(&completion, result, false),
                         Err(ExecutionError::Thrown(error)) => {
                             async_state::settle(&completion, error, true)
@@ -184,29 +178,29 @@ impl Machine<'_> {
                     async_state::settle(&completion, value, rejected);
                     return Ok(());
                 }
+                let other = *self.live_strings + self.register_strings + self.suspended_strings
+                    + self.native.non_value_storage_bytes();
                 let stored = if kind == 4 {
-                    let object = self.ordinary(0, &[Value::Null])?;
-                    self.ordinary(
-                        2,
-                        &[
-                            object.clone(),
-                            Value::String("status".into()),
-                            Value::String(if rejected { "rejected" } else { "fulfilled" }.into()),
-                        ],
-                    )?;
-                    self.ordinary(
-                        2,
-                        &[
-                            object.clone(),
-                            Value::String(if rejected { "reason" } else { "value" }.into()),
-                            value,
-                        ],
-                    )?;
+                    // allSettled exposes a fresh record with own data fields.
+                    let object = self.native.values.new_object(None, other)?;
+                    let Value::Object(target) = &object else { unreachable!() };
+                    let status = if rejected { "rejected" } else { "fulfilled" };
+                    self.native.values.put_data(target, "status", Value::String(status.into()), other)?;
+                    let key = if rejected { "reason" } else { "value" };
+                    self.native.values.put_data(target, key, value, other)?;
                     object
                 } else {
                     value
                 };
-                self.ordinary(2, &[values.clone(), Value::Number(index as f64), stored])?;
+                let Value::Array(target) = &values else { unreachable!() };
+                // The aggregate reserves exactly one hole per input. The
+                // array cannot escape before all applicable reactions finish.
+                self.native.values.check_growth(stored.string_bytes(), other)?;
+                let mut array = target.borrow_mut();
+                let slot = array.items.get_mut(index).ok_or("invalid Promise result index")?;
+                debug_assert!(slot.is_none());
+                *slot = Some(stored);
+                drop(array);
                 group.borrow_mut().remaining -= 1;
                 if group.borrow().remaining == 0 {
                     if kind == 5 {

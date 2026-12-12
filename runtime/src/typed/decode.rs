@@ -25,21 +25,51 @@ pub(crate) struct Schema {
     storage: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Plain,
+    Escaped,
+    Indexed,
+    IndexedEscaped,
+    Number,
+    Text,
+    Primitive,
+    Bool,
+}
+
 #[derive(Debug)]
 struct Field {
     key: Cow<'static, str>,
-    child: u16,
+    child: u8,
+    ordinal: u8,
     optional: bool,
-    // Only these keys may be compared with the input verbatim, including
-    // its two unescaped quotes. Uses the padding after the optional flag.
-    plain: bool,
+    action: Action,
+}
+
+impl Field {
+    fn lookup(fields: &[Self], key: &str) -> Option<usize> {
+        if fields.len() < 8 || matches!(fields[0].action, Action::Plain | Action::Escaped) {
+            return fields.iter().position(|f| f.key == key);
+        }
+        let rank = fields
+            .binary_search_by(|f| fields[f.ordinal as usize].key.as_ref().cmp(key))
+            .ok()?;
+        Some(fields[rank].ordinal as usize)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Direct {
+    shape: crate::object_shapes::SchemaShape,
+    key_bytes: usize,
 }
 
 #[derive(Debug)]
 struct Object {
     fields: Box<[Field]>,
+    direct: Option<Box<Direct>>,
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    layout: Option<std::rc::Rc<crate::record_layout::Layout>>,
+    layout: Option<crate::record_layout::LayoutRef>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -149,6 +179,9 @@ impl<'a> Reader<'a> {
     }
     fn child(&mut self) -> crate::Result<u16> {
         let id = self.word()?;
+        self.checked_child(id)
+    }
+    fn checked_child(&mut self, id: u16) -> crate::Result<u16> {
         let height = self.heights.get(id as usize).ok_or(INVALID)?;
         self.height = self.height.max(1 + height);
         if self.height > 32 {
@@ -169,21 +202,71 @@ impl<'a> Reader<'a> {
                 Node::Primitive(kind)
             }
             5 => Node::Array(self.child()?),
-            6 => {
+            tag @ (6 | 15) => {
                 let count = self.count()?;
                 let mut fields: Vec<Field> = Vec::with_capacity(count);
+                let mut leaves = 0;
                 for _ in 0..count {
                     let key = self.string(MAX_KEY)?;
-                    if fields.iter().any(|f| f.key == key) {
-                        return Err(INVALID.into());
-                    }
-                    fields.push(Field {
-                        plain: !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\')),
-                        key,
-                        child: self.child()?,
-                        optional: self.flag()?,
-                    });
+                    let plain = !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'));
+                    let (child, ordinal, optional, action) = if tag == 6 {
+                        if fields.iter().any(|f| f.key == key) {
+                            return Err(INVALID.into());
+                        }
+                        let action = if plain { Action::Plain } else { Action::Escaped };
+                        (self.child()? as u8, 0, self.flag()?, action)
+                    } else {
+                        // A prior child always fits in eight bits. The second
+                        // byte stores a compiler-selected field permutation.
+                        let child = self.byte()?;
+                        self.checked_child(child.into())?;
+                        let ordinal = self.byte()?;
+                        let op = self.byte()?;
+                        let action = match (op, plain, &nodes[child as usize]) {
+                            (0 | 1, true, _) => Action::Indexed,
+                            (0 | 1, false, _) => Action::IndexedEscaped,
+                            (2, true, Node::Number) => Action::Number,
+                            (3, true, Node::Text) => Action::Text,
+                            (4, true, Node::Primitive(_)) => Action::Primitive,
+                            (5, true, Node::Bool) => Action::Bool,
+                            _ => return Err(INVALID.into()),
+                        };
+                        leaves += usize::from(op >= 2);
+                        (child, ordinal, op == 1, action)
+                    };
+                    fields.push(Field { key, child, ordinal, optional, action });
                 }
+                if tag == 15 {
+                    let mut previous = None;
+                    for field in &fields {
+                        let key = fields.get(field.ordinal as usize).ok_or(INVALID)?.key.as_ref();
+                        // Strict order of exactly count valid indices proves
+                        // uniqueness of both the keys and the permutation.
+                        if previous.is_some_and(|p| p >= key) {
+                            return Err(INVALID.into());
+                        }
+                        previous = Some(key);
+                    }
+                }
+                if leaves != 0
+                    && (leaves != count || count > 64 || !fields.iter().any(|f| f.action == Action::Text))
+                {
+                    return Err(INVALID.into());
+                }
+                let direct = if tag == 15 && (1..=64).contains(&count)
+                    && fields.iter().all(|f| !f.optional)
+                    && fields.iter().any(|f| !matches!(nodes[f.child as usize],
+                        Node::Bool | Node::Number | Node::Primitive(_)
+                        | Node::Literal(Literal::Bool(_) | Literal::Number(_))))
+                {
+                    self.storage += size_of::<Direct>();
+                    Some(Box::new(Direct {
+                        key_bytes: fields.iter().map(|f| f.key.len()).sum(),
+                        ..Direct::default()
+                    }))
+                } else {
+                    None
+                };
                 // Charge the original owned key + metadata on both loaders.
                 self.storage += fields.len() * size_of::<(Box<str>, u16, bool, bool)>();
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -210,13 +293,14 @@ impl<'a> Reader<'a> {
                         if let Some(ref layout) = layout {
                             self.storage += layout.storage_bytes() + 2 * size_of::<usize>();
                         }
-                        layout.map(std::rc::Rc::new)
+                        layout.map(crate::record_layout::LayoutRef::new)
                     } else {
                         None
                     }
                 };
                 Node::Object(Object {
                     fields: fields.into_boxed_slice(),
+                    direct,
                     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                     layout,
                 })
@@ -616,11 +700,11 @@ impl<'a> Cursor<'a> {
 
     // A schema-order hit consumes both quotes and the key in one comparison.
     // Mismatches leave the cursor untouched for escape handling and diagnostics.
-    fn ordered_key(&mut self, field: &Field) -> Option<&'a str> {
+    fn ordered_key(&mut self, field: &Field) -> Option<()> {
         let start = self.pos + 1;
         let end = start + field.key.len();
         let bytes = self.text.as_bytes();
-        if !field.plain
+        if matches!(field.action, Action::Escaped | Action::IndexedEscaped)
             || bytes.get(self.pos) != Some(&b'"')
             || bytes.get(end) != Some(&b'"')
             || &bytes[start..end] != field.key.as_bytes()
@@ -628,7 +712,16 @@ impl<'a> Cursor<'a> {
             return None;
         }
         self.pos = end + 1;
-        Some(&self.text[start..end])
+        // The validated schema already owns this key. Avoid slicing UTF-8
+        // and checking its boundaries again for every field of every input.
+        Some(())
+    }
+
+    fn owned_text(&mut self, limit: usize) -> Decoded<crate::Str> {
+        if let Some(text) = crate::Str::json_string(self.text, &mut self.pos, limit) {
+            return Ok(text);
+        }
+        Ok(self.quoted(Some(limit))?.as_ref().into())
     }
 
     // No copy for plain keys and literals. None validates and discards a string,
@@ -1012,13 +1105,19 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         // general token representation only after observing the required kind.
         // Mismatches still pass through token() to prioritize syntax errors.
         match (node, self.cursor.peek()) {
+            (Node::Object(_), Some(b'{')) if depth < MAX_DEPTH => {
+                // The opening delimiter and the verified schema select the
+                // object without a general token or a second kind dispatch.
+                self.cursor.pos += 1;
+                return self.object(node, depth + 1, None);
+            }
             (Node::Number | Node::Primitive(_), Some(b'-' | b'0'..=b'9')) => {
                 return self.number_leaf(node);
             }
             (Node::Text, Some(b'"')) => {
-                let text = self.cursor.quoted(Some(self.bytes))?;
+                let text = self.cursor.owned_text(self.bytes)?;
                 self.bytes -= text.len();
-                return Ok(Value::String(text.as_ref().into()));
+                return Ok(Value::String(text));
             }
             _ => {}
         }
@@ -1134,17 +1233,102 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         }
     }
 
+    // Only flat records enter this path. A failed match changes no registry
+    // state, value budget, or input position. The ordinary decoder then owns
+    // the original input, including all quota and syntax error precedence.
+    // The slot vector moves directly into the returned object on success.
+    fn flat_object(
+        &mut self,
+        fields: &[Field],
+        plan: &Direct,
+    ) -> Option<Decoded<Value>> {
+        let values = self.values.checked_sub(fields.len())?;
+        let mut bytes = self.bytes;
+        let mut cursor = self.cursor;
+        cursor.space();
+        cursor.ordered_key(&fields[0])?;
+        let mut slots = self.registry.json_slots(fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            if i != 0 {
+                if !cursor.eat(b',') {
+                    return None;
+                }
+                cursor.space();
+                cursor.ordered_key(field)?;
+            }
+            cursor.space();
+            if !cursor.eat(b':') {
+                return None;
+            }
+            cursor.space();
+            let at = cursor.pos;
+            let value = match field.action {
+                Action::Text => {
+                    let text = cursor.owned_text(bytes).ok()?;
+                    bytes = bytes.checked_sub(text.len())?;
+                    Value::String(text)
+                }
+                Action::Bool => match cursor.text.as_bytes().get(at..)? {
+                    [b't', b'r', b'u', b'e', ..] => {
+                        cursor.pos += 4;
+                        Value::Bool(true)
+                    }
+                    [b'f', b'a', b'l', b's', b'e', ..] => {
+                        cursor.pos += 5;
+                        Value::Bool(false)
+                    }
+                    _ => return None,
+                },
+                Action::Number => {
+                    if let Some(n) = cursor.short_number() {
+                        Value::Number(n)
+                    } else {
+                        numeric(cursor.number().ok()?, &Node::Number, at).ok()?
+                    }
+                }
+                Action::Primitive => {
+                    let node = &self.schema.nodes[field.child as usize];
+                    numeric(cursor.number().ok()?, node, at).ok()?
+                }
+                _ => return None,
+            };
+            slots.push(value);
+            cursor.space();
+        }
+        if !cursor.eat(b'}') {
+            return None;
+        }
+        let shape = self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?;
+        let text_and_keys = plan.key_bytes + (self.bytes - bytes);
+        self.bytes = bytes;
+        self.values = values;
+        self.cursor = cursor;
+        Some(self.registry.new_json_slots(shape, slots, text_and_keys, self.other).map_err(Into::into))
+    }
+
     fn object(
         &mut self,
         node: &'s Node,
         depth: usize,
         mut first: Option<First<'a>>,
     ) -> Decoded<Value> {
-        let mut seen = [0u64; MAX_ITEMS / 64];
-        let fields = match node {
-            Node::Object(obj) => Some(&*obj.fields),
-            _ => None,
+        let (fields, direct) = match node {
+            Node::Object(obj) => {
+                let direct = obj.direct.as_deref();
+                if let Some(plan) = direct {
+                    if first.is_none() && matches!(obj.fields[0].action,
+                        Action::Number | Action::Text | Action::Primitive | Action::Bool)
+                    {
+                        if let Some(result) = self.flat_object(&obj.fields, plan) {
+                            return result;
+                        }
+                    }
+                }
+                (Some(&*obj.fields), direct)
+            }
+            _ => (None, None),
         };
+        let mut seen = [0u64; MAX_ITEMS / 64];
         let value = match node {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Node::Object(Object {
@@ -1160,10 +1344,17 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             // Object.create(null) has an explicit null prototype marker.
             object.borrow_mut().constructor = Some(Value::Undefined);
         } else if let Some(fields) = fields {
-            // Ordinary mixed records use slots until shape promotion. Reserve
-            // only a bounded required prefix, never an optional or skipped
-            // value. Each append still charges its actual key and payload.
-            if !fields.is_empty() && fields.len() <= 16 {
+            // The object cannot escape before required-field validation.
+            // A final shape lets nested decodes charge the populated prefix
+            // as each child arrives, without building intermediate shapes.
+            let shape = direct.and_then(|plan| self.registry.schema_shape(
+                &plan.shape, fields.iter().map(|f| f.key.as_ref()),
+            ));
+            if let Some(shape) = shape {
+                object.borrow_mut().properties = crate::object_shapes::Properties::Shaped {
+                    shape, slots: Vec::with_capacity(fields.len()),
+                };
+            } else if !fields.is_empty() && fields.len() <= 16 {
                 if let crate::object_shapes::Properties::Shaped { slots, .. } =
                     &mut object.borrow_mut().properties
                 {
@@ -1188,7 +1379,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 let at = self.cursor.pos;
                 let (key, ordered) = match fields
                     .and_then(|fields| fields.get(count))
-                    .and_then(|field| self.cursor.ordered_key(field))
+                    .and_then(|field| self.cursor.ordered_key(field).map(|()| field.key.as_ref()))
                 {
                     Some(key) => (Cow::Borrowed(key), Some(count)),
                     None => {
@@ -1204,7 +1395,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             let child = if let Some(fields) = fields {
                 // The common schema-order case needs one key comparison.
                 // Out-of-order fields still go through the duplicate bitset.
-                let found = ordered.or_else(|| fields.iter().position(|f| &*f.key == key.as_ref()));
+                let found = ordered.or_else(|| Field::lookup(fields, &key));
                 let Some(i) = found else {
                     if self.schema.bytes[1] != 0 {
                         return Err(error("kind", at).field(&key));
@@ -1600,6 +1791,146 @@ mod tests {
         }
     }
 
+    fn device_schema(planned: bool) -> Schema {
+        let object = if planned {
+            [15, 3, 0, 1, 0, b'x', 0, 0, 2, 1, 0, b'y', 1, 1, 3, 1, 0, b'z', 2, 2, 5]
+        } else {
+            [6, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0, 1, 0, b'z', 2, 0, 0]
+        };
+        schema(&[&[2], &[3], &[1], &object])
+    }
+
+    #[test]
+    fn rejects_corrupted_field_actions_ordinals_and_forward_references() {
+        let s = device_schema(true);
+        let at = 4 + 3 + 3;
+        for (relative, replacement) in [
+            (3, 3), // forward child
+            (4, 1), // duplicated ordinal
+            (4, 3), // out of range
+            (5, 0), // partial flat layout
+            (5, 3), // number misread as text
+            (5, 255),
+            (8, b'x'), // duplicate name
+            (8, b'a'), // incorrect sort order
+            (8, b'"'), // a raw quote cannot occur in an ordered key
+        ] {
+            let mut bytes = s.bytes().to_vec();
+            bytes[at + relative] = replacement;
+            assert!(Schema::parse(&bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn flat_slots_preserve_identity_owner_charge_and_input_validation() {
+        use crate::object_shapes::Properties;
+        use std::rc::Rc;
+        let planned = device_schema(true);
+        let plain = device_schema(false);
+        let mut a = Registry::default();
+        let mut b = Registry::default();
+        let read = |s: &Schema, input: &str, r: &mut Registry, other| {
+            s.decode(input, r, &mut crate::buffers::Registry::default(), &mut { other })
+        };
+        let shape = |v: &Value| {
+            let Value::Object(object) = v else { panic!() };
+            let owner = object.borrow();
+            let Properties::Shaped { shape, .. } = &owner.properties else { panic!() };
+            shape.clone()
+        };
+        let input = r#"{"x":-0,"y":"lamp","z":true}"#;
+        let x = read(&planned, input, &mut a, 0).unwrap();
+        let cost = a.storage_bytes();
+        let y = read(&planned, r#" { "x" : 1.5, "y":"🚀\u00e9", "z" : false } "#, &mut a, 0).unwrap();
+        assert_ne!(x, y);
+        assert!(Rc::ptr_eq(&shape(&x), &shape(&y)));
+        assert_eq!(field(&x, "y"), Value::String("lamp".into()));
+        assert_eq!(field(&y, "y"), Value::String("🚀é".into()));
+        assert_eq!(field(&y, "x"), Value::Number(1.5));
+        assert!(matches!(field(&x, "x"), Value::Number(v) if v.is_sign_negative()));
+        assert_eq!(field(&y, "z"), Value::Bool(false));
+        let z = read(&planned, input, &mut b, 0).unwrap();
+        assert!(!Rc::ptr_eq(&shape(&x), &shape(&z)));
+        drop((x, y, z));
+        assert_eq!(a.storage_bytes(), 0);
+        assert_eq!(b.storage_bytes(), 0);
+        let quota = crate::MAX_STRING_STORAGE_BYTES - cost;
+        for other in [0, quota, quota + 1, crate::MAX_STRING_STORAGE_BYTES] {
+            for text in [
+                input,
+                r#"{"x":0,"z":true,"y":"a"}"#,
+                r#"{"x":1,"y":"a","z":true,"z":false}"#,
+                r#"{"x":1,"y":"a","z":true,"skip":[{"a":0}]}"#,
+                r#"{"x":1,"y":"a","\u007a":false}"#,
+                r#"{"x":1,"y":"a","z":truE}"#,
+                r#"{"x":1,"y":"a","z":trueX}"#,
+                r#"{"x":1,"y":"a","z":1}"#,
+                r#"{"x":1,"y":"a"}"#,
+                r#"{"x":01,"y":"a","z":false}"#,
+                r#"{"x":1e999,"y":"a","z":false}"#,
+                r#"{"x":1,"y":"\uD800","z":false}"#,
+            ] {
+                let result = |s: &Schema, r: &mut Registry| {
+                    let value = read(s, text, r, other);
+                    value.map(|v| (r.operation(128, &[&v], 0).unwrap(), r.storage_bytes()))
+                        .map_err(|e| (e.fatal, e.code, e.offset, e.path))
+                };
+                assert_eq!(result(&planned, &mut a), result(&plain, &mut b), "{text} {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_direct_records_match_incremental_order_charges_and_error_precedence() {
+        let make = |planned| {
+            let object = if planned {
+                [15, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 2, 1, 0, 1, 0, b'z', 1, 2, 0]
+            } else {
+                [6, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 2, 0, 0, 1, 0, b'z', 1, 0, 0]
+            };
+            schema(&[&[3], &[2], &[5, 1, 0], &object])
+        };
+        let direct = make(true);
+        let incremental = make(false);
+        let observe = |schema: &Schema, text: &str, other| {
+            let mut registry = Registry::default();
+            let result = schema.decode(text, &mut registry, &mut crate::buffers::Registry::default(), &mut { other });
+            match result {
+                Ok(value) => {
+                    let Value::Object(object) = &value else { panic!() };
+                    let borrow = object.borrow();
+                    if let crate::object_shapes::Properties::Shaped { shape, slots } = &borrow.properties {
+                        assert_eq!(shape.keys().len(), slots.len());
+                    }
+                    drop(borrow);
+                    Ok((registry.operation(128, &[&value], 0).unwrap(), registry.storage_bytes()))
+                }
+                Err(e) => {
+                    assert_eq!(registry.storage_bytes(), 0);
+                    Err((e.code, e.path, e.offset, e.fatal))
+                }
+            }
+        };
+        let canonical = r#"{"x":"lamp","y":[1,2,3],"z":9}"#;
+        let (_, bytes) = observe(&direct, canonical, 0).unwrap();
+        let quota = crate::MAX_STRING_STORAGE_BYTES - bytes;
+        for other in [0, quota - 1, quota, quota + 1, quota + 64] {
+            for text in [
+                canonical,
+                r#"{"x":"abc","z":9,"y":[-0]}"#,
+                r#"{"y":[],"x":"hi","z":-1}"#,
+                r#"{"x":"lamp","skip":{"k":"v"},"\u0079":[1,2,3],"z":9}"#,
+                r#"{"x":"lamp","y":[1,2],"y":[0],"z":9}"#,
+                r#"{"x":"lamp","y":[1,2],"z":null}"#,
+                r#"{"x":"lamp","y":[1,2]}"#,
+                r#"{"x":"lamp","y":[1,2,]}"#,
+                r#"{"x":"lamp","y":[1,2,"oops"]}"#,
+            ] {
+                assert_eq!(observe(&direct, text, other), observe(&incremental, text, other), "{text} {other}");
+            }
+        }
+    }
+
     #[test]
     fn ordered_keys_preserve_escaped_names_input_order_and_failure_charges() {
         let s = schema(&[
@@ -1652,6 +1983,29 @@ mod tests {
             .unwrap_err();
         assert!(err.fatal.is_some());
         assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn planned_utf8_keys_match_literal_and_escaped_spellings_without_retaining_input() {
+        let s = schema(&[&[3], &[15, 1, 0, 2, 0, 0xc3, 0xa9, 0, 0, 3]]);
+        let mut registry = Registry::default();
+        for input in [r#"{"é":"lamp"}"#, r#"{"\u00e9":"lamp"}"#] {
+            let text = String::from(input);
+            let value = s
+                .decode(&text, &mut registry, &mut crate::buffers::Registry::default(), &mut 0)
+                .unwrap();
+            drop(text);
+            assert_eq!(field(&value, "é"), Value::String("lamp".into()));
+        }
+        for (input, code, offset) in [
+            (r#"{"é":"lamp"}!"#, "syntax", 13),
+            (r#"{"é":"lamp","\u00e9":"again"}"#, "duplicate", 13),
+            (r#"{"é":false}"#, "kind", 6),
+            ("   []", "kind", 3),
+        ] {
+            let error = parse(&s, input).unwrap_err();
+            assert_eq!((error.code, error.offset), (code, offset));
+        }
     }
 
     #[test]

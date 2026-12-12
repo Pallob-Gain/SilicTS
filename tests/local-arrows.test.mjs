@@ -106,17 +106,67 @@ test('local arrows keep other closure observers and the checked argument boundar
 	assert.ok(guard.some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
 });
 
-test('local arrows keep captures for later declarations, calls, aliases and larger or repeated expressions', async t => {
+test('multi-argument numeric arrows use live captures and preserve argument evaluation order', async t => {
+	const { binary, body } = compile(`
+		function combine(bias:number) {
+			const f = (x:number, y:number) => x * y + bias;
+			const first = f(bias, ++bias);
+			bias += 1;
+			return first + f(++bias, bias++);
+		}
+		function accumulate() {
+			let total = 1;
+			const add = (a:number, b:number):void => { total += a * b; };
+			add(total++, ++total);
+			return total;
+		}
+		function direct() {
+			const sum = (a:number, b:number, c:number) => a + b + c;
+			return sum(1,2,3);
+		}
+		function escaped() {
+			let x = 3;
+			const f = (a:number,b:number) => a * b + x;
+			const obj = { f };
+			return f(2,3) + obj.f(1,2);
+		}
+		console.log(combine(2), accumulate(), direct(), escaped());`);
+	for (const name of ['combine', 'accumulate', 'direct'])
+		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
+	assert.ok(body('direct').some(i => i.op === OP.CALL));
+	assert.ok(body('escaped').some(i => i.op === OP.CLOSURE));
+	await check(t, binary, '40 6 6 14');
+});
+
+test('reused local arrows lift only proven immutable scalars and keep one callable body', async t => {
 	const { binary, body } = compile(`
 		function late() { const f = (x: number) => x + b; let b = 2; return f(5); }
 		function costly() { const b = 2; const f = (x: number) => x * b + b + x; return f(5); }
 		function broad() { const b = 2; const f = (x: number) => x * b; return f(5) + f(6) + f(7); }
 		function alias() { let b = 2; const f = (x: number) => b *= x; const box = { f }; return box.f(5) + f(2); }
 		function convert() { let gain: u8 = 3; const f = (x: number) => x + Number(gain); return f(2); }
-		console.log(late(), costly(), broad(), alias(), convert());`);
-	for (const name of ['late', 'costly', 'broad', 'alias', 'convert']) {
+		function mixed() {
+			const scale = 3;
+			let total = 0;
+			const add = (x:number) => { total += x * scale; return total; };
+			return add(1) + add(2) + add(3);
+		}
+		function shadow() {
+			let count = 1;
+			const offset = 4, scale = 5;
+			const f = (x:number, y:number) => scale * (x+y) + offset;
+			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
+		}
+		console.log(late(), costly(), broad(), alias(), convert(), mixed(), shadow());`);
+	for (const name of ['late', 'alias', 'convert', 'mixed']) {
 		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
 		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
 	}
-	await check(t, binary, '7 17 36 30 5');
+	for (const [name, sites, arity] of [['costly',1,2], ['broad',3,2], ['shadow',1,4]]) {
+		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
+		const calls = body(name).filter(i => i.op === OP.CALL);
+		assert.equal(calls.length, sites);
+		assert.ok(calls.every(i => (i.c >>> 16) === arity), name);
+	}
+	await check(t, binary, '7 17 36 30 5 30 44');
 });

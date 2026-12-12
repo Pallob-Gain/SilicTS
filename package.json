@@ -44,9 +44,9 @@
 		"upload:audio": "npm run upload:binary -- --directory out/audio-device --port COM46",
 
 		"build:buffer:package": "npm run silicts:build -- examples/buffer/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm",
-		"build:buffer": "npm run build:buffer:package && npm run silicts:firmware -- out/buffer.uvm -o out/buffer-device",
+		"build:buffer": "npm run build:buffer:package && npm run silicts:firmware -- out/buffer.uvm -o out/buffer-device --console usb",
 		"sim:buffer": "npm run build:buffer:package && npm run silicts:run -- out/buffer.uvm --gui",
-		"upload:buffer": "npm run upload:binary -- --directory out/buffer-device --port COM45",
+		"upload:buffer": "npm run upload:binary -- --directory out/buffer-device --port COM8",
 
 		"build:classes:package": "npm run silicts:build -- examples/classes/main.ts --target uvm-esp32s3-reference -o out/classes.uvm",
 		"build:classes": "npm run build:classes:package && npm run silicts:firmware --  out/classes.uvm -o out/classes-device",
@@ -106,7 +106,7 @@
 
 		"build:loop": "npm run silicts:build -- examples/loop/main.ts --target uvm-esp32s3-reference -o out/loop.uvm && npm run silicts:firmware --  out/loop.uvm -o out/loop-device --console usb",
 		"sim:loop": "npm run silicts:run -- out/loop.uvm --gui",
-		"upload:loop": "npm run upload:binary -- --directory out/loop-device --port COM46",
+		"upload:loop": "npm run upload:binary -- --directory out/loop-device --port COM8",
 
 		"build:modules": "npm run silicts:build -- examples/modules/main.tsx --target desktop -o out/modules.uvm",
 		"sim:modules": "npm run build:modules && npm run silicts:run -- out/modules.uvm",

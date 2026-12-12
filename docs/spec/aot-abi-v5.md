@@ -216,7 +216,7 @@ watchdog observation, call-depth limits, quotas, live native checks,
 exception/finally behavior and cleanup are unchanged. A fixed-execution package
 cannot be mounted without its matching compiled registration. The fixed
 registration also declares its native code fast-only
-(`CompiledProgram::new_with_kernels(...).fast_only()`, emitted by
+(`CompiledProgram::new_with_fixed_kernels(...).fast_only()`, emitted by
 `emit_fixed_llvm`; see
 [ABI v8](aot-abi-v8.md#fast-only-fixed-firmware)), so mounting it with an
 explicit instruction budget is rejected; the descriptor itself is unchanged.

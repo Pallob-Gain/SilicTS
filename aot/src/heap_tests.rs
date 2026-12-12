@@ -20,6 +20,7 @@ fn fixture(ops: &[Operation]) -> Function {
         arity: 2,
         verified_tags: vec![None, Some(2), Some(1), None, None],
         suspensions: Vec::new(),
+        releases: Vec::new(),
         clock_import: None,
         captures: 0,
         is_async: false,
@@ -227,6 +228,22 @@ fn independent_reads_can_share_a_receiver_but_not_a_destination_or_a_write() {
     let write = plan(&[INIT, WRITE, second, Operation::Jump { target: 1 }]);
     assert_eq!(write.at(1), None);
     assert_eq!(write.at(2), None);
+}
+
+#[test]
+fn field_only_image_does_not_require_the_packed_allocator() {
+    let program = crate::ir::Program {
+        abi_version: uvm_runtime::aot::TYPED_ABI_VERSION,
+        fingerprint: 0,
+        constants: vec![uvm_runtime::aot::Constant::String("field".into())],
+        functions: vec![fixture(&[value(73, 2, 0, NUMBER), DONE])],
+    };
+    let registration = crate::emit_registration(&program, std::path::Path::new("field.uvm"), None).unwrap();
+    assert!(registration.contains("FEATURE_HEAP"));
+    assert!(!registration.contains("uvm_aot_alloc_scalar"));
+    let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+    assert!(ir.contains("uvm_aot_field_get_scalar"));
+    assert!(!ir.contains("uvm_aot_alloc_scalar"));
 }
 
 #[test]

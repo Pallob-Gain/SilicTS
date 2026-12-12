@@ -867,6 +867,21 @@ mod tests {
         }
     }
     #[test]
+    fn immediate_await_cooperates_before_running_the_next_segment() {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut runtime = mount(observed.clone(), false);
+        // Resume at pc 3 with a number, then await that raw scalar again.
+        runtime.package.functions[0].code[3] = instruction(42, 2, 2, 0);
+        ready_log(&mut runtime, 1.0);
+        observed.borrow_mut().checkpoint_cancel = Some(runtime.control.clone());
+        runtime.poll_events();
+        assert!(runtime.is_faulted());
+        assert!(runtime.failure.as_ref().unwrap().message.contains("cancelled"));
+        assert_eq!(observed.borrow().checkpoints, 1);
+        assert_eq!(observed.borrow().feeds, 0);
+    }
+
+    #[test]
     fn async_checkpoint_cancellation_and_errors_stop_before_the_next_job() {
         for compiled in [false, true] {
             for cancel in [false, true] {

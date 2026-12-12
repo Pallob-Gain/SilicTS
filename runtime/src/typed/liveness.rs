@@ -104,10 +104,74 @@ fn analyze<const TOUCHES: bool>(f: &Function) -> (Vec<bool>, Vec<Registers>) {
 }
 
 impl Function {
+    /// Propagate ownership of fresh allocations (including moves) across
+    /// normal and exceptional control flow. A copy of a still live source
+    /// is a borrow for this analysis. Other temporaries keep their normal
+    /// overwrite/exit lifetime, including reusable concatenation storage.
+    pub(crate) fn prepare_releases(&mut self) {
+        self.releases = Box::default();
+        let fresh = |op: &crate::Instruction| match op.opcode {
+            23 | 36 | 37 | 41 | 43 | 50 | 61 | 72 => true,
+            54 => matches!(op.b, 0..=2 | 31..=33),
+            55 => matches!(op.b, 0 | 5 | 129 | 160 | 167 | 192 | 208..=210 | 212),
+            _ => false,
+        };
+        if self.register_reps.is_none() || !self.code.iter().any(fresh) { return; }
+        let proof = Proof::compute(self);
+        let mut owned = vec![EMPTY; self.code.len()];
+        let mut queued = proof.reachable.clone();
+        let mut work = std::collections::VecDeque::from_iter(
+            (0..self.code.len()).filter(|&pc| queued[pc]));
+        let mut masks = vec![EMPTY; self.code.len()];
+        while let Some(pc) = work.pop_front() {
+            queued[pc] = false;
+            let op = &self.code[pc];
+            for (edge, next) in successors(self, pc).into_iter().enumerate() {
+                let Some(next) = next else { continue };
+                let mut after = difference(owned[pc], definitions(self, pc, edge));
+                if edge == 0 && (fresh(op) || matches!(op.opcode, 3 | 69)
+                    && owned[pc][op.b / 64] & (1 << (op.b % 64)) != 0
+                    && proof.before[next][op.b / 64] & (1 << (op.b % 64)) == 0)
+                {
+                    set_bit(&mut after, op.a);
+                }
+                // A register dead on one incoming edge cannot be read before
+                // redefinition on any other edge to this same successor.
+                let dead = difference(after, proof.before[next]);
+                masks[next] = union(masks[next], dead);
+                let combined = union(owned[next], difference(after, dead));
+                if combined != owned[next] {
+                    owned[next] = combined;
+                    if !queued[next] { work.push_back(next); queued[next] = true; }
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        for (pc, mask) in masks.iter().enumerate() {
+            for (i, &word) in mask.iter().enumerate() {
+                for shift in [0, 32] {
+                    let dead = ((word & proof.references[i]) >> shift) as u32;
+                    if dead != 0 {
+                        rows.push(crate::aot::SuspendMask {
+                            pc: pc as u16, first: (i * 64 + shift) as u8, dead,
+                        });
+                    }
+                }
+            }
+        }
+        self.releases = rows.into_boxed_slice();
+    }
+
     pub(crate) fn prepare_suspensions(&mut self) {
         self.suspension_masks = Box::default();
         if self.register_reps.is_none() || !self.code.iter().any(|i| matches!(i.opcode, 42 | 62 | 63)) {
             return;
+        }
+        // Suspension is a full-frame boundary. Include native scalars as
+        // well as references, bounded by the declared register count.
+        let mut frame = EMPTY;
+        for slot in 0..self.registers {
+            set_bit(&mut frame, slot);
         }
         let proof = Proof::compute(self);
         let mut rows = Vec::new();
@@ -115,11 +179,10 @@ impl Function {
             if !proof.reachable[pc] || !matches!(op.opcode, 42 | 62 | 63) {
                 continue;
             }
-            // Earlier instructions have not applied general Rule L kills.
-            // Include stale reference slots from the entire frame. Native
-            // scalar resume inputs are left to the scalar packer.
+            // The native continuation loader uses the same live-ins or
+            // checks initialization. Keep old values read on rejection.
             let live = through::<false>(self, pc, &proof.before);
-            for (i, word) in difference(proof.references, live).into_iter().enumerate() {
+            for (i, word) in difference(frame, live).into_iter().enumerate() {
                 for shift in [0, 32] {
                     let dead = (word >> shift) as u32;
                     if dead != 0 {
@@ -192,6 +255,17 @@ impl Function {
     }
 
     pub(crate) fn move_operand(&self, pc: usize) -> usize {
+        if let (Some(reps), Some(op)) = (&self.register_reps, self.code.get(pc)) {
+            if !self.releases.is_empty() && matches!(op.opcode, 3 | 69) && op.a != op.b
+                && reps[op.b] == Rep::Dyn && reps[op.a] == Rep::Dyn {
+                let start = self.releases.partition_point(|row| row.pc as usize <= pc);
+                if self.releases[start..].iter().take_while(|row| row.pc as usize == pc + 1)
+                    .any(|row| row.first as usize == op.b / 32 * 32 && row.dead & (1 << (op.b % 32)) != 0)
+                {
+                    return crate::aot::MOVE_OWNED;
+                }
+            }
+        }
         if self
             .final_moves
             .get(pc / 64)
@@ -311,6 +385,10 @@ impl<'a> Proof<'a> {
 }
 
 impl Package {
+    pub fn aot_releases(&self, function: usize) -> &[crate::aot::SuspendMask] {
+        self.functions.get(function).map_or(&[], |f| &f.releases)
+    }
+
     pub fn aot_suspensions(&self, function: usize) -> &[crate::aot::SuspendMask] {
         self.functions.get(function).map_or(&[], |f| &f.suspension_masks)
     }
@@ -328,7 +406,7 @@ impl Package {
     }
 
     /// Write a read-only Rule L diagnostic from checked, full UVM38 bytecode.
-    /// Execution consumes the suspension subset and the final MOVE proofs.
+    /// Execution coalesces edge deaths at successor entries.
     pub fn describe_lifetimes(&self, mut output: impl Write) -> io::Result<()> {
         if !matches!(self.identity, crate::aot::Identity::Checked(_, true))
             || self.functions.iter().any(|f| f.register_reps.is_none())
@@ -338,7 +416,7 @@ impl Package {
                 "lifetime analysis requires a verified full UVM38 package",
             ));
         }
-        output.write_all(br#"{"version":1,"active":false,"functions":["#)?;
+        output.write_all(br#"{"version":1,"active":false,"allocationOwners":true,"functions":["#)?;
         for (id, function) in self.functions.iter().enumerate() {
             if id != 0 {
                 output.write_all(b",")?;
@@ -417,6 +495,36 @@ mod tests {
     }
 
     #[test]
+    fn release_reaches_the_last_owner_and_does_not_follow_a_borrow() {
+        let mut f = fixture(function(vec![
+            op(55, 1, 5, 0),      // r1 = []
+            op(3, 2, 1, 0),       // borrowed, r1 is still live
+            op(3, 3, 1, 0),       // transfer r1 to r3
+            op(55, 0, 5, (2 << 16) | 2),
+            op(16, 0, 0, 0),
+        ], 4), 0);
+        f.prepare_releases();
+        assert_eq!(f.move_operand(1), 0);
+        assert_eq!(f.move_operand(2), crate::aot::MOVE_OWNED);
+        assert_eq!(f.releases.iter().map(|r| (r.pc, r.dead)).collect::<Vec<_>>(),
+            vec![(3, 1 << 1), (4, 1 << 3)]);
+    }
+
+    #[test]
+    fn release_does_not_drop_a_catch_value_or_live_redefinition() {
+        let mut f = function(vec![
+            op(55, 0, 5, 0),
+            op(33, 0, 0, 2 << 16),
+            op(16, 0, 0, 0),
+            op(16, 0, 0, 0),
+        ], 3);
+        f.handlers.push(Handler { start: 1, end: 2, catch_pc: 3, register: 2 });
+        let mut f = fixture(f, 2);
+        f.prepare_releases();
+        assert!(f.releases.is_empty());
+    }
+
+    #[test]
     fn argument_window_lives_until_call_finishes_and_failure_keeps_old_destination() {
         // Success returns the result. A caught throw returns the prior r2.
         let mut f = function(
@@ -447,15 +555,17 @@ mod tests {
         f.is_async = true;
         f.handlers.push(Handler { start: 0, end: 1, catch_pc: 2, register: 3 });
         let mut f = fixture(f, 3);
+        f.register_reps.as_mut().unwrap()[1] = Rep::Number;
         f.register_reps.as_mut().unwrap()[32] = Rep::Number;
         f.prepare_suspensions();
         let mut regs = vec![Some(crate::Value::String("live".into())); 256];
+        regs[1] = Some(crate::Value::Number(-0.0));
         regs[32] = Some(crate::Value::Number(42.0));
         f.release_at_suspension(1, &mut regs);
         assert!(regs.iter().all(Option::is_some));
         f.release_at_suspension(0, &mut regs);
         for (i, slot) in regs.iter().enumerate() {
-            assert_eq!(slot.is_some(), matches!(i, 1 | 2 | 32), "slot {i}");
+            assert_eq!(slot.is_some(), matches!(i, 1 | 2), "slot {i}");
         }
     }
 

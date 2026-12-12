@@ -49,7 +49,7 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
                 b.operation,
                 V {
                     opcode: 54,
-                    b: 36,
+                    b: 36..=55 | 57,
                     ..
                 } | V {
                     opcode: 81 | 82,
@@ -312,29 +312,26 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
         }) {
             continue;
         }
-        let Some(index) = (comparison + 3..end - 4).find_map(|pc| {
-            let (index, at) = match op(pc) {
-                V {
-                    opcode: 54,
-                    b: 36,
-                    c,
-                    ..
-                } => ((c & 0xffff) + 1, pc - 1),
-                V { opcode: 81, c, .. } => (c, pc - 1),
-                V { opcode: 82, b, .. } => (b, pc - 2),
+        let Some(indices) = (comparison + 3..end - 4).find_map(|pc| {
+            let index = match op(pc) {
+                V { opcode: 54, b: 36..=55 | 57, c, .. } => (c & 0xffff) + 1,
+                V { opcode: 81, c, .. } => c,
+                V { opcode: 82, b, .. } => b,
                 _ => return None,
             };
-            let V {
-                opcode: 3, a, b, ..
-            } = op(at)
-            else {
-                return None;
-            };
-            (a == index && b == counter).then_some(a)
-        }) else {
-            continue;
-        };
-        let copies = [init, lhs, prev, one, next, index];
+            let mut copies = Vec::new();
+            let mut current = index;
+            for at in (comparison + 2..pc).rev() {
+                if !writes(op(at)).contains(&Some(current)) { continue; }
+                let V { opcode: 3, b, .. } = op(at) else { return None };
+                copies.push(current);
+                if b == counter { return Some(copies); }
+                current = b;
+            }
+            None
+        }) else { continue };
+        let mut copies = vec![init, lhs, prev, one, next];
+        copies.extend(indices);
         if kinds[counter].numeric()
             && copies
                 .iter()
@@ -771,6 +768,8 @@ pub(super) struct Read {
 enum Mode {
     Byte,
     Packed(u8),
+    Numeric(usize),
+    ViewStore(usize, Kind),
     Number,
     Store,
 }
@@ -817,6 +816,10 @@ impl Loops {
                 continue;
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
+            if let Some(store) = effects.last().and_then(|b| Read::indexed_store(function, analysis, start, end, b.pc)) {
+                result.indexed.push(store);
+                continue;
+            }
             if let [read] = effects.as_slice() {
                 if let Some(list) = Read::reduce(function, analysis, start, end, read.pc) {
                     result.indexed.push(list);
@@ -899,7 +902,7 @@ impl Loops {
             let Operation::Value {
                 opcode: 54,
                 a,
-                b: 36,
+                b: op @ (36 | 38..=46),
                 c,
             } = read.operation
             else {
@@ -912,7 +915,8 @@ impl Loops {
                 continue;
             };
             let mode = match super::rep_kind(tag) {
-                Kind::Number => Mode::Byte,
+                Kind::Number if op == 36 => Mode::Byte,
+                Kind::Number => Mode::Numeric(op - 38),
                 Kind::Primitive(tag) => Mode::Packed(tag),
                 _ => continue,
             };
@@ -1153,16 +1157,18 @@ fixed_move_{pc}:",
         }
         if let Some(read) = self.indexed.iter().find(|r| {
             r.copy == Some(pc)
-                || matches!(r.mode, Mode::Byte | Mode::Packed(_))
+                || matches!(r.mode, Mode::ViewStore(..)) && r.pair.is_some_and(|(alias, _)| alias == pc)
+                || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
         }) {
             writeln!(
                 out,
                 "  %byte_cached_{pc} = load i1, ptr %byte_seen_{}
-  br i1 %byte_cached_{pc}, label %pc_{}, label %byte_move_{pc}
+  br i1 %byte_cached_{pc}, label %pc_{}, label %byte_move_{pc}{}
 byte_move_{pc}:",
                 read.pc,
-                pc + 1
+                pc + 1,
+                read.likely_hit()
             )
             .unwrap();
         }
@@ -1570,6 +1576,159 @@ impl Read {
         })
     }
 
+    /// A counted assignment whose result slot is never observed. A packed
+    /// conversion can introduce a second temporary for the receiver and
+    /// index. Both copies must remain private, with one invariant owner.
+    fn indexed_store(
+        f: &Function, a: &Analysis, start: usize, end: usize, pc: usize,
+    ) -> Option<Self> {
+        use Operation::Value as V;
+        let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
+        let V { opcode: 54, a: ignored, b: code @ (37 | 47..=55 | 57), c } = op(pc)? else { return None };
+        if c >> 16 != 3 || pc < start + 8 { return None; }
+        let base = c & 0xffff;
+        let index = base + 1;
+        let value = base + 2;
+        let kind = a.kinds[value];
+        let view = match (code, kind) {
+            (37, Kind::Primitive(tag)) => 10 + usize::from(tag),
+            (47..=55 | 57, Kind::Number | Kind::UInt32) => code - 47,
+            _ => return None,
+        };
+        let V { opcode: 3, a: temp, b: src, c: 0 } = op(pc - 3)? else { return None };
+        let V { opcode: 3, a: pos, b: from, .. } = op(pc - 2)? else { return None };
+        if temp != base || pos != index || !matches!(op(pc - 1)?, V { a: dest, .. } if dest == value)
+            || !a.pure[pc - 1] || !a.pure[pc - 2]
+            || a.kinds[index] != Kind::UInt32
+            || a.dirty_at[pc].iter().any(|&r| r != index && r != value)
+        { return None; }
+        let first = start + usize::from(matches!(op(start)?, Operation::Poll));
+        let V { opcode: 3, a: lhs, b: counter, .. } = op(first)? else { return None };
+        let V { opcode: 3, a: length_copy, b: owner, c: 0 } = op(first+1)? else { return None };
+        let V { opcode: 54, a: length, b: 3, c: args } = op(first+2)? else { return None };
+        let V { opcode: 10, a: flag, b: left, c: right } = op(first+3)? else { return None };
+        let Operation::Branch { register, when_false } = op(first+4)? else { return None };
+        if args != (1 << 16) | length_copy || a.kinds[length] != Kind::UInt32
+            || lhs != left || right != length || flag != register || when_false <= end
+            || a.kinds[counter] != Kind::UInt32 || a.kinds[lhs] != Kind::UInt32
+            || !matches!(op(end)?, Operation::Jump { target } if target == start)
+            || !a.dirty_at[first+1].is_empty() || !a.dirty_at[first+2].is_empty()
+            || !a.dirty_at[pc-3].is_empty()
+        { return None; }
+        let alias = if src == owner && from == counter {
+            None
+        } else {
+            let V { opcode: 3, a: dst, b: source, c: 0 } = op(first+5)? else { return None };
+            let V { opcode: 3, a: initial, b: idx, .. } = op(first+6)? else { return None };
+            if pc < first+10 || dst != src || source != owner || initial != from || idx != counter
+                || !a.dirty_at[first+5].is_empty()
+            { return None; }
+            Some(first+5)
+        };
+        let mut temps = vec![(length_copy, first+1), (length, first+2),
+            (base, pc-3), (index, pc-2), (value, pc-1), (ignored, pc)];
+        if let Some(copy) = alias { temps.extend([(src, copy), (from, copy+1)]); }
+        for (i, &(r, _)) in temps.iter().enumerate() {
+            if r < f.arity || r == owner || r == counter || temps[..i].iter().any(|&(s, _)| r == s) { return None; }
+        }
+        for block in &f.blocks {
+            let at = block.pc;
+            let inside = (start..=end).contains(&at);
+            if target(block.operation).is_some_and(|to| start < to && to <= end)
+                || inside && !a.pure[at] && at != first+1 && at != first+2 && at != pc-3
+                    && at != pc && Some(at) != alias
+            { return None; }
+            for r in writes(block.operation).into_iter().flatten() {
+                if inside && (r == owner || r == counter && at <= pc)
+                    || temps.iter().any(|&(s, def)| r == s && at != def)
+                { return None; }
+            }
+            let mut invalid = false;
+            reads(block.operation, |r| {
+                invalid |= r == ignored
+                    || r == length_copy && at != first+2 || r == length && at != first+3
+                    || (base..=value).contains(&r) && at != pc
+                    || alias.is_some() && (r == src && at != pc-3 || r == from && at != pc-2);
+            });
+            if invalid { return None; }
+        }
+        Some(Self {
+            pc, pair: alias.map(|copy| (copy, owner)), length: Some(first+2),
+            copy: Some(pc-3), receiver: base, destination: value, index, index_type: "i32",
+            bounded: true, mode: Mode::ViewStore(view, kind),
+        })
+    }
+
+    fn emit_view_store(out: &mut String, pc: usize, src: usize, view: usize, kind: Kind) {
+        let ty = kind.llvm();
+        writeln!(out, "  %write_in_{pc} = load {ty}, ptr %r{src}").unwrap();
+        let input = format!("%write_in_{pc}");
+        let (width, value) = match view {
+            11..=20 => (ty, input),
+            7 | 8 => {
+                let width = if view == 7 { "float" } else { "double" };
+                if kind == Kind::UInt32 {
+                    writeln!(out, "  %as_fp_{pc} = uitofp i32 {input} to {width}").unwrap();
+                    (width, format!("%as_fp_{pc}"))
+                } else if view == 7 {
+                    writeln!(out, "  %as_fp_{pc} = fptrunc double {input} to float").unwrap();
+                    (width, format!("%as_fp_{pc}"))
+                } else { (width, input) }
+            }
+            _ => {
+                // A float-to-integer LLVM conversion outside its representable
+                // interval is poison. Keep wrapping and clamped edge cases in
+                // the original checked operation, including NaN and ties.
+                let mut integer = if kind == Kind::Number {
+                    writeln!(out, "  %nonneg_{pc} = fcmp oge double {input}, 0.000000e+00
+  %fits_{pc} = fcmp olt double {input}, 0x41F0000000000000
+  %ordinary_{pc} = and i1 %nonneg_{pc}, %fits_{pc}
+  br i1 %ordinary_{pc}, label %convert_{pc}, label %byte_checked_{pc}
+convert_{pc}:
+  %trunc_{pc} = fptoui double {input} to i32").unwrap();
+                    if view == 2 {
+                        writeln!(out, "  %back_{pc} = uitofp i32 %trunc_{pc} to double
+  %whole_{pc} = fcmp oeq double %back_{pc}, {input}
+  br i1 %whole_{pc}, label %clamp_{pc}, label %byte_checked_{pc}
+clamp_{pc}:").unwrap();
+                    }
+                    format!("%trunc_{pc}")
+                } else { input };
+                if view == 2 {
+                    writeln!(out, "  %clamped_{pc} = icmp ugt i32 {integer}, 255
+  %limited_{pc} = select i1 %clamped_{pc}, i32 255, i32 {integer}").unwrap();
+                    integer = format!("%limited_{pc}");
+                }
+                let width = match view { 0..=2 | 10 => "i8", 3 | 4 => "i16", _ => "i32" };
+                if width != "i32" {
+                    writeln!(out, "  %short_{pc} = trunc i32 {integer} to {width}").unwrap();
+                    integer = format!("%short_{pc}");
+                }
+                (width, integer)
+            }
+        };
+        writeln!(out, "  %write_ptr_{pc} = getelementptr {width}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  store {width} {value}, ptr %write_ptr_{pc}, align 1").unwrap();
+    }
+
+    // A direct slot load has no fallible operation. Keep the diagnostic
+    // store on the checked edge, before any flush or runtime operation.
+    pub(super) fn direct_number_read(self) -> bool {
+        self.mode == Mode::Number && self.pair.is_none() && !self.bounded
+    }
+
+    fn likely_hit(self) -> &'static str {
+        if self.direct_number_read() {
+            r#", !prof !{!"branch_weights", i32 64, i32 1}"#
+        } else {
+            ""
+        }
+    }
+
+    pub(super) fn writes_view(self) -> bool {
+        matches!(self.mode, Mode::ViewStore(..))
+    }
+
     pub(super) fn store(self) -> bool {
         self.mode == Mode::Store
     }
@@ -1595,10 +1754,10 @@ impl Read {
         }
         writeln!(
             out,
-            "  br i1 %byte_inside_{pc}, label %byte_load_{pc}, label %byte_checked_{pc}
+            "  br i1 %byte_inside_{pc}, label %byte_load_{pc}, label %byte_checked_{pc}{}
 byte_load_{pc}:
   ; silicts-pc {pc}
-  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}"
+  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}", self.likely_hit()
         )
         .unwrap();
         // Cell<f64> is naturally aligned. Some 32-bit ABIs require only
@@ -1612,6 +1771,28 @@ byte_load_{pc}:
   store double %byte_number_{pc}, ptr %r{destination}"
             )
             .unwrap(),
+            Mode::ViewStore(view, kind) => Self::emit_view_store(out, pc, destination, view, kind),
+            Mode::Numeric(view) => {
+                let (ty, convert) = match view {
+                    0 => ("i8", "sitofp"),
+                    1 | 2 => ("i8", "uitofp"),
+                    3 => ("i16", "sitofp"),
+                    4 => ("i16", "uitofp"),
+                    5 => ("i32", "sitofp"),
+                    6 => ("i32", "uitofp"),
+                    7 => ("float", "fpext"),
+                    8 => ("double", ""),
+                    _ => unreachable!(),
+                };
+                writeln!(out, "  %view_ptr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %view_raw_{pc} = load {ty}, ptr %view_ptr_{pc}, align 1").unwrap();
+                if ty == "double" {
+                    writeln!(out, "  store double %view_raw_{pc}, ptr %r{destination}").unwrap();
+                } else {
+                    writeln!(out, "  %view_num_{pc} = {convert} {ty} %view_raw_{pc} to double
+  store double %view_num_{pc}, ptr %r{destination}").unwrap();
+                }
+            }
             Mode::Packed(tag) => {
                 // PackedArray can share a byte allocation with another view.
                 // Only the scalar width and native endianness are guaranteed.
@@ -1654,12 +1835,13 @@ byte_checked_{pc}:",
         let (window, kind) = match self.mode {
             Mode::Byte => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
+            Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
             Mode::Store | Mode::Number => ("number", String::new()),
         };
         // Even a signed or wider view can reuse its receiver and length.
         // A declined window has length zero and all reads stay checked.
         writeln!(out, "byte_pin_{pc}:").unwrap();
-        if let Some((read, source)) = self.pair {
+        if let Some((read, source)) = self.pair.filter(|_| !self.writes_view()) {
             if !self.store() {
                 // Leave both bounds unchanged between the read and store.
                 // In particular a cold read must flush the current index
@@ -1686,7 +1868,7 @@ byte_checked_{pc}:",
         }
         // A checked store can extend a list and invalidate its old address.
         // Always reacquire the pointer after a successful slow-path write.
-        if !self.store() {
+        if !self.store() && !self.writes_view() {
             writeln!(
                 out,
                 "  %byte_known_{pc} = load i1, ptr %byte_seen_{pc}

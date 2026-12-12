@@ -147,7 +147,7 @@ export function encodePackage(program) {
 			writer.u8(8); writer.u8(fields.length);
 			for (const [key, kind] of fields) {
 				const bytes = Buffer.from(key, 'utf8');
-				if (!key || bytes.length > 4096 || kind < 1 || kind > 12) throw new Error('Invalid packed record field');
+				if (!key || bytes.length > 4096 || kind < 1 || kind > (program.packageVersion === 38 || program.minimumVersion >= 38 ? 13 : 12)) throw new Error('Invalid packed record field');
 				writer.u8(kind); writer.u16(bytes.length); writer.parts.push(bytes);
 			}
 		}

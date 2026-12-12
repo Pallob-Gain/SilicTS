@@ -252,6 +252,15 @@ fn derive_signatures(
                             observe(slot, reps[arg]);
                         }
                     }
+                    // The verifier checked that CLOSURE supplies exactly
+                    // the capture prefix and that no direct call can enter
+                    // this target. User argument slots remain opaque.
+                    36 => {
+                        let args = arguments(op.c, function.registers).unwrap();
+                        for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {
+                            observe(slot, reps[arg]);
+                        }
+                    }
                     16 if !opaque[id] => observe(&mut next[id].result, reps[op.a]),
                     _ => {}
                 }

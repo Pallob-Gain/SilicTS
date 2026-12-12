@@ -453,7 +453,8 @@ test('compact arrays and typed pop keep native number list storage', () => {
 
 test('verified value families are independently removed, preserving implicit iterator calls', () => {
 	const fixed = { aotAbiVersion: 9, legacyLowering: false };
-	const families = [["array-ends",6,9],["array-transforms",10,16],["property-reflection",3,4],["pow",44,44],["string-methods",64,79],["math",96,115],["collections",160,179]];
+	const families = [["object-new",0,0],["property-get",1,1],["property-set",2,2],["accessor-probes",18,19],["conversions",34,36],["bitwise",37,43],
+		["array-ends",6,9],["array-transforms",10,16],["property-reflection",3,4],["pow",44,44],["string-methods",64,79],["math",96,115],["collections",160,179]];
 	const all = families.map(([key]) => 'fixed-no-' + key);
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [], []), all);
 	for (const [key, first, last] of families) {
@@ -462,8 +463,8 @@ test('verified value families are independently removed, preserving implicit ite
 	}
 	for (const op of [17, 48])
 		assert.ok(!firmwareFixedValueFeatures(fixed, [op], []).includes('fixed-no-property-reflection'));
-	assert.deepEqual(firmwareFixedValueFeatures(fixed, [2, 5, 128], ['generators']), all);
-	for (const [ops, features] of [[[222], []], [[], ['iterator-protocols']]])
+	assert.deepEqual(firmwareFixedValueFeatures(fixed, [5, 128], ['generators']), all);
+	for (const [ops, features] of [[[214], []], [[215], []], [[216], []], [[217], []], [[222], []], [[], ['iterator-protocols']]])
 		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
 	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],
 		[{ ...fixed, legacyLowering: true }, [], []], [{ ...fixed, aotAbiVersion: 8 }, [], []]])

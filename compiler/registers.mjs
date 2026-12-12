@@ -48,9 +48,17 @@ const catchable = ([op, , b]) => CAUGHT.has(op) || (op === OP.VALUE_OP && b === 
 // buffer reads depend on their operands or callee and are handled separately.
 const OPAQUE = new Set([1, 17, 20, 21, 23, 24, 25, 26, 29, 30, 31, 32, 34, 35, 36, 37, 38,
 	40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 61, 63, 64, OP.STRUCT_NEW, OP.SEQ_AT]);
-const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.BUFFER_OP && (b === 3 || b === 7 || b === 26 || b === 36));
-// Operations a scalar kernel may contain before its RETURN (prove_kernel).
-const KERNEL_OPERATIONS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 33, 60, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX]);
+const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.BUFFER_OP && (b === 3 || b === 7 || b === 26 || b === 36 || (b >= 38 && b <= 46)));
+// The native proof accepts only forward edges. A conditional body can
+// return early, so its bounds must include calls after its first return.
+const KERNEL_OPERATIONS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 33, 60, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.RETURN]);
+function kernelEnd(code, typed) {
+	const first = code.findIndex(([op]) => op === OP.RETURN);
+	if (first < 0 || first >= KERNEL_INSTRUCTIONS) return -1;
+	if (typed && code.slice(0, first).some(([op]) => op === OP.JUMP || op === OP.JUMP_FALSE))
+		return code.findLastIndex(([op]) => op === OP.RETURN);
+	return first;
+}
 
 const unaryPrimitive = operation => operation === 0 || operation === 6 || operation === 15;
 const window = c => {
@@ -196,10 +204,12 @@ function information(compiler) {
 	// A kernel's prefix holds only scalar constants (pure in aot/src/scalar.rs)
 	// and calls to other kernels, so iterate to the greatest fixed point.
 	const prefixes = compiler.functions.map(fn => {
-		const code = fn.instructions, ret = code.findIndex(([opcode]) => opcode === 16);
+		const code = fn.instructions, typed = compiler.packageVersion === 38, ret = kernelEnd(code, typed);
 		const shape = !fn.async && !fn.generator && !fn.captureCount && !fn.receivesThis && (fn.restIndex ?? 255) === 255 &&
 			!handlers.has(fn.id) && ret >= 0 && ret < KERNEL_INSTRUCTIONS &&
-			code.slice(0, ret).every(([opcode, , b]) => KERNEL_OPERATIONS.has(opcode) && (opcode !== 0 || scalarConstant(compiler.constants[b])));
+			code.slice(0, ret).every(([opcode, , b, target], pc) =>
+				typed && (opcode === OP.JUMP || opcode === OP.JUMP_FALSE) ? target > pc && target <= ret :
+				KERNEL_OPERATIONS.has(opcode) && (opcode !== 0 || scalarConstant(compiler.constants[b])));
 		return shape ? code.slice(0, ret) : undefined;
 	});
 	const kernel = prefixes.map(Boolean);
@@ -314,7 +324,7 @@ function guardedRegisters(code, registers, arity, info) {
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
  */
-export function allocateFunction(fn, compiler, info = information(compiler)) {
+export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true) {
 	const code = fn.instructions, registers = fn.registers;
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
@@ -331,6 +341,21 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	const shared = new Uint8Array(registers);
 	for (let register = 0; register < registers; register++)
 		shared[register] = !opaque[register] ? 0 : !required[register] ? 1 : guarded[register] ? 0 : 2;
+	// A guarded collection result is dynamic on the wire but can be a
+	// native producer in AOT. Do not reuse its physical slot for an
+	// unrelated object read, which would invalidate the scalar proof.
+	let grouped = false;
+	if (splitReads && reps) for (let pc = 0; pc + 1 < code.length; pc++) {
+		const [op, value, selector] = code[pc];
+		if (op !== OP.VALUE_OP || !shared[value]) continue;
+		const next = code[pc + 1];
+		const check = selector === 161 && next[0] === OP.TAG_TEST && next[2] === value && next[3] === 48
+			? code[pc + 5] : selector === 163 || selector === 169 ? next : undefined;
+		if (check?.[0] === OP.UNBOX && check[2] === value && (check[3] === REP.NUMBER || check[3] === REP.BOOL)) {
+			shared[value] = 2 + check[3];
+			grouped = true;
+		}
+	}
 	for (const handler of handlers) shared[handler.catchRegister] = 0;
 	// Argument windows must stay contiguous: adjacent members of one window
 	// form a unit that is placed as a whole.
@@ -391,6 +416,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 		}
 	}
 	const count = Math.max(1, busy.length);
+	if (grouped && count > MAX_REGISTERS) return allocateFunction(fn, compiler, info, false);
 	if (count >= registers) return;
 	return {
 		registers: count,
@@ -455,8 +481,10 @@ function protectKernelBudgets(functions, kernel) {
 		function count(fn, depth) {
 			if (depth > KERNEL_DEPTH) { cost = Infinity; return; }
 			if (fn.entryChecks?.length) extra.set(fn, (extra.get(fn) ?? 0) + fn.entryChecks.length);
-			for (const [op, , target] of fn.instructions) {
-				if (++cost > KERNEL_INSTRUCTIONS || op === OP.RETURN) break;
+			const end = kernelEnd(fn.instructions, true);
+			for (let pc = 0; pc <= end; pc++) {
+				if (++cost > KERNEL_INSTRUCTIONS) break;
+				const [op, , target] = fn.instructions[pc];
 				if (op === OP.CALL) count(functions[target], depth + 1);
 			}
 		}
@@ -470,6 +498,41 @@ function protectKernelBudgets(functions, kernel) {
 }
 
 /** Allocate every function of a compiled program in place. */
+// Move one whole argument group to the top of the register stack. Only
+// rotate across cuts outside *every* operand window. This changes neither
+// frame size nor slot sharing. The AOT verifier independently proves that
+// the final callee never consumes or overwrites a borrowed slot.
+function preferCallSuffix(fn, info, readers) {
+	const code=fn.instructions, size=fn.registers;
+	if(fn.fixedRegisters||size>MAX_REGISTERS||!code.some(([op,,id,c])=>op===OP.CALL&&readers[id]&&window(c)))return;
+	const arity=info.arity.get(fn.id)??0;
+	const joined=new Uint8Array(size+1), scores=new Uint32Array(size+1);
+	for(const [op,,,c] of code){
+		if(!KNOWN.has(op))return;
+		const args=WINDOWS.has(op)&&window(c);
+		if(args)joined.fill(1,args.base+1,args.base+args.count);
+	}
+	let best=size, cut=size;
+	for(const [op,,id,c] of code){
+		if(op!==OP.CALL||!readers[id])continue;
+		const args=window(c);
+		if(!args||args.base<arity)continue;
+		const end=args.base+args.count;
+		if(joined[end])continue;
+		scores[end]+=args.count;
+		if(scores[end]>scores[best]||(end===size&&scores[end]===scores[best])){
+			best=end;
+			cut=args.base;
+		}
+	}
+	if(best===size)return;
+	while(cut>arity&&joined[cut])cut--;
+	if(joined[cut])return;
+	const map=Array.from({length:size},(_,i)=>i<cut?i:i<best?i+size-best:i-(best-cut));
+	fn.instructions=code.map(op=>rename(op,map));
+	for(const handler of info.handlers.get(fn.id)??[])handler.catchRegister=map[handler.catchRegister];
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = compiler.packageVersion === 38;
 	const info = enabled || typed ? information(compiler) : undefined;
@@ -502,6 +565,14 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		}
 	}
 	if (typed) {
+		if(enabled){
+			const readers=compiler.functions.map(fn=>{
+				const n=info.arity.get(fn.id)??0;
+				return n>0&&!info.kernel[fn.id]&&!fn.async&&!fn.generator&&
+					!fn.instructions.some(([op,a])=>(writesA(op)||op===OP.RETURN)&&a<n);
+			});
+			for(const fn of compiler.functions)preferCallSuffix(fn,info,readers);
+		}
 		// The independent package proof also runs after allocation. Add
 		// contracts only for incoming values it cannot already establish.
 		if (compiler.functions.some(fn => fn.scalarInputs?.length)) {

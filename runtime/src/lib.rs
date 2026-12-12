@@ -67,6 +67,7 @@ pub mod platform;
 mod storage_config;
 #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
 mod string_switch;
+mod fixed_constants;
 mod text;
 use text::Str;
 mod system;
@@ -129,7 +130,7 @@ enum Value {
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExp(Rc<std::cell::RefCell<regexp::Instance>>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    RecordLayout(Rc<record_layout::Layout>),
+    RecordLayout(record_layout::LayoutRef),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     Heap(typed::heap::ObjRef),
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -182,7 +183,7 @@ impl PartialEq for Value {
                 primitives::compare(self, other) == Some(std::cmp::Ordering::Equal)
             }
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            (Self::RecordLayout(a), Self::RecordLayout(b)) => Rc::ptr_eq(a, b),
+            (Self::RecordLayout(a), Self::RecordLayout(b)) => a.same(b),
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
             (Self::Symbol(a), Self::Symbol(b)) => a == b,
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -420,6 +421,8 @@ struct Function {
     final_moves: Box<[u64]>,
     #[cfg(not(target_os = "espidf"))]
     suspension_masks: Box<[aot::SuspendMask]>,
+    #[cfg(not(target_os = "espidf"))]
+    releases: Box<[aot::SuspendMask]>,
     // Empty for fixed-execution images, which carry no instruction bytes.
     code: Vec<Instruction>,
     // Native checkpoints use this count directly; fixed images keep only it.
@@ -563,6 +566,7 @@ pub struct Package {
     #[cfg(not(target_os = "espidf"))]
     filesystem_source: Option<std::path::PathBuf>,
     constants: Vec<Value>,
+    fixed_constants: Option<&'static [Value]>,
     states: Vec<State>,
     functions: Vec<Function>,
     widgets: Vec<Widget>,
@@ -770,6 +774,11 @@ fn fixed_image(package: &[u8], elided: &[std::ops::Range<usize>]) -> Result<Vec<
 }
 
 impl Package {
+    #[inline]
+    fn constants(&self) -> &[Value] {
+        self.fixed_constants.unwrap_or(&self.constants)
+    }
+
     /// Validated, immutable wiring for a platform host.
     pub fn hardware(&self) -> Option<&platform::HardwareDescription> {
         self.hardware.as_ref()
@@ -804,7 +813,7 @@ impl Package {
         let mut language_features: Vec<&str> = Vec::new();
         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
         if self
-            .constants
+            .constants()
             .iter()
             .any(|value| matches!(value, Value::BigInt(_)))
         {
@@ -812,7 +821,7 @@ impl Package {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         if self
-            .constants
+            .constants()
             .iter()
             .any(|value| matches!(value, Value::RegExpProgram(_)))
         {
@@ -820,7 +829,7 @@ impl Package {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if self
-            .constants
+            .constants()
             .iter()
             .any(|value| matches!(value, Value::RecordLayout(_)))
         {
@@ -828,7 +837,7 @@ impl Package {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
         if self
-            .constants
+            .constants()
             .iter()
             .any(|value| matches!(value, Value::Symbol(_)))
             || self.functions.iter().any(|function| {
@@ -849,9 +858,9 @@ impl Package {
             language_features.push("generators");
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-        if self.constants.iter().any(|value| matches!(value, Value::JsonSchema(_))) {
+        if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(_))) {
             language_features.push("json-decode");
-            if self.constants.iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.has_base64())) {
+            if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.has_base64())) {
                 language_features.push("json-base64");
             }
         }
@@ -1128,11 +1137,12 @@ impl Package {
         let image_source = bytes.clone();
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
         let mut elided = Vec::new();
-        let mut package = Self::from_execution_source::<true, true>(
+        let mut package = Self::from_execution_source::<true, true, false>(
             source.as_mut(),
             true,
             registry,
             async_registry,
+            None,
             None,
             Some(&mut elided),
         )?;
@@ -1166,13 +1176,39 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
+        Self::from_linked_image::<false>(image, execution, registry, async_registry, None)
+    }
+
+    /// Load a fixed image with its compile-time scalar, string and layout pool.
+    ///
+    /// # Safety
+    /// The contract of `from_fixed_aot_execution_with_registries` applies.
+    /// The pool must be derived from the same image, strings and record layouts.
+    pub unsafe fn from_fixed_aot_with_constants<const N: usize>(
+        image: &'static [u8],
+        execution: &'static aot::FixedExecution,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+        constants: &'static aot::FixedConstants<N>,
+    ) -> Result<Self> {
+        Self::from_linked_image::<true>(image, execution, registry, async_registry, Some(constants.linked()))
+    }
+
+    fn from_linked_image<const FLASH_POOL: bool>(
+        image: &'static [u8],
+        execution: &'static aot::FixedExecution,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+        pool: Option<fixed_constants::LinkedConstants>,
+    ) -> Result<Self> {
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(image));
-        let mut package = Self::from_execution_source::<false, false>(
+        let mut package = Self::from_execution_source::<false, false, FLASH_POOL>(
             source.as_mut(),
             true,
             registry,
             async_registry,
             Some((execution, image)),
+            pool,
             None,
         )?;
         package.assets.static_package_bytes = Some(image);
@@ -1188,11 +1224,12 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_execution_source::<CHECK_HARDWARE, true>(
+        Self::from_execution_source::<CHECK_HARDWARE, true, false>(
             source,
             indexed_pixels,
             registry,
             async_registry,
+            None,
             None,
             None,
         )
@@ -1201,12 +1238,13 @@ impl Package {
     /// `CHECK_CODE` parses and verifies a complete `.uvm` package; otherwise the
     /// source is a stripped fixed-execution image described by `fixed`. In checked
     /// mode `elided` collects the body ranges a fixed image omits.
-    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool>(
+    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool, const FLASH_POOL: bool>(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
         linked: Option<(&'static aot::FixedExecution, &'static [u8])>,
+        pool: Option<fixed_constants::LinkedConstants>,
         mut elided: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Self> {
         let file_length = source
@@ -1276,17 +1314,31 @@ impl Package {
             fixed_image: !CHECK_CODE,
             checksum: u32::MAX,
         };
-        let constant_count = reader.u16()?;
-        if constant_count == 0 {
+        // A generated flash pool is already in native Value layout. Skip
+        // its entire wire prefix in one seek and compile out the decode loop.
+        let mut decoded_strings = 0;
+        let fixed_constants = if FLASH_POOL {
+            let pool = pool.ok_or("missing linked constant pool")?;
+            reader.skip(pool.bytes)?;
+            add_string_storage(&mut decoded_strings, pool.string_bytes)?;
+            Some(pool.values)
+        } else {
+            None
+        };
+        let constant_count = if FLASH_POOL { 0 } else { reader.u16()? };
+        if !FLASH_POOL && constant_count == 0 {
             return Err("constant pool is empty".into());
         }
-        let mut constants = Vec::new();
+        let mut constants = if CHECK_CODE {
+            Vec::new()
+        } else {
+            Vec::with_capacity(constant_count)
+        };
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         let mut record_layout_bytes = 0usize;
         let fixed = linked.map(|(execution, _)| execution);
         let mut linked_strings = fixed.map_or(&[][..], |descriptor| descriptor.strings).iter();
         let mut linked_layouts = fixed.map_or(&[][..], |descriptor| descriptor.layouts).iter();
-        let mut decoded_strings = 0;
         for _ in 0..constant_count {
             let value = match reader.u8()? {
                 0 => Value::Null,
@@ -1342,7 +1394,7 @@ impl Package {
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 && !CHECK_CODE => {
                     let linked = linked_layouts.next().ok_or("fixed layout count mismatch")?;
-                    Value::RecordLayout(Rc::new(record_layout::Layout::linked(linked)))
+                    Value::RecordLayout(record_layout::LayoutRef::Fixed(&linked.layout))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 => {
@@ -1355,6 +1407,9 @@ impl Package {
                     let mut total = 0usize;
                     for _ in 0..count {
                         let kind = reader.u8()? as u8;
+                        if kind == 13 && version < 38 {
+                            return Err("mixed record layouts require UVM38".into());
+                        }
                         let len = reader.u16()?;
                         total = total.checked_add(len).ok_or("record key length overflow")?;
                         if total > 4096 {
@@ -1374,7 +1429,7 @@ impl Package {
                     if record_layout_bytes > 65536 {
                         return Err("record layouts exceed 64 KiB".into());
                     }
-                    Value::RecordLayout(Rc::new(layout))
+                    Value::RecordLayout(record_layout::LayoutRef::new(layout))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                 9 if version >= 34 => {
@@ -1407,12 +1462,14 @@ impl Package {
             add_string_storage(&mut decoded_strings, value.string_bytes())?;
             constants.push(value);
         }
-        if linked_strings.next().is_some() {
+        if !FLASH_POOL && linked_strings.next().is_some() {
             return Err("fixed string count mismatch".into());
         }
-        if linked_layouts.next().is_some() {
+        if !FLASH_POOL && linked_layouts.next().is_some() {
             return Err("fixed layout count mismatch".into());
         }
+        let owned_constants = constants;
+        let constants = fixed_constants.unwrap_or(&owned_constants);
         let state_count = reader.count(1024, "states")?;
         let mut states = Vec::new();
         for _ in 0..state_count {
@@ -1480,6 +1537,8 @@ impl Package {
                 final_moves: Box::default(),
                 #[cfg(not(target_os = "espidf"))]
                 suspension_masks: Box::default(),
+                #[cfg(not(target_os = "espidf"))]
+                releases: Box::default(),
                 code,
                 instruction_count: count,
                 fixed: metadata,
@@ -2235,6 +2294,7 @@ impl Package {
             for function in &mut functions {
                 function.prepare_final_moves();
                 function.prepare_suspensions();
+                function.prepare_releases();
             }
         }
         Ok(Self {
@@ -2245,7 +2305,8 @@ impl Package {
             },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
-            constants,
+            constants: owned_constants,
+            fixed_constants,
             states,
             functions,
             widgets,
@@ -2717,7 +2778,7 @@ fn verify_function_full(
             55 => {
                 version >= 13
                     && (!(130..=133).contains(&b) || version >= 32)
-                    && (!matches!(b, 209..=213) || version >= 38)
+                    && (!matches!(b, 209..=217) || version >= 38)
                     && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
                     && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)
@@ -3199,7 +3260,7 @@ fn execute_entry(
         entry,
         inputs,
         &package.native_imports,
-        &package.constants,
+        package.constants(),
         states,
         changed,
         budget,

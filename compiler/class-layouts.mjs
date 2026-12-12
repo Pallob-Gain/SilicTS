@@ -1,0 +1,122 @@
+// SilicTS ordered constructor plans for native scalar fields. Project license not selected.
+import ts from 'typescript';
+
+const K = ts.SyntaxKind;
+const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
+const literal = node => ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword ||
+	ts.isPrefixUnaryExpression(node) && (node.operator === K.MinusToken || node.operator === K.PlusToken) &&
+	ts.isNumericLiteral(node.operand);
+
+// Derive slots from actual class declarations. A simple derived constructor
+// contributes its own fields after the base prefix. No expression other than
+// a compile-time literal may move across argument evaluation. Parameter
+// properties precede ordinary fields in the observable enumeration order.
+export function constructorPlans(compiler, classes, classUses, kindOf, scalar, validKey) {
+	const { checker } = compiler;
+	const cache = new Map();
+	function describe(id) {
+		if (!ts.isIdentifier(id)) return;
+		const symbol = compiler.resolveSymbol(id), node = symbol?.valueDeclaration;
+		if (!node || symbol.declarations?.length !== 1 || !ts.isClassDeclaration(node) ||
+			!ts.isSourceFile(node.parent)) return;
+		if (cache.has(node)) return cache.get(node);
+		cache.set(node, undefined);
+		const record = classes.records.get(node);
+		if (!record?.plain || record.table && (!record.base || record.slots.size !== 1)) return;
+		for (let use of classUses.get(node) ?? []) {
+			while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) ||
+				ts.isTypeAssertionExpression(use.parent) || ts.isNonNullExpression(use.parent) ||
+				ts.isSatisfiesExpression(use.parent)) use = use.parent;
+			if (ts.isAssignmentTarget(use)) return;
+		}
+		const base = record.base && describe(record.base);
+		if (record.base && !base) return;
+		const fields = base ? base.fields.slice() : [];
+		const keys = new Set(fields.map(f => f.key));
+		const params = base ? base.params.slice() : [];
+		const ctor = record.constructor;
+		const add = (name, expression) => {
+			if (!ts.isIdentifier(name) || !validKey(name.text) || keys.has(name.text)) return false;
+			const type = checker.getTypeAtLocation(name);
+			const kind = kindOf(type);
+			if (!kind) return false;
+			const field = { key: name.text, kind };
+			if (literal(expression)) {
+				if (scalar(expression) !== kind) return false;
+				field.initializer = expression;
+			} else {
+				const parameter = ctor?.parameters[params.length];
+				if (!parameter || !ts.isIdentifier(expression) ||
+					checker.getSymbolAtLocation(expression) !== checker.getSymbolAtLocation(parameter.name) ||
+					checker.getTypeAtLocation(parameter.name) !== type) return false;
+				field.arg = params.length;
+				params.push(type);
+			}
+			fields.push(field);
+			keys.add(name.text);
+			return true;
+		};
+		const body = ctor?.body?.statements ?? [];
+		let statement = 0;
+		if (ctor) {
+			if (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer ||
+				p.questionToken || p.dotDotDotToken || p.modifiers?.some(ts.isDecorator))) return;
+			if (base) {
+				const first = body[statement++];
+				if (!first || !ts.isExpressionStatement(first) || !ts.isCallExpression(first.expression) ||
+					first.expression.expression.kind !== K.SuperKeyword) return;
+				const args = first.expression.arguments;
+				if (args.length !== params.length || args.some((arg, i) => {
+					const parameter = ctor.parameters[i];
+					return !parameter || !ts.isIdentifier(arg) ||
+						checker.getSymbolAtLocation(arg) !== checker.getSymbolAtLocation(parameter.name) ||
+						checker.getTypeAtLocation(parameter.name) !== params[i];
+				})) return;
+			}
+			for (const parameter of classes.parameterPropertyList(record))
+				if (!add(parameter.name, parameter.name)) return;
+		}
+		for (const member of node.members) {
+			if (member.modifiers?.some(ts.isDecorator)) return;
+			if (ts.isConstructorDeclaration(member)) {
+				if (member !== ctor) return;
+				continue;
+			}
+			if (!ts.isPropertyDeclaration(member) || has(member, K.StaticKeyword)) continue;
+			if (member.questionToken || has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) ||
+				has(member, K.AbstractKeyword) || !ts.isIdentifier(member.name)) return;
+			if (member.initializer) {
+				if (!literal(member.initializer) || !add(member.name, member.initializer)) return;
+				continue;
+			}
+			const stmt = body[statement++];
+			if (!stmt || !ts.isExpressionStatement(stmt) || !ts.isBinaryExpression(stmt.expression)) return;
+			const { left, right, operatorToken } = stmt.expression;
+			if (operatorToken.kind !== K.EqualsToken || !ts.isPropertyAccessExpression(left) ||
+				left.expression.kind !== K.ThisKeyword || left.name.text !== member.name.text ||
+				!add(member.name, right)) return;
+		}
+		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
+			fields.length > 31) return;
+		const plan = { fields, params };
+		cache.set(node, plan);
+		return plan;
+	}
+
+	return node => {
+		const args = node.arguments ?? [];
+		if (args.length > 31 || args.some(ts.isSpreadElement)) return;
+		const plan = describe(node.expression);
+		if (!plan?.fields.length || plan.params.length !== args.length) return;
+		const fields = [], inputs = [];
+		for (const { key, kind, arg, initializer } of plan.fields) {
+			const value = initializer ?? args[arg];
+			// Fixed-width assignments convert at their boundary. Never skip
+			// a conversion or its failure on the basis of an annotation.
+			if (kind < 11 && scalar(value) !== kind) return;
+			fields.push([key, kind]);
+			inputs.push(value);
+		}
+		return { fields, inputs };
+	};
+}

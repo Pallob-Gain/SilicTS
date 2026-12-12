@@ -411,7 +411,12 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
             ranges[catch.register] = Range::Unknown;
         }
     }
-    for _ in 0..=function.registers * 2 {
+    // A loop-carried sum can grow long after an independent induction
+    // variable has converged. Widen only still-changing slots and propagate
+    // Unknown through all their users before accepting *any* result. Each
+    // widening pass either stabilizes or permanently retires at least one slot.
+    let widen_after = function.registers * 2 + 1;
+    for pass in 0..=widen_after + function.registers {
         let mut changed = false;
         for block in &function.blocks {
             let Some(register) = destination(block.operation) else {
@@ -434,7 +439,7 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
             };
             let joined = ranges[register].join(value);
             if joined != ranges[register] {
-                ranges[register] = joined;
+                ranges[register] = if pass >= widen_after { Range::Unknown } else { joined };
                 changed = true;
             }
         }
@@ -488,6 +493,7 @@ mod tests {
                 arity: 0,
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
+                releases: Vec::new(),
                 clock_import: None,
                 captures: 0,
                 is_async: false,
@@ -633,11 +639,27 @@ mod tests {
         };
         program.functions[0].blocks[10].operation = Operation::Jump { target: 5 };
         // The unrelated multiplicative cycle exceeds this optional analysis's
-        // iteration allowance. Even fixed loop proofs must fall back to f64;
-        // otherwise an argument could accidentally receive an integer guard.
+        // iteration allowance. Keep parameters unknown even when the loop
+        // itself establishes a fixed range for a later assignment.
         assert_eq!(
             unsigned_registers(&program, &program.functions[0]),
-            vec![false; 6]
+            vec![false, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn widening_a_growing_sum_reaches_consumers_before_the_back_edge() {
+        let mut program = bounded_loop();
+        let f = &mut program.functions[0];
+        // Sum += i. Read the old sum earlier in the block so the unknown
+        // result needs an additional propagation pass to reach its user.
+        f.blocks[6].operation = value(4, 0, 0, 1);
+        f.blocks.insert(6, Block { pc: 6, operation: value(3, 5, 0, 0), catch: None });
+        for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+        f.blocks[5].operation = Operation::Branch { register: 4, when_false: 10 };
+        assert_eq!(
+            unsigned_registers(&program, &program.functions[0]),
+            vec![false, true, true, true, false, false]
         );
     }
 }

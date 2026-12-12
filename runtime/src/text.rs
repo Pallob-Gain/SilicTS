@@ -16,6 +16,10 @@ pub struct FixedString {
     hash: u32,
 }
 impl FixedString {
+    pub(crate) const fn utf8_len(&self) -> usize {
+        self.text.len()
+    }
+
     pub const fn new(text: &'static str) -> Self {
         let (units, hash) = metrics(text, 0, SEED);
         Self { text, units, hash }
@@ -78,13 +82,16 @@ impl FixedString {
 }
 
 const SEED: u32 = 2166136261;
+const fn hash_byte(hash: u32, byte: u8) -> u32 {
+    (hash ^ byte as u32).wrapping_mul(16777619)
+}
 const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
         units += ((byte & 0xc0) != 0x80) as u32 + (byte >= 0xf0) as u32;
-        hash = (hash ^ byte as u32).wrapping_mul(16777619);
+        hash = hash_byte(hash, byte);
         i += 1;
     }
     (units, hash)
@@ -101,7 +108,7 @@ enum Storage {
 #[derive(Clone)]
 pub(crate) struct Str(Storage);
 impl Str {
-    pub(crate) fn fixed(value: &'static FixedString) -> Self {
+    pub(crate) const fn fixed(value: &'static FixedString) -> Self {
         Self(Storage::Fixed(value))
     }
     #[cfg(feature = "threading")]
@@ -141,6 +148,55 @@ impl Str {
         // SAFETY: the loop covers the entire allocation without gaps.
         Self(Storage::Shared(unsafe { data.assume_init() }))
     }
+    // Scan plain JSON string payloads once. Delimiters are ASCII, so the
+    // borrowed span is necessarily on UTF-8 boundaries. Escapes, bad input
+    // and quota errors use the full decoder at the original source offset.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(crate) fn json_string(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
+        if text.as_bytes().get(*pos) != Some(&b'"') { return None; }
+        let start = *pos + 1;
+        let mut hash = SEED;
+        let rest = &text.as_bytes()[start..];
+        let mut bytes = &rest[..rest.len().min(limit.saturating_add(1))];
+        // Most network text is plain ASCII. Check four bytes together and
+        // keep the FNV updates in byte order. No alignment or endian assumptions.
+        // A high bit, byte below space, quote or backslash stops at the start
+        // of its group. The scalar tail handles Unicode and exact offsets.
+        let mut consumed = 0;
+        while let Some(chunk) = bytes.first_chunk::<4>() {
+            let word = u32::from_ne_bytes(*chunk);
+            if (word
+                | word.wrapping_sub(0x2020_2020)
+                | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
+                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101))
+                & 0x8080_8080 != 0
+            {
+                break;
+            }
+            // Explicit pairs avoid a second byte loop on size-optimized Xtensa.
+            hash = hash_byte(hash_byte(hash, chunk[0]), chunk[1]);
+            hash = hash_byte(hash_byte(hash, chunk[2]), chunk[3]);
+            consumed += 4;
+            bytes = &bytes[4..];
+        }
+        let mut units = consumed as u32;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'"' => {
+                    let end = start + consumed + i;
+                    *pos = end + 1;
+                    return Some(Self::build(&text[start..end], "", units, hash));
+                }
+                0..=31 | b'\\' => return None,
+                _ => {
+                    units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
+                    hash = hash_byte(hash, b);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn append(&self, suffix: &str) -> Self {
         let (units, hash) = metrics(suffix, self.utf16_len() as u32, self.fingerprint());
         Self::build(self, suffix, units, hash)
@@ -182,7 +238,7 @@ impl Str {
             Storage::Shared(s) => u32::from_ne_bytes(s[..4].try_into().unwrap()) as usize,
         }
     }
-    fn fingerprint(&self) -> u32 {
+    pub(crate) fn fingerprint(&self) -> u32 {
         match &self.0 {
             Storage::Fixed(s) => s.hash,
             Storage::Shared(s) => u32::from_ne_bytes(s[4..HEADER].try_into().unwrap()),
@@ -265,6 +321,53 @@ text_eq!(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn json_plain_strings_match_unicode_metrics_and_never_consume_on_fallback() {
+        for text in ["", "lamp", "東京", "Straße", "🎵ok", "aé🎵"] {
+            let input = format!("  \"{text}\",");
+            let mut pos = 2;
+            let actual = Str::json_string(&input, &mut pos, text.len()).unwrap();
+            let expected = Str::from(text);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.utf16_len(), expected.utf16_len());
+            assert_eq!(actual.fingerprint(), expected.fingerprint());
+            assert_eq!(pos, text.len() + 4);
+        }
+        for input in [r#""a\n""#, "\"a\n\"", "\"abc", "\"abcd\"", "null"] {
+            let mut pos = 0;
+            assert!(Str::json_string(input, &mut pos, 3).is_none());
+            assert_eq!(pos, 0);
+        }
+    }
+
+    #[test]
+    fn json_ascii_groups_respect_every_delimiter_lane_and_byte_limit() {
+        for offset in 0..8 {
+            let prefix = "b".repeat(offset);
+            for b in 0..=127u8 {
+                let body = format!("{prefix}{}xyz😃", char::from(b));
+                let input = format!(" \"{body}\"");
+                let mut pos = 1;
+                let value = Str::json_string(&input, &mut pos, body.len());
+                if b < 32 || b == b'\\' {
+                    assert!(value.is_none());
+                    assert_eq!(pos, 1);
+                    continue;
+                }
+                let expected = if b == b'"' { &prefix } else { &body };
+                let value = value.unwrap();
+                assert_eq!(value, Str::from(expected));
+                assert_eq!(value.utf16_len(), expected.encode_utf16().count());
+                assert_eq!(pos, expected.len() + 3);
+                if !expected.is_empty() {
+                    pos = 1;
+                    assert!(Str::json_string(&input, &mut pos, expected.len() - 1).is_none());
+                    assert_eq!(pos, 1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn immutable_text_shares_storage_and_metrics() {
         static LINKED: FixedString = FixedString::from_image(b"xxhello", 2, 5);

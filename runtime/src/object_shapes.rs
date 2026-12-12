@@ -1,6 +1,6 @@
 // SilicTS bounded shared layouts for ordinary data records. No license selected.
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-use super::record_layout::{Layout, Packed};
+use super::record_layout::{LayoutRef, Mixed, Packed};
 use super::{values::Property, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -69,6 +69,21 @@ pub(crate) struct Shape {
     // Weak ownership prevents metadata cycles and is bounded to one per shape.
     next: RefCell<Option<Weak<Shape>>>,
 }
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+#[derive(Debug, Default)]
+pub(crate) struct SchemaShape {
+    // Both references are weak. The same schema can cross resets, but a
+    // shape belongs to one registry and its id must never enter another.
+    cached: RefCell<Option<(Weak<Shape>, Weak<Shape>)>>,
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+impl Shape {
+    pub(super) fn keys(&self) -> &[Rc<str>] {
+        &self.keys
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Properties {
     Shaped {
@@ -78,6 +93,8 @@ pub(crate) enum Properties {
     Dictionary(Vec<Property>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     Packed(Packed),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    Mixed(Mixed),
 }
 impl Default for Properties {
     fn default() -> Self {
@@ -177,6 +194,8 @@ impl Properties {
             Self::Dictionary(v) => v.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(v) => v.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(v) => v.layout.len(),
         }
     }
     /// Legacy logical accounting remains representation independent. Packed
@@ -184,6 +203,10 @@ impl Properties {
     pub fn storage_bytes(&self) -> usize {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {
+            return data.storage_bytes();
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Mixed(data) = self {
             return data.storage_bytes();
         }
         self.iter().map(|property| property.bytes()).sum()
@@ -230,6 +253,17 @@ impl Properties {
                     configurable: true,
                 })
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(v) => Some(PropertyRef {
+                key: &v.layout.fields().get(index)?.key,
+                value: v.get(index),
+                getter: &Value::Undefined,
+                setter: &Value::Undefined,
+                accessor: false,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            }),
             Self::Dictionary(v) => v.get(index).map(|p| PropertyRef {
                 key: &p.key,
                 value: PropertyValue::Borrowed(&p.value),
@@ -243,8 +277,17 @@ impl Properties {
         }
     }
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    pub fn packed(layout: Rc<Layout>) -> Self {
+    pub fn packed(layout: LayoutRef) -> Self {
         Self::Packed(Packed::new(layout))
+    }
+    /// A fixed layout has plain data fields. Mixed fields can contain
+    /// references, so only is_packed() establishes a scalar-only GC leaf.
+    pub fn has_fixed_layout(&self) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if matches!(self, Self::Packed(_) | Self::Mixed(_)) {
+            return true;
+        }
+        false
     }
     pub fn is_packed(&self) -> bool {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -269,11 +312,21 @@ impl Properties {
             Self::Dictionary(properties) => properties[index].value = value,
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(_) => unreachable!(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(data) => {
+                if !data.set(index, &value) {
+                    self.dictionary()[index].value = value;
+                }
+            }
         }
     }
     pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {
+            return data.scalar_kind_at(index, kind);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Mixed(data) = self {
             return data.scalar_kind_at(index, kind);
         }
         let _ = (index, kind);
@@ -284,12 +337,20 @@ impl Properties {
         if let Self::Packed(data) = self {
             return data.native_scalar_at(index, kind);
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Mixed(data) = self {
+            return data.native_scalar_at(index, kind);
+        }
         let _ = (index, kind);
         None
     }
     pub fn set_native_scalar_at(&mut self, index: usize, kind: u8, bits: u64) -> bool {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {
+            return data.set_native_scalar_at(index, kind, bits);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Self::Mixed(data) = self {
             return data.set_native_scalar_at(index, kind, bits);
         }
         let _ = (index, kind, bits);
@@ -299,7 +360,9 @@ impl Properties {
         match self {
             Self::Shaped { shape, .. } => Some((shape.id, 0)),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Self::Packed(data) => Some((0, Rc::as_ptr(&data.layout) as usize)),
+            Self::Packed(data) => Some((0, std::ptr::from_ref(&*data.layout) as usize)),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(data) => Some((0, std::ptr::from_ref(&*data.layout) as usize)),
             _ => None,
         }
     }
@@ -308,6 +371,8 @@ impl Properties {
             Self::Shaped { shape, slots } => {
                 slot < slots.len() && shape.keys.get(slot).is_some_and(|name| &**name == key)
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(data) => data.layout.fields().get(slot).is_some_and(|field| &*field.key == key),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(data) => {
                 slot < data.len()
@@ -347,6 +412,10 @@ impl Properties {
                     .iter()
                     .zip(slots)
                     .map(|(key, value)| Property::data(key.to_string(), value))
+                    .collect(),
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                Self::Mixed(data) => data.layout.fields().iter().enumerate()
+                    .map(|(i, field)| Property::data(field.key.to_string(), data.get(i).into_owned()))
                     .collect(),
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 Self::Packed(data) => (0..data.len())
@@ -397,6 +466,8 @@ impl Properties {
     pub fn slot(&self, key: &str) -> Option<usize> {
         match self {
             Self::Shaped { shape, .. } => shape.keys.iter().position(|v| &**v == key),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(data) => data.layout.fields().iter().position(|field| &*field.key == key),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(data) => data.layout.fields()[..data.len()]
                 .iter()
@@ -507,6 +578,55 @@ impl Shapes {
             slots: Vec::new(),
         }
     }
+    // Resolve a verified schema's complete key order once. Subsequent
+    // parses install slots directly, without replaying every append.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(super) fn schema_shape<'a>(
+        &mut self,
+        plan: &SchemaShape,
+        keys: impl ExactSizeIterator<Item = &'a str> + Clone,
+    ) -> Option<Rc<Shape>> {
+        if self.empty.is_none() {
+            self.empty();
+        }
+        let root = self.empty.as_ref()?;
+        if let Some((owner, shape)) = &*plan.cached.borrow() {
+            if owner.as_ptr() == Rc::as_ptr(root) {
+                if let Some(shape) = shape.upgrade() {
+                    return Some(shape);
+                }
+            }
+        }
+        let owner = Rc::downgrade(root);
+        // The schema already proves uniqueness. Intern just the final
+        // shape, even on the first decode of a wide object. Building the
+        // entire prefix chain would copy O(n²) references and key bytes.
+        if keys.len() == 0 || keys.len() > MAX_FIELDS {
+            return None;
+        }
+        let mut hash = EMPTY_HASH;
+        let mut bytes = std::mem::size_of::<Shape>() + keys.len() * std::mem::size_of::<Rc<str>>();
+        for key in keys.clone() {
+            hash = Self::hash_key(hash, key);
+            bytes += key.len();
+        }
+        let existing = self.entries.get(&hash).and_then(|bucket| {
+            bucket.iter().filter_map(Weak::upgrade).find(|shape| {
+                shape.keys.len() == keys.len()
+                    && shape.keys.iter().map(Rc::as_ref).eq(keys.clone())
+            })
+        });
+        let shape = if let Some(shape) = existing {
+            self.remember(shape)
+        } else {
+            let id = self.reserve_shape(bytes)?;
+            let keys = keys.map(Rc::from).collect();
+            self.insert_shape(id, hash, keys, bytes)
+        };
+        *plan.cached.borrow_mut() = Some((owner, Rc::downgrade(&shape)));
+        Some(shape)
+    }
+
     fn remember(&mut self, shape: Rc<Shape>) -> Rc<Shape> {
         if self.recent.len() == 64 {
             self.recent.pop_front();
@@ -552,6 +672,12 @@ impl Shapes {
                 .filter(matches)
         }
     }
+    fn hash_key(mut hash: u64, key: &str) -> u64 {
+        for byte in (key.len() as u64).to_le_bytes().into_iter().chain(key.bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
     fn append(&mut self, previous: &Shape, key: &str) -> Option<Rc<Shape>> {
         if previous.keys.len() >= MAX_FIELDS {
             return None;
@@ -559,14 +685,7 @@ impl Shapes {
         if let Some(shape) = self.cached_successor(previous, key) {
             return Some(self.remember(shape));
         }
-        let mut hash = previous.hash;
-        for byte in (key.len() as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain(key.bytes())
-        {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
+        let hash = Self::hash_key(previous.hash, key);
         let existing = self.entries.get(&hash).and_then(|bucket| {
             bucket.iter().filter_map(Weak::upgrade).find(|shape| {
                 shape.keys.len() == previous.keys.len() + 1
@@ -582,6 +701,15 @@ impl Shapes {
             + (previous.keys.len() + 1) * std::mem::size_of::<Rc<str>>()
             + previous.keys.iter().map(|key| key.len()).sum::<usize>()
             + key.len();
+        let id = self.reserve_shape(bytes)?;
+        let mut keys = previous.keys.to_vec();
+        keys.push(Rc::from(key));
+        let shape = self.insert_shape(id, hash, keys.into_boxed_slice(), bytes);
+        self.link(previous, &shape);
+        Some(shape)
+    }
+
+    fn reserve_shape(&mut self, bytes: usize) -> Option<u32> {
         let full = |shapes: &Self| {
             shapes.count >= MAX_SHAPES || shapes.bytes.saturating_add(bytes) > MAX_SHAPE_BYTES
         };
@@ -602,13 +730,14 @@ impl Shapes {
             }
             self.prune_backoff = 0;
         }
-        let id = self.fresh_id()?;
-        let mut keys = previous.keys.to_vec();
-        keys.push(Rc::from(key));
+        self.fresh_id()
+    }
+
+    fn insert_shape(&mut self, id: u32, hash: u64, keys: Box<[Rc<str>]>, bytes: usize) -> Rc<Shape> {
         let shape = Rc::new(Shape {
             id,
             hash,
-            keys: keys.into_boxed_slice(),
+            keys,
             bytes,
             next: RefCell::new(None),
         });
@@ -618,8 +747,7 @@ impl Shapes {
             .push(Rc::downgrade(&shape));
         self.count += 1;
         self.bytes += bytes;
-        self.link(previous, &shape);
-        Some(self.remember(shape))
+        self.remember(shape)
     }
     pub fn push(&mut self, properties: &mut Properties, property: Property) {
         if plain(&property) {
@@ -711,8 +839,30 @@ mod tests {
         result
     }
     #[test]
+    fn wide_json_layout_creates_one_shape_and_shares_ids_with_incremental_builders() {
+        let mut shapes = Shapes::default();
+        let keys: Vec<_> = (0..MAX_FIELDS).map(|i| format!("field{i:02}")).collect();
+        let plan = SchemaShape::default();
+        let shape = shapes.schema_shape(&plan, keys.iter().map(String::as_str)).unwrap();
+        assert_eq!(shapes.count, 1);
+        assert_eq!(shapes.bytes, std::mem::size_of::<Shape>()
+            + MAX_FIELDS * (std::mem::size_of::<Rc<str>>() + 7));
+        assert!(Rc::ptr_eq(&shape, &shapes.schema_shape(&plan, keys.iter().map(String::as_str)).unwrap()));
+        let mut incremental = shapes.empty();
+        for key in &keys {
+            shapes.push_data(&mut incremental, key, Value::Null);
+        }
+        let Properties::Shaped { shape: also, .. } = incremental else { panic!() };
+        assert!(Rc::ptr_eq(&shape, &also));
+        shapes.clear();
+        let reset = shapes.schema_shape(&plan, keys.iter().map(String::as_str)).unwrap();
+        assert!(!Rc::ptr_eq(&shape, &reset));
+        assert_eq!(shapes.count, 1);
+    }
+
+    #[test]
     fn packed_fields_deopt_only_when_the_actual_operation_requires_it() {
-        let layout = Rc::new(Layout::new(vec![("a".into(), 7), ("b".into(), 11)]).unwrap());
+        let layout = LayoutRef::new(crate::record_layout::Layout::new(vec![("a".into(), 7), ("b".into(), 11)]).unwrap());
         let mut fields = Properties::packed(layout.clone());
         let mut shapes = Shapes::default();
         shapes.push(

@@ -134,7 +134,7 @@ export function validateFirmwareExecutionValidatorSymbols(symbols, plan) {
 		if (match && (/^<?uvm_runtime::(?:prepare_handlers|verify_function(?:_full|_with_hardware)?|verify_binding(?:_calls|_for)?|aot::fingerprint|package_version)(?:$|::|\.)/.test(match[1]) ||
 			/^<?uvm_runtime::typed::(?:read|verify|(?:reps::)?Rep>?::decode)(?:$|::|\.)/.test(match[1]) ||
 			/^<?uvm_runtime::Function>?::check_register(?:$|::|\.)/.test(match[1]) ||
-			/^<uvm_runtime::Package>::from_execution_source::<(?:true|false), true>$/.test(match[1]) ||
+			/^<uvm_runtime::Package>::from_execution_source::<(?:true|false), true(?:, (?:true|false))?>(?:$|::|\.)/.test(match[1]) ||
 			(plan.imageIntegrity === 'bootloader-sha256' && /^<?uvm_runtime::Reader>?::pixel_checksum(?:$|::)/.test(match[1]))))
 			validators.push(match[1]);
 	}
@@ -194,7 +194,18 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 			throw new Error('Inconsistent firmware AOT lowering metadata');
 	}
 	const typed = aotAbiVersion === 9;
-	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_kernels\([^\n()]*\) \}(\.with_typed_features\(([13])\)\?)?\.fast_only\(\);$/m.exec(registration);
+	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_(?:fixed_)?kernels\([^\n()]*\) \}(\.with_typed_features\(([13])\)\?)?\.fast_only\(\);$/m.exec(registration);
+	if (registration.includes('CompiledProgram::new_with_fixed_kernels(') &&
+		(!/^ {4}let functions: &'static \[NativeFunction\] = &\[$/m.test(registration) ||
+		 !/^ {4}let scalar_kernels: &'static \[Option<&'static ScalarKernel>\] = &\[$/m.test(registration)))
+		throw new Error('Fixed AOT registration must borrow both immutable native call tables');
+	if (typed) {
+		for (const name of ['uvm_aot_try_property_call', 'uvm_aot_try_property_scalar']) {
+			if (new RegExp('^\\s*[0-9a-fA-F]+\\s+[TtWw]\\s+' + name + '\\s*$', 'm').test(symbols) &&
+				!llvm.includes('call i32 @' + name + '('))
+				throw new Error('Fixed AOT retained an unused property kernel ' + name);
+		}
+	}
 	const heap = /^; AOT feature HEAP$/m.test(llvm);
 	if (typed && heap !== /@uvm_aot_(?:struct_new|field_get|field_set)\b/.test(llvm))
 		throw new Error('Typed heap operations disagree with AOT feature metadata');

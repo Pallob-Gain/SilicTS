@@ -1,9 +1,9 @@
 // SilicTS packed record layout hints. Project license not selected.
 import ts from 'typescript';
-export function recordLayout(compiler, node) {
+export function recordLayout(compiler, node, allowMixed = false) {
 	if (!node.properties.length || node.properties.length > 64) return;
 	const fields = [], keys = new Set();
-	let bytes = 0;
+	let bytes = 0, numeric = 0, roots = 0;
 	for (const field of node.properties) {
 		if (!ts.isPropertyAssignment(field) && !ts.isShorthandPropertyAssignment(field)) return;
 		if (!ts.isIdentifier(field.name) && !ts.isStringLiteral(field.name) && !ts.isNumericLiteral(field.name)) return;
@@ -15,9 +15,20 @@ export function recordLayout(compiler, node) {
 		const type = compiler.checker.getTypeAtLocation(expression);
 		const native = compiler.primitiveLanguage.kind(expression) || compiler.primitiveLanguage.context(expression);
 		const kind = native || ((type.flags & ts.TypeFlags.NumberLike) ? 11 : (type.flags & ts.TypeFlags.BooleanLike) ? 12 : 0);
-		if (!kind) return;
-		fields.push([key, kind]);
+		if (!kind) {
+			// Escaping records keep non-numeric payloads in separately
+			// traced Value slots. Never infer a scalar from an assertion.
+			if (!allowMixed || ++roots > 2 || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
+			fields.push([key, 13]);
+		} else {
+			const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
+			numeric = ((numeric + width - 1) & -width) + width;
+			fields.push([key, kind]);
+		}
 	}
+	// Keep small mixed payloads in a single allocation. Other objects
+	// retain ordinary shapes and the existing checked field paths.
+	if (roots && (fields.length - roots < 2 || numeric > 32)) return;
 	return reserveLayout(compiler, fields, bytes);
 }
 

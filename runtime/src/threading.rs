@@ -353,7 +353,7 @@ impl Data {
                     .expect("validated immutable thread RegExp program"),
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Self::RecordLayout(fields) => Value::RecordLayout(Rc::new(
+            Self::RecordLayout(fields) => Value::RecordLayout(super::record_layout::LayoutRef::new(
                 super::record_layout::Layout::new(fields.clone())
                     .expect("validated immutable thread record layout"),
             )),
@@ -1370,7 +1370,7 @@ impl Runtime {
         }
         let constants = self
             .package
-            .constants
+            .constants()
             .iter()
             .map(Data::from_constant)
             .collect::<Result<_>>()?;
@@ -1604,6 +1604,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
             constants: program.constants.iter().map(Data::value).collect(),
+            fixed_constants: None,
             functions: program.functions.clone(),
             states: Vec::new(),
             widgets: Vec::new(),
@@ -2791,15 +2792,15 @@ mod record_layout_transfer_tests {
             ("wide".to_string(), 7),
             ("gain".to_string(), 9),
         ];
-        let original = Rc::new(crate::record_layout::Layout::new(fields.clone()).unwrap());
-        let original_ptr = Rc::as_ptr(&original) as usize;
+        let original = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(fields.clone()).unwrap());
+        let original_ptr = std::ptr::from_ref(&*original) as usize;
         let data = Data::RecordLayout(fields);
         assert_eq!(data.bytes(), 5 + 4 + 4 + 9);
         let copied = std::thread::spawn(move || {
             let Value::RecordLayout(layout) = data.value() else {
                 panic!("layout expected")
             };
-            assert_ne!(Rc::as_ptr(&layout) as usize, original_ptr);
+            assert_ne!(std::ptr::from_ref(&*layout) as usize, original_ptr);
             assert_eq!(layout.byte_len(), 24);
             layout
                 .fields()

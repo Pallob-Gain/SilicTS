@@ -66,6 +66,22 @@ the package. Firmware `--mode vm` rejects the switch. Rebuild old packages from 
 ## Fixed firmware and desktop execution
 
 Fixed firmware uses `.fast_only()` and rejects nonzero instruction budgets.
+The registration uses `CompiledProgram::new_with_fixed_kernels`. The native
+function table and the nullable scalar adapter pointers are static. An
+omitted suffix of the adapter table represents functions without adapters.
+The immutable tables stay shared when the runtime creates worker threads.
+
+For a verified UVM38 pool of tags 0 through 5, 8 and 9 only, the emitter links a
+`FixedConstants<N>` table. Rust evaluates the image prefix at compile time,
+including numeric bits, linked UTF-8 strings and the reference to each
+checked record layout. A tag 8 in the stripped prefix consumes one layout
+from the registration in order. The descriptor and keys live in flash.
+The host decoder still validates the original bytes and field offsets. The fixed loader skips
+the exact prefix length and applies the same logical string charge as the
+ordinary reader. No mutable or reference-counted payload enters this
+shared table. An image with any other tag keeps the bounded owner-local
+constant decoder. The image format and fixed execution version stay the
+same.
 The [firmware verifier](../../tools/firmware-package-policy.mjs) checks
 `aotAbiVersion`, `legacyLowering`, the LLVM header, registration and native
 dispatch. Fixed v9 requires one exported `uvm_aot_fn_N` for each function ID.
@@ -104,10 +120,60 @@ operand of `uvm_aot_move(ctx, destination, source, mode)` when lowering a
 | 0 | Ordinary copy. Raw package and inspection MOVEs require this value. |
 | 1 | Transfer an exact string to a string or opaque destination. |
 | 2 | Between opaque slots, transfer eligible leaf storage into a single-writer destination. Other values retain copy behavior. |
+| 3 | Move a proven dead allocation owner to its destination and remove its source byte charge. |
 
-The source becomes empty after a successful transfer. Its byte charge remains
-in the frame until exit. Any reachable suspension after the move prevents
-the transfer. If the ordinary assignment checks fail, both slots retain their old values.
+All transfers leave the source empty and preserve both slots on failed assignment.
+Modes 1 and 2 keep the old byte charge until exit and require a suspension-free tail.
+Mode 3 uses the verifier's actual successor liveness. At a join, each incoming
+edge can still need a different cleanup. The compiler removes a redundant release
+after a mode 3 transfer only when no edge can bypass it. `uvm_aot_release`
+takes the first register and a constant 32-bit mask, with no firmware liveness table.
+
+## Borrowing a synchronous argument window
+
+The host can set bit 31 of the `uvm_aot_prepare_call` window when the
+arguments occupy the caller's last slots. This bit exists only in generated
+ABI 9 calls. The package retains the original argument count. Both functions
+need verified register facts. Every callee path must leave the parameter
+slots intact. Returns that take a parameter, moves that transfer ownership,
+catch destinations, early releases, parameter assignments and suspending
+callees exclude borrowing.
+
+The callee overlays its argument prefix on the caller's suffix. Two 16-bit
+indices preserve the caller's original base and end across arena growth.
+The depth and register limits bound the arena to 8,192 slots. The arena
+reserves space for new locals, keeps the original arguments rooted once and
+still charges both logical string windows. A return or unwind truncates only
+the new slots before restoring the caller. The returned value can then
+replace a caller argument. Other calls keep the copying convention.
+
+## Direct control flow and initialization
+
+Pure scalar functions with forward branches can call other proven scalar
+functions. Every predecessor must define each input, all returns must agree
+and every operation must be nontrapping. The compiler rejects recursion and
+bounds the expanded call graph at 8 levels and 128 instructions. Each
+executed block contributes its actual cost, including the path taken inside a
+nested call. Checkpoint placement reserves the conservative upper bound.
+Variable-cost functions stay out of the fixed-cost callback table.
+
+An eligible, private local arrow can take immutable captures as leading
+scalar arguments. Repeated sites can call the same native body. The call
+graph proof does not force inlining.
+
+For integer range inference a growing recurrence widens to unknown when
+the normal iteration bound expires. The compiler propagates this loss of
+precision to all dependent slots and requires convergence before narrowing
+any independent slot. Parameters and exceptional bindings keep their
+conservative entry types.
+
+For a sealed `STRUCT_NEW`, an exact input and layout proof lets LLVM store fields
+at verified byte offsets. `uvm_aot_alloc_scalar` reserves storage and enforces
+quota before the first store. No callback or scheduler step can observe a
+partially initialized body. References, class prototypes and ambiguous field
+definitions use the checked constructor. Field operations alone still
+select the HEAP feature. The registration references the packed allocator
+only when the program can construct a record with opcode 72.
 
 ## Scalar transfers
 
@@ -174,6 +240,38 @@ exception edges. A later managed read, dirty successor or resumable frame
 can still force a writeback. A compiler proof never licenses replaying
 an earlier side effect.
 
+## Compiled JSON calls
+
+When selector 129, 209 or 210 is reachable, verified UVM38 LLVM binds
+`uvm_aot_json_parse`, `uvm_aot_json_parse_typed` or `uvm_aot_json_decode`
+respectively. Their four parameters are the execution context and three
+`u32` register numbers for destination, input and schema. The raw parser
+ignores the schema operand, which is zero. Both budgeted and fixed paths
+select these entries at compile time. The typed parser keeps its exception
+edge, while the recoverable decoder produces a result value. See the
+[compiled field plans](package-v38.md#compiled-field-plans).
+
+## Compiled collection reads
+
+Verified UVM38 selects `uvm_aot_map_get`, `uvm_aot_map_has`,
+`uvm_aot_set_has`, `uvm_aot_cursor_next`, `uvm_aot_cursor_done`,
+`uvm_aot_cursor_key` and `uvm_aot_cursor_value` for selectors
+161, 163, 169 and [214 through 217](package-v38.md#private-built-in-collection-cursors).
+Each has the signature
+`int32_t(Context *ctx, uint32_t dst, uint32_t source, uint32_t key)`.
+Operands name registers. Unary cursor calls pass zero in the unused key
+slot. Calls preserve collection points, destination quotas and the usual
+status convention. Only selected symbols enter the module's declarations
+and signature checks. Public iterator results keep their existing ABI.
+
+Checked scalar consumers may instead use `uvm_aot_value_scalar` with the
+original two-argument window and selectors 161, 163 or 169. The producer
+publishes the managed result once. Optional `Map.get` reads distinguish
+a missing or nullish value from a present scalar and a type mismatch.
+A mismatch resumes at the original check with the delivered value.
+The compiler must preserve the branch targets, source liveness and
+exception boundaries required by the other scalar producers.
+
 ## Native clock reads
 
 For the verified zero-argument `uvm.clock.microseconds` binding, the
@@ -234,6 +332,7 @@ const uint8_t *uvm_aot_byte_window(Context *ctx, uint32_t receiver, uint32_t *le
 uint8_t *uvm_aot_byte_store_window(Context *ctx, uint32_t receiver, uint32_t *length);
 const uint8_t *uvm_aot_packed_window(Context *ctx, uint32_t receiver,
     uint32_t kind, uint32_t *length);
+uint8_t *uvm_aot_numeric_window(Context *ctx, uint32_t receiver, uint32_t kind, uint32_t *length);
 double *uvm_aot_number_window(Context *ctx, uint32_t receiver, uint32_t *length);
 ```
 
@@ -312,6 +411,22 @@ applies Buffer range errors or DataView wrapping. Float32 NaN conversion
 also uses the original implementation. Observable return values such as the
 next Buffer offset keep their checked operation.
 
+## Scalar closure entry
+
+An eligible scalar adapter receives verified immutable captures before the
+ordinary invocation arguments. The compiler requires a native scalar tag
+for every captured slot and the same bounded, nontrapping body proof used
+for scalar calls. The caller keeps the closure rooted and copies exact bits
+to the generated adapter. A tag mismatch or explicit instruction budget
+takes the ordinary callable path before executing any part of the adapter.
+
+The ordinary path reads fixed arguments from the caller's register window
+or a stack slice for owner-delivered events. Captures, an optional receiver
+and user arguments populate the child frame in order. Timer, animation
+and Promise delivery preserve the logical parent depth without allocating
+startup registers. Spread arguments and rest arrays retain their separate
+materialization and quota checks.
+
 ## Xtensa arithmetic and retained frames
 
 In numeric loops on Xtensa, a binary64 multiply or divide by an adjacent
@@ -338,6 +453,22 @@ storage. Only the root of that machine can suspend.
 
 ## Suspended frame storage
 
+The first await returns to the caller. During an owner turn the current
+frame may continue across an immediately ready scalar or a fulfilled
+zero-charge value if no earlier Promise job is ready. Every continuation
+consumes a job from the same turn limit, cooperates with the host and
+checks cancellation and retained storage. It cannot poll external I/O
+or run a timer ahead of the Promise queue.
+
+For verified scalar awaits in loops outside a handler, fixed code may
+publish the operand and call `uvm_aot_await` with the private operand
+`c = AWAIT_READY_ONLY`. Success keeps live native locals and their dirty
+flags. Only `SCALAR_DECLINED` may retry. This status precedes any enqueue,
+settlement or job count change. The slow edge spills the other live locals
+before calling the ordinary await. The instruction is charged once and a
+trap is terminal. The package still requires `c = 0`. The operand is always
+available even if it dies on both continuation edges.
+
 The executor applies the [release masks](package-v38.md#releases-at-suspension)
 after securing the awaited promise or yielded value. The remaining frame
 owns all references needed by any continuation. This applies to dense and
@@ -353,10 +484,11 @@ register vector is a runtime trap.
 Sparse storage omits uninitialized slots, records runs of explicit
 `undefined` and groups adjacent canonical scalars of one tag into 8-, 16-,
 32- or 64-bit lanes. The tag preserves distinctions such as Number, `f64`
-and `u64`. Singletons, noncanonical values and managed roots keep their
-ordinary representation. Packing preserves exact bits, object identity and
-the logical charge of the surviving frame. Quota and collection scans visit
-retained roots directly. The native restore masks described under
+and `u64`. Adjacent references of the same kind use pointer lanes for cells,
+objects, arrays, closures and promises. Each alias retains its own strong
+reference. Singletons, noncanonical values and other roots keep their
+ordinary representation. Quota accounting still charges the original
+payload and cycle collection visits every retained edge. The native restore masks described under
 [scalar transfers](#scalar-transfers) separately select which inputs to
 copy into native locals.
 
@@ -364,6 +496,13 @@ The [plain generator cursor](package-v38.md#plain-generator-cursors) uses
 the same frame and cleanup paths. The optimization removes the transient
 iterator result and method dispatch inside the loop. It preserves explicit
 protocol calls and distinguishes a yielded `undefined` from exhaustion.
+
+Fulfilled promises store numbers, booleans, fixed primitives, null,
+undefined, strings, immutable buffers, objects and arrays directly in the
+settlement state. The common cases share the same allocation and footprint
+as the generic payload. Object and array results preserve identity through
+adoption and remain visible to the cycle collector. Rejections retain the
+full thrown value. Reset severs pending clocks and drops suspended roots.
 
 ## Timing and diagnostics
 

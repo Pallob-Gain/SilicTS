@@ -1,5 +1,6 @@
 // SilicTS switch and built-in enumeration lowering. Project license not selected.
 import ts from 'typescript';
+import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -140,7 +141,7 @@ export class ControlFlowLanguage {
 	}
 	// Follow only immutable lexical aliases. The expression itself still runs,
 	// so TDZ failures, argument evaluation and generator identity are unchanged.
-	generatorOrigin(node) {
+	immutableOrigin(node) {
 		const seen = new Set();
 		for (;;) {
 			while (ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
@@ -174,10 +175,10 @@ export class ControlFlowLanguage {
 		if (this.compiler.packageVersion !== 38) return false;
 		const last = fn.instructions.at(-1);
 		if (last?.[1] !== source) return false;
-		const call = this.generatorOrigin(node.expression);
+		const call = this.immutableOrigin(node.expression);
 		if (!call || !ts.isCallExpression(call) || ts.isOptionalChain(call)) return false;
 		if (![OP.GENERATOR_CALL, OP.INVOKE, OP.INVOKE_ARRAY, OP.MOVE, OP.CELL_GET].includes(last[0])) return false;
-		const target = this.generatorOrigin(call.expression);
+		const target = this.immutableOrigin(call.expression);
 		if (!target || (!ts.isIdentifier(target) && !ts.isFunctionExpression(target) &&
 			last[0] !== OP.GENERATOR_CALL)) return false;
 		const declaration = ts.isFunctionExpression(target) ? target : this.compiler.graph.functionDeclaration(target);
@@ -197,6 +198,58 @@ export class ControlFlowLanguage {
 		}
 		return cache.get(declaration);
 	}
+	// A single-use call to a pure count-up/count-down generator has no
+	// observable iterator identity, sent values, return values or cleanup.
+	// Match its syntax and bindings, never a Generator type annotation alone.
+	// The emitted call has already checked the arguments and evaluated them
+	// once. Its one-word window is the original limit, even if the body later
+	// assigns to the binding that supplied it.
+	rangeGenerator(fn, node, source) {
+		if (this.compiler.packageVersion !== 38 || fn.fixedRegisters) return;
+		const op = fn.instructions.at(-1), call = node.expression;
+		if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source || (op[3] >>> 16) !== 1 ||
+			!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
+			call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0])) return;
+		const decl = this.compiler.graph.functionDeclaration(call.expression);
+		if (!decl?.asteriskToken || !ts.isFunctionDeclaration(decl) || !ts.isSourceFile(decl.parent) ||
+			decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+			decl.parameters.length !== 1 || decl.body?.statements.length !== 1) return;
+		const param = decl.parameters[0], loop = decl.body.statements[0];
+		if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken ||
+			param.type?.kind !== ts.SyntaxKind.NumberKeyword || !ts.isForStatement(loop)) return;
+		const { initializer, condition, incrementor } = loop;
+		if (!initializer || !ts.isVariableDeclarationList(initializer) || !(initializer.flags & ts.NodeFlags.Let) ||
+			initializer.declarations.length !== 1 || !condition || !ts.isBinaryExpression(condition) || !incrementor ||
+			(!ts.isPostfixUnaryExpression(incrementor) && !ts.isPrefixUnaryExpression(incrementor))) return;
+		const variable = initializer.declarations[0];
+		if (!ts.isIdentifier(variable.name) || (variable.type && variable.type.kind !== ts.SyntaxKind.NumberKeyword) ||
+			!variable.initializer || !ts.isNumericLiteral(variable.initializer)) return;
+		const initial = Number(variable.initializer.text);
+		if (!Number.isSafeInteger(initial)) return;
+		const statement = ts.isBlock(loop.statement) ?
+			(loop.statement.statements.length === 1 ? loop.statement.statements[0] : undefined) : loop.statement;
+		if (!statement || !ts.isExpressionStatement(statement) || !ts.isYieldExpression(statement.expression) ||
+			statement.expression.asteriskToken || !statement.expression.expression) return;
+		const same = (reference, name) => ts.isIdentifier(reference) && this.compiler.resolveSymbol(name) &&
+			this.compiler.resolveSymbol(reference) === this.compiler.resolveSymbol(name);
+		if (!same(condition.left, variable.name) || !same(condition.right, param.name) ||
+			!same(incrementor.operand, variable.name) || !same(statement.expression.expression, variable.name)) return;
+		const k = ts.SyntaxKind, comparison = condition.operatorToken.kind;
+		const up = incrementor.operator === k.PlusPlusToken && [k.LessThanToken, k.LessThanEqualsToken].includes(comparison);
+		const down = incrementor.operator === k.MinusMinusToken && [k.GreaterThanToken, k.GreaterThanEqualsToken].includes(comparison);
+		if (!up && !down) return;
+		// Preserve the source PC and a private copy of the limit. The loop's
+		// backward edge receives a normal compiler poll like any other loop.
+		fn.instructions[fn.instructions.length - 1] = [OP.MOVE, source, op[3] & 0xffff, 0];
+		const index = fn.loadConstant(initial, node), one = fn.loadConstant(1, node);
+		const more = fn.register(node), value = fn.register(node), start = fn.instructions.length;
+		const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
+		fn.emit(inclusive ? OP.LE : OP.LT, more, up ? index : source, up ? source : index, condition);
+		const exits = [fn.emit(OP.JUMP_FALSE, more)];
+		fn.emit(OP.MOVE, value, index);
+		fn.emit(up ? OP.ADD : OP.SUB, index, index, one, incrementor);
+		return { record: { builtin: true }, start, value, exits };
+	}
 	enumerate(fn,node){
 		const awaiting=ts.isForOfStatement(node)&&!!node.awaitModifier,collection=this.compiler.collectionLanguage;
 		if(awaiting){
@@ -209,8 +262,14 @@ export class ControlFlowLanguage {
 		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
 		fn.scopes.push(new Map());
 		const source=fn.expression(node.expression);
-		let record,start,value,exits,tail,indexing;
-		if (indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+		let record,start,value,exits,tail,indexing,pair;
+		const range = !isIn && !awaiting && this.rangeGenerator(fn, node, source);
+		const privateAsync = awaiting && protocol.privateAsyncIterator(node);
+		if (range) {
+			({ record, start, value, exits } = range);
+		} else if (privateAsync) {
+			({ record, start, value, exits } = protocol.privateAsyncLoop(fn, node, source, privateAsync));
+		} else if (indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
@@ -238,10 +297,18 @@ export class ControlFlowLanguage {
 			fn.patch(enter);
 		} else if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
 		else{
-			record=isIn?{iterator:collection.iterator(fn,source,4,node),builtin:true,awaiting:false}:protocol.prepare(fn,source,node,awaiting,type);
-			start=fn.instructions.length;const step=isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
+			const synchronous=this.compiler.packageVersion===38&&!isIn&&!awaiting;
+			const table=synchronous&&collection.tableLoop(node,target=>this.immutableOrigin(target));
+			record=isIn||table?{iterator:collection.iterator(fn,source,isIn?4:0,node),builtin:true,awaiting:false}:
+				protocol.prepare(fn,source,node,awaiting,type);
+			const cursor=synchronous&&record.builtin;
+			const pattern=table?.entries&&collection.entryPattern(node);
+			start=fn.instructions.length;
+			const step=cursor?collection.cursor(fn,record.iterator,node,!!pattern):
+				isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
 			const enter=fn.emit(OP.JUMP_FALSE,step.done);exits=[fn.emit(OP.JUMP)];fn.patch(enter);
 			value=isIn?collection.value(fn,step.result,node):protocol.value(fn,step,node);
+			if(pattern)pair=[value,collection.op(fn,COLLECTION.CURSOR_VALUE,[record.iterator],node)];
 		}
 		const loop=this.loopScope(fn,node);fn.loops.push(loop);
 		const body=()=>{
@@ -252,12 +319,17 @@ export class ControlFlowLanguage {
 				if(declaration.initializer)fn.fail(declaration,'Iteration declarations cannot have an initializer');
 				// CELL is emitted inside the loop, creating a new lexical environment
 				// on each iteration; earlier callbacks keep their previous cell.
-				this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,!!(initializer.flags&ts.NodeFlags.Const),declaration);
+				const constant=!!(initializer.flags&ts.NodeFlags.Const);
+				if(pair){
+					declaration.name.elements.forEach((item,index)=>{
+						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
+					});
+				}else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
 			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
 			else fn.writeTarget(initializer,value);
 			fn.statement(node.statement);
 		};
-		if(awaiting||!record.builtin){
+		if(!record.noClose && (awaiting||!record.builtin)){
 			this.compiler.requireExceptions(node);loop.continueFinalizerDepth=fn.finalizers.length+1;
 			fn.finallyRegion(node,body,frame=>{
 				// An indexed array has no iterator to close.

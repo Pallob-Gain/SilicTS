@@ -5,6 +5,19 @@ import { compareTyped } from './typed-executors.mjs';
 
 const fixture = String.raw`import { decode, tryParse, type Base64 } from '@silicts/json';
 interface Device { id: u64; enabled: boolean; readings: u8[]; label?: string | null }
+interface Lamp { id: number; name: string; on: boolean; word: u64 }
+function lamp(text: string) { return JSON.parse<Lamp>(text); }
+const row = '{"id":7,"name":"lamp","on":true,"word":9007199254740993}';
+const one = lamp(row), two = lamp(row);
+one.id = 9;
+console.log('slots', one !== two, two.id, two.on, two.name, two.word);
+const alt = lamp('{"word":0,"name":"other","on":false,"id":12,"ignored":true}');
+console.log('reordered', alt.id, alt.name, alt.on, 'ignored' in alt);
+type Frame = { y?: number; b: boolean; '𐀀': number; a: number; '': number; c: number; z: boolean; f: number };
+const frame = JSON.parse<Frame>('{"b":true,"f":2,"z":false,"a":1,"":4,"c":3,"𐀀":5,"unknown":[] }');
+console.log('sorted', frame.b, frame.f, frame[''], frame['𐀀'], 'y' in frame);
+const duplicate = decode<Frame>('{"b":true,"z":false,"b":false}');
+if (!duplicate.ok) console.log('indexed', duplicate.code, duplicate.path);
 const decoded = JSON.parse<Device>('{"id":9007199254740993,"readings":[0,255],"enabled":true,"other":{"foo":[null,"x"]}}');
 console.log('device', decoded.id, decoded.readings[1], decoded.enabled, 'other' in decoded, 'label' in decoded);
 const empty = JSON.parse<Device>('{"id":0,"enabled":false,"readings":[],"label":null}');
@@ -58,6 +71,10 @@ if (scalar.ok) console.log('bytes', scalar.value);
 console.log('dynamic', tryParse('{"ok":1}').ok, tryParse('{').ok, JSON.parse('null'));
 `;
 const expected = [
+	'slots true 7 true lamp 9007199254740993',
+	'reordered 12 other false false',
+	'sorted true 2 4 5 false',
+	'indexed duplicate $.b',
 	'device 9007199254740993 255 true false false',
 	'nullable true null',
 	'missing $.enabled true',
@@ -83,6 +100,8 @@ const expected = [
 
 test('typed JSON keeps exact words, reports paths, and unwinds catch/finally in all execution modes', {timeout: 300000}, async t => {
 	await compareTyped(t, fixture, expected, ir => {
-		for (const op of [209, 210]) assert.ok(ir.includes('i32 ' + op + ', i32 '), 'missing schema operation ' + op);
+		for (const name of ['json_parse', 'json_parse_typed', 'json_decode'])
+			assert.ok(ir.includes('call i32 @uvm_aot_' + name + '('), 'missing direct ' + name);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:129|209|210),/);
 	});
 });
