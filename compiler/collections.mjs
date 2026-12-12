@@ -269,7 +269,48 @@ export class CollectionLanguage {
 		fn.calls.add(helper.id);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);this.lib.use(fn,node);
 		return fn.callValues(OP.CALL,helper.id,[input],node);
 	}
+	// A block-local result is a pair of registers if every use is an
+	// ordinary field read. Scan by spelling as well as symbol to reject
+	// shorthand escapes, shadowing and capture across a function boundary.
+	privateStep(fn,node,iterator){
+		if(this.compiler.packageVersion!==38||!fn.loops.length||fn.fixedRegisters||fn.async||
+			fn.generator||fn.expressionValues||node.questionDotToken)return;
+		const declaration=node.parent;
+		if(!ts.isVariableDeclaration(declaration)||declaration.initializer!==node||
+			!ts.isIdentifier(declaration.name)||declaration.type)return;
+		const list=declaration.parent;
+		if(!ts.isVariableDeclarationList(list)||!(list.flags&ts.NodeFlags.Const)||
+			!ts.isVariableStatement(list.parent)||!ts.isBlock(list.parent.parent))return;
+		const symbol=this.compiler.resolveSymbol(declaration.name),uses=[];
+		if(!symbol||this.compiler.asyncLanguage?.captured.has(symbol))return;
+		const unsafe=(n,nested=false)=>{
+			if(ts.isIdentifier(n)&&n!==declaration.name&&n.text===declaration.name.text){
+				const access=n.parent;
+				if(nested||n.pos<declaration.end||this.compiler.resolveSymbol(n)!==symbol||
+					!ts.isPropertyAccessExpression(access)||access.expression!==n||access.questionDotToken||
+					!['value','done'].includes(access.name.text)||ts.isAssignmentTarget(access))return true;
+				const consumer=access.parent;
+				// A method call could expose the entire result through this.
+				if(!(ts.isBinaryExpression(consumer)||ts.isIfStatement(consumer)||ts.isReturnStatement(consumer)||
+					ts.isVariableDeclaration(consumer)||ts.isConditionalExpression(consumer)||
+					ts.isPrefixUnaryExpression(consumer)&&[ts.SyntaxKind.ExclamationToken,ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken].includes(consumer.operator)||
+					ts.isCallExpression(consumer)&&consumer.arguments.includes(access)))return true;
+				uses.push(access);
+			}
+			const boundary=nested||ts.isFunctionLike(n)||ts.isClassLike(n);
+			return ts.forEachChild(n,child=>unsafe(child,boundary));
+		};
+		if(unsafe(list.parent.parent)||!uses.length)return;
+		// Snapshot *both* fields before another alias can advance the
+		// cursor or mutate the collection, even when value is undefined.
+		const step=this.cursor(fn,iterator,node);
+		const reads=fn.cursorReads??=new WeakMap();
+		for(const use of uses)reads.set(use,step[use.name.text]);
+		return step.done;
+	}
 	property(fn,node){
+		const projected=fn.cursorReads?.get(node);
+		if(projected!==undefined)return projected;
 		if(!ts.isPropertyAccessExpression(node))return;
 		// A direct projection cannot expose the IteratorResult. Restrict this
 		// to the same native receiver as call(), with no optional-chain reuse.
@@ -295,12 +336,17 @@ export class CollectionLanguage {
 		if((!kind&&!iteration)||kind==='protocol')return;
 		if((node.questionDotToken||expression.questionDotToken)&&!fn.expressionValues?.has(unwrapValue(receiver)))fn.fail(node,'Optional collection method calls must use the supported optional-chain path');
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
-		const object=fn.expression(receiver);
+		// For a plain immutable local the private step can borrow the
+		// cursor directly. No argument evaluation can replace its binding.
+		const local=kind==='iterator'&&name==='next'&&!args.length&&this.compiler.packageVersion===38&&
+			!fn.fixedRegisters&&!fn.expressionValues&&ts.isIdentifier(receiver)&&fn.local(receiver);
+		const object=local&&local.mutable===false&&!local.cell&&local.register!==undefined?
+			local.register:fn.expression(receiver);
 		if(iteration){if(args.length)fn.fail(node,`${name} takes no arguments`);return this.iterator(fn,object,{keys:1,values:2,entries:3}[name],node);}
 		if(kind==='iterator'){
 			if(name!=='next'||args.length>1)fn.fail(node,'Built-in iterators support next(value?) only; custom iterator protocols are unsupported');
 			for(const arg of args)fn.expression(arg);
-			return this.op(fn,COLLECTION.NEXT,[object],node);
+			return this.privateStep(fn,node,object)??this.op(fn,COLLECTION.NEXT,[object],node);
 		}
 		if(name==='forEach')return this.forEach(fn,kind,object,args,node);
 		const operations=kind==='map'?{get:[COLLECTION.MAP_GET,1],set:[COLLECTION.MAP_SET,2],has:[COLLECTION.MAP_HAS,1],delete:[COLLECTION.MAP_DELETE,1],clear:[COLLECTION.MAP_CLEAR,0]}:

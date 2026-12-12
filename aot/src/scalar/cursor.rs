@@ -8,7 +8,7 @@ use std::fmt::Write;
 pub(super) struct Projection {
     slots: u32,
     scratch: u64,
-    arithmetic: Vec<(&'static str, usize, usize)>,
+    arithmetic: Vec<(&'static str, usize, Option<usize>)>,
     result: usize,
     end: usize,
     cost: usize,
@@ -53,10 +53,28 @@ fn prove(f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &Nati
     let mut at = pc + 1;
     let mut skipped = 0..0;
     if let Some(V { opcode: 55, a: done, b: 215, c }) = op(at) {
-        if c != window || !matches!(op(at + 1)?, Branch { register, when_false }
-            if register == done && when_false == at + 3) { return None; }
+        if c != window { return None; }
         values.insert(done, None);
-        at += 3;
+        at += 1;
+        // A local 'const step = it.next()' can leave the now-private
+        // binding's copy, then a truthiness check for the optional done
+        // property. CURSOR_DONE always produces a Bool. Only bypass the
+        // exact projection, and include both slots in the liveness proof.
+        if let Some(V { opcode: 3, a, b, c: 0 }) = op(at) {
+            if b != done { return None; }
+            values.insert(a, None);
+            at += 1;
+        }
+        let mut flag = done;
+        if let Some(V { opcode: 55, a, b: 32, c }) = op(at) {
+            if c != ((1 << 16) | done) { return None; }
+            values.insert(a, None);
+            flag = a;
+            at += 1;
+        }
+        if !matches!(op(at)?, Branch { register, when_false }
+            if register == flag && when_false == at + 2) { return None; }
+        at += 2;
         skipped = at - 1..at;
         if pair {
             let V { opcode: 55, a, b: 217, c } = op(at)? else { return None };
@@ -91,10 +109,15 @@ fn prove(f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &Nati
         if analysis.pure[at] { break; }
         let value = match opcode {
             3 if c == 0 => read(b, &values, &mut input)?,
-            4..=6 => {
+            4..=8 => {
                 let left = read(b, &values, &mut input)?;
                 let right = read(c, &values, &mut input)?;
-                arithmetic.push((["fadd", "fsub", "fmul"][(opcode - 4) as usize], left, right));
+                let op = ["fadd", "fsub", "fmul", "fdiv", "frem"][(opcode - 4) as usize];
+                arithmetic.push((op, left, Some(right)));
+                arithmetic.len() + 2
+            }
+            13 if c == 0 => {
+                arithmetic.push(("fneg", read(b, &values, &mut input)?, None));
                 arithmetic.len() + 2
             }
             _ => break,
@@ -146,7 +169,9 @@ numeric_step_{pc}:", self.slots, self.scratch).unwrap();
   %item_{pc}_{i} = load double, ptr %item_addr_{pc}_{i}, align 8").unwrap();
         }
         for (i, (op, l, r)) in self.arithmetic.iter().enumerate() {
-            writeln!(out, "  %item_{pc}_{} = {op} double %item_{pc}_{l}, %item_{pc}_{r}", i + 3).unwrap();
+            write!(out, "  %item_{pc}_{} = {op} double %item_{pc}_{l}", i + 3).unwrap();
+            if let Some(r) = r { write!(out, ", %item_{pc}_{r}").unwrap(); }
+            out.push('\n');
         }
         writeln!(out, "  store double %item_{pc}_{}, ptr %acc_{pc}, align 4
   %cursor_prev_{pc} = load i32, ptr %pending

@@ -164,7 +164,7 @@ export class BufferLanguage {
 		return ref;
 	}
 	// Keep the existing contiguous argument window and AOT scalar reload.
-	// Internal construction and bounded callback loops use the older selectors.
+	// Only read-only inline callbacks share the regular indexed access path.
 	indexRead(fn, ref, node) {
 		const typed = this.compiler.packageVersion === 38;
 		// Preserve the common byte and exact packed selectors. For other
@@ -244,7 +244,7 @@ export class BufferLanguage {
 		this.use(fn, node);
 		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
-		if (['map', 'filter', 'reduce'].includes(name) && (kind < 9 || kind === 10 || kind === 12)) return packedCallback(this, fn, name, object, node);
+		if (['map', 'filter', 'reduce'].includes(name) && (kind < 9 || kind === 10 || kind === 12)) return packedCallback(this, fn, name, object, node, expression, kind);
 		if (kind === 9 || kind === 10) {
 			const exact = kind === 9 ? /^(get|set)(U64|I64)$/.exec(name) : /^(read|write)(UInt64|Int64)(LE|BE)$/.exec(name);
 			if (exact) {

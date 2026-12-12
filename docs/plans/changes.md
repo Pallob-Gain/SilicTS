@@ -1543,3 +1543,7 @@ skip redundant protocol lookup. The compiler keeps getters, awaited close,
 rejection precedence and observable result identities. The combined
 class, local arrow, retained-layout and iterator batch passed 30 tests.
 Callbacks that escape and unknown protocol shapes retain managed state.
+
+### S2c · private cursor steps and callback projections
+
+Pure callbacks can reuse the selected element and the captured length. Typed views can use direct indexing and seeded reductions omit the first-element branch. A private synchronous iterator step snapshots both fields before any alias can advance. Escaped steps still have identity. Native numeric cursor expressions include division, remainder and unary negation. The sequence projection, numeric list and AOT parity checks passed as part of a combined 16-test run.
