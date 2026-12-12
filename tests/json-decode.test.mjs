@@ -22,6 +22,13 @@ const decoded = JSON.parse<Device>('{"id":9007199254740993,"readings":[0,255],"e
 console.log('device', decoded.id, decoded.readings[1], decoded.enabled, 'other' in decoded, 'label' in decoded);
 const empty = JSON.parse<Device>('{"id":0,"enabled":false,"readings":[],"label":null}');
 console.log('nullable', 'label' in empty, empty.label);
+type Envelope = { id: number; row: { id: u64; title: string; locale?: string }; note?: string };
+const title = '\\u6771\\u4eac\\ud83d\\ude80'.repeat(40);
+const nested = JSON.parse<Envelope>('{"id":7,"row":{"id":9007199254740993,"title":"' + title + '","locale":"ja"}}');
+console.log('nested', nested.row.id, nested.row.title.length, nested.row.title === '東京🚀'.repeat(40),
+	nested.row.locale, 'note' in nested);
+const unordered = JSON.parse<Envelope>('{"row":{"title":"hi","id":2},"note":"memo","id":1}');
+console.log('order', Object.keys(unordered).join(','), Object.keys(unordered.row).join(','));
 function check(input: string) {
 	const item = decode<Device>(input);
 	if (!item.ok) console.log(item.code, item.path, item.offset >= 0);
@@ -77,6 +84,8 @@ const expected = [
 	'indexed duplicate $.b',
 	'device 9007199254740993 255 true false false',
 	'nullable true null',
+	'nested 9007199254740993 160 true ja false',
+	'order row,note,id title,id',
 	'missing $.enabled true',
 	'kind $.enabled true',
 	'range $.readings[1] true',

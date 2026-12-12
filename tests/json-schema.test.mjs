@@ -154,6 +154,18 @@ test('nested required fields carry one ordered plan while pure numeric records s
 	assert.equal(scalar.at(-15), 6);
 });
 
+test('nested optional records plan only a stable required prefix', () => {
+	const {schemas: [nested, early]} = inspect(`
+		type Event = { x: string; y: number[]; z?: number };
+		const event = JSON.parse<Event>('{}');
+		const other = JSON.parse<{ x: number; y?: string; z: number }>('{}');
+	`);
+	assert.deepEqual(nested.slice(-21), [
+		15, 3, 0, 1, 0, 120, 0, 0, 0, 1, 0, 121, 2, 1, 0, 1, 0, 122, 1, 2, 1,
+	]);
+	assert.equal(early.at(-21), 6);
+});
+
 test('Base64 requires the canonical SDK type and a distinct string token', () => {
 	const { schemas } = inspect(`
 		import type { Base64 as Binary } from '@silicts/json';

@@ -141,10 +141,12 @@ for the ordinary validation path. Untyped input can reuse the last flat key
 sequence only after validating every key and scalar again.
 
 A required nested record can share its final shape while its children
-decode. Each populated slot is still charged before the next child.
-If a key arrives out of order, the decoder preserves the populated prefix
-and resumes ordinary insertion in wire order. Optional or absent members
-never become invented properties.
+decode. For a general plan of up to 64 fields with at least two leading
+required keys, the decoder can share just that required prefix. Fields
+from the first optional key onward append only when present. Each
+populated slot is still charged before the next child. If a key arrives
+out of order, the decoder preserves the populated prefix and resumes
+ordinary insertion in wire order. Missing optionals add no keys or slots.
 
 Object, tuple and union counts cannot exceed 256. Declared keys must be unique and at most 4,096 UTF-8 bytes each. A union needs at least two branches. Each branch must be selectable by token kind, distinct literal value or a shared required literal discriminator on object variants. A Base64 branch and another string branch would be ambiguous. An undeclared member is syntax-checked and skipped unless flag 1 requests rejection. Repeated declared keys fail. Optional fields may be absent, while explicit null requires a nullable schema.
 

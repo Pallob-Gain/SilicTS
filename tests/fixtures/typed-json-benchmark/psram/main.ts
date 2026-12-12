@@ -39,8 +39,52 @@ function measure(round: number, blocks: number): void {
 	scheduler.yield();
 }
 
+interface Envelope {
+	seq: number;
+	station: string;
+	payload: {
+		id: u64;
+		text: string;
+		valid: boolean;
+		locale?: string;
+	};
+	note?: string;
+}
+
+function measureNested(round: number, blocks: number): void {
+	// The input is ASCII. Each 24-byte escape group decodes to ten UTF-8
+	// bytes, including a surrogate pair, with a total of four UTF-16 units.
+	const expected = '東京🚀'.repeat(blocks);
+	const wire = '\\u6771\\u4eac\\ud83d\\ude80'.repeat(blocks);
+	const text = '{"seq":718,"station":"east","payload":{"id":9007199254740993,"text":"' +
+		wire + '","valid":true,"locale":"ja"}}';
+	const retained = JSON.parse<Envelope>(text);
+	retained.payload.valid = false;
+	const count = 4;
+	let latest = JSON.parse<Envelope>(text);
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) latest = JSON.parse<Envelope>(text);
+	const elapsed = timer.getMicroseconds() - started;
+	if (!latest.payload.valid || latest.payload.text !== expected) throw new Error('Timed nested decode failed');
+
+	const region = beginWindow(text);
+	for (let i = 0; i < count; i++) latest = JSON.parse<Envelope>(text);
+	const internalBytes = endWindow();
+	const psramBytes = externalPeak();
+	if (retained.payload.valid || !latest.payload.valid || latest.payload.locale !== 'ja' ||
+		latest.note !== undefined || latest.payload.id !== u64('9007199254740993') ||
+		latest.payload.text !== expected || latest.payload.text.length !== 4 * blocks ||
+		latest.seq !== 718 || latest.station !== 'east') throw new Error('Invalid nested decode or alias');
+	console.log('JSON_NESTED_REGION', round, 'region', region, 'bytes', text.length, 'count', count, 'us', elapsed);
+	console.log('JSON_NESTED_HEAP', round, 'internal', internalBytes, 'psram', psramBytes);
+	if (region !== (blocks === 1 ? 1 : 2)) throw new Error('Unexpected nested input placement');
+	scheduler.yield();
+}
+
 for (let round = 0; round < 4; round++) {
 	measure(round, 1);
 	measure(round, 432);
+	measureNested(round, 1);
+	measureNested(round, 768);
 }
 console.log('JSON_REGION_DONE');

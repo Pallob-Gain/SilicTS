@@ -291,11 +291,11 @@ function planObject(fields, nodes) {
 	const flat = fields.length <= 64 && fields.some(f => nodes[f.id].tag === N.STRING) &&
 		fields.every(({ key, id, optional }) => !optional && !/[\x00-\x1f"\\]/u.test(key) &&
 			[N.NUMBER, N.STRING, N.BOOL, N.PRIMITIVE].includes(nodes[id].tag));
-	// A required record with nested values can use one final shape while
-	// children retain their own limits. Numeric-only records stay packed.
+	// Install the verified required prefix as one shape. Missing optional
+	// fields never acquire slots. All-required numeric records stay packed.
 	const direct = fields.length >= 2 && fields.length <= 64 &&
-		fields.every(f => !f.optional) &&
-		fields.some(f => ![N.NUMBER, N.BOOL, N.PRIMITIVE, N.BOOLEAN, N.NUMERIC].includes(nodes[f.id].tag));
+		!fields[0].optional && !fields[1].optional &&
+		fields.some(f => f.optional || ![N.NUMBER, N.BOOL, N.PRIMITIVE, N.BOOLEAN, N.NUMERIC].includes(nodes[f.id].tag));
 	if (!flat && !direct && fields.length < 8) return;
 	const order = fields.map(({ key }, index) => ({ index, bytes: Buffer.from(key) }))
 		.sort((a, b) => Buffer.compare(a.bytes, b.bytes));

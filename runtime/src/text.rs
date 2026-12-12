@@ -157,7 +157,7 @@ mod json_text {
         }
 
         // Count simple escaped ASCII first, then fill one exact immutable
-        // allocation. A large escaped packet otherwise grows an intermediate
+        // allocation. An escaped packet otherwise grows an intermediate
         // String and copies it again to attach the text metadata.
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
         #[inline(never)]
@@ -181,7 +181,7 @@ mod json_text {
                 len += 1;
                 if len > limit { return None; }
             }
-            if len < 256 || i == len || len > crate::MAX_STRING_BYTES { return None; }
+            if len < PREFIX || i == len || len > crate::MAX_STRING_BYTES { return None; }
             let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + len);
             let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
             let mut hash = super::SEED;
@@ -210,9 +210,46 @@ mod json_text {
             Some((Self(unsafe { data.assume_init() }), i + 1))
         }
 
+        // A validated Unicode escape stream has an exact UTF-8 byte count.
+        // Accept only char values here so callers cannot expose malformed UTF-8.
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        pub(super) fn decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Self> {
+            if !(1..=crate::MAX_STRING_BYTES).contains(&len) {
+                return None;
+            }
+            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + len);
+            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
+            let mut used = 0;
+            let mut units = 0;
+            let mut hash = super::SEED;
+            for ch in chars {
+                let mut buffer = [0; 4];
+                units += ch.len_utf16();
+                for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                    body.get_mut(used)?.write(Cell::new(byte));
+                    if used < PREFIX {
+                        hash = hash_byte(hash, byte);
+                    }
+                    used += 1;
+                }
+            }
+            if used != len {
+                return None;
+            }
+            // Short values already have the full hash. A deferred suffix
+            // is valid only when the allocation extends past PREFIX.
+            let metadata = (u64::from(hash) << 32) | units as u64 | (u64::from(len > PREFIX) << 31);
+            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
+                slot.write(Cell::new(byte));
+            }
+            // SAFETY: each body slot receives part of an encoded Unicode
+            // scalar and used == len. The loop above fills all HEADER bytes.
+            Some(Self(unsafe { data.assume_init() }))
+        }
+
         pub(super) fn text(&self) -> &str {
             let bytes = &self.0[HEADER..];
-            // SAFETY: both constructors ensure UTF-8. This type never
+            // SAFETY: all constructors ensure UTF-8. This type never
             // writes any payload byte or exposes a handle to its cells.
             // The hash cache occupies only the disjoint header.
             unsafe {
@@ -375,10 +412,16 @@ impl Str {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     pub(crate) fn json_escaped_ascii(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
         let input = text.as_bytes().get(*pos..)?;
-        if input.len() < 259 || input[0] != b'"' { return None; }
+        // Two quotes and at least one escape in addition to the prefix.
+        if input.len() < json_text::PREFIX + 3 || input[0] != b'"' { return None; }
         let (body, consumed) = json_text::Text::escaped_ascii(&input[1..], limit)?;
         *pos += consumed + 1;
         Some(Self(Storage::Json(body)))
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(crate) fn json_decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Self> {
+        json_text::Text::decoded(len, chars).map(|text| Self(Storage::Json(text)))
     }
 
     pub(crate) fn append(&self, suffix: &str) -> Self {
@@ -517,6 +560,27 @@ text_eq!(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn escaped_ascii_starts_at_the_cached_hash_prefix() {
+        for len in [15, 16, 17, 32] {
+            let prefix = "a".repeat(len - 1);
+            let input = format!(r#""{prefix}\/""#);
+            let mut pos = 0;
+            let text = Str::json_escaped_ascii(&input, &mut pos, len);
+            if len < json_text::PREFIX {
+                assert!(text.is_none());
+                assert_eq!(pos, 0);
+            } else {
+                let text = text.unwrap();
+                let expected = Str::from(format!("{prefix}/").as_str());
+                assert_eq!(pos, input.len());
+                assert_eq!(text.fingerprint(), expected.fingerprint());
+                assert_eq!(text.utf16_len(), len);
+                assert_eq!(&*text, &*expected);
+            }
+        }
+    }
+
     #[test]
     fn json_escaped_ascii_preserves_delimiters_quota_and_cached_metrics() {
         let encoded = r#"\"\\\/\b\f\n\r\t"#;

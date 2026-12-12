@@ -1811,3 +1811,20 @@ loop may reuse a proven immutable selector. Mutable, captured, escaped
 and effectful cases keep normal evaluation. The [switch tests](../../tests/string-switch.test.mjs)
 cover matched and unmatched arms, fallthrough, mutations and host LLVM.
 The combined focused batch for S2b–S5 passed all 35 checks.
+
+### S2b · exact escaped text and nested telemetry
+
+The compiler now plans the leading required fields of eligible optional
+records. Wire order, omitted keys, quota and failure offsets retain their
+ordinary behavior. The decoder predicts the byte length, validates each
+escape while filling one allocation and publishes only on an exact match.
+A failed prediction uses the original cursor. Short strings finish their
+hash immediately. Only a longer value can have an unread hash suffix.
+
+An initial two-validation implementation took 5,197 µs per nested packet
+and was discarded. A short-input regression found during hardware checks
+led to direct handling of short ASCII and Unicode escapes. All 751
+runtime library checks passed after the final adjustment. On the
+ES3C28P the 18,531-byte case fell from 4,304.75 to 3,606.75 µs per decode
+and the internal heap increase fell by 10,108 bytes. The two small
+cases improved as well. See [the comparison](es3c28p-typed-checks.md#ownership-and-specialization).

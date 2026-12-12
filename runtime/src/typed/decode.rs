@@ -61,7 +61,10 @@ impl Field {
 #[derive(Debug, Default)]
 struct Direct {
     shape: crate::object_shapes::SchemaShape,
-    key_bytes: usize,
+    // Both counts fit within the existing word. The entire wire schema
+    // is at most 65,536 bytes and a direct plan has at most 64 keys.
+    key_bytes: u16,
+    required_prefix: u8,
 }
 
 #[derive(Debug)]
@@ -253,15 +256,18 @@ impl<'a> Reader<'a> {
                 {
                     return Err(INVALID.into());
                 }
+                let required = fields.iter().take_while(|f| !f.optional).count();
                 let direct = if tag == 15 && (1..=64).contains(&count)
-                    && fields.iter().all(|f| !f.optional)
-                    && fields.iter().any(|f| !matches!(nodes[f.child as usize],
+                    && (required >= 2 || required == count)
+                    && fields.iter().any(|f| f.optional || !matches!(nodes[f.child as usize],
                         Node::Bool | Node::Number | Node::Primitive(_)
                         | Node::Literal(Literal::Bool(_) | Literal::Number(_))))
                 {
                     self.storage += size_of::<Direct>();
+                    let key_bytes = fields.iter().map(|f| f.key.len()).sum::<usize>();
                     Some(Box::new(Direct {
-                        key_bytes: fields.iter().map(|f| f.key.len()).sum(),
+                        key_bytes: u16::try_from(key_bytes).map_err(|_| INVALID)?,
+                        required_prefix: required as u8,
                         ..Direct::default()
                     }))
                 } else {
@@ -472,7 +478,7 @@ impl Schema {
         if !matches!(object.fields.first()?.action,
             Action::Number | Action::Text | Action::Primitive | Action::Bool)
         { return None; }
-        Some(crate::values::flat_json_charge(object.fields.len(), plan.key_bytes + input.min(MAX_DECODED)))
+        Some(crate::values::flat_json_charge(object.fields.len(), usize::from(plan.key_bytes) + input.min(MAX_DECODED)))
     }
 
     pub(crate) fn has_base64(&self) -> bool {
@@ -672,13 +678,37 @@ impl<'a> Cursor<'a> {
         }
     }
     fn hex(&mut self) -> Decoded<u32> {
+        // An escaped surrogate pair uses eight digits. A small shared
+        // table keeps all other bytes invalid, including signs and UTF-8.
+        const HEX: [u8; 256] = {
+            let mut digits = [u8::MAX; 256];
+            let mut n = 0;
+            while n < 16 {
+                if n < 10 {
+                    digits[(b'0' + n) as usize] = n;
+                } else {
+                    digits[(b'A' + n - 10) as usize] = n;
+                    digits[(b'a' + n - 10) as usize] = n;
+                }
+                n += 1;
+            }
+            digits
+        };
+        if let Some(digits) = self.text.as_bytes()[self.pos..].first_chunk::<4>() {
+            let [a, b, c, d] = digits.map(|digit| u32::from(HEX[usize::from(digit)]));
+            if (a | b | c | d) < 16 {
+                self.pos += 4;
+                return Ok((a << 12) | (b << 8) | (c << 4) | d);
+            }
+        }
+        // Report the first invalid byte precisely, even for truncated input.
         let mut n = 0;
         for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|b| (b as char).to_digit(16))
-                .ok_or_else(|| error("syntax", self.pos))?;
-            n = (n << 4) | digit;
+            let digit = HEX[usize::from(self.peek().ok_or_else(|| error("syntax", self.pos))?)];
+            if digit == u8::MAX {
+                return Err(error("syntax", self.pos));
+            }
+            n = (n << 4) | u32::from(digit);
             self.pos += 1;
         }
         Ok(n)
@@ -782,7 +812,77 @@ impl<'a> Cursor<'a> {
         if let Some(text) = crate::Str::json_escaped_ascii(self.text, &mut self.pos, limit) {
             return Ok(text);
         }
+        if let Some(text) = self.escaped_text(limit) {
+            return Ok(text);
+        }
         Ok(self.quoted(Some(limit))?.as_ref().into())
+    }
+
+    // The simple ASCII path handles the common escaped telemetry case.
+    // An escaped Unicode value otherwise grows a temporary String and
+    // copies and hashes it again. Predict the required UTF-8 bytes,
+    // then validate and decode directly into a fresh immutable value.
+    #[inline(never)]
+    fn escaped_text(&mut self, limit: usize) -> Option<crate::Str> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        // The first pass only predicts the allocation size. For a valid
+        // \uXXXX, 0000–007F need one byte, 0080–07FF need two and all
+        // other BMP scalars need three. Two UTF-16 surrogates contribute
+        // two bytes each. No width prediction can make an escape valid.
+        // The emitting pass still requires escape() to accept every group,
+        // exact byte consumption and an exact output length.
+        let mut pos = self.pos + 1;
+        let mut len = 0;
+        let input = self.text.as_bytes();
+        loop {
+            match input.get(pos..)? {
+                [b'"', ..] => break,
+                [b'\\', b'u', first, second, third, _, ..] => {
+                    len += match first | 0x20 {
+                        b'0' if *second == b'0' && *third < b'8' => 1,
+                        b'0' if *second < b'8' => 2,
+                        b'd' if *second >= b'8' => 2,
+                        _ => 3,
+                    };
+                    pos += 6;
+                }
+                [b'\\', _, ..] => {
+                    pos += 2;
+                    len += 1;
+                }
+                [32..=255, ..] => {
+                    pos += 1;
+                    len += 1;
+                }
+                _ => return None,
+            }
+            if len > limit {
+                return None;
+            }
+        }
+        let mut read = *self;
+        read.pos += 1;
+        let mut complete = false;
+        let chars = std::iter::from_fn(|| {
+            if read.pos >= pos {
+                complete = read.pos == pos;
+                return None;
+            }
+            if read.eat(b'\\') {
+                return read.escape().ok();
+            }
+            let ch = read.text[read.pos..].chars().next()?;
+            read.pos += ch.len_utf8();
+            Some(ch)
+        });
+        let text = crate::Str::json_decoded(len, chars)?;
+        if !complete {
+            return None;
+        }
+        self.pos = pos + 1;
+        Some(text)
     }
 
     // No copy for plain keys and literals. None validates and discards a string,
@@ -1381,7 +1481,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         } else {
             self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?
         };
-        let text_and_keys = plan.key_bytes + (self.bytes - bytes);
+        let text_and_keys = usize::from(plan.key_bytes) + (self.bytes - bytes);
         self.bytes = bytes;
         self.values = values;
         self.cursor = cursor;
@@ -1427,14 +1527,17 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             object.borrow_mut().constructor = Some(Value::Undefined);
         } else if let Some(fields) = fields {
             // The object cannot escape before required-field validation.
-            // A final shape lets nested decodes charge the populated prefix
-            // as each child arrives, without building intermediate shapes.
-            let shape = direct.and_then(|plan| self.registry.schema_shape(
-                &plan.shape, fields.iter().map(|f| f.key.as_ref()),
-            ));
+            // A shared shape for the required prefix avoids intermediate
+            // shapes. Later fields append in wire order. Missing optionals
+            // must never add keys, slots or quota charges.
+            let shape = direct.and_then(|plan| {
+                let prefix = &fields[..usize::from(plan.required_prefix)];
+                self.registry.schema_shape(&plan.shape, prefix.iter().map(|f| f.key.as_ref()))
+            });
             if let Some(shape) = shape {
+                let slots = Vec::with_capacity(shape.keys().len());
                 object.borrow_mut().properties = crate::object_shapes::Properties::Shaped {
-                    shape, slots: Vec::with_capacity(fields.len()),
+                    shape, slots,
                 };
             } else if !fields.is_empty() && fields.len() <= 16 {
                 if let crate::object_shapes::Properties::Shaped { slots, .. } =
@@ -2074,6 +2177,112 @@ mod tests {
             ] {
                 assert_eq!(observe(&direct, text, other), observe(&incremental, text, other), "{text} {other}");
             }
+        }
+    }
+
+    #[test]
+    fn nested_optional_shape_preserves_absence_order_and_quota() {
+        let make = |planned| {
+            let row = if planned {
+                [15, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 2, 1, 0, 1, 0, b'z', 1, 2, 1]
+            } else {
+                [6, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 2, 0, 0, 1, 0, b'z', 1, 0, 1]
+            };
+            schema(&[&[3], &[2], &[5, 1, 0], &row])
+        };
+        let planned = make(true);
+        let plain = make(false);
+        let Node::Object(object) = planned.nodes.last().unwrap() else { panic!() };
+        assert_eq!(object.direct.as_ref().unwrap().required_prefix, 2);
+        assert!(planned.flat_growth(200).is_none());
+        let observe = |schema: &Schema, text: &str, other| {
+            let mut registry = Registry::default();
+            let mut buffers = crate::buffers::Registry::default();
+            let result = schema.decode(text, &mut registry, &mut buffers, &mut { other });
+            result.map(|v| {
+                let Value::Object(object) = &v else { panic!() };
+                if let crate::object_shapes::Properties::Shaped { shape, slots } = &object.borrow().properties {
+                    assert_eq!(shape.keys().len(), slots.len());
+                }
+                (registry.operation(128, &[&v], 0).unwrap(), registry.storage_bytes())
+            }).map_err(|e| {
+                assert_eq!(registry.storage_bytes(), 0);
+                (e.code, e.path, e.offset, e.fatal)
+            })
+        };
+        let canonical = r#"{"x":"東京","y":[1,2,3]}"#;
+        let quota = crate::MAX_STRING_STORAGE_BYTES - observe(&plain, canonical, 0).unwrap().1;
+        for text in [
+            canonical,
+            r#"{"x":"東京","y":[1,2,3],"z":42}"#,
+            r#"{"y":[],"x":"hi"}"#,
+            r#"{"x":"a","z":1,"y":[7]}"#,
+            r#"{"z":2,"x":"a","y":[7]}"#,
+            r#"{"x":"a","a":"b","\u0079":[]}"#,
+            r#"{"x":"a","z":1}"#,
+            r#"{"x":"a","y":[],"z":1,"z":2}"#,
+            r#"{"x":"a","y":[true],"z":1}"#,
+        ] {
+            for other in [0, quota - 1, quota, quota + 1, crate::MAX_STRING_STORAGE_BYTES] {
+                assert_eq!(observe(&planned, text, other), observe(&plain, text, other), "{text} {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_text_keeps_exact_hash_across_the_deferred_prefix() {
+        for prefix in 0..=17 {
+            let head = "x".repeat(prefix);
+            for (escape, plain) in [(r#"\u6771"#, "東"), (r#"\ud83d\ude80"#, "🚀"), (r#"\n"#, "\n")] {
+                let input = format!(r#""{head}{escape}",0"#);
+                let expected = format!("{head}{plain}");
+                let mut probe = Cursor { text: &input, pos: 0 };
+                assert!(probe.escaped_text(expected.len() - 1).is_none());
+                assert_eq!(probe.pos, 0);
+                let actual = probe.escaped_text(expected.len()).unwrap();
+                assert_eq!(&*actual, expected.as_str());
+                assert_eq!(&input[probe.pos..], ",0");
+                assert_eq!(actual.utf16_len(), expected.encode_utf16().count());
+                let reference = crate::Str::from(expected.as_str());
+                assert_eq!(actual.fingerprint(), reference.fingerprint());
+                assert_eq!(actual.fingerprint(), reference.fingerprint());
+            }
+        }
+    }
+
+    #[test]
+    fn long_unicode_text_matches_general_unescape_and_preserves_failures() {
+        for prefix in [0, 1, 15, 16, 17, 257] {
+            let prefix = "x".repeat(prefix);
+            let wire = r#"a\"é\u0000\u007F\u0080\u07ff\u0800\u6771\u4eac\ud83d\ude80\n🔥"#.repeat(64);
+            let input = format!(" \"{prefix}{wire}\",next");
+            let src = Cursor { text: &input, pos: 1 };
+            let mut fallback = src;
+            let decoded = fallback.quoted(Some(MAX_DECODED)).unwrap();
+            let mut probe = src;
+            assert!(probe.escaped_text(decoded.len() - 1).is_none());
+            assert_eq!(probe.pos, src.pos);
+            let text = probe.escaped_text(decoded.len()).unwrap();
+            assert_eq!(probe.pos, fallback.pos);
+            assert_eq!(&*text, decoded.as_ref());
+            assert_eq!(text.utf16_len(), decoded.encode_utf16().count());
+            assert_eq!(text.fingerprint(), crate::Str::from(decoded.as_ref()).fingerprint());
+        }
+        let prefix = r#"\u6771"#.repeat(128);
+        for tail in [r#"\u-123""#, r#"\udc00""#, r#"\ud800""#, r#"\ud800\u0041""#, "\\", "\n", "é"] {
+            let input = format!("\"{prefix}{tail}");
+            let mut probe = Cursor { text: &input, pos: 0 };
+            let mut general = probe;
+            assert!(probe.escaped_text(MAX_DECODED).is_none());
+            assert_eq!(probe.pos, 0);
+            let expected = general.quoted(Some(MAX_DECODED)).unwrap_err();
+            let actual = probe.owned_text(MAX_DECODED).unwrap_err();
+            assert_eq!((expected.code, expected.offset), (actual.code, actual.offset));
+        }
+        for i in 0u8..=255 {
+            let text = format!("000{}", char::from(i));
+            let mut cursor = Cursor { text: &text, pos: 0 };
+            assert_eq!(cursor.hex().ok(), char::from(i).to_digit(16));
         }
     }
 
