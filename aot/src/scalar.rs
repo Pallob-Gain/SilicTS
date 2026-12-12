@@ -9,6 +9,7 @@ mod construct;
 mod flow;
 mod lookup;
 mod cursor;
+mod stack_pair;
 mod refs;
 
 use crate::ir::{Function, Operation, Program};
@@ -3226,6 +3227,8 @@ pub(crate) fn emit(
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
+    let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
+    stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
@@ -3453,6 +3456,7 @@ pub(crate) fn emit(
             conditional_checkpoint(out, id, start, &start.to_string(), threshold);
         }
         crate::emit_releases(out, function, start);
+        stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
             if let Some(read) = start.checked_sub(5).and_then(|pc| analysis.optional_reads.get(&pc)) {
                 optional_arm(out, start, *read);

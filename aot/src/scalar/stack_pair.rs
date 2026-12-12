@@ -1,0 +1,161 @@
+// SilicTS native forwarding for closed numeric lists. Project license not selected.
+use super::{verified_kind, writes, Analysis, BTreeMap, Function, Kind, Operation};
+use std::fmt::Write;
+
+// A normal first pass checks the receiver, length and quota and actually
+// reserves the backing. Until the one loop exit, no other operation can
+// observe the transient element or change the length, capacity or roots.
+// The external storage quota is still checked on every repetition.
+#[derive(Default)]
+pub(super) struct Pairs {
+    starts: BTreeMap<usize, Pair>,
+    reset: BTreeMap<usize, usize>,
+    ready: BTreeMap<usize, usize>,
+}
+
+struct Pair {
+    end: usize,
+    source: usize,
+    result: usize,
+    saved: Option<(usize, usize)>,
+}
+
+impl Pairs {
+    pub(super) fn plan(
+        f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
+    ) -> Self {
+        let mut plans = Self::default();
+        if !enabled || f.is_async || f.is_generator || analysis.suspends
+            || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
+        { return plans; }
+        for b in f.blocks.iter().filter(|b|
+            matches!(b.operation, Operation::Value { opcode: 84, c, .. } if c >> 16 == 1)
+        ).take(16) {
+            let Some((pair, exit)) = prove(f, analysis, sites, b.pc) else { continue };
+            let first = b.pc - 2;
+            plans.ready.insert(pair.end, first);
+            plans.reset.insert(exit, first);
+            plans.starts.insert(first, pair);
+        }
+        plans
+    }
+
+    pub(super) fn entry(&self, out: &mut String) {
+        for pc in self.starts.keys() {
+            writeln!(out, "  %reserved_{pc} = alloca i1\n  store i1 false, ptr %reserved_{pc}").unwrap();
+        }
+    }
+
+    pub(super) fn emit(&self, out: &mut String, pc: usize, kinds: &[Kind]) {
+        if let Some(first) = self.reset.get(&pc) {
+            writeln!(out, "  store i1 false, ptr %reserved_{first}").unwrap();
+        }
+        if let Some(first) = self.ready.get(&pc) {
+            writeln!(out, "  store i1 true, ptr %reserved_{first}").unwrap();
+        }
+        let Some(pair) = self.starts.get(&pc) else { return };
+        let Pair { source, result, saved, end } = *pair;
+        writeln!(out, "  %can_forward_{pc} = load i1, ptr %reserved_{pc}
+  br i1 %can_forward_{pc}, label %pair_quota_{pc}, label %pair_checked_{pc}
+pair_quota_{pc}:
+  %room_{pc} = call i32 @uvm_aot_list_pair_room(ptr %ctx)
+  %allow_pair_{pc} = icmp ne i32 %room_{pc}, 0
+  br i1 %allow_pair_{pc}, label %pair_native_{pc}, label %pair_checked_{pc}
+pair_native_{pc}:
+  ; silicts-pc {}", pc + 1).unwrap();
+        if kinds[source] == Kind::UInt32 {
+            writeln!(out, "  %stack_index_{pc} = load i32, ptr %r{source}
+  %stack_value_{pc} = uitofp i32 %stack_index_{pc} to double").unwrap();
+        } else {
+            writeln!(out, "  %stack_value_{pc} = load double, ptr %r{source}").unwrap();
+        }
+        if let Some((dest, input)) = saved {
+            let ty = kinds[input].llvm();
+            writeln!(out, "  ; silicts-pc {}
+  %stack_saved_{pc} = load {ty}, ptr %r{input}
+  store {ty} %stack_saved_{pc}, ptr %r{dest}
+  store i1 true, ptr %dirty_{dest}", pc + 3).unwrap();
+        }
+        writeln!(out, "  ; silicts-pc {}
+  store double %stack_value_{pc}, ptr %r{result}
+  store i1 false, ptr %dirty_{result}
+  %stack_pending_{pc} = load i32, ptr %pending
+  %stack_charge_{pc} = add i32 %stack_pending_{pc}, {}
+  store i32 %stack_charge_{pc}, ptr %pending
+  br label %pc_{end}
+pair_checked_{pc}:", end - 1, end - pc).unwrap();
+    }
+}
+
+fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Option<(Pair, usize)> {
+    use Operation::{Branch, Jump, Poll, Value as V};
+    let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
+    let first = push.checked_sub(2)?;
+    let V { opcode: 3, a: receiver, b: owner, c: 0 } = op(first)? else { return None };
+    let V { opcode: 3, a: key, b: source, c: 0 } = op(push - 1)? else { return None };
+    let V { a: length, b, c, .. } = op(push)? else { return None };
+    if b != receiver || c != (1 << 16) + key + 1 || !a.pure[push - 1]
+        || !a.kinds[source].numeric() || a.kinds[source] != a.kinds[key]
+    { return None; }
+    // A compound assignment snapshots its left operand before pop().
+    let saved = match op(push + 1)? {
+        V { opcode: 3, a: dest, b: input, c: 0 } if a.pure[push + 1]
+            && a.kinds[input].numeric() && a.kinds[dest] == a.kinds[input] => Some((dest, input)),
+        _ => None,
+    };
+    let pop = push + 3 + usize::from(saved.is_some());
+    let V { opcode: 3, a: base, b, c: 0 } = op(pop - 2)? else { return None };
+    if b != owner { return None; }
+    let V { opcode: 0, a: fallback, .. } = op(pop - 1)? else { return None };
+    let V { opcode: 55, a: result, b: 213, c } = op(pop)? else { return None };
+    if c != (2 << 16) + base || fallback != base + 1 || !a.pure[pop - 1]
+        || !a.kinds[fallback].numeric() || a.kinds[result] != Kind::Number
+        || verified_kind(f, result) != Some(Kind::Number) { return None; }
+    let temps = [receiver, key, length, base, fallback, result];
+    for (i, r) in temps.iter().enumerate() {
+        if *r < f.arity || *r == owner || *r == source || temps[..i].contains(r)
+            || saved.is_some_and(|(dest, input)| *r == dest || *r == input) { return None; }
+    }
+    if saved.is_some_and(|(dest, _)| dest == owner || dest == source) { return None; }
+    let group = |pc| a.groups.binary_search_by_key(&pc, |g| g.0).ok();
+    let end = pop + 1;
+    if sites[group(first)? + 1..group(end)?].iter().any(Option::is_some)
+        || !a.dirty_at[first].is_empty() || !a.dirty_at[pop - 2].is_empty()
+        || a.dirty_at[push].iter().any(|&r| r != key)
+        || a.dirty_at[pop].iter().any(|&r| r != fallback)
+    { return None; }
+    let back = f.blocks.iter().skip(end).take(64).find(|b|
+        matches!(b.operation, Jump { target } if target < first))?.pc;
+    let Jump { target: start } = op(back)? else { return None };
+    let exit = back + 1;
+    if back - start > 96 || op(start)? != Poll || group(exit).is_none()
+        || f.releases.iter().any(|r| (start..=back).contains(&(r.pc as usize))) { return None; }
+    for block in &f.blocks {
+        let at = block.pc;
+        let inside = (start..=back).contains(&at);
+        if let Jump { target } | Branch { when_false: target, .. } = block.operation {
+            if inside {
+                if at != back && (at >= first || target != exit) { return None; }
+            } else if (start + 1..=back).contains(&target) { return None; }
+        }
+        if inside && ![first, push, pop - 2, pop].contains(&at)
+            && (!a.pure[at] || !matches!(block.operation, Poll | Jump { .. } | Branch { .. }
+                | V { opcode: 0 | 4..=13, .. } | V { opcode: 3, c: 0, .. }))
+        { return None; }
+        for r in writes(block.operation).into_iter().flatten() {
+            if inside && (r == owner || r == receiver && at != first || r == base && at != pop - 2)
+                || r == key && at != push - 1 || r == length && at != push
+                || r == fallback && at != pop - 1 || r == result && at != pop
+            { return None; }
+        }
+        // Only the SSA result can differ from the first iteration's frame.
+        // No catch, release, managed reader or later use can inspect it.
+        let mut escapes = false;
+        crate::values::reads(block.operation, |r| {
+            escapes |= r == length || r == key && at != push || r == fallback && at != pop
+                || r == result && (!a.pure[at] || !(end..back).contains(&at));
+        });
+        if escapes { return None; }
+    }
+    Some((Pair { source, result, saved, end }, exit))
+}

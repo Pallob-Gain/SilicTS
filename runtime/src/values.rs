@@ -148,6 +148,16 @@ const OBJECT_BYTES: usize = std::mem::size_of::<LegacyObjectCharge>();
 pub(super) fn flat_json_charge(fields: usize, text_and_keys: usize) -> usize {
     OBJECT_BYTES + 3 * VALUE_BYTES * fields + text_and_keys
 }
+// Every parsed container consumes an opening delimiter. Every property
+// has a distinct colon and every array item consumes at least one byte.
+// Key and value text together cannot expand past their JSON spelling.
+// Overcount all four categories, including overwritten duplicate keys,
+// to cover transient growth on malformed input as well as retained data.
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+pub(super) fn raw_json_growth(input: usize) -> usize {
+    input.saturating_mul(OBJECT_BYTES + std::mem::size_of::<Array>() + 4 * VALUE_BYTES + 1)
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Array {
     pub items: Vec<Option<Value>>,
@@ -905,8 +915,18 @@ impl Registry {
             || Rc::strong_count(&object) != 1 || Rc::weak_count(&object) != 1
         { return; }
         let tracked = self.tracked_objects();
-        if tracked.last().is_none_or(|weak| weak.as_ptr() != Rc::as_ptr(&object)) { return; }
-        let index = tracked.len() - 1;
+        // An assignment publishes the new record before dropping the old
+        // one. Probe just that predecessor and the last allocation. A scan
+        // would make each replacement proportional to the live heap.
+        let Some(last) = tracked.len().checked_sub(1) else { return };
+        let address = Rc::as_ptr(&object);
+        let index = if tracked[last].as_ptr() == address {
+            last
+        } else if last > 0 && tracked[last - 1].as_ptr() == address {
+            last - 1
+        } else {
+            return;
+        };
         {
             let Ok(header) = object.try_borrow() else { return };
             let Properties::Shaped { slots, .. } = &header.properties else { return };
@@ -918,7 +938,8 @@ impl Registry {
         }
         // Inverse of register_object: if there is a scalar-only suffix,
         // move its final leaf into the vacated slot, retaining its length.
-        self.objects.swap_remove(index);
+        self.objects.swap(index, last);
+        self.objects.swap_remove(last);
         let Some(header) = Rc::get_mut(&mut object) else { return };
         let data = std::mem::take(header.get_mut());
         if let Properties::Shaped { mut slots, .. } = data.properties {
@@ -2974,9 +2995,15 @@ impl<'a> JsonParser<'a> {
             if index != 0 && !cursor.take(b',') {
                 return None;
             }
-            if cursor.text().ok()?.as_ref() != key.as_ref() || !cursor.take(b':') {
-                return None;
-            }
+            // last_json_shape admits only keys whose exact bytes can
+            // appear between quotes. A different spelling, including a
+            // JSON escape, restarts at the ordinary parser.
+            if !cursor.take(b'"') { return None; }
+            let end = cursor.pos + key.len();
+            if cursor.bytes.get(cursor.pos..end)? != key.as_bytes()
+                || cursor.bytes.get(end) != Some(&b'"') { return None; }
+            cursor.pos = end + 1;
+            if !cursor.take(b':') { return None; }
             cursor.space();
             if !matches!(cursor.bytes.get(cursor.pos), Some(b'"' | b'n' | b'f' | b't' | b'-' | b'0'..=b'9')) {
                 return None;
@@ -3039,7 +3066,9 @@ impl<'a> JsonParser<'a> {
                 }
                 if flat {
                     if let Properties::Shaped { shape, .. } = &object.borrow().properties {
-                        registry.last_json_shape = Some(Rc::downgrade(shape));
+                        if shape.keys().iter().all(|key| !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'))) {
+                            registry.last_json_shape = Some(Rc::downgrade(shape));
+                        }
                     }
                 }
                 Ok(value)
@@ -4259,6 +4288,33 @@ mod tests {
 
     #[cfg(feature = "reuse-json-block")]
     #[test]
+    fn json_spare_recycles_a_replaced_root_without_losing_its_successor() {
+        let mut registry = Registry::default();
+        let layout = crate::record_layout::LayoutRef::new(
+            crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap(),
+        );
+        let leaf = registry.new_record(layout, 0).unwrap();
+        let sample = r#"{"x":3}"#;
+        let Value::Object(mut previous) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+        let mut recyclable = None;
+        for _ in 0..100 {
+            let Value::Object(next) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+            if let Some(address) = recyclable {
+                assert_eq!(Rc::as_ptr(&next), address);
+            }
+            recyclable = Some(Rc::as_ptr(&previous));
+            registry.recycle_json(previous);
+            assert_eq!(registry.tracked_objects().len(), 1);
+            assert_eq!(registry.tracked_objects()[0].as_ptr(), Rc::as_ptr(&next));
+            assert!(registry.objects.last().unwrap().upgrade().unwrap().borrow().scalar_leaf());
+            previous = next;
+        }
+        drop((leaf, previous));
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
     fn json_spare_reuses_only_unique_unobserved_storage_and_preserves_quota() {
         let mut registry = Registry::default();
         let sample = r#"{"x":"alpha","n":12}"#;
@@ -4281,6 +4337,20 @@ mod tests {
         assert!(registry.json_spare.is_none());
         assert!(observer.upgrade().is_none());
         assert!(registry.parse_json(updated, MAX_STRING_STORAGE_BYTES - bytes + 1).is_err());
+    }
+
+    #[test]
+    fn repeated_json_keys_never_accept_an_unescaped_delimiter_or_control() {
+        for (valid, invalid) in [
+            (r#"{"a\"b":1}"#, r#"{"a"b":2}"#),
+            (r#"{"a\\b":1}"#, r#"{"a\b":2}"#),
+            (r#"{"a\nb":1}"#, "{\"a\nb\":2}"),
+        ] {
+            let mut registry = Registry::default();
+            let _live = registry.parse_json(valid, 0).unwrap();
+            let observed = registry.parse_json(invalid, 0).and_then(|v| registry.operation(128, &[&v], 0));
+            assert_eq!(observed, json_observation(invalid, 0, false).0);
+        }
     }
 
     #[test]

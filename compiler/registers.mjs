@@ -345,6 +345,31 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	// native producer in AOT. Do not reuse its physical slot for an
 	// unrelated object read, which would invalidate the scalar proof.
 	let grouped = false;
+	// A verified clock sample can stay native, unless a disjoint cell read
+	// or other opaque owner reuses its register. Group samples only in
+	// functions with a loop. This is a placement preference. The AOT still
+	// resolves the linked clock identity and checks every definition.
+	if (splitReads && reps && code.some(([op, , , target], pc) => op === OP.JUMP && target <= pc)) {
+		const clock = compiler.nativeImports?.findIndex(b => b.name === 'uvm.clock.microseconds' && b.version === 1);
+		let loopStart = code.length;
+		for (let pc = code.length - 1; pc >= 0; pc--) {
+			const [op, a, b, c] = code[pc];
+			if (op === OP.JUMP && c <= pc) loopStart = Math.min(loopStart, c);
+			if (c !== 0 || !(op === OP.NATIVE_CALL && b === clock ||
+				op === OP.DATE_NOW || op === OP.MONOTONIC_US)) continue;
+			if (shared[a]) {
+				shared[a] = 6;
+				grouped = true;
+			}
+			// Keep the receiving binding independent too. An unrelated use
+			// after the loop would force a managed MOVE on each sample.
+			const next = code[pc + 1];
+			if (pc >= loopStart && next?.[0] === OP.MOVE && next[2] === a && shared[next[1]]) {
+				shared[next[1]] = 7;
+				grouped = true;
+			}
+		}
+	}
 	// A split accumulator and its incoming/outgoing copies have one exact
 	// Number representation. Reuse private, non-overlapping transfer slots
 	// only within this class, never the loop counter or the lookup result.

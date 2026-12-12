@@ -91,6 +91,28 @@ test('duplicates, mixed keys, and effectful test expressions keep ordered compar
 	].join('\n'), 38, false, ['1 1 2 1 2 1']);
 });
 
+test('loop dispatch caches only an outer immutable local and resets on re-entry', () => {
+	const body = 'case "a":n+=1;break;case "b":n+=2;break;case "c":n+=3;break;case "d":n+=4;break;default:n+=5;';
+	check(`function count(names:string[]) {
+		let n=0;
+		for(let j=0;j<names.length;j++) {
+			const name=names[j];
+			for(let i=0;i<4;i++){ if(i===0) continue; switch(name){${body}} }
+		}
+		return n;
+	} console.log(count(["a","b","z","c"]));`, 38, true, ['33']);
+	check(`function count() {
+		let n=0, name='a';
+		for(let i=0;i<4;i++){ switch(name){${body}} name='b'; }
+		return n;
+	} console.log(count());`, 38, true, ['7']);
+	check(`function count(first:string) {
+		let n=0;
+		for(let i=0;i<4;i++){ const name=i===0?first:'c'; switch(name){${body}} }
+		return n;
+	} console.log(count("d"));`, 38, true, ['13']);
+});
+
 test('firmware only selects the string switch extension for reachable selector 211', () => {
 	const features = firmwareFeatures({ application: { display: null, touch: null } });
 	assert.deepEqual(firmwareComponents(features).cargoFeatures, []);

@@ -2051,10 +2051,12 @@ class FunctionCompiler {
 		// the first iteration's condition and body.
 		if (isFor) this.iterationBindings(node.initializer);
 		const tableRead = this.compiler.collectionLanguage?.loopRead(this, node);
+		const switchRead = this.compiler.controlFlowLanguage.loopSwitch(this, node);
 		const start = this.instructions.length, condition = isFor ? node.condition : node.expression;
 		let exit = !isDo && condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
 		const loop = this.compiler.controlFlowLanguage.loopScope(this, node);
 		if (tableRead) loop.tableRead = tableRead;
+		if (switchRead) loop.switchRead = switchRead;
 		this.loops.push(loop);
 		this.statement(node.statement);
 		this.loops.pop();

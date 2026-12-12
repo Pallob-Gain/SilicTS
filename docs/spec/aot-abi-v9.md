@@ -251,6 +251,15 @@ select these entries at compile time. The typed parser keeps its exception
 edge, while the recoverable decoder produces a result value. See the
 [compiled field plans](package-v38.md#compiled-field-plans).
 
+A verified synchronous flat schema can reserve the object, key and
+payload charge with an upper bound. For untyped input a per-byte bound
+covers transient containers, properties, list elements and text.
+Charges include the active frames and concurrent producers. Near pressure
+the ordinary exact checks still run. A loop can keep its first successful
+argument copy and schema reference if no entry, write or release can
+invalidate either. Each parse still reads the input and creates a distinct
+observable object. Reuse is limited to a unique, unobserved, retired root.
+
 ## Compiled collection reads
 
 Verified UVM38 selects `uvm_aot_map_get`, `uvm_aot_map_has`,
@@ -271,6 +280,14 @@ a missing or nullish value from a present scalar and a type mismatch.
 A mismatch resumes at the original check with the delivered value.
 The compiler must preserve the branch targets, source liveness and
 exception boundaries required by the other scalar producers.
+
+The numeric lookup entries accept an unboxed key. On a proven dense
+loop, the first checked lookup can establish a bounded window while its
+receiver stays rooted and unchanged. An invalid shape declines before a
+direct read. A private cursor can use `uvm_aot_cursor_numbers` to consume
+one numeric step and perform arithmetic locally. A failed projection has
+not advanced the cursor. Mutations between steps retain insertion order,
+and exhaustion still uses the ordinary completion path.
 
 ## Native clock reads
 
@@ -321,6 +338,16 @@ A second field, a possible alias operation or a managed consumer of an outdated
 result prevents this optimization.
 
 ## Guarded sequence loops
+
+For a balanced numeric push/pop pair in a single-entry loop, the first
+iteration runs both operations. This establishes type, capacity and
+receiver identity. The push length must be dead and no user code can
+observe the intermediate list. Later iterations call
+`uvm_aot_list_pair_room` to recheck pressure and external storage. On
+success, native code forwards the number, preserves the original
+instruction count and leaves the list unchanged. An invalidated proof or
+pressure falls back before the push. This path never bypasses the first
+allocation, changes to the receiver, or callbacks between operations.
 
 A proven one-item numeric push uses `uvm_aot_seq_op` with
 [`SEQ_OP` mode 1](package-v38.md#dense-number-lists). It reads the source
@@ -450,6 +477,12 @@ Synchronous calls on a single execution machine use a
 at stable indices while the vector grows. Returning or unwinding drops the
 callee's slots. A nested async invocation or generator runs with its own
 storage. Only the root of that machine can suspend.
+
+Synchronous managed callbacks can reserve a disjoint slice of the same
+register arena. The caller remains rooted and its window is restored on
+success, throw and trap. New asynchronous and generator activations keep
+separate storage. If the contiguous reservation fails, the ordinary
+independent allocation remains available.
 
 ## Fixed native call sites
 

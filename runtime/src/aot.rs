@@ -1101,6 +1101,18 @@ pub unsafe extern "C" fn uvm_aot_number_window(
     std::ptr::null_mut()
 }
 
+/// Recheck external storage before forwarding a proven neutral list pair.
+/// # Safety
+/// `ctx` must be an active compiled invocation. Generated code establishes
+/// available capacity and unchanged receiver identity in the same loop.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_pair_room(_ctx: *mut Context) -> i32 {
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    { i32::from(machine(_ctx).list_pair_room()) }
+    #[cfg(all(target_os = "espidf", not(feature = "number-lists")))]
+    { 0 }
+}
+
 /// Return a read-only window after the first successful checked byte read.
 /// Other representations decline without changing the frame or trap position.
 /// # Safety

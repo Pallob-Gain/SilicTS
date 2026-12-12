@@ -330,6 +330,15 @@ impl Machine<'_> {
         let value = self.registers[source].take().expect("checked move source");
         match self.assignment_slot(destination, &value) {
             Ok(slot) => {
+                // A successful owned move can be the last reference to the
+                // previous JSON result. Only retire it after validation.
+                #[cfg(feature = "reuse-json-block")]
+                if matches!(slot, Some(Value::Object(_))) && matches!(value, Value::Object(_)) {
+                    if let Some(Value::Object(old)) = slot.replace(value) {
+                        self.native.values.recycle_json(old);
+                    }
+                    return Ok(());
+                }
                 *slot = Some(value);
                 Ok(())
             }
@@ -1181,11 +1190,27 @@ impl Machine<'_> {
         let Value::String(text) = register(&self.registers, source)? else {
             return Err("expected a string".into());
         };
-        self.retained_storage = None;
-        let other = *self.live_strings + self.register_strings + self.suspended_strings
-            + self.native.non_value_storage_bytes();
-        let value = self.native.values.parse_json(text, other)?;
-        self.assign(destination, value)
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let growth = values::raw_json_growth(text.len());
+        let room = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        // As with a typed root, only omit the owner scan when every
+        // intermediate state is below pressure. Refresh concurrent queues
+        // on every call. Long inputs fall back before counting them twice.
+        let other = if growth < room && active + growth +
+            self.native.retained_storage_bound(&mut self.retained_storage) < room {
+            self.retained_storage = self.retained_storage.map(|n| n + growth);
+            0
+        } else {
+            self.retained_storage = None;
+            active + self.native.non_value_storage_bytes()
+        };
+        match self.native.values.parse_json(text, other) {
+            Ok(value) => self.assign(destination, value),
+            Err(error) => {
+                self.retained_storage = None;
+                Err(error)
+            }
+        }
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
@@ -1288,6 +1313,20 @@ impl Machine<'_> {
             register(&self.registers, range.start + 1)?,
             self.constants,
         )
+    }
+
+    // A balanced native push/pop changes no live bytes. Still count the
+    // transient element and current external queues. Under pressure the
+    // ordinary pair performs exact checks, collection and PC attribution.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn list_pair_room(&mut self) -> bool {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+            return false;
+        }
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        active.saturating_add(bound).saturating_add(std::mem::size_of::<f64>()) < MAX_STRING_STORAGE_BYTES * 3 / 4
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -3864,9 +3903,15 @@ mod accounting_tests {
             assert_eq!(machine.retained_storage, Some(before + 8));
             let Value::List(ref items) = list else { unreachable!() };
             assert_eq!(items.pop(), Value::Number(42.0));
+            assert!(machine.list_pair_room());
+            assert_eq!(machine.retained_storage, Some(before + 8));
+            assert_eq!(items.len(), 0);
+            *machine.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4 - before - 16;
+            assert!(!machine.list_pair_room(), "transient element reaches collection pressure");
             // The cached bound still includes the popped element. At the
             // boundary an exact check must allow one push and reject the next.
             *machine.live_strings = MAX_STRING_STORAGE_BYTES - before - 8;
+            assert!(!machine.list_pair_room());
             assert_eq!(machine.push_number(0, 1).unwrap(), Value::Number(1.0));
             assert!(machine.push_number(0, 1).unwrap_err().contains("4 MiB"));
             assert_eq!(items.len(), 1);

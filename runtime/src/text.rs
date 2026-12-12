@@ -106,7 +106,7 @@ mod json_text {
     use super::{hash_byte, Rc, HEADER};
     use std::cell::Cell;
 
-    pub(super) const PREFIX: usize = 64;
+    pub(super) const PREFIX: usize = 16;
 
     // Xtensa decomposes an unaligned u32 into four byte loads and shifts.
     // Peel up to three bytes once. Stop before a whole word that might
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn deferred_json_hash_matches_every_prefix_boundary_and_real_zero() {
-        for len in 58..72 {
+        for len in (json_text::PREFIX - 6..json_text::PREFIX + 8).chain(58..72) {
             for end in ["", "ab", "é", "中", "🎵", "🎵hello"] {
                 let body = "a".repeat(len) + end;
                 let input = format!("\"{body}\"");

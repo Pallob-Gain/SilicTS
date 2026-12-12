@@ -107,9 +107,34 @@ export class ControlFlowLanguage {
 		if(!target)fn.fail(node,breaking?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
 		fn.loopJump(target,breaking?'breaks':'continues');
 	}
+	// Cache a literal dispatch target for an immutable local captured outside
+	// the loop. Compute it at first use, so zero-trip loops and continues
+	// before the switch still do no string work. The ordinal never keeps a
+	// string, object or reference alive. A nested loop resets its own cache.
+	loopSwitch(fn, loop) {
+		if (this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+			fn.async || fn.generator || fn.fixedRegisters) return;
+		const body = loop.statement;
+		const node = ts.isBlock(body) ? body.statements.find(ts.isSwitchStatement) : body;
+		if (!node || !ts.isSwitchStatement(node) || !ts.isIdentifier(node.expression)) return;
+		const local = fn.local(node.expression);
+		if (!local || local.cell) return;
+		const decl = this.compiler.resolveSymbol(node.expression)?.valueDeclaration;
+		if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+			!ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+			decl.getSourceFile() !== loop.getSourceFile() || decl.end > loop.pos) return;
+		// prepareScope must still run on every visit when clauses declare
+		// captured cells, functions, enums or class bindings.
+		if (node.caseBlock.clauses.some(c => c.statements.some(s =>
+			ts.isVariableStatement(s) || ts.isDeclarationStatement(s)))) return;
+		const table = switchTable(node.caseBlock.clauses.filter(ts.isCaseClause));
+		if (table === undefined) return;
+		return { node, table, pending: fn.loadConstant(true, loop),
+			slot: fn.loadConstant({ primitive: 1, bits: '0' }, loop) };
+	}
 	// A typed ordinal keeps subsequent comparisons native, including on MCUs
 	// without f64 hardware. The default leaf also covers non-string inputs.
-	stringDispatch(fn, node, source, cases, table, targets) {
+	stringDispatch(fn, node, source, cases, table, targets, cache, reuse) {
 		const tableId = this.compiler.constant(table, node);
 		// Use an ordinary constant index so the runtime borrows table bytes.
 		// Constant IDs are append-only, independent of function pruning.
@@ -119,7 +144,13 @@ export class ControlFlowLanguage {
 			source = copy;
 		}
 		const id = fn.loadConstant({ primitive: 3, bits: String(tableId) }, node);
-		const index = fn.callValues(OP.VALUE_OP, 211, [source, id], node);
+		let index = fn.callValues(OP.VALUE_OP, 211, [source, id], node);
+		if (cache) {
+			fn.emit(OP.MOVE, cache.slot, index);
+			fn.emit(OP.CONST, cache.pending, this.compiler.constant(false, node));
+			fn.patch(reuse);
+			index = cache.slot;
+		}
 		const dispatch = (start, end) => {
 			if (end - start === 1) {
 				const jump = fn.emit(OP.JUMP);
@@ -138,15 +169,18 @@ export class ControlFlowLanguage {
 		return dispatch(0, cases.length + 1);
 	}
 	switch(fn,node){
+		const planned = fn.loops.at(-1)?.switchRead;
+		const cache = planned?.node === node ? planned : undefined;
+		const reuse = cache && fn.emit(OP.JUMP_FALSE, cache.pending);
 		const discriminant=fn.expression(node.expression),clauses=node.caseBlock.clauses,targets=[];
 		fn.scopes.push(new Map());
 		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
 		const defaultClause = clauses.find(ts.isDefaultClause);
 		const cases = clauses.filter(ts.isCaseClause);
-		const table = this.compiler.packageVersion === 38 && this.compiler.sdk ? switchTable(cases) : undefined;
+		const table = cache?.table ?? (this.compiler.packageVersion === 38 && this.compiler.sdk ? switchTable(cases) : undefined);
 		let otherwise;
 		if (table !== undefined) {
-			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets);
+			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets, cache, reuse);
 		} else {
 			// Evaluate effectful expressions only on the original unmatched path.
 			for(const clause of cases){
