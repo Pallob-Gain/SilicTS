@@ -7,7 +7,7 @@ const bare = node => ts.isParenthesizedExpression(node) ? bare(node.expression) 
 // A receiver's original condition is evaluated exactly once. Carry the chosen
 // arm in an ordinary typed local, never in a JS-visible property. The tag is
 // local to this activation. An escape to another function cannot read it.
-export function receiverOrigins(access, value, { origin, declaration, written }) {
+export function receiverOrigins(access, value, { origin, declaration, written, lexical }) {
 	const scope = ts.findAncestor(access, ts.isFunctionLike);
 	let constructor = false;
 	for (let depth = 0; depth <= 32; depth++) {
@@ -19,9 +19,8 @@ export function receiverOrigins(access, value, { origin, declaration, written })
 		}
 		if (ts.isConditionalExpression(value)) break;
 		const decl = declaration(value);
-		if (!decl || !ts.isVariableDeclaration(decl) || written.has(decl) ||
+		if (!decl || !lexical(decl) || written.has(decl) ||
 			!ts.isIdentifier(decl.name) || !decl.initializer || decl.end > access.pos ||
-			!ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const) ||
 			!ts.isVariableStatement(decl.parent.parent) ||
 			ts.findAncestor(decl, ts.isFunctionLike) !== scope ||
 			decl.getSourceFile() !== access.getSourceFile() || ts.findAncestor(decl, ts.isTryStatement)) return;

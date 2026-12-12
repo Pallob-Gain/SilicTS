@@ -109,9 +109,9 @@ function moduleConsumers(compiler, root, pending, sites, uses) {
 	for (const alias of pending.slice(1)) {
 		const fn = owner(alias), local = compiler.resolveSymbol(alias.name), reads = uses.get(local);
 		const init = inner(alias.initializer);
-		if (!fn || !ts.isVariableStatement(alias.parent.parent) || !(alias.parent.flags & ts.NodeFlags.Const) ||
+		if (!fn || !ts.isVariableStatement(alias.parent.parent) ||
 			!ts.isIdentifier(init) || !reads?.length || compiler.asyncLanguage.captured.has(local) ||
-			reads.some(read => read.pos < alias.end || owner(read) !== fn)) return;
+			reads.some(read => read.pos < alias.end || ts.isAssignmentTarget(outer(read)) || owner(read) !== fn)) return;
 		const from = compiler.resolveSymbol(init);
 		if (from !== symbol && locals.get(from) !== fn) return;
 		locals.set(local, fn);
@@ -438,9 +438,9 @@ export function typedHeapSites(compiler, classes) {
 		}
 		if (exact && !observesPrototype && instances.length > 1 && own.size <= 8)
 			carriedClasses(compiler, root, pending, sites, localRecords, uses, { inner, outer });
-		// Scalar replacement of a small block-local record. Each occurrence
-		// must be one of the proved field accesses in this function. Counts
-		// exclude identity tests, aliases, constructor escapes and captures.
+		// A block-local record can share its field slots with aliases in
+		// this activation. Count the reference that initializes each alias
+		// and reject identity tests, constructor escapes and rebinding.
 		// Stay out of catch/finally and resumable scopes. A duplicated
 		// finalizer or a resumed function can have a different local frame.
 		const references = uses.get(compiler.resolveSymbol(root.name)) ?? [];
@@ -469,18 +469,29 @@ export function typedHeapSites(compiler, classes) {
 		// All recorded reads and writes must be accounted for. Never add
 		// reference slots to the scalar-only heap fallback.
 		if ((exact || mixedClass || localReads.length && [...own].every(([key, kind]) => kind || refs.has(key))) &&
-			!observesPrototype && instances.length === 1 && pending.length === 1 &&
-			own.size <= 8 && references.length && references.length === localSites.length + projected.length &&
-			root.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(root.parent.parent) &&
-			ts.isBlock(root.parent.parent.parent)) {
+			!observesPrototype && instances.length === 1 && own.size <= 8 && references.length &&
+			ts.isVariableStatement(root.parent.parent) && ts.isBlock(root.parent.parent.parent)) {
 			const owner = ts.findAncestor(root, ts.isFunctionLike);
+			const local = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent)) === owner &&
+				!ts.findAncestor(node, ts.isTryStatement);
+			let count = 0;
+			// Each link was discovered only through an initializer that reads
+			// the previous binding. A let is eligible only without rebinding.
+			// Prove initialization order separately for each alias, including
+			// declarations sharing a statement or inside a nested loop.
+			const stable = decl => {
+				const symbol = compiler.resolveSymbol(decl.name);
+				const reads = uses.get(symbol) ?? [];
+				count += reads.length;
+				return ts.isVariableStatement(decl.parent.parent) && ts.isBlock(decl.parent.parent.parent) &&
+					local(decl) && !compiler.asyncLanguage.captured.has(symbol) &&
+					reads.every(read => read.pos >= decl.end && !ts.isAssignmentTarget(outer(read)) && local(read));
+			};
 			if (owner && !owner.asteriskToken && !owner.modifiers?.some(m => m.kind === K.AsyncKeyword) &&
-				!ts.findAncestor(root, ts.isTryStatement) &&
-				projected.every(([call]) => call.pos >= root.end && ts.findAncestor(call, ts.isFunctionLike) === owner &&
-					!ts.findAncestor(call, ts.isTryStatement)) &&
-				localSites.every(([access]) => access.pos >= root.end && ts.isIdentifier(access.expression) &&
-					ts.findAncestor(access, ts.isFunctionLike) === owner && !ts.findAncestor(access, ts.isTryStatement)))
-				localRecords.set(root, { node: instances[0], keys: [...own.keys()], sites: localSites, projected });
+				pending.every(stable) && count === localSites.length + projected.length + pending.length - 1 &&
+				localSites.every(([access]) => ts.isIdentifier(access.expression)))
+				localRecords.set(root, { node: instances[0], keys: [...own.keys()], sites: localSites, projected,
+					aliases: pending.slice(1) });
 		}
 		if (!observesPrototype) for (const node of instances) {
 			if (constructors.has(node)) closed.add(node);

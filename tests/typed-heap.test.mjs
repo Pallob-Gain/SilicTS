@@ -294,7 +294,8 @@ test('closed data classes need no class definition, prototype, constructor closu
 	`;
 	const result = compile(source);
 	assert.deepEqual(result.names, ['startup', 'inc']);
-	assert.equal(result.all.filter(i => i.op === OP.STRUCT_NEW).length, 3);
+	assert.equal(result.all.filter(i => i.op === OP.STRUCT_NEW).length, 2);
+	assert.ok(!result.body('inc').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
 	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP || i.op === OP.INVOKE || i.op === OP.CLOSURE || i.op === OP.CELL));
 	const kept = inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion: 38, prune: false }));
 	assert.ok(kept.names.includes('Vec_constructor'));
@@ -1046,7 +1047,8 @@ test('escaping, identity-observable and captured records keep their actual stora
 		function guarded(){try{const a={x:10};return a.x;}finally{console.log('finally');}}
 		const next=capture(); console.log(ref().x,alias(),identity(),next(),next(),guarded());
 	`);
-	for (const name of ['ref','alias','identity','capture','guarded'])
+	assert.ok(!result.body('alias').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
+	for (const name of ['ref','identity','capture','guarded'])
 		assert.ok(result.body(name).some(i => i.op === OP.STRUCT_NEW), name);
 	await checkOutput(t, result.binary, ['finally', '3 5 true 3 4 10']);
 });

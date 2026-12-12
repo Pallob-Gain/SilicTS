@@ -165,6 +165,7 @@ export class LibraryLanguage {
 	// Bind one register per field. Scalar operations can stay native and
 	// reference fields retain the original rooted value without a container.
 	promoteRecord(fn, declaration) {
+		if (fn.promotedAliases?.has(declaration)) return true;
 		const heap = this.compiler.typedHeap, plan = heap?.localRecords?.get(declaration);
 		if (!plan || fn.fixedRegisters || fn.async || fn.generator || fn.local(declaration.name) ||
 			this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(declaration.name))) return false;
@@ -186,6 +187,9 @@ export class LibraryLanguage {
 		fn.recordSlots ??= new Map();
 		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
 		for (const [call] of plan.projected) fn.recordSlots.set(call, slots);
+		// Only skip alias declarations after the root really was promoted.
+		// A failed layout reservation must leave the original object live.
+		for (const alias of plan.aliases) (fn.promotedAliases ??= new Set()).add(alias);
 		return true;
 	}
 	inlineFieldCall(fn, node, plan) {

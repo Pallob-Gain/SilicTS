@@ -204,6 +204,116 @@ test('persistent aliases that cross activations or escape preserve their origina
 	for (const fn of ['capture','get']) assert.ok(body(fn).some(i => i.op === OP.CELL_GET), fn);
 });
 
+const stableAliases = `
+class Pair {
+	constructor(public n:number,public name:string, public data:number[]){}
+}
+function local(data:number[]) {
+	let p=new Pair(5,'live',data);
+	const first=p;
+	let next=first;
+	const old=next.data;
+	for(let i=0;i<2;i++) {
+		const tail=next;
+		tail.n++;
+		tail.data[0]++;
+	}
+	next.name='done';
+	first.data=[4];
+	console.log(p.n,first.name,old===data,data[0],next.data[0]);
+}
+function plain() {
+	let point={x:1,y:8}, copy=point;
+	copy.x++;
+	const again=copy;
+	again.y++;
+	return point.x*10+point.y;
+}
+function replaced() {
+	const start={x:2};
+	let current=start;
+	const before=current;
+	current={x:6};
+	return before.x*10+current.x;
+}
+function captured() {
+	const obj={x:7};
+	let copy=obj;
+	const saved=copy;
+	return ()=>saved.x++;
+}
+function sameReference(){
+	const v={x:1};
+	let alias=v;
+	return alias===v;
+}
+const counter=new Pair(2,'counter',[1]);
+function tick(){
+	let item=counter;
+	return ++item.n;
+}
+local([3]);
+const get=captured();
+console.log(plain(),replaced(),get(),get(),sameReference(),tick(),tick());
+
+class BaseOp {
+	constructor(public x:number) {}
+	read(n:number){return this.x+n;}
+}
+class SameOp extends BaseOp {}
+class OtherOp extends BaseOp { override read(n:number){return this.x*n;} }
+function shared(flag:boolean) {
+	let item=new BaseOp(3);
+	if(flag)item=new SameOp(5);
+	return item.read(4);
+}
+function stable(flag:boolean) {
+	let item=flag?new BaseOp(3):new OtherOp(5);
+	let copy=item;
+	flag=!flag;
+	return copy.read(4);
+}
+function aliasOfArg(item:BaseOp) {
+	let alias=item;
+	return alias.read(4)+1;
+}
+function replacedTarget() {
+	let item=new BaseOp(3);
+	let alias=item;
+	[alias]=[new OtherOp(5)];
+	return alias.read(4);
+}
+console.log(shared(false),shared(true),stable(false),stable(true));
+console.log(aliasOfArg(new BaseOp(3)),aliasOfArg(new OtherOp(5)),replacedTarget());
+`;
+
+test('stable aliases share local field registers and inherited calls use their common target', () => {
+	const { body, targets } = inspect(stableAliases);
+	for (const fn of ['local', 'plain']) {
+		assert.ok(!body(fn).some(i => [OP.CELL, OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)), fn);
+	}
+	for (const fn of ['replaced', 'captured', 'sameReference'])
+		assert.ok(body(fn).some(i => i.op === OP.STRUCT_NEW), fn);
+	assert.ok(!body('tick').some(i => i.op === OP.CELL_GET));
+	// The common inherited method also qualifies for a numeric projection.
+	assert.deepEqual(targets('shared'), []);
+	assert.ok(body('shared').some(i => i.op === OP.FIELD_GET));
+	assert.ok(body('shared').some(i => i.op === OP.ADD));
+	assert.ok(!body('shared').some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(body('shared').filter(i => i.op === OP.JUMP_FALSE).length, 1);
+	for (const fn of ['stable','aliasOfArg']) {
+		assert.deepEqual(targets(fn), ['BaseOp_read','OtherOp_read']);
+		assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD));
+	}
+	assert.ok(body('replacedTarget').some(i => i.op === OP.INVOKE_METHOD));
+});
+
+test('stable aliases preserve shared mutation, identity, replacement snapshots and captures', async t => {
+	await compareTyped(t, stableAliases, [
+		'7 done true 5 4', '29 26 7 8 true 3 4', '7 9 20 7', '8 21 20',
+	], () => {});
+});
+
 const remapped = `
 class LeftOp { calc(n:number){return n+10;} }
 class MidOp extends LeftOp { override calc(n:number){return n+20;} }

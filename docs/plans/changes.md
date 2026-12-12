@@ -1732,3 +1732,18 @@ on COM46. Console events verified increment, reset and brightness from
 
 The [roadmap](roadmap.md#remaining-work-from-s2a-to-s5) separates verified
 coverage from remaining proof and measurement work.
+
+## Native ownership and specialization follow-up
+
+### S2a · stable aliases and inherited calls
+
+Block-local records and eligible classes can share field registers across
+alias chains. Every use must stay in the same activation with no identity
+observation, rebinding or capture. Alias declarations are elided only if
+the root actually receives slots. Stable lexical receivers can reuse a
+selector. When every possible assignment resolves to the same inherited
+implementation, dispatch needs no selector.
+
+The focused heap tests passed 67 cases and the class plan tests passed 11.
+Coverage includes different overrides, replacement of a binding, shared
+updates through aliases and cases that must retain object identity.

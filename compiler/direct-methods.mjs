@@ -4,6 +4,10 @@ import { assignedReceiver, receiverChoice, receiverOrigins } from './class-choic
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
+// Check closedInputs.written before following either kind of lexical binding.
+// A let never assigned after its initializer has the same stable receiver.
+const lexical = node => ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) &&
+	!!(node.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let));
 
 // A constructor can substitute an unrelated object, including when called by
 // super(). Returns inside nested functions do not affect its result.
@@ -151,9 +155,8 @@ export function directMethodSites(compiler, records, numberProducer) {
 			const binding = declaration(value);
 			if (!binding || inputs.written.has(binding)) return;
 			if (constructor && ts.isClassDeclaration(binding)) members = layout(binding)?.members;
-			else if (ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.name) &&
-				ts.isVariableDeclarationList(binding.parent) && (binding.parent.flags & ts.NodeFlags.Const) &&
-				binding.initializer) members = trace(binding.initializer);
+			else if (lexical(binding) && ts.isIdentifier(binding.name) && binding.initializer)
+				members = trace(binding.initializer);
 			else if (ts.isParameter(binding)) {
 				const calls = inputs.callers.get(binding.parent);
 				if (!calls?.length) return;
@@ -173,8 +176,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 	function guarded(receiver, name, members) {
 		const binding = declaration(receiver);
 		if (!binding || inputs.written.has(binding) ||
-			!(ts.isParameter(binding) || ts.isVariableDeclaration(binding) && ts.isVariableDeclarationList(binding.parent) &&
-				(binding.parent.flags & ts.NodeFlags.Const))) return;
+			!(ts.isParameter(binding) || lexical(binding))) return;
 		let variants = choices.get(members);
 		for (let child = receiver, parent = child.parent; parent; child = parent, parent = parent.parent) {
 			if (ts.isFunctionLike(parent) || ts.isClassLike(parent)) break;
@@ -208,11 +210,11 @@ export function directMethodSites(compiler, records, numberProducer) {
 	const parameters = new Map(), encodings = new Map();
 	function parameterChoice(access, key) {
 		let selector = declaration(access.expression);
-		// A const alias in this activation preserves the original selector.
+		// An unwritten alias in this activation preserves the original selector.
 		// A second activation cannot use the caller's local tag.
 		const owner = ts.findAncestor(access, ts.isFunctionLike);
 		for (let depth = 0; depth < 32 && selector && ts.isVariableDeclaration(selector); depth++) {
-			if (!ts.isVariableDeclarationList(selector.parent) || !(selector.parent.flags & ts.NodeFlags.Const) ||
+			if (!lexical(selector) ||
 				!selector.initializer || !ts.isIdentifier(selector.name) || inputs.written.has(selector) ||
 				selector.end > access.pos || ts.findAncestor(selector, ts.isFunctionLike) !== owner) return;
 			selector = declaration(selector.initializer);
@@ -285,7 +287,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// exclude keys written via such views until the heap has sealed layouts.
 	// Numeric indices on arrays cannot overwrite ordinary member names.
 	const written = new Set(), branches = new Map();
-	const choiceFacts = { origin, declaration, written: inputs.written };
+	const choiceFacts = { origin, declaration, written: inputs.written, lexical };
 	const assignments = new Map();
 	function assignedChoice(access, key) {
 		const selector = declaration(access.expression);
@@ -295,8 +297,11 @@ export function directMethodSites(compiler, records, numberProducer) {
 		const plan = assignments.get(selector);
 		if (!plan || ts.findAncestor(access, ts.isFunctionLike) !== plan.owner) return;
 		const arms = plan.variants.map(members => members.get(key));
-		if (arms.every(Boolean) && new Set(arms).size > 1)
-			return { selector, arms, key, stores: plan.stores };
+		if (!arms.every(Boolean)) return;
+		// Different constructors can inherit one implementation. Keep
+		// evaluating the actual mutable receiver but avoid a selector entirely.
+		if (arms.every(slot => slot === arms[0])) return { common: arms[0] };
+		return { choice: { selector, arms, key, stores: plan.stores } };
 	}
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
@@ -316,15 +321,16 @@ export function directMethodSites(compiler, records, numberProducer) {
 				ts.isElementAccessExpression(node) && ts.isStringLiteralLike(key) ? key.text : undefined;
 			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
 			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
+			const assigned = !members && name && !base && !ts.isOptionalChain(node) && assignedChoice(node, name);
 			const member = name && !ts.isOptionalChain(node) &&
-				(members?.get(name) ?? (!base && guarded(node.expression, name, members)));
+				(members?.get(name) ?? assigned?.common ?? (!base && guarded(node.expression, name, members)));
 			// A proven setter call cannot install an own field. All writes
 			// through unknown views still invalidate the key for everyone.
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
 			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
 				(members ? receiverChoice(node, node.expression, name, choiceFacts) ?? parameterChoice(node, name)
-					: assignedChoice(node, name));
+					: assigned?.choice);
 			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
