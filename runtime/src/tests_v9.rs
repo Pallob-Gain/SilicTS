@@ -302,7 +302,7 @@ fn recursive_frames_and_storage_use_shared_bounds_and_fatal_errors_bypass_handle
     );
     storage
         .constants
-        .push(Value::String("x".repeat(MAX_STRING_BYTES)));
+        .push(Value::String("x".repeat(MAX_STRING_BYTES).into()));
     let runtime = mount(&storage, 1000);
     assert!(runtime
         .failure

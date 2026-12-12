@@ -45,6 +45,14 @@ async function execute(executable, args = []) {
 	return snapshots;
 }
 
+test('for-await rejects sparse input and non-Error rejection and throw payloads', () => {
+	for (const [source, message] of [
+		['for await (const value of [1,,3]) console.log(value);', /Sparse array literals/],
+		["for await (const value of [Promise.reject('no')]) console.log(value);", /Error|exception protocol/],
+		['for await (const value of [1]) throw value;', /Error|exception protocol/],
+	]) assert.throws(() => compileSource(source, { fileName: 'invalid-for-await.ts' }), message);
+});
+
 test('LLVM labelled exits and async-from-sync iteration match Node and the interpreter at O0/O2', {
 	// Native builds/linking can exceed ten minutes under full-suite contention;
 	// individual oracle and runtime execution deadlines remain unchanged.

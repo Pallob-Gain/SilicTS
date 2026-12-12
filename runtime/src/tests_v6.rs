@@ -184,6 +184,89 @@ fn suffix_offset(bytes: &[u8], package: &Package) -> usize {
 }
 
 #[test]
+fn binding_refresh_reuses_text_without_losing_updates_or_string_charges() {
+    let mut runtime = mount(&screens());
+    let dependencies = runtime.dependencies.clone();
+    runtime.clear_command();
+    let initial = runtime.live_strings;
+    let ptr = runtime.widgets[3].text.as_ptr();
+    let mask = runtime.dependencies[0].as_ptr();
+    let mut scratch = None;
+    for count in 1..=10 {
+        runtime.command("click 4");
+        let text = format!("Count: {count}");
+        assert_eq!(runtime.widgets[3].text, text);
+        if count < 10 {
+            assert_eq!(runtime.widgets[3].text.as_ptr(), ptr);
+        }
+        assert_eq!(runtime.dependencies, dependencies);
+        assert_eq!(runtime.dependencies[0].as_ptr(), mask);
+        assert_eq!(runtime.change_mask.len(), 1);
+        assert_eq!(*scratch.get_or_insert(runtime.change_mask.as_ptr()), runtime.change_mask.as_ptr());
+        assert_eq!(runtime.live_strings, initial - "Count: 0".len() + 2 * text.len());
+        assert_eq!(runtime.updates, [(3, Property::Text, Value::String(text.as_str().into()))]);
+        runtime.clear_command();
+        assert_eq!(runtime.live_strings, initial - "Count: 0".len() + text.len());
+    }
+}
+
+#[test]
+fn binding_refresh_keeps_scalar_text_spelling_and_releases_large_labels() {
+    let mut package = screens();
+    package.functions[0] = function(vec![instruction(1, 0, 0, 0), instruction(16, 0, 0, 0)], 1);
+    package.widgets[3].text = "x".repeat(4096);
+    let mut runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
+    assert_eq!(runtime.widgets[3].text, "0");
+    assert_eq!(runtime.widgets[3].text.capacity(), 1);
+    for value in [
+        Value::Number(-0.0),
+        Value::Bool(true),
+        Value::Number(f64::NAN),
+        Value::Number(f64::INFINITY),
+        Value::Number(f64::NEG_INFINITY),
+        Value::Number(-1.375),
+    ] {
+        runtime.clear_command();
+        let text = value.display();
+        let unchanged = runtime.widgets[3].text == text;
+        runtime.states[0] = value;
+        runtime.flush(Some(&[1])).unwrap();
+        assert_eq!(runtime.widgets[3].text, text);
+        assert_eq!(runtime.updates.is_empty(), unchanged);
+    }
+}
+
+#[cfg(feature = "native-widgets")]
+#[test]
+fn binding_refresh_enforces_native_storage_only_on_growth() {
+    let mut package = fixture();
+    package.constants[6] = Value::String("x".into());
+    package.functions[0] = function(vec![instruction(0, 0, 6, 0), instruction(16, 0, 0, 0)], 1);
+    package.bindings[0].property = Property::InputText;
+    let mut field = widget(6, Some(0));
+    field.control = Some(widgets::parse(6, &[0, 0, 0, 4, 0]).unwrap());
+    package.widgets[1] = field.clone();
+    // Reserve all but one byte of aggregate control storage using valid
+    // 1024-character UTF-8 fields. The live binding consumes the last byte.
+    for index in 0..widgets::MAX_CONFIG_STORAGE / 4096 {
+        let mut text = "\u{10000}".repeat(1023);
+        text.push(if index == 0 { '\u{800}' } else { '\u{10000}' });
+        field.control.as_mut().unwrap().data = widgets::Data::Text(text);
+        package.widgets.push(field.clone());
+        package.events.push(None);
+    }
+    widgets::validate_tree(&mut package.widgets).unwrap();
+    let mut runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
+    assert!(!runtime.is_faulted());
+    runtime.package.constants[6] = Value::String("y".into());
+    runtime.flush(None).unwrap();
+    runtime.package.constants[6] = Value::String("zz".into());
+    let failure = runtime.flush(None).unwrap_err();
+    assert!(matches!(failure.error, ExecutionError::Trap(message) if message.contains("128 KiB")));
+    assert_eq!(runtime.widgets[1].control.as_ref().unwrap().data, widgets::Data::Text("y".into()));
+}
+
+#[test]
 fn property_snapshots_and_updates_preserve_boolean_and_numeric_types() {
     let mut runtime = mount(&screens());
     assert!(!runtime.is_faulted());

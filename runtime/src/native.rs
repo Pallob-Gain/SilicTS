@@ -236,7 +236,7 @@ fn external(
             Ok(Value::String(
                 std::str::from_utf8(bytes)
                     .map_err(|_| "native library returned invalid UTF-8")?
-                    .to_owned(),
+                    .into(),
             ))
         }
         (Type::Buffer, 4)
@@ -293,6 +293,17 @@ impl PartialEq for Import {
 impl Eq for Import {}
 
 impl Import {
+    // Inspect the actual resolved ABI. Even operations of one driver can
+    // return either plain bytes/handles or a structured metadata tree.
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) fn requires_native_data(&self) -> bool {
+        match self {
+            Self::ResourceInfo => true,
+            Self::Async(binding) => binding.result == Type::Data,
+            _ => false,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::GpioRead => "uvm.gpio.read",
@@ -707,6 +718,35 @@ pub(super) fn invoke(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn native_data_proof_uses_resolved_results_and_the_complete_import_table() {
+        let mut package = crate::tests_v3::serial_package();
+        package.callables = Some(vec![None]);
+        package.native_imports = vec![Import::ClockMicroseconds];
+        assert!(!package.description_json().contains("nativeDataProof"));
+        package.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+        let lookup = |name: &str| {
+            Import::Async(crate::audio::BINDINGS.iter()
+                .chain(crate::filesystem::BINDINGS)
+                .chain(crate::network::BINDINGS)
+                .find(|item| item.name == name).unwrap())
+        };
+        package.native_imports.extend([
+            Import::ResourceReadOwned, lookup("silicts.audio.read"),
+            lookup("silicts.fs.read"), lookup("silicts.tcp.connect"),
+        ]);
+        assert!(package.description_json().contains(
+            "\"nativeDataProof\":{\"version\":1,\"importCount\":5,\"required\":false}"));
+        for import in [Import::ResourceInfo, lookup("silicts.audio.encoded.info"),
+            lookup("silicts.fs.stat"), lookup("silicts.fs.readdir"), lookup("silicts.wifi.start")] {
+            package.native_imports.push(import);
+            assert!(package.description_json().contains(
+                "\"nativeDataProof\":{\"version\":1,\"importCount\":6,\"required\":true}"));
+            package.native_imports.pop();
+        }
+    }
 
     static DISPOSED: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn counter(call: *mut Call) -> i32 {

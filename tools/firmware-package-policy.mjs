@@ -6,7 +6,7 @@ import { aotLoweringMetadata } from './aot-lowering.mjs';
 /** Magic of the stripped fixed AOT image. No package loader accepts it. */
 export const FIXED_IMAGE_MAGIC = 'SFXI';
 /** One version covers the stripped image header and the fixed execution descriptor. */
-export const FIXED_EXECUTION_VERSION = 2;
+export const FIXED_EXECUTION_VERSION = 3;
 /** ESP-IDF options that would let the bootloader start an image without its SHA-256 check. */
 export const SKIPPED_IMAGE_VALIDATION = ['BOOTLOADER_SKIP_VALIDATE_ALWAYS', 'BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON', 'BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP'];
 
@@ -31,7 +31,7 @@ export function firmwarePackageValidation(mode, bytes, image) {
 		throw new Error('Invalid firmware package validation inputs');
 	const packageIdentity = { packageBytes: bytes.length, packageCrc32: crc32(bytes) };
 	if (mode === 'vm') return { version: 2, hardware: 'load-time', execution: 'load-time', executionMetadata: 'decoded', ...packageIdentity };
-	return { version: 3, hardware: 'build-time', execution: 'build-time', executionMetadata: 'precomputed-sparse-v2', ...packageIdentity,
+	return { version: 3, hardware: 'build-time', execution: 'build-time', executionMetadata: 'precomputed-sparse-v3', ...packageIdentity,
 		fixedImageBytes: image.length, fixedImageSha256: sha256(image), imageIntegrity: 'bootloader-sha256' };
 }
 
@@ -151,6 +151,23 @@ export function validateFirmwareRuntimeExecution(policy, mode, symbols) {
 	return policy;
 }
 
+// Inventory the generated call sites and linked entry points independently.
+// LLVM can remove calls or inline functions. Neither set measures frequency.
+// Restrict this to the direct call syntax produced by the SilicTS emitter.
+export function firmwareAotHelpers(llvm, symbols) {
+	const helper = name => !/^uvm_aot_(?:fn_\d+(?:_\w+)?|scalar_(?:adapter|kernel)_\d+)$/.test(name);
+	const counts = new Map();
+	for (const [, name] of llvm.matchAll(/^[ \t]*(?:%[\w.]+[ \t]*=[ \t]*)?(?:(?:tail|musttail|notail)[ \t]+)?call[ \t]+[^@;\r\n]*@(uvm_aot_\w+)\(/gm)) {
+		if (helper(name)) counts.set(name, (counts.get(name) ?? 0) + 1);
+	}
+	const linked = new Set();
+	for (const [, name] of symbols.matchAll(/^[ \t]*[0-9a-fA-F]+[ \t]+[TtWw][ \t]+(uvm_aot_\w+)[ \t]*\r?$/gm)) {
+		if (helper(name)) linked.add(name);
+	}
+	const names = [...new Set([...counts.keys(), ...linked])].sort();
+	return Object.fromEntries(names.map(name => [name, { irCallSites: counts.get(name) ?? 0, linked: linked.has(name) }]));
+}
+
 /**
  * Fixed AOT firmware links fast-only native code (`uvm-aot --fixed-firmware`):
  * each exported `uvm_aot_fn_N` is its unlimited-budget body, with no
@@ -177,8 +194,11 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 			throw new Error('Inconsistent firmware AOT lowering metadata');
 	}
 	const typed = aotAbiVersion === 9;
-	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_kernels\([^\n()]*\) \}(\.with_typed_features\(1\)\?)?\.fast_only\(\);$/m.exec(registration);
-	if (!compiled || Boolean(compiled[1]) !== typed)
+	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_kernels\([^\n()]*\) \}(\.with_typed_features\(([13])\)\?)?\.fast_only\(\);$/m.exec(registration);
+	const heap = /^; AOT feature HEAP$/m.test(llvm);
+	if (typed && heap !== /@uvm_aot_(?:struct_new|field_get|field_set)\b/.test(llvm))
+		throw new Error('Typed heap operations disagree with AOT feature metadata');
+	if (!compiled || Boolean(compiled[1]) !== typed || (typed && Number(compiled[2]) !== (heap ? 3 : 1)))
 		throw new Error('Fast-only firmware registration must declare CompiledProgram::fast_only with matching typed features');
 	if (typed && (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols)))

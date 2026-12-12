@@ -11,12 +11,67 @@ function substitutesObject(node) {
 	return ts.isReturnStatement(node) && !!node.expression || ts.forEachChild(node, substitutesObject);
 }
 
+// A receiver annotation does not identify an implementation. Track the
+// actual arguments only for private module helpers whose every reference is
+// a direct call. Callback use (including object shorthand) opens the set.
+function closedInputs(compiler) {
+	const callers = new Map(), written = new Set();
+	for (const fn of compiler.graph.functions) {
+		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
+			fn.parameters.length && fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
+				!p.initializer && !p.questionToken && !p.dotDotDotToken) &&
+			compiler.resolveSymbol(fn.name)?.declarations?.length === 1) callers.set(fn, []);
+	}
+	function visit(node) {
+		if (ts.isIdentifier(node)) {
+			const decl = compiler.resolveSymbol(node)?.valueDeclaration;
+			if (decl && decl.name !== node) {
+				const calls = callers.get(decl);
+				if (calls) {
+					const call = node.parent;
+					if (!ts.isCallExpression(call) || call.expression !== node || ts.isOptionalChain(call) ||
+						call.arguments.length !== decl.parameters.length || call.arguments.some(ts.isSpreadElement))
+						callers.delete(decl);
+					else calls.push(call);
+				}
+				if (ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isClassDeclaration(decl)) {
+					let target = node;
+					while (wrapper(target.parent)) target = target.parent;
+					if (ts.isAssignmentTarget(target)) written.add(decl);
+				}
+			}
+		}
+		ts.forEachChild(node, visit);
+	}
+	for (const file of compiler.graph.files) visit(file);
+	return { callers, written };
+}
+
+const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
+	ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node);
+
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
 export function directMethodSites(compiler, records) {
 	const sites = new Map(), layouts = new Map(), origins = new Map();
 	if (!records.size) return sites;
+	const inputs = closedInputs(compiler);
+	// Keep a bounded set of concrete layouts alongside the unconditional
+	// member intersection. Never approximate an open or oversized set by
+	// dropping alternatives: an omitted subclass might override the method.
+	const choices = new Map();
+	function common(left, right) {
+		if (!left || !right) return;
+		if (left === right) return left;
+		const shared = new Map([...left].filter(([key, member]) => right.get(key) === member));
+		const a = choices.get(left), b = choices.get(right);
+		if (a && b) {
+			const both = new Set([...a, ...b]);
+			if (both.size <= 8) choices.set(shared, [...both]);
+		}
+		return shared;
+	}
 
 	function declaration(id) {
 		if (!ts.isIdentifier(id)) return;
@@ -24,14 +79,14 @@ export function directMethodSites(compiler, records) {
 		if (symbol?.declarations?.length === 1) return symbol.valueDeclaration;
 	}
 	function layout(node) {
-		if (!node || !records.has(node)) return;
+		if (!node || !records.has(node) || inputs.written.has(node)) return;
 		if (layouts.has(node)) return layouts.get(node);
 		layouts.set(node, undefined);
 		const record = records.get(node);
 		if (!record.plain || !ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
 		const base = record.base && layout(declaration(record.base));
 		if (record.base && !base) return;
-		const methods = new Map(base?.methods), blocked = new Set(base?.blocked);
+		const members = new Map(base?.members), blocked = new Set(base?.blocked);
 		const own = new Set();
 		for (const member of node.members) {
 			// Inspect the original declaration, including members pruned by type flow.
@@ -51,38 +106,105 @@ export function directMethodSites(compiler, records) {
 			if (ts.isPrivateIdentifier(member.name)) continue;
 			const key = member.name.text;
 			if (!key || key === '__proto__' || key === 'constructor') return;
-			if (ts.isMethodDeclaration(member) && member.body && !own.has(key)) methods.set(key, member);
-			else blocked.add(key);
+			if (ts.isMethodDeclaration(member) && member.body && !own.has(key)) {
+				members.set(key, { method: member });
+			} else if ((ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) && member.body) {
+				// The first own accessor shadows the whole inherited descriptor.
+				// Only the complementary half on this same prototype is retained.
+				const prior = own.has(key) ? members.get(key) : undefined;
+				const slot = ts.isGetAccessorDeclaration(member) ? 'get' : 'set';
+				if (prior?.method || prior?.[slot]) blocked.add(key);
+				else members.set(key, { ...prior, [slot]: member });
+			} else blocked.add(key);
 			own.add(key);
 		}
 		// Own fields (including ones installed by a base constructor) take
-		// precedence over every prototype method. Accessors must run normally.
-		for (const key of blocked) methods.delete(key);
-		const result = { methods, blocked };
+		// precedence over every prototype method or accessor.
+		for (const key of blocked) members.delete(key);
+		const result = { members, blocked, base };
+		choices.set(members, [result]);
 		layouts.set(node, result);
 		return result;
 	}
 
-	function origin(value) {
-		if (origins.has(value)) return origins.get(value);
-		origins.set(value, undefined);
-		let methods;
-		if (ts.isNewExpression(value)) {
-			methods = layout(declaration(value.expression))?.methods;
+	// Keep construction evidence distinct from instance evidence: C.read
+	// is static, while (new C()).read may be inherited. Mark a site unknown
+	// before descent so a recursive call edge cannot prove itself.
+	const constructors = new Map();
+	function origin(value, constructor = false, depth = 0) {
+		if (depth > 64) return;
+		const cache = constructor ? constructors : origins;
+		if (cache.has(value)) return cache.get(value);
+		cache.set(value, undefined);
+		const trace = expr => origin(expr, constructor, depth + 1);
+		let members;
+		if (!constructor && ts.isNewExpression(value)) {
+			members = origin(value.expression, true, depth + 1);
 		} else if (ts.isIdentifier(value)) {
 			const binding = declaration(value);
-			if (binding && ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.name) &&
+			if (!binding || inputs.written.has(binding)) return;
+			if (constructor && ts.isClassDeclaration(binding)) members = layout(binding)?.members;
+			else if (ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.name) &&
 				ts.isVariableDeclarationList(binding.parent) && (binding.parent.flags & ts.NodeFlags.Const) &&
-				binding.initializer) methods = origin(binding.initializer);
-		} else if (ts.isParenthesizedExpression(value) || ts.isSatisfiesExpression(value) ||
-			ts.isAsExpression(value) || ts.isTypeAssertionExpression(value) || ts.isNonNullExpression(value)) {
-			methods = origin(value.expression);
-		} else if (ts.isConditionalExpression(value)) {
-			const left = origin(value.whenTrue), right = origin(value.whenFalse);
-			if (left && right) methods = new Map([...left].filter(([key, method]) => right.get(key) === method));
+				binding.initializer) members = trace(binding.initializer);
+			else if (ts.isParameter(binding)) {
+				const calls = inputs.callers.get(binding.parent);
+				if (!calls?.length) return;
+				const index = binding.parent.parameters.indexOf(binding);
+				members = trace(calls[0].arguments[index]);
+				for (let i = 1; members && (members.size || choices.has(members)) && i < calls.length; i++)
+					members = common(members, trace(calls[i].arguments[index]));
+			}
+		} else if (wrapper(value)) members = trace(value.expression);
+		else if (ts.isConditionalExpression(value)) members = common(trace(value.whenTrue), trace(value.whenFalse));
+		cache.set(value, members);
+		return members;
+	}
+
+	// Reuse an existing branch. No extra type test is emitted and an
+	// annotation alone (including a narrowed Base) is never an exact target.
+	function guarded(receiver, name, members) {
+		const binding = declaration(receiver);
+		if (!binding || inputs.written.has(binding) ||
+			!(ts.isParameter(binding) || ts.isVariableDeclaration(binding) && ts.isVariableDeclarationList(binding.parent) &&
+				(binding.parent.flags & ts.NodeFlags.Const))) return;
+		let variants = choices.get(members);
+		for (let child = receiver, parent = child.parent; parent; child = parent, parent = parent.parent) {
+			if (ts.isFunctionLike(parent) || ts.isClassLike(parent)) break;
+			if (!ts.isIfStatement(parent) && !ts.isConditionalExpression(parent)) continue;
+			const test = parent.expression ?? parent.condition;
+			if (test === child || !ts.isBinaryExpression(test)) continue;
+			const yes = (parent.thenStatement ?? parent.whenTrue) === child;
+			const left = declaration(test.left), op = test.operatorToken.kind;
+			if (op === (yes ? ts.SyntaxKind.EqualsEqualsEqualsToken : ts.SyntaxKind.ExclamationEqualsEqualsToken)) {
+				// The other operand must itself have a proven object origin.
+				const peer = left === binding ? test.right : declaration(test.right) === binding ? test.left : undefined;
+				const slot = peer && origin(peer)?.get(name);
+				if (slot) return slot;
+			} else if (variants && op === ts.SyntaxKind.InstanceOfKeyword && left === binding) {
+				const target = layout(declaration(test.right));
+				if (!target) continue;
+				variants = variants.filter(variant => {
+					for (let current = variant; current; current = current.base) if (current === target) return yes;
+					return !yes;
+				});
+				const slot = variants[0]?.members.get(name);
+				if (slot && variants.every(v => v.members.get(name) === slot)) return slot;
+			}
 		}
-		origins.set(value, methods);
-		return methods;
+	}
+
+	// A lexical super call starts on the home class's base prototype even
+	// when a further subclass overrides the same method. Never substitute
+	// the derived receiver's lookup or treat static super as an instance.
+	function superMethods(value) {
+		let owner = value.parent;
+		while (owner && !ts.isFunctionLike(owner) && !ts.isClassLike(owner)) owner = owner.parent;
+		if (!owner || has(owner, ts.SyntaxKind.StaticKeyword) ||
+			!(ts.isMethodDeclaration(owner) || ts.isGetAccessorDeclaration(owner) || ts.isSetAccessorDeclaration(owner))) return;
+		const record = records.get(owner.parent);
+		if (!record?.base || !layout(record.node)) return;
+		return layout(declaration(record.base))?.members;
 	}
 
 	// A type-erased view can hide a method behind a data field. Independently
@@ -90,46 +212,85 @@ export function directMethodSites(compiler, records) {
 	// Numeric indices on arrays cannot overwrite ordinary member names.
 	const written = new Set();
 	let arbitraryKeys = false, numericKeys = false;
-	function writeKey(type) {
-		if (type.isUnion()) return type.types.forEach(writeKey);
-		if (type.isStringLiteral() || type.isNumberLiteral()) written.add(String(type.value));
-		else if (type.flags & ts.TypeFlags.NumberLike) numericKeys = true;
-		else if (!(type.flags & ts.TypeFlags.ESSymbolLike)) arbitraryKeys = true;
+	function writeKey(key) {
+		// A selector's declared literal type can disagree with its value
+		// after a write through an asserted view. Require a real producer.
+		if (ts.isStringLiteralLike(key)) written.add(key.text);
+		else if (compiler.typedHeap.numberProducer(key)) numericKeys = true;
+		else arbitraryKeys = true;
 	}
 	function visit(node) {
 		if (arbitraryKeys) return;
 		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
 			let target = node;
-			while (ts.isParenthesizedExpression(target.parent) || ts.isAsExpression(target.parent) ||
-				ts.isTypeAssertionExpression(target.parent) || ts.isNonNullExpression(target.parent) ||
-				ts.isSatisfiesExpression(target.parent)) target = target.parent;
-			if (ts.isAssignmentTarget(target) || ts.isDeleteExpression(target.parent)) {
+			while (wrapper(target.parent)) target = target.parent;
+			const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
+			const name = ts.isPropertyAccessExpression(node) && ts.isIdentifier(key) ||
+				ts.isElementAccessExpression(node) && ts.isStringLiteralLike(key) ? key.text : undefined;
+			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
+			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
+			const member = name && !ts.isOptionalChain(node) &&
+				(members?.get(name) ?? (!base && guarded(node.expression, name, members)));
+			// A proven setter call cannot install an own field. All writes
+			// through unknown views still invalidate the key for everyone.
+			const assigning = ts.isAssignmentTarget(target);
+			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set) {
 				if (ts.isPropertyAccessExpression(node)) written.add(node.name.text);
-				else writeKey(compiler.checker.getTypeAtLocation(node.argumentExpression));
+				else writeKey(node.argumentExpression);
+			}
+			const call = node.parent;
+			if (member?.method) {
+				if (ts.isCallExpression(call) && call.expression === node && !ts.isOptionalChain(call)) sites.set(node, member);
+			} else if (member && (!base || member.get && (!assigning || member.set))) {
+				// A missing half of a super descriptor must fall back to
+				// the base prototype rather than ordinary receiver lookup.
+				sites.set(node, member);
 			}
 			// Even an apparently fresh spread may copy keys absent from its
 			// structural type. Include aliases of the builtin itself.
-			const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
-			if (compiler.builtins.intrinsics.get(compiler.resolveSymbol(key))?.kind === 'object-assign')
-				arbitraryKeys = true;
-		}
-		if (ts.isCallExpression(node) && !ts.isOptionalChain(node)) {
-			const access = node.expression;
-			const key = ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name) ? access.name.text :
-				ts.isElementAccessExpression(access) && ts.isStringLiteral(access.argumentExpression) ?
-					access.argumentExpression.text : undefined;
-			if (key && !ts.isOptionalChain(access)) {
-				const method = origin(access.expression)?.get(key);
-				if (method) sites.set(node, method);
-			}
+			const kind = compiler.builtins.intrinsics.get(compiler.resolveSymbol(key))?.kind;
+			if (kind === 'object-assign' || kind === 'prototype-mutation') arbitraryKeys = true;
 		}
 		ts.forEachChild(node, visit);
 	}
 	for (const file of compiler.graph.files) visit(file);
 	if (arbitraryKeys || written.has('prototype') || written.has('__proto__')) return new Map();
-	for (const [call, method] of sites) {
-		const name = method.name.text;
-		if (written.has(name) || numericKeys && String(Number(name)) === name) sites.delete(call);
+	for (const [access, slot] of sites) {
+		const name = (slot.method ?? slot.get ?? slot.set).name.text;
+		if (written.has(name) || numericKeys && String(Number(name)) === name) sites.delete(access);
 	}
+	// Resolve a pure forwarding adapter separately at each caller. When a
+	// private helper receives distinct interface implementations at different
+	// sites, its common member set is empty. Each individual caller may still
+	// have *one* concrete target. Do not clone the body or add type tests.
+	const forwarders = new Map();
+	for (const [fn, calls] of inputs.callers) {
+		if (calls.length < 2 || !fn.body || fn.typeParameters?.length || fn.body.statements.length !== 1) continue;
+		const [ret] = fn.body.statements;
+		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isCallExpression(ret.expression)) continue;
+		const call = ret.expression, access = call.expression;
+		if (ts.isOptionalChain(call) || !ts.isPropertyAccessExpression(access) || ts.isOptionalChain(access) ||
+			!ts.isIdentifier(access.name) || call.typeArguments?.length || sites.has(access) ||
+			written.has(access.name.text) || call.arguments.length + 1 !== fn.parameters.length ||
+			declaration(access.expression) !== fn.parameters[0] ||
+			!call.arguments.every((arg, i) => declaration(arg) === fn.parameters[i + 1])) continue;
+		// Suppressing the intermediate call cannot suppress a primitive
+		// conversion or a distinct return contract.
+		const checker = compiler.checker;
+		const returns = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn));
+		if (returns !== checker.getTypeAtLocation(call)) continue;
+		const plans = [];
+		for (const site of calls) {
+			const slot = origin(site.arguments[0])?.get(access.name.text);
+			const method = slot?.method;
+			if (!method || method.typeParameters?.length || method.parameters.length !== call.arguments.length ||
+				method.parameters.some((p, i) => p.initializer || p.questionToken || p.dotDotDotToken ||
+					!ts.isIdentifier(p.name) || checker.getTypeAtLocation(p.name) !== checker.getTypeAtLocation(fn.parameters[i + 1].name))) break;
+			plans.push({ site, method });
+		}
+		if (plans.length !== calls.length || new Set(plans.map(p => p.method)).size > 8) continue;
+		for (const { site, method } of plans) forwarders.set(site, { method, call, fn });
+	}
+	compiler.methodForwarders = forwarders;
 	return sites;
 }

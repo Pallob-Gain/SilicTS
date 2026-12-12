@@ -16,6 +16,8 @@ export class BufferLanguage {
 	constructor(compiler) {
 		this.compiler = compiler;
 		this.types = new Map(); this.constructors = new Map();
+		for (const [symbol, entry] of compiler.builtins.intrinsics)
+			if (entry.jsonBase64) this.types.set(symbol, 10);
 		for (const source of compiler.program.getSourceFiles()) {
 			if (!compiler.builtins.isOwnedSource(source)) continue;
 			for (const statement of source.statements) {

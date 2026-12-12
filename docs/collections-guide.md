@@ -1,6 +1,6 @@
 # Collections, control flow, and request parsing
 
-These features run in the interpreter and LLVM AOT. The complete example is [examples/collections/main.ts](../examples/collections/main.ts). They provide source-library building blocks; Wi-Fi, HTTP, and HTML JSX remain [planned separately](networking-and-ssr-plan.md).
+The interpreter and LLVM AOT support these collection and control-flow features. See [examples/collections](../examples/collections/main.ts) for a complete program.
 
 ## Run the example
 
@@ -28,7 +28,7 @@ for (const [name, value] of samples) {
 
 `for...of` accepts ordinary arrays, strings, numeric typed arrays, PackedArray, Buffer, Map, Set, and their built-in iterators. It supports declaration binding patterns and existing local or ordinary property assignment targets. Declaration binding patterns and supported destructuring assignment targets retain their ordinary assignment semantics. Per-iteration `let`/`const` bindings have distinct captured cells. `await` may suspend inside a loop body without losing its iterator or locals.
 
-String iteration yields Unicode code points; string indexing still uses UTF-16 code units. Sparse array iteration yields `undefined` for holes. Array length changes and collection mutations are observed as iteration progresses. Once an iterator reports `done: true`, adding data does not restart it.
+String iteration yields Unicode code points. String indexing still uses UTF-16 code units. Ordinary sparse array iteration yields `undefined` for holes. Array length changes and collection mutations are observed as iteration progresses. Once an iterator reports `done: true`, adding data does not restart it.
 
 A synchronous `for...of` whose source is typed as an array or tuple indexes it directly when the value is an array at run time (including a received frozen array): each step reads `length`, then the element, exactly as the array iterator would, with no iterator object or result allocated. The source is evaluated once, so reassigning the variable inside the loop does not change what is iterated. In a program that defines generators or uses `Symbol.iterator`/`Symbol.asyncIterator`, an array with its own `Symbol.iterator` property keeps that iterator and its cleanup. Any other value, including one cast to an array type, uses the ordinary iterator steps, and `for await...of` is unchanged.
 
@@ -38,7 +38,56 @@ A synchronous `for...of` whose source is typed as an array or tuple indexes it d
 
 Labels may wrap any supported statement, including blocks and chained labels on loops. A labelled `break` exits its labelled statement; a labelled `continue` must target a loop and resumes that loop at its normal continuation point. Intervening `finally` blocks run in order, and their abrupt completions can replace the original exit. Classic `for`, `while`, `do...while`, `for...in` and `for...of` support these exits.
 
-Custom `Symbol.iterator`/`Symbol.asyncIterator` protocols and synchronous `function*`/`yield`/`yield*` are supported. See [iterators and generators](iterators-and-generators.md) for receiver binding, cleanup, async adaptation and limits.
+Custom `Symbol.iterator` and `Symbol.asyncIterator` protocols and synchronous `function*`, `yield` and `yield*` are supported. In UVM38, a synchronous `for...of` over a proven plain generator can consume the value and completion flag separately, avoiding an iterator result object on each step. Yielding `undefined` remains distinct from finishing. Explicit protocol calls, delegation and uncertain origins retain the ordinary iterator path. Abrupt exits still perform iterator cleanup. See [iterators and generators](iterators-and-generators.md).
+
+## Dense number lists in UVM38
+
+Use an ordinary `number[]` for a growable list of binary64 numbers. When the
+compiler proves every use of a dense literal and its aliases, it can store
+eight bytes per element with a logical header charge of 28 bytes per list.
+This applies to a typed empty literal too. The list keeps reference identity
+and obeys the managed memory and 65,536 element limits. Its elements cannot
+form reference cycles.
+
+```ts
+const samples: number[] = [1, 2, 3];
+const alias = samples;
+alias.push(4);
+const total = samples.map((x, i) => x * 2 + i)
+    .reduce((sum, value) => sum + value, 0);
+console.log(total, alias.at(-1)); // 26 4
+```
+
+The storage proof requires `const` bindings for the list and each alias. The
+contents can change. An escape to an unknown caller, an unsupported operation
+on any alias, a cast, a non-numeric element or a sparse literal can keep the
+array on general storage. Typed arrays, `PackedArray` and `Buffer` have their
+own representations.
+
+| Operation | Behavior on the specialized path |
+| --- | --- |
+| `items[i]` | A direct read checks bounds. A store can replace a present item or append at exactly `items.length`. A write beyond that point fails. |
+| `items.at(i)` | Negative indices count from the end. A missing position returns `undefined`. |
+| `items.length` | Assignment can truncate the list. Increasing length to create holes fails. |
+| `push` and `pop` | A single numeric push can take a direct register operand. `items.pop() ?? 0` can combine the pop and literal fallback. |
+| Synchronous `for...of` | The loop reads length again each iteration, so an append or truncation through an alias remains visible. |
+| `map` and `reduce` | Eligible arithmetic arrows run directly in the loop. Each operation snapshots length once. |
+
+The [callback analysis](../compiler/number-map.mjs) accepts short expression
+arrows over ordinary numeric parameters and literals using `+`, `-`, `*`,
+`/` and `%`. The index is optional. A capture, another call, a write, a
+callback that inspects the source array, or a missing numeric seed for
+`reduce` keeps normal callback handling. The seed is evaluated once before
+reading length. Reduction proceeds left to right, returning that seed
+unchanged for an empty list.
+
+`map` always produces a separate result. The compiler can inline its callback
+even if the result escapes and needs ordinary array storage. A compact result
+requires its own proof. An immediate `map(...).reduce(...)` can qualify for
+both optimizations and still allocates the mapped list.
+
+See the [list tests](../tests/number-lists.test.mjs), [native comparisons](../tests/number-lists-aot.test.mjs)
+and [package operations](spec/package-v38.md#dense-number-lists) for details.
 
 ## Map and Set
 
@@ -58,9 +107,38 @@ Use direct method calls such as `map.get(key)`. Extracted collection methods, ar
 
 Map/Set key lookup remains bounded and linear, suitable for small embedded registries rather than large datasets. Iterators locate the next monotonic entry sequence with binary search: each next-entry lookup is O(log n), avoiding a scan from the beginning for every step. No hash table or additional index is retained. Updating a value preserves its sequence; deletion and clear preserve the order of surviving sequence identities, while reinsertion gets a new identity. This retains live-iteration behavior when entries change between calls to `next()`. Objects, arrays, maps, sets, and iterators share the 1,024-live-container limit and 4 MiB managed payload budget. Tables allow at most 65,536 live entries, with the byte budget usually reached sooner. Capacity remains charged after clear; deleted entries do not retain their values. Reference counting releases acyclic values; bounded owner-thread cycle collection handles eligible unreachable cycles. Deferred graphs remain charged, and reset/disposal/panic cleanup releases the owner graph. See [managed memory](memory-stability.md) for collection limits and scheduling.
 
+## Typed JSON input
+
+The compiler builds a schema for a concrete data type. The native decoder checks the wire data before it returns a value. Use `decode<T>` when the caller needs to recover from an invalid message.
+
+```ts
+import { decode } from '@silicts/json';
+
+interface Reading {
+    id: u64;
+    temperature: f32;
+    label?: string | null;
+}
+
+const reading = decode<Reading>('{"id":9007199254740993,"temperature":23.5}');
+if (reading.ok) {
+    console.log(reading.value.id, reading.value.temperature);
+} else {
+    console.log(reading.code, reading.path, reading.offset);
+}
+```
+
+For binary messages, pass an `ArrayBuffer`, `Buffer` or typed view directly to `decode<Reading>(message)`. The decoder borrows the exact view range and validates UTF-8 without allocating an intermediate string. Invalid UTF-8 returns `syntax` at the first invalid sequence. Offsets are relative to the supplied view. A completed result owns its values independently of the input.
+
+The ID stays exact above the safe integer range of an ordinary number. Integer fields require integer tokens in range. Floating-point overflow is rejected. Omitted optional fields remain absent. Explicit null requires a nullable type. An extra property is checked for valid JSON and skipped by default. For a command that must reject extra keys, use `decode<{ led: boolean }>(text, { unknownFields: 'reject' })`. Options must be literals.
+
+`JSON.parse<Reading>(text)` returns the record directly and throws a catchable `SyntaxError` on decode failure. A recoverable result carries one of `syntax`, `missing`, `kind`, `range`, `duplicate`, `variant` or `limit`, a path and a zero-based UTF-8 byte offset. Diagnostic paths are bounded. Application resource failures remain terminal.
+
+Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 materialized values and 16 KiB of decoded string data. Dynamic `JsonValue` roots use the smaller limits below.
+
 ## Recoverable JSON input
 
-The executable TypeScript module `@silicts/json` provides `tryParse(text)`. The legacy `@uvm/json` alias resolves to the same module. It returns `{ ok, value, error }`, allowing a future request handler to reject malformed data and keep serving requests.
+The SDK module `@silicts/json` provides `tryParse(text)`. The legacy `@uvm/json` alias resolves to the same module. It returns `{ ok, value, error }`, allowing a future request handler to reject malformed data and keep serving requests.
 
 ```ts
 import { tryParse } from '@silicts/json';
@@ -72,10 +150,10 @@ else console.log(JSON.stringify(body.value));
 
 Successful objects have a null prototype; keys such as `__proto__` remain data. The parser supports plain JSON, including Unicode surrogate pairs. Unsupported lone surrogates, syntax errors, and parser limits produce `ok: false`. There are no revivers or custom object constructors. Validate the resulting value's application-specific shape separately.
 
-The exported `limits` describes the fixed bounds: 16,384 UTF-8 input bytes, a maximum child depth of 8 from root depth 0, and 256 total values including containers. Errors identify a UTF-8 byte offset when applicable. Fatal VM resource/instruction failures remain fatal. Built-in `JSON.parse` retains its existing fatal behavior; this module supplies the recoverable path without changing old packages.
+The exported `limits` describes the fixed bounds: 16,384 UTF-8 input bytes, a maximum child depth of 8 from root depth 0, and 256 total values including containers. Errors identify a UTF-8 byte offset when applicable. Fatal VM resource/instruction failures remain fatal. Untyped `JSON.parse(text)` still traps on malformed input. Use a concrete schema or `tryParse` for recoverable input.
 
 ## Implementation and validation
 
-Control flow lowers into generic bytecode. Collection operations use [UVM14](spec/package-v14.md) with shared Rust operations; LLVM emits native control flow and calls the same operation helpers. Older packages retain their original formats.
+The simulator interprets the compiled package. LLVM emits native control flow, including eligible sequence loops. General Map and Set operations use the collection support introduced in [UVM14](spec/package-v14.md). [UVM38](spec/package-v38.md) adds checked sequence operations and specialized list storage.
 
 See [compiler comparisons](../tests/collections.test.mjs), [LLVM comparisons](../tests/collections-aot.test.mjs), [runtime collection tests](../runtime/src/collections.rs), [JSON cases](../tests/json.test.mjs), and [JSON LLVM comparisons](../tests/json-aot.test.mjs). They cover Node-observable ordering, identity, mutation, exception/finally behavior, async loop suspension, bounded ownership, and reset/disposal.

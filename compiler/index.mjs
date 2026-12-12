@@ -10,6 +10,7 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
+import { moduleLiterals, moduleReference, readsModuleLiteral } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -34,6 +35,7 @@ import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCo
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 import { analyzeTypeFlow } from './typeflow.mjs';
+import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
@@ -131,13 +133,27 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	}).join('\n'));
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
-	compiler.packageVersion = packageVersion;
+	// The CLI always requests the current format. Low-level callers may
+	// leave it open, so select UVM38 before register and poll analysis when
+	// the program imports the decoder or requests a concrete JSON schema.
+	const needsSchema = () => {
+		if (program.getSourceFile(path.join(sdkDirectory, 'json/index.ts'))) return true;
+		function visit(node) {
+			if (ts.isCallExpression(node) && node.typeArguments?.length &&
+				ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'parse' &&
+				compiler.builtins.isGlobal(node.expression.expression, 'JSON')) return true;
+			return ts.forEachChild(node, visit);
+		}
+		return program.getSourceFiles().some(file => !file.isDeclarationFile && visit(file));
+	};
+	compiler.packageVersion = packageVersion ?? (needsSchema() ? 38 : undefined);
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
-	return { binary, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary), typeFlow: compiler.typeFlow };
+	const warnings = compiler.packageVersion === 38 ? referenceCycleWarnings(compiler, sdkDirectory) : [];
+	return { binary, warnings, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary), typeFlow: compiler.typeFlow };
 }
 
 class Compiler {
@@ -302,12 +318,12 @@ class Compiler {
 		const type = this.checker.getTypeAtLocation(node);
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.isErrorType(item) || this.isSerialBufferType(item)))
-			this.fail(node, 'Only numbers, strings, booleans, null, Error, SerialBuffer and unknown catch values are supported');
+			this.fail(node, 'Expected a scalar, null, Error or SerialBuffer');
 	}
 	constant(value, node = this.sourceFile) {
 		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
-		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
-		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
+		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.jsonSchema !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
+		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.jsonSchema !== undefined ? 38 : value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
 		if (value !== null && !languageConstant && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string' && !value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
@@ -751,6 +767,14 @@ class BootstrapCompiler extends Compiler {
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
 		this.classes.prepare?.();
+		if (this.packageVersion === 38) {
+			const { values, objects, reads } = moduleLiterals(this);
+			this.moduleLiterals = values;
+			this.moduleObjects = objects;
+			this.modulePropertyReads = reads;
+			for (const symbol of values.keys()) this.asyncLanguage.captured.delete(symbol);
+			for (const symbol of objects) this.asyncLanguage.captured.delete(symbol);
+		}
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;
 		startup.async = true;
@@ -860,7 +884,7 @@ class BootstrapCompiler extends Compiler {
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
 			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
-			this.fail(node, 'Runtime function values require scalars, Error, binary buffers/views, opaque SDK handles or unknown catch values');
+			this.fail(node, 'Unsupported runtime value type: ' + this.checker.typeToString(type) + '. Use a concrete scalar, Error, buffer, SDK handle, class or supported record');
 	}
 	assertRuntimeValue(node) { this.assertValueType(this.checker.getTypeAtLocation(node), node); }
 	bindingSymbol(node) {
@@ -873,6 +897,12 @@ class BootstrapCompiler extends Compiler {
 		if (!declaration || !this.graph.functions.has(declaration)) return;
 		for (const argument of node.arguments) this.assertRuntimeValue(ts.isSpreadElement(argument)?argument.expression:argument);
 		this.libraryLanguage.checkArguments(node);
+		const projection = this.typedHeap?.fieldCalls.get(node);
+		if (projection?.decl === declaration) return this.libraryLanguage.inlineFieldCall(fn, node, projection);
+		if (this.methodForwarders?.has(node)) {
+			const result = this.classes.forwardMethod(fn, node, declaration);
+			if (result !== undefined) return result;
+		}
 		const callee = this.asyncLanguage.function(fn, declaration, node);
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
@@ -937,6 +967,10 @@ class BootstrapCompiler extends Compiler {
 			if(this.graph.namespaces.has(declaration))continue;
 			if (!ts.isIdentifier(declaration.name) || !declaration.initializer) { startup.variable(declaration,!!(statement.declarationList.flags & ts.NodeFlags.Const)); continue; }
 			this.libraryLanguage.checkAssertion(declaration.initializer);
+			if (this.moduleLiterals) {
+				const binding = this.resolveSymbol(declaration.name);
+				if (this.moduleLiterals.has(binding) || this.moduleObjects.has(binding)) continue;
+			}
 			const init = unwrap(declaration.initializer), resource = this.resourceCall(init);
 			if (resource) {
 				if (!(statement.declarationList.flags & ts.NodeFlags.Const)) this.fail(declaration, 'Resource handles must be declared with const');
@@ -1056,6 +1090,7 @@ class BootstrapCompiler extends Compiler {
 		if (ts.isNonNullExpression(node)) return false;
 		if(this.enumLanguage?.constantValue(node,true))return true;
 		if (isStaticScalarExpression(node)) {
+			if (readsModuleLiteral(this, node)) return false;
 			// Folding is optional for ordinary program expressions. Non-finite
 			// numbers must retain runtime arithmetic, since package constants
 			// cannot encode them. Probing must not open resources or cache values.
@@ -1219,6 +1254,13 @@ class BootstrapCompiler extends Compiler {
 		return value;
 	}
 	runtimeRead(fn, node) {
+		const literal = this.modulePropertyReads?.has(node) ? this.modulePropertyReads.get(node) :
+			this.moduleLiterals?.get(moduleReference(this, node));
+		if (literal !== undefined) {
+			const value = fn.loadConstant(literal, node);
+			fn.moduleLiteralLoad = fn.instructions.at(-1);
+			return value;
+		}
 		if (ts.isIdentifier(node) && node.text === 'undefined' && this.asyncLanguage.global(node, 'undefined')) return this.libraryLanguage.undefined(fn,node);
 		const declaration = this.graph.functionDeclaration(node);
 		if (declaration) return this.asyncLanguage.closure(fn, declaration, node);
@@ -1475,7 +1517,7 @@ class FunctionCompiler {
 	}
 	emit(opcode, a = 0, b = 0, c = 0, source = this.sourceNode) {
 		if (this.instructions.length >= 65536) this.fail(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
-		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL, OP.SEQ_SET].includes(opcode) ||
+		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL, OP.FIELD_SET, OP.SEQ_SET].includes(opcode) ||
 			(opcode === OP.SEQ_OP && c !== 0))
 			this.effectful = true;
 		this.compiler.sourceMap?.record(this,this.instructions.length,source);
@@ -1589,14 +1631,19 @@ class FunctionCompiler {
 		return result;
 	}
 	callValues(opcode, target, values, node) {
-		// Arguments are evaluated before this point. A contiguous suffix is
-		// already a legal input window, and the result gets a fresh register.
-		// Keep the canonical accessor helpers byte-for-byte recognizable by AOT.
-		const start = this.registers - values.length;
-		const reuse = this.compiler.packageVersion === 38 && !this.fixedRegisters &&
-			values.length > 0 && start >= 0 && values.every((value, i) => value === start + i);
-		const base = reuse ? start : values.length ? this.registers : 0;
-		if (!reuse) for (const value of values) this.emit(OP.MOVE, this.register(node), value);
+		if (values.length > 32) this.fail(node, 'A call supports at most 32 arguments including the receiver and captures');
+		// Arguments have been evaluated. A complete ordered window can be
+		// anywhere in the frame. A prefix ending at the allocation frontier
+		// can instead be extended with just the remaining copies. Never
+		// overwrite an input or interleave copies with expression evaluation.
+		let base = values.length ? this.registers : 0, ready = 0;
+		if (values.length && this.compiler.packageVersion === 38 && !this.fixedRegisters) {
+			const start = values[0];
+			while (ready < values.length && values[ready] === start + ready) ready++;
+			if (ready === values.length || start + ready === this.registers) base = start;
+			else ready = 0;
+		}
+		for (let i = ready; i < values.length; i++) this.emit(OP.MOVE, this.register(node), values[i]);
 		const result = this.register(node);
 		this.emit(opcode, result, target, (values.length << 16) | base);
 		return result;
@@ -1774,6 +1821,7 @@ class FunctionCompiler {
 		const generated=this.compiler.generatorLanguage?.expression(this,node);if(generated!==undefined)return generated;
 		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
+		if (this.compiler.modulePropertyReads?.has(node)) return this.compiler.runtimeRead(this, node);
 		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
 		const collectionValue=this.compiler.collectionLanguage?.construct(this,node);
 		if(collectionValue!==undefined)return collectionValue;
@@ -1790,6 +1838,8 @@ class FunctionCompiler {
 		if (ts.isElementAccessExpression(node)) {
 			const binaryMemory = this.compiler.bufferLanguage?.index(this, node);
 			if (binaryMemory !== undefined) return binaryMemory;
+			const accessor = this.compiler.classes?.accessorReference(this, node);
+			if (accessor) return accessor.get();
 			const property=this.compiler.libraryLanguage?.property(this,node);
 			if(property!==undefined) return property;
 			if(this.compiler.isNativeHandleType?.(this.compiler.checker.getTypeAtLocation(node.expression)))this.fail(node,'Computed calls or property access on SDK hardware handles are unsupported');
@@ -1914,6 +1964,8 @@ class FunctionCompiler {
 			this.compiler.libraryLanguage.bindPattern(this,declaration.name,value,constant,declaration);return;
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
+		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
+		if (constant && this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
 		if (!this.local(declaration.name) && this.compiler.asyncLanguage?.captured.has(this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 			this.compiler.asyncLanguage.use(this, declaration);
 			const register = this.register(declaration); this.emit(OP.CELL, register, 65535);

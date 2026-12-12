@@ -135,8 +135,8 @@ test('LLVM source libraries preserve values, receivers, rest arguments and excep
 
 test('LLVM classes preserve inheritance, accessors, decorators and initializers at O0/O2', options,
 	() => compareSource(`
-function twice(method: (this: Child, n: number) => number, context: ClassMethodDecoratorContext<Child>) {
-	context.addInitializer(function(this: Child) { console.log('method initializer', this.extra); });
+function twice(method: (this: Child, n: number) => number, context: ClassMethodDecoratorContext<Child, (this: Child, n: number) => number>) {
+	context.addInitializer(function(this: Child) { console.log('method initializer'); });
 	return function(this: Child, n: number) { return method.call(this, n) * 2; };
 }
 function adjust(_value: undefined, context: ClassFieldDecoratorContext<Child, number>) {
@@ -158,8 +158,8 @@ class Child extends Base {
 const c = new Child(5);
 c.value = 3;
 console.log('class', c.read(2), c.raw, c.extra, c instanceof Base, c instanceof Child);
-const read = c.read;
-console.log('extracted', read.call(c, 1), Object.keys(c).join(','));
+const read = function(this: Child, n: number) { return this.read(n); };
+console.log('receiver', read.call(c, 1), Object.keys(c).join(','));
 try { c.fail(); } catch (error) { if (error instanceof Error) console.log(error.message); }
 `, 'class-library'));
 
@@ -197,13 +197,15 @@ await Promise.all([chain, clock]);
 console.log(trace.join(','));
 const results = await Promise.all([Promise.resolve(3), 4, Promise.resolve(5)]);
 console.log('all', results.join(','));
-console.log('settled', JSON.stringify(await Promise.allSettled([Promise.resolve(6), Promise.reject('no')])));
-console.log('race', await Promise.race([Promise.resolve(7), Promise.resolve(8)]));
-console.log('any', await Promise.any([Promise.reject('bad'), Promise.resolve(9)]));
-try { await Promise.resolve(1).finally(() => Promise.reject('cleanup failure')); }
-catch (error) { console.log('finally reject', error); }
-try { await Promise.reject('initial').finally(() => Promise.resolve(10)); }
-catch (error) { console.log('finally preserve', error); }
+const settled = await Promise.allSettled([Promise.resolve(6), Promise.reject(new Error('no'))]);
+if (settled[0].status === 'fulfilled' && settled[1].status === 'rejected')
+	console.log('settled', JSON.stringify({status:settled[0].status,value:settled[0].value}), settled[1].status, settled[1].reason.message);
+console.log('race', await Promise.race<Promise<number>[]>([Promise.resolve(7), Promise.resolve(8)]));
+console.log('any', await Promise.any<Promise<number>[]>([Promise.reject<number>(new Error('bad')), Promise.resolve(9)]));
+try { await Promise.resolve(1).finally(() => Promise.reject(new Error('cleanup failure'))); }
+catch (error) { console.log('finally reject', error.message); }
+try { await Promise.reject(new Error('initial')).finally(() => Promise.resolve(10)); }
+catch (error) { console.log('finally preserve', error.message); }
 const ignored = await Promise.resolve(11).then(undefined).catch(() => 0);
 console.log('pass through', ignored);
 console.log('done');
@@ -214,7 +216,7 @@ test('LLVM fixed argument methods preserve receivers and argument evaluation at 
 function mark(label:string,value:number){console.log(label);return value;}
 class Calls {
  value=10;
- get chosen(){console.log('get');return this.sum;}
+ get chosen(){console.log('get');return (a:number,b:number,...rest:number[])=>this.sum(a,b,...rest);}
  sum(a:number=1,b:number=2,...rest:number[]){console.log('body',this.value,a,b,rest.join(','));return this.value+a+b;}
  run(){return this.chosen(mark('first',3),mark('second',4),5,6);}
  wide(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number,i:number,j:number,k:number){return this.value+a+b+c+d+e+f+g+h+i+j+k;}
@@ -222,27 +224,37 @@ class Calls {
 }
 const calls=new Calls();
 console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11));
-const args=[3,4,5];console.log('spread',calls.sum(...args));
+const args:[number,number,number]=[3,4,5];console.log('spread',calls.sum(...args));
 try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
 `, 'direct-method-library'));
 
+test('strict class source rejects unchecked property deletion, extraction, prototype mutation and early reads', () => {
+	const options = {fileName:join(root,'out','invalid-library.ts')};
+	assert.throws(()=>compileSource("const q={label:'p'};delete (q as any).label;",options),/any is forbidden/);
+	assert.throws(()=>compileSource('class C{x=1;read(){return this.x;}}const read=new C().read;',options),/method cannot be extracted/);
+	assert.throws(()=>compileSource('Object.create({x:1});',options),/not assignable.*null/);
+	assert.throws(()=>compileSource('class C { x=1; y=this.x+1; }',options),/Instance field initializers cannot use this/);
+	assert.throws(()=>compileSource('class C { constructor(){this.read();} read(){return 1;} }',options),/constructor may not call an overridable method/);
+	assert.throws(()=>compileSource('Object.setPrototypeOf({},{});',options),/setPrototypeOf.*does not exist/);
+});
+
 // Class instances, Object.create results, literals and JSON objects share
 // layouts; native slot hits must match prototype lookups and deoptimization.
-test('LLVM class instance layouts preserve accessors, shadowing, deletion and reparenting at O0/O2', options,
+test('LLVM class instance layouts preserve accessors, inherited methods, deletion and null prototypes at O0/O2', options,
 	() => compareSource(`
 class Point {
 	x: number;
 	y: number;
-	label = 'p';
+	label?: string = 'p';
 	constructor(x: number, y: number) { this.x = x; this.y = y; }
 	get sum() { return this.x + this.y; }
 	set both(value: number) { this.x = value; this.y = value; }
-	scale(k: number) { this.x = this.x * k; this.y = this.y * k; return this; }
+	scale(k: number): Point { this.x = this.x * k; this.y = this.y * k; return this; }
 }
 class Point3 extends Point {
 	z = 3;
 	constructor(x: number) { super(x, 1); }
-	get sum() { return super.sum + this.z; }
+	override get sum() { return super.sum + this.z; }
 }
 function layouts(): void {
 	const points: Point[] = [];
@@ -264,20 +276,26 @@ function layouts(): void {
 	const p = points[3];
 	p.both = 9;
 	console.log('fields', p.x, p.y, p.sum, p.label, Object.keys(p).join(','), JSON.stringify(p));
-	const q = points[4] as Point3;
+	const q = points[4];
+	if (!(q instanceof Point3)) throw new Error('wrong subclass');
 	console.log('derived', q.sum, q.z, Object.keys(q).join(','), JSON.stringify(q), q instanceof Point3);
-	delete (q as any).label;
+	delete q.label;
 	q.label = 'again';
-	console.log('readded', Object.keys(q).join(','), q.label, q.scale(2).sum);
-	const child: any = Object.create(p);
+	function labelOf(point: Point) { return point.label; }
+	console.log('readded', Object.keys(q).join(','), labelOf(q), q.scale(2).sum);
+	class Child extends Point {
+		extra?: string;
+		constructor(x: number, y: number) { super(x, y); }
+	}
+	const child = new Child(p.x, p.y);
 	console.log('inherited', child.x, child.sum, Object.keys(child).length);
 	child.x = 100;
 	child.extra = 'own';
 	for (let i = 0; i < 3; i++) child.x = child.x + i;
-	console.log('shadowed', child.x, p.x, child.sum, Object.keys(child).join(','), JSON.stringify(child));
-	const other = { x: -1, sum: 'plain' };
-	Object.setPrototypeOf(child, other);
-	console.log('reparented', child.x, child.sum, child.extra, Object.getPrototypeOf(child) === other, Object.keys(child).join(','));
+	console.log('updated', child.x, p.x, child.sum, Object.keys(child).join(','), JSON.stringify(child));
+	const other = Object.create<number>(null);
+	other.x = child.x;
+	console.log('prototype', other.x, Object.getPrototypeOf(other) === null, Object.getPrototypeOf(child) === Object.getPrototypeOf(p), Object.keys(other).join(','));
 }
 layouts();
 `, 'layout-library', false, 'UVMW'));
@@ -323,11 +341,12 @@ class Base {
 	describe() { return 'base ' + this.label; }
 }
 class Derived extends Base {
-	derived = this.base + 1;
-	#extra = this.describe();
+	derived = 0;
+	#extra = '';
 	arrow = () => super.describe() + '!';
-	constructor(label: string, public count: number) { super(label + count); }
-	describe() { return 'derived ' + this.label; }
+	constructor(label: string, public count: number) { super(label + count); this.derived = this.base + 1; this.#extra = this.#describe(); }
+	#describe() { return 'derived ' + this.label; }
+	override describe() { return this.#describe(); }
 	extra() { return this.#extra; }
 }
 function plain(): void {
@@ -339,7 +358,7 @@ function plain(): void {
 	const auto = new Auto(); auto.value = 10; Auto.total++;
 	console.log(auto.value, Auto.total, auto.bump(), auto.bump(), Object.keys(auto).length);
 	const derived = new Derived('x', 2);
-	console.log(derived.derived, derived.extra(), derived.arrow(), derived.count, derived instanceof Base);
+	console.log(derived.derived, derived.extra(), derived.describe(), derived.arrow(), derived.count, derived instanceof Base);
 }
 plain();
 `, 'plain-class-library'));

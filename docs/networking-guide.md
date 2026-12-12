@@ -111,6 +111,19 @@ console.log((await server.info()).port);
 
 `createApp()` supplies literal paths and `:name` segments, `get`, `post`, `head`, general `route(method, path, handler)`, and `use` middleware. Routing is ordered. A HEAD request can use a GET handler, with its response body suppressed. Middleware calls and awaits `next()` at most once. There are at most 64 routes and eight middleware functions. Unknown paths produce 404; a known path with an unmatched method produces 405.
 
+### Typed request bodies
+
+Use a direct call to `request.json<T>()` for an endpoint with a concrete input type. SilicTS compiles the schema once, keeps it across the asynchronous read and validates the bytes before returning data. The request body can be consumed only once. Invalid UTF-8, malformed JSON and schema failures produce HTTP 400. The existing 16 KiB body limit applies.
+
+```ts
+app.post('/samples', async (request, response) => {
+	const sample = await request.json<{ channel: u8; value: number }>({ unknownFields: 'reject' });
+	await response.text('Channel ' + sample.channel + ' received ' + sample.value);
+});
+```
+
+Omit the type argument to receive `JsonValue`. Undeclared fields are stripped for concrete objects unless the literal option above rejects them. Call the SDK method directly. A wrapper can supply a concrete schema. For a custom error response use `decode<T>(await request.bytes(), options)` with literal options, as in the [dashboard](../examples/wifi-server/routes.ts).
+
 For a lower-level server, use `@silicts/http.listen(options)` and `await server.serve(handler)`. The web application's `listen()` starts serving in the background and returns the server. `await server.close()` stops accepting and closes its connections. Asynchronous failures from an unhandled serving loop follow the normal application panic policy.
 
 ### Requests

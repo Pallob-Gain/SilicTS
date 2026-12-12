@@ -346,7 +346,7 @@ impl Control {
                     && text.chars().count() <= self.count
                     && text.len() <= 4096 =>
             {
-                Ok(Data::Text(text.clone()))
+                Ok(Data::Text(text.as_str().to_owned()))
             }
             (7 | 8, Value::Bool(value)) => Ok(Data::Bool(*value)),
             (9 | 14, Value::Number(value))
@@ -360,7 +360,7 @@ impl Control {
             (10, Value::String(text))
                 if valid_date(text, self.minimum as u32, self.maximum as u32) =>
             {
-                Ok(Data::Text(text.clone()))
+                Ok(Data::Text(text.as_str().to_owned()))
             }
             (11, Value::Array(series)) => {
                 let series = series.borrow();

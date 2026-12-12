@@ -18,7 +18,7 @@ test('filesystem imports are opt-in and cannot forge native file capabilities',(
 		assert.equal(binary.includes(Buffer.from('silicts.fs.')),false,'Unused filesystem import must not link native bindings');
 		assert.equal(binary.readUInt16LE(packageSections(binary).drives),0,'Unused filesystem import must not reserve board drives');
 	}
-	assert.throws(()=>compileSource(`import {fsRead} from '../sdk/fs/native';import type {NativeFileHandle} from '../sdk/fs/types';await fsRead(1 as unknown as NativeFileHandle,1,-1);`,options),/Type assertions cannot forge an opaque SDK native handle/);
+	assert.throws(()=>compileSource(`import {fsRead} from '../sdk/fs/native';import type {NativeFileHandle} from '../sdk/fs/types';await fsRead(1 as unknown as NativeFileHandle,1,-1);`,options),/a genuine sdk:filesystemHandle value is required/);
 });
 
 test('compiled filesystem performs bounded I/O, preserves data across mounts and returns recoverable errors',{timeout:60000},async()=>{

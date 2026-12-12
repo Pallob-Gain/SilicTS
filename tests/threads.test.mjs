@@ -2,11 +2,29 @@
 // Project license not yet selected.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, execute, runtime, iteratorWorkerSource, iteratorWorkerLogs } from './thread-fixtures.mjs';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/bytecode.mjs';
+import { patchInstruction } from './package-sections.mjs';
+import { fixture, execute, runtime, imports, iteratorWorkerSource, iteratorWorkerLogs } from './thread-fixtures.mjs';
 let files;
 before(() => { files = fixture(); });
 after(() => files.close());
 const run = (source, options) => execute(runtime, [files.compile(source).file], options);
+
+// Verify the strict program first. Then have its one-argument copy helper
+// return its input (r0) to reach the runtime guard without an unsafe cast.
+async function forceAlias(source, name, expected) {
+	const file = join(files.directory, name + '.uvm');
+	const {binary, sourceMap} = compileSourceArtifact(imports + '\n' + source, {fileName:file + '.ts',target:'desktop'});
+	const fn = sourceMap.functions.find(entry => entry.name === name);
+	assert.ok(fn, name);
+	writeFileSync(file, binary);
+	assert.deepEqual((await execute(runtime, [file])).logs, expected);
+	writeFileSync(file, patchInstruction(binary, fn.id, 0, [OP.RETURN, 0]));
+	return execute(runtime, [file], {fault:true});
+}
 
 test('workers restore protocol symbols and own custom iterators and generator frames', async () => {
     const result = await run(iteratorWorkerSource + "\nconsole.log('done');");
@@ -53,13 +71,13 @@ test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, 
 			echo.push(playlist.value);
 			return {count:tracks.length,first:tracks[0].tags[0]};
 		}
-		function report(summary:{count:number;first:string}){
+		function report(summary:{readonly count:number;readonly first:string}){
 			const list=playlist.value;
 			const signalled=latest.wait(1000);const pairs=queue.pop(1000);
 			console.log(summary.count,summary.first,list[0].title,list[1].added!.getTime(),
 				signalled.index,signalled.track.title,pairs[1][1],pairs.length);
 			let seconds=0;for(const track of list){seconds+=track.seconds;}
-			const renamed=list.map(track=>({...track,title:track.title+'!'}));renamed[0].tags=['b'];
+			const renamed=list.map(track=>({title:track.title+'!',seconds:track.seconds,tags:track.tags,added:track.added}));renamed[0].tags=['b'];
 			console.log('reads',seconds,Object.keys(list[1]).join(),'title' in list[0],Array.isArray(list),
 				list.indexOf(list[1]),list[0].tags.includes('a'),list.slice(1)[0].title,renamed[0].title,renamed[0].tags[0],list[0].tags[0]);
 			console.log('json',JSON.stringify(pairs),String(list[0].tags),list.length);
@@ -80,13 +98,19 @@ test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, 
 });
 
 test('received thread data rejects writes forced past its read-only types', async () => {
-	const result = await run(`
+	assert.throws(() => files.compile(`
 		const playlist=new Shared<{title:string}[]>([{title:'One'}]);
 		const track=playlist.value[0] as {title:string};
+		track.title='Changed';`), /Unsafe type assertion: readonly property title cannot become mutable/);
+	const result = await forceAlias(`
+		function mutableCopy(track:{readonly title:string}){return {title:track.title};}
+		const playlist=new Shared<{title:string}[]>([{title:'One'}]);
+		const track=mutableCopy(playlist.value[0]);
 		try{track.title='Changed';}catch(error){console.log('must not catch');}
-		console.log('must not run');`, {fault:true});
+		console.log('copy',track.title,playlist.value[0].title);console.log('done');`,
+		'mutableCopy', ['copy Changed One','done']);
 	assert.match(result.snapshots.at(-1).failure.message, /read-only/);
-	assert.ok(!result.logs.includes('must not catch'));
+	assert.deepEqual(result.logs, []);
 });
 
 test('Shared value, read, write and atomic update preserve cross-thread increments', async () => {
@@ -110,8 +134,8 @@ test('mutex protects a multi-operation transaction across real workers', async (
 test('Shared update and mutex finally release locks after explicit exceptions', async () => {
 	const result = await run(`
 		const value=new Shared<number>(5);const mutex=new Mutex();
-		try{value.update(current=>{throw new Error('update failed');});}catch(error){console.log('caught update');}
-		try{mutex.withLock(()=>{throw new Error('locked failed');});}catch(error){console.log('caught mutex');}
+		try{value.update((current):number=>{throw new Error('update failed');});}catch(error){console.log('caught update');}
+		try{mutex.withLock(():void=>{throw new Error('locked failed');});}catch(error){console.log('caught mutex');}
 		const worker=Thread.spawn(()=>mutex.withLock(()=>value.update(current=>current+2)));
 		console.log('after',await worker.join(),value.value);console.log('done');`);
 	assert.deepEqual(result.logs, ['caught update', 'caught mutex', 'after 7 7', 'done']);
@@ -182,7 +206,7 @@ test('owner waits on one queue settle in registration order', async () => {
 test('uncaught worker exception rejects join after async finally', async () => {
 	const result = await run(`
 		const finished=new Shared<boolean>(false);
-		const worker=Thread.spawn(async()=>{try{await Promise.resolve();throw new Error('worker failed');}finally{await Promise.resolve();finished.value=true;}});
+		const worker=Thread.spawn(async():Promise<void>=>{try{await Promise.resolve();throw new Error('worker failed');}finally{await Promise.resolve();finished.value=true;}});
 		try{await worker.join();}catch(error){console.log('caught',String(error));}
 		console.log('finally',finished.value);console.log('done');`);
 	assert.deepEqual(result.logs, ['caught Error: worker failed', 'finally true', 'done']);
@@ -231,7 +255,7 @@ test('requestStop wakes a worker blocked on a notification', async () => {
 test('reset and disposal stop unjoined busy workers before replacing their mount', async () => {
 	const result = await run(`
 		const started=new Shared<boolean>(false);
-		Thread.spawn(()=>{started.value=true;while(true){}});
+		Thread.spawn(():void=>{started.value=true;while(true){}});
 		while(!started.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
 		console.log('done');`, {reset:true});
 	assert.deepEqual(result.logs, ['done', 'done']);
@@ -248,7 +272,7 @@ test('nested workers use the child owner for asynchronous joins', async () => {
 
 test('leaving a manual mutex locked poisons it instead of silently exposing partial data', async () => {
 	const result = await run(`
-		const mutex=new Mutex();const worker=Thread.spawn(()=>{mutex.lock();throw new Error('partial');});
+		const mutex=new Mutex();const worker=Thread.spawn(():void=>{mutex.lock();throw new Error('partial');});
 		try{await worker.join();}catch(error){}
 		mutex.lock();console.log('must not run');`, {fault:true});
 	assert.match(result.snapshots.at(-1).failure.message,/poison/);
@@ -256,17 +280,26 @@ test('leaving a manual mutex locked poisons it instead of silently exposing part
 });
 
 test('shared wrappers cannot smuggle ordinary captures beyond the bounded transfer graph', async () => {
-	const result = await run(`
-		const shared=new Shared<number>(1);const extra:number[]=[];extra.length=65536;
+	assert.throws(() => files.compile(`
+		const shared=new Shared<number>(1);const extra:number[]=[];
 		(shared as unknown as {extra:number[]}).extra=extra;
-		await Thread.spawn(()=>shared.read()).join();console.log('must not run');`, {fault:true});
-	assert.match(result.snapshots.at(-1).failure.message,/capture|wrapper|thread/i);
-	assert.ok(!result.logs.includes('must not run'));
+		await Thread.spawn(()=>shared.read()).join();console.log('must not run');`), /unknown is not supported|Unsafe type assertion/);
+	// More than 512 entries would exceed the transfer graph limit. Reject
+	// the additional wrapper property before traversing the payload.
+	const result = await forceAlias(`
+		function ordinary(owner:Shared<number>){const extra:number[]=[];return {extra};}
+		const shared=new Shared<number>(1);const extra:number[]=[];
+		for(let i=0;i<513;i++)extra.push(i);
+		ordinary(shared).extra=extra;
+		console.log('result',await Thread.spawn(()=>shared.read()).join());console.log('done');`,
+		'ordinary', ['result 1','done']);
+	assert.match(result.snapshots.at(-1).failure.message,/thread capability wrappers cannot carry additional application properties/);
+	assert.deepEqual(result.logs, []);
 });
 
 test('a retained failed worker can be joined later without a premature unjoined error', async () => {
 	const result = await run(`
-		const worker=Thread.spawn(()=>{throw new Error('expected failure');});
+		const worker=Thread.spawn(():void=>{throw new Error('expected failure');});
 		await new Promise<void>(resolve=>setTimeout(resolve,40));
 		try{await worker.join();}catch(error){console.log('handled',String(error));}
 		console.log('done');`);

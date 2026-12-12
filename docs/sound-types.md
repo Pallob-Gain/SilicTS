@@ -94,11 +94,7 @@ function readNumber(value: number | u32): number {
 
 ## Narrow once at a boundary
 
-`JSON.parse` returns the closed `JsonValue` union (JSON scalars, arrays and objects). Writing an interface or an `as` assertion
-does not validate incoming JSON or create a class instance. Inspect the value,
-then construct the application value from validated fields. For bounded,
-recoverable parsing, `@silicts/json` supplies `tryParse`, `JsonValue` and
-`JsonObject`; its object lookups still include `undefined`.
+`JSON.parse(text)` returns the closed `JsonValue` union. Use `JSON.parse<T>(text)` for a concrete data schema, or `decode<T>(text)` from `@silicts/json` for a recoverable result with an error path and byte offset. An `as` assertion cannot validate the input. For dynamic requests, `tryParse` returns a bounded `JsonValue` and object lookups include `undefined`. See [typed JSON input](collections-guide.md#typed-json-input).
 
 General `JSON.stringify` can return `undefined`. Check that result before
 passing it to a string-only transport. Thrown values and Promise rejections must satisfy the concrete `Error` protocol:

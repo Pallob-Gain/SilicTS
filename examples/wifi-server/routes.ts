@@ -1,5 +1,6 @@
 // SilicTS dashboard routes and device data. Project license not selected.
 import { createApp } from '@silicts/web';
+import { decode } from '@silicts/json';
 import type { App as WebApp } from '@silicts/web';
 import type { GpioOutput } from '@silicts/hardware';
 import type { InterfaceInfo } from '@silicts/net';
@@ -15,12 +16,11 @@ function controlRoutes(app: WebApp, led: GpioOutput): void {
 		if (Number(request.headers['content-length'] ?? '0') > 128) {
 			await response.status(413).text('LED command exceeds 128 bytes'); return;
 		}
-		const command = await request.json();
-		if (command === null || typeof command !== 'object' || Array.isArray(command) || Object.keys(command).length !== 1) {
-			await response.status(400).text('Expected an object containing only led'); return;
+		const command = decode<{ led: boolean }>(await request.bytes(), { unknownFields: 'reject' });
+		if (!command.ok) {
+			await response.status(400).text('Expected a single boolean led property'); return;
 		}
-		const desired = command['led'];
-		if (typeof desired !== 'boolean') { await response.status(400).text('led must be a Boolean'); return; }
+		const desired = command.value.led;
 		// Setting an explicit value makes a repeated request safe to retry.
 		led.write(desired);
 		await response.json({ led: led.read() });

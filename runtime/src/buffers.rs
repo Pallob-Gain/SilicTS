@@ -1,5 +1,6 @@
 // uVM bounded byte storage and JavaScript binary views. Project license not selected.
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
+use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -610,10 +611,11 @@ impl Registry {
                 let target = buffer(args[0])?;
                 let (start, end) = text_range(args[2], args[3], target.length)?;
                 let data = target.backing.bytes.borrow();
-                Ok(Value::String(decode(
+                let text = decode(
                     &data[target.offset + start..target.offset + end],
                     encoding(args[1])?,
-                )?))
+                )?;
+                Ok(Value::String(text.as_ref().into()))
             }
             16 => match args[0] {
                 // Native I/O produces immutable byte buffers. Copy bytes in one
@@ -840,7 +842,7 @@ impl Registry {
                     }
                     text.push_str(&item);
                 }
-                Ok(Value::String(text))
+                Ok(Value::String(text.into()))
             }
             29 => {
                 let kind = index(args[1], 0)?;
@@ -1079,6 +1081,46 @@ pub(super) fn element(value: &Value, index: usize) -> Result<Value> {
         _ => Err("expected a typed array or byte buffer".into()),
     }
 }
+/// Read-only window for the verified AOT loop contract. The owner frame
+/// keeps the view and its fixed-length backing live. DataView is accessible
+/// only after a successful numeric operation. Its bracket reads always fail
+/// before this point. Other widths and result tags keep the ordinary accessor.
+pub(super) fn byte_window(target: &Value) -> Option<(*const u8, u32)> {
+    let Value::ByteView(view) = target else { return None };
+    if !matches!(view.kind, 1 | 2 | 9 | 10) || view.length == 0 {
+        return None;
+    }
+    let data = view.backing.bytes.try_borrow().ok()?;
+    let bytes = data.get(view.offset..view.offset.checked_add(view.length)?)?;
+    Some((bytes.as_ptr(), u32::try_from(bytes.len()).ok()?))
+}
+
+/// PackedArray backing uses the target byte order. Return the element count,
+/// not the byte length. A matching width alone is insufficient (u32 vs f32).
+pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32)> {
+    let Value::ByteView(view) = target else { return None };
+    if u32::from(primitive_kind(view.kind)?) != kind || view.length == 0 {
+        return None;
+    }
+    let size = view.length.checked_mul(view.width())?;
+    let data = view.backing.bytes.try_borrow().ok()?;
+    let bytes = data.get(view.offset..view.offset.checked_add(size)?)?;
+    Some((bytes.as_ptr(), u32::try_from(view.length).ok()?))
+}
+
+/// Exclusive byte window for a checked, effect-isolated numeric writer.
+/// Obtain the pointer from a mutable borrow, with the same slice bounds as
+/// write_number. No RefCell borrow may span the generated code.
+pub(super) fn byte_store_window(target: &Value) -> Option<(*mut u8, u32)> {
+    let Value::ByteView(view) = target else { return None };
+    if !matches!(view.kind, 9 | 10) || view.length == 0 {
+        return None;
+    }
+    let mut data = view.backing.bytes.try_borrow_mut().ok()?;
+    let bytes = data.get_mut(view.offset..view.offset.checked_add(view.length)?)?;
+    Some((bytes.as_mut_ptr(), u32::try_from(bytes.len()).ok()?))
+}
+
 /// Shared bracket semantics for buffered operations and native scalar reads.
 #[inline]
 pub(super) fn read_index(target: &Value, index: &Value, checked: bool) -> Result<Value> {
@@ -1228,8 +1270,11 @@ fn encoding(v: &Value) -> Result<Encoding> {
     if null(v) {
         return Ok(Encoding::Utf8);
     }
-    Ok(match string(v)?.to_ascii_lowercase().as_str() {
-        "utf8" | "utf-8" => Encoding::Utf8,
+    let name = string(v)?;
+    if name.eq_ignore_ascii_case("utf8") || name.eq_ignore_ascii_case("utf-8") {
+        return Ok(Encoding::Utf8);
+    }
+    Ok(match name.to_ascii_lowercase().as_str() {
         "hex" => Encoding::Hex,
         "base64" => Encoding::Base64,
         "latin1" | "binary" => Encoding::Latin1,
@@ -1299,10 +1344,22 @@ fn hex(b: u8) -> Option<u8> {
 }
 // Share the existing bounded decoder with sealed Buffer ToPrimitive conversion.
 #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
-pub(super) fn utf8_text(value: &Value) -> Result<String> {
-    decode(bytes(value)?.as_ref(), Encoding::Utf8)
+pub(super) fn utf8_text(value: &Value) -> Result<crate::Str> {
+    let data = bytes(value)?;
+    let text = decode(data.as_ref(), Encoding::Utf8)?;
+    Ok(text.as_ref().into())
 }
-fn decode(bytes: &[u8], enc: Encoding) -> Result<String> {
+fn decode(bytes: &[u8], enc: Encoding) -> Result<Cow<'_, str>> {
+    // UTF-8 replacement can only grow this byte count. Borrow valid spans
+    // until the immutable value copies them, never across a buffer mutation.
+    if enc == Encoding::Utf8 {
+        if bytes.len() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Ok(Cow::Borrowed(text));
+        }
+    }
     let max = match enc {
         Encoding::Hex => bytes.len().saturating_mul(2),
         Encoding::Base64 => bytes.len().div_ceil(3).saturating_mul(4),
@@ -1399,7 +1456,7 @@ fn decode(bytes: &[u8], enc: Encoding) -> Result<String> {
             }
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 #[cfg(test)]
@@ -1425,6 +1482,46 @@ mod tests {
 
     fn primitive(kind: u8, bits: u64) -> Value {
         Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap())
+    }
+
+    #[test]
+    fn byte_window_respects_view_bounds_and_number_representation() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(8)]);
+        let view = array(&mut registry, 1, backing.clone(), 2, 3);
+        invoke(&mut registry, 37, &[view.clone(), n(0), n(255)]);
+        invoke(&mut registry, 37, &[view.clone(), n(2), n(7)]);
+        let (ptr, len) = byte_window(&view).unwrap();
+        assert_eq!(len, 3);
+        // SAFETY: the view is live and unchanged throughout these loads.
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len as usize) }, &[255, 0, 7]);
+        assert!(byte_window(&array(&mut registry, 0, backing.clone(), 2, 3)).is_none());
+        assert!(byte_window(&array(&mut registry, 4, backing.clone(), 2, 3)).is_none());
+        let data_view = array(&mut registry, 9, backing.clone(), 3, 2);
+        assert_eq!(byte_window(&data_view).unwrap().1, 2);
+        assert!(read_index(&data_view, &n(0), true).is_err());
+        assert!(byte_window(&array(&mut registry, 1, backing, 0, 0)).is_none());
+        let buffer = invoke(&mut registry, 17, &[n(4), Value::Null, Value::Null]);
+        assert_eq!(byte_window(&buffer).unwrap().1, 4);
+    }
+
+    #[test]
+    fn packed_window_requires_exact_kind_and_reports_the_subview_in_elements() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(16)]);
+        let view = invoke(&mut registry, 31, &[n(5), backing.clone(), n(4), n(2)]);
+        invoke(&mut registry, 37, &[view.clone(), n(1), primitive(5, 0x81234567)]);
+        let (ptr, length) = packed_window(&view, 5).unwrap();
+        assert_eq!(length, 2);
+        // SAFETY: this unchanged subview owns two native-endian u32s.
+        assert_eq!(unsafe { ptr.add(4).cast::<u32>().read_unaligned() }, 0x81234567);
+        for wrong in [0, 1, 6, 9, 261] {
+            assert!(packed_window(&view, wrong).is_none());
+        }
+        let ordinary = array(&mut registry, 6, backing.clone(), 4, 2);
+        assert!(packed_window(&ordinary, 5).is_none());
+        let empty = invoke(&mut registry, 31, &[n(5), backing, n(4), n(0)]);
+        assert!(packed_window(&empty, 5).is_none());
     }
 
     #[test]
@@ -1802,7 +1899,7 @@ mod tests {
             11,
             &[
                 buffer.clone(),
-                Value::String(String::new()),
+                Value::String("".into()),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1897,6 +1994,33 @@ mod tests {
     }
 
     #[test]
+    fn utf8_decoding_borrows_valid_spans_but_returns_immutable_text() {
+        let valid = "a\u{1f3b5}";
+        assert!(matches!(decode(valid.as_bytes(), Encoding::Utf8), Ok(Cow::Borrowed(_))));
+        let bytes = [0xff, b'a', 0xf0, 0x9f, 0x8e, 0xb5, 0x80];
+        assert_eq!(decode(&bytes, Encoding::Utf8).unwrap(), "\u{fffd}a\u{1f3b5}\u{fffd}");
+        let mut registry = Registry::default();
+        let buffer = registry.copy_bytes(&bytes, 10, 0).unwrap();
+        let Value::String(text) = invoke(
+            &mut registry,
+            15,
+            &[buffer.clone(), Value::String("uTf-8".into()), n(1), n(6)],
+        ) else {
+            panic!("Buffer.toString should produce text");
+        };
+        view(&buffer).unwrap().backing.bytes.borrow_mut().fill(0);
+        assert_eq!(text, valid);
+        assert_eq!(text.utf16_len(), 3);
+        let mut limit = vec![b'x'; MAX_STRING_BYTES];
+        assert!(matches!(decode(&limit, Encoding::Utf8), Ok(Cow::Borrowed(_))));
+        limit[0] = 0xff;
+        assert!(decode(&limit, Encoding::Utf8).is_err());
+        limit[0] = b'x';
+        limit.push(b'x');
+        assert!(decode(&limit, Encoding::Utf8).is_err());
+    }
+
+    #[test]
     fn byte_text_encodings_and_write_never_split_utf8() {
         let mut registry = Registry::default();
         for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Latin1] {
@@ -1966,7 +2090,7 @@ mod tests {
             .map(|_| {
                 native
                     .asynchronous
-                    .cell(Value::String("x".repeat(MAX_STRING_BYTES)))
+                    .cell(Value::String("x".repeat(MAX_STRING_BYTES).into()))
                     .unwrap()
             })
             .collect::<Vec<_>>();

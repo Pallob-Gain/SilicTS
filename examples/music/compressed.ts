@@ -57,6 +57,10 @@ export async function fileReader(path: string): Promise<EncodedReader> {
 }
 /** At most two bounded SDK chunks: current bytes plus one lookahead read.
  * Native decoding owns its independent 64 KiB encoded ring. */
+interface EncodedSink {
+	write(bytes: Buffer, timeoutMs?: number): Promise<number>;
+	finish(timeoutMs?: number): Promise<void>;
+}
 export interface FeedControl { paused: boolean; stopped: boolean; pauseEpoch: u32 }
 function sleep(): Promise<void> { return new Promise<void>(resolve => setTimeout(resolve, 50)); }
 // Only a paused producer allocates this waiter. The running path proceeds
@@ -70,7 +74,7 @@ async function readAhead(reader: EncodedReader): Promise<PrefetchedChunk> {
 	try { return {bytes: await reader.read(), failed: false, error: undefined}; }
 	catch (error) { return {bytes: null, failed: true, error}; }
 }
-async function writeChunk(decoder: EncodedAudio, bytes: Buffer, control: FeedControl): Promise<boolean> {
+async function writeChunk(decoder: EncodedSink, bytes: Buffer, control: FeedControl): Promise<boolean> {
 	let offset = 0;
 	while (offset < bytes.length) {
 		while (control.paused && !control.stopped) await waitUntilResumed(control);
@@ -88,7 +92,7 @@ async function writeChunk(decoder: EncodedAudio, bytes: Buffer, control: FeedCon
 	}
 	return true;
 }
-async function finishStream(decoder: EncodedAudio, control: FeedControl): Promise<void> {
+async function finishStream(decoder: EncodedSink, control: FeedControl): Promise<void> {
 	while (!control.stopped) {
 		while (control.paused && !control.stopped) await waitUntilResumed(control);
 		if (control.stopped) return;
@@ -101,7 +105,7 @@ async function finishStream(decoder: EncodedAudio, control: FeedControl): Promis
 		}
 	}
 }
-export async function feed(reader: EncodedReader, decoder: EncodedAudio, control: FeedControl): Promise<void> {
+export async function feed(reader: EncodedReader, decoder: EncodedSink, control: FeedControl): Promise<void> {
 	let pending: Promise<PrefetchedChunk> | null = null;
 	try {
 		while (control.paused && !control.stopped) await waitUntilResumed(control);

@@ -1,0 +1,101 @@
+// SilicTS UVM38 dense numeric callback lowering. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { VALUE } from '../compiler/library.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { instructionOffset } from './package-sections.mjs';
+
+async function check(t, source, expected, packageVersion = 38) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'reduce.ts', packageVersion });
+	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
+		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'list-reduce-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'app.uvm');
+	await writeFile(input, binary);
+	const result = spawnSync(runtime, [input], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+	assert.ifError(result.error);
+	assert.equal(result.status, 0, result.stderr);
+	const frames = decodeOutput(result.stdout);
+	assert.equal(frames.length, 2);
+	for (const frame of frames) {
+		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+		assert.deepEqual(frame.logs, expected);
+	}
+	return sourceMap.functions.flatMap(({ id }) => {
+		const base = instructionOffset(binary, id);
+		return Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => {
+			const p = base + pc * 8;
+			return { op: binary[p], b: binary.readUInt16LE(p + 2), c: binary.readUInt32LE(p + 4) };
+		});
+	});
+}
+
+const list = i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST;
+const ordered = `
+function ordered() {
+	const a = [1, 3, 4], alias = a;
+	let seed = 19;
+	const total = alias.reduce((sum, value, index) => sum - value + index, seed);
+	const digits = [2, 3].map(x => x * 2).reduce<number>((sum, x) => sum * 10 + x, 1);
+	const empty: number[] = [];
+	const zero = empty.reduce((sum, x) => sum + x, -0);
+	const literal = [5, 7].reduce((sum, x) => sum / 2 + x, 4);
+	console.log(total, seed, digits, 1 / zero, literal);
+}
+ordered();
+`;
+
+test('numeric reduce preserves order, index, the seed binding and empty negative zero', async t => {
+	const expected = ['14 19 146 -Infinity 10.5'];
+	const code = await check(t, ordered, expected);
+	assert.equal(code.filter(list).length, 5);
+	assert.equal(code.filter(i => i.op === OP.SEQ_OP && i.c === 0).length, 5);
+	assert.equal(code.filter(i => i.op === OP.SEQ_GET).length, 5);
+	assert.equal(code.filter(i => i.op === OP.SEQ_SET).length, 1); // map only
+	assert.ok(!code.some(i => [OP.CLOSURE, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
+	const legacy = await check(t, ordered, expected, 37);
+	assert.ok(!legacy.some(list));
+	assert.ok(legacy.some(i => i.op === OP.INVOKE));
+});
+
+test('reduce keeps ordinary dispatch for effects, captures, missing or non-number seeds and escapes', async t => {
+	const code = await check(t, `
+		const a = [1];
+		function seed() { a.push(3); return 7; }
+		const extra = 4;
+		const b = [2], c = [2, 3], d = [1, 2], e = [1, 2], alias = e;
+		const sum = a.reduce((x, y) => x + y, seed());
+		const captured = b.reduce((x, y) => x + y + extra, 0);
+		const product = c.reduce((x, y) => x * y);
+		const modified = d.reduce((x, y, i, source) => {
+			if (i === 0) { source[1] = 5; source.push(6); }
+			return x + y;
+		}, 0);
+		console.log(sum, captured, product, modified, d.length);
+		console.log(e.reduce((x, y) => x + y, 0), alias.join(','));
+		const f = [1, 2], g = [1, 2], h = [1, 2];
+		console.log(f.reduce((x, y) => x + '!', 'hello'),
+			g?.reduce((x, y) => x + y, 3),
+			h.reduce((x, y) => x + i32(y), i32(1)));
+	`, ['11 6 6 6 3', '3 1,2', 'hello!! 6 4']);
+	assert.ok(!code.some(list));
+	assert.ok(code.some(i => i.op === OP.INVOKE));
+});
+
+test('single numeric pushes use direct operands and preserve alias and evaluation order', async t => {
+	const source = `
+		const a: number[] = [], b = a;
+		const len = a.push(b.push(4) + 4);
+		console.log(len, a.length, b.pop() ?? 17, a.pop() ?? 19, b.pop() ?? 23);
+	`;
+	const code = await check(t, source, ['2 2 5 4 23']);
+	assert.equal(code.filter(i => i.op === OP.SEQ_OP && i.c >>> 16 === 1).length, 2);
+	assert.ok(!code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.PUSH));
+});

@@ -1,0 +1,296 @@
+// SilicTS typed field loops. Project license not selected.
+//! A loop can reuse invariant reads or write one scalar field directly.
+//! The first executed access checks each field at its own PC. Cache lifetime
+//! is limited to one invocation. Calls, suspension and handlers are barriers.
+//! A writable slot lease excludes every other heap operation in the loop.
+use crate::ir::{Function, Operation};
+use crate::values::{reads, writes};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    ReuseRead,
+    ReloadAfterStore(usize),
+    ScalarStore,
+}
+
+#[derive(Default)]
+pub(crate) struct Loops(BTreeMap<usize, Access>);
+
+impl Loops {
+    pub(crate) fn analyze(
+        function: &Function,
+        pure: &[bool],
+        native_pair: impl Fn(usize, usize, usize, usize) -> bool,
+    ) -> Self {
+        let mut result = Self::default();
+        if function.is_async
+            || function.is_generator
+            || !function.handlers.is_empty()
+            || function.blocks.iter().any(|block| block.catch.is_some())
+        {
+            return result;
+        }
+        // Every way to revisit the access crosses a backward edge. Exclude
+        // overlapping ranges, including an outer loop which might replace
+        // the receiver between executions of an otherwise pure inner loop.
+        let mut edges = Vec::new();
+        let mut store_sources = vec![false; function.registers];
+        let mut managed_reads = vec![false; function.registers];
+        let mut definitions = vec![0u8; function.registers];
+        let mut native_sources = vec![true; function.registers];
+        native_sources[..function.arity].fill(false);
+        for block in &function.blocks {
+            let target = match block.operation {
+                Operation::Jump { target } => target,
+                Operation::Branch { when_false, .. } => when_false,
+                _ => usize::MAX,
+            };
+            if target <= block.pc {
+                edges.push((target, block.pc));
+            }
+            for reg in writes(block.operation).into_iter().flatten() {
+                definitions[reg] = definitions[reg].saturating_add(1);
+            }
+            if !pure[block.pc] {
+                reads(block.operation, |reg| managed_reads[reg] = true);
+                for reg in writes(block.operation).into_iter().flatten() {
+                    native_sources[reg] = false;
+                }
+                // The value of a direct store can stay out of the managed
+                // frame only if no other effect ever consumes that register.
+                if let Operation::Value {
+                    opcode: 74, a, b, ..
+                } = block.operation
+                {
+                    native_sources[b] = false;
+                    if store_sources[a] {
+                        native_sources[a] = false;
+                    }
+                    store_sources[a] = true;
+                } else {
+                    reads(block.operation, |reg| native_sources[reg] = false);
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut previous_end = None;
+        for (index, &(start, end)) in edges.iter().enumerate() {
+            let overlaps = previous_end.is_some_and(|last| start <= last)
+                || edges.get(index + 1).is_some_and(|&(next, _)| next <= end);
+            previous_end = Some(previous_end.unwrap_or(0).max(end));
+            if overlaps {
+                continue;
+            }
+            let region = &function.blocks[start..=end];
+            if region
+                .iter()
+                .any(|block| matches!(block.operation, Operation::Call { .. }))
+            {
+                continue;
+            }
+            let mut effects = region.iter().filter(|block| !pure[block.pc]);
+            let Some(first) = effects.next() else {
+                continue;
+            };
+            if let Operation::Value {
+                opcode: 74,
+                a,
+                b,
+                c,
+            } = first.operation
+            {
+                // A second operation could alias or invalidate the borrowed
+                // slot. Its address never crosses a second heap access.
+                if effects.next().is_none()
+                    && a != b
+                    && (1..=12).contains(&((c >> 16) & 255))
+                    && native_sources[a]
+                    && !region
+                        .iter()
+                        .any(|block| writes(block.operation).contains(&Some(b)))
+                {
+                    result.0.insert(first.pc, Access::ScalarStore);
+                }
+                continue;
+            }
+            // In a read/modify/write loop, borrow only on the first successful
+            // write. A path can read without reaching the write (read-only
+            // properties and zero trips must still work). From then on every
+            // read uses that very address. No alias, second field, or managed
+            // consumer of the stale read result can cross the lease.
+            if let Operation::Value { opcode: 73, a: dst, b, c } = first.operation {
+                let mut rest = effects.clone();
+                if let Some(store) = rest.next() {
+                    if let Operation::Value { opcode: 74, a: src, b: receiver, c: field } = store.operation {
+                        if rest.next().is_none()
+                            && receiver == b && field == c && (1..=12).contains(&((c >> 16) & 255))
+                            && dst >= function.arity && definitions[dst] == 1 && !managed_reads[dst]
+                            && src != b && native_sources[src]
+                            && !region.iter().any(|block| writes(block.operation).contains(&Some(b)))
+                            && native_pair(first.pc, dst, src, c)
+                        {
+                            result.0.insert(first.pc, Access::ReloadAfterStore(store.pc));
+                            result.0.insert(store.pc, Access::ScalarStore);
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Checked own-field reads cannot invoke accessors or mutate the
+            // object. They can alias one another and execute conditionally.
+            // Cache each site only if no definition can replace its receiver
+            // or its result, including other reads sharing the same register.
+            let reads = std::iter::once(first).chain(effects);
+            if !reads
+                .clone()
+                .all(|block| matches!(block.operation, Operation::Value { opcode: 73, .. }))
+            {
+                continue;
+            }
+            let mut definitions = vec![0u8; function.registers];
+            for block in region {
+                for reg in writes(block.operation).into_iter().flatten() {
+                    definitions[reg] = definitions[reg].saturating_add(1);
+                }
+            }
+            for block in reads {
+                let Operation::Value { a, b, .. } = block.operation else {
+                    unreachable!()
+                };
+                if definitions[b] == 0 && definitions[a] == 1 {
+                    result.0.insert(block.pc, Access::ReuseRead);
+                }
+            }
+        }
+        result
+    }
+
+    pub(crate) fn at(&self, pc: usize) -> Option<Access> {
+        self.0.get(&pc).copied()
+    }
+
+    pub(crate) fn entry(&self, out: &mut String) {
+        for (&pc, access) in &self.0 {
+            match access {
+                Access::ReuseRead => {
+                    writeln!(out,
+                    "  %field_loaded_{pc} = alloca i1\n  store i1 false, ptr %field_loaded_{pc}")
+                }
+                Access::ReloadAfterStore(_) => continue,
+                Access::ScalarStore => writeln!(
+                    out,
+                    "  %field_ptr_{pc} = alloca ptr\n  store ptr null, ptr %field_ptr_{pc}"
+                ),
+            }
+            .unwrap();
+        }
+    }
+}
+
+pub(crate) fn reuse_read(out: &mut String, pc: usize) {
+    // A failed first access terminates this invocation. There is no
+    // continuation which can observe the flag on that edge.
+    writeln!(
+        out,
+        "  %seen_field_{pc} = load i1, ptr %field_loaded_{pc}
+  br i1 %seen_field_{pc}, label %pc_{next}, label %first_field_{pc}
+first_field_{pc}:
+  store i1 true, ptr %field_loaded_{pc}",
+        next = pc + 1
+    )
+    .unwrap();
+}
+
+fn storage(kind: u8) -> (&'static str, u32) {
+    match kind {
+        1..=10 => (
+            crate::primitive::llvm(kind),
+            (crate::primitive::width(kind) / 8).min(4),
+        ),
+        11 => ("double", 4),
+        12 => ("i8", 1),
+        _ => unreachable!("verified field kind"),
+    }
+}
+
+// The first read takes the ordinary checked path at its own PC. Later
+// iterations use the slot acquired by the paired store. Only scalar locals
+// consume this result, so its managed copy is never read.
+pub(crate) fn reload(out: &mut String, pc: usize, store: usize, a: usize, c: usize) {
+    let kind = (c >> 16) as u8;
+    let (ty, align) = storage(kind);
+    writeln!(out, "  %source_{pc} = load ptr, ptr %field_ptr_{store}
+  %unleased_{pc} = icmp eq ptr %source_{pc}, null
+  br i1 %unleased_{pc}, label %checked_field_{pc}, label %read_field_{pc}
+read_field_{pc}:
+  %field_value_{pc} = load {ty}, ptr %source_{pc}, align {align}").unwrap();
+    if kind == 12 {
+        writeln!(out, "  %field_flag_{pc} = trunc i8 %field_value_{pc} to i1
+  store i1 %field_flag_{pc}, ptr %r{a}").unwrap();
+    } else {
+        writeln!(out, "  store {ty} %field_value_{pc}, ptr %r{a}").unwrap();
+    }
+    writeln!(out, "  store i1 false, ptr %dirty_{a}
+  br label %pc_{}
+checked_field_{pc}:", pc + 1).unwrap();
+}
+
+pub(crate) fn scalar_store(
+    out: &mut String,
+    pc: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    unsigned: bool,
+) {
+    writeln!(
+        out,
+        "  %slot_{pc} = load ptr, ptr %field_ptr_{pc}
+  %first_store_{pc} = icmp eq ptr %slot_{pc}, null
+  br i1 %first_store_{pc}, label %resolve_field_{pc}, label %write_field_{pc}
+resolve_field_{pc}:
+  %address_{pc} = call ptr @uvm_aot_scalar_field_slot(ptr %ctx, i32 {b}, i32 {c})
+  %invalid_field_{pc} = icmp eq ptr %address_{pc}, null
+  store ptr %address_{pc}, ptr %field_ptr_{pc}
+  br i1 %invalid_field_{pc}, label %field_failed_{pc}, label %write_field_{pc}
+field_failed_{pc}:
+  store i32 2, ptr %exit_status
+  br label %exit
+write_field_{pc}:
+  %destination_{pc} = load ptr, ptr %field_ptr_{pc}"
+    )
+    .unwrap();
+    let kind = (c >> 16) as u8;
+    let (ty, align) = storage(kind);
+    if unsigned {
+        debug_assert_eq!(kind, 11);
+        writeln!(
+            out,
+            "  %index_{pc} = load i32, ptr %r{a}
+  %stored_{pc} = uitofp i32 %index_{pc} to double"
+        )
+        .unwrap();
+    } else if kind == 12 {
+        writeln!(
+            out,
+            "  %flag_{pc} = load i1, ptr %r{a}
+  %stored_{pc} = zext i1 %flag_{pc} to i8"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "  %stored_{pc} = load {ty}, ptr %r{a}").unwrap();
+    }
+    writeln!(
+        out,
+        "  store {ty} %stored_{pc}, ptr %destination_{pc}, align {align}
+  br label %pc_{}",
+        pc + 1
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+#[path = "heap_tests.rs"]
+mod tests;

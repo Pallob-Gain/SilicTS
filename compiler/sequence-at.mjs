@@ -26,8 +26,16 @@ export function sequenceReference(library, fn, node, type) {
 	// Capture the receiver and index only once, before a right-hand side
 	// or a callback can mutate the original references.
 	const object = fn.expression(node.expression);
-	// Even a key with the singleton type 'length' can call user code.
-	if (length && argument && !ts.isStringLiteralLike(argument)) fn.expression(argument);
+	// A call or getter can return a stale asserted key. Evaluate it once,
+	// before the RHS, and require the promised key before using length.
+	if (length && argument && !ts.isStringLiteralLike(argument)) {
+		const actual = fn.expression(argument), match = fn.register(argument);
+		fn.emit(OP.EQ, match, actual, fn.loadConstant('length', argument), argument);
+		fn.emit(OP.NOT, match, match, 0, argument);
+		const valid = fn.emit(OP.JUMP_FALSE, match);
+		fn.emit(OP.PANIC, 2, 0, 0, argument); // Unreachable for a valid singleton key.
+		fn.patch(valid);
+	}
 	const index = length ? undefined : fn.expression(argument);
 	return {
 		object, key: index,

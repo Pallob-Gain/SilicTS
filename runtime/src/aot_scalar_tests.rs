@@ -44,7 +44,7 @@ fn with_function_machine(
         live_strings: &mut live_strings,
         native: &mut native,
         function_id: 0,
-        registers,
+        registers: registers.into(),
         register_strings,
         retained_storage: None,
         suspended: Vec::new(),
@@ -345,7 +345,7 @@ fn scalar_entry_packs_sparse_registers_and_rejects_budgeted_entry_before_writing
                 assert_eq!(tags, [99; 6]);
                 assert_eq!(bits, [17; 6]);
             }
-            assert_eq!(machine.registers, registers);
+            assert_eq!(machine.registers[..], registers);
             assert_eq!(machine.metrics.instructions, 0);
         });
     }
@@ -379,7 +379,7 @@ fn scalar_entry_slots_preserve_list_order_and_check_the_resume_pc_before_writing
                 assert_eq!(tags, [99; 7]);
                 assert_eq!(bits, [17; 7]);
             }
-            assert_eq!(machine.registers, registers);
+            assert_eq!(machine.registers[..], registers);
             assert_eq!(machine.metrics.instructions, 0);
         });
     }
@@ -479,14 +479,14 @@ fn undefined_guard_accepts_only_initialized_undefined_without_effects() {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
             machine.error = Some(ExecutionError::Trap("existing error".into()));
             machine.metrics.instructions = 17;
-            let before = machine.registers.clone();
+            let before = machine.registers.to_vec();
             assert_eq!(uvm_aot_is_undefined(ctx, 1), 1);
             // Absent (omitted direct-call argument), out-of-range and every
             // other kind, including null and falsy values, are not undefined.
             for register in [0, 2, 3, 4, 5, 6, u32::MAX] {
                 assert_eq!(uvm_aot_is_undefined(ctx, register), 0);
             }
-            assert_eq!(machine.registers, before);
+            assert_eq!(machine.registers[..], before);
             assert_eq!(machine.metrics.instructions, 17);
             assert!(matches!(
                 &machine.error,
@@ -512,7 +512,7 @@ fn register_presence_distinguishes_missing_slots_from_initialized_non_scalar_val
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
             machine.error = Some(ExecutionError::Trap("existing error".into()));
             machine.metrics.instructions = 17;
-            let before = machine.registers.clone();
+            let before = machine.registers.to_vec();
             for register in [0, 6, u32::MAX] {
                 assert_eq!(uvm_aot_register_initialized(ctx, register), 0);
             }
@@ -523,7 +523,7 @@ fn register_presence_distinguishes_missing_slots_from_initialized_non_scalar_val
             assert_eq!(uvm_aot_try_get_number(ctx, 3, &mut output), 0);
             assert_eq!(uvm_aot_register_initialized(ctx, 3), 1);
             assert_eq!(output, 99.0);
-            assert_eq!(machine.registers, before);
+            assert_eq!(machine.registers[..], before);
             assert_eq!(machine.metrics.instructions, 17);
             assert_eq!(machine.register_strings, "strict fallback".len());
             assert!(matches!(
@@ -926,7 +926,7 @@ fn raw_scalar_layout_is_stable_and_guards_preserve_exact_bits() {
             wide
         );
         assert_eq!(machine.metrics.instructions, 1);
-        assert_eq!(machine.registers, vec![None]);
+        assert_eq!(machine.registers[..], vec![None]);
         assert!(machine.suspended.is_empty());
     });
     with_compiled_machine(vec![None], 100, Some(&compiled), |machine| {
@@ -1015,7 +1015,7 @@ fn scalar_adapters_keep_cancellation_depth_and_canonical_result_checks() {
             .unwrap()
             .is_err());
         assert_eq!(machine.metrics.instructions, 1);
-        assert_eq!(machine.registers, vec![None]);
+        assert_eq!(machine.registers[..], vec![None]);
     });
     let declined = scalar_table(decline_scalar, 7);
     with_compiled_machine(vec![None], 0, Some(&declined), |machine| {
@@ -1200,7 +1200,7 @@ fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
     target.modern_values = true;
     for asynchronous in [false, true] {
         with_function_machine(&[target.clone()], vec![None], 0, None, |machine| {
-            let text = "owned call argument".repeat(128);
+            let text = crate::text::Str::from("owned call argument".repeat(128));
             let original = text.as_ptr();
             let result = machine
                 .call_values(0, vec![Value::String(text)], asynchronous)
@@ -1210,12 +1210,12 @@ fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
                 assert_eq!(
                     text.as_ptr(),
                     original,
-                    "callee must own the original String allocation"
+                    "callee must retain the original text allocation"
                 );
             } else if let Value::Promise(promise) = result {
                 assert!(asynchronous);
                 let promise = promise.borrow();
-                let async_state::Settlement::Fulfilled(Value::String(text)) = &promise.state else {
+                let async_state::PromiseState::Fulfilled { value: Value::String(text), .. } = &promise.state else {
                     panic!("expected fulfilled string");
                 };
                 assert_eq!(
@@ -1545,7 +1545,7 @@ fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
             .unwrap();
         assert!(machine.retained_storage.is_none());
         assert!(matches!(&promise.borrow().state,
-            async_state::Settlement::Fulfilled(Value::String(text)) if text == "settled"));
+            async_state::PromiseState::Fulfilled { value: Value::String(text), .. } if text == "settled"));
     });
 }
 
@@ -1605,7 +1605,7 @@ fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_de
         machine.base_depth = 29;
         assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
         assert_eq!(machine.metrics.instructions, 0);
-        assert_eq!(machine.registers, vec![None]);
+        assert_eq!(machine.registers[..], vec![None]);
         machine.base_depth = 28;
         assert_eq!(
             machine

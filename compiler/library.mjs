@@ -1,6 +1,7 @@
 // SilicTS ordinary values and source-library lowering. Project license not selected.
 import ts from 'typescript';
 import { recordLayout } from './records.mjs';
+import { jsonSchema, requestSchema } from './json-schema.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -14,13 +15,15 @@ import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
 import { sequenceAt, sequenceReference } from './sequence-at.mjs';
+import { emitNumberCallback } from './number-map.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
 	INDEX_OF: 12, INCLUDES: 13, JOIN: 14, REVERSE: 15, CONCAT: 16, ASSIGN: 17,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
-	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44 });
+	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
+	NUMBER_LIST: 212, NUMBER_POP_OR: 213 });
 
 // Name and type lookup can see through every assertion. Runtime evaluation
 // must stop at each checked non-null assertion in a typed package.
@@ -154,6 +157,80 @@ export class LibraryLanguage {
 			checker.getIndexTypeOfType(type, ts.IndexKind.String);
 		return !!element && !checker.isTypeAssignableTo(checker.getUndefinedType(), element);
 	}
+	struct(fn, node, layout, prototype, values) {
+		this.use(fn, node);
+		return fn.callValues(OP.STRUCT_NEW, this.compiler.constant(layout, node), [prototype, ...values], node);
+	}
+	// Bind one register per field. Scalar operations can stay native and
+	// reference fields retain the original rooted value without a container.
+	promoteRecord(fn, declaration) {
+		const heap = this.compiler.typedHeap, plan = heap?.localRecords?.get(declaration);
+		if (!plan || fn.fixedRegisters || fn.async || fn.generator || fn.local(declaration.name) ||
+			this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(declaration.name))) return false;
+		const { node, keys, sites } = plan;
+		// Only erased, copy-only constructors have no prototype work,
+		// side effects or class-initialization check left at the new site.
+		const literal = ts.isObjectLiteralExpression(node);
+		if (!literal && !heap.layouts.has(node)) return false;
+		const slots = new Map();
+		for (const [index, key] of keys.entries()) {
+			const field = literal ? node.properties[index] : node.arguments[index];
+			const value = literal && ts.isShorthandPropertyAssignment(field)
+				? this.shorthand(fn, field) : fn.expression(literal ? field.initializer : field);
+			const slot = fn.register(field);
+			fn.emit(OP.MOVE, slot, value, 0, field);
+			slots.set(key, slot);
+		}
+		fn.recordSlots ??= new Map();
+		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
+		for (const [call] of plan.projected) fn.recordSlots.set(call, slots);
+		return true;
+	}
+	inlineFieldCall(fn, node, plan) {
+		const slots = fn.recordSlots?.get(node);
+		// Read the receiver once, including a possible TDZ check on a cell.
+		const object = slots ? undefined : fn.expression(node.arguments[0]);
+		const read = ({ key, kind }) => {
+			const result = fn.register(node);
+			if (slots) fn.emit(OP.MOVE, result, slots.get(key), 0, node);
+			else fn.emit(OP.FIELD_GET, result, object, (kind << 16) | this.compiler.constant(key, node), node);
+			return result;
+		};
+		const left = read(plan.left);
+		if (!plan.right) return left;
+		const right = read(plan.right), result = fn.register(node);
+		const op = plan.op === ts.SyntaxKind.PlusToken ? OP.ADD : plan.op === ts.SyntaxKind.MinusToken ? OP.SUB : OP.MUL;
+		fn.emit(op, result, left, right, node);
+		return result;
+	}
+	fieldReference(fn, node) {
+		const slot = fn.recordSlots?.get(node);
+		if (slot !== undefined) return {
+			// Snapshot before evaluating a RHS that may itself write the field.
+			get: () => {
+				const copy = fn.register(node);
+				fn.emit(OP.MOVE, copy, slot, 0, node);
+				return copy;
+			},
+			set: value => fn.emit(OP.MOVE, slot, value, 0, node),
+		};
+		const field = this.compiler.typedHeap?.fields.get(node);
+		if (!field || fn.fixedRegisters) return;
+		this.use(fn, node);
+		// A mutable binding still needs a snapshot before the RHS runs.
+		const receiver = node.expression;
+		const local = ts.isIdentifier(receiver) && !fn.expressionValues?.has(receiver) && fn.local(receiver);
+		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
+		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);
+		return {
+			get: () => {
+				const result = fn.register(node);
+				fn.emit(OP.FIELD_GET, result, object, descriptor, node);
+				return result;
+			},
+			set: value => fn.emit(OP.FIELD_SET, value, object, descriptor, node),
+		};
+	}
 	readMember(fn, node, type, object, key) {
 		const value = this.get(fn, object, key, node);
 		if (this.requiredIndex(node, type)) {
@@ -173,6 +250,8 @@ export class LibraryLanguage {
 		if (!this.object(this.compiler.checker.getTypeAtLocation(node.expression))&&!(ts.isElementAccessExpression(node)&&!!(this.compiler.checker.getTypeAtLocation(node.argumentExpression).flags&ts.TypeFlags.ESSymbolLike))) return;
 		const sequence = sequenceReference(this, fn, node, this.compiler.checker.getTypeAtLocation(node.expression));
 		if (sequence) return sequence;
+		const field = this.fieldReference(fn, node);
+		if (field) return field;
 		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
 		return { get: () => this.readMember(fn, node, this.compiler.checker.getTypeAtLocation(node.expression), object, key), set: value => this.set(fn, object, key, value, node), object, key };
 	}
@@ -247,6 +326,8 @@ export class LibraryLanguage {
 			return;
 		}
 		if (!this.object(type)) return;
+		const field = this.fieldReference(fn, node);
+		if (field) return field.get();
 		const object = fn.expression(node.expression);
 		const read = () => this.readMember(fn, node, type, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression));
 		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
@@ -256,6 +337,13 @@ export class LibraryLanguage {
 		const regexp = this.regexp.construct(fn, node); if (regexp !== undefined) return regexp;
 		if (ts.isObjectLiteralExpression(node)) {
 			const layout = recordLayout(this.compiler, node);
+			if (this.compiler.packageVersion === 38 && layout && node.properties.length <= 31 && !fn.fixedRegisters) {
+				const sealed = this.compiler.typedHeap?.sealed.has(node);
+				const prototype = fn.loadConstant(sealed ? undefined : null, node);
+				const values = node.properties.map(field => ts.isShorthandPropertyAssignment(field)
+					? this.shorthand(fn, field) : fn.expression(field.initializer));
+				return this.struct(fn, node, layout, prototype, values);
+			}
 			const value = this.op(fn, layout ? 208 : VALUE.OBJECT, [fn.loadConstant(layout ?? null, node)], node);
 			for (const field of node.properties) {
 				if (ts.isSpreadAssignment(field)) { this.copyObject(fn,value,fn.expression(field.expression),field,true); continue; }
@@ -272,7 +360,8 @@ export class LibraryLanguage {
 			return value;
 		}
 		if (ts.isArrayLiteralExpression(node)) {
-			const value = this.op(fn, VALUE.ARRAY, [], node);
+			const selector = this.compiler.typedHeap?.lists.has(node) ? VALUE.NUMBER_LIST : VALUE.ARRAY;
+			const value = this.op(fn, selector, [], node, true);
 			for (const element of node.elements) {
 				if (ts.isSpreadElement(element)) {
 					this.copyArray(fn, value, fn.expression(element.expression), element); continue;
@@ -413,6 +502,13 @@ export class LibraryLanguage {
 			const type=this.compiler.checker.getTypeAtLocation(item);return(type.isUnion()?type.types:[type]).every(part=>part.flags&ts.TypeFlags.BooleanLike);
 		}))return;
 		if (kind === k.QuestionQuestionToken || kind === k.AmpersandAmpersandToken || kind === k.BarBarToken) {
+			// A literal fallback is effect free. The closed list proof rules
+			// out holes and non-numeric entries, including through aliases.
+			if (kind === k.QuestionQuestionToken && this.compiler.typedHeap?.listPops?.has(node.left)
+				&& ts.isNumericLiteral(node.right)) {
+				const receiver = fn.expression(node.left.expression.expression);
+				return this.op(fn, VALUE.NUMBER_POP_OR, [receiver, fn.expression(node.right)], node, true);
+			}
 			const left = fn.expression(node.left), result = fn.register(node);
 			if (kind === k.QuestionQuestionToken && this.coalescedScalar(fn, node, left, result)) return result;
 			fn.emit(OP.MOVE, result, left);
@@ -483,6 +579,17 @@ export class LibraryLanguage {
 		return value;
 	}
 	invoke(fn, callback, arguments_, node, receiver) {
+		// Normal and optional method chains converge here, after checking
+		// the receiver and before evaluating (literal-only) schema options.
+		if (receiver !== undefined && ts.isCallExpression(node) &&
+			ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'json') {
+			const declaration = this.compiler.checker.getResolvedSignature(node)?.declaration;
+			const contract = declaration?.name && this.compiler.builtins.intrinsics.get(this.compiler.resolveSymbol(declaration.name));
+			if (contract?.kind === 'http-json') {
+				const schema = requestSchema(this.compiler, node, contract.declaration);
+				return fn.callValues(OP.INVOKE_METHOD, callback, [receiver, fn.loadConstant(schema, node)], node);
+			}
+		}
 		if(arguments_.some(ts.isSpreadElement)) {
 			const array=this.argumentsArray(fn,arguments_,node);
 			if(receiver!==undefined)return fn.callValues(OP.INVOKE_METHOD_ARRAY,callback,[receiver,array],node);
@@ -500,6 +607,23 @@ export class LibraryLanguage {
 		}
 	}
 	arrayCallback(fn, name, object, args, node) {
+		if (name === 'reduce' && this.compiler.typedHeap?.listReductions.has(node)) {
+			this.use(fn, node);
+			// Snapshot after evaluating the initial value. Never overwrite its
+			// source register, even when it names a mutable local.
+			const seed = fn.expression(args[1]), result = fn.register(node), length = fn.register(node);
+			fn.emit(OP.MOVE, result, seed);
+			fn.emit(OP.SEQ_OP, length, object, 0);
+			return emitNumberCallback(fn, object, node, length, result);
+		}
+		if (name === 'map' && this.compiler.typedHeap?.listMaps.has(node)) {
+			const length = fn.register(node);
+			fn.emit(OP.SEQ_OP, length, object, 0);
+			const compact = this.compiler.typedHeap.lists.has(node);
+			const result = compact ? this.op(fn, VALUE.NUMBER_LIST, [length], node, true) : this.op(fn, VALUE.ARRAY, [], node);
+			if (!compact) this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
+			return emitNumberCallback(fn, object, node, length, result);
+		}
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
 		let helper=this.arrayHelpers.get(name);
@@ -554,11 +678,24 @@ export class LibraryLanguage {
 		}
 		const object=ts.isObjectBindingPattern(name);
 		if(object)this.requireObject(fn,value,name);
+		// Indexed reads and slice preserve the fast path for arrays and tuples.
+		// Other built-ins must consume one iterator, including elisions and rest.
+		// In particular a string iterator advances by Unicode code point.
+		const collections=this.compiler.collectionLanguage;
+		const iterator=!object&&!this.array(this.compiler.checker.getTypeAtLocation(name))
+			? collections.iterator(fn,value,0,name) : undefined;
 		const excluded=object&&name.elements.some(item=>item.dotDotDotToken)?this.op(fn,VALUE.ARRAY,[],name):undefined;
 		for(let index=0;index<name.elements.length;index++) {
-			const item=name.elements[index]; if(ts.isOmittedExpression(item)) continue;
+			const item=name.elements[index];
+			if(ts.isOmittedExpression(item)) {
+				if(iterator!==undefined)collections.next(fn,iterator,item);
+				continue;
+			}
 			let member;
-			if(item.dotDotDotToken) {
+			if(iterator!==undefined) {
+				member=item.dotDotDotToken ? this.collectIteratorRest(fn,iterator,item)
+					: collections.value(fn,collections.next(fn,iterator,item).result,item);
+			} else if(item.dotDotDotToken) {
 				if(object)member=this.copyObject(fn,this.op(fn,VALUE.OBJECT,[fn.loadConstant(null,item)],item),value,item,true,excluded);
 				else member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
 			} else {
@@ -569,6 +706,11 @@ export class LibraryLanguage {
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
 		}
+	}
+	collectIteratorRest(fn,iterator,item) {
+		const result=this.op(fn,VALUE.ARRAY,[],item);
+		this.compiler.collectionLanguage.iterate(fn,iterator,item,entry=>this.op(fn,VALUE.PUSH,[result,entry],item));
+		return result;
 	}
 	requireObject(fn,value,node) {
 		const nullish=this.op(fn,VALUE.NULLISH,[value],node,false),valid=fn.emit(OP.JUMP_FALSE,nullish);
@@ -633,10 +775,7 @@ export class LibraryLanguage {
 			for(const item of pattern.elements) {
 				if(ts.isOmittedExpression(item)){collections.next(fn,iterator,item);continue;}
 				if(ts.isSpreadElement(item)) {
-					this.assignmentElement(fn,item.expression,()=>{
-						const result=this.op(fn,VALUE.ARRAY,[],item);
-						collections.iterate(fn,iterator,item,entry=>this.op(fn,VALUE.PUSH,[result,entry],item));return result;
-					});
+					this.assignmentElement(fn,item.expression,()=>this.collectIteratorRest(fn,iterator,item));
 				}else this.assignmentElement(fn,item,()=>collections.value(fn,collections.next(fn,iterator,item).result,item));
 			}
 			return;
@@ -662,11 +801,26 @@ export class LibraryLanguage {
 		const missing=fn.register(node); fn.emit(OP.EQ,missing,value,this.undefined(fn,node));
 		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer,primitiveKind)); fn.patch(done); return result;
 	}
+	typedJson(fn, node, resultForm) {
+		// Only the verified SDK body receives the caller's schema in the
+		// options slot. Never interpret an application option value as a schema.
+		const owner = resultForm && ts.findAncestor(node, ts.isFunctionLike);
+		if (owner && ts.isMethodDeclaration(owner) && owner.name.text === 'json' &&
+			this.compiler.builtins.intrinsics.get(this.compiler.resolveSymbol(owner.name))?.declaration === owner) {
+			const input = fn.expression(node.arguments[0]);
+			return this.op(fn, 210, [input, fn.expression(node.arguments[1])], node, true);
+		}
+		const schema = jsonSchema(this.compiler, node, resultForm);
+		const text = fn.expression(node.arguments[0]);
+		return this.op(fn, resultForm ? 210 : 209, [text, fn.loadConstant(schema, node)], node, true);
+	}
 	call(fn, node) {
 		const bigint = this.bigint.call(fn, node); if (bigint !== undefined) return bigint;
 		const regexp = this.regexp.call(fn, node); if (regexp !== undefined) return regexp;
 		const regexpString = this.regexp.stringCall(fn, node); if (regexpString !== undefined) return regexpString;
 		const expression=unwrapValue(node.expression), args=[...node.arguments];
+		if (this.compiler.builtins.intrinsics.get(this.compiler.resolveSymbol(expression))?.kind === 'json-decode')
+			return this.typedJson(fn, node, true);
 		if(this.compiler.graph.isNamespaceMember(expression))return;
 		if(ts.isPropertyAccessExpression(expression)&&this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(expression.expression))?.declarations?.some(ts.isSourceFile))return;
 		if (this.compiler.packageVersion === 38 && ts.isNonNullExpression(unwrapValue(node.expression, true))) {
@@ -721,6 +875,8 @@ export class LibraryLanguage {
 		}
 		if(this.global(receiver,'Number')&&['isFinite','isNaN','parseInt','parseFloat'].includes(name)) return this.op(fn,{isFinite:112,isNaN:113,parseInt:114,parseFloat:115}[name],values(1,name==='parseInt'?2:1),node,false);
 		if(this.global(receiver,'String')&&name==='fromCharCode') return this.op(fn,79,args.map(arg=>fn.expression(arg)),node,false);
+		if (this.global(receiver, 'JSON') && name === 'parse' && node.typeArguments?.length)
+			return this.typedJson(fn, node, false);
 		if(this.global(receiver,'JSON')&&['parse','stringify'].includes(name)) return this.op(fn,name==='parse'?129:128,values(1,1),node);
 		if(this.global(receiver,'Object')) {
 			const operations={keys:[VALUE.KEYS,1,1],getPrototypeOf:[VALUE.GET_PROTO,1,1],setPrototypeOf:[VALUE.SET_PROTO,2,2],create:[132,1,1],hasOwn:[48,2,2]};
@@ -741,6 +897,12 @@ export class LibraryLanguage {
 			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
 			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
 			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}
+			if (name === 'push' && this.compiler.typedHeap?.listPushes?.has(node)) {
+				this.use(fn, node);
+				const value = fn.expression(args[0]), result = fn.register(node);
+				fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);
+				return result;
+			}
 			if(['push','unshift','concat'].includes(name)) return this.op(fn,{push:VALUE.PUSH,unshift:VALUE.UNSHIFT,concat:VALUE.CONCAT}[name],[object,...args.map(arg=>fn.expression(arg))],node);
 			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length))],node);}
 			fn.fail(node,`Array.${name} is not implemented`);

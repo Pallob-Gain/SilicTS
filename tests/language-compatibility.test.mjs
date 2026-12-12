@@ -26,11 +26,31 @@ for(const fixture of languageCases)test(fixture.name,async()=>{
 	const source=fixture.source+`\nconsole.log('done');`,expected=oracle(source),app=compile(source,fixture.files);
 	assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...expected,...expected]);
 });
-test('null and undefined object patterns retain fatal operand checks',async()=>{
-	for(const source of [`const {...rest}=null as any;`,`const {}=undefined as any;`,`let rest={};({...rest}=null as any);`]) {
-		const result=await execute(runtime,[compile(source).input],{fault:true});
-		assert.match(result.snapshots.at(-1).failure.message,/property|object|undefined|null/i);
-	}
+test('built-in iterable bindings consume elisions, rest and Unicode code points without custom protocols',async()=>{
+	const source=`function select([a,,c=7,...tail]:Set<number>){console.log('set',a,c,tail.join(','));}
+	const items=new Set([2,3,4,5]);select(items);select(new Set([9]));
+	const cursor=items.values();const [first]=cursor;const [,third,...remaining]=cursor;
+	console.log('iterator',first,third,remaining.join(','));
+	const pairs=new Map<string,number>();pairs.set('alpha',4);pairs.set('beta',6);
+	const [[key,value],...rest]=pairs;console.log('map',key,value,rest[0].join(':'));
+	const [head,face,...end]='A😀B🌟';console.log('text',head,face,end.length,end.join(''));
+	const [x,,z,...extra]=[1,2,3,4];console.log('array',x,z,extra.join(','));
+	console.log('done');`;
+	const expected=oracle(source),app=compile(source);
+	assert.ok(app.binary.readUInt16LE(4)<34,'built-in bindings do not require Symbol or generator support');
+	assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...expected,...expected]);
+});
+test('strict object patterns reject unchecked operands, unproven rest sources and rest writes',()=>{
+	assert.throws(()=>compile('const {...rest}=null;'),/Rest types may only be created from object types/);
+	assert.throws(()=>compile('const {}=undefined;'),/Object is possibly 'undefined'/);
+	for(const source of [`const {...rest}=null as any;`,`const {}=undefined as any;`,`let rest={};({...rest}=null as any);`])
+		assert.throws(()=>compile(source),/any is forbidden/);
+	for(const source of [
+		'const {...rest}={get a(){return 1;}};',
+		'function read({a,...rest}:{a:number,b:number}){return rest.b;}',
+	]) assert.throws(()=>compile(source),/Object rest needs a proven plain-record source/);
+	for(const source of ['let rest={};({...rest}=null);','let rest={};({...rest}={a:1});','let rest:number[]=[];[...rest]=[1];'])
+		assert.throws(()=>compile(source),/Rest assignment requires a complete own-field/);
 });
 test('do while obeys explicit instruction budgets',async()=>{
 	const app=compile(`do{}while(true);`);
@@ -38,7 +58,9 @@ test('do while obeys explicit instruction budgets',async()=>{
 	assert.match(result.snapshots.at(-1).failure.message,/budget|instruction/i);
 });
 test('hoisted nested declarations preserve captured lexical TDZ',async()=>{
-	const app=compile(`function outer(){read();let value=4;function read(){console.log(value);}}outer();`);
+	assert.throws(()=>compile('function outer(){read();let value=4;function read(){console.log(value);}}outer();'),/reads value before initialization/);
+	// An indirect call still needs the captured cell's runtime TDZ check.
+	const app=compile(`function invoke(callback:()=>void){callback();}function outer(){invoke(read);let value=4;function read(){console.log(value);}}outer();`);
 	const result=await execute(runtime,[app.input],{fault:true});
 	assert.match(result.snapshots.at(-1).failure.message,/initializ|temporal|lexical/i);
 });
@@ -52,7 +74,7 @@ test('enum imports reexports and const enum indexing preserve module identity',a
 });
 test('destructuring preserves exact primitive values and rejects implicit number erasure',async()=>{
 	for(const source of [`let value=0;[value]=[u64('9007199254740993')];`,`let value=0;({value}={value:u64('9007199254740993')});`])
-		assert.throws(()=>compile(source),/Number\(value\).*destructuring/);
+		assert.throws(()=>compile(source),/Destructuring assignment: native numeric kinds are disjoint: u64 cannot become number/);
 	const source=`let value:u64=u64(0);[value]=[u64('9007199254740993')];console.log(value);({value}={value:u64('18446744073709551615')});console.log(value);console.log('done');`;
 	assert.deepEqual((await execute(runtime,[compile(source).input])).logs,['9007199254740993','18446744073709551615','done']);
 });

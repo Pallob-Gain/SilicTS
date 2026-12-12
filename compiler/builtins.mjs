@@ -117,6 +117,22 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		}
 		intrinsics.set(resolved, { kind: 'native-type', representation: 'sdk:' + kind });
 	}
+	// Only canonical SDK exports can request native decoding or recursive JsonValue.
+	for (const [relative, name, kind] of [
+		['json/index.ts', 'decode', 'json-decode'],
+		['json/types.ts', 'JsonValue', 'json-value'],
+		['json/base64.ts', 'Base64', 'json-base64'],
+	]) {
+		const file = path.join(sdkDirectory, relative), source = program.getSourceFile(file);
+		if (!source) continue;
+		if (source.text !== fs.readFileSync(file, 'utf8')) throw new Error('Trusted SDK source contents were replaced: ' + file);
+		const module = checker.getSymbolAtLocation(source);
+		const symbol = resolve(module && checker.getExportsOfModule(module).find(value => value.name === name));
+		if (!symbol?.declarations?.length || symbol.declarations.some(node => node.getSourceFile() !== source))
+			throw new Error('Application declarations cannot replace JSON contracts');
+		if (kind === 'json-base64') intrinsics.set(symbol, { kind: 'native-type', representation: 'Buffer', jsonBase64: true });
+		else mark(symbol, kind);
+	}
 	// SSR request snapshots preserve successful value types. Attach the compile-time
 	// data restriction to verified declaration identities, including public wrappers.
 	for (const [relative, name, memberName, argument] of [
@@ -124,6 +140,7 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		['ssr/index.ts', 'render', undefined, 1],
 		['ssr/index.ts', 'renderFragment', undefined, 1],
 		['http/index.ts', 'Response', 'render', 1],
+		['http/index.ts', 'Request', 'json', 0],
 	]) {
 		const file = path.join(sdkDirectory, relative), source = program.getSourceFile(file);
 		if (!source) continue;
@@ -132,8 +149,10 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		let symbol = resolve(module && checker.getExportsOfModule(module).find(value => value.name === name));
 		if (memberName && symbol) symbol = checker.getDeclaredTypeOfSymbol(symbol).getProperty(memberName);
 		if (!symbol) continue;
-		if (!symbol.declarations?.length || symbol.declarations.some(node => node.getSourceFile() !== source)) throw new Error('Application declarations cannot augment SSR snapshot contracts');
-		intrinsics.set(symbol, { kind: 'snapshot-props', argument });
+		if (!symbol.declarations?.length || symbol.declarations.some(node => node.getSourceFile() !== source)) throw new Error('Application declarations cannot augment trusted HTTP or SSR contracts');
+		intrinsics.set(symbol, memberName === 'json'
+			? { kind: 'http-json', declaration: symbol.valueDeclaration }
+			: { kind: 'snapshot-props', argument });
 	}
 	return {
 		standardSource, intrinsics,

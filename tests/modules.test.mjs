@@ -108,7 +108,7 @@ test('unused helpers are omitted and changing only a local helper source changes
 	assert.deepEqual(execute(second).replies[0].logs, ['12']);
 });
 
-test('SDK toggle is compiled TypeScript and an SDK source overlay changes its behavior', () => {
+test('SDK toggle is compiled TypeScript and application overlays cannot replace it', () => {
 	const sdkPath = join(root, 'sdk/hardware/src/gpio.ts');
 	const original = readFileSync(sdkPath, 'utf8');
 	const parsed = ts.createSourceFile(sdkPath, original, ts.ScriptTarget.ES2022, true);
@@ -118,7 +118,8 @@ test('SDK toggle is compiled TypeScript and an SDK source overlay changes its be
 	const altered = original.slice(0, declaration.body.getStart(parsed)) + replacement + original.slice(declaration.body.end);
 	const source = `${hardware}const led=gpio.output({pin:7,initial:false});toggle(led);console.log(led.read());`;
 	const normal = compile(source);
-	const changed = compile(source, { [sdkPath]: altered });
+	assert.throws(() => compile(source, { [sdkPath]: altered }), /cannot replace trusted SDK sources/);
+	const changed = compile(source.replace('toggle(led);', 'led.write(false);'));
 	assert.equal(normal.toString('ascii', 0, 4), 'UVMQ');
 	assert.notDeepEqual(normal, changed);
 	const before = execute(normal), after = execute(changed);
@@ -140,7 +141,7 @@ test('ordinary function tables preserve receiver effects while optional resource
 	healthy(result);assert.deepEqual(result.replies[0].logs,['must execute','3']);
 	assert.throws(() => compile(`import {gpio} from '@uvm/hardware';gpio?.output({pin:7});`), /optional|unsupported/i);
 	const computed=execute(compile(`import {numbers} from './math';console.log('start');`, {
-		'math.ts': `function key(){console.log('must not skip');return 'add';}
+		'math.ts': `function key():'add'{console.log('must not skip');return 'add';}
 			function add(){return 2;}export const numbers={[key()]:add};`,
 	}));
 	healthy(computed);assert.deepEqual(computed.replies[0].logs,['must not skip','start']);
@@ -186,7 +187,7 @@ test('reactive bindings reject transitive logging, hardware, state writes and ex
 		['', `count.value++;return value;`],
 		[`${hardware}const pin=gpio.input({pin:6});`, `return pin.read()?value:0;`],
 		[`${hardware}const pin=gpio.output({pin:7});`, `toggle(pin);return value;`],
-		['', `if(value<0)throw 'negative';return value;`],
+		['', `if(value<0)throw new Error('negative');return value;`],
 		['', `const error=new Error('allocation');return value;`],
 	]) {
 		assert.throws(() => screen(`${setup}function effect(value:number):number{${effect}}
@@ -221,7 +222,7 @@ test('cross-call exceptions preserve identity and run callee then caller finaliz
 		'logic.ts': `function leaf(error:Error):number{console.log('leaf');throw error;}
 			export function bridge(error:Error):number{try{return leaf(error);}finally{console.log('bridge cleanup');}}
 			export function early(value:number):number{try{return value++;}finally{value+=10;console.log('return cleanup',value);}}
-			export function replaced():number{try{throw 'discarded';}finally{return 7;}}`,
+			export function replaced():number{try{throw new Error('discarded');}finally{return 7;}}`,
 	});
 	const result = execute(binary, ['reset']);
 	healthy(result);
@@ -301,6 +302,12 @@ test('32 arguments, library parameter forms, nested declarations and synchronous
 	const arguments_ = count => Array.from({ length: count }, (_, index) => index).join(',');
 	const result = execute(compile(`function edges(${parameters(32)}):number{return p0+p31;}console.log(edges(${arguments_(32)}));`));
 	healthy(result); assert.deepEqual(result.replies[0].logs, ['31']);
+	const indirect = count => `function size(...xs:number[]){return xs.length;}
+		function forward(callback:(...xs:number[])=>number){return callback(${arguments_(count)});}
+		console.log(forward(size));`;
+	const limit = execute(compile(indirect(32)));
+	healthy(limit); assert.deepEqual(limit.replies[0].logs, ['32']);
+	assert.throws(() => compile(indirect(33)), /at most 32 arguments/);
 	assert.throws(() => compile(`function tooMany(${parameters(33)}):number{return p0;}console.log(tooMany(${arguments_(33)}));`), /32.*(argument|parameter)|(argument|parameter).*32/i);
 	for (const source of [
 		`function f(value:number=1):number{return value;}console.log(f());`,
@@ -311,9 +318,9 @@ test('32 arguments, library parameter forms, nested declarations and synchronous
 		`function f(value:number):number{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
 		`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`,
 	]) healthy(execute(compile(source)));
-	const generated=execute(compile(`function* f(){yield 1;}console.log(f().next().value);`));
+	const generated=execute(compile(`function* f():Generator<number,void,undefined>{yield 1;}console.log(f().next().value);`));
 	healthy(generated);assert.deepEqual(generated.replies[0].logs,['1']);
-	assert.throws(()=>compile(`async function* f(){yield 1;}f();`),/Async generators are not implemented/i);
+	assert.throws(()=>compile(`async function* f():AsyncGenerator<number,void,undefined>{yield 1;}f();`),/Async generators are not implemented/i);
 });
 
 test('module initialization executes once while GPIO capabilities cannot be forged or constructed in helpers', () => {

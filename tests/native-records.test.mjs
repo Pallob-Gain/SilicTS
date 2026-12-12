@@ -48,6 +48,18 @@ async function observe(executable, args) {
 	} finally { if (!closed) { child.kill(); await new Promise(resolve => child.once('close', resolve)); } }
 }
 
+test('strict record checks reject erased types, forged writable fields and incompatible values', () => {
+	for (const [source, diagnostic] of [
+		[`const record:any={x:1};record.x='text';`, /any is not supported/],
+		[`const record={x:1};record.x='text';`, /not assignable/],
+		[`const record={get x(){return 7;}};(record as {x:number}).x=9;`, /readonly property x cannot become mutable/],
+		[`const record={get value(){return 'text';}};const typed=record as {value:number};`, /Unsafe type assertion|not comparable/],
+		[`const inherited=Object.create({value:4});`, /not assignable.*null/],
+		[`const record={x:1};delete record.x;`, /must be optional/],
+		[`function chain(x:u32):u32{return x;}chain('4');`, /not assignable/],
+	]) assert.throws(() => compileSource(source, { fileName: join(root, 'out', 'strict-record.ts'), target: 'desktop', packageVersion: 38 }), diagnostic);
+});
+
 test('native records preserve object behavior while specializing own scalar slots', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 600000,
 }, async t => {
@@ -57,7 +69,7 @@ test('native records preserve object behavior while specializing own scalar slot
 	let sequence = 0, build = true;
 	async function compile(source, opt = '2') {
 		const id = sequence++, input = join(directory, `${id}.uvm`), ir = join(directory, `${id}.ll`);
-		writeFileSync(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop' }));
+		writeFileSync(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion: 38 }));
 		const result = await buildAot({ input, output: join(directory, `${id}${process.platform === 'win32' ? '.exe' : '.native'}`), emitIr: ir, clang, opt }, { build, quiet: true });
 		build = false;
 		return { ...result, input, ir };
@@ -78,64 +90,101 @@ test('native records preserve object behavior while specializing own scalar slot
 		}
 		function numeric(){const exact={zero:-0,nan:0/0,fraction:1.25};console.log('number',1/exact.zero,exact.nan!==exact.nan,exact.fraction);}
 		function json(){
-		const parsed:any=JSON.parse('{"2":2,"first":1,"0":0,"first":3,"last":4}');
+		try{JSON.parse<Record<string,number>>('{"2":2,"first":1,"0":0,"first":3,"last":4}');}
+		catch(error){console.log('duplicate',error.name,error.message);}
+		const parsed=JSON.parse<Record<string,number>>('{"2":2,"first":3,"0":0,"last":4}');
 		parsed.first++;console.log('json',parsed.first,Object.keys(parsed).join(','));
 		}
 		function mutation(){
-		const dynamic:any={x:1,y:2};const same=dynamic;let key='x';
+		const dynamic:Record<string,number>={x:1,y:2};const same=dynamic;let key='x';
 		for(let i=0;i<4;i++){key=i%2===0?'x':'y';dynamic[key]=dynamic[key]+1;}
 		console.log('keys',dynamic.x,dynamic.y);
 		delete dynamic.x;dynamic.z=8;dynamic.x=9;
 		console.log('mutation',same===dynamic,Object.keys(dynamic).join(','),same.x);
 		}
-		function kinds(){const dynamic:any={x:1};const same=dynamic;
-		dynamic.x='text';console.log('kind',same.x);dynamic.x={inside:7};console.log('nested',same.x.inside);
+		function kinds(){const dynamic:{x:number|string|{inside:number}}={x:1};const same=dynamic;
+		dynamic.x='text';console.log('kind',same.x);dynamic.x={inside:7};
+		const nested=same.x;if(typeof nested==='object')console.log('nested',nested.inside);
 		}
 		function accessors(){
 		let backing=4;const accessor={get value(){return backing;},set value(v:number){backing=v+1;}};
 		accessor.value=8;console.log('accessor',accessor.value,backing);
-		const inherited:any=Object.create(accessor);inherited.value=10;console.log('prototype',inherited.value,backing);
+		class Base {get value(){return backing;}set value(v:number){backing=v+1;}}
+		class Inherited extends Base {}
+		const inherited=new Inherited();inherited.value=10;console.log('prototype',inherited.value,backing);
 		}
 		function descriptors(){class Described {y=12;z=8;x=9;get hidden(){return 1;}method(){return this.y;}}
 		const dynamic=new Described();
 		dynamic.y++;console.log('descriptor',dynamic.y,Object.keys(dynamic).join(','));
 		}
 		function exceptions(){
-		try{const throwing={get value():number {throw 'getter';}};console.log(throwing.value);}
-		catch(error){console.log('caught',error);}finally{console.log('finally');}}
+		try{const throwing={get value():number {throw new Error('getter');}};console.log(throwing.value);}
+		catch(error){console.log('caught',error.message);}finally{console.log('finally');}}
+		function plusOne(value:number|string):number|string {
+			if(typeof value==='number')return value+1;
+			return value+1;
+		}
 		function guarded(){
 		let calls=0;
-		function read(value:any){console.log('before');const x=value.value;console.log('sum',x+1);}
-		const accessor={get value():any{calls++;return 'text';}};
-		read({value:2});read(accessor);read({value:'changed'});read(Object.create({value:4}));
+		function read(value:{readonly value:number|string}){console.log('before');const x=value.value;console.log('sum',plusOne(x));}
+		const accessor={get value(){calls++;return 'text';}};
+		class Base {get value(){return 4;}} class Inherited extends Base {}
+		read({value:2});read(accessor);read({value:'changed'});read(new Inherited());
 		console.log('getter calls',calls);
-		let changed:any={value:1};const alias=changed;
-		for(let i=0;i<3;i++){if(i===1)alias.value='late';console.log('change',changed.value+1);}
+		const changed:{value:number|string}={value:1};const alias=changed;
+		for(let i=0;i<3;i++){if(i===1)alias.value='late';console.log('change',plusOne(changed.value));}
 		}
 		typed();numeric();json();mutation();kinds();accessors();descriptors();exceptions();guarded();`;
 	for (const opt of ['0', '2']) await t.test(`real compiler helpers and record semantics at LLVM O${opt}`, async () => {
 		const app = await compile(records, opt), snapshot = equal(app);
 		assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
-		assert.deepEqual(snapshot.logs, ['record true 9 false 9007199254740995 0', 'number -Infinity true 1.25', 'json 4 0,2,first,last', 'keys 3 4', 'mutation true y,z,x 9', 'kind text', 'nested 7', 'accessor 9 9', 'prototype 11 11', 'descriptor 13 y,z,x', 'caught getter', 'finally', 'before', 'sum 3', 'before', 'sum text1', 'before', 'sum changed1', 'before', 'sum 5', 'getter calls 1', 'change 2', 'change late1', 'change late1']);
+		assert.deepEqual(snapshot.logs, ['record true 9 false 9007199254740995 0', 'number -Infinity true 1.25',
+			'duplicate SyntaxError JSON duplicate at $.first (byte 23)', 'json 4 0,2,first,last',
+			'keys 3 4', 'mutation true y,z,x 9', 'kind text', 'nested 7', 'accessor 9 9', 'prototype 11 11', 'descriptor 13 y,z,x', 'caught getter', 'finally', 'before', 'sum 3', 'before', 'sum text1', 'before', 'sum changed1', 'before', 'sum 5', 'getter calls 1', 'change 2', 'change late1', 'change late1']);
 		const ir = readFileSync(app.ir, 'utf8');
 		assert.match(ir, /; Verified own-data property kernels: 2/);
 		assert.match(ir, /call i32 @uvm_aot_try_property_call/);
 		assert.match(ir, /i32 4, label %property_generic_/);
 		assert.match(ir, /call i32 @uvm_aot_prepare_call/);
 		assert.match(ir, /call i32 @uvm_aot_try_property_scalar/);
-		assert.match(ir, /call i32 @uvm_aot_enter_strict/);
+		// A verified UVM38 scalar mismatch traps at the checked read instead
+		// of restarting the function and replaying an accessor.
+		assert.match(ir, /br i1 %mixed_tag_\d+, label %read_trap_\d+, label %produced_\d+/);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_enter_strict/);
 	});
-	await t.test('interface assertions cannot bypass descriptors and read-only failures', async () => {
-		const app = await compile(`const value:any={get x(){return 7;}};console.log('before',value.x);(value as {x:number}).x=9;console.log('unreachable');`);
-		const snapshot = equal(app);assert.equal(snapshot.faulted, true);assert.deepEqual(snapshot.logs, ['before 7']);assert.match(snapshot.failure.message,/setter|read-only/);
+	await t.test('a writable interface cannot bypass a rejecting setter', async () => {
+		const app = await compile(`const value={get x(){return 7;},set x(v:number){throw new Error('read-only');}};console.log('before',value.x);(value as {x:number}).x=9;console.log('unreachable');`);
+		const interpreted = run(app.runtime, [app.input]), native = run(app.output);
+		assert.deepEqual(native, interpreted);
+		assert.equal(native.status, 1);
+		assert.deepEqual(native.replies.flatMap(snapshot => snapshot.logs), ['before 7']);
+		const final = native.replies.at(-1);
+		assert.equal(final.faulted, true);
+		assert.equal(final.failure.message, 'read-only');
 	});
 	await t.test('closures and async continuations preserve shared record identity', async () => {
-		const app = await compile(`const record={count:1,flag:false};const alias=record;const read=()=>alias.count;async function update(){record.count=3;await Promise.resolve();alias.count=5;record.flag=true;console.log('resumed',read(),record===alias,record.flag);}console.log('initial',read());await update();console.log('final',record.count);console.log('done');`);
+		const app = await compile(`
+			const record={count:1,flag:false};const alias=record;const read=()=>alias.count;
+			async function update(){
+				record.count=3;await Promise.resolve();alias.count=5;record.flag=true;
+				console.log('resumed',read(),record===alias,alias.flag);
+			}
+			console.log('initial',read());await update();console.log('final',record.count);console.log('done');`);
 		const interpreted = await observe(app.runtime, [app.input]), native = await observe(app.output, []);
 		assert.deepEqual(native, interpreted);assert.deepEqual(native.logs,['initial 1','resumed 5 true true','final 5','done']);
 	});
 	await t.test('scalar field guards after await continue without replaying earlier effects', async () => {
-		const app = await compile(`const record:any={count:1};let gets=0;async function update(){const first=record.count+1;console.log('before await',first);await Promise.resolve();record.count='changed';console.log('after await',record.count+1);try{const value={get x():number{gets++;throw 'once';}};console.log(value.x+1);}catch(e){console.log('caught',e,gets);}console.log('done');}await update();`);
+		const app = await compile(`
+			const record:{count:number|string}={count:1};const alias=record;let gets=0;
+			function plusOne(x:number|string){if(typeof x==='number')return x+1;return x+1;}
+			async function update(){
+				const first=plusOne(record.count);console.log('before await',first);
+				await Promise.resolve();record.count='changed';
+				console.log('after await',plusOne(alias.count));
+				try{const value={get x():number{gets++;throw new Error('once');}};console.log(value.x+1);}
+				catch(e){console.log('caught',e.message,gets);}
+				console.log('done');
+			}await update();`);
 		const interpreted = await observe(app.runtime, [app.input]), native = await observe(app.output, []);
 		assert.deepEqual(native, interpreted);assert.deepEqual(native.logs,['before await 2','after await changed1','caught once 1','done']);
 	});
@@ -148,7 +197,7 @@ test('native records preserve object behavior while specializing own scalar slot
 			function probe(){const value:State={count:u32(0),gain:f32(1),wide:u64('9007199254740993'),active:true};
 			const alias=value;for(let i:u32=u32(0);i<u32(8);i++){value.count=chain(value.count);alias.gain=alias.gain+f32(0.25);value.active=!value.active;}
 			console.log('packed-chain',value.count,alias.gain,value.wide,value.active);}
-			probe();const dynamic:any='4';console.log('guarded-chain',chain(dynamic));
+			probe();const dynamic=JSON.parse<string>('"4"');console.log('guarded-chain',chain(u32(Number(dynamic))));
 			function descend(n:number):u32{if(n===0)return chain(u32(2));return descend(n-1);}
 			console.log('depth-ok',descend(20));console.log('depth-fault',descend(29));`, opt);
 		const snapshot = equal(app);
@@ -161,11 +210,12 @@ test('native records preserve object behavior while specializing own scalar slot
 		const app = await compile(`
 			function probe(){
 			const record={value:u32(7)};const first=record.value+u32(2);let calls=0;
-			const throwing={get value():u32{calls++;throw 'once';}};
+			const throwing={get value():u32{calls++;throw new Error('once');}};
 			try{const dead=record.value+u32(100);record.value=first;console.log(throwing.value+first);}
-			catch(error){console.log('catch-live',first,record.value,calls,error);}
-			const changed:any={get value():any{calls++;return 'text';}};
-			const typed=changed as {value:number};console.log('fallback',typed.value+1,first,calls);
+			catch(error){console.log('catch-live',first,record.value,calls,error.message);}
+			const changed={get value():number|string{calls++;return 'text';}};
+			const typed:{readonly value:number|string}=changed;const fallback=typed.value;
+			console.log('fallback',typeof fallback==='number'?fallback+1:fallback+1,first,calls);
 			for(let i=0;i<3;i++){const before=record.value;record.value=before+u32(1);console.log('loop-live',before,record.value);}
 			}probe();`, opt);
 		const snapshot = equal(app);
@@ -177,7 +227,15 @@ test('native records preserve object behavior while specializing own scalar slot
 		for (let budget = 1; budget <= snapshot.metrics.instructions + 1; budget++) equal(app,['--budget',String(budget)]);
 	});
 	await t.test('property helper specialization preserves the original call-depth limit', async () => {
-		const app = await compile(`const value={x:4};function descend(depth:number):number{if(depth===0)return value.x;return descend(depth-1);}console.log(descend(29));console.log(descend(30));`), snapshot = equal(app);
+		const app = await compile(`
+			function descend(depth:number,value:{readonly x:number}):number{
+				if(depth===0)return value.x;
+				return descend(depth-1,value);
+			}
+			const value={x:4};console.log(descend(29,value));console.log(descend(30,value));`);
+		const snapshot = equal(app);
+		assert.match(readFileSync(app.ir,'utf8'), /call i32 @uvm_aot_try_property_call/);
+		assert.deepEqual(snapshot.logs, ['4']);
 		assert.equal(snapshot.faulted,true);assert.match(snapshot.failure.message,/32 frames/);
 	});
 });

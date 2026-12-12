@@ -136,7 +136,7 @@ pub(super) fn external(
                 Ok(Value::String(
                     std::str::from_utf8(bytes)
                         .map_err(|_| "native library returned invalid UTF-8")?
-                        .to_owned(),
+                        .into(),
                 ))
             } else {
                 Ok(Value::Buffer(Rc::from(bytes)))

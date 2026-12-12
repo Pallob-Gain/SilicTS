@@ -59,7 +59,8 @@ function buffers() {
 }
 function dataViews() {
 	const bytes=Buffer.alloc(16),view=new DataView(bytes.buffer);
-	console.log('void',typeof view.setU64(0,81985529216486895,true));
+	view.setU64(0,81985529216486895,true);
+	console.log('stored',view.getU64(0,true));
 	view.setI64(8,-2,false);
 	console.log('data',bytes.toString('hex'),view.getU64(0,true),view.getI64(8));
 	const alias=new PackedArray<u64>(bytes.buffer,0,1);alias[0]++;
@@ -71,7 +72,7 @@ export const exactAccessLogs = [
 	'ends 8 16',
 	'bytes ffffffffffffffff8000000000000000',
 	'reads 18446744073709551615 -9223372036854775808',
-	'void undefined',
+	'stored 81985529216486895',
 	'data efcdab8967452301fffffffffffffffe 81985529216486895 -2',
 	'memory 81985529216486896 81985529216486896',
 	'done',

@@ -20,6 +20,12 @@ The current work is in the main checkout on `dev`. The local S1a checkpoint is `
 | Work | State | Evidence |
 |---|---|---|
 | Phase 3a configuration | Optional speed profile implemented in main | [ES3C28P measurements and tradeoffs](es3c28p-typed-checks.md) |
+| S2b typed JSON | In progress | [Schema decode](../collections-guide.md#typed-json-input) with typed and recoverable results |
+| S2c sequences | In progress | Dense lists, numeric map, checked byte access and string selection |
+| S2d firmware | In progress | Verified feature selection and descriptor dispatch pruning |
+| S3a–S3b | In progress | Shared scalar kernels, lifetime proofs, final-use strings and local arrows |
+| S4–S5 | In progress | Sparse suspension, one-block reuse and native Xtensa scaling |
+| S2a typed fields | In progress on `dev` | Closed scalar layouts and native field loops. [Package v38](../spec/package-v38.md) |
 | S1c fixed code | Implemented for current UVM38 builds | [ABI v9](../spec/aot-abi-v9.md), 1,464 functions across 42 examples with zero strict duplicates. [Benchmark, timing exception and stack measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | S1b checked access and class specialization | Included in the S1c checkpoint | 826 Rust tests passed, 3 ignored, 28 focused tests passed, 42 example packages verified. [Board measurements](es3c28p-typed-checks.md#checked-access-and-class-specialization) |
 | S1b register representations | Committed locally at `e003d688b` | [UVM38](../spec/package-v38.md), 42 packages verified, 24 AOT tests and 60 focused tests passed, Rust 814 passed and 3 ignored |
@@ -1225,3 +1231,64 @@ The ES3C28P on COM46 ran the speed-profile benchmark with profiling off. Applica
 Offline Voice Assistant builds with the same package used 2,825,728 and 2,474,944 application bytes respectively, with 165,379 static internal RAM bytes each. The original estimate included duplicate code removed at earlier stages. See `va-legacy-check.json` and `va-v9-check.json`. Voice Assistant was never deployed. Heap layouts and raw buffer access still need separate work.
 
 **Rollback** — Compare generated code with `--legacy-lowering` on the same verified input. To restore the previous compiler, revert this checkpoint as a unit and rebuild packages, sidecars and firmware together.
+
+### 2026-12-12 01:49 CST — S2a scalar layouts and field access
+
+- Main SilicTS checkout based on `94451eb2a`. Published through that S1c checkpoint to `origin/dev` with user approval. S2a remains local.
+- Compiler typed-heap analysis, records and class construction select closed scalar fields. Runtime verification and execution enforce layout and field contracts. LLVM emission and firmware registration use the UVM38 HEAP bit and ABI v9 layout fingerprint.
+- First checks passed for six compiler and 83 AOT library tests. The AOT log is `out/home-s1/s2a-aot.log`. Integration and device results will follow. Code review tightened receiver liveness for additional writes.
+- This is the first part of S2a. General dispatch, object headers, traced reference fields and module storage remain outstanding. Revert this stage as a unit to the S1c checkpoint, retaining unrelated local edits.
+
+### 2026-12-12 02:12 CST — S2a compact bodies, S2b typed JSON and S2c entry
+
+- Main SilicTS checkout based on `94451eb2a`. The staged plan allows S2b to use the current object sink. The byte loop proof depends on S1c scalar facts and has no dependency on a new general object layout.
+- `runtime/src/typed/heap.rs` adds owner-local leaf bodies. The compiler suppresses unobservable data class definitions. Ordinary packed objects skip cycle scans until a reference-bearing transition. The new allocation marker now passes the independent verifier.
+- `compiler/json-schema.mjs` emits UVM38 constant tag 10. `runtime/src/typed/decode.rs` supplies an independently verified schema decoder. Selectors 209 and 210 cover throwing and recoverable forms. The firmware feature is selected from actual use. The Wi-Fi LED endpoint rejects extra and duplicate keys. The Voice Assistant keeps its audio scanner.
+- Updated AGENTS, package and ABI specs, object, JSON, feature and source-type guides. The initial Rust libraries passed 92 AOT and 612 runtime tests (`out/home-s1/s2-compact.log`). Typed JSON passed desktop checked, fixed and budgeted execution with resets. The first compact object integration run exposed a missing verifier case, now fixed. Final parity, board and size checks follow.
+- No S2 changes published. Roll back these related compiler, SDK, runtime and builder changes together to S1c, preserving unrelated work.
+
+### 2026-12-12 03:18 CST — Native fields, sequences, calls and suspensions
+
+- Published the requested S1c commit `94451eb2a` on `origin/dev`. Follow-up changes remain local. The [board log](es3c28p-typed-checks.md#typed-heap-and-native-loop-checkpoint) distinguishes the unchanged benchmark from extensions.
+- **S2a** uses a compact owner-local scalar body, exact-width field offsets, direct accessors and private scalar fields for proven non-escaping classes. Calls through closed helper parameters and lexical `super` can resolve to the original implementation with the leaf receiver. Distinct overrides and unproved aliases retain normal dispatch.
+- **S2b** validates borrowed UTF-8 buffers and views and decodes branded Base64 directly. The SDK HTTP request can carry a schema across the asynchronous body read. Dynamic JSON keeps its own bounded limits. The dashboard checks a single boolean field and rejects unknown keys. The voice fixture uses typed control messages and retains the direct audio path.
+- **S2c–d** include checked byte and numeric loop windows, dense ordinary numbers, pre-sized numeric map outputs, collision-checked string switches and verified selection of firmware operations. Firmware checks every function and keeps implicit iterator dependencies. Math calls no longer allocate a vector for conversions.
+- **S3a–b** include selected shared scalar kernels, stack accounting for the outlined call graph, final-use string transfers, local arrow calls, scalar callback loops and direct clock reads. The monotonic and wall clocks retain their original units and error paths.
+- **S4** saves compact native-width scalar runs and retains all roots in sparse suspended frames when storage is at most half of the dense form. A 96-slot synthetic host test used 3,072 B dense, 120 B for booleans or u8, 240 B for u16, 480 B for f32 and 960 B for ordinary numbers, excluding allocation headers. Promise readiness now borrows settled values. Immediate values register directly, and a pruned scalar allocation can be reused only without other owners or weak observers.
+- **S5** bounds reusable scalar storage by owner and optimizes binary64 scaling by constant powers of two on Xtensa. The exact slow path remains for exceptional values. Making it a constrained floating operation kept the compiler from speculating a software arithmetic call on the fast path.
+- The synchronized host run passed 99 focused tests. Earlier failures used a stale release runtime with a newer emitter. The first integrated Rust library run after compact suspension and the new value gates passed 101 AOT and 646 runtime tests. Additional changes require their own validation.
+- Open work includes general reference-bearing layouts, distinct-target virtual dispatch, complete SSA reference lifetimes, typed callback and Promise payloads, static image generation and wider allocation analysis. Preserve the SDK, package and ABI changes together when reverting.
+
+### 2026-12-12 — Shared strings, native list operations and owner storage
+
+- Literal string spans and packed field descriptors use version 3 of the fixed image contract. Shared immutable dynamic text caches UTF-16 lengths and fingerprints. String comparisons check actual content on a hash match. Owner-local synchronous calls now use indexed register windows in one growable allocation. Caller roots survive nested calls and unwind.
+- Typed JSON checks schema-ordered keys in place, handles small integer tokens directly, and avoids temporary objects for common scalar fields. The bounded prefix reservation for mixed shapes preserves quota checks. The decoder passed 13 focused Rust tests.
+- Proven numeric lists support an ordered reduction with a numeric seed, a single-register push and a pop with a literal numeric default. Indexed loops retain the original first-access checks and instruction boundaries. Near pressure the push refreshes retained storage before committing.
+- Plain synchronous generator loops can step and inspect completion separately. Sparse frames store exact numeric runs and settled promises can keep small scalar results inline. Explicit generator protocol calls retain observable result objects.
+- The collector can be left out for a verified scalar-only fixed program. A rebuilt ES3C28P Loop image reported `omitted-scalar-v1`, 646,912 application bytes. The linked Loop and Benchmark images passed the firmware verifier. A public-template matrix verified the packages and fixed Xtensa IR for 42 examples. The synchronized host run passed 33 focused tests before the latest push encoding.
+
+### 2026-12-12 — Native byte stores, callbacks, acyclic firmware and board timing
+
+- UVM38 can reuse argument ranges and copy a suffix if a prefix reaches the end of the frame. Indirect calls over 32 slots fail at the source. Closed module data permits folding readonly literal fields, and duplicate JSON schema nodes share storage.
+- Buffer and DataView loops use a checked write followed by bounded native byte stores where the receiver, inputs, alignment, aliasing and results permit. The verifier keeps observable offsets, range errors, NaN conversion and unsupported shapes on their original paths. Byte-store code and the result of unaligned readback were checked on ES3C28P.
+- Widget calls transfer captured arguments directly into callee slots and reuse dirty and dependency masks. Verified suspension masks release dead roots while preserving rejection and cleanup inputs. The fixed registration asserts mask bounds during the build.
+- A verified acyclic opcode and import subset can omit collection from fixed firmware. Its matching desktop owner can skip collection. Omission preserves allocation limits and accounting for startup and ordinary struct fallback nodes. Source diagnostics report possible field and capture cycles independently of the proof. No weak-reference API was added.
+- Board measurements exposed a cost from repeated byte accounting. A shared string records its byte length in its backing allocation. Register assignment computes the incoming charge once. A repeated numeric clock destination can be written directly after a successful sample. The time and flash effects are in the [measurement table](es3c28p-typed-checks.md#final-stage-timing-and-board-checks).
+- The 42-example matrix uses public templates in place of private configuration. It compiles and verifies the package and its fixed Xtensa LLVM IR. Linked firmware and device checks are recorded separately. General calls, reference lifetimes and fallback cases still use runtime services. A direct operation in one loop does not imply that the whole application is free of such calls.
+
+### 2026-12-12 — Final compiler, ownership and sequence corrections
+
+- Strict checking now handles representation-preserving shared native payloads, string unions, disjoint overload inputs, discarded loop expressions and supported destructuring. Optional receiver chains retain their module object when the emitter needs the base. Arguments and independent key expressions remain eligible to fold. Corrected tests use the declared decorator types and legitimate readonly transfers. Malformed thread writes are checked separately with test-only bytecode mutations.
+- The desktop profiling path clears dependent move proofs whenever it drops register representations. The collector pressure decision shares its container count with allocation, including RegExp instances and replacement plans. Capture-free callables, built-in generator and iterator methods and plain errors without a child are omitted from candidate scans. Quotas and obligations for promise resolution remain in force.
+- Contiguous PackedArray reads in eligible loops now acquire an exact-kind, read-only subview. The AOT emitter uses unaligned loads of i8, i16, i32, i64, float or double. Proven dominating length comparisons avoid another per-element index comparison. The acquisition and cold checks remain. Branch entries, an overwritten bound, unstable owners, other effects and managed readers can invalidate the proof. See [ABI v9](../spec/aot-abi-v9.md#guarded-sequence-loops).
+- The host firmware verifier reports direct IR helper call counts and independently lists linked ELF support symbols. The [final ES3C28P runs](es3c28p-typed-checks.md#final-stage-timing-and-board-checks) cover the production benchmark and an isolated exact-width readback. The S1c baseline for these changes is `94451eb2a` on `dev`. Rebuild the runtime, compiler, sidecars and firmware together.
+
+#### Final integrated checks
+
+The full npm sequence ran once at the end of the implementation batch. Its original log is `out/home-s1/s5-final-npm.log`. Type checking and the workspace build succeeded. Rust passed 993 tests with three device-only cases ignored. Node reported 1,569 passes, 98 failures and one skip in 1,668 tests. The skipped case requires the pinned ES8311 archive in the local cache. Two local TLS test processes failed to exit after setup errors. The fixtures now release their listeners on early failure.
+
+Focused reruns in `out/home-s1/repair-*.log` cover all 98 failures. Of those, 91 match by exact test name, five BigInt cases now check compile-time rejection, one library fixture checks strict record and array rules, and one serial fixture covers typed aliases and rejects throwing raw buffers. The native WebSocket timeout passed in isolation. The full command was not repeated. The later offline Rust workspace check passed 1,001 tests with three OS audio cases ignored. The packed-array and dense-list parity tests passed on the interpreter and fixed and budgeted LLVM paths. All ten firmware-policy tests passed. The [allocation parity test](../../tests/quota-parity.test.mjs) confirmed that throwing out of a function releases its temporary objects. The checked interpreter, fixed LLVM executable and budgeted LLVM executable all reached the 1,024-container limit at the same allocation and instruction.
+
+The final public-template check found zero source diagnostics. The offline matrix compiled and verified all 42 example packages, emitting 1,422 fixed Xtensa LLVM function bodies. Only selected examples were linked and exercised on hardware. Keep the raw local logs, private configuration and test artifacts outside the commit.
+
+General mixed heap fields, mutable module statics, virtual dispatch tables, general reference SSA, callback trampolines, wider suspended payloads and per-type cycle candidates remain open. The verification report makes remaining helper calls visible. These results establish selected native paths and their measured costs. Whole-program native parity remains unproven.

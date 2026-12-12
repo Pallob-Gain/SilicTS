@@ -259,7 +259,7 @@ fn native_write_type_checked_and_log_limits_bound_startup() {
             .message
             .contains("log limit")
     );
-    package.constants[2] = Value::String("x".repeat(32769));
+    package.constants[2] = Value::String("x".repeat(32769).into());
     assert!(
         Runtime::new(Package::from_bytes(&encode(&package)).unwrap(), 100)
             .unwrap()

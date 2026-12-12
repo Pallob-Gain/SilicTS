@@ -133,7 +133,17 @@ export class PrimitiveLanguage {
 		this.use(node); const result = fn.register(node);
 		fn.emit(OP.PRIMITIVE, result, left, (kind | (op << 8) | (right << 16)) >>> 0); return result;
 	}
-	convert(fn, value, kind, node) { return kind ? this.op(fn, kind, 0, value, 0, node) : value; }
+	convert(fn, value, kind, node) {
+		if (!kind) return value;
+		// FIELD_GET already returns a fresh register with this exact width.
+		const read = fn.instructions.at(-1);
+		if (read?.[0] === OP.FIELD_GET && read[1] === value && (read[3] >>> 16) === kind) return value;
+		// Only the exact fresh definition can cross a matching boundary
+		// unchanged. A reused register or alternate branch is not evidence.
+		if (read && read === fn.moduleLiteralLoad && read[1] === value &&
+			this.compiler.constants[read[2]]?.primitive === kind) return value;
+		return this.op(fn, kind, 0, value, 0, node);
+	}
 	constant(fn, node, kind) {
 		const value = this.constantValue(node, kind);
 		if (value !== undefined) return fn.loadConstant(value, node);

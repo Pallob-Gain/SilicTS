@@ -1,0 +1,40 @@
+// SilicTS typed package execution checks. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { compileSource } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+
+function check(executable, args, expected) {
+	const result = spawnSync(executable, args, { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
+	assert.ifError(result.error);
+	const frames = decodeOutput(result.stdout);
+	assert.equal(result.status, 0, result.stderr || JSON.stringify(frames[0]?.failure));
+	// Settled async continuations may emit another frame after startup and reset.
+	assert.ok(frames.length >= 2);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
+}
+
+export async function compareTyped(t, fixture, expected, inspect) {
+	let clang;
+	try { clang = findClang(); } catch (error) {
+		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
+		return t.skip('LLVM is unavailable');
+	}
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'typed-parity-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'app.uvm'), emitIr = join(dir, 'app.ll');
+	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
+	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts', packageVersion: 38 }));
+	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true },
+		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
+	check(app.runtime, [input], expected);
+	check(output, [], expected);
+	inspect(await readFile(emitIr, 'utf8'));
+	await buildAot({ input, output, clang }, { quiet: true, build: false });
+	check(output, ['--budget', '100000'], expected);
+}

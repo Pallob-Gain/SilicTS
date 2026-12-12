@@ -13,6 +13,7 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { validateSourceMap } from '../tools/aot-debug.mjs';
 import { packageSections } from './package-sections.mjs';
 import { decodeReplies } from './host-replies.mjs';
+import { assertSameArtifact } from './asset-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -52,7 +53,7 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.deepEqual(embeddedArtifact.binary, embedded);
 	assert.deepEqual(embeddedArtifact.assets, []);
 	validateSourceMap(embeddedArtifact.sourceMap, embedded);
-	assert.deepEqual(compileFileArtifact(file), embeddedArtifact);
+	assertSameArtifact(compileFileArtifact(file), embeddedArtifact);
 	assert.equal(embedded.toString('ascii', 0, 4), 'UVMb');
 	const artifact = compileFileArtifact(file, { assets: 'external' });
 	validateSourceMap(artifact.sourceMap, artifact.binary);
@@ -74,7 +75,7 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	// Empty raw-resource table, absent touch, and explicit upright RGB orientation.
 	const sections = packageSections(artifact.binary);
 	assert.deepEqual(artifact.binary.subarray(sections.resources, sections.displayOrientation + 7), Buffer.from([0, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
-	assert.deepEqual(compileSourceArtifact(readFileSync(file, 'utf8'), { fileName: file, assets: 'external' }), artifact);
+	assertSameArtifact(compileSourceArtifact(readFileSync(file, 'utf8'), { fileName: file, assets: 'external' }), artifact);
 	assert.deepEqual(readdirSync(dir).sort(), before);
 	assert.throws(() => compileFile(file, { assets: 'external' }), /compileSourceArtifact or compileFileArtifact/);
 	assert.throws(() => compileSource('', { assets: 'other' }), /embedded or external/);

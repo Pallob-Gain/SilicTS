@@ -39,15 +39,15 @@ async function checkTcp(){
 const tcp=await connectTcp({host:'LOCALHOST.',port:${tcpPort}});
 try{await tcp.write('TCP hostname');console.log('TCP',(await tcp.read()).toString());}finally{await tcp.close();}}
 async function checkTls(){
-const options={host:'localhost',port:${tlsPort},ca:${JSON.stringify(ca)}};
+const options:ConnectOptions={host:'localhost',port:${tlsPort},ca:${JSON.stringify(ca)}};
 const tls=await connectTls(options);
 try{await tls.write('TLS hostname');console.log('TLS',(await tls.read()).toString());}finally{await tls.close();}
-try{await connectTls({...options,serverName:'wrong.example'});}catch(error){console.log('IDENTITY',error instanceof Error);}
+try{await connectTls({host:options.host,port:options.port,ca:options.ca,serverName:'wrong.example'});}catch(error){console.log('IDENTITY',error instanceof Error);}
 await checkTlsNames(options);}
 async function checkTlsNames(options:ConnectOptions){
 let rejected=0;
 for(const serverName of ${JSON.stringify(['localhost\0evil', '0x7f000001', '127.1', 'bad name'])}){
-try{await connectTls({...options,serverName});}catch(error){if(error instanceof Error)rejected++;}}
+try{await connectTls({host:options.host,port:options.port,ca:options.ca,serverName});}catch(error){if(error instanceof Error)rejected++;}}
 console.log('TLS NAMES',rejected);}
 await checkLookup();await checkTcp();await checkTls();console.log('DONE');`;
 }

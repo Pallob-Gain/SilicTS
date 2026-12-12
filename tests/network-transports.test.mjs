@@ -61,20 +61,24 @@ test('TLS server accepts verified peers and streams binary bytes over encrypted 
 		await app.waitLog(log => log === 'DONE');
 	} finally { peer?.destroy(); await app.stop(); }
 });
-test('TLS client validates trust, hostname and certificate dates with recoverable errors', { timeout: 60000 }, async () => {
+test('TLS client validates trust, hostname and certificate dates with recoverable errors', { timeout: 60000 }, async t => {
 	const peers = new Set();
 	const server = createServer({ cert: certificate, key: privateKey }, socket => { peers.add(socket); socket.on('error', () => {}); socket.on('close', () => peers.delete(socket)); socket.on('data', bytes => socket.write(bytes)); });
 	server.on('tlsClientError', () => {}); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+	t.after(async () => {
+		for (const peer of peers) peer.destroy();
+		await new Promise(resolve => server.close(resolve));
+	});
 	const port = server.address().port;
-	const app = host(`import {connect,setTime} from '@silicts/tls';
-		const options={host:'127.0.0.1',port:${port},ca:${JSON.stringify(ca)},serverName:'localhost'};
+	const app = host(`import {connect,setTime,type ConnectOptions} from '@silicts/tls';
+		const options:ConnectOptions={host:'127.0.0.1',port:${port},ca:${JSON.stringify(ca)},serverName:'localhost'};
 		const socket=await connect(options);await socket.write('secure');console.log('ECHO',(await socket.read()).toString());await socket.close();
-		try{await connect({...options,serverName:'wrong.example'});}catch(error){console.log('HOSTNAME',error instanceof Error);}
-		try{await connect({...options,ca:${JSON.stringify(certificate)}});}catch(error){console.log('TRUST',error instanceof Error);}
+		try{await connect({host:options.host,port:options.port,ca:options.ca,serverName:'wrong.example'});}catch(error){console.log('HOSTNAME',error instanceof Error);}
+		try{await connect({host:options.host,port:options.port,serverName:'localhost',ca:${JSON.stringify(certificate)}});}catch(error){console.log('TRUST',error instanceof Error);}
 		await setTime(4102444800000);try{await connect(options);}catch(error){console.log('EXPIRED',error instanceof Error);}
 		console.log('DONE');`);
 	try { await app.waitLog(log => log === 'DONE'); assert.deepEqual(app.logs, ['ECHO secure', 'HOSTNAME true', 'TRUST true', 'EXPIRED true', 'DONE']); }
-	finally { await app.stop(); for (const peer of peers) peer.destroy(); await new Promise(resolve => server.close(resolve)); }
+	finally { await app.stop(); }
 });
 test('HTTPS shares routing, streaming and verified TLS without plaintext fallback', { timeout: 30000 }, async () => {
 	const app = host(`import {createApp} from '@silicts/web';import {listen} from '@silicts/https';const app=createApp();app.get('/',async(request,response)=>{await response.text('encrypted HTTP');});

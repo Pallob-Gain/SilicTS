@@ -96,15 +96,17 @@ test('indexed parsing, UTF-8 replacement, hex encoding and buffer diagnostics pr
 	assert.deepEqual(result.replies[2].logs, ['1 1 255 255 255', '\ufffd', '\ufffd', 'ff', '<Buffer ff>', 'received <Buffer ff>']);
 });
 
-test('typed local aliases preserve buffer identity and caught buffer values remain local', () => {
+test('typed local aliases preserve buffer identity across catch and buffers cannot be thrown', () => {
+	assert.throws(() => compile(`${prelude} serial.onData(buffer=>{throw buffer;});`),
+		/Thrown values must satisfy the Error protocol/);
 	const result = execute(compile(`${prelude} import type {SerialBuffer} from '@uvm/hardware';
 		serial.onData((buffer:SerialBuffer)=>{const alias=buffer;let current=alias;current=buffer;
 			console.log(current===buffer,alias===buffer);serial.write(current);
-			try{throw alias;}catch(error){console.error(error===buffer,error);}
+			try{throw new Error('local');}catch(error){console.error(error.message,alias===buffer,alias);}
 		});`), ['serial 1 00ff']);
 	healthy(result);
 	assert.equal(sent(result.replies[1]), '00ff');
-	assert.deepEqual(result.replies[1].logs, ['true true', 'true <Buffer 00 ff>']);
+	assert.deepEqual(result.replies[1].logs, ['true true', 'local true <Buffer 00 ff>']);
 	assert.deepEqual(result.replies[1].logLevels, ['log', 'error']);
 });
 

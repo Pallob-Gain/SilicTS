@@ -40,7 +40,16 @@ function mutationTest() {
 }
 function boundaryTest(){
  const x=new Uint16Array([1,2]);
- const inline=x.map((v):u8=>v+255);const outlined=x.map((v):u8=>{return v+255;});
+ // TypedArray.map has a number boundary. Narrow before writing to the
+ // wider destination, where accidentally storing 256 or 257 is observable.
+ const inline=x.map((v):number=>(v+255)&255);
+ const outlined=x.map((v):number=>{return Number(u8(v)+255);});
+ const bytes=new PackedArray<u8>([1,2]);
+ const inline8=bytes.map((v):u8=>v+255);
+ const outlined8=bytes.map((v):u8=>{return v+255;});
+ if(inline8.join(',')!==inline.join(',') || outlined8.join(',')!==outlined.join(',') ||
+     inline8.byteLength!==2 || outlined8.byteLength!==2 || inline.byteLength!==4 || outlined.byteLength!==4)
+     throw new Error('wrong callback result or element width');
  console.log('boundaries',inline.join(','),outlined.join(','));
  console.log('all',x.filter(v=>true).join(','));
 }
@@ -49,6 +58,10 @@ const logs=['map 3,6,9,12 1,2,3,4 16','float 2.5,5','filter 9007199254740993,184
 test('packed callbacks preserve exact widths, live reads, receivers and reductions', async()=>{
  const app=compile(source);assert.equal(app.bytes.readUInt16LE(4),34);
  assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...logs,...logs]);
+});
+test('packed callbacks reject implicit number to native byte returns', ()=>{
+ for(const callback of ['(v):u8=>v+255','(v):u8=>{return v+255;}'])
+  assert.throws(()=>compile(`const x=new Uint16Array([1,2]);x.map(${callback});`),/number cannot become u8/);
 });
 let clang, missing;try{clang=findClang();}catch(error){missing=error.message;}
 test('packed callbacks agree in interpreter and LLVM O0/O2', { timeout: 600000, skip: missing && process.env.UVM_REQUIRE_LLVM!=='1' ? missing : false }, async()=>{

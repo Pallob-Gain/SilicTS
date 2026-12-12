@@ -175,7 +175,7 @@ async function dashboard(host) {
 		assert.equal(saved.status, 200);
 		assert.deepEqual(JSON.parse(saved.body), { led: false });
 	}
-	for (const body of ['{"led":"true"}', '{"led":true,"extra":1}', '{"other":true}', 'null', '[]', '{']) {
+	for (const body of ['{"led":"true"}', '{"led":true,"extra":1}', '{"led":false,"led":true}', '{"other":true}', 'null', '[]', '{']) {
 		assert.equal((await ledCommand(body)).status, 400, body);
 	}
 	assert.equal((await ledCommand(' '.repeat(129))).status, 413);

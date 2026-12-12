@@ -73,6 +73,16 @@ test('discarded for clauses accept void helper calls and evaluate comma expressi
 	assert.deepEqual(result.replies[0].logs, ['initialize', 'body 0', 'increment', 'body 1', 'increment', 'next', 'step', 'step', '2 2']);
 });
 
+test('discarded for clauses still reject void conditions and stored comma results', () => {
+	const helper = 'function mark():void{}';
+	for (const condition of ['mark()', '(mark(),mark())']) {
+		assert.throws(() => compile(helper + `for(;${condition};){break;}`), /'void' cannot be tested for truthiness/);
+	}
+	for (const source of ['const stored=(mark(),mark());', 'for(let stored=(mark(),mark());false;){}']) {
+		assert.throws(() => compile(helper + source), /A void result cannot be stored/);
+	}
+});
+
 test('for and while keep nested loop targets and lexical shadowing separate', () => {
 	const result = execute(compile(`let index=9;
 		for(let index=0;index<2;index++) {
@@ -96,18 +106,18 @@ function reference(source) {
 
 const completionCases = [
 	['continue and break finalize before transfer', `for(let index=0;index<3;index++){try{console.log('body',index);if(index===0)continue;break;}finally{console.log('cleanup',index);}}console.log('done');`],
-	['catch exits still finalize', `for(let index=0;index<3;index++){try{throw index;}catch(error){console.log('caught',error);if(index===0)continue;break;}finally{console.log('cleanup',index);}}`],
+	['catch exits still finalize', `for(let index=0;index<3;index++){try{throw new Error(String(index));}catch(error){console.log('caught',error.message);if(index===0)continue;break;}finally{console.log('cleanup',index);}}`],
 	['nested finalizers run inside out', `for(let index=0;index<2;index++){try{try{if(index===0)continue;break;}finally{console.log('inner',index);}}finally{console.log('outer',index);}}`],
 	['loop inside try does not exit outer finally', `try{for(let index=0;index<3;index++){if(index===0)continue;console.log('body',index);break;}console.log('after loop');}finally{console.log('outer cleanup');}`],
 	['finalizer break replaces pending return', `function run(){for(let index=0;index<2;index++){try{return 1;}finally{console.log('cleanup');break;}}return 9;}console.log(run());`],
-	['finalizer continue replaces pending throw', `for(let index=0;index<2;index++){try{throw 'discarded';}finally{console.log('cleanup',index);continue;}}console.log('done');`],
+	['finalizer continue replaces pending throw', `for(let index=0;index<2;index++){try{throw new Error('discarded');}finally{console.log('cleanup',index);continue;}}console.log('done');`],
 	['finalizer return replaces pending break', `function run(){for(;;){try{break;}finally{return 7;}}return 9;}console.log(run());`],
 	['finalizer return replaces pending continue', `function run(){for(;;){try{continue;}finally{return 8;}}}console.log(run());`],
-	['finalizer throw replaces pending break', `try{for(;;){try{break;}finally{throw 'replacement';}}}catch(error){console.log(error);}`],
+	['finalizer throw replaces pending break', `try{for(;;){try{break;}finally{throw new Error('replacement');}}}catch(error){console.log(error.message);}`],
 	['finalizer-local loop does not replace return', `function run(){try{return 1;}finally{for(let index=0;index<3;index++){if(index===0)continue;console.log('cleanup',index);break;}console.log('cleanup end');}}console.log(run());`],
 	['finalizer continue replaces pending break', `for(let index=0;index<2;index++){try{break;}finally{console.log('cleanup',index);continue;}}console.log('done');`],
 	['finalizer break replaces pending continue', `for(let index=0;index<2;index++){try{continue;}finally{console.log('cleanup',index);break;}}console.log('done');`],
-	['catching a finalizer throw cancels pending break', `for(let index=0;index<2;index++){try{try{break;}finally{throw 'replacement';}}catch(error){console.log('caught',index,error);}console.log('tail',index);}`],
+	['catching a finalizer throw cancels pending break', `for(let index=0;index<2;index++){try{try{break;}finally{throw new Error('replacement');}}catch(error){console.log('caught',index,error.message);}console.log('tail',index);}`],
 	['while exits finalize with correct destination', `let index=0;while(index<3){index++;try{if(index===1)continue;break;}finally{console.log('cleanup',index);}}console.log(index);`],
 ];
 
@@ -169,7 +179,7 @@ test('for-of over an array indexes it instead of stepping an iterator', () => {
 			const result = execute(compile(`
 				const list:number[]=[];for(let index=0;index<64;index++)list.push(index);
 				let sum=0;for(let pass=0;pass<${passes};pass++){for(const value of list)sum+=value;}console.log(sum);
-				${protocols ? 'function* steps(){yield 1;}console.log([...steps()].length);' : ''}
+				${protocols ? 'function* steps():Generator<number,void,undefined>{yield 1;}console.log([...steps()].length);' : ''}
 			`));
 			healthy(result);
 			return result.replies[0].metrics.instructions;

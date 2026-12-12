@@ -369,7 +369,7 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
     assert!(Package::from_bytes(&bytes(&p, &[(1, &" ".repeat(8193))]))
         .unwrap_err()
         .contains("configuration storage limit"));
-    let mut p = package(6, Value::String(String::new()));
+    let mut p = package(6, Value::String("".into()));
     let config = format!(
         r#"{{"placeholder":"{}","maxLength":12,"password":false,"keyboard":true}}"#,
         "a".repeat(1024)
@@ -405,8 +405,8 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
     assert!(chart.value(11, &array(vec![f64::NAN])).is_err());
     assert!(chart.value(11, &array(vec![f64::INFINITY])).is_err());
     let input = widgets::parse_json(6, TEXT.into()).unwrap();
-    assert!(input.value(6, &Value::String("é".repeat(12))).is_ok());
-    assert!(input.value(6, &Value::String("é".repeat(13))).is_err());
+    assert!(input.value(6, &Value::String("é".repeat(12).into())).is_ok());
+    assert!(input.value(6, &Value::String("é".repeat(13).into())).is_err());
 }
 
 #[test]

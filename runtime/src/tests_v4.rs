@@ -435,7 +435,7 @@ fn traps_inside_try_are_uncatchable_and_keep_diagnostics() {
         2,
         vec![handler(0, 3, 3, 1)],
     );
-    quota.constants[8] = Value::String("x".repeat(65536));
+    quota.constants[8] = Value::String("x".repeat(65536).into());
     let runtime = mount(&quota);
     assert!(runtime
         .failure
@@ -459,7 +459,7 @@ fn error_strings_and_live_allocations_remain_bounded() {
         2,
         Vec::new(),
     );
-    large.constants[8] = Value::String("é".repeat(32768));
+    large.constants[8] = Value::String("é".repeat(32768).into());
     let runtime = mount(&large);
     assert_eq!(runtime.failure.as_ref().unwrap().message.len(), 65536);
     assert_eq!(runtime.failure.as_ref().unwrap().name, "Error");
@@ -648,7 +648,7 @@ fn v4_truncation_and_rechecksummed_mutations_do_not_panic() {
 fn binding_result_limit_reports_actual_early_return_location() {
     let mut package = fixture();
     package.states.clear();
-    package.constants.push(Value::String("x".repeat(65536)));
+    package.constants.push(Value::String("x".repeat(65536).into()));
     package.functions = vec![
         function(
             vec![

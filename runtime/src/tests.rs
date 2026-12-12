@@ -18,6 +18,9 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         registers,
         #[cfg(not(target_os = "espidf"))]
         register_reps: None,
+        #[cfg(not(target_os = "espidf"))]
+        final_moves: Box::default(),
+        suspension_masks: Box::default(),
         handler_at: vec![None; code.len()],
         handlers: Vec::new(),
         instruction_count: code.len(),
@@ -52,7 +55,7 @@ pub(super) fn fixture() -> Package {
         callables: None,
         native_imports: Vec::new(),
         constants: vec![
-            Value::String(String::new()),
+            Value::String("".into()),
             Value::String("{}".into()),
             Value::String("count".into()),
             Value::Number(0.0),
@@ -170,14 +173,14 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
     };
     u16_bytes(&mut payload, package.states.len());
     for state in &package.states {
-        u16_bytes(&mut payload, constant(&Value::String(state.name.clone())));
+        u16_bytes(&mut payload, constant(&Value::String(state.name.as_ref().into())));
         u16_bytes(&mut payload, constant(&state.initial));
     }
     u16_bytes(&mut payload, package.functions.len());
     for function in &package.functions {
         u16_bytes(
             &mut payload,
-            constant(&Value::String(function.name.clone())),
+            constant(&Value::String(function.name.as_ref().into())),
         );
         u16_bytes(&mut payload, function.registers);
         u32_bytes(&mut payload, function.code.len());
@@ -192,8 +195,8 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
     for widget in &package.widgets {
         payload.push(widget.kind);
         u16_bytes(&mut payload, widget.parent.unwrap_or(65535));
-        u16_bytes(&mut payload, constant(&Value::String(widget.text.clone())));
-        u16_bytes(&mut payload, constant(&Value::String(widget.style.json())));
+        u16_bytes(&mut payload, constant(&Value::String(widget.text.as_str().into())));
+        u16_bytes(&mut payload, constant(&Value::String(widget.style.json().into())));
     }
     u16_bytes(
         &mut payload,
@@ -934,14 +937,14 @@ fn string_limits_enforced_on_decoding_and_execution() {
     let mut package = fixture();
     package
         .constants
-        .push(Value::String("a".repeat(MAX_STRING_BYTES + 1)));
+        .push(Value::String("a".repeat(MAX_STRING_BYTES + 1).into()));
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
         .contains("65536"));
     package.constants.pop();
     package
         .constants
-        .push(Value::String("a".repeat(MAX_STRING_BYTES)));
+        .push(Value::String("a".repeat(MAX_STRING_BYTES).into()));
     package.functions[1] = function(
         vec![
             instruction(0, 0, 7, 0),
@@ -966,7 +969,7 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
     let mut package = fixture();
     package
         .constants
-        .push(Value::String("a".repeat(MAX_STRING_BYTES)));
+        .push(Value::String("a".repeat(MAX_STRING_BYTES).into()));
     for _ in 0..70 {
         package.widgets.push(Widget {
             visible: None,
@@ -987,7 +990,7 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
     let mut package = fixture();
     package
         .constants
-        .push(Value::String("a".repeat(MAX_STRING_BYTES)));
+        .push(Value::String("a".repeat(MAX_STRING_BYTES).into()));
     let mut code: Vec<_> = (0..70)
         .map(|register| instruction(0, register, 7, 0))
         .collect();

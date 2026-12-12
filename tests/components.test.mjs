@@ -95,7 +95,7 @@ test('components reject recursion, dynamic props, render effects, slots and unsu
 		[`function Child():JSX.Element{return <Child/>;}export function App(){return <View><Child/></View>;}`, /Recursive component/],
 		[`function Child(props:{value:number}){return <Text>{props.value}</Text>;}export function App(){const count=state(0);return <View><Child value={count.value}/></View>;}`, /static|configuration|scalar/i],
 		[`function Child(){console.log('render effect');return <Text>Bad</Text>;}export function App(){return <View><Child/></View>;}`, /Components support/],
-		[`function Child(props:{children?:unknown}){return <Text>Bad</Text>;}export function App(){return <View><Child><Text>Slot</Text></Child></View>;}`, /children|slots/],
+		[`function Child(props:{children?:JSX.Element}){return <Text>Bad</Text>;}export function App(){return <View><Child><Text>Slot</Text></Child></View>;}`, /children|slots/],
 		[`function Child(props:{value:{x:number}}){return <Text>Bad</Text>;}export function App(){return <View><Child value={{x:1}}/></View>;}`, /static scalar/],
 		[`function Child(props:{callback:()=>void}){return <Button onClick={props.callback}>Bad</Button>;}export function App(){return <View><Child callback={()=>{}}/></View>;}`, /static|literal|scalar/i],
 		[`function Child(props:{label:string}){return <Text>{props.label}</Text>;}export function App(){return <View><Child {...{label:'spread'}}/></View>;}`, /spreads/],
@@ -116,7 +116,7 @@ test('fixed state groups lower to scalar states for index, field, prop and map a
 			</View>;
 		}`, {
 		'row.tsx': `import {View,Text,type State} from '@uvm/ui';
-			export function Row(props:{slots:[State<string>,State<string>,State<string>];meta:{title:State<string>;count:State<number>;ready:State<boolean>}}){
+			export function Row(props:{slots:[State<string>,State<string>,State<string>];meta:{readonly title:State<string>;readonly count:State<number>;readonly ready:State<boolean>}}){
 				return <View>{props.slots.map((slot,index)=><Text>{index}:{slot.value}</Text>)}<Text>{props.meta.title.value}:{props.meta.count.value}</Text></View>;
 			}`,
 	});
@@ -145,7 +145,7 @@ const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui'
 	const COUNT: usize = 3;
 	const rows = stateTuple(ROWS, 'r');
 	const flags = stateTuple(COUNT, false);
-	const tail = stateTuple(new Array(2).fill('z'));
+	const tail = stateTuple(new Array<string>(2).fill('z'));
 	const touched = state(0);
 	const report = state('');
 	const selected = state(0);
@@ -209,17 +209,23 @@ test('state groups reject non-literal, empty, indexed-object and unknown-field a
 	for (const [source, expected] of [
 		[`const names=stateTuple([]);export function App(){return <View/>;}`, /stateTuple requires/],
 		[`const names=stateTuple(['a'+'b']);export function App(){return <View><Text>{names[0].value}</Text></View>;}`, /static scalar literal/],
-		[`const meta=stateObject({title:'a'});export function App(){return <View><Text>{meta.missing.value}</Text></View>;}`, /Unknown state field missing/],
-		[`const meta=stateObject({title:'a'});export function App(){return <View>{meta.map((item)=><Text>x</Text>)}</View>;}`, /requires an array group/],
-		[`export function App(){const bad=state([]);return <View/>;}`, /static scalar literal/],
-		[`const names=stateTuple(['a','b']);const i=2;export function App(){return <View><Text>{names[i].value}</Text></View>;}`, /State index 2 is outside names \(0\.\.1\)/],
-		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[-1].value}</Text></View>;}`, /State index -1 is outside names/],
-		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[0.5].value}</Text></View>;}`, /State index 0\.5 is outside names/],
+		[`const meta=stateObject({title:'a'});export function App(){return <View><Text>{meta.missing.value}</Text></View>;}`, /Property 'missing' does not exist/],
+		[`const meta=stateObject({title:'a'});export function App(){return <View>{meta.map(()=><Text>x</Text>)}</View>;}`, /Property 'map' does not exist/],
+		[`const meta=stateObject({title:'a'});meta.title=state('b');export function App(){return <View/>;}`, /'title'.*read-only property/],
+		[`const meta=stateObject({title:'a'});meta.title.value=42;export function App(){return <View/>;}`, /'number' is not assignable to type 'string'/],
+		[`const meta=stateObject({song:{title:'a'}});export function App(){return <View/>;}`, /not assignable to type 'StateScalar'/],
+		[`const names=stateTuple(['a',{title:'b'}]);export function App(){return <View/>;}`, /not assignable to type 'StateScalar'/],
+		[`export function App(){const bad=state([]);return <View/>;}`, /No overload matches this call/],
+		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[2].value}</Text></View>;}`, /has no element at index '2'/],
+		// The filled-array overload has no static tuple length in TypeScript.
+		// SilicTS must still check every constant index against the fixed group.
+		[`const names=stateTuple(new Array<string>(2).fill('a'));const i=2;export function App(){return <View><Text>{names[i].value}</Text></View>;}`, /State index 2 is outside names \(0\.\.1\)/],
+		[`const names=stateTuple(new Array<string>(2).fill('a'));export function App(){return <View><Text>{names[-1].value}</Text></View>;}`, /State index -1 is outside names/],
+		[`const names=stateTuple(new Array<string>(2).fill('a'));export function App(){return <View><Text>{names[0.5].value}</Text></View>;}`, /State index 0\.5 is outside names/],
 		[`const names=stateTuple(0,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
 		[`const names=stateTuple(65,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
 		[`const names=stateTuple(1.5,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
-		[`const names=stateTuple(new Array(0).fill(''));export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
-		[`const names=stateTuple(['a','b']);function Row(props:{label:unknown}){return <Text>x</Text>;}export function App(){return <View><Row label={names[Number('1')]}/></View>;}`, /A component prop needs names\[index\] with a build-time index/],
-	]) assert.throws(() => compile(`// @ts-nocheck
-		import {View,Text,state,stateTuple,stateObject} from '@uvm/ui';${source}`), expected);
+		[`const names=stateTuple(new Array<string>(0).fill(''));export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(['a','b']);function Row(props:{label:State<string>}){return <Text>x</Text>;}export function App(){return <View><Row label={names[Number('1')]}/></View>;}`, /A component prop needs names\[index\] with a build-time index/],
+	]) assert.throws(() => compile(`import {View,Text,state,stateTuple,stateObject,type State} from '@uvm/ui';${source}`), expected);
 });

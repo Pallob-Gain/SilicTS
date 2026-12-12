@@ -155,10 +155,101 @@ export function firmwareNetworkSdkconfigOverlays(features, nativeImports = []) {
 	];
 }
 
+function validSelectors(operations) {
+	if (!Array.isArray(operations)) return false;
+	let previous = -1;
+	for (const op of operations) {
+		if (!Number.isInteger(op) || op <= previous || op > 65535) return false;
+		previous = op;
+	}
+	return true;
+}
+
+// Host proof covers every retained instruction, including cold branches,
+// implicit rest arrays, callback tables and the actual resolved import variants.
+// Its absence is never evidence. ABI 9 is verified against the packaged UVM38
+// before this policy is consulted, and VM builds have no lowering metadata.
+export function firmwareCycleCollector(lowering, description, nativeLibraries) {
+	const proof = description?.collectorProof, hardware = description?.application;
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+		proof?.kind !== 'acyclic-v1' || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
+		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
+		!validSelectors(description.valueOperations) || description.valueOperations.some(op =>
+			!(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
+		!Array.isArray(description.languageFeatures) ||
+		description.languageFeatures.some(feature => feature !== 'packed-records') ||
+		!Array.isArray(description.widgets) || description.widgets.length ||
+		!hardware || hardware.display || hardware.touch || hardware.audio ||
+		hardware.interrupts?.length || hardware.peripherals?.length ||
+		hardware.uarts?.some(uart => uart.onReadable != null || uart.onData != null)) return 'retained';
+	return 'omitted-acyclic-v1';
+}
+
+// Use the freshly verified package, never the manifest as evidence of safety.
+export function validateFirmwareCycleCollector(manifest, description, symbols) {
+	const expected = firmwareCycleCollector(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
+	if (manifest.cycleCollector !== expected) throw new Error('Firmware cycle collector policy disagrees with the verified package');
+	if (expected === 'omitted-acyclic-v1' && (typeof symbols !== 'string' ||
+		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\buvm_runtime::(?:gc::(?:Graph|Node|Record)\b|(?:NativeState|Runtime)>?::collect_cycles(?:_if_needed|_when_due)?\b)/m.test(symbols)))
+		throw new Error('Acyclic fixed firmware must omit cycle collector symbols');
+}
+
+// readAotLowering verifies ABI 9 against the exact fixed UVM38 package. Its
+// description covers every function, including callbacks and cold branches.
+// Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
+// Missing metadata, VM builds and legacy lowering retain the full dispatcher.
+export function firmwareFixedObjectFeatures(lowering, valueOperations) {
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(valueOperations)) return [];
+	const descriptors = valueOperations.some(op => (op >= 20 && op <= 28) ||
+		op === 30 || op === 31 || op === 45 || op === 46 || op === 132);
+	return descriptors ? [] : ['fixed-data-properties'];
+}
+
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
-export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
+// Restrict only the verified fixed dispatcher. Iterator builtins may enter
+// selectors 173/174 implicitly even without an explicit collection opcode.
+export function firmwareFixedValueFeatures(lowering, operations, languageFeatures) {
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+		!validSelectors(operations) || !Array.isArray(languageFeatures)) return [];
+	const disabled = [];
+	const uses = (first, last) => operations.some(op => op >= first && op <= last);
+	// Keep selector 5 for implicit rest arguments and 2 for generator results.
+	// Neither requires array mutations, transformations, or key enumeration.
+	if (!uses(6, 9)) disabled.push('fixed-no-array-ends');
+	if (!uses(10, 16)) disabled.push('fixed-no-array-transforms');
+	if (!uses(3, 4) && !operations.includes(17) && !operations.includes(48))
+		disabled.push('fixed-no-property-reflection');
+	if (!operations.includes(44)) disabled.push('fixed-no-pow');
+	if (!uses(64, 79)) disabled.push('fixed-no-string-methods');
+	if (!uses(96, 115)) disabled.push('fixed-no-math');
+	if (!uses(160, 179) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
+		disabled.push('fixed-no-collections');
+	return disabled;
+}
+
+// Scalar, handle and buffer replies need no owned metadata tree. The proof
+// comes from resolved signatures in the verified package. Older emitters and
+// non-fixed builds keep the earlier whole-subsystem selection.
+function firmwareNativeData(features, nativeImports, lowering, proof) {
+	if (nativeImports.some(binding => binding.name === 'uvm.resource.info')) return true;
+	if (lowering?.aotAbiVersion === 9 && lowering.legacyLowering === false &&
+		proof?.version === 1 && proof.importCount === nativeImports.length && nativeImports.length > 0 &&
+		typeof proof.required === 'boolean') return proof.required;
+	return Boolean(features.audio || features.network || features.filesystem);
+}
+
+export function validateFirmwareNativeData(manifest, description, symbols) {
+	const required = firmwareNativeData(firmwareFeatures(description), description.nativeImports ?? [],
+		manifest.mode === 'aot' ? manifest : undefined, description.nativeDataProof);
+	if (required !== manifest.nativeData) throw new Error('Native metadata selection disagrees with the verified package');
+	if (!required && (typeof symbols !== 'string' ||
+		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\b(?:uvm_runtime::native_data::(?:Reader\b|OwnedData>?::(?:materialize|measure)\b)|uvm_esp32s3::audio::decode_status\b)/m.test(symbols)))
+		throw new Error('Unused native metadata decoder was linked');
+}
+
+export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	// The execution owner sleeps until woken: console, UART and GPIO interrupts,
 	// display transfers, touch, native completions and worker threads all wake it.
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c', 'uvm_owner.c'];
@@ -175,23 +266,27 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	const cargoFeatures = [];
 	// Keep language runtime selection separate from the legacy hardware manifest.
 	// These selectors come from the verified package, not source text or imports.
-	if (!Array.isArray(valueOperations) || valueOperations.some((operation, index) => !Number.isInteger(operation)
-		|| operation < 0 || operation > 65535 || (index > 0 && valueOperations[index - 1] >= operation)))
-		throw new Error('Invalid firmware value operation selection');
-	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'iterator-protocols', 'generators'].includes(feature)
+	if (!validSelectors(valueOperations)) throw new Error('Invalid firmware value operation selection');
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'json-decode', 'json-base64', 'iterator-protocols', 'generators'].includes(feature)
 		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
 	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
 	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
 	if (valueOperations.includes(139)) cargoFeatures.push('numeric-updates');
 	if (valueOperations.some(operation => operation >= 200 && operation <= 207)) cargoFeatures.push('regexp-strings');
 	if (languageFeatures.includes('packed-records') || valueOperations.includes(208)) cargoFeatures.push('packed-records');
+	if (languageFeatures.includes('json-decode') || valueOperations.includes(209) || valueOperations.includes(210)) cargoFeatures.push('json-decode');
+	if (languageFeatures.includes('json-base64')) cargoFeatures.push('json-base64');
+	if (valueOperations.includes(128)) cargoFeatures.push('json-stringify');
+	if (valueOperations.includes(129)) cargoFeatures.push('json-parse');
+	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');
+	if (valueOperations.includes(212) || valueOperations.includes(213)) cargoFeatures.push('number-lists');
 	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 229)) cargoFeatures.push('iterator-protocols');
 	if (languageFeatures.includes('generators')) cargoFeatures.push('generators');
 	const looseCoercion = valueOperations.includes(131) || valueOperations.includes(133);
 	if (valueOperations.includes(130) || looseCoercion) cargoFeatures.push('loose-equality');
 	if (looseCoercion) cargoFeatures.push('loose-coercion');
 	// Typed native metadata: async device replies and synchronous resource info.
-	if (features.audio || features.network || features.filesystem || nativeImports.some(binding => binding.name === 'uvm.resource.info')) cargoFeatures.push('native-data');
+	if (firmwareNativeData(features, nativeImports, lowering, nativeDataProof)) cargoFeatures.push('native-data');
 	// SSR does not require a network or display. Select its native snapshot engine
 	// from verified reachable imports without changing older manifest schemas.
 	if (nativeImports.some(binding => binding.name === 'silicts.ssr.snapshot')) cargoFeatures.push('ssr');

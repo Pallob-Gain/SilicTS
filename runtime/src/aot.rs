@@ -19,6 +19,8 @@ pub const ABI_VERSION: u32 = 8;
 /// This feature word is separate from the package's type-section flags.
 pub const TYPED_ABI_VERSION: u32 = 9;
 pub const FEATURE_TYPED: u32 = 1;
+pub const FEATURE_HEAP: u32 = 1 << 1;
+const TYPED_HEAP: u32 = FEATURE_TYPED | FEATURE_HEAP;
 pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
 
 /// Match the package verifier's panic table without exposing diagnostic storage.
@@ -191,7 +193,86 @@ pub struct Function {
 /// Format of trusted build-time execution metadata and of the stripped image it
 /// describes, independent of the AOT ABI. Version 2 removed instruction bytes,
 /// exception records and identity checksums from the embedded image.
-pub const FIXED_EXECUTION_VERSION: u32 = 2;
+/// Version 3 also moves packed record descriptors to linked static tables.
+pub const FIXED_EXECUTION_VERSION: u32 = 3;
+
+/// The build host derives the offsets from the same checked layout as the
+/// interpreter. Linked fields borrow their names and entire table from flash.
+#[derive(Clone, Debug)]
+pub struct FixedField {
+    pub(crate) key: std::borrow::Cow<'static, str>,
+    pub(crate) kind: u8,
+    pub(crate) offset: u16,
+}
+
+impl FixedField {
+    pub const fn new(key: &'static str, kind: u8, offset: u16) -> Self {
+        Self { key: std::borrow::Cow::Borrowed(key), kind, offset }
+    }
+
+    pub(crate) const fn width(kind: u8) -> Option<usize> {
+        match kind {
+            1 | 2 | 12 => Some(1),
+            3 | 4 => Some(2),
+            5 | 6 | 9 => Some(4),
+            7 | 8 | 10 | 11 => Some(8),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FixedLayout {
+    pub(crate) fields: &'static [FixedField],
+    pub(crate) byte_len: usize,
+}
+
+impl FixedLayout {
+    /// Generated static initializers check the invariants required by the
+    /// native loads here, at Rust compile time. No check runs on the device.
+    pub const fn new(fields: &'static [FixedField]) -> Self {
+        assert!(!fields.is_empty() && fields.len() <= 64);
+        let mut bytes = 0;
+        let mut i = 0;
+        while i < fields.len() {
+            let Some(width) = FixedField::width(fields[i].kind) else {
+                panic!("invalid fixed layout kind");
+            };
+            bytes = (bytes + width - 1) & !(width - 1);
+            assert!(fields[i].offset as usize == bytes);
+            bytes += width;
+            i += 1;
+        }
+        assert!(bytes <= 512);
+        Self { fields, byte_len: (bytes + 7) & !7 }
+    }
+
+    /// Used by registration generation and host readback only.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn offsets(fields: &[(String, u8)]) -> Result<Vec<u16>, String> {
+        let checked = super::record_layout::Layout::new(fields.to_vec())?;
+        Ok(checked.fields().iter().map(|field| field.offset).collect())
+    }
+
+    /// The host readback probe needs the same 'static lifetime as firmware.
+    /// The one-shot builder and test fixtures own these tables until exit.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn leak_for_probe(constants: &[Constant]) -> Result<&'static [Self], String> {
+        let mut layouts = Vec::new();
+        for constant in constants {
+            if let Constant::RecordLayout(fields) = constant {
+                let offsets = Self::offsets(fields)?;
+                let table: Vec<_> = fields.iter().zip(offsets).map(|((key, kind), offset)| {
+                    FixedField { key: key.clone().into(), kind: *kind, offset }
+                }).collect();
+                layouts.push(Self::new(Box::leak(table.into_boxed_slice())));
+            }
+        }
+        Ok(Box::leak(layouts.into_boxed_slice()))
+    }
+}
+
+pub use super::text::FixedString;
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
 /// package loader accepts the image and the fixed loader accepts nothing else.
@@ -207,9 +288,19 @@ pub struct FixedCatch {
     pub handler: u16,
 }
 
+/// Dead managed registers in a 32-slot window at a suspension boundary.
+/// Rows are ordered by (pc, first), derived from both continuation edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuspendMask {
+    pub pc: u16,
+    pub first: u8,
+    pub dead: u32,
+}
+
 #[derive(Debug)]
 pub struct FixedFunction {
     pub instructions: u32,
+    pub suspensions: &'static [SuspendMask],
     pub handlers: &'static [Handler],
     pub catches: &'static [FixedCatch],
 }
@@ -221,7 +312,9 @@ pub struct FixedFunction {
 #[derive(Debug)]
 pub struct FixedExecution {
     pub fingerprint: u64,
+    pub strings: &'static [FixedString],
     pub functions: &'static [FixedFunction],
+    pub layouts: &'static [FixedLayout],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,9 +335,24 @@ impl Identity {
         }
     }
 
-    fn typed(self, package: &Package) -> Option<u64> {
+    fn typed(self, package: &Package, requested: Option<u32>) -> Option<u64> {
         match self {
-            Self::Checked(calculate, true) => Some(calculate(package, FEATURE_TYPED)),
+            #[cfg(not(target_os = "espidf"))]
+            Self::Checked(calculate, true) => {
+                // Desktop profiling can discard the register proof after loading.
+                // Keep the checked identity for import validation, but never
+                // fingerprint or attach a typed body without its proof.
+                if package.functions.iter().any(|f| f.register_reps.is_none()) {
+                    return None;
+                }
+                let features = if package.functions.iter().any(|function|
+                    function.code.iter().any(|op| (72..=74).contains(&op.opcode)))
+                { TYPED_HEAP } else { FEATURE_TYPED };
+                if requested.is_some_and(|mask| mask != features) { return None; }
+                Some(calculate(package, features))
+            }
+            #[cfg(target_os = "espidf")]
+            Self::Checked(_, true) => { let _ = (package, requested); None },
             Self::Fixed(value, true) => Some(value),
             _ => None,
         }
@@ -252,6 +360,29 @@ impl Identity {
 }
 
 impl FixedFunction {
+    /// The checked host loader and the generated registration's const assertions
+    /// share this predicate. The immutable linked table needs no boot-time scan.
+    #[doc(hidden)]
+    pub const fn valid_suspensions(&self, registers: usize) -> bool {
+        let mut i = 0;
+        while i < self.suspensions.len() {
+            let row = self.suspensions[i];
+            if row.pc as u32 >= self.instructions || row.first % 32 != 0 || row.dead == 0
+                || row.first as usize + (32 - row.dead.leading_zeros()) as usize > registers
+            {
+                return false;
+            }
+            if i > 0 {
+                let prev = self.suspensions[i - 1];
+                if row.pc < prev.pc || (row.pc == prev.pc && row.first <= prev.first) {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
     pub(crate) fn validate(&self, instructions: usize, registers: usize) -> Result<(), String> {
         if self.instructions as usize != instructions
             || self.handlers.len() > 4096
@@ -268,6 +399,10 @@ impl FixedFunction {
             {
                 return Err("invalid fixed AOT exception handler".into());
             }
+        }
+        #[cfg(not(target_os = "espidf"))]
+        if !self.valid_suspensions(registers) {
+            return Err("invalid fixed AOT suspension mask".into());
         }
         let mut previous_end = 0;
         for segment in self.catches {
@@ -306,6 +441,7 @@ pub enum Constant {
     Primitive { kind: u8, bits: u64 },
     BigInt(String),
     RegExp(Vec<u8>),
+    JsonSchema(Vec<u8>),
     RecordLayout(Vec<(String, u8)>),
     Symbol(u8),
     Bool(bool),
@@ -414,7 +550,7 @@ impl CompiledProgram {
     /// Select ABI v9 for native functions generated with the matching typed
     /// fingerprint. Missing and unknown bits must never fall back to ABI v8.
     pub fn with_typed_features(mut self, features: u32) -> Result<Self, String> {
-        if features != FEATURE_TYPED {
+        if !matches!(features, FEATURE_TYPED | TYPED_HEAP) {
             return Err("unsupported typed AOT features".into());
         }
         self.features = features;
@@ -452,7 +588,9 @@ impl CompiledProgram {
             || self.property_kernels.len() > self.functions.len()
             || match self.features {
                 0 => self.fingerprint != package.identity.get(package),
-                FEATURE_TYPED => Some(self.fingerprint) != package.identity.typed(package),
+                FEATURE_TYPED | TYPED_HEAP => {
+                    Some(self.fingerprint) != package.identity.typed(package, Some(self.features))
+                }
                 _ => true,
             }
         {
@@ -539,9 +677,18 @@ impl Package {
     #[cfg(not(target_os = "espidf"))]
     pub fn aot_typed_fingerprint(&self) -> Option<u64> {
         match self.identity {
-            Identity::Checked(_, true) => self.identity.typed(self),
+            Identity::Checked(_, true) => self.identity.typed(self, None),
             _ => None,
         }
+    }
+
+    /// Resolve the SDK clock by its verified native binding. User functions
+    /// with similar source names have no effect on this choice.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_clock_import(&self) -> Option<usize> {
+        self.native_imports.iter().position(|import| {
+            matches!(import, super::native::Import::ClockMicroseconds)
+        })
     }
 
     /// Host-only proof that this function has a verified representation table.
@@ -593,6 +740,8 @@ impl Package {
                     },
                     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                     super::Value::BigInt(value) => Constant::BigInt(value.display()),
+                    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                    super::Value::JsonSchema(value) => Constant::JsonSchema(value.bytes().to_vec()),
                     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                     super::Value::RegExpProgram(value) => Constant::RegExp(value.encode()),
                     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -606,7 +755,7 @@ impl Package {
                     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                     super::Value::Symbol(id) => Constant::Symbol(*id),
                     super::Value::Bool(value) => Constant::Bool(*value),
-                    super::Value::String(value) => Constant::String(value.clone()),
+                    super::Value::String(value) => Constant::String(value.to_string()),
                     _ => unreachable!("verified package literals are scalar values"),
                 })
                 .collect(),
@@ -621,7 +770,7 @@ impl Package {
                     receives_this: function.receives_this,
                     rest_index: function.rest_index,
                     modern_values: function.modern_values,
-                    name: function.name.clone(),
+                    name: function.name.to_string(),
                     registers: function.registers,
                     code: function
                         .code
@@ -656,7 +805,7 @@ impl Package {
 // Stable, architecture-independent identity of executable metadata and literal
 // values. This is an accidental-mismatch guard, not a cryptographic signature.
 pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
-    struct Identity(u64);
+    struct Identity(u64, bool);
     impl Identity {
         fn bytes(&mut self, bytes: &[u8]) {
             for byte in bytes {
@@ -689,6 +838,12 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
                     self.number(6);
                     self.text(&value.display());
                 }
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                super::Value::JsonSchema(value) => {
+                    self.number(10);
+                    self.number(value.bytes().len());
+                    self.bytes(value.bytes());
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 super::Value::RegExpProgram(value) => {
                     self.number(7);
@@ -700,7 +855,9 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
                 super::Value::RecordLayout(value) => {
                     self.number(8);
                     self.number(value.len());
+                    if self.1 { self.number(value.byte_len()); }
                     for field in value.fields() {
+                        if self.1 { self.number(usize::from(field.offset)); }
                         self.number(field.kind as usize);
                         self.text(&field.key);
                     }
@@ -722,8 +879,8 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
             }
         }
     }
-    let mut hash = Identity(0xcbf29ce484222325);
-    if features == FEATURE_TYPED {
+    let mut hash = Identity(0xcbf29ce484222325, features & FEATURE_HEAP != 0);
+    if features & FEATURE_TYPED != 0 {
         hash.number(TYPED_ABI_VERSION as usize);
         hash.number(features as usize);
     } else {
@@ -753,7 +910,7 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         }
         hash.number(function.registers);
         #[cfg(not(target_os = "espidf"))]
-        if features == FEATURE_TYPED {
+        if features & FEATURE_TYPED != 0 {
             let reps = function.register_reps.as_deref().expect("verified UVM38 register table");
             hash.number(reps.len());
             for rep in reps {
@@ -805,6 +962,113 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
 // explicit status values and never use language unwinding for application throws.
 unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
     &mut *ctx.cast::<Machine<'a>>()
+}
+
+/// Resolve one existing writable scalar on the first executed loop store.
+/// The caller writes the native bits, without reading the Rust Value layout.
+/// A null result already raised a fatal typed trap at the original store.
+///
+/// # Safety
+/// In addition to the native invocation contract, the owner must keep the
+/// receiver register live and unchanged. No other heap access, invocation,
+/// suspension or re-entry is allowed until the last use of this address.
+/// The loop may only execute local scalar operations, scalar writeback and
+/// non-reentrant control checkpoints. No reference may escape the region.
+/// Store exactly the native width encoded by the high half of `operand`:
+/// 1/2/4/8 bytes for a primitive, 8 for Number, 1 (zero or one) for Bool.
+/// The address is aligned to at least min(width, 4) bytes.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_scalar_field_slot(
+    ctx: *mut Context,
+    receiver: u32,
+    operand: u32,
+) -> *mut u8 {
+    let current = machine(ctx);
+    match current.scalar_field_slot(receiver as usize, operand as usize) {
+        Some(slot) => slot,
+        None => {
+            current.scalar_trap(super::typed::panic::typed_violation());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Return dense, writable number slots or a null, empty window for all
+/// other representations. This operation does not allocate or advance the PC.
+/// # Safety
+/// The output must point to an aligned u32. Generated code may access
+/// only existing elements before any resize, receiver change, aliasing
+/// operation, re-entry or suspension. No heap references are stored here.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_number_window(
+    _ctx: *mut Context,
+    _receiver: u32,
+    length: *mut u32,
+) -> *mut f64 {
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    if let Some((address, size)) = machine(_ctx).number_window(_receiver as usize) {
+        length.write(size);
+        return address;
+    }
+    length.write(0);
+    std::ptr::null_mut()
+}
+
+/// Return a read-only window after the first successful checked byte read.
+/// Other representations decline without changing the frame or trap position.
+/// # Safety
+/// The owner must keep the receiver register live and unchanged through the
+/// last load. No mutation of the backing (including via aliases), suspension,
+/// other heap effects, calls or re-entry in that interval. Non-reentrant
+/// checkpoints and scalar arithmetic are allowed. The output pointer must
+/// address one aligned, writable u32 and only indices below it may be loaded.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_byte_window(
+    ctx: *mut Context,
+    receiver: u32,
+    length: *mut u32,
+) -> *const u8 {
+    let (ptr, size) = machine(ctx).byte_window(receiver as usize)
+        .unwrap_or((std::ptr::null(), 0));
+    length.write(size);
+    ptr
+}
+
+/// Borrow an exact-width PackedArray after its checked read and tag check.
+/// # Safety
+/// The same lifetime, aliasing and output requirements as uvm_aot_byte_window
+/// apply. Length counts elements. Use unaligned native-endian loads of the
+/// requested primitive type and keep every index strictly below length.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_packed_window(
+    ctx: *mut Context,
+    receiver: u32,
+    kind: u32,
+    length: *mut u32,
+) -> *const u8 {
+    let (ptr, count) = machine(ctx).packed_window(receiver as usize, kind)
+        .unwrap_or((std::ptr::null(), 0));
+    length.write(count);
+    ptr
+}
+
+/// Acquire a writable numeric Buffer/DataView window after a checked write.
+/// # Safety
+/// Keep the receiver register rooted and immutable. No other access to the
+/// backing, suspension, re-entry or heap effects except the next checked
+/// store, which expires this lease before re-borrowing. Pure arithmetic and
+/// non-reentrant checkpoints may run between direct stores. Write only
+/// within the returned byte count. The length pointer must accept one u32.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_byte_store_window(
+    ctx: *mut Context,
+    receiver: u32,
+    length: *mut u32,
+) -> *mut u8 {
+    let (ptr, size) = machine(ctx).byte_store_window(receiver as usize)
+        .unwrap_or((std::ptr::null_mut(), 0));
+    length.write(size);
+    ptr
 }
 
 /// Charge one original instruction and record its diagnostic position.
@@ -1035,6 +1299,36 @@ pub unsafe extern "C" fn uvm_aot_try_get_bool(
         }
         None => 0,
     }
+}
+
+/// Direct monotonic microseconds for verified ABI 9. No argument window is built.
+///
+/// # Safety
+/// The verified operation must be MONOTONIC_US or the zero-argument SDK clock import. The output
+/// must be writable, aligned and independent of the live context. Read it
+/// only after a successful return. See the module's execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_clock_us(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
+    clock::<false>(ctx, register, out)
+}
+
+/// Date.now reads epoch milliseconds, never a scaled monotonic timestamp.
+/// # Safety
+/// The verified operation must be DATE_NOW. The output and context have
+/// the same contract as uvm_aot_clock_us.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_wall_time_ms(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
+    clock::<true>(ctx, register, out)
+}
+
+#[inline]
+unsafe fn clock<const WALL: bool>(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
+    let mut time = 0.0;
+    let status = machine(ctx).read_clock::<WALL>(register as usize, &mut time);
+    if status == OK {
+        out.write(time);
+    }
+    status
 }
 
 /// Materialize a native numeric local in a managed register.
@@ -1368,7 +1662,9 @@ macro_rules! scalar_operation {
 scalar_operation!(uvm_aot_seq_get_scalar, 81);
 scalar_operation!(uvm_aot_seq_at_scalar, 83);
 scalar_operation!(uvm_aot_buffer_get_scalar, 54);
+scalar_operation!(uvm_aot_value_scalar, 55);
 scalar_operation!(uvm_aot_primitive_scalar, 60);
+scalar_operation!(uvm_aot_field_get_scalar, 73);
 
 macro_rules! operation {
     ($name:ident, $opcode:literal) => {
@@ -1385,6 +1681,12 @@ macro_rules! operation {
 operation!(uvm_aot_const, 0);
 operation!(uvm_aot_load_state, 1);
 operation!(uvm_aot_store_state, 2);
+/// Private execution operand only. The package and raw inspection MOVE keep c=0.
+/// The checked host loader proves the source slot dead and never reused.
+pub const MOVE_LAST_STRING: usize = 1;
+/// The destination is also retained. Only leaf values without outgoing
+/// application references or external finalizers may use this transfer.
+pub const MOVE_LAST_LEAF: usize = 2;
 operation!(uvm_aot_move, 3);
 operation!(uvm_aot_add, 4);
 operation!(uvm_aot_sub, 5);
@@ -1449,6 +1751,9 @@ operation!(uvm_aot_unwrap, 67);
 operation!(uvm_aot_tag_test, 68);
 // BOX uses uvm_aot_move. The representation change is a host-side fact.
 operation!(uvm_aot_unbox, 70);
+operation!(uvm_aot_struct_new, 72);
+operation!(uvm_aot_field_get, 73);
+operation!(uvm_aot_field_set, 74);
 operation!(uvm_aot_seq_get, 81);
 operation!(uvm_aot_seq_set, 82);
 operation!(uvm_aot_seq_at, 83);

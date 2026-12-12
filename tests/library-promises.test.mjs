@@ -33,40 +33,45 @@ async function compare(source){
 	});
 	assert.deepEqual(logs,oracle.stdout.trimEnd().split(/\r?\n/));
 }
+test('Promise combinators reject untyped rejection reasons and sparse inputs',()=>{
+	const fileName=join(temporary,'invalid.ts');
+	assert.throws(()=>compileSource("Promise.reject('no');",{fileName}),/string.*not assignable.*Error/);
+	assert.throws(()=>compileSource('Promise.race([,Promise.resolve(9)]);',{fileName}),/Sparse array literals are forbidden/);
+});
 test('Promise reactions preserve asynchronous ordering, adopted results, thrown callbacks and pass-through handlers',()=>compare(`
 const ready=Promise.resolve(2);
 const chain=ready.then(value=>{console.log('then',value);return Promise.resolve(value+3);});
 ready.then(value=>console.log('sibling',value));console.log('sync');
 console.log('value',await chain);
-const thrown=Promise.resolve(1).then(()=>{throw new Error('callback');},()=>{console.log('wrong handler');return 0;});
+const thrown=Promise.resolve(1).then(():number=>{throw new Error('callback');},()=>{console.log('wrong handler');return 0;});
 console.log('caught',await thrown.catch(error=>error.message));
 console.log('missing',await Promise.resolve(7).then(),await Promise.resolve().then(value=>value===undefined));
-console.log('recover',await Promise.reject('no').catch(reason=>reason+'!'));
+console.log('recover',await Promise.reject(new Error('no')).catch(reason=>reason.message+'!'));
 `));
 test('Promise finally waits for cleanup, preserves the original result and replaces it when cleanup rejects',()=>compare(`
 const first=Promise.resolve(5).finally(()=>{console.log('cleanup');return Promise.resolve(99);});
 Promise.resolve(0).then(()=>console.log('parallel'));
 console.log('value',await first);
-console.log('original',await Promise.reject('original').finally(()=>Promise.resolve('ignored')).catch(error=>error));
+console.log('original',await Promise.reject(new Error('original')).finally(()=>Promise.resolve('ignored')).catch(error=>error.message));
 console.log('replaced',await Promise.resolve(2).finally(()=>{throw new Error('replacement');}).catch(error=>error.message));
-console.log('later',await Promise.resolve(3).finally(()=>Promise.reject('cleanup rejection')).catch(error=>error));
+console.log('later',await Promise.resolve(3).finally(()=>Promise.reject(new Error('cleanup rejection'))).catch(error=>error.message));
 `));
 test('Promise combinators register all inputs and preserve array order, rejection reasons and empty cases',()=>compare(`
 async function values(){
 const slow=new Promise<number>(resolve=>setTimeout(()=>resolve(9),2));
 console.log('all',(await Promise.all([slow,Promise.resolve(2),3])).join(','));
-console.log('race',await Promise.race([Promise.resolve(4),Promise.resolve(5)]));
-console.log('reject',await Promise.all([Promise.resolve(1),Promise.reject('failure')]).catch(error=>error));
+console.log('race',await Promise.race<Promise<number>[]>([Promise.resolve(4),Promise.resolve(5)]));
+console.log('reject',await Promise.all([Promise.resolve(1),Promise.reject(new Error('failure'))]).catch(error=>error.message));
 }
 async function outcomes(){
-const results=await Promise.allSettled([Promise.resolve(1),Promise.reject('bad')]);
+const results=await Promise.allSettled([Promise.resolve(1),Promise.reject(new Error('bad'))]);
 console.log(results[0].status,results[1].status);
 if(results[0].status==='fulfilled')console.log('fulfilled',results[0].value);
-if(results[1].status==='rejected')console.log('rejected',results[1].reason);
+if(results[1].status==='rejected')console.log('rejected',results[1].reason.message);
 }
 async function first(){
-console.log('any',await Promise.any([Promise.reject('first'),Promise.resolve(8)]));
-try{await Promise.any([Promise.reject('left'),Promise.reject('right')]);}catch(error){if(error instanceof AggregateError)console.log(error.name,error.errors.join(','));}
+console.log('any',await Promise.any<Promise<number>[]>([Promise.reject<number>(new Error('first')),Promise.resolve(8)]));
+try{await Promise.any([Promise.reject(new Error('left')),Promise.reject(new Error('right'))]);}catch(error){if(error instanceof AggregateError)console.log(error.name,error.errors.map(item=>item.message).join(','));}
 }
 async function empty(){
 console.log('empty',(await Promise.all([])).length,(await Promise.allSettled([])).length);
@@ -77,15 +82,16 @@ await values();await outcomes();await first();await empty();
 `));
 test('Promise reactions preserve undefined receivers, self-resolution errors and immediate combinator rejection handling',()=>compare(`
 async function callbacks(){
-console.log('receiver',await Promise.resolve(1).then(function(this:undefined,value){return this===undefined&&value===1;}));
-console.log('second error',await Promise.reject('first').catch(()=>{throw new Error('second');}).catch(error=>error.message));
+function receiver(this:undefined,value:number){return this===undefined&&value===1;}
+console.log('receiver',await Promise.resolve(1).then(value=>receiver.call(undefined,value)));
+console.log('second error',await Promise.reject(new Error('first')).catch(():number=>{throw new Error('second');}).catch(error=>error.message));
 let cycle:Promise<number>;cycle=Promise.resolve(1).then(()=>cycle);
 console.log('cycle',await cycle.catch(error=>error.name));
 }
 async function immediate(){
-const later=new Promise<number>((resolve,reject)=>setTimeout(()=>reject('later'),2));
-console.log('early',await Promise.all([Promise.reject('early'),later]).catch(reason=>reason));
-console.log('hole',await Promise.race([,Promise.resolve(9)]));
+const later=new Promise<number>((resolve,reject)=>setTimeout(()=>reject(new Error('later')),2));
+console.log('early',await Promise.all([Promise.reject(new Error('early')),later]).catch(reason=>reason.message));
+console.log('undefined',await Promise.race<readonly (Promise<number>|undefined)[]>([undefined,Promise.resolve(9)]));
 }
 await callbacks();await immediate();
 `));

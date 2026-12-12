@@ -65,6 +65,10 @@ pub use primitives::valid_operation as valid_primitive_operation;
 mod frozen;
 pub mod platform;
 mod storage_config;
+#[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+mod string_switch;
+mod text;
+use text::Str;
 mod system;
 #[cfg(feature = "threading")]
 mod threading;
@@ -99,14 +103,6 @@ pub const MAX_SERIAL_CHUNK_BYTES: usize = 256;
 pub const MAX_SERIAL_RX_BYTES: usize = 4096;
 pub const MAX_SERIAL_TX_BYTES: usize = 65536;
 pub const MAX_CALL_DEPTH: usize = 32;
-/// Frames whose emptied register vectors are kept for reuse, by register
-/// count: the hot property access helpers use 12 and 15. On the board a
-/// register is 24 bytes, so these vectors exceed 256 bytes, which network
-/// firmware places in PSRAM, where such frames lived before; there the spares
-/// hold no internal RAM. Other firmware holds at most two, about 800 bytes.
-/// Smaller and larger frames allocate exactly as without spares.
-const SPARE_REGISTERS: std::ops::RangeInclusive<usize> = 11..=16;
-const SPARE_REGISTER_VECTORS: usize = 2;
 pub const MAX_CALL_ARGUMENTS: usize = 32;
 type Result<T> = std::result::Result<T, String>;
 
@@ -126,12 +122,18 @@ enum Value {
     Primitive(primitives::Primitive),
     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     BigInt(bigint::BigInt),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    JsonSchema(Rc<typed::decode::Schema>),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExpProgram(Rc<regexp::Program>),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExp(Rc<std::cell::RefCell<regexp::Instance>>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     RecordLayout(Rc<record_layout::Layout>),
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    Heap(typed::heap::ObjRef),
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    List(Rc<typed::list::List>),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     Symbol(u8),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
@@ -139,7 +141,7 @@ enum Value {
     #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
     Generator(Rc<std::cell::RefCell<generator_state::Generator>>),
     Bool(bool),
-    String(String),
+    String(Str),
     Error(Rc<ErrorValue>),
     Buffer(Rc<[u8]>),
     ArrayBuffer(Rc<buffers::Backing>),
@@ -172,6 +174,8 @@ impl PartialEq for Value {
             (Self::BigInt(a), Self::BigInt(b)) => a == b,
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             (Self::RegExp(a), Self::RegExp(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            (Self::JsonSchema(a), Self::JsonSchema(b)) => Rc::ptr_eq(a, b),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             (Self::RegExpProgram(a), Self::RegExpProgram(b)) => Rc::ptr_eq(a, b),
             (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
@@ -187,8 +191,12 @@ impl PartialEq for Value {
             (Self::RegExpReplacePlan(a), Self::RegExpReplacePlan(b)) => Rc::ptr_eq(a, b),
             (Self::Null, Self::Null) => true,
             (Self::Undefined, Self::Undefined) => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            (Self::Heap(a), Self::Heap(b)) => a.same(b),
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
             (Self::Map(a), Self::Map(b)) => Rc::ptr_eq(a, b),
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
             (Self::Iterator(a), Self::Iterator(b)) => Rc::ptr_eq(a, b),
@@ -228,9 +236,11 @@ impl Value {
         match self {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::RecordLayout(_) => 0,
-            Self::String(value) => value.len(),
+            Self::String(value) => value.byte_len(),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(value) => value.storage_bytes(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Self::JsonSchema(value) => value.storage_bytes(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(value) => value.storage_bytes(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -274,6 +284,8 @@ impl Value {
             Self::Primitive(value) => value.display(),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(value) => value.display(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Self::JsonSchema(_) => "<JSON schema>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(_) => "<compiled RegExp>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -292,8 +304,12 @@ impl Value {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             Self::Generator(_) => "[object Generator]".into(),
             Self::Undefined => "undefined".into(),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Heap(_) => "[object Object]".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Self::List(list) => format!("[Array length={}]", list.len()),
             Self::Map(_) => "[object Map]".into(),
             Self::Set(_) => "[object Set]".into(),
             Self::Iterator(_) => "[object Iterator]".into(),
@@ -317,7 +333,7 @@ impl Value {
             Self::Uninitialized => "<uninitialized>".into(),
             Self::Null => "null".into(),
             Self::Bool(value) => value.to_string(),
-            Self::String(value) => value.clone(),
+            Self::String(value) => value.as_str().to_owned(),
             Self::Error(value) if value.message.is_empty() => value.name.into(),
             Self::Error(value) => format!("{}: {}", value.name, value.message),
             Self::Buffer(value) => {
@@ -396,10 +412,14 @@ struct Function {
     receives_this: bool,
     rest_index: Option<usize>,
     modern_values: bool,
-    name: String,
+    name: std::borrow::Cow<'static, str>,
     registers: usize,
     #[cfg(not(target_os = "espidf"))]
     register_reps: Option<Box<[typed::Rep]>>,
+    #[cfg(not(target_os = "espidf"))]
+    final_moves: Box<[u64]>,
+    #[cfg(not(target_os = "espidf"))]
+    suspension_masks: Box<[aot::SuspendMask]>,
     // Empty for fixed-execution images, which carry no instruction bytes.
     code: Vec<Instruction>,
     // Native checkpoints use this count directly; fixed images keep only it.
@@ -410,6 +430,30 @@ struct Function {
 }
 
 impl Function {
+    // The yielded value or awaited promise has its own root before this
+    // runs. Drop only registers absent from *all* possible continuations.
+    fn release_at_suspension(&self, pc: usize, slots: &mut [Option<Value>]) {
+        let rows: &[aot::SuspendMask] = match self.fixed {
+            Some(metadata) => metadata.suspensions,
+            #[cfg(not(target_os = "espidf"))]
+            None => &self.suspension_masks,
+            #[cfg(target_os = "espidf")]
+            None => return,
+        };
+        let start = rows.partition_point(|row| (row.pc as usize) < pc);
+        for row in &rows[start..] {
+            if row.pc as usize != pc {
+                break;
+            }
+            let mut bits = row.dead;
+            while bits != 0 {
+                let slot = row.first as usize + bits.trailing_zeros() as usize;
+                slots[slot] = None;
+                bits &= bits - 1;
+            }
+        }
+    }
+
     fn handler_count(&self) -> usize {
         self.fixed
             .map_or(self.handlers.len(), |metadata| metadata.handlers.len())
@@ -444,7 +488,7 @@ impl Function {
 
 #[derive(Debug)]
 struct State {
-    name: String,
+    name: std::borrow::Cow<'static, str>,
     initial: Value,
 }
 
@@ -639,7 +683,7 @@ impl Reader<'_> {
     }
 }
 
-fn constant_string(constants: &[Value], index: usize) -> Result<String> {
+fn constant_string(constants: &[Value], index: usize) -> Result<Str> {
     match constants.get(index) {
         Some(Value::String(value)) => Ok(value.clone()),
         _ => Err("expected a string constant reference".into()),
@@ -697,7 +741,8 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
-/// exception records and the UVM38 register and signature tables) behind a fixed-image header:
+/// record layout bodies, exception records and the UVM38 register and signature
+/// tables) behind a fixed-image header:
 /// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
 /// source package's CRC32. Body offsets of retained sections shift, and the
 /// fixed loader recomputes every embedded offset from its own parse position.
@@ -803,6 +848,13 @@ impl Package {
         }) {
             language_features.push("generators");
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        if self.constants.iter().any(|value| matches!(value, Value::JsonSchema(_))) {
+            language_features.push("json-decode");
+            if self.constants.iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.has_base64())) {
+                language_features.push("json-base64");
+            }
+        }
         for (index, feature) in language_features.iter().enumerate() {
             if index != 0 {
                 output.push(',');
@@ -810,6 +862,11 @@ impl Package {
             json_string(&mut output, feature);
         }
         output.push(']');
+        #[cfg(not(target_os = "espidf"))]
+        if self.acyclic_collector_proof() {
+            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"acyclic-v1\",\"nativeImportCount\":{}}}",
+                self.native_imports.len());
+        }
         // Include every retained widget, including initially hidden tabs. Build
         // tooling must select native controls without executing startup or bindings.
         output.push_str(",\"widgets\":[");
@@ -862,6 +919,12 @@ impl Package {
                 let _ = write!(output, ",\"version\":{}}}", import.version());
             }
             output.push(']');
+            #[cfg(not(target_os = "espidf"))]
+            if !self.native_imports.is_empty() && matches!(self.identity, aot::Identity::Checked(_, true)) {
+                let required = self.native_imports.iter().any(native::Import::requires_native_data);
+                let _ = write!(output, ",\"nativeDataProof\":{{\"version\":1,\"importCount\":{},\"required\":{required}}}",
+                    self.native_imports.len());
+            }
         }
         output.push('}');
         output
@@ -1109,7 +1172,7 @@ impl Package {
             true,
             registry,
             async_registry,
-            Some(execution),
+            Some((execution, image)),
             None,
         )?;
         package.assets.static_package_bytes = Some(image);
@@ -1143,7 +1206,7 @@ impl Package {
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
-        fixed: Option<&'static aot::FixedExecution>,
+        linked: Option<(&'static aot::FixedExecution, &'static [u8])>,
         mut elided: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Self> {
         let file_length = source
@@ -1220,6 +1283,9 @@ impl Package {
         let mut constants = Vec::new();
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         let mut record_layout_bytes = 0usize;
+        let fixed = linked.map(|(execution, _)| execution);
+        let mut linked_strings = fixed.map_or(&[][..], |descriptor| descriptor.strings).iter();
+        let mut linked_layouts = fixed.map_or(&[][..], |descriptor| descriptor.layouts).iter();
         let mut decoded_strings = 0;
         for _ in 0..constant_count {
             let value = match reader.u8()? {
@@ -1238,7 +1304,16 @@ impl Package {
                     1 => Value::Bool(true),
                     _ => return Err("invalid boolean constant".into()),
                 },
-                3 => Value::String(reader.string()?),
+                3 if !CHECK_CODE => {
+                    let literal = Str::fixed(linked_strings.next().ok_or("fixed string count mismatch")?);
+                    let n = reader.u32()?;
+                    if n > MAX_STRING_BYTES || n != literal.len() {
+                        return Err("fixed string length mismatch".into());
+                    }
+                    reader.skip(n)?;
+                    Value::String(literal)
+                }
+                3 => Value::String(reader.string()?.into()),
                 4 if version >= 13 => Value::Undefined,
                 5 if version >= 24 => {
                     let kind = reader.u8()? as u8;
@@ -1265,7 +1340,13 @@ impl Package {
                     Value::RegExpProgram(Rc::new(regexp::Program::decode(&reader.bytes(length)?)?))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                8 if version >= 34 && !CHECK_CODE => {
+                    let linked = linked_layouts.next().ok_or("fixed layout count mismatch")?;
+                    Value::RecordLayout(Rc::new(record_layout::Layout::linked(linked)))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 => {
+                    let start = reader.position;
                     let count = reader.u8()? as usize;
                     if !(1..=64).contains(&count) {
                         return Err("invalid packed record field count".into());
@@ -1284,6 +1365,9 @@ impl Package {
                         fields.push((key, kind));
                     }
                     let layout = record_layout::Layout::new(fields)?;
+                    if let Some(ranges) = elided.as_mut() {
+                        ranges.push(start..reader.position);
+                    }
                     record_layout_bytes = record_layout_bytes
                         .checked_add(32 + count * 40 + total)
                         .ok_or("record layout metadata overflow")?;
@@ -1300,15 +1384,39 @@ impl Package {
                     }
                     Value::Symbol(id)
                 }
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                10 if version >= 38 => {
+                    let length = reader.u32()?;
+                    if !(5..=65536).contains(&length) {
+                        return Err("invalid JSON schema length".into());
+                    }
+                    let wire = if let Some((_, image)) = linked {
+                        // Reader positions are relative to the 16-byte header.
+                        // skip() enforces both the file and executable limits.
+                        let start = 16 + reader.position;
+                        reader.skip(length)?;
+                        let slice = image.get(start..start + length).ok_or("truncated JSON schema")?;
+                        std::borrow::Cow::Borrowed(slice)
+                    } else {
+                        std::borrow::Cow::Owned(reader.bytes(length)?)
+                    };
+                    Value::JsonSchema(Rc::new(typed::decode::Schema::from_wire(wire)?))
+                }
                 _ => return Err("unknown constant tag".into()),
             };
             add_string_storage(&mut decoded_strings, value.string_bytes())?;
             constants.push(value);
         }
+        if linked_strings.next().is_some() {
+            return Err("fixed string count mismatch".into());
+        }
+        if linked_layouts.next().is_some() {
+            return Err("fixed layout count mismatch".into());
+        }
         let state_count = reader.count(1024, "states")?;
         let mut states = Vec::new();
         for _ in 0..state_count {
-            let name = constant_string(&constants, reader.u16()?)?;
+            let name = constant_string(&constants, reader.u16()?)?.into_name();
             let initial = constants
                 .get(reader.u16()?)
                 .ok_or("invalid state constant")?
@@ -1322,7 +1430,7 @@ impl Package {
         }
         let mut functions = Vec::new();
         for id in 0..function_count {
-            let name = constant_string(&constants, reader.u16()?)?;
+            let name = constant_string(&constants, reader.u16()?)?.into_name();
             add_string_storage(&mut decoded_strings, name.len())?;
             let registers = reader.u16()?;
             if !(1..=256).contains(&registers) {
@@ -1368,6 +1476,10 @@ impl Package {
                 registers,
                 #[cfg(not(target_os = "espidf"))]
                 register_reps: None,
+                #[cfg(not(target_os = "espidf"))]
+                final_moves: Box::default(),
+                #[cfg(not(target_os = "espidf"))]
+                suspension_masks: Box::default(),
                 code,
                 instruction_count: count,
                 fixed: metadata,
@@ -1388,7 +1500,7 @@ impl Package {
         for id in 0..widget_count {
             let kind = reader.u8()?;
             let parent = reader.u16()?;
-            let text = constant_string(&constants, reader.u16()?)?;
+            let text = constant_string(&constants, reader.u16()?)?.to_string();
             // UVM37 carries a compiled style record; older packages a JSON constant.
             let style = if version >= 37 {
                 let count = reader.u8()?;
@@ -1995,7 +2107,7 @@ impl Package {
         // entirely from the instruction-free fixed image.
         let _contracts = if CHECK_CODE && version >= 38 {
             let start = reader.position;
-            let contracts = typed::read(&mut reader, &mut functions)?;
+            let contracts = typed::read(&mut reader, &mut functions, &constants)?;
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
@@ -2120,6 +2232,10 @@ impl Package {
                         .chain(board.interrupts.iter().map(|irq| irq.function))
                 }));
             typed::verify_program(&functions, &constants, external, &contracts)?;
+            for function in &mut functions {
+                function.prepare_final_moves();
+                function.prepare_suspensions();
+            }
         }
         Ok(Self {
             identity: if CHECK_CODE {
@@ -2148,7 +2264,7 @@ impl Package {
 type Registers = [u64; 4];
 
 fn impure_instruction(instruction: &Instruction) -> bool {
-    matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59 | 82)
+    matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59 | 72 | 74 | 82)
         || (instruction.opcode == 84 && instruction.c != 0)
 }
 
@@ -2351,7 +2467,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 | 68..=70 | 81 | 83 | 84 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 | 68..=70 | 72 | 73 | 81 | 83 | 84 => {
             Some(instruction.a)
         }
         _ => None,
@@ -2361,11 +2477,11 @@ fn writes(instruction: &Instruction) -> Option<usize> {
 fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
     match instruction.opcode {
         2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 | 67 => [Some(instruction.a), None],
-        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 | 68..=70 => [Some(instruction.b), None],
+        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 | 68..=70 | 73 => [Some(instruction.b), None],
         4..=11 | 31 | 81 | 83 => [Some(instruction.b), Some(instruction.c)],
         // SEQ_SET also reads c, included alongside the argument windows below.
-        82 => [Some(instruction.a), Some(instruction.b)],
-        84 => [Some(instruction.b), instruction.c.checked_sub(1)],
+        74 | 82 => [Some(instruction.a), Some(instruction.b)],
+        84 => [Some(instruction.b), (instruction.c & 0xffff).checked_sub(1)],
         37 if instruction.b == 65535 => [None, None],
         37 | 38 | 40 | 42..=45 | 50..=52 => [Some(instruction.b), None],
         39 => [Some(instruction.a), Some(instruction.b)],
@@ -2381,6 +2497,31 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
     }
 }
 
+// Operand validation precedes both definite assignment and lifetime analysis.
+// Keep implicit windows and the third SEQ_SET source in the same read set.
+fn instruction_reads(instruction: &Instruction, registers: usize) -> impl Iterator<Item = usize> {
+    let window = if matches!(
+        instruction.opcode,
+        33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64 | 72
+    ) {
+        arguments(instruction.c, registers).expect("verified argument window")
+    } else {
+        0..0
+    };
+    reads(instruction)
+        .into_iter()
+        .flatten()
+        .chain(window)
+        .chain((instruction.opcode == 82).then_some(instruction.c))
+}
+
+// A schema failure is an application SyntaxError. The result form (210)
+// returns an ordinary value and has no exceptional edge.
+fn can_throw(instruction: &Instruction) -> bool {
+    matches!(instruction.opcode, 33 | 40 | 42 | 43 | 56..=58 | 61 | 64)
+        || (instruction.opcode == 55 && instruction.b == 209)
+}
+
 fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
     let instruction = &function.code[pc];
     let count = function.code.len();
@@ -2392,11 +2533,24 @@ fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
             None,
         ],
-        33 | 40 | 42 | 43 | 56..=58 | 61 | 64 => [
+        _ if can_throw(instruction) => [
             Some(pc + 1),
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
         ],
         _ => [Some((pc + 1).min(count)), None],
+    }
+}
+
+// Called only for existing successors. A throwing instruction has not
+// assigned its ordinary destination on the edge entering a handler. YIELD
+// instead assigns both the value and the resume kind on its single edge.
+fn edge_writes(function: &Function, pc: usize, edge: usize) -> [Option<usize>; 2] {
+    let op = &function.code[pc];
+    if op.opcode == 27 || edge == 1 && can_throw(op) {
+        let handler = function.handler_at[pc].expect("verified exception edge");
+        [Some(function.handlers[handler].register), None]
+    } else {
+        [writes(op), (op.opcode == 63).then_some(op.c & 65535)]
     }
 }
 
@@ -2563,6 +2717,7 @@ fn verify_function_full(
             55 => {
                 version >= 13
                     && (!(130..=133).contains(&b) || version >= 32)
+                    && (!matches!(b, 209..=213) || version >= 38)
                     && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
                     && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)
@@ -2617,8 +2772,11 @@ fn verify_function_full(
                 version >= 34
                     && cfg!(any(not(target_os = "espidf"), feature = "generators"))
                     && a < function.registers
-                    && b <= 2
-                    && arguments(c, function.registers).is_some_and(|args| args.len() == 2)
+                    && arguments(c, function.registers).is_some_and(|args| match b {
+                        0..=2 => args.len() == 2,
+                        3 | 4 => version >= 38 && args.len() == 1,
+                        _ => false,
+                    })
             }
             65 => version >= 38 && a == 0 && b == 0 && c == 0,
             66 => version >= 38 && typed::panic::valid(a) && b == 0 && c == 0,
@@ -2633,11 +2791,25 @@ fn verify_function_full(
                         _ => (1..=15).contains(&c), // exact scalar, never Dyn
                     }
             }
+            72 => {
+                version >= 38
+                    && a < function.registers
+                    && b < constants
+                    && arguments(c, function.registers).is_some_and(|args| args.len() >= 2)
+            }
+            73 | 74 => {
+                version >= 38
+                    && a < function.registers
+                    && b < function.registers
+                    && (c & 0xffff) < constants
+                    && (1..=12).contains(&(c >> 16))
+            }
             81..=83 => {
                 version >= 38 && a < function.registers && b < function.registers && c < function.registers
             }
-            // c encodes either length (0) or the new length's register plus one.
-            84 => version >= 38 && a < function.registers && b < function.registers && c <= function.registers,
+            // c is zero for length, otherwise mode plus one-based input register.
+            84 => version >= 38 && a < function.registers && b < function.registers
+                && (c == 0 || (c >> 16 <= 1 && (1..=function.registers).contains(&(c & 0xffff)))),
             59 => {
                 version >= 13
                     && a < function.registers
@@ -2666,20 +2838,7 @@ fn verify_function_full(
     queued[0] = true;
     while let Some(pc) = queue.pop_front() {
         queued[pc] = false;
-        let mut output = inputs[pc].expect("only reachable instructions are queued");
-        if let Some(register) = writes(&function.code[pc]) {
-            output[register / 64] |= 1 << (register % 64);
-        }
-        if function.code[pc].opcode == 63 {
-            let register = function.code[pc].c & 65535;
-            output[register / 64] |= 1 << (register % 64);
-        }
-        if function.code[pc].opcode == 27 {
-            if let Some(handler) = function.handler_at[pc] {
-                let register = function.handlers[handler].register;
-                output[register / 64] |= 1 << (register % 64);
-            }
-        }
+        let input = inputs[pc].expect("only reachable instructions are queued");
         for (edge, successor) in successors(function, pc).into_iter().enumerate() {
             let Some(successor) = successor else {
                 continue;
@@ -2687,21 +2846,10 @@ fn verify_function_full(
             if successor >= count {
                 return Err(format!("reachable fallthrough in {}", function.name));
             }
-            // CALL may throw before writing its destination. Only the catch
-            // register is definitely initialized on that exceptional edge.
-            let edge_output = if matches!(
-                function.code[pc].opcode,
-                33 | 40 | 42 | 43 | 56..=58 | 61 | 64
-            ) && edge == 1
-            {
-                let mut exceptional = inputs[pc].unwrap();
-                let handler = function.handler_at[pc].unwrap();
-                let register = function.handlers[handler].register;
-                exceptional[register / 64] |= 1 << (register % 64);
-                exceptional
-            } else {
-                output
-            };
+            let mut edge_output = input;
+            for register in edge_writes(function, pc, edge).into_iter().flatten() {
+                set_bit(&mut edge_output, register);
+            }
             let merged = if let Some(previous) = inputs[successor] {
                 std::array::from_fn(|i| previous[i] & edge_output[i])
             } else {
@@ -2720,20 +2868,7 @@ fn verify_function_full(
     for (pc, input) in inputs.iter().enumerate() {
         if let Some(input) = input {
             let instruction = &function.code[pc];
-            let call_arguments = if matches!(
-                instruction.opcode,
-                33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64
-            ) {
-                arguments(instruction.c, function.registers).unwrap()
-            } else {
-                0..0
-            };
-            for register in reads(instruction)
-                .into_iter()
-                .flatten()
-                .chain(call_arguments)
-                .chain((instruction.opcode == 82).then_some(instruction.c))
-            {
+            for register in instruction_reads(instruction, function.registers) {
                 if input[register / 64] & (1 << (register % 64)) == 0 {
                     return Err(format!(
                         "uninitialized register in {} at {pc}",
@@ -2769,6 +2904,7 @@ struct SerialState {
 
 #[derive(Default)]
 struct NativeState {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
     gc: gc::State,
     #[cfg(feature = "profiling")]
     profiler: profiling::State,
@@ -2794,10 +2930,6 @@ struct NativeState {
     ui_events: ui_events::State,
     buffers: buffers::Registry,
     values: values::Registry,
-    /// Emptied register vectors of returned frames, oldest first, reused by
-    /// the next calls so a call does not allocate one. They hold no values.
-    /// See SPARE_REGISTERS.
-    spare_registers: Vec<Vec<Option<Value>>>,
     io: io::State,
     platform: Option<platform::SharedHardware>,
     // None also represents an unmounted/disposed display. A fresh mount starts
@@ -3053,6 +3185,7 @@ fn execute(
 fn execute_entry(
     package: &Package,
     entry: usize,
+    inputs: execution::Inputs<'_>,
     states: &mut [Value],
     changed: &mut [u64],
     budget: u64,
@@ -3061,9 +3194,10 @@ fn execute_entry(
     native: &mut NativeState,
     compiled: Option<&aot::CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
-    execution::execute(
+    execution::execute_bound(
         &package.functions,
         entry,
+        inputs,
         &package.native_imports,
         &package.constants,
         states,
@@ -3095,6 +3229,7 @@ pub struct Runtime {
     states: Vec<Value>,
     widgets: Vec<Widget>,
     dependencies: Vec<Vec<u64>>,
+    change_mask: Vec<u64>,
     updates: Vec<(usize, Property, Value)>,
     /// Last style revision handed out; never reset, so hosts comparing a
     /// widget's revision cannot confuse records across resets.
@@ -3245,6 +3380,7 @@ impl Runtime {
             states: Vec::new(),
             widgets: Vec::new(),
             dependencies: Vec::new(),
+            change_mask: Vec::new(),
             updates: Vec::new(),
             style_revision: 0,
             metrics: Metrics::default(),
@@ -3351,7 +3487,7 @@ impl Runtime {
         if !thread_events {
             self.clear_command();
         }
-        let mut changed = vec![0; self.states.len().div_ceil(64)];
+        let mut changed = self.take_change_mask();
         let result = execution::poll(
             &self.package,
             &mut self.states,
@@ -3369,6 +3505,7 @@ impl Runtime {
         } else if let Err(error) = self.commit_platform_serial() {
             self.platform_failure(error, "async");
         }
+        self.change_mask = changed;
         true
     }
     /// How long a host may sleep before this runtime has work, provided the
@@ -3545,6 +3682,7 @@ impl Runtime {
         self.states.clear();
         self.widgets.clear();
         self.dependencies.clear();
+        self.change_mask.clear();
         self.updates.clear();
         self.disposed = true;
         self.live_strings = 0;
@@ -3578,6 +3716,7 @@ impl Runtime {
         #[cfg(not(target_os = "espidf"))]
         {
             self.native.host_provider = self.host_provider.clone();
+            self.native.gc.acyclic = self.package.acyclic_collector_proof();
         }
         self.reset_profile();
         self.control.clear_watchdog();
@@ -3678,12 +3817,13 @@ impl Runtime {
             return;
         }
         if let Some(startup) = self.package.startup {
-            let mut changed = vec![0; self.states.len().div_ceil(64)];
+            // Initial refresh evaluates every binding regardless of writes.
             if let Err(error) = execute_entry(
                 &self.package,
                 startup,
+                execution::Inputs::default(),
                 &mut self.states,
-                &mut changed,
+                &mut [],
                 self.budget,
                 &mut self.metrics,
                 &mut self.live_strings,
@@ -3722,12 +3862,16 @@ impl Runtime {
                 continue;
             }
             self.metrics.bindings_evaluated += 1;
-            let mut unused_changes = vec![0; self.states.len().div_ceil(64)];
+            // Recompute dependencies in their original allocation. Pure
+            // bindings have no write mask and a failure aborts the flush.
+            let mut dependencies = std::mem::take(&mut self.dependencies[id]);
+            dependencies.fill(0);
             let (value, dependencies, return_pc) = execute_entry(
                 &self.package,
                 binding.function,
+                execution::Inputs { dependencies, ..Default::default() },
                 &mut self.states,
-                &mut unused_changes,
+                &mut [],
                 self.budget,
                 &mut self.metrics,
                 &mut self.live_strings,
@@ -3737,19 +3881,32 @@ impl Runtime {
             self.dependencies[id] = dependencies;
             let binding_failure = |message: &str| ExecutionFailure {
                 error: message.into(),
-                function: self.package.functions[binding.function].name.clone(),
+                function: self.package.functions[binding.function].name.to_string(),
                 pc: return_pc,
             };
             match binding.property {
                 Property::Text => {
-                    let text = value.display();
-                    if changed.is_none() || self.widgets[binding.widget].text != text {
-                        let next = self.live_strings - self.widgets[binding.widget].text.len()
-                            + text.len() * 2;
+                    // JSX text bindings already produce a string. Transfer
+                    // that allocation to the update instead of formatting
+                    // it again. Keep the usual spelling for scalar results.
+                    let text = match value {
+                        Value::String(text) => text,
+                        other => other.display().into(),
+                    };
+                    let current = &mut self.widgets[binding.widget].text;
+                    if changed.is_none() || *current != text {
+                        let next = self.live_strings - current.len() + text.len() * 2;
                         if next > MAX_STRING_STORAGE_BYTES {
                             return Err(binding_failure("live string storage exceeds 4 MiB"));
                         }
-                        self.widgets[binding.widget].text = text.clone();
+                        // Keep the allocation for same-size refreshes (e.g.
+                        // counters), never pin an oversized previous label.
+                        if current.capacity() == text.len() {
+                            current.clear();
+                            current.push_str(&text);
+                        } else {
+                            *current = text.as_str().to_owned();
+                        }
                         self.updates
                             .push((binding.widget, Property::Text, Value::String(text)));
                         self.live_strings = next;
@@ -3796,17 +3953,22 @@ impl Runtime {
                     let data = control
                         .value(widget.kind, &value)
                         .map_err(|error| binding_failure(&error))?;
-                    let retained: usize = self
-                        .widgets
-                        .iter()
-                        .filter_map(|widget| widget.control.as_ref())
-                        .map(|control| control.data.bytes())
-                        .sum();
-                    if retained - control.data.bytes() + data.bytes() > widgets::MAX_CONFIG_STORAGE
-                    {
-                        return Err(binding_failure(
-                            "native widget value storage exceeds 128 KiB",
-                        ));
+                    // validate_tree established the bound. Only a growing
+                    // payload can exceed it. Bool and number updates cost
+                    // zero bytes and never need a widget-wide scan.
+                    let growth = data.bytes().saturating_sub(control.data.bytes());
+                    if growth != 0 {
+                        let retained: usize = self
+                            .widgets
+                            .iter()
+                            .filter_map(|widget| widget.control.as_ref())
+                            .map(|control| control.data.bytes())
+                            .sum();
+                        if retained + growth > widgets::MAX_CONFIG_STORAGE {
+                            return Err(binding_failure(
+                                "native widget value storage exceeds 128 KiB",
+                            ));
+                        }
                     }
                     if changed.is_none() || control.data != data {
                         self.widgets[binding.widget].control.as_mut().unwrap().data = data;
@@ -4009,39 +4171,42 @@ impl Runtime {
             let async_state::Callable::Function { function, captures } = callback.as_ref() else {
                 unreachable!("verified widget callback")
             };
-            let mut values = Vec::with_capacity(captures.len() + arguments.len());
-            values.extend(captures.iter().cloned());
-            values.extend(arguments.iter().cloned());
-            self.event_arguments(*function, phase, &values);
+            self.event_arguments(*function, phase, captures, arguments);
             return;
         }
         #[cfg(not(feature = "native-widgets"))]
         let _ = widget;
         // An unbound captured callback fails the existing exact-arity guard.
-        self.event_arguments(function, phase, arguments);
+        self.event_arguments(function, phase, &[], arguments);
     }
 
     // All external application callbacks share this execution/flush boundary.
     // No native output is exposed to the host until both have completed.
     fn event(&mut self, function: usize, phase: &'static str) {
-        self.event_arguments(function, phase, &[]);
+        self.event_arguments(function, phase, &[], &[]);
     }
 
-    fn event_arguments(&mut self, function: usize, phase: &'static str, arguments: &[Value]) {
-        let mut changed = vec![0; self.states.len().div_ceil(64)];
-        let result = execution::execute_arguments(
-            &self.package.functions,
+    // Callbacks and async turns are serialized by the execution owner.
+    // One scratch mask per owner is bounded by 1024 state slots (128 B).
+    fn take_change_mask(&mut self) -> Vec<u64> {
+        let mut bits = std::mem::take(&mut self.change_mask);
+        bits.clear();
+        bits.resize(self.states.len().div_ceil(64), 0);
+        bits
+    }
+
+    fn event_arguments(&mut self, function: usize, phase: &'static str, captures: &[Value], arguments: &[Value]) {
+        let mut changed = self.take_change_mask();
+        let result = execute_entry(
+            &self.package,
             function,
-            arguments,
-            &self.package.native_imports,
-            &self.package.constants,
+            execution::Inputs { captures, arguments, ..Default::default() },
             &mut self.states,
             &mut changed,
             self.budget,
             &mut self.metrics,
             &mut self.live_strings,
             &mut self.native,
-            &self.package.assets,
             self.compiled.as_ref(),
         );
         // A delivered chunk exists only for this synchronous callback. Bindings
@@ -4054,6 +4219,7 @@ impl Runtime {
         } else if let Err(error) = self.commit_platform_serial() {
             self.platform_failure(error, phase);
         }
+        self.change_mask = changed;
     }
 
     #[cfg(feature = "simulation")]

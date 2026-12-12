@@ -1,16 +1,84 @@
 // SilicTS bounded owner-thread cycle collection. Project license not selected.
 // Ordinary acyclic values retain their reference-counted fast path. Collection
 // subtracts known owning edges from Rc counts; every outside owner is a root.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 use super::object_shapes::LocalMap;
-use super::{async_state, collections, values, ErrorValue, NativeState, Runtime, Value};
+use super::{ErrorValue, NativeState, Runtime, Value};
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+use super::{async_state, collections, values};
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 use std::cell::RefCell;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 use std::mem::size_of;
 use std::rc::Rc;
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_NODES: usize = 4096;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_EDGES: usize = 32768;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_SCRATCH_BYTES: usize = 512 * 1024;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const ALLOCATION_INTERVAL: u64 = 64;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+pub(super) const CONTAINER_PRESSURE: usize = 1008;
+
+// A positive proof for the fixed firmware builder, derived only from the
+// fully verified host package. Neither a stripped image nor names or register
+// hints establish this property. Unknown operations always retain collection.
+#[cfg(not(target_os = "espidf"))]
+impl super::Package {
+    pub(super) fn acyclic_collector_proof(&self) -> bool {
+        use super::native::Import;
+        let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
+            | Value::Number(_) | Value::Primitive(_) | Value::String(_));
+        if !matches!(self.identity, super::aot::Identity::Checked(_, true))
+            || self.startup.is_none()
+            || self.functions.is_empty()
+            // Layout descriptors are immutable. Even if STRUCT_NEW falls
+            // back to an ordinary object, its prototype and fields can only
+            // refer to older nodes. FIELD_SET checks the scalar kind and
+            // cannot introduce a reference edge after construction.
+            || !self.constants.iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_)))
+            || !self.states.iter().all(|s| leaf(&s.initial))
+            || !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
+            || self.on_data.iter().flatten().any(Option::is_some)
+            || !self.hardware.as_ref().is_some_and(|h| {
+                h.display.is_none() && h.touch.is_none() && h.audio.is_none()
+                    && h.interrupts.is_empty() && h.peripherals.is_empty()
+                    && h.uarts.iter().all(|u| u.on_readable.is_none())
+            })
+            // Match resolved variants, never Import::eq (which compares names).
+            || !self.native_imports.iter().all(|import| {
+                matches!(import, Import::ClockMicroseconds | Import::SchedulerYield)
+            })
+        {
+            return false;
+        }
+        self.functions.iter().enumerate().all(|(id, f)| {
+            // Startup can own an implicit completion. It is never a register,
+            // and no await, adoption, or user promise is possible here. A
+            // scalar return is retired by Scheduler::prune_promises alone.
+            (!f.is_async || Some(id) == self.startup)
+                && !f.is_generator && !f.receives_this && f.captures == 0
+                && f.rest_index.is_none() && f.fixed.is_none()
+                && !f.code.is_empty() && f.code.len() == f.instruction_count
+                && f.code.iter().all(|op| match op.opcode {
+                    // Scalar core, logging, direct verified calls, clocks,
+                    // primitive operations, checkpoints and typed boundaries.
+                    0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
+                    // No source of ordinary arrays, callbacks, cells or user
+                    // promises. Views retain only their backing and dense
+                    // lists accept only numbers. No store can close a cycle.
+                    // Keep an explicit upper bound on the buffer ABI as well.
+                    54 => op.b <= 37,
+                    55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
+                    72..=74 | 81..=84 => true,
+                    _ => false,
+                })
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CollectionStats {
@@ -34,8 +102,12 @@ pub struct MemoryStatistics {
     pub last_collection: CollectionStats,
     pub peak_scratch_bytes: usize,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[derive(Default)]
 pub(super) struct State {
+    // On the MCU an equivalent proof removes the collector at link time.
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) acyclic: bool,
     attempted_at: u64,
     // Below this managed allocation count, and with no pressure flag set, the
     // collection rule cannot start a collection (see collect_cycles_if_needed).
@@ -48,7 +120,9 @@ pub(super) struct State {
     pub peak_scratch: usize,
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 type GcResult<T> = Result<T, &'static str>;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[derive(Clone)]
 enum Node {
     Object(Rc<RefCell<values::Object>>),
@@ -62,7 +136,22 @@ enum Node {
     #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
     Generator(Rc<RefCell<super::generator_state::Generator>>),
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Node {
+    // Callable bodies are immutable. Keep closure quota entries, but a
+    // function with no captures cannot retain a graph node. The same rule
+    // must apply to weak registry roots and to every incoming edge.
+    fn callable_candidate(value: &async_state::Callable) -> bool {
+        use async_state::Callable;
+        match value {
+            Callable::Function { captures, .. } => !captures.is_empty(),
+            Callable::Resolver { .. } => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            Callable::GeneratorMethod(_) => false,
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            Callable::IteratorMethod(_) => false,
+        }
+    }
     fn value(value: &Value) -> Option<Self> {
         Some(match value {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -72,9 +161,9 @@ impl Node {
             Value::Map(value) | Value::Set(value) => Self::Table(value.clone()),
             Value::Iterator(value) => Self::Iterator(value.clone()),
             Value::Cell(value) => Self::Cell(value.clone()),
-            Value::Callable(value) => Self::Callable(value.clone()),
+            Value::Callable(value) if Self::callable_candidate(value) => Self::Callable(value.clone()),
             Value::Promise(value) => Self::Promise(value.clone()),
-            Value::Error(value) => Self::Error(value.clone()),
+            Value::Error(value) if value.errors.is_some() => Self::Error(value.clone()),
             _ => return None,
         })
     }
@@ -178,20 +267,22 @@ impl Node {
                 }
             },
             Self::Promise(v) => {
+                use async_state::PromiseState;
                 let v = v.try_borrow().map_err(|_| "managed value is borrowed")?;
                 match &v.state {
-                    async_state::Settlement::Fulfilled(result)
-                    | async_state::Settlement::Rejected(result) => value(result)?,
-                    async_state::Settlement::Adopt(next) => {
+                    PromiseState::Fulfilled { value: result, .. }
+                    | PromiseState::Rejected { value: result, .. } => value(result)?,
+                    PromiseState::Adopt { next, .. } => {
                         drop(value);
                         visitor(Self::Promise(next.clone()))?;
                     }
-                    async_state::Settlement::Pending => {}
+                    PromiseState::Pending { .. } | PromiseState::Number { .. }
+                    | PromiseState::Bool { .. } | PromiseState::Primitive { .. } => {}
                 }
                 // The scheduler owns adoption processing and unhandled rejection
                 // reporting. Preserve these obligations until it retires them.
-                return Ok(matches!(v.state, async_state::Settlement::Adopt(_))
-                    || (!v.handled && matches!(v.state, async_state::Settlement::Rejected(_))));
+                return Ok(matches!(v.state, PromiseState::Adopt { .. }
+                    | PromiseState::Rejected { handled: false, .. }));
             }
             Self::Error(v) => {
                 if let Some(errors) = &v.errors {
@@ -235,11 +326,12 @@ impl Node {
             Self::Table(v) => v.borrow_mut().clear_storage(),
             Self::Iterator(v) => v.borrow_mut().finish(),
             Self::Cell(v) => *v.borrow_mut() = Value::Undefined,
-            Self::Promise(v) => v.borrow_mut().state = async_state::Settlement::Pending,
+            Self::Promise(v) => v.borrow_mut().clear(),
             Self::Callable(_) | Self::Error(_) => {}
         }
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 struct Record {
     node: Option<Node>,
     incoming: usize,
@@ -249,6 +341,7 @@ struct Record {
     marked: bool,
     obligation: bool,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[derive(Default)]
 struct Graph {
     nodes: Vec<Record>,
@@ -258,6 +351,7 @@ struct Graph {
     edges: Vec<usize>,
     queue: Vec<usize>,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Graph {
     fn scratch_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Record>()
@@ -307,6 +401,14 @@ impl Graph {
         Ok(id)
     }
     fn edge(&mut self, target: Node) -> GcResult<()> {
+        // Leaves cannot retain a candidate. Their ordinary Rc owners
+        // determine their lifetime, even when one owner is a dead cycle.
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Node::Object(object) = &target {
+            if object.try_borrow().is_ok_and(|object| object.scalar_leaf()) {
+                return Ok(());
+            }
+        }
         if self.edges.len() >= MAX_EDGES {
             return Err("cycle collector edge limit");
         }
@@ -324,7 +426,7 @@ impl Graph {
     fn seed(&mut self, native: &NativeState) -> GcResult<()> {
         for node in native
             .values
-            .objects
+            .tracked_objects()
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
@@ -368,7 +470,9 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Callable(node), false)?;
+            if Node::callable_candidate(&node) {
+                self.intern(Node::Callable(node), false)?;
+            }
         }
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         for node in native.generators.frames.iter().filter_map(std::rc::Weak::upgrade) {self.intern(Node::Generator(node),false)?;}
@@ -482,6 +586,7 @@ impl Graph {
         Ok(count)
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl NativeState {
     fn generator_gc_stats(&self)->(usize,u64) {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -490,7 +595,7 @@ impl NativeState {
         {(0,0)}
     }
     fn tracked_gc_nodes(&self) -> usize {
-        self.values.objects.len()
+        self.values.tracked_objects().len()
             + self.values.arrays.len()
             + self.values.tables.len()
             + self.values.iterators.len()
@@ -509,6 +614,10 @@ impl NativeState {
     /// it costs one comparison and three flag loads.
     #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+        #[cfg(not(target_os = "espidf"))]
+        if self.gc.acyclic {
+            return false;
+        }
         if self.gc_allocations() < self.gc.quiet_until
             && !self.values.gc_requested.get()
             && !self.asynchronous.gc_requested.get()
@@ -523,15 +632,12 @@ impl NativeState {
     fn collect_cycles_when_due(&mut self) -> bool {
         let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
-        let containers = self.values.objects.len()
-            + self.values.arrays.len()
-            + self.values.tables.len()
-            + self.values.iterators.len();
+        let containers = self.values.container_slots();
         // Being close to a node quota does not itself mean the graph changed.
         // Retry that pressure only after another allocation; otherwise every
         // managed read on a large, fully reachable heap would rescan it.
         let node_pressure = allocations != self.gc.attempted_at
-            && (containers >= 1008
+            && (containers >= CONTAINER_PRESSURE
                 || self.asynchronous.cells.len() >= 248
                 || self.asynchronous.closures.len() >= 248
                 || self.asynchronous.promises.len() >= 248
@@ -545,13 +651,21 @@ impl NativeState {
                 && (count < 64
                     || allocations.saturating_sub(self.gc.attempted_at) < ALLOCATION_INTERVAL)
         {
+            // No graph to reclaim. Consume the value pressure notification
+            // so a full heap of scalar leaves stays quiet between allocations.
+            // A new allocation at pressure signals again, and a promotion
+            // advances the tracked count against the updated headroom.
+            if count == 0 {
+                self.values.gc_requested.set(false);
+            }
             // Every tracked list grows by at most one entry per managed
-            // allocation and otherwise only shrinks, and the attempt count
+            // allocation (including a leaf promotion). All container additions
+            // raise gc_requested at the pressure mark. The attempt count
             // changes only by collecting. Until `allocations` reaches the
             // window's end, no node threshold, count or interval rule can
             // change this decision; pressure flags are checked on every call.
             let headroom = [
-                1008usize.saturating_sub(containers),
+                CONTAINER_PRESSURE.saturating_sub(containers),
                 248usize.saturating_sub(self.asynchronous.cells.len()),
                 248usize.saturating_sub(self.asynchronous.closures.len()),
                 248usize.saturating_sub(self.asynchronous.promises.len()),
@@ -576,6 +690,10 @@ impl NativeState {
         self.collect_cycles().reclaimed_nodes != 0
     }
     pub(super) fn collect_cycles(&mut self) -> CollectionStats {
+        #[cfg(not(target_os = "espidf"))]
+        if self.gc.acyclic {
+            return CollectionStats::default();
+        }
         self.gc.quiet_until = 0;
         self.gc.attempted_at = self.gc_allocations();
         self.gc.attempts = self.gc.attempts.saturating_add(1);
@@ -605,7 +723,7 @@ impl NativeState {
                 .gc
                 .reclaimed
                 .saturating_add(stats.reclaimed_nodes as u64);
-            self.values.objects.retain(|v| v.strong_count() > 0);
+            self.values.prune_objects();
             self.values.arrays.retain(|v| v.strong_count() > 0);
             self.values.tables.retain(|v| v.strong_count() > 0);
             self.values.iterators.retain(|v| v.strong_count() > 0);
@@ -617,6 +735,34 @@ impl NativeState {
         stats
     }
 }
+// Only the builder's proven acyclic subset selects this. Preserve
+// lifecycle cleanup and account for ordinary objects and startup.
+#[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+impl NativeState {
+    #[inline(always)]
+    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+        false
+    }
+}
+
+#[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+impl Runtime {
+    #[inline(always)]
+    pub fn collect_cycles(&mut self) -> CollectionStats {
+        CollectionStats::default()
+    }
+    pub fn memory_statistics(&self) -> MemoryStatistics {
+        MemoryStatistics {
+            managed_bytes: self.native.retained_storage_bytes(),
+            binary_bytes: self.native.buffers.storage_bytes(),
+            tracked_nodes: self.native.values.tracked_objects().len()
+                + self.native.asynchronous.promises.len(),
+            ..MemoryStatistics::default()
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Runtime {
     /// Collect unreachable managed cycles on this runtime's execution owner.
     /// Native resources, other threads and pending asynchronous work stay rooted.
@@ -638,6 +784,7 @@ impl Runtime {
     }
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[cfg(test)]
 #[path = "gc_tests.rs"]
 mod tests;
@@ -686,7 +833,7 @@ impl NativeState {
             *cell.borrow_mut() = Value::Undefined;
         }
         for promise in &self.asynchronous.promises {
-            promise.borrow_mut().state = async_state::Settlement::Pending;
+            promise.borrow_mut().clear();
         }
         self.asynchronous.tasks.clear();
         self.asynchronous.timers.clear();

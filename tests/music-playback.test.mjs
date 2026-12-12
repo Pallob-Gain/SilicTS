@@ -207,11 +207,10 @@ test('encoded lookahead starts no new reads while paused and cancellation retire
 test('compiled encoded lookahead preserves fragmented order and EOF', {timeout:60000},async()=>{
  await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','encoded-feed-'));
  const source=`import {feed} from '../../examples/music/compressed';
- import type {EncodedAudio} from '../../examples/music/compressed';
  function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
  class Reader{count=0;closed=false;async read():Promise<Buffer>{await sleep();this.count++;return this.count<4?Buffer.from([this.count,this.count+10]):Buffer.alloc(0);}async close():Promise<void>{this.closed=true;}}
  class Sink{bytes=Buffer.alloc(0);ended=false;async write(bytes:Buffer):Promise<number>{await sleep();this.bytes=Buffer.concat([this.bytes,bytes.subarray(0,1)]);return 1;}async finish():Promise<void>{this.ended=true;}}
- const reader=new Reader();const sink=new Sink();await feed(reader,sink as unknown as EncodedAudio,{paused:false,stopped:false,pauseEpoch:0});console.log('ENCODED',sink.bytes.toString('hex'),reader.count,sink.ended);console.log('DONE');`;
+ const reader=new Reader();const sink=new Sink();await feed(reader,sink,{paused:false,stopped:false,pauseEpoch:0});console.log('ENCODED',sink.bytes.toString('hex'),reader.count,sink.ended);console.log('DONE');`;
  const input=join(directory,'app.uvm');await writeFile(input,compileSource(source,{fileName:join(directory,'main.ts'),target:'desktop'}));
  const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
  const host=startHost(runtime,[input],root);try{await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['ENCODED 010b020c030d 4 true','DONE']);}finally{await host.stop();}

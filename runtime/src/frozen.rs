@@ -374,7 +374,7 @@ impl Frozen {
             Node::Bool(value) => Value::Bool(value),
             Node::Number(value) => Value::Number(value),
             Node::Primitive(value) => Value::Primitive(value),
-            Node::String(span) => Value::String(block.text(span).to_owned()),
+            Node::String(span) => Value::String(block.text(span).into()),
             Node::Buffer(span) => Value::Buffer(Rc::from(block.bytes(span))),
             Node::Date(time) => Value::Date(Rc::new(time)),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]

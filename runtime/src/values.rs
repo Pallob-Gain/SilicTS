@@ -3,13 +3,48 @@ use super::object_shapes::{Properties, PropertyRef, Shapes};
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-#[cfg(any(
-    not(target_os = "espidf"),
-    feature = "loose-equality",
-    feature = "bigint",
-    feature = "regexp",
-    feature = "numeric-updates"
-))]
+
+// Built-in labels have the same compile-time UTF-16 length and fingerprint as
+// package literals. Returning one needs neither a heap allocation nor a scan.
+macro_rules! fixed_text {
+    ($text:literal) => {{
+        const LABEL: &crate::text::FixedString = &crate::text::FixedString::new($text);
+        crate::Value::String(crate::Str::fixed(LABEL))
+    }};
+}
+
+// Hot JSX text and explicit scalar conversions can share the same immutable
+// labels. Common integer counters need no intermediate formatting allocation.
+pub(super) fn display_text(value: &Value) -> Value {
+    match value {
+        Value::String(_) => value.clone(),
+        Value::Undefined => fixed_text!("undefined"),
+        Value::Null => fixed_text!("null"),
+        Value::Bool(true) => fixed_text!("true"),
+        Value::Bool(false) => fixed_text!("false"),
+        Value::Number(number) if *number == 0.0 => fixed_text!("0"),
+        Value::Number(number) if (*number as i32) as f64 == *number => {
+            let n = *number as i32;
+            let mut digits = [b'0';11];
+            let mut start = digits.len();
+            let mut magnitude = n.unsigned_abs();
+            while magnitude > 0 {
+                start -= 1;
+                digits[start] += (magnitude % 10) as u8;
+                magnitude /= 10;
+            }
+            if n < 0 {
+                start -= 1;
+                digits[start] = b'-';
+            }
+            Value::String(std::str::from_utf8(&digits[start..]).unwrap().into())
+        }
+        _ => Value::String(value.display().into()),
+    }
+}
+
+// The numeric parser is shared by Number and scalar coercions. Equality
+// probes and object coercion still have independent firmware gates.
 #[path = "values_equality.rs"]
 mod equality;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -29,7 +64,7 @@ mod snapshot;
 mod symbols;
 
 const MAX_CONTAINERS: usize = 1024;
-const MAX_ITEMS: usize = 65536;
+pub(super) const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
 /// Growths decided from the storage bound before an exact rescan. Bounded scans
@@ -78,6 +113,16 @@ pub(super) struct Object {
     pub symbols: Option<Box<Vec<(u8, Property)>>>,
 }
 impl Object {
+    // Packed words cannot own managed values. The hidden metadata still can.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn scalar_leaf(&self) -> bool {
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        if self.symbols.is_some() {
+            return false;
+        }
+        self.properties.is_packed() && self.prototype.is_none()
+            && self.constructor.is_none() && self.private.is_empty()
+    }
     #[cfg(not(any(not(target_os="espidf"),feature="iterator-protocols")))]
     pub(crate) fn symbol_storage_bytes(&self)->usize { 0 }
     pub(super) fn is_class(&self) -> bool {
@@ -127,7 +172,15 @@ pub(super) struct Registry {
     // Tests compare bound decisions against an exact scan on every growth.
     #[cfg(test)]
     exact_growth: std::cell::Cell<bool>,
+    // One weak list for exact quotas and reset. Only the prefix seeds the
+    // cycle collector. The suffix is packed scalar records without any edges.
     pub(super) objects: Vec<Weak<RefCell<Object>>>,
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    scalar_tail: usize,
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    heap: super::typed::heap::Heap,
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    lists: super::typed::list::Lists,
     pub(super) arrays: Vec<Weak<RefCell<Array>>>,
     pub(super) tables: Vec<Weak<RefCell<super::collections::Table>>>,
     pub(super) iterators: Vec<Weak<RefCell<super::collections::Iterator>>>,
@@ -140,8 +193,20 @@ pub(super) struct Registry {
 pub fn valid_value_operation(op: usize, count: usize) -> bool {
     // A checked package must not admit selectors whose implementation was omitted.
     // The same guard protects live fixed-AOT dispatch after trusted build validation.
-    if (200..=207).contains(&op)
+    if cfg!(all(target_os = "espidf", feature = "fixed-no-array-ends")) && (6..=9).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-transforms")) && (10..=16).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-property-reflection")) && matches!(op, 3 | 4 | 17 | 48)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-pow")) && op == 44
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-string-methods")) && (64..=79).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math")) && (96..=115).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-collections")) && (160..=179).contains(&op)
+        || (200..=207).contains(&op)
         && !cfg!(any(not(target_os = "espidf"), feature = "regexp-strings"))
+        || matches!(op, 209 | 210) && !cfg!(any(not(target_os = "espidf"), feature = "json-decode"))
+        || op == 128 && !cfg!(any(not(target_os = "espidf"), feature = "json-stringify"))
+        || op == 129 && !cfg!(any(not(target_os = "espidf"), feature = "json-parse"))
+        || matches!(op, 212 | 213) && !cfg!(any(not(target_os = "espidf"), feature = "number-lists"))
+        || op == 211 && !cfg!(any(not(target_os = "espidf"), feature = "string-switch"))
         || op == 208 && !cfg!(any(not(target_os = "espidf"), feature = "packed-records"))
         || (220..=224).contains(&op)
             && !cfg!(any(not(target_os = "espidf"), feature = "iterator-protocols"))
@@ -149,8 +214,9 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         return false;
     }
     match op {
-        200 | 201 | 204..=206 => count == 2,
+        200 | 201 | 204..=206 | 209..=211 | 213 => count == 2,
         202 | 203 => count == 3,
+        212 => count <= 1,
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -158,8 +224,7 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 7
         | 8
         | 15
-        | 21
-        | 27..=29
+        | 29
         | 32..=36
         | 40
         | 47
@@ -170,19 +235,14 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 111..=113
         | 115
         | 128..=129
-        | 132..=133 => count == 1,
+        | 133 => count == 1,
         1
         | 3
         | 14
         | 18
         | 19
-        | 22
-        | 23
-        | 25
-        | 31
         | 37..=39
         | 41..=44
-        | 46
         | 48
         | 65
         | 66
@@ -190,8 +250,18 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 110
         | 114
         | 130..=131 => count == 2,
-        2 | 10 | 12..=13 | 26 | 30 | 45 | 67..=72 | 76 | 77 => count == 3,
+        2 | 10 | 12..=13 | 67..=72 | 76 | 77 => count == 3,
+        // Keep validation and dispatch in sync with firmwareFixedObjectFeatures.
+        // Select the arms at build time, without a per-operation feature check.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+        21 | 27 | 28 | 132 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+        22 | 23 | 25 | 31 | 46 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+        26 | 30 | 45 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
         20 => count == 4 || count == 6,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
         24 => count == 6,
         5 | 79 | 101 | 102 => count <= 32,
         6 | 9 | 16 | 17 => (1..=32).contains(&count),
@@ -214,7 +284,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213
     )
 }
 
@@ -237,20 +307,13 @@ fn string(value: &Value) -> Result<&str> {
         Err("expected a string".into())
     }
 }
-// New language operations use ECMAScript scalar ToNumber without changing the
-// legacy conversion contract of older value-operation selectors.
 #[cfg(any(
     not(target_os = "espidf"),
     feature = "bigint",
     feature = "regexp",
     feature = "numeric-updates"
 ))]
-pub(super) fn scalar_number(value: &Value) -> Result<f64> {
-    match value {
-        Value::String(text) => Ok(equality::string_number(text)),
-        _ => number(value),
-    }
-}
+pub(super) use number as scalar_number;
 
 pub(super) fn number(value: &Value) -> Result<f64> {
     Ok(match value {
@@ -259,30 +322,7 @@ pub(super) fn number(value: &Value) -> Result<f64> {
         Value::Undefined => f64::NAN,
         Value::Null => 0.0,
         Value::Bool(v) => f64::from(*v),
-        Value::String(v) => {
-            let v = v.trim();
-            if v.is_empty() {
-                0.0
-            } else if v == "Infinity" || v == "+Infinity" {
-                f64::INFINITY
-            } else if v == "-Infinity" {
-                f64::NEG_INFINITY
-            } else if let Some(v) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-                radix_number(v, 16)
-            } else if let Some(v) = v.strip_prefix("0b").or_else(|| v.strip_prefix("0B")) {
-                radix_number(v, 2)
-            } else if let Some(v) = v.strip_prefix("0o").or_else(|| v.strip_prefix("0O")) {
-                radix_number(v, 8)
-            } else {
-                if v.chars()
-                    .any(|c| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
-                {
-                    f64::NAN
-                } else {
-                    v.parse().unwrap_or(f64::NAN)
-                }
-            }
-        }
+        Value::String(v) => equality::string_number(v),
         _ => return Err("numeric conversion of objects is unsupported".into()),
     })
 }
@@ -293,19 +333,6 @@ fn integer(value: &Value) -> Result<f64> {
     } else {
         n.trunc()
     })
-}
-fn radix_number(text: &str, radix: u32) -> f64 {
-    if text.is_empty() {
-        return f64::NAN;
-    }
-    let mut value = 0.0;
-    for ch in text.chars() {
-        let Some(digit) = ch.to_digit(radix) else {
-            return f64::NAN;
-        };
-        value = value * radix as f64 + digit as f64;
-    }
-    value
 }
 fn uint32(value: &Value) -> Result<u32> {
     let n = number(value)?;
@@ -456,6 +483,20 @@ pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingData
         .properties
         .iter()
         .position(|property| property.key == *key)?;
+    // This guard commits without the registry. A kind change can leave
+    // packed storage, so let the registered mutation path handle it.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    if borrowed.properties.is_packed() {
+        let kind = match value {
+            Value::Primitive(v) => v.kind,
+            Value::Number(_) => 11,
+            Value::Bool(_) => 12,
+            _ => return None,
+        };
+        if !borrowed.properties.scalar_kind_at(index, kind) {
+            return None;
+        }
+    }
     let property = borrowed.properties.get(index)?;
     if property.accessor
         || !property.writable
@@ -603,6 +644,10 @@ impl Registry {
             .map(|plan| plan.borrow().storage_bytes()).sum::<usize>();
         #[cfg(not(any(not(target_os = "espidf"), feature = "regexp-strings")))]
         let plans = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        let objects = objects + self.heap.bytes();
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        let objects = objects + self.lists.bytes();
         objects
             + self.iterator_method_storage()
             + plans
@@ -697,34 +742,107 @@ impl Registry {
             Ok(())
         }
     }
-    pub(super) fn room(&mut self, additional: usize, other: usize) -> Result<()> {
+    pub(super) fn object_count(&self) -> usize {
+        let count = self.objects.len();
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        let count = count + self.heap.live();
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        let count = count + self.lists.live();
+        count
+    }
+
+    // Include weak leaf registries in quota headroom even though they cannot
+    // close a cycle. The count is conservative until room() prunes dead slots.
+    pub(super) fn container_slots(&self) -> usize {
+        let slots = self.object_count() + self.arrays.len() + self.tables.len() + self.iterators.len();
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        let slots = slots + self.regexps.len();
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
+        let slots = slots + self.regexp_plans.len();
+        slots
+    }
+
+    pub(super) fn tracked_objects(&self) -> &[Weak<RefCell<Object>>] {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.scalar_tail != 0 {
+            return &self.objects[..self.objects.len() - self.scalar_tail];
+        }
+        &self.objects
+    }
+
+    pub(super) fn prune_objects(&mut self) {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.scalar_tail != 0 {
+            // retain preserves relative order within both partitions.
+            let start = self.objects.len() - self.scalar_tail;
+            let mut index = 0;
+            let mut kept = 0;
+            self.objects.retain(|object| {
+                let live = object.strong_count() != 0;
+                kept += usize::from(live && index >= start);
+                index += 1;
+                live
+            });
+            self.scalar_tail = kept;
+            return;
+        }
         self.objects.retain(|v| v.strong_count() > 0);
+    }
+
+    fn register_object(&mut self, object: &Rc<RefCell<Object>>) {
+        self.objects.push(Rc::downgrade(object));
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.scalar_tail != 0 {
+            let last = self.objects.len() - 1;
+            self.objects.swap(last - self.scalar_tail, last);
+        }
+        self.allocations = self.allocations.saturating_add(1);
+    }
+
+    // A deopt or the first hidden edge makes a record cycle-capable. This
+    // cold transition happens at most once per leaf and never on a scalar
+    // store. The quota list already owns the weak reference.
+    #[cold]
+    fn promote_record(&mut self, _owner: &Rc<RefCell<Object>>) {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if self.scalar_tail != 0 {
+            let start = self.objects.len() - self.scalar_tail;
+            let ptr = Rc::as_ptr(_owner);
+            if let Some(i) = self.objects[start..].iter().position(|v| v.as_ptr() == ptr) {
+                self.objects.swap(start, start + i);
+                self.scalar_tail -= 1;
+                self.allocations = self.allocations.saturating_add(1);
+            }
+        }
+    }
+
+    // Scalar leaves consume container slots without advancing the collection
+    // interval. Either a leaf or a tracked allocation can exhaust the headroom
+    // estimated at the last GC boundary. Signal the next boundary in both cases.
+    #[inline]
+    fn note_container_pressure(&self, _slots: usize) {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        if _slots >= super::gc::CONTAINER_PRESSURE - 1 {
+            self.gc_requested.set(true);
+        }
+    }
+
+    pub(super) fn room(&mut self, additional: usize, other: usize) -> Result<()> {
+        self.prune_objects();
         self.arrays.retain(|v| v.strong_count() > 0);
         self.tables.retain(|v| v.strong_count() > 0);
         self.iterators.retain(|v| v.strong_count() > 0);
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         self.regexps.retain(|v| v.strong_count() > 0);
-        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-        let regexps = self.regexps.len();
-        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp")))]
-        let regexps = 0;
         #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
         self.regexp_plans.retain(|v| v.strong_count() > 0);
-        #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
-        let plans = self.regexp_plans.len();
-        #[cfg(not(any(not(target_os = "espidf"), feature = "regexp-strings")))]
-        let plans = 0;
-        if self.objects.len()
-            + plans
-            + self.arrays.len()
-            + self.tables.len()
-            + self.iterators.len()
-            + regexps
-            >= MAX_CONTAINERS
-        {
+        let slots = self.container_slots();
+        if slots >= MAX_CONTAINERS {
             return Err("ordinary object/array/collection/iterator limit exceeded (1024)".into());
         }
-        self.check_growth(additional, other)
+        self.check_growth(additional, other)?;
+        self.note_container_pressure(slots);
+        Ok(())
     }
     pub(super) fn new_object(
         &mut self,
@@ -744,19 +862,83 @@ impl Registry {
             #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
             symbols: None,
         }));
-        self.objects.push(Rc::downgrade(&o));
-        self.allocations = self.allocations.saturating_add(1);
+        self.register_object(&o);
         Ok(Value::Object(o))
     }
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn new_record(&mut self, layout: Rc<super::record_layout::Layout>, other: usize) -> Result<Value> {
-        self.room(OBJECT_BYTES, other)?;
+        self.allocate_record(Properties::packed(layout), None, other)
+    }
+
+    // STRUCT_NEW publishes a fully initialized object. The initializer window
+    // is already evaluated, so falling back cannot repeat a user expression.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn new_struct(
+        &mut self,
+        layout: &Rc<super::record_layout::Layout>,
+        prototype: &Value,
+        fields: &[Option<Value>],
+        other: usize,
+    ) -> Result<Value> {
+        if matches!(prototype, Value::Undefined) {
+            // No weak list or cycle scan for sealed scalar-only bodies. A
+            // conservative slot count avoids pruning on every allocation.
+            let slots = self.container_slots();
+            let charge = super::typed::heap::charge(layout);
+            if slots >= MAX_CONTAINERS {
+                self.room(charge, other)?;
+            } else {
+                self.check_growth(charge, other)?;
+                self.note_container_pressure(slots);
+            }
+            let record = self.heap.allocate(layout, fields)?;
+            return Ok(Value::Heap(record));
+        }
+        let prototype = match prototype {
+            Value::Null => None,
+            Value::Object(object) => Some(object.clone()),
+            _ => return Err(super::typed::panic::typed_violation()),
+        };
+        if fields.len() != layout.len() {
+            return Err(super::typed::panic::typed_violation());
+        }
+        let mut packed = super::record_layout::Packed::new(layout.clone());
+        for (field, value) in layout.fields().iter().zip(fields) {
+            let value = value.as_ref().ok_or("uninitialized register")?;
+            if !packed.push(&field.key, value) {
+                // Storage hints must never coerce values. Define own data
+                // slots directly, even when a prototype has a setter.
+                let result = self.new_object(prototype, other)?;
+                let receiver = object(&result)?;
+                for (field, value) in layout.fields().iter().zip(fields) {
+                    let value = value.as_ref().ok_or("uninitialized register")?;
+                    self.put_data(receiver, &field.key, value.clone(), other)?;
+                }
+                return Ok(result);
+            }
+        }
+        self.allocate_record(Properties::Packed(packed), prototype, other)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    fn allocate_record(
+        &mut self,
+        properties: Properties,
+        prototype: Option<Rc<RefCell<Object>>>,
+        other: usize,
+    ) -> Result<Value> {
+        self.room(OBJECT_BYTES + properties.storage_bytes(), other)?;
         let object = Rc::new(RefCell::new(Object {
-            properties: Properties::packed(layout),
+            properties,
+            prototype,
             ..Object::default()
         }));
-        self.objects.push(Rc::downgrade(&object));
-        self.allocations = self.allocations.saturating_add(1);
+        if object.borrow().scalar_leaf() {
+            self.objects.push(Rc::downgrade(&object));
+            self.scalar_tail += 1;
+        } else {
+            self.register_object(&object);
+        }
         Ok(Value::Object(object))
     }
     pub(super) fn new_array(&mut self, items: Vec<Option<Value>>, other: usize) -> Result<Value> {
@@ -809,7 +991,9 @@ impl Registry {
             object.properties.find(&property.key).and_then(|index| object.properties.get(index)).map_or(0, |property| property.bytes())
         };
         self.check_growth(property.bytes().saturating_sub(previous), other)?;
-        let mut object = object.borrow_mut();
+        let owner = object;
+        let mut object = owner.borrow_mut();
+        let packed = object.properties.is_packed();
         if let Some(index) = object.properties.find(&property.key) {
             object.properties.replace(index, property);
         } else {
@@ -817,6 +1001,29 @@ impl Registry {
                 return Err("object exceeds 65536 properties".into());
             }
             self.shapes.push(&mut object.properties, property);
+        }
+        if packed && !object.properties.is_packed() {
+            self.promote_record(owner);
+        }
+        Ok(())
+    }
+    // The schema has already checked uniqueness (a bit in the seen set)
+    // and the field-count and key limits. Preserve input insertion order.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(super) fn append_schema_field(
+        &mut self,
+        owner: &Rc<RefCell<Object>>,
+        key: &str,
+        value: Value,
+        other: usize,
+    ) -> Result<()> {
+        self.check_growth(key.len() + 3 * VALUE_BYTES + value.string_bytes(), other)?;
+        let mut object = owner.borrow_mut();
+        debug_assert!(object.properties.find(key).is_none());
+        let packed = object.properties.is_packed();
+        self.shapes.push_data(&mut object.properties, key, value);
+        if packed && !object.properties.is_packed() {
+            self.promote_record(owner);
         }
         Ok(())
     }
@@ -832,17 +1039,32 @@ impl Registry {
         if key.len() > MAX_STRING_BYTES {
             return Err("property key exceeds 65536 bytes".into());
         }
+        let bytes = key.len() + 3 * VALUE_BYTES + value.string_bytes();
         let (index, previous) = {
-            let object = object.borrow();
-            let index = object.properties.find(key);
+            let view = object.borrow();
+            if let Properties::Shaped { shape, .. } = &view.properties {
+                if let Some(next) = self.shapes.cached_successor(shape, key) {
+                    drop(view);
+                    // Growth may scan the registry. It never runs user code
+                    // and must see the original object until it succeeds.
+                    self.check_growth(bytes, other)?;
+                    let mut target = object.borrow_mut();
+                    let Properties::Shaped { shape, slots } = &mut target.properties else { unreachable!() };
+                    *shape = next;
+                    slots.push(value);
+                    return Ok(());
+                }
+            }
+            let index = view.properties.find(key);
             let previous = index
-                .and_then(|index| object.properties.get(index))
+                .and_then(|index| view.properties.get(index))
                 .map_or(0, |property| property.bytes());
             (index, previous)
         };
-        let bytes = key.len() + 3 * VALUE_BYTES + value.string_bytes();
         self.check_growth(bytes.saturating_sub(previous), other)?;
-        let mut object = object.borrow_mut();
+        let owner = object;
+        let mut object = owner.borrow_mut();
+        let packed = object.properties.is_packed();
         if let Some(index) = index {
             object.properties.replace_data(index, key, value);
         } else {
@@ -850,6 +1072,9 @@ impl Registry {
                 return Err("object exceeds 65536 properties".into());
             }
             self.shapes.push_data(&mut object.properties, key, value);
+        }
+        if packed && !object.properties.is_packed() {
+            self.promote_record(owner);
         }
         Ok(())
     }
@@ -958,6 +1183,8 @@ impl Registry {
         // Reset/disposal remains the unconditional cleanup boundary, including
         // cycles a bounded automatic collection pass could not reclaim.
         self.forget_storage_bound();
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        { self.heap = Default::default(); }
         let objects: Vec<_> = self.objects.iter().filter_map(Weak::upgrade).collect();
         let arrays: Vec<_> = self.arrays.iter().filter_map(Weak::upgrade).collect();
         let tables: Vec<_> = self.tables.iter().filter_map(Weak::upgrade).collect();
@@ -992,7 +1219,11 @@ impl Registry {
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
         self.iterator_methods.clear();
         self.shapes.clear();
+        #[cfg(feature = "reuse-list-block")]
+        self.lists.clear_spare();
         self.objects.clear();
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        { self.scalar_tail = 0; }
         self.arrays.clear();
         self.tables.clear();
         self.iterators.clear();
@@ -1028,6 +1259,11 @@ impl Registry {
         slots[0] = &copy;
         self.dispatch(op, &slots, other)
     }
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+    pub(super) fn parse_json(&mut self, text: &str, other: usize) -> Result<Value> {
+        JsonParser::new(text).parse(self, other)
+    }
+
     fn dispatch(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
         if !valid_value_operation(op, args.len()) {
             return Err("invalid ordinary value operation or argument count".into());
@@ -1045,6 +1281,17 @@ impl Registry {
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             192 | 195 | 196 => self.regexp_operation(op, args, other, || Ok(()))?,
             193 | 194 => return Err("RegExp matching requires execution checkpoints".into()),
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            212 => {
+                let len = match args {
+                    [] => 0,
+                    [Value::Number(n)] if (0.0..=MAX_ITEMS as f64).contains(n)
+                        && *n as usize as f64 == *n => *n as usize,
+                    _ => return Err("invalid number list length".into()),
+                };
+                self.room(super::typed::list::cost(len), other)?;
+                Value::List(self.lists.new_list(len)?)
+            }
             0 => self.new_object(
                 match args[0] {
                     Value::Null | Value::Undefined => None,
@@ -1065,6 +1312,7 @@ impl Registry {
                 _ => get(args[0], &key_ref(args[1])?)?,
             },
             2 => self.set_key(args[0], &key_ref(args[1])?, args[2].clone(), other)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
             3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
                 (Value::Array(array), Some(index)) => {
                     array.borrow().items.get(index).is_some_and(Option::is_some)
@@ -1073,14 +1321,22 @@ impl Registry {
                 (Value::Frozen(frozen), _) => frozen.has(&key_ref(args[1])?),
                 _ => has(args[0], &key_ref(args[1])?)?,
             }),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
             4 => {
                 let keys = keys(args[0])?;
                 self.new_array(
-                    keys.into_iter().map(|v| Some(Value::String(v))).collect(),
+                    keys.into_iter().map(|v| Some(Value::String(v.into()))).collect(),
                     other,
                 )?
             }
             5 => self.new_array(args.iter().map(|v| Some((*v).clone())).collect(), other)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
+            6 | 7 if matches!(args[0], Value::List(_)) => {
+                let Value::List(list) = args[0] else { unreachable!() };
+                if op == 7 { list.pop() } else { list.push(&args[1..], self, other)? }
+            }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
             6 | 9 => {
                 let a = array(args[0])?;
                 let count = a.borrow().items.len() + args.len() - 1;
@@ -1100,6 +1356,7 @@ impl Registry {
                 }
                 Value::Number(count as f64)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
             7 | 8 => {
                 let a = array(args[0])?;
                 let mut a = a.borrow_mut();
@@ -1112,6 +1369,7 @@ impl Registry {
                 }
             }
             #[cfg(feature = "threading")]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             10 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let len = frozen.len().unwrap_or(0);
@@ -1119,12 +1377,14 @@ impl Registry {
                 let end = relative(args[2], len, len)?.max(start);
                 self.copied_array(&frozen.items(start..end), other)?
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             10 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[1], a.items.len(), 0)?;
                 let end = relative(args[2], a.items.len(), a.items.len())?.max(start);
                 self.copied_array(&a.items[start..end], other)?
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             11 => {
                 let a = array(args[0])?;
                 let len = a.borrow().items.len();
@@ -1147,6 +1407,7 @@ impl Registry {
                 result
             }
             #[cfg(feature = "threading")]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             12 | 13 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let start = relative(args[2], frozen.len().unwrap_or(0), 0)?;
@@ -1157,6 +1418,7 @@ impl Registry {
                     Value::Bool(found.is_some())
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             12 | 13 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[2], a.items.len(), 0)?;
@@ -1168,11 +1430,13 @@ impl Registry {
                 }
             }
             #[cfg(feature = "threading")]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             14 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let separator = if matches!(args[1], Value::Undefined) { "," } else { string(args[1])? };
-                Value::String(frozen.join(separator, 0)?)
+                Value::String(frozen.join(separator, 0)?.into())
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             14 => Value::String(join(
                 array(args[0])?,
                 if matches!(args[1], Value::Undefined) {
@@ -1181,11 +1445,13 @@ impl Registry {
                     string(args[1])?
                 },
                 0,
-            )?),
+            )?.into()),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             15 => {
                 array(args[0])?.borrow_mut().items.reverse();
                 args[0].clone()
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
             16 => {
                 array(args[0])?;
                 let mut count = 0;
@@ -1237,6 +1503,7 @@ impl Registry {
                 }
                 self.new_array(items, other)?
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
             17 => {
                 object(args[0])?;
                 for source in &args[1..] {
@@ -1268,6 +1535,7 @@ impl Registry {
                     Value::Undefined
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             20 => {
                 let o = object(args[0])?;
                 let key = key(args[1])?;
@@ -1294,11 +1562,13 @@ impl Registry {
                 self.put(o, p, other)?;
                 args[0].clone()
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             21 => object(args[0])?
                 .borrow()
                 .prototype
                 .as_ref()
                 .map_or(Value::Null, |p| Value::Object(p.clone())),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             22 => {
                 let o = object(args[0])?;
                 let p = match args[1] {
@@ -1319,6 +1589,9 @@ impl Registry {
                     current = node.borrow().prototype.clone();
                 }
                 let mut object = o.borrow_mut();
+                if object.properties.is_packed() {
+                    self.promote_record(o);
+                }
                 object.properties.dictionary();
                 if !object.is_class() {
                     object.constructor = p.is_none().then_some(Value::Undefined);
@@ -1326,6 +1599,7 @@ impl Registry {
                 object.prototype = p;
                 args[0].clone()
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             23 => {
                 let proto = object(args[0])?;
                 let mut current = if let Value::Object(o) = args[1] {
@@ -1349,6 +1623,7 @@ impl Registry {
                 }
                 Value::Bool(found)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             24 => {
                 let o = object(args[0])?;
                 let k = key_ref(args[1])?;
@@ -1374,13 +1649,17 @@ impl Registry {
                 }
                 args[0].clone()
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             25 => {
                 let k = key(args[1])?;
                 match args[0] {
-                    Value::Object(o) => {
-                        let mut o = o.borrow_mut();
+                    Value::Object(owner) => {
+                        let mut o = owner.borrow_mut();
                         if o.properties.iter().any(|p| p.key == k && !p.configurable) {
                             return Err("property is not configurable".into());
+                        }
+                        if o.properties.is_packed() {
+                            self.promote_record(owner);
                         }
                         o.properties.retain(|p| p.key != k);
                     }
@@ -1407,6 +1686,7 @@ impl Registry {
                 }
                 Value::Bool(true)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             26 => {
                 if !matches!(args[0], Value::Callable(_)) {
                     return Err("class initializer must be callable".into());
@@ -1432,12 +1712,14 @@ impl Registry {
                 self.put(o, p, other)?;
                 value
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             27 => object(args[0])?
                 .borrow()
                 .constructor
                 .clone()
                 .filter(|value| matches!(value, Value::Callable(_)))
                 .ok_or("value is not a class")?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             28 => Value::Bool(matches!(args[0],Value::Object(o)if o.borrow().is_class())),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             29 if matches!(args[0], Value::BigInt(_)) => Value::Bool(false),
@@ -1450,6 +1732,7 @@ impl Registry {
                     | Value::String(_)
                     | Value::Bool(_)
             )),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             30 | 31 | 45 | 46 => {
                 let target = object(args[0])?;
                 let brand = object(args[1])?;
@@ -1472,6 +1755,9 @@ impl Registry {
                                 + args[2].string_bytes(),
                             other,
                         )?;
+                        if target.borrow().properties.is_packed() {
+                            self.promote_record(target);
+                        }
                         target
                             .borrow_mut()
                             .private
@@ -1497,32 +1783,31 @@ impl Registry {
             }
             32 => Value::Bool(truthy(args[0])),
             33 => Value::Bool(matches!(args[0], Value::Undefined | Value::Null)),
-            34 => Value::String(
-                match args[0] {
-                    Value::Undefined => "undefined",
-                    Value::Bool(_) => "boolean",
-                    Value::Number(_) | Value::Primitive(_) => "number",
-                    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-                    Value::BigInt(_) => "bigint",
-                    #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-                    Value::Symbol(_) => "symbol",
-                    Value::String(_) => "string",
-                    Value::Callable(_) => "function",
-                    Value::Object(o) if o.borrow().is_class() => "function",
-                    _ => "object",
-                }
-                .into(),
-            ),
+            34 => match args[0] {
+                Value::Undefined => fixed_text!("undefined"),
+                Value::Bool(_) => fixed_text!("boolean"),
+                Value::Number(_) | Value::Primitive(_) => fixed_text!("number"),
+                #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                Value::BigInt(_) => fixed_text!("bigint"),
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                Value::Symbol(_) => fixed_text!("symbol"),
+                Value::String(_) => fixed_text!("string"),
+                Value::Callable(_) => fixed_text!("function"),
+                Value::Object(o) if o.borrow().is_class() => fixed_text!("function"),
+                _ => fixed_text!("object"),
+            },
             35 => Value::Number(match args[0] {
                 Value::Primitive(v) => v.float(),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 Value::BigInt(v) => v.to_number(),
                 value => number(value)?,
             }),
-            36 => {
-                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-                if matches!(args[0],Value::Symbol(_)){return Ok(Value::String(args[0].display()));}
-                Value::String(to_string(args[0],0)?)
+            36 => match args[0] {
+                Value::String(_) | Value::Number(_) | Value::Undefined | Value::Null | Value::Bool(_) => display_text(args[0]),
+                Value::Object(_) => fixed_text!("[object Object]"),
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                Value::Symbol(_) => Value::String(args[0].display().into()),
+                _ => Value::String(to_string(args[0], 0)?.into()),
             },
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             37..=44 if args.iter().any(|value| matches!(value, Value::BigInt(_))) => {
@@ -1548,6 +1833,7 @@ impl Registry {
                     _ => (a >> (b & 31)) as f64,
                 })
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-pow")))]
             44 => Value::Number(number(args[0])?.powf(number(args[1])?)),
             47 => Value::Bool(match args[0] {
                 Value::Array(_) => true,
@@ -1555,22 +1841,28 @@ impl Registry {
                 Value::Frozen(frozen) => frozen.is_array(),
                 _ => false,
             }),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
             48 => Value::Bool(has_own(args[0], &key_ref(args[1])?)?),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-methods")))]
             64..=79 => self.string_operation(op, args, other)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
             96..=115 => math(op, args)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
             128 => {
                 let mut text = String::new();
                 if json_value(args[0], &mut text, &mut Vec::new(), 0)? {
-                    Value::String(text)
+                    Value::String(text.into())
                 } else {
                     Value::Undefined
                 }
             }
-            129 => JsonParser::new(string(args[0])?).parse(self, other)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+            129 => self.parse_json(string(args[0])?, other)?,
             #[cfg(any(not(target_os = "espidf"), feature = "loose-equality"))]
             130 => equality::probe(args[0], args[1])?,
             #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
             131 => equality::builtin(args[0], args[1])?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
             132 => {
                 let prototype = match args[0] {
                     Value::Null => None,
@@ -1624,6 +1916,7 @@ impl Registry {
                     }
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
             160..=179 => self.collection_operation(op, args, other)?,
             _ => return Err("unsupported ordinary value operation".into()),
         };
@@ -1653,7 +1946,7 @@ fn implicit_object_to_string(value: &Value) -> Result<Value> {
             current = next;
         } else {
             return Ok(if item.has_implicit_prototype() {
-                Value::String("[object Object]".into())
+                fixed_text!("[object Object]")
             } else {
                 value.clone()
             });
@@ -1668,7 +1961,7 @@ fn get(value: &Value, k: &str) -> Result<Value> {
         Value::RegExp(instance) => regular_expressions::regexp_get(instance, k),
         Value::Error(error) => Ok(match k {
             "name" => Value::String(error.name.into()),
-            "message" => Value::String(error.message.clone()),
+            "message" => Value::String(error.message.as_str().into()),
             "errors" => error.errors.clone().unwrap_or(Value::Undefined),
             _ => Value::Undefined,
         }),
@@ -1703,11 +1996,10 @@ fn get(value: &Value, k: &str) -> Result<Value> {
         }
         Value::String(s) => {
             if k == "length" {
-                Ok(Value::Number(s.encode_utf16().count() as f64))
+                Ok(Value::Number(s.utf16_len() as f64))
             } else if let Some(i) = array_index(k) {
-                Ok(s.encode_utf16()
-                    .nth(i)
-                    .map(|v| utf16(&[v]).map(Value::String))
+                Ok(unit_at(s, i)
+                    .map(unit_value)
                     .transpose()?
                     .unwrap_or(Value::Undefined))
             } else {
@@ -1720,6 +2012,7 @@ fn get(value: &Value, k: &str) -> Result<Value> {
         _ => Err("property read requires an ordinary object, array, or string".into()),
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
 fn has(value: &Value, k: &str) -> Result<bool> {
     match value {
         Value::Object(o) => Ok(property(o, k, |_| ())?.is_some()),
@@ -1742,6 +2035,7 @@ fn has(value: &Value, k: &str) -> Result<bool> {
         _ => Err("in requires an object or array".into()),
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
 fn has_own(value: &Value, k: &str) -> Result<bool> {
     match value {
         Value::Object(o) => Ok(o
@@ -1753,12 +2047,14 @@ fn has_own(value: &Value, k: &str) -> Result<bool> {
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) => Ok(frozen.has(k)),
         Value::String(s) => {
-            Ok(k == "length" || array_index(k).is_some_and(|i| i < s.encode_utf16().count()))
+            Ok(k == "length" || array_index(k).is_some_and(|i| i < s.utf16_len()))
         }
         Value::Null | Value::Undefined => Err("Object.hasOwn requires a non-null value".into()),
         _ => Ok(false),
     }
 }
+// Stringification still enumerates keys without an explicit Object.keys call.
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-property-reflection"), feature = "json-stringify"))]
 fn keys(value: &Value) -> Result<Vec<String>> {
     let mut keys: Vec<String> = match value {
         Value::Object(o) => o
@@ -1776,7 +2072,7 @@ fn keys(value: &Value) -> Result<Vec<String>> {
             .filter(|(_, v)| v.is_some())
             .map(|(i, _)| i.to_string())
             .collect(),
-        Value::String(s) => (0..s.encode_utf16().count())
+        Value::String(s) => (0..s.utf16_len())
             .map(|i| i.to_string())
             .collect(),
         // Stored in Object.keys order already.
@@ -1815,8 +2111,10 @@ fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
             text.push_str(sep);
         }
         if let Some(v) = v {
-            if !matches!(v, Value::Null | Value::Undefined) {
-                text.push_str(&to_string(v, depth + 1)?);
+            match v {
+                Value::Null | Value::Undefined => {}
+                Value::String(s) => text.push_str(s),
+                _ => text.push_str(&to_string(v, depth + 1)?),
             }
         }
         if text.len() > MAX_STRING_BYTES {
@@ -1838,6 +2136,49 @@ fn to_string(value: &Value, depth: usize) -> Result<String> {
 }
 
 const UNPAIRED_SURROGATE: &str = "operation produces an unpaired UTF-16 surrogate (unsupported)";
+// UTF-8 byte length and UTF-16 unit count agree exactly for ASCII.
+fn unit_at(text: &crate::Str, index: usize) -> Option<u16> {
+    let units = text.utf16_len();
+    if index >= units {
+        None
+    } else if units == text.len() {
+        Some(u16::from(text.as_bytes()[index]))
+    } else {
+        text.encode_utf16().nth(index)
+    }
+}
+
+fn unit_value(unit: u16) -> Result<Value> {
+    let ch = char::from_u32(u32::from(unit)).ok_or(UNPAIRED_SURROGATE)?;
+    let mut utf8 = [0; 4];
+    let encoded: &str = ch.encode_utf8(&mut utf8);
+    Ok(Value::String(encoded.into()))
+}
+
+// Find the first scalar boundary at or after the target UTF-16 offset.
+// A returned unit count greater than the target means it split a surrogate.
+fn unicode_offset(input: &str, target: usize) -> (usize, usize) {
+    let (mut bytes, mut units) = (0, 0);
+    for ch in input.chars() {
+        if units >= target {
+            break;
+        }
+        bytes += ch.len_utf8();
+        units += ch.len_utf16();
+    }
+    (bytes, units)
+}
+
+fn unicode_range(input: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let (first, offset) = unicode_offset(input, start);
+    if offset != start {
+        return None;
+    }
+    let width = end.checked_sub(start)?;
+    let (bytes, units) = unicode_offset(&input[first..], width);
+    (units == width).then_some((first, first + bytes))
+}
+
 fn utf16(units: &[u16]) -> Result<String> {
     String::from_utf16(units).map_err(|_| UNPAIRED_SURROGATE.into())
 }
@@ -1856,110 +2197,106 @@ impl Registry {
                     .iter()
                     .map(|v| uint32(v).map(|v| v as u16))
                     .collect::<Result<Vec<_>>>()?,
-            )?));
+            )?.into()));
         }
-        let s = string(args[0])?;
+        let Value::String(s) = args[0] else {
+            return Err("expected a string".into());
+        };
         // Length and indexed reads do not need an allocated UTF-16 copy of the
         // whole string. Keep code-unit indexing (including surrogate values for
         // charCodeAt) and the existing lone-surrogate restriction for charAt.
         if op == 64 {
-            return Ok(Value::Number(s.encode_utf16().count() as f64));
+            return Ok(Value::Number(s.utf16_len() as f64));
         }
         if op == 65 || op == 66 {
             let index = integer(args[1])?;
             let unit = if index < 0.0 || index >= s.len() as f64 {
                 None
             } else {
-                s.encode_utf16().nth(index as usize)
+                unit_at(s, index as usize)
             };
             return if op == 66 {
                 Ok(Value::Number(unit.map_or(f64::NAN, f64::from)))
             } else {
-                Ok(Value::String(match unit {
-                    Some(unit) => utf16(&[unit])?,
-                    None => String::new(),
-                }))
+                match unit {
+                    Some(unit) => unit_value(unit),
+                    None => Ok(Value::String("".into())),
+                }
             };
         }
-        // HTTP names, paths and markup are usually ASCII. In that case byte
-        // offsets are exactly UTF-16 offsets, avoiding temporary vectors while
-        // preserving the Unicode path below for all other input.
-        if (67..=72).contains(&op) && s.is_ascii() {
-            let len = s.len();
-            if op == 67 || op == 68 {
-                let (mut start, mut end) = if op == 67 {
-                    (relative(args[1], len, 0)?, relative(args[2], len, len)?)
-                } else {
-                    (position(args[1], len, 0)?, position(args[2], len, len)?)
-                };
-                if op == 68 && start > end {
-                    std::mem::swap(&mut start, &mut end);
-                }
-                return Ok(Value::String(s[start..end.max(start)].into()));
+        let len = s.utf16_len();
+        if op == 67 || op == 68 {
+            let (mut start, mut end) = if op == 67 {
+                (relative(args[1], len, 0)?, relative(args[2], len, len)?)
+            } else {
+                (position(args[1], len, 0)?, position(args[2], len, len)?)
+            };
+            if op == 68 && start > end {
+                std::mem::swap(&mut start, &mut end);
             }
-            let needle = string(args[1])?;
-            if needle.is_ascii() {
-                let start = position(args[2], len, if op == 72 { len } else { 0 })?;
-                return Ok(if op == 72 {
-                    Value::Bool(s[..start].ends_with(needle))
-                } else {
-                    let found = s[start..].find(needle).map(|index| index + start);
-                    if op == 69 {
-                        Value::Number(found.map_or(-1.0, |index| index as f64))
-                    } else if op == 70 {
-                        Value::Bool(found.is_some())
-                    } else {
-                        Value::Bool(found == Some(start))
-                    }
-                });
+            if start == 0 && end == len {
+                return Ok(args[0].clone());
             }
+            // An empty slice never splits a surrogate, even between its halves.
+            if start >= end {
+                return Ok(Value::String("".into()));
+            }
+            if len != s.len() {
+                (start, end) = unicode_range(s, start, end).ok_or(UNPAIRED_SURROGATE)?;
+            }
+            return Ok(Value::String(s[start..end].into()));
         }
-        let units: Vec<u16> = if matches!(op, 67..=72 | 76) {
-            s.encode_utf16().collect()
-        } else {
-            Vec::new()
-        };
-        let len = units.len();
         Ok(match op {
-            67 | 68 => {
-                let (mut a, mut b) = if op == 67 {
-                    (relative(args[1], len, 0)?, relative(args[2], len, len)?)
-                } else {
-                    (position(args[1], len, 0)?, position(args[2], len, len)?)
-                };
-                if op == 68 && a > b {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                Value::String(utf16(&units[a..b.max(a)])?)
-            }
             69..=72 => {
-                let needle: Vec<u16> = string(args[1])?.encode_utf16().collect();
+                let needle = string(args[1])?;
                 let start = position(args[2], len, if op == 72 { len } else { 0 })?;
-                if op == 72 {
-                    Value::Bool(
-                        needle.len() <= start && units[start - needle.len()..start] == needle,
-                    )
+                // Valid UTF-8 needles cannot match half of a surrogate pair.
+                // A search can advance past it, an anchored match cannot, and
+                // an empty needle matches even at a split offset.
+                if needle.is_empty() {
+                    return Ok(if op == 69 {
+                        Value::Number(start as f64)
+                    } else {
+                        Value::Bool(true)
+                    });
+                }
+                let ascii = len == s.len();
+                let (byte, units) = if ascii || start == 0 {
+                    (start, start)
+                } else if start == len {
+                    (s.len(), len)
                 } else {
-                    let found = if needle.is_empty() {
-                        Some(start)
-                    } else {
-                        units[start..]
-                            .windows(needle.len())
-                            .position(|v| v == needle)
-                            .map(|i| i + start)
-                    };
-                    if op == 69 {
-                        Value::Number(found.map_or(-1.0, |i| i as f64))
-                    } else if op == 70 {
-                        Value::Bool(found.is_some())
-                    } else {
-                        Value::Bool(found == Some(start))
-                    }
+                    unicode_offset(s, start)
+                };
+                match op {
+                    69 => Value::Number(s[byte..].find(needle).map_or(-1.0, |i| {
+                        let offset = if ascii {
+                            i
+                        } else {
+                            s[byte..byte + i].encode_utf16().count()
+                        };
+                        (units + offset) as f64
+                    })),
+                    70 => Value::Bool(s[byte..].contains(needle)),
+                    71 => Value::Bool(units == start && s[byte..].starts_with(needle)),
+                    _ => Value::Bool(units == start && s[..byte].ends_with(needle)),
                 }
             }
-            73 => Value::String(s.trim().trim_matches('\u{feff}').to_string()),
-            74 => Value::String(s.to_lowercase()),
-            75 => Value::String(s.to_uppercase()),
+            73 => {
+                let trimmed = s.trim().trim_matches('\u{feff}');
+                if trimmed.len() == s.len() {
+                    args[0].clone()
+                } else {
+                    Value::String(trimmed.into())
+                }
+            }
+            74 | 75 => {
+                let changed = if op == 74 { s.to_lowercase() } else { s.to_uppercase() };
+                if changed.len() > MAX_STRING_BYTES {
+                    return Err("produced string exceeds 65536 bytes".into());
+                }
+                if changed == s.as_str() { args[0].clone() } else { Value::String(changed.into()) }
+            }
             76 => {
                 let limit = if matches!(args[2], Value::Undefined) {
                     u32::MAX
@@ -1969,16 +2306,20 @@ impl Registry {
                 let mut output = Vec::new();
                 if limit > 0 {
                     if matches!(args[1], Value::Undefined) {
-                        output.push(Some(Value::String(s.into())));
+                        output.push(Some(args[0].clone()));
                     } else {
                         let sep = string(args[1])?;
                         if sep.is_empty() {
-                            for unit in units.iter().take(limit) {
-                                output.push(Some(Value::String(utf16(&[*unit])?)));
+                            for unit in s.encode_utf16().take(limit) {
+                                output.push(Some(unit_value(unit)?));
                             }
                         } else {
                             for part in s.split(sep).take(limit) {
-                                output.push(Some(Value::String(part.into())));
+                                output.push(Some(if part.len() == s.len() {
+                                    args[0].clone()
+                                } else {
+                                    Value::String(part.into())
+                                }));
                                 if output.len() > MAX_ITEMS {
                                     return Err("split result exceeds 65536 elements".into());
                                 }
@@ -2024,10 +2365,13 @@ impl Registry {
                             return Err("produced string exceeds 65536 bytes".into());
                         }
                     }
+                    if text.len() + after.len() > MAX_STRING_BYTES {
+                        return Err("produced string exceeds 65536 bytes".into());
+                    }
                     text.push_str(after);
-                    Value::String(text)
+                    Value::String(text.into())
                 } else {
-                    Value::String(s.into())
+                    args[0].clone()
                 }
             }
             78 => {
@@ -2039,7 +2383,11 @@ impl Registry {
                 {
                     return Err("invalid or oversized string repeat".into());
                 }
-                Value::String(s.repeat(n as usize))
+                if n == 1.0 {
+                    args[0].clone()
+                } else {
+                    Value::String(s.repeat(n as usize).into())
+                }
             }
             _ => return Err("unknown string operation".into()),
         })
@@ -2065,8 +2413,8 @@ fn math(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 115 {
         return Ok(Value::Number(parse_float(string(args[0])?)));
     }
-    let values = args.iter().map(|v| number(v)).collect::<Result<Vec<_>>>()?;
-    let a = values.first().copied().unwrap_or(f64::NAN);
+    // Unary operations and min/max need no heap-allocated argument copy.
+    let a = if matches!(op, 101 | 102 | 110 | 111) { 0.0 } else { number(args[0])? };
     Ok(Value::Number(match op {
         96 => a.abs(),
         97 => a.floor(),
@@ -2092,10 +2440,12 @@ fn math(op: usize, args: &[&Value]) -> Result<Value> {
             } else {
                 f64::NEG_INFINITY
             };
-            for value in values {
+            for item in args {
+                // Validate later operands even after NaN, as eager conversion did.
+                let value = number(item)?;
                 if value.is_nan() {
                     result = f64::NAN;
-                    break;
+                    continue;
                 }
                 if op == 101 {
                     if value < result || (value == 0.0 && result == 0.0 && value.is_sign_negative())
@@ -2206,6 +2556,7 @@ fn parse_float(input: &str) -> f64 {
     text[..end].parse().unwrap_or(f64::NAN)
 }
 
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 fn json_value(
     value: &Value,
     out: &mut String,
@@ -2298,11 +2649,13 @@ fn json_value(
     }
     Ok(true)
 }
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
 struct JsonParser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
 impl<'a> JsonParser<'a> {
     fn new(text: &'a str) -> Self {
         Self {
@@ -2439,7 +2792,7 @@ impl<'a> JsonParser<'a> {
         self.space();
         let byte = *self.bytes.get(self.pos).ok_or("unexpected JSON end")?;
         match byte {
-            b'"' => Ok(Value::String(self.text()?.into_owned())),
+            b'"' => Ok(Value::String(self.text()?.as_ref().into())),
             b'{' => {
                 self.pos += 1;
                 let value = registry.new_object(None, other)?;
@@ -2700,6 +3053,102 @@ mod tests {
         run(&mut r, 2, &[a.clone(), s("length"), n(1.0)]);
         assert_eq!(run(&mut r, 14, &[a, s(",")]), s("8"));
     }
+    #[test]
+    fn shared_text_counter_format_matches_display() {
+        for number in [0., -0., -12., i32::MIN as f64, i32::MAX as f64, 3.25, 1e20, f64::NAN, f64::INFINITY] {
+            let original = Value::Number(number);
+            let Value::String(text) = display_text(&original) else { panic!() };
+            assert_eq!(text, original.display());
+        }
+    }
+
+    #[test]
+    fn shared_text_builtin_labels_are_static_and_compare_by_content() {
+        let mut r = Registry::default();
+        for (op, arg, label) in [
+            (34, n(2.0), "number"),
+            (34, Value::Bool(false), "boolean"),
+            (36, Value::Bool(true), "true"),
+            (36, Value::Undefined, "undefined"),
+            (36, Value::Null, "null"),
+        ] {
+            let first = run(&mut r, op, std::slice::from_ref(&arg));
+            let second = run(&mut r, op, &[arg]);
+            assert_eq!(first, s(label));
+            assert_eq!(
+                string(&first).unwrap().as_ptr(),
+                string(&second).unwrap().as_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_text_unchanged_operations_keep_the_same_storage() {
+        let mut r = Registry::default();
+        for input in ["plain", "a\u{1f600}\u{e9}"] {
+            let value = s(input);
+            for (op, args) in [
+                (36, vec![value.clone()]),
+                (67, vec![value.clone(), n(0.0), Value::Undefined]),
+                (68, vec![value.clone(), n(999.0), n(0.0)]),
+                (73, vec![value.clone()]),
+                (77, vec![value.clone(), s("absent"), s("replacement")]),
+                (78, vec![value.clone(), n(1.0)]),
+            ] {
+                let result = run(&mut r, op, &args);
+                assert_eq!(result, value);
+                assert_eq!(
+                    string(&result).unwrap().as_ptr(),
+                    string(&value).unwrap().as_ptr(),
+                    "operation {op}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_text_slices_match_utf16_at_every_boundary() {
+        let mut r = Registry::default();
+        let input = "a\u{1f600}\u{e9}";
+        let value = s(input);
+        let units: Vec<_> = input.encode_utf16().collect();
+        for i in 0..=units.len() {
+            for j in 0..=units.len() {
+                for op in [67, 68] {
+                    let start = if op == 67 { i } else { i.min(j) };
+                    let expected = utf16(&units[start..i.max(j)]).map(|text| s(&text));
+                    let result = r.operation(op, &[&value, &n(i as f64), &n(j as f64)], 0);
+                    assert_eq!(result, expected, "operation {op}, offsets {i}..{j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_text_searches_match_utf16_at_every_boundary() {
+        let mut r = Registry::default();
+        for input in ["abc", "a\u{1f600}\u{e9}a\u{1f600}b"] {
+            let text = s(input);
+            let units: Vec<_> = input.encode_utf16().collect();
+            for needle in ["", "a", "ab", "\u{1f600}", "\u{e9}a", "\u{1f600}b", "zz"] {
+                let pattern = s(needle);
+                let search: Vec<_> = needle.encode_utf16().collect();
+                for start in 0..=units.len() {
+                    let found = (start..=units.len()).find(|&i| units[i..].starts_with(&search));
+                    for (op, expected) in [
+                        (69, n(found.map_or(-1.0, |i| i as f64))),
+                        (70, Value::Bool(found.is_some())),
+                        (71, Value::Bool(units[start..].starts_with(&search))),
+                        (72, Value::Bool(units[..start].ends_with(&search))),
+                    ] {
+                        let result = r.operation(op, &[&text, &pattern, &n(start as f64)], 0);
+                        assert_eq!(result, Ok(expected), "op {op} at {start} for {needle:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn string_reads_preserve_ascii_boundaries_and_utf16_indices() {
         let mut r = Registry::default();

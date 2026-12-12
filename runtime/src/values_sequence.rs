@@ -1,6 +1,6 @@
 // SilicTS UVM38 dense sequence operations. Project license not selected.
 use super::{
-    array, array_index, number, utf16, Array, RefCell, Registry, Result, Value, MAX_ITEMS,
+    array, array_index, number, unit_at, unit_value, Array, RefCell, Registry, Result, Value, MAX_ITEMS,
     VALUE_BYTES,
 };
 use crate::typed::panic;
@@ -8,7 +8,9 @@ use crate::typed::panic;
 fn len(target: &Value) -> Result<usize> {
     match target {
         Value::Array(array) => Ok(array.borrow().items.len()),
-        Value::String(text) => Ok(text.encode_utf16().count()),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        Value::List(list) => Ok(list.len()),
+        Value::String(text) => Ok(text.utf16_len()),
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) => frozen
             .len()
@@ -80,6 +82,8 @@ fn position(target: &Value, index: &Value, optional: bool) -> Result<Option<usiz
 pub(crate) fn read(target: &Value, index: &Value, optional: bool) -> Result<Value> {
     let position = position(target, index, optional)?;
     let item = match target {
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        Value::List(list) => position.and_then(|i| list.get(i)),
         Value::Array(array) => position.and_then(|i| {
             array
                 .borrow()
@@ -89,9 +93,8 @@ pub(crate) fn read(target: &Value, index: &Value, optional: bool) -> Result<Valu
                 .cloned()
         }),
         Value::String(text) => position
-            .filter(|&i| i < text.len())
-            .and_then(|i| text.encode_utf16().nth(i))
-            .map(|v| utf16(&[v]).map(Value::String))
+            .and_then(|i| unit_at(text, i))
+            .map(unit_value)
             .transpose()?,
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) if frozen.is_array() => position.and_then(|i| frozen.present_item(i)),
@@ -111,6 +114,16 @@ pub(crate) fn truncate(target: &Value, requested: &Value) -> Result<Value> {
     #[cfg(feature = "threading")]
     if matches!(target, Value::Frozen(_)) {
         return Err(crate::frozen::READ_ONLY.into());
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    if let Value::List(list) = target {
+        let n = requested.number()?;
+        let size = n as usize;
+        if size as f64 != n || size > list.len() {
+            return Err(panic::length(n, list.len()));
+        }
+        list.truncate(size);
+        return Ok(Value::Number(size as f64));
     }
     let array = array(target)?;
     let n = requested.number()?;
@@ -135,6 +148,13 @@ impl Registry {
         #[cfg(feature = "threading")]
         if matches!(target, Value::Frozen(_)) {
             return Err(crate::frozen::READ_ONLY.into());
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        if let Value::List(list) = target {
+            let i = position(target, index, false)?
+                .filter(|&i| i <= list.len())
+                .ok_or_else(|| bounds_error(index, list.len()))?;
+            return list.store(i, value, self, other);
         }
         let array = array(target)?;
         let current = array.borrow().items.len();
@@ -187,7 +207,7 @@ mod tests {
     use Value::{Number as N, Undefined};
 
     fn text(s: &str) -> Value {
-        Value::String(s.to_owned())
+        Value::String(s.into())
     }
 
     #[test]

@@ -202,7 +202,8 @@ fn descriptor(bytes: &[u8]) -> Result<&'static aot::FixedExecution> {
     let functions: Vec<aot::FixedFunction> = ir
         .functions
         .iter()
-        .map(|function| {
+        .enumerate()
+        .map(|(id, function)| {
             let mut catches: Vec<aot::FixedCatch> = Vec::new();
             for (pc, handler) in function.handler_at.iter().enumerate() {
                 let Some(handler) = *handler else { continue };
@@ -222,12 +223,15 @@ fn descriptor(bytes: &[u8]) -> Result<&'static aot::FixedExecution> {
             aot::FixedFunction {
                 instructions: function.code.len() as u32,
                 handlers: Box::leak(function.handlers.clone().into_boxed_slice()),
+                suspensions: Box::leak(checked.aot_suspensions(id).into()),
                 catches: Box::leak(catches.into_boxed_slice()),
             }
         })
         .collect();
     Ok(Box::leak(Box::new(aot::FixedExecution {
         fingerprint: ir.fingerprint,
+        strings: aot::FixedString::leak_for_probe(image(bytes))?,
+        layouts: aot::FixedLayout::leak_for_probe(&ir.constants)?,
         functions: Box::leak(functions.into_boxed_slice()),
     })))
 }
@@ -394,13 +398,19 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     };
     registration(legacy).validate(&checked).unwrap();
     assert!(registration(typed).validate(&checked).is_err());
-    for features in [0, 2, aot::FEATURE_TYPED | 2] {
+    for features in [0, 2, aot::FEATURE_TYPED | 4] {
         assert!(registration(typed).with_typed_features(features).is_err());
     }
+    // The package has no typed heap instructions, so changing only the
+    // registration mask must fail even with the original typed identity.
+    assert!(registration(typed).with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_HEAP)
+        .unwrap().validate(&checked).is_err());
     let tagged = registration(typed).with_typed_features(aot::FEATURE_TYPED).unwrap();
     tagged.validate(&checked).unwrap();
     let metadata = Box::leak(Box::new(aot::FixedExecution {
         fingerprint: typed,
+        layouts: &[],
+        strings: descriptor(&bytes).unwrap().strings,
         functions: descriptor(&bytes).unwrap().functions,
     }));
     let stripped = load_image(image(&bytes), metadata).unwrap();
@@ -487,7 +497,9 @@ fn typed_checked_interpreter_detects_post_verification_corruption() {
         "{error:?}"
     );
     let mut profiling = Package::from_bytes(&bytes).unwrap();
+    assert!(profiling.aot_typed_fingerprint().is_some());
     profiling.disable_register_checks_for_profiling();
+    assert!(profiling.aot_typed_fingerprint().is_none());
     assert!(profiling.functions[0].register_reps.is_none());
     assert!(Runtime::new(profiling, 100).unwrap().failure.is_none());
 }
@@ -567,6 +579,8 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
     let mut checked = Package::from_bytes(&bytes).unwrap().aot_ir();
     checked.functions.push(checked.functions[0].clone());
     let extra = Box::leak(Box::new(aot::FixedExecution {
+        strings: metadata.strings,
+        layouts: metadata.layouts,
         fingerprint: metadata.fingerprint,
         functions: Box::leak(
             checked
@@ -575,6 +589,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
                 .map(|function| aot::FixedFunction {
                     instructions: function.code.len() as u32,
                     handlers: &[],
+                    suspensions: &[],
                     catches: &[],
                 })
                 .collect::<Vec<_>>()
@@ -585,6 +600,8 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
         .unwrap_err()
         .contains("count mismatch"));
     let wrong_count = Box::leak(Box::new(aot::FixedExecution {
+        strings: metadata.strings,
+        layouts: metadata.layouts,
         fingerprint: metadata.fingerprint,
         functions: Box::leak(
             metadata
@@ -593,6 +610,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
                 .map(|function| aot::FixedFunction {
                     instructions: function.instructions + 1,
                     handlers: function.handlers,
+                    suspensions: function.suspensions,
                     catches: function.catches,
                 })
                 .collect::<Vec<_>>()
@@ -780,6 +798,7 @@ fn fixed_exception_segments_preserve_nested_boundaries_and_unprotected_gaps() {
     let fixed = aot::FixedFunction {
         instructions: 20,
         handlers: &HANDLERS,
+        suspensions: &[],
         catches: &CATCHES,
     };
     fixed.validate(20, 3).unwrap();
@@ -1029,6 +1048,7 @@ fn fixed_exception_metadata_rejects_overlaps_bad_indices_and_bounds() {
         let metadata = aot::FixedFunction {
             instructions: 10,
             handlers: &HANDLERS,
+            suspensions: &[],
             catches: Box::leak(catches.into_boxed_slice()),
         };
         assert!(metadata.validate(10, 1).is_err());
@@ -1137,4 +1157,134 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
     let native = Runtime::new_aot(package, 100, compiled).unwrap();
     let interpreted = Runtime::new(Package::from_bytes(&bytes).unwrap(), 100).unwrap();
     assert_eq!(native.snapshot_json(), interpreted.snapshot_json());
+}
+
+#[test]
+fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
+    use aot::{FixedExecution, FixedField, FixedLayout};
+    static FIRST: &[FixedField] = &[
+        FixedField::new("a", 1, 0),
+        FixedField::new("b", 11, 8),
+        FixedField::new("c", 12, 16),
+    ];
+    static SECOND: &[FixedField] = &[FixedField::new("d", 3, 0)];
+    static LAYOUTS: &[FixedLayout] = &[FixedLayout::new(FIRST), FixedLayout::new(SECOND)];
+    let mut bytes = typed_package();
+    let ir = Package::from_bytes(&bytes).unwrap().aot_ir();
+    let mut end = 18;
+    for constant in &ir.constants {
+        end += match constant {
+            aot::Constant::Null | aot::Constant::Undefined => 1,
+            aot::Constant::Number(_) => 9,
+            aot::Constant::Bool(_) => 2,
+            aot::Constant::String(s) => 5 + s.len(),
+            _ => panic!("unexpected fixture constant"),
+        };
+    }
+    let layouts = [
+        8, 3, 1, 1, 0, b'a', 11, 1, 0, b'b', 12, 1, 0, b'c',
+        8, 1, 3, 1, 0, b'd',
+    ];
+    let old_len = image(&bytes).len();
+    bytes.splice(end..end, layouts);
+    bytes[16..18].copy_from_slice(&((ir.constants.len() + 2) as u16).to_le_bytes());
+    repair(&mut bytes);
+    let checked = Package::from_bytes(&bytes).unwrap();
+    let stripped = image(&bytes);
+    assert_eq!(stripped.len(), old_len + 2); // Only the tags remain.
+    let probe = descriptor(&bytes).unwrap();
+    let registration = |layouts| Box::leak(Box::new(FixedExecution {
+        fingerprint: probe.fingerprint,
+        functions: probe.functions,
+        strings: probe.strings,
+        layouts,
+    }));
+    let fixed = load_image(stripped, registration(LAYOUTS)).unwrap();
+    assert_eq!(fixed.aot_ir().constants, checked.aot_ir().constants);
+    for (index, linked) in LAYOUTS.iter().enumerate() {
+        let Value::RecordLayout(layout) = &fixed.constants[ir.constants.len() + index] else {
+            panic!("missing layout");
+        };
+        assert!(std::ptr::eq(layout.fields(), linked.fields));
+        assert_eq!(layout.byte_len(), [24, 8][index]);
+    }
+    assert!(load_image(stripped, registration(&LAYOUTS[..1])).unwrap_err()
+        .contains("layout count mismatch"));
+    assert!(load_image(image(&typed_package()), registration(LAYOUTS)).unwrap_err()
+        .contains("layout count mismatch"));
+    // A malformed key in the package must still fail on the host.
+    bytes[end + 9] = b'a';
+    repair(&mut bytes);
+    assert!(Package::from_bytes_with_fixed_image(bytes, &[], &[]).unwrap_err()
+        .contains("duplicate packed record field"));
+}
+
+#[test]
+fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
+    let mut bytes = typed_package();
+    let constants = Package::from_bytes(&bytes).unwrap().aot_ir().constants;
+    let mut end = 18;
+    for constant in &constants {
+        end += match constant {
+            aot::Constant::Null | aot::Constant::Undefined => 1,
+            aot::Constant::Number(_) => 9,
+            aot::Constant::Bool(_) => 2,
+            aot::Constant::String(s) => 5 + s.len(),
+            _ => panic!("unexpected fixture constant"),
+        };
+    }
+    let wire = [1, 0, 2, 0, 8, 2, 0, b'o', b'k', 6, 1, 0, 1, 0, b'x', 0, 0, 0];
+    let mut constant = vec![10];
+    constant.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+    constant.extend_from_slice(&wire);
+    bytes.splice(end..end, constant);
+    bytes[16..18].copy_from_slice(&((constants.len() + 1) as u16).to_le_bytes());
+    repair(&mut bytes);
+    let checked = Package::from_bytes(&bytes).unwrap();
+    let linked = image(&bytes);
+    let fixed = load_image(linked, descriptor(&bytes).unwrap()).unwrap();
+    let Some(Value::JsonSchema(borrowed)) = fixed.constants.last() else { panic!() };
+    let Some(Value::JsonSchema(owned)) = checked.constants.last() else { panic!() };
+    assert!(linked.as_ptr_range().contains(&borrowed.bytes().as_ptr()));
+    assert_eq!(borrowed.bytes(), wire);
+    assert_eq!(borrowed.storage_bytes(), owned.storage_bytes());
+    assert_eq!(fixed.aot_ir().constants, checked.aot_ir().constants);
+    let mut truncated = linked.to_vec();
+    truncated[end + 1..end + 5].copy_from_slice(&65536u32.to_le_bytes());
+    assert!(load_image(freeze(truncated), descriptor(&bytes).unwrap()).is_err());
+}
+
+#[test]
+fn linked_text_points_into_the_image_and_rejects_inconsistent_tables() {
+    let bytes = typed_package();
+    let linked = image(&bytes);
+    let probe = descriptor(&bytes).unwrap();
+    let strings = aot::FixedString::leak_for_probe(linked).unwrap();
+    let registration = |strings| Box::leak(Box::new(aot::FixedExecution {
+        fingerprint: probe.fingerprint,
+        functions: probe.functions,
+        layouts: probe.layouts,
+        strings,
+    }));
+    let fixed = load_image(linked, registration(strings)).unwrap();
+    let range = linked.as_ptr_range();
+    let text = fixed.constants.iter().find_map(|value| match value {
+        Value::String(text) if !text.is_empty() => Some(text), _ => None,
+    }).unwrap();
+    assert!(range.contains(&text.as_ptr()));
+    assert!(range.contains(&fixed.functions[0].name.as_ptr()));
+    assert!(load_image(linked, registration(&[])).unwrap_err().contains("string count mismatch"));
+
+    // Tag 8 has no payload in the linked image. BigInt, RegExp and schemas
+    // use distinct lengths and an astral character requires two UTF-16 units.
+    let mut prefix = vec![0; 16];
+    prefix.extend_from_slice(&[5, 0, 8, 6, 0, 1, 0, 9, 7, 1, 0, 0, 0, 0, 10, 5, 0, 0, 0, 1, 0, 1, 0, 0, 3, 4, 0, 0, 0]);
+    prefix.extend_from_slice("\u{1f680}".as_bytes());
+    let linked = freeze(prefix);
+    let strings = aot::FixedString::leak_for_probe(linked).unwrap();
+    assert_eq!(strings.len(), 1);
+    assert_eq!(Str::fixed(&strings[0]).utf16_len(), 2);
+    for end in 0..linked.len() {
+        assert!(aot::FixedString::spans(&linked[..end]).is_err());
+    }
 }

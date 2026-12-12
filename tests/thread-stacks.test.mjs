@@ -194,3 +194,29 @@ test('stack graph accepts reordered definitions but rejects gaps, duplicate and 
 	assert.throws(() => plan(frames, zero + zero), /Duplicate generated application function/);
 	assert.throws(() => plan(frames, zero.replace('define i32', 'define i64')), /Unsupported generated application definition/);
 });
+
+test('private scalar DAG uses actual outlined frames once including inlined intermediates', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ ret i32 0
+}
+define i32 @uvm_aot_scalar_adapter_1(ptr %a, ptr %b) strictfp {
+ %value = call fastcc double @uvm_aot_scalar_kernel_1()
+ ret i32 0
+}
+define internal fastcc double @uvm_aot_scalar_kernel_1() strictfp {
+ %mid = call double @uvm_aot_scalar_kernel_2()
+ ret double %mid
+}
+define internal double @uvm_aot_scalar_kernel_2() alwaysinline strictfp {
+ %leaf = call fastcc double @uvm_aot_scalar_kernel_3()
+ ret double %leaf
+}
+define internal fastcc double @uvm_aot_scalar_kernel_3() strictfp {
+ ret double 0.0
+}
+`;
+	const frames = [['uvm_aot_fn_0', 32], ['uvm_aot_scalar_adapter_1', 48], ['uvm_aot_scalar_kernel_1', 64], ['uvm_aot_scalar_kernel_3', 96]];
+	assert.equal(plan(frames, llvm).maximumPathBytes, 32 + 48 + 64 + 96);
+	assert.equal(plan(frames.slice(0, 2), llvm).maximumPathBytes, 32 + 48);
+	assert.throws(() => plan(frames, llvm.replace('%leaf = call fastcc double @uvm_aot_scalar_kernel_3', '%leaf = call fastcc double @uvm_aot_scalar_kernel_1')), /Invalid generated scalar stack path/);
+});

@@ -88,8 +88,13 @@ test('received thread data is deeply read-only at compile time and can be sent a
 		const list=new Shared<Track[]>([]);const latest=new Signal<Track>();const queue=SignalQueue.create<Track[]>({capacity:1});`;
 	assert.doesNotThrow(() => compile(`${header}
 		queue.push(list.value);latest.signal(list.value[0]);list.update(tracks=>[...tracks,{title:'x',tags:[]}]);
-		const copy=[...list.read()];copy.push({...latest.wait(),tags:['y']});list.value=copy;
-		const local=list.value.map(track=>({...track,title:track.title+'!'}));local[0].title='z';
+		function copyTrack(title:string,tags:string[],added:Date|undefined):Track{
+			return added===undefined?{title,tags}:{title,tags,added};
+		}
+		const copy=[...list.read()],received=latest.wait();
+		copy.push(copyTrack(received.title,['y'],received.added));list.value=copy;
+		const local=list.value.map(track=>copyTrack(track.title+'!',[...track.tags],track.added));
+		local[0].title='z';local[0].tags.push('x');list.write(local);
 		const result=await Thread.spawn(()=>({count:1,names:['a']})).join();console.log(result.names.length,result.count);`));
 	for (const body of [
 		`list.value[0].title='x';`,

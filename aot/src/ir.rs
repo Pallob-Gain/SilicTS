@@ -98,6 +98,8 @@ pub struct Function {
     /// Exact UVM38 register facts from the immutable host verifier only.
     /// Empty for raw inspection IR. Never emitted into the firmware image.
     pub(crate) verified_tags: Vec<Option<u8>>,
+    pub(crate) suspensions: Vec<aot::SuspendMask>,
+    pub(crate) clock_import: Option<usize>,
     pub captures: usize,
     pub is_async: bool,
     pub is_generator: bool,
@@ -108,6 +110,22 @@ pub struct Function {
     /// Original verified handlers; fixed firmware emits these as shared flash
     /// metadata, with a sparse map derived from each block's proven catch edge.
     pub handlers: Vec<aot::Handler>,
+}
+
+impl Function {
+    /// Raw IR has neither verified tags nor the loader-resolved SDK import.
+    /// Never classify an external registry entry by its name or return type.
+    pub(crate) fn clock_binding(&self, op: Operation) -> Option<&'static str> {
+        if self.verified_tags.is_empty() {
+            return None;
+        }
+        match op {
+            Operation::Value { opcode: 35, b, c: 0, .. } if self.clock_import == Some(b) => Some("clock_us"),
+            Operation::Value { opcode: 49, b: 0, c: 0, .. } => Some("clock_us"),
+            Operation::Value { opcode: 48, b: 0, c: 0, .. } => Some("wall_time_ms"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +185,24 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
     }
 }
 
+// A field name with one position across all packed layouts needs no
+// linear walk. Conflicting positions retain ordinary lookup. The high
+// byte is private to typed AOT and carries no source-package authority.
+fn field_positions(constants: &[aot::Constant]) -> std::collections::HashMap<(&str, u8), usize> {
+    let mut positions = std::collections::HashMap::new();
+    for constant in constants {
+        let aot::Constant::RecordLayout(fields) = constant else { continue };
+        for (index, (key, kind)) in fields.iter().enumerate() {
+            let position = index + 1;
+            let seen = positions.entry((key.as_str(), *kind)).or_insert(position);
+            if *seen != position {
+                *seen = 0;
+            }
+        }
+    }
+    positions
+}
+
 impl Program {
     pub fn from_package(package: &Package) -> Result<Self, String> {
         let mut program = Self::lower(package.aot_ir())?;
@@ -175,6 +211,8 @@ impl Program {
         };
         program.abi_version = aot::TYPED_ABI_VERSION;
         program.fingerprint = fingerprint;
+        let clock_import = package.aot_clock_import();
+        let positions = field_positions(&program.constants);
         // Only an immutable, fully verified package can supply presence facts.
         // Never trust source assertions, speculative scalar kinds or edited IR.
         for (id, function) in program.functions.iter_mut().enumerate() {
@@ -184,8 +222,20 @@ impl Program {
             function.verified_tags = (0..function.registers)
                 .map(|reg| package.aot_register_tag(id, reg))
                 .collect();
+            function.clock_import = clock_import;
+            function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
             for block in &mut function.blocks {
+                if let Operation::Value { opcode: 3, c, .. } = &mut block.operation {
+                    *c = package.aot_move_operand(id, block.pc);
+                }
+                if let Operation::Value { opcode: 73 | 74, c, .. } = &mut block.operation {
+                    if let aot::Constant::String(key) = &program.constants[*c & 0xffff] {
+                        if let Some(position) = positions.get(&(key.as_str(), (*c >> 16) as u8)) {
+                            *c |= position << 24;
+                        }
+                    }
+                }
                 if let Operation::Value { opcode: 67, a, .. } = block.operation {
                     block.operation = match package.aot_register_presence(id, a) {
                         Some(true) => Operation::ProvenUnwrap,
@@ -201,7 +251,11 @@ impl Program {
     /// Rollback for a fully verified package. Keep the raw ABI v8 operations
     /// and identity without deriving optimizations from its type section.
     pub fn from_legacy_package(package: &Package) -> Result<Self, String> {
-        Self::lower(package.aot_ir())
+        let mut program = Self::lower(package.aot_ir())?;
+        for (id, function) in program.functions.iter_mut().enumerate() {
+            function.suspensions = package.aot_suspensions(id).to_vec();
+        }
+        Ok(program)
     }
 
     /// Construct target-independent control flow from an owned inspection view.
@@ -247,6 +301,7 @@ impl Program {
                     return Err("invalid AOT instruction operand".into());
                 }
                 let operation = match opcode {
+                    3 if c != 0 => return Err("invalid raw AOT MOVE operand".into()),
                     14 | 15 if c >= function.code.len() => {
                         return Err("invalid AOT branch target".into());
                     }
@@ -277,7 +332,7 @@ impl Program {
                     // already in the same representation as a managed MOVE.
                     69 if c == 0 => Operation::Value { opcode: 3, a, b, c },
                     69 => return Err("invalid AOT box operand".into()),
-                    0..=64 | 67 | 68 | 70 | 81..=84 => Operation::Value { opcode, a, b, c },
+                    0..=64 | 67 | 68 | 70 | 72..=74 | 81..=84 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -309,6 +364,8 @@ impl Program {
                 registers: function.registers,
                 arity: function.arity,
                 verified_tags: Vec::new(),
+                suspensions: Vec::new(),
+                clock_import: None,
                 captures: function.captures,
                 is_async: function.is_async,
                     is_generator: function.is_generator,
@@ -341,6 +398,22 @@ impl Program {
             return Err("AOT program exceeds 4096 functions".into());
         }
         for constant in &self.constants {
+            // Raw inspection IR need not have passed the package loader.
+            // Check each layout once, even when several constructors share it.
+            if let aot::Constant::RecordLayout(fields) = constant {
+                if !(1..=64).contains(&fields.len()) {
+                    return Err("invalid AOT packed record field count".into());
+                }
+                let mut key_bytes = 0usize;
+                for (index, (key, kind)) in fields.iter().enumerate() {
+                    key_bytes = key_bytes.saturating_add(key.len());
+                    if key.is_empty() || key_bytes > 4096 || !(1..=12).contains(kind)
+                        || fields[..index].iter().any(|(previous, _)| previous == key)
+                    {
+                        return Err("invalid AOT packed record field".into());
+                    }
+                }
+            }
             if let aot::Constant::Primitive { kind, bits } = constant {
                 if !crate::primitive::valid_constant(*kind, *bits) {
                     return Err("invalid AOT primitive constant".into());
@@ -403,20 +476,34 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64 | 67 | 68 | 70 | 81..=84) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64 | 67 | 68 | 70 | 72..=74 | 81..=84) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
                         if b > u16::MAX as usize || c > u32::MAX as usize {
                             return Err("invalid AOT instruction operand".into());
                         }
-                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52 | 68 | 70 | 81..=84)
+                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52 | 68 | 70 | 73 | 74 | 81..=84)
                             && !(opcode == 37 && b == u16::MAX as usize)
                         {
                             register(b)?;
                         }
                         if matches!(opcode, 4..=11 | 31 | 81..=83) {
                             register(c)?;
+                        }
+                        // Only the verified package can set this operand. Its
+                        // source proof excludes any further use or suspension.
+                        // BOX also lowers to MOVE, with an opaque destination.
+                        if opcode == 3 && c != 0 {
+                            let valid = self.abi_version == aot::TYPED_ABI_VERSION && a != b
+                                && matches!(
+                                    (c, function.verified_tags[a], function.verified_tags[b]),
+                                    (aot::MOVE_LAST_STRING, None | Some(3), Some(3))
+                                    | (aot::MOVE_LAST_LEAF, None, None)
+                                );
+                            if !valid {
+                                return Err("invalid verified AOT MOVE operand".into());
+                            }
                         }
                         if opcode == 32 && c > 1 {
                             return Err("invalid AOT buffer text encoding".into());
@@ -453,8 +540,32 @@ impl Program {
                         if opcode == 70 && !(1..=15).contains(&c) {
                             return Err("invalid AOT unbox tag".into());
                         }
+                        if opcode == 72 {
+                            let Some(aot::Constant::RecordLayout(fields)) = self.constants.get(b) else {
+                                return Err("invalid AOT STRUCT_NEW layout constant".into());
+                            };
+                            // The first argument is the prototype. The remaining
+                            // registers supply exactly one value per layout key.
+                            let count = argument_window(c, function.registers)?;
+                            if fields.is_empty() || count != fields.len() + 1 {
+                                return Err("invalid AOT STRUCT_NEW argument count".into());
+                            }
+                        }
+                        if matches!(opcode, 73 | 74) {
+                            if !(1..=12).contains(&((c >> 16) & 255)) || c >> 24 > 64
+                                || (c >> 24 != 0 && self.abi_version != aot::TYPED_ABI_VERSION) {
+                                return Err("invalid AOT field kind".into());
+                            }
+                            if !matches!(self.constants.get(c & 0xffff), Some(aot::Constant::String(key))
+                                if (1..=4096).contains(&key.len())) {
+                                return Err("invalid AOT field key".into());
+                            }
+                        }
                         if opcode == 84 && c != 0 {
-                            register(c - 1)?;
+                            if c >> 16 > 1 || c & 0xffff == 0 {
+                                return Err("invalid AOT sequence operation".into());
+                            }
+                            register((c & 0xffff) - 1)?;
                         }
                         if matches!(opcode, 47..=49 | 67) && (b != 0 || c != 0) {
                             return Err("invalid AOT reserved operand".into());
@@ -520,7 +631,12 @@ impl Program {
                         }
                         if opcode == 62 && (!function.is_generator || a != 0 || b != 0 || c != 0) { return Err("invalid generator start".into()); }
                         if opcode == 63 { register(b)?; register(c & 65535)?; if !function.is_generator || c >> 16 > 1 || a == (c & 65535) { return Err("invalid generator yield".into()); } }
-                        if opcode == 64 && (b > 2 || argument_window(c, function.registers)? != 2) { return Err("invalid generator resume".into()); }
+                        if opcode == 64 {
+                            let count = argument_window(c, function.registers)?;
+                            if !matches!((b, count), (0..=2, 2) | (3 | 4, 1)) {
+                                return Err("invalid generator resume".into());
+                            }
+                        }
                         if opcode == 60 {
                             register(b)?;
                             let (kind, operation, right) = crate::primitive::decode(c);
@@ -595,6 +711,7 @@ impl Program {
                         } else if matches!(
                             operation,
                             Operation::Call { .. }
+                                | Operation::Value { opcode: 55, b: 209, .. }
                                 | Operation::Value {
                                     opcode: 40..=43 | 56..=58 | 61 | 64,
                                     ..
@@ -619,6 +736,83 @@ impl Program {
 #[cfg(test)]
 mod tag_tests {
     use super::*;
+
+    #[test]
+    fn field_positions_only_specialize_one_ordinal_per_name_and_kind() {
+        let layouts = [
+            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)]),
+            aot::Constant::RecordLayout(vec![("p".into(), 1), ("y".into(), 11), ("x".into(), 11)]),
+            aot::Constant::RecordLayout(vec![("x".into(), 1)]),
+        ];
+        let positions = super::field_positions(&layouts);
+        assert_eq!(positions[&("x", 11)], 0);
+        assert_eq!(positions[&("x", 1)], 1);
+        assert_eq!(positions[&("y", 11)], 2);
+    }
+
+    #[test]
+    fn raw_struct_and_field_operands_require_matching_layout_and_key_constants() {
+        use aot::{Constant, Instruction};
+        let raw = aot::Program {
+            abi_version: aot::ABI_VERSION,
+            fingerprint: 0,
+            constants: vec![
+                Constant::RecordLayout(vec![("x".into(), 11)]),
+                Constant::String("x".into()),
+            ],
+            functions: vec![aot::Function {
+                name: "record".into(),
+                registers: 4,
+                arity: 2,
+                captures: 0,
+                is_async: false,
+                is_generator: false,
+                receives_this: false,
+                rest_index: None,
+                modern_values: true,
+                code: vec![
+                    Instruction { opcode: 72, a: 2, b: 0, c: 2 << 16 },
+                    Instruction { opcode: 73, a: 3, b: 2, c: 11 << 16 | 1 },
+                    Instruction { opcode: 74, a: 3, b: 2, c: 11 << 16 | 1 },
+                    Instruction { opcode: 16, a: 3, b: 0, c: 0 },
+                ],
+                handlers: Vec::new(),
+                handler_at: vec![None; 4],
+            }],
+        };
+        Program::lower(raw.clone()).unwrap();
+        for c in [aot::MOVE_LAST_STRING, aot::MOVE_LAST_LEAF] {
+            let mut forged = raw.clone();
+            forged.functions[0].code[0] = Instruction { opcode: 3, a: 2, b: 0, c };
+            assert!(Program::lower(forged).unwrap_err().contains("raw AOT MOVE"));
+        }
+        for (pc, a, b, c) in [
+            (0, 2, 1, 2 << 16), // string in place of layout
+            (0, 2, 0, 1 << 16), // missing initializer
+            (0, 2, 0, 2 << 16 | 3), // window past end
+            (1, 3, 4, 11 << 16 | 1), // missing receiver
+            (1, 3, 2, 11 << 16), // layout in place of key
+            (1, 3, 2, 13 << 16 | 1), // unknown kind
+            (2, 4, 2, 11 << 16 | 1), // invalid value register
+            (2, 3, 2, 1), // absent kind
+            (2, 3, 2, 11 << 16 | 2), // absent key
+        ] {
+            let mut edited = raw.clone();
+            let op = &mut edited.functions[0].code[pc];
+            (op.a, op.b, op.c) = (a, b, c);
+            assert!(Program::lower(edited).is_err(), "accepted {pc}: {a} {b} {c}");
+        }
+        for (index, bad) in [
+            (0, Constant::RecordLayout(vec![("x".into(), 13)])),
+            (0, Constant::RecordLayout(vec![("".into(), 11)])),
+            (1, Constant::String(String::new())),
+            (1, Constant::String("x".repeat(4097))),
+        ] {
+            let mut edited = raw.clone();
+            edited.constants[index] = bad;
+            assert!(Program::lower(edited).is_err());
+        }
+    }
 
     fn guarded() -> Vec<Block> {
         [

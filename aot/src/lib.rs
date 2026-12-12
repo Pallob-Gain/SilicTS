@@ -2,6 +2,7 @@
 //! Compile verified uVM functions into LLVM functions and explicit control flow.
 //! Dynamic value operations use shared runtime services through the AOT ABI;
 //! generated code never fetches bytecode or enters an opcode dispatch loop.
+mod heap;
 mod integer;
 pub mod ir;
 mod primitive;
@@ -84,6 +85,9 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         67 => "unwrap",
         68 => "tag_test",
         70 => "unbox",
+        72 => "struct_new",
+        73 => "field_get",
+        74 => "field_set",
         81 => "seq_get",
         82 => "seq_set",
         83 => "seq_at",
@@ -108,9 +112,21 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
         .filter_map(operation_name)
 }
 
+fn typed_heap(program: &Program) -> bool {
+    program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION &&
+        program.functions.iter().flat_map(|function| &function.blocks).any(|block|
+            matches!(block.operation, Operation::Value { opcode: 72..=74, .. }))
+}
+
 fn typed_transfers(program: &Program, dispatch: Dispatch) -> bool {
     program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
         || (dispatch == Dispatch::FastOnly && program.functions.iter().any(|f| !f.verified_tags.is_empty()))
+}
+
+fn clock_bindings(program: &Program) -> std::collections::BTreeSet<&'static str> {
+    program.functions.iter().flat_map(|f|
+        f.blocks.iter().filter_map(|block| f.clock_binding(block.operation))
+    ).collect()
 }
 
 fn checked_triple(triple: &str) -> Result<(), String> {
@@ -233,6 +249,8 @@ mod size_tests {
                 registers: 1,
                 arity: 0,
                 verified_tags: Vec::new(),
+                suspensions: Vec::new(),
+                clock_import: None,
                 captures: 0,
                 is_async: false,
                 is_generator: false,
@@ -357,7 +375,20 @@ fn emit_llvm_inner(
         writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_try_property_scalar(ptr, i32, i32, i32, i32, ptr)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
     }
     if typed_transfers(program, dispatch) {
+        if typed {
+            for clock in clock_bindings(program) {
+                writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
+            }
+            out.push_str("declare ptr @uvm_aot_byte_window(ptr, i32, ptr)\ndeclare ptr @uvm_aot_byte_store_window(ptr, i32, ptr)\n");
+            out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\n");
+            out.push_str("declare ptr @uvm_aot_number_window(ptr, i32, ptr)\n");
+            out.push_str("declare i32 @uvm_aot_get_number(ptr, i32, ptr)\n");
+            out.push_str("declare i32 @uvm_aot_value_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        }
         out.push_str("declare ptr @uvm_aot_enter_slots(ptr, i32, ptr, i32, ptr, ptr)\ndeclare ptr @uvm_aot_enter_scalars(ptr, i32, i32, ptr, ptr)\ndeclare i32 @uvm_aot_finish_call_scalar(ptr, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_at_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_buffer_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_primitive_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+    }
+    if typed_heap(program) {
+        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     primitive::declarations(&mut out);
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
@@ -416,7 +447,7 @@ fn emit_llvm_inner(
                 };
                 if dual && !typed {
                     scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
-                        &property_kernels, false, &definition);
+                        &property_kernels, false, false, &definition);
                     if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
                     continue;
                 }
@@ -444,6 +475,7 @@ fn emit_llvm_inner(
                     &kernels,
                     &property_kernels,
                     !function.verified_tags.is_empty(),
+                    triple.starts_with("xtensa-"),
                     &definition,
                 );
                 if strict && typed {
@@ -461,7 +493,7 @@ fn emit_llvm_inner(
                     };
                     closed.keep_native_locals(body);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
-                        !function.verified_tags.is_empty(), &definition)
+                        !function.verified_tags.is_empty(), triple.starts_with("xtensa-"), &definition)
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }
@@ -535,7 +567,7 @@ fn emit_strict(
                     "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})"
                 )
                 .unwrap();
-                if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
+                if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
                     // Application throws use the same catch/finally edge as
                     // ordinary calls. Suspension status 3 returns intact to
                     // the scheduler and never enters an exception handler.
@@ -734,7 +766,7 @@ pub fn emit_fixed_registration_with_registries(
 /// synchronous throws branch directly to their compiled catch blocks; only an
 /// asynchronous rejection consults this sparse flash table. The stripped image
 /// omits the package's own exception records, so these are the only copy.
-fn emit_fixed_execution(out: &mut String, program: &Program) -> Result<(), String> {
+fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Result<(), String> {
     // Both sides are build-time constants: a mismatched runtime fails to compile.
     writeln!(
         out,
@@ -806,9 +838,37 @@ fn emit_fixed_execution(out: &mut String, program: &Program) -> Result<(), Strin
         for (start, end, handler) in segments {
             writeln!(out, "            uvm_runtime::aot::FixedCatch {{ start: {start}, end: {end}, handler: {handler} }},").unwrap();
         }
+        out.push_str("        ], suspensions: &[\n");
+        for row in &function.suspensions {
+            writeln!(out, "            uvm_runtime::aot::SuspendMask {{ pc: {}, first: {}, dead: {} }},",
+                row.pc, row.first, row.dead).unwrap();
+        }
         out.push_str("        ] },\n");
     }
+    out.push_str("    ],\n    strings: &[\n");
+    for (start, len) in uvm_runtime::aot::FixedString::spans(image)? {
+        writeln!(out, "        uvm_runtime::aot::FixedString::from_image(FIXED_IMAGE, {start}, {len}),").unwrap();
+    }
+    out.push_str("    ],\n    layouts: &[\n");
+    for constant in &program.constants {
+        if let uvm_runtime::aot::Constant::RecordLayout(fields) = constant {
+            let offsets = uvm_runtime::aot::FixedLayout::offsets(fields)?;
+            out.push_str("        { static FIELDS: &[uvm_runtime::aot::FixedField] = &[\n");
+            for ((name, kind), offset) in fields.iter().zip(offsets) {
+                writeln!(out, "            uvm_runtime::aot::FixedField::new({name:?}, {kind}, {offset}),").unwrap();
+            }
+            out.push_str("        ]; uvm_runtime::aot::FixedLayout::new(FIELDS) },\n");
+        }
+    }
     out.push_str("    ],\n};\n");
+    // Check the linked rows against this function's verified register count
+    // while compiling the firmware. No metadata scan on the MCU.
+    for (index, function) in program.functions.iter().enumerate() {
+        if !function.suspensions.is_empty() {
+            writeln!(out, "const _: () = assert!(FIXED_EXECUTION.functions[{index}].valid_suspensions({}), \"invalid fixed AOT suspension mask\");",
+                function.registers).unwrap();
+        }
+    }
     Ok(())
 }
 
@@ -880,10 +940,24 @@ fn emit_registration_impl(
     }
     out.push_str("}\n");
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
-        let features = uvm_runtime::aot::FEATURE_TYPED;
+        for clock in clock_bindings(program) {
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, *mut f64) -> i32 = uvm_runtime::aot::uvm_aot_{clock};").unwrap();
+        }
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_byte_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_packed_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_byte_store_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut f64 = uvm_runtime::aot::uvm_aot_number_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_value_scalar;\n");
+        let mut features = uvm_runtime::aot::FEATURE_TYPED;
+        if typed_heap(program) {
+            features |= uvm_runtime::aot::FEATURE_HEAP;
+            out.push_str("const _: () = assert!(uvm_runtime::aot::FEATURE_HEAP == 2);\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_scalar_field_slot;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_field_get_scalar;\n");
+        }
         writeln!(
             out,
-            "const _: () = assert!(uvm_runtime::aot::TYPED_ABI_VERSION == {} && uvm_runtime::aot::FEATURE_TYPED == {features}, \"typed AOT runtime ABI mismatch\");",
+            "const _: () = assert!(uvm_runtime::aot::TYPED_ABI_VERSION == {} && uvm_runtime::aot::FEATURE_TYPED == 1, \"typed AOT runtime ABI mismatch\");",
             program.abi_version
         )
         .unwrap();
@@ -909,7 +983,7 @@ fn emit_registration_impl(
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
     }
     if let Some(image) = fixed {
-        emit_fixed_execution(&mut out, program)?;
+        emit_fixed_execution(&mut out, program, image)?;
         emit_fixed_image(&mut out, package_path, image);
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");

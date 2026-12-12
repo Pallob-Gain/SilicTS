@@ -12,7 +12,7 @@ The 16-byte header uses magic `UVMc`, then two little-endian `u16` values of 38,
 
 | Field | Encoding | Constraint |
 | --- | --- | --- |
-| Features | `u32` | Exactly `0x101` (`TYPED` and `CONTRACTS`) |
+| Features | `u32` | `0x101` (`TYPED` and `CONTRACTS`) or `0x103` when the verifier finds at least one heap operation (72–74) |
 | Function count | `u16` | Matches the code section, 1–4,096 |
 | Register count per function | `u16` | Matches that function's physical register count, 1–256 |
 | Representations per function | `u16[register count]` | One ID per slot in ascending order |
@@ -48,12 +48,83 @@ Instructions retain the eight-byte layout `opcode: u8, a: u8, b: u16, c: u32` in
 | 68 | `TAG_TEST` | Write to `a` whether the actual tag of `b` belongs to the nonzero 16-bit mask in `c`. |
 | 69 | `BOX` | Copy `b` into tagged slot `a`, discarding the static fact. Literal `c = 0`. No heap allocation. |
 | 70 | `UNBOX` | Require the exact tag `c` (1–15) on `b`, then copy into `a`. A mismatch traps with `panic: typed violation`. No coercion. |
+| 72 | `STRUCT_NEW` | Write to `a` using tag-8 layout constant `b` and the argument window `c`. Entry zero selects the prototype. Entries 1–31 initialize the fields in declaration order. |
+| 73 | `FIELD_GET` | Read an own scalar on `b` into `a`. In `c`, bits 0–15 select a key string, bits 16–23 hold the exact scalar kind and bits 24–31 must be zero. |
+| 74 | `FIELD_SET` | Write `a` to an own scalar on `b` using the same field operand as 73. No destination register. |
 | 81 | `SEQ_GET` | Read sequence `b` at index `c` into `a`. Trap on an invalid or absent element. |
 | 82 | `SEQ_SET` | Store value `c` at index `b` of array `a`. Reads all three registers and writes no result register. |
 | 83 | `SEQ_AT` | Read sequence `b` at relative index `c` into `a`. Missing elements produce undefined. |
-| 84 | `SEQ_OP` | With literal `c = 0`, write the length of `b` into `a`. Otherwise the requested length is in register `c - 1`. Truncate array `b` and write the resulting length into `a`. |
+| 84 | `SEQ_OP` | With `c = 0`, read the length of `b`. Otherwise the low 16 bits of `c` encode a source register plus one. Mode `c >> 16` equal to 0 truncates to the requested length. Mode 1 appends one number to a proven dense list. Write the resulting length into `a`. |
 
 The verifier checks every register bound, including the third read of `SEQ_SET` and the optional length operand of `SEQ_OP`. Reachable reads must be definitely initialized. Binding functions cannot use `SEQ_SET`, the mutating form of `SEQ_OP` or `BUFFER_OP`. Bounds and presence checks depend on live values. An invalid operation is a fatal runtime trap and bypasses application `catch` and `finally`. The failure records the function and instruction PC for host source mapping. Disabling repeated register checks leaves these traps in place.
+
+### Construction and field operations
+
+The first argument of `STRUCT_NEW` is a class prototype, null for an ordinary literal or undefined for a sealed scalar record. Sealed allocations require the compiler to prove every field initializer and alias use. An ordinary layout hint allows the runtime to preserve a different incoming value by materializing normal properties. Sealed initialization rejects any incompatible value before publication.
+
+Both field operations use the layout kind numbering (primitive kinds 1–10, number 11, boolean 12). The package verifier rejects any nonzero high byte. Only [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops) may add a one-based field position to that byte after verification. Reads and writes require the receiver to have the requested own data property with the exact kind. Writes also require a writable slot. Invalid operations are terminal typed violations. A shape on a structural parameter alone gives no such proof. The [object layout guide](../object-layout-guide.md) covers storage, escape analysis and native loops.
+
+### Compiled JSON schemas
+
+Constant tag 10 contains a little-endian `u32` length followed by a validated schema of at most 65,536 bytes. Its header contains version 1 and flags as single bytes and a little-endian `u16` node count. Flag 1 rejects undeclared fields. Nodes refer only to earlier nodes and the last node is the root. See the [encoder](../../compiler/json-schema.mjs) and [loader](../../runtime/src/typed/decode.rs).
+
+`VALUE_OP` 209 and 210 take input and the schema constant in that order. Both accept text. Selector 210 also accepts raw UTF-8 bytes from a buffer or view. The decoder checks the byte limit before validating UTF-8. Selector 209 adds an exceptional edge to the innermost handler. A decode failure throws a SyntaxError before the destination is written. Selector 210 returns a discriminated result. Quota and execution failures remain fatal. The existing single-argument selector 129 retains its original untyped behavior.
+
+Every node starts with a `u8` tag. Multibyte operands use little-endian byte order. Each child ID is a zero-based `u16`. A string contains a `u16` UTF-8 byte length followed by that many bytes. A schema may contain 1–256 nodes and at most 32 nodes on any path.
+
+| Tag | Value | Payload after the tag |
+| --- | --- | --- |
+| 0–3 | Null, boolean, number, string | None |
+| 4 | Fixed-width number | `u8` primitive kind 1–10 |
+| 5 | Array | Element node ID |
+| 6 | Declared object | `u16` field count, then key string, child ID and `u8` optional flag (0 or 1) per field |
+| 7 | String-keyed record | Value node ID |
+| 8 | String literal | String |
+| 9 | Union | `u16` branch count followed by branch IDs |
+| 10 | SDK `JsonValue` | None |
+| 11 | Tuple | `u16` element count followed by element IDs |
+| 12 | Boolean literal | `u8` flag (0 or 1) |
+| 13 | Numeric literal | Finite IEEE 754 `f64` |
+| 14 | SDK `Base64` | None. The input is a JSON string and the output is a mutable Buffer. |
+
+Object, tuple and union counts cannot exceed 256. Declared keys must be unique and at most 4,096 UTF-8 bytes each. A union needs at least two branches. Each branch must be selectable by token kind, distinct literal value or a shared required literal discriminator on object variants. A Base64 branch and another string branch would be ambiguous. An undeclared member is syntax-checked and skipped unless flag 1 requests rejection. Repeated declared keys fail. Optional fields may be absent, while explicit null requires a nullable schema.
+
+Typed input is bounded to 65,536 UTF-8 bytes, 16 container levels, 256 decoded values including containers and 16,384 decoded bytes across strings, record keys and binary contents. A dynamic `JsonValue` root retains the SDK's `tryParse` limits of 16,384 input bytes, depth 8 and 256 values. It keeps the last duplicate key. Recoverable errors report a zero-based byte offset and a path capped at 128 UTF-8 bytes, with `...` marking truncation.
+
+The host reports `json-base64` only for verified schemas containing tag 14. The decoder accepts the standard Base64 alphabet with canonical padding and JSON escapes such as `\/`. Invalid Base64 is a `range` error. Invalid JSON escapes are `syntax` errors. The decoder transfers decoded storage to the Buffer registry and drops a partial result on failure.
+
+The wire encoding stays identical in [fixed images](aot-abi-v5.md#fixed-execution-descriptor-version-3). The fixed loader borrows the schema bytes, declared key text and string literals directly from the linked image. It still validates the nodes and builds an owner-local decoding table. Ordinary package readers own the wire bytes. Both paths charge the same logical storage and return independent decoded values.
+
+### Literal string switches
+
+`VALUE_OP` 211 takes a discriminant and a `u16` index into the constant pool. The index selects a string containing a lookup table. The result is the zero-based `u8` case ordinal or 255 for a miss, including a non-string input. A statically verified branch tree maps ordinals to clause bodies. The table never supplies a program counter.
+
+The first five bytes are version 1, slot count (4, 8, 16, 32 or 64), byte position, length multiplier and case count (4–32). Each slot holds four bytes for the one-based case ID, the low and high seven bits of its key offset, and the key length (0–127). An empty slot has four zero bytes. The concatenated UTF-8 keys follow the slots. Offsets start at the first key byte.
+
+The slot is `(byte + multiplier * byteLength) & (slotCount - 1)`, using zero for a byte position past the end of the input. The selector bounds-checks the metadata it reads and compares the entire key before accepting a hit. The compiler uses ordered comparisons when cases have side effects, duplicate keys, mixed types or no collision-free table. The firmware build selects `string-switch` only when selector 211 occurs.
+
+### Dense number lists
+
+`VALUE_OP` 212 creates an owner-local dense list of ordinary binary64 numbers. With zero arguments it allocates an empty list. With one argument it accepts only an integral Number length from 0 to 65,536 and initializes every element to zero. The owner reserves 28 bytes plus eight bytes per element against its logical quota. Other counts and invalid lengths fail. The builder selects `number-lists` from the emitted selectors.
+
+The compiler proves the element kind and allowed uses through every binding alias. Reads require a present index. Stores may replace an existing element or append at the current length. Truncation cannot introduce holes. The compiler keeps general storage if an alias escapes, a write is unproven, or a named property or reflective use can be observed.
+
+For a proven dense list and a single proven Number argument, `list.push(item)` emits `SEQ_OP a, b, 0x10000 | (source + 1)`. For example, register 255 encodes as `0x10100`. The operation reads the list in `b` and the Number in `source` directly, without building an argument window. A mismatched receiver or item traps. The operation checks the 65,536-element limit, verifies quota for eight more bytes and reserves capacity before mutating the list. Each successful append adds eight logical bytes. The result in `a` is a Number. Other push forms keep ordinary array dispatch.
+
+A literal numeric default on `list.pop() ?? defaultValue` can use `VALUE_OP` 213. Its two inputs are the list and the default. On an empty list it returns the default without mutation.
+
+Eligible `for...of` loops reread length so additions during iteration remain visible. A capture-free arithmetic `map` over a proven dense list snapshots length once and computes a separate result. The result has compact storage only when its own use proof succeeds. A capture-free arithmetic `reduce` over the same proven storage requires a numeric initial accumulator and preserves left-to-right order. Other callbacks keep the ordinary implementation.
+
+### Plain generator cursors
+
+The [compiler](../../compiler/control-flow.mjs) can avoid allocating an `IteratorResult` per iteration of a synchronous `for...of` when it traces the source to an eligible generator call with no `yield*`. Both UVM38 cursor modes of `GENERATOR_RESUME` (64) read one register using `c = (1 << 16) | source`. They operate on the same generator instance.
+
+| Mode in `b` | Result written to `a` |
+| --- | --- |
+| 3 | Advance once with `undefined`. Return the yielded value or `undefined` on completion. Discard the generator's final return value. |
+| 4 | Read the Boolean completed state without advancing. |
+
+The loop tests mode 4 before consuming the value, so `yield undefined` still runs the body. Abrupt loop exits retain iterator closing. Explicit `next`, `return` and `throw` keep their two-register windows and observable result objects. Delegation, custom protocols and `for await...of` keep their existing paths.
 
 ### Type tests and checkpoints
 
@@ -103,9 +174,12 @@ The [host verifier](../../runtime/src/typed/verify.rs) derives the same facts fr
 | `MOVE` | Source fact |
 | `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG` | `Number` for ordinary numeric inputs. Two strings with `ADD` give `String`. All other cases give `Dyn`. |
 | `PRIMITIVE` | `Bool` for comparison operations 12–14, otherwise the selected primitive |
+| `VALUE_OP` 211 (literal string switch) | `u8` (representation 6), including the miss ordinal 255 |
+| `VALUE_OP` 212 (dense number list) | `Dyn` reference to owner-local list storage |
+| `VALUE_OP` 213 (pop with literal numeric default) | `Number` |
 | `EQ`, `LT`, `LE`, `NOT`, `GPIO_READ`, `IS_ERROR` | `Bool` |
 | `TEXT`, `ERROR_NAME`, `ERROR_MESSAGE`, `BUFFER_TEXT` | `String` |
-| `BUFFER_GET`, `BUFFER_LENGTH`, `DATE_NOW`, `MONOTONIC_US`, `DATE_PARSE`, `DATE_UTC`, both forms of `SEQ_OP` | `Number` |
+| `BUFFER_GET`, `BUFFER_LENGTH`, `DATE_NOW`, `MONOTONIC_US`, `DATE_PARSE`, `DATE_UTC`, all forms of `SEQ_OP` | `Number` |
 | `SEQ_GET`, `SEQ_AT`, `BUFFER_OP` including selectors 36 and 37 | `Dyn` |
 | Remaining writers, including state and heap reads, indirect and native calls, and `AWAIT` | `Dyn` |
 
@@ -146,11 +220,46 @@ Mask 48 includes only null and undefined. Zero and false take the present arm. T
 
 Two compiler optimizations run before the final table is written. Straight-line scalar functions can drop redundant copies when each input or temporary is assigned exactly once. At a loop call site, a known synchronous function with a single numeric addition, subtraction or multiplication can be substituted directly, with at most two such sites per callee. Arguments are evaluated once in order. No rest arguments, default parameters, captured values, live receivers or fixed-width arithmetic qualify for this substitution. The interpreter and AOT see the same resulting instructions and budgets.
 
+## Reference lifetimes
+
+Inspect the proposed Rule L release table for a full, verified UVM38 package with the host AOT tool.
+
+```sh
+cargo run --quiet -p uvm-aot -- out/example.uvm --describe-lifetimes
+```
+
+The command writes JSON and does no code generation. `active: false` means the general Rule L release policy remains disabled. Only the diagnostic emits the full table. Two narrower policies run during execution, covering final-use moves and release at suspension.
+
+Each function’s `stringMoves` array lists a narrower optimization in use today. The [host verifier](../../runtime/src/typed/liveness.rs) proves that a `MOVE` or `BOX` transfers an exact string into a distinct string or dynamic slot. No reachable continuation may read or overwrite the source or suspend the frame. This includes exceptional paths. The desktop interpreter and ABI v9 transfer the allocation into the destination. Both charge the source bytes until frame exit, including during nested calls, preserving the old quota trap points. Async and generator tails can qualify only after their final reachable suspension. ABI v8 and the ESP-IDF interpreter keep the copy path.
+
+Each function’s `leafMoves` array lists eligible transfers between opaque slots. The same final-use proof applies. The destination must also have a single writer across all reachable edges, including catch and resume writes. This keeps the payload rooted until frame exit or return, even through a chain of transfers. The operation transfers only strings, immutable byte buffers, array buffers, byte views, dates, big integers, sealed scalar records and closed number lists. A view continues to own its backing. General objects, callbacks, promises, resource handles and other values keep normal copy semantics. Both slots retain their original values on an assignment failure.
+
+Each function lists sparse rows. `pc` is the source instruction index. `kill` lists zero-based registers that may own a reference (`Dyn` or `String`) and are dead at that point. Each row applies only on its named path. Empty rows are omitted.
+
+| Point | When a release would occur |
+| --- | --- |
+| `Entry` | Once on fresh entry, for unused parameters. A loop jumping to instruction zero skips this step. |
+| `Normal`, `Jump` | After ordinary completion or a taken jump, respectively. Call arguments remain live through the call. |
+| `Catch`, `Unwind` | On transfer to the innermost handler or propagation out of the frame. The success destination is unchanged on failure. |
+| `Suspend` | Once the await or yield operand is secured. The frame keeps values needed on either continuation. |
+| `Resume`, `Reject` | After writing resume destinations or the catch register for a rejected await. |
+| `Exit` | On frame exit after securing the return value or uncaught explicit throw. |
+
+Rows refer to the slots **after** the edge's writes. Assigning into a register already releases its previous value. An input that shares a live destination never causes the replacement to be released early.
+
+### Releases at suspension
+
+After verification, the [host analysis](../../runtime/src/typed/liveness.rs) computes one release mask per reachable `AWAIT` (42), `GENERATOR_START` (62) or `GENERATOR_YIELD` (63) that has dead reference-capable slots. It considers **all** `Dyn` and `String` slots, including stale values whose last use was earlier. The diagnostic `Suspend` rows above assume earlier releases and can therefore list fewer slots.
+
+The executor first secures the awaited promise or yielded value. It clears a slot only if every possible continuation either overwrites it before reading or never reads it. Fulfillment writes the await destination. Rejection writes only the innermost handler's catch register, so a catch or finally path can keep the old destination alive. Generator start preserves live inputs. Resuming a yield supplies both the incoming value and its resume kind before branching through the generator's cleanup code.
+
+The desktop interpreter and native executors use these masks with verified UVM38 input. The masks add no bytes to the package. A fixed registration supplies [static rows](aot-abi-v5.md#suspension-masks) for both ABI v9 and legacy lowering. ESP-IDF VM execution has no host proof and skips these releases. [Packing the remaining slots](aot-abi-v9.md#suspended-frame-storage) is a separate storage decision.
+
 ## Execution and scope
 
 - The desktop interpreter checks computed writes against their representation by default. A mismatch reports the function, program counter, slot, expected type and observed type. `run --unchecked-types` skips these repeat checks for profiling. Load-time verification still runs.
-- The host builder verifies the entire package before deriving an [SFXI fixed image](aot-abi-v5.md). It strips the complete suffix along with instructions and exception records. Firmware retains no table, per-register checks or proof engine. The [ABI v9 typed registration](aot-abi-v9.md) binds the verified representations to the executable fingerprint. The stripped image keeps fixed descriptor v2. `--legacy-lowering` selects ABI v8 from the same verified input.
+- The host builder verifies the entire package before deriving an [SFXI fixed image](aot-abi-v5.md). It strips the complete suffix along with instructions and exception records. Fixed firmware omits the register representation table, repeated representation checks and host proof engine. The [ABI v9 typed registration](aot-abi-v9.md) binds the verified representations to the executable fingerprint. The [v3 fixed descriptor](aot-abi-v5.md#fixed-execution-descriptor-version-3) supplies packed layouts and suspension masks. Each tag 8 in the image consumes a table in order. `--legacy-lowering` selects ABI v8 from the same verified input.
 - ESP-IDF VM builds consume the bounded suffix and validate its shape and IDs. They discard the claims and execute the checked operations directly. They do not link the host proof engine.
-- Opcodes 71–80 and 88, including `CAST_CLASS` (71) and its proof, remain reserved for S2a. The loader rejects these instructions. Broader branch-sensitive proofs, general typed heap access and removing remaining dynamic guards are later stages.
+- Opcodes 71, 75–80 and 88, including `CAST_CLASS` (71) and its proof, remain reserved for S2a. The loader rejects these instructions. Broader branch-sensitive proofs, general typed heap access and removing remaining dynamic guards are later stages.
 
 Targeted tests live in [typed-panic-aot.test.mjs](../../tests/typed-panic-aot.test.mjs), [unwrap-compiler.test.mjs](../../tests/unwrap-compiler.test.mjs), [typed-registers.test.mjs](../../tests/typed-registers.test.mjs), [verify_tests.rs](../../runtime/src/typed/verify_tests.rs) and [tests_fixed_aot.rs](../../runtime/src/tests_fixed_aot.rs).

@@ -19,19 +19,23 @@ export const collectionCases=[
 			let choice=1;switch(choice){case 1:{const local=4;console.log(local);break;}default:console.log('wrong');}`,
 	},
 	{
-		name:'for-of visits array mutations, sparse values, Unicode code points and typed bytes',version:14,
+		name:'for-of visits array mutations, undefined values, Unicode code points and typed bytes',version:14,
 		source:`const values=[1,2];for(const value of values){console.log('array',value);if(value===1)values.push(3);}
-			const sparse=[,4,,];for(const value of sparse)console.log('sparse',value);
+			const missing:(number|undefined)[]=[undefined,4,undefined];for(const value of missing)console.log('missing',value);
 			for(const letter of 'A😀B')console.log('codepoint',letter,letter.length);
 			let assigned=0;for(assigned of new Uint8Array([4,255,7]))console.log('byte',assigned);console.log('last',assigned);
 			for(const value of Buffer.from([8,9]))console.log('buffer',value);`,
 	},
 	{
 		name:'for-in preserves enumerable prototype order, deletion and nonenumerable shadowing',version:34,
-		source:`const base={inherited:1,shadow:2};const object=Object.assign(Object.create(base),{'2':'two','1':'one',shadow:3,a:4,b:5});
+		source:`class Base{declare inherited:number;declare shadow:number;}
+			Base.prototype.inherited=1;Base.prototype.shadow=2;
+			class Derived extends Base{'2'='two';'1'='one';override shadow=3;a=4;b?:number=5;}
+			const object=new Derived();
 			for(const key in object){console.log('key',key);if(key==='a')delete object.b;}
-			class Child{shadow(){return 1;}}Object.setPrototypeOf(Child.prototype,{shadow:7,visible:8});
-			for(const key in new Child())console.log('prototype',key);
+			class Parent{static shadow=()=>7;static visible=8;}
+			class Child extends Parent{static override shadow(){return 1;}}
+			for(const key in Child)console.log('prototype',key);
 			for(const key in {a:1,b:2}){console.log('loop',key);break;}`,
 	},
 	{
@@ -40,7 +44,7 @@ export const collectionCases=[
 			console.log(map.set(key,'object')===map,map.set(NaN,'nan')===map);map.set(-0,'zero');map.set('1','string');
 			console.log(map.size,map.get(key),map.get({id:1}),map.get(NaN),map.has(0),map.has(1));
 			console.log(map.delete('1'),map.delete('missing'));const copy=new Map(map);console.log(copy.size,copy.get(key));
-			console.log(map.clear()===undefined,map.size,map instanceof Map,map instanceof Set);}
+			map.clear();console.log(map.size===0,map.size,map instanceof Map,map instanceof Set);}
 			function sets(){const key={id:1};const set=new Set<object|number>([key,key,NaN,NaN,-0,0]);
 			console.log(set.size,set.add(4)===set,set.has(key),set.has({id:1}),set.has(NaN));
 			console.log(set.delete(4),set.delete(4));const copy=new Set(set);console.log(copy.size,copy instanceof Set);set.clear();console.log(set.size);}
@@ -77,16 +81,18 @@ export const collectionCases=[
 		source:`const values=[7,8];const iterator=values.values();console.log(iterator.next().value);values.push(9);
 			for(const value of iterator)console.log('value',value);console.log(iterator.next().done,iterator.next().value===undefined);
 			for(const key of values.keys())console.log('key',key);for(const [key,value] of new Uint16Array([258,3]).entries())console.log('typed',key,value);
-			const empty=new Map();console.log(empty.size,new Set(null).size);
+			const empty=new Map<string,number>();console.log(empty.size,new Set<number>(null).size);
 			function optional(value:Map<string,number>|undefined){return value?.get('key')??0;}console.log(optional(undefined),optional(new Map([['key',4]])));`,
 	},
 	{
-		name:'collection constructors preserve entry getter order and supported iterable values',version:14,
+		name:'collection constructors preserve entry getter order and supported iterable values',version:34,
 		source:`function entries(){const pair={get 0(){console.log('key getter');return 'key';},get 1(){console.log('value getter');return 12;}};
-			const map=new Map([pair] as unknown as [string,number][]);console.log(map.get('key'));
-			const failure={get 0(){throw new Error('entry failure');},get 1(){console.log('unexpected');return 1;}};
-			try{new Map([failure] as unknown as [string,number][]);}catch(error){if(error instanceof Error)console.log(error.message);}finally{console.log('entry cleanup');}}
-			function values(){console.log(new Map(undefined).size,new Set(undefined).size);for(const character of new Set('A😀A'))console.log('character',character);
+			function* pairs():Generator<[string,number]>{yield [pair[0],pair[1]];}
+			const map=new Map(pairs());console.log(map.get('key'));
+			const failure={get 0():string{throw new Error('entry failure');},get 1(){console.log('unexpected');return 1;}};
+			function* broken():Generator<[string,number]>{yield [failure[0],failure[1]];}
+			try{new Map(broken());}catch(error){if(error instanceof Error)console.log(error.message);}finally{console.log('entry cleanup');}}
+			function values(){console.log(new Map<string,number>(undefined).size,new Set<number>(undefined).size);for(const character of new Set('A😀A'))console.log('character',character);
 			for(const value of new Set(new Uint8Array([5,5,6])))console.log('typed set',value);}
 			entries();values();`,
 	},
@@ -126,13 +132,13 @@ export const collectionCases=[
 	},
 	{
 		// Array-typed sources take the indexed loop when they are arrays at run time.
-		name:'for-of over arrays re-reads length, sees mutation and holes and keeps iterator semantics for other values',version:34,
+		name:'for-of over arrays re-reads length, sees mutation and missing values and keeps iterator semantics for other values',version:34,
 		source:`function mutations(){const grow=[1,2,3],seen:number[]=[];for(const value of grow){seen.push(value);if(value<3)grow.push(value+10);}console.log('grow',seen.join(','),grow.length);
 				const shrink=[1,2,3,4,5],kept:number[]=[];for(const value of shrink){kept.push(value);shrink.pop();}console.log('shrink',kept.join(','),shrink.length);
-				const holes:(number|undefined)[]=[1,,3];holes.length=5;for(const value of holes)console.log('hole',value);
+				const missing:(number|undefined)[]=[1,undefined,3];missing.push(undefined,undefined);for(const value of missing)console.log('missing',value);
 				let list=[1,2,3];const read:number[]=[];for(const value of list){read.push(value);list=[9,9,9,9];}console.log('source',read.join(','),list.length);
 				const items=['a','b','c'];for(const item of items){if(item==='a')items.splice(0,1);console.log('splice',item);}}
-			function bindings(){for(const [name,count] of [['a',1],['b',2]] as [string,number][])console.log('pair',name,count);
+			function bindings(){const pairs:[string,number][]=[['a',1],['b',2]];for(const [name,count] of pairs)console.log('pair',name,count);
 				const target={value:0};for(target.value of [4,5])console.log('member',target.value);
 				let assigned=0;for(assigned of [6,7,8])if(assigned===7)break;console.log('assigned',assigned);
 				const callbacks:(()=>number)[]=[];for(let value of [1,2,3]){value*=10;callbacks.push(()=>value);}console.log('closures',callbacks.map(callback=>callback()).join(','));}
@@ -140,20 +146,18 @@ export const collectionCases=[
 				const first=(values:readonly number[],limit:number)=>{for(const value of values)if(value>limit)return value;return -1;};console.log('return',first([1,5,9],4),first([],4));
 				try{for(const value of [1,2,3]){try{if(value===2)throw new Error('stop '+value);}finally{console.log('finally',value);}}}catch(error){if(error instanceof Error)console.log(error.message);}
 				const tuple:[number,string]=[1,'two'];for(const value of tuple)console.log('tuple',value);}
-			function others(){const set=new Set([7,8]) as unknown as number[];for(const value of set)console.log('set as array',value);
-				const text='hé' as unknown as string[];for(const value of text)console.log('string as array',value);
+			function others(set:number[]|Set<number>,text:string[]|string){for(const value of set)console.log('number source',value);
+				for(const value of text)console.log('string source',value);
 				for(const [key,value] of new Map([['x',1]]))console.log('map',key,value);for(const value of 'ab')console.log('string',value);}
 			async function awaiting(values:number[]){let sum=0;for(const value of values){sum+=await Promise.resolve(value);if(sum>3)values.push(1);if(values.length>5)break;}return sum;}
-			mutations();bindings();control();others();
+			mutations();bindings();control();others(new Set([7,8]),'hé');others([7,8],['h','é']);
 			console.log('async',await awaiting([1,2,3]));`,
 	},
 	{
-		name:'for-of over arrays under custom iterator protocols honours an own Symbol.iterator and generator bodies',version:34,
-		source:`function* doubled(values:number[]){for(const value of values){const back:number=yield value*2;if(back)values.push(back);}}
+		name:'for-of over arrays and custom iterables honours an own Symbol.iterator and generator bodies',version:34,
+		source:`function* doubled(values:number[]):Generator<number,undefined,number|undefined>{for(const value of values){const back=yield value*2;if(back)values.push(back);}}
 			function generators(){const values=[1,2],steps=doubled(values);console.log('gen',steps.next().value,steps.next(5).value,steps.next().value,steps.next().done,values.length);}
-			function custom(){const values:number[]=[1,2];
-				function* replacement(){try{yield 9;yield 8;yield 7;}finally{console.log('closed');}}
-				values[Symbol.iterator]=replacement as unknown as ()=>ArrayIterator<number>;
+			function custom(){const values={*[Symbol.iterator]():Generator<number>{try{yield 9;yield 8;yield 7;}finally{console.log('closed');}}};
 				for(const value of values){console.log('own',value);if(value===8)break;}
 				const plain=[3,4];for(const value of plain)console.log('plain',value);}
 			function labelled(){const rows=[[1,2],[3]];outer:for(const row of rows){for(const cell of row){if(cell===2)continue outer;console.log('cell',cell);}}}

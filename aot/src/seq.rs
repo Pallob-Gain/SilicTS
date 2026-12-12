@@ -1,0 +1,1706 @@
+// SilicTS native checked sequence loops. Project license not yet selected.
+//! A successful checked read pins the view in its existing operand slot.
+//! Subsequent reads only need an unsigned bounds check and a native load.
+//! The first read and all out-of-range reads keep the original helper and PC.
+use super::{Analysis, Kind};
+use crate::ir::{Function, Operation, Program};
+use crate::values::{reads, writes};
+use std::fmt::Write;
+
+fn target(operation: Operation) -> Option<usize> {
+    match operation {
+        Operation::Jump { target }
+        | Operation::Branch {
+            when_false: target, ..
+        } => Some(target),
+        _ => None,
+    }
+}
+
+fn eligible(function: &Function) -> bool {
+    !function.is_async
+        && !function.is_generator
+        && function.handlers.is_empty()
+        && !function.verified_tags.is_empty()
+        && function.blocks.len() <= 4096
+        && function.blocks.iter().all(|b| {
+            b.catch.is_none()
+                && !matches!(
+                    b.operation,
+                    Operation::Value {
+                        opcode: 42 | 63,
+                        ..
+                    }
+                )
+        })
+}
+
+// The general unsigned proof intentionally ignores nested loops. A canonical
+// inner for-loop resets its private counter before every entry, so we can
+// prove that counter locally without knowing anything about the outer bound.
+// Only the loop counter, its copies and the checked bound narrow, never
+// the read or sum. Successful BUFFER_OP.length is at most the view quota.
+pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mut [Kind]) {
+    use Operation::Value as V;
+    if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
+        || !eligible(function)
+        || !function.blocks.iter().any(|b| {
+            matches!(
+                b.operation,
+                V {
+                    opcode: 54,
+                    b: 36,
+                    ..
+                } | V {
+                    opcode: 81 | 82,
+                    ..
+                }
+            )
+        })
+    {
+        return;
+    }
+    let op = |pc: usize| function.blocks[pc].operation;
+    let literal = |id| crate::integer::unsigned_literal(program, id);
+    let mut definitions = vec![0usize; function.registers];
+    for block in &function.blocks {
+        for reg in writes(block.operation).into_iter().flatten() {
+            definitions[reg] += 1;
+        }
+    }
+    for block in &function.blocks {
+        let Operation::Jump { target: head } = block.operation else {
+            continue;
+        };
+        let end = block.pc;
+        if head >= end {
+            continue;
+        }
+        // Dense loops seed a private counter with zero and advance once.
+        // Map and reduce snapshot the length and increment after the callback.
+        // Only the counter and bound narrow, never the accumulator.
+        let first = head + usize::from(matches!(op(head), Operation::Poll));
+        if head >= 2 && end >= first + 6 && end - head <= 96 {
+            let snapshot = match op(first) {
+                V { opcode: 10, c, .. } if matches!(op(end - 2), V { opcode: 82 | 3, .. }) => {
+                    (head.saturating_sub(12)..head - 2)
+                        .find(|&pc| matches!(op(pc), V { opcode: 84, a, c: 0, .. } if a == c))
+                }
+                _ => None,
+            };
+            let (length, test, increment) = match snapshot {
+                Some(pc) => (pc, first, end - 1),
+                None => (first, first + 1, first + 5),
+            };
+            if let (
+                V {
+                    opcode: 0,
+                    a: index,
+                    b: zero,
+                    ..
+                },
+                V {
+                    opcode: 0,
+                    a: one,
+                    b: step,
+                    ..
+                },
+                V {
+                    opcode: 84,
+                    a: bound,
+                    b: view,
+                    c: 0,
+                },
+                V {
+                    opcode: 10,
+                    a: more,
+                    b: lhs,
+                    c: rhs,
+                },
+                Operation::Branch {
+                    register,
+                    when_false,
+                },
+                V {
+                    opcode: 81,
+                    b: owner,
+                    c: pos,
+                    ..
+                },
+                V {
+                    opcode: 4,
+                    a: dest,
+                    b: prev,
+                    c: inc,
+                },
+            ) = (
+                op(head - 2),
+                op(head - 1),
+                op(length),
+                op(test),
+                op(test + 1),
+                op(test + 2),
+                op(increment),
+            ) {
+                if literal(zero) == Some(0)
+                    && literal(step) == Some(1)
+                    && more == register
+                    && index == lhs
+                    && bound == rhs
+                    && when_false == end + 1
+                    && owner == view
+                    && index == pos
+                    && index == dest
+                    && index == prev
+                    && one == inc
+                    && index >= function.arity
+                    && definitions[index] == 2
+                    && [one, bound, more]
+                        .iter()
+                        .all(|&r| r >= function.arity && definitions[r] == 1)
+                    && kinds[index].numeric()
+                    && kinds[one].numeric()
+                    && !function.blocks.iter().any(|b| {
+                        b.pc != end
+                            && target(b.operation).is_some_and(|t| {
+                                (snapshot.map_or(head - 1, |pc| pc + 1)..=end).contains(&t)
+                            })
+                    })
+                {
+                    kinds[index] = Kind::UInt32;
+                    kinds[one] = Kind::UInt32;
+                    kinds[bound] = Kind::UInt32;
+                    kinds[more] = Kind::Bool;
+                }
+                continue;
+            }
+        }
+        if head < 2 || end < head + 13 || end - head > 96 || !matches!(op(head), Operation::Poll) {
+            continue;
+        }
+        let V {
+            opcode: 0,
+            a: init,
+            b: init_id,
+            ..
+        } = op(head - 2)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 3,
+            a: counter,
+            b: source,
+            ..
+        } = op(head - 1)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 3,
+            a: lhs,
+            b: i,
+            ..
+        } = op(head + 1)
+        else {
+            continue;
+        };
+        let (rhs, comparison) = match op(head + 2) {
+            V {
+                opcode: 0, a, b, ..
+            } if literal(b).is_some() => (a, head + 3),
+            V {
+                opcode: 3, a: arg, ..
+            } => {
+                let a = match op(head + 3) {
+                    V {
+                        opcode: 54,
+                        a,
+                        b: 3,
+                        c,
+                    } if c == ((1 << 16) | arg) => a,
+                    V {
+                        opcode: 84,
+                        a,
+                        b,
+                        c: 0,
+                    } if b == arg => a,
+                    _ => continue,
+                };
+                (a, head + 4)
+            }
+            _ => continue,
+        };
+        let V {
+            opcode: 10,
+            a: test,
+            b: l,
+            c: r,
+        } = op(comparison)
+        else {
+            continue;
+        };
+        let Operation::Branch {
+            register,
+            when_false,
+        } = op(comparison + 1)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 3,
+            a: prev,
+            b: j,
+            ..
+        } = op(end - 4)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 0,
+            a: one,
+            b: step,
+            ..
+        } = op(end - 3)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 4,
+            a: next,
+            b: left,
+            c: right,
+        } = op(end - 2)
+        else {
+            continue;
+        };
+        let V {
+            opcode: 3,
+            a: assigned,
+            b: updated,
+            ..
+        } = op(end - 1)
+        else {
+            continue;
+        };
+        if init != source
+            || literal(init_id) != Some(0)
+            || i != counter
+            || j != counter
+            || assigned != counter
+            || next != updated
+            || l != lhs
+            || r != rhs
+            || register != test
+            || when_false != end + 1
+            || prev != left
+            || one != right
+            || literal(step) != Some(1)
+            || counter < function.arity
+            || definitions[counter] != 2
+            || rhs < function.arity
+            || definitions[rhs] != 1
+            || test < function.arity
+            || definitions[test] != 1
+        {
+            continue;
+        }
+        // No jumps into the loop or its initializer, no alternate back edges.
+        // The last increment is at most the u32 bound (strict <, step 1).
+        if function.blocks.iter().any(|b| {
+            b.pc != end && target(b.operation).is_some_and(|t| (head - 1..=end).contains(&t))
+        }) {
+            continue;
+        }
+        let Some(index) = (comparison + 3..end - 4).find_map(|pc| {
+            let (index, at) = match op(pc) {
+                V {
+                    opcode: 54,
+                    b: 36,
+                    c,
+                    ..
+                } => ((c & 0xffff) + 1, pc - 1),
+                V { opcode: 81, c, .. } => (c, pc - 1),
+                V { opcode: 82, b, .. } => (b, pc - 2),
+                _ => return None,
+            };
+            let V {
+                opcode: 3, a, b, ..
+            } = op(at)
+            else {
+                return None;
+            };
+            (a == index && b == counter).then_some(a)
+        }) else {
+            continue;
+        };
+        let copies = [init, lhs, prev, one, next, index];
+        if kinds[counter].numeric()
+            && copies
+                .iter()
+                .all(|&reg| reg >= function.arity && definitions[reg] == 1 && kinds[reg].numeric())
+        {
+            kinds[counter] = Kind::UInt32;
+            kinds[rhs] = Kind::UInt32;
+            kinds[test] = Kind::Bool;
+            for reg in copies {
+                kinds[reg] = Kind::UInt32;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Loops {
+    indexed: Vec<Read>,
+    fixed: Vec<Fixed>,
+}
+
+struct Fixed {
+    alias: usize,
+    pc: usize,
+    numeric: Option<Numeric>,
+}
+
+// After a successful Buffer/DataView read, the same receiver can serve a
+// changing byte offset. Stay byte-addressed: views may start at odd offsets
+// and the firmware's byte order need not match the requested order.
+struct Numeric {
+    base: usize,
+    dest: usize,
+    kind: u32,
+    little: bool,
+    integer: bool,
+    store: Option<Kind>,
+}
+
+impl Numeric {
+    fn width(&self) -> usize {
+        match self.kind {
+            0 | 1 => 1,
+            3 | 4 => 2,
+            5..=7 => 4,
+            8 => 8,
+            _ => unreachable!(),
+        }
+    }
+
+    fn entry(&self, out: &mut String, pc: usize) {
+        writeln!(out, "  %raw_base_{pc} = alloca ptr
+  %raw_length_{pc} = alloca i32
+  store i32 0, ptr %raw_length_{pc}").unwrap();
+    }
+
+    fn pin(&self, out: &mut String, pc: usize) {
+        // The caller has completed the exact checked operation. A declined
+        // window has zero length. Guard subtraction even in that case.
+        let window = if self.store.is_some() { "byte_store" } else { "byte" };
+        writeln!(out, "  %raw_bytes_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {}, ptr %raw_length_{pc})
+  store ptr %raw_bytes_{pc}, ptr %raw_base_{pc}
+  %raw_size_{pc} = load i32, ptr %raw_length_{pc}
+  %raw_fits_{pc} = icmp uge i32 %raw_size_{pc}, {}
+  %raw_end_{pc} = sub i32 %raw_size_{pc}, {}
+  %raw_bound_{pc} = select i1 %raw_fits_{pc}, i32 %raw_end_{pc}, i32 0
+  store i32 %raw_bound_{pc}, ptr %raw_length_{pc}", self.base, self.width(), self.width() - 1).unwrap();
+    }
+
+    fn emit_write(&self, out: &mut String, pc: usize, source: Kind) {
+        let bits = self.width() * 8;
+        let value = self.base + 3;
+        let unsigned = source == Kind::UInt32;
+        if unsigned {
+            writeln!(out, "  %raw_int_{pc} = load i32, ptr %r{value}").unwrap();
+        }
+        if self.kind >= 7 || !unsigned {
+            if unsigned {
+                writeln!(out, "  %raw_arg_{pc} = uitofp i32 %raw_int_{pc} to double").unwrap();
+            } else {
+                writeln!(out, "  %raw_arg_{pc} = load double, ptr %r{value}").unwrap();
+            }
+        }
+        if self.kind == 8 {
+            writeln!(out, "  %raw_data_{pc} = bitcast double %raw_arg_{pc} to i64").unwrap();
+        } else if self.kind == 7 {
+            // Let the checked implementation define NaN payload conversion.
+            writeln!(out, "  %raw_finite_{pc} = fcmp ord double %raw_arg_{pc}, %raw_arg_{pc}
+  br i1 %raw_finite_{pc}, label %raw_cast_{pc}, label %fixed_read_{pc}
+raw_cast_{pc}:
+  %raw_f32_{pc} = fptrunc double %raw_arg_{pc} to float
+  %raw_data_{pc} = bitcast float %raw_f32_{pc} to i32").unwrap();
+        } else {
+            // Buffer rejects out-of-range input and DataView wraps it.
+            // Only share the conversion on the common representable range.
+            let signed = matches!(self.kind, 0 | 3 | 5);
+            let min = if signed { -(1i64 << (bits - 1)) } else { 0 };
+            let max = (1i64 << (bits - usize::from(signed))) - 1;
+            if unsigned {
+                writeln!(out, "  %raw_range_{pc} = icmp ule i32 %raw_int_{pc}, {max}").unwrap();
+            } else {
+                writeln!(out, "  %raw_min_{pc} = fcmp oge double %raw_arg_{pc}, {min}.0
+  %raw_max_{pc} = fcmp ole double %raw_arg_{pc}, {max}.0
+  %raw_range_{pc} = and i1 %raw_min_{pc}, %raw_max_{pc}").unwrap();
+            }
+            writeln!(out, "  br i1 %raw_range_{pc}, label %raw_cast_{pc}, label %fixed_read_{pc}
+raw_cast_{pc}:").unwrap();
+            if unsigned && bits == 32 {
+                writeln!(out, "  %raw_data_{pc} = add i32 %raw_int_{pc}, 0").unwrap();
+            } else if unsigned {
+                writeln!(out, "  %raw_data_{pc} = trunc i32 %raw_int_{pc} to i{bits}").unwrap();
+            } else {
+                let cast = if signed { "fptosi" } else { "fptoui" };
+                writeln!(out, "  %raw_data_{pc} = {cast} double %raw_arg_{pc} to i{bits}").unwrap();
+            }
+        }
+        for i in 0..self.width() {
+            let byte = if self.little { i } else { self.width() - i - 1 };
+            let octet = if bits == 8 { format!("raw_data_{pc}") } else {
+                writeln!(out, "  %raw_shift_{pc}_{i} = lshr i{bits} %raw_data_{pc}, {}
+  %raw_byte_{pc}_{i} = trunc i{bits} %raw_shift_{pc}_{i} to i8", i * 8).unwrap();
+                format!("raw_byte_{pc}_{i}")
+            };
+            writeln!(out, "  %raw_out_{pc}_{i} = getelementptr i8, ptr %raw_addr_{pc}, i32 {byte}
+  store i8 %{octet}, ptr %raw_out_{pc}_{i}, align 1").unwrap();
+        }
+        writeln!(out, "  %fixed_pending_{pc} = load i32, ptr %pending
+  %fixed_count_{pc} = add i32 %fixed_pending_{pc}, 1
+  store i32 %fixed_count_{pc}, ptr %pending
+  br label %pc_{}
+fixed_read_{pc}:
+  store i1 true, ptr %fixed_seen_{pc}", pc + 1).unwrap();
+    }
+
+    fn emit(&self, out: &mut String, pc: usize) {
+        let index = self.base + 2;
+        let dest = self.dest;
+        writeln!(out, "  %raw_limit_{pc} = load i32, ptr %raw_length_{pc}").unwrap();
+        if self.integer {
+            writeln!(out, "  %raw_index_{pc} = load i32, ptr %r{index}
+  %raw_inside_{pc} = icmp ult i32 %raw_index_{pc}, %raw_limit_{pc}").unwrap();
+        } else {
+            // Never convert an out-of-range float to an LLVM integer. The
+            // slow path implements each API's distinct fractional semantics.
+            writeln!(out, "  %raw_offset_{pc} = load double, ptr %r{index}
+  %raw_capacity_{pc} = uitofp i32 %raw_limit_{pc} to double
+  %raw_low_{pc} = fcmp oge double %raw_offset_{pc}, 0.0
+  %raw_high_{pc} = fcmp olt double %raw_offset_{pc}, %raw_capacity_{pc}
+  %raw_valid_{pc} = and i1 %raw_low_{pc}, %raw_high_{pc}
+  br i1 %raw_valid_{pc}, label %raw_convert_{pc}, label %fixed_read_{pc}
+raw_convert_{pc}:
+  %raw_index_{pc} = fptoui double %raw_offset_{pc} to i32
+  %raw_exact_{pc} = uitofp i32 %raw_index_{pc} to double
+  %raw_inside_{pc} = fcmp oeq double %raw_exact_{pc}, %raw_offset_{pc}").unwrap();
+        }
+        writeln!(out, "  br i1 %raw_inside_{pc}, label %fixed_reuse_{pc}, label %fixed_read_{pc}
+fixed_reuse_{pc}:
+  %raw_ptr_{pc} = load ptr, ptr %raw_base_{pc}
+  %raw_addr_{pc} = getelementptr i8, ptr %raw_ptr_{pc}, i32 %raw_index_{pc}").unwrap();
+        if let Some(source) = self.store {
+            return self.emit_write(out, pc, source);
+        }
+        let width = self.width();
+        let bits = width * 8;
+        let mut combined = String::new();
+        for i in 0..width {
+            let byte = if self.little { i } else { width - i - 1 };
+            let part = format!("raw_{pc}_{i}");
+            writeln!(out, "  %{part}_at = getelementptr i8, ptr %raw_addr_{pc}, i32 {byte}
+  %{part} = load i8, ptr %{part}_at, align 1").unwrap();
+            if width == 1 {
+                combined = part;
+            } else {
+                writeln!(out, "  %{part}_wide = zext i8 %{part} to i{bits}").unwrap();
+                if i == 0 {
+                    combined = format!("{part}_wide");
+                } else {
+                    writeln!(out, "  %{part}_shift = shl i{bits} %{part}_wide, {}
+  %{part}_or = or i{bits} %{combined}, %{part}_shift", i * 8).unwrap();
+                    combined = format!("{part}_or");
+                }
+            }
+        }
+        match self.kind {
+            7 => writeln!(out, "  %raw_float_{pc} = bitcast i32 %{combined} to float
+  %raw_value_{pc} = fpext float %raw_float_{pc} to double"),
+            8 => writeln!(out, "  %raw_value_{pc} = bitcast i64 %{combined} to double"),
+            _ => {
+                let cast = if matches!(self.kind, 0 | 3 | 5) { "sitofp" } else { "uitofp" };
+                writeln!(out, "  %raw_value_{pc} = {cast} i{bits} %{combined} to double")
+            }
+        }.unwrap();
+        writeln!(out, "  store double %raw_value_{pc}, ptr %r{dest}
+  store i1 false, ptr %dirty_{dest}
+  %fixed_pending_{pc} = load i32, ptr %pending
+  %fixed_count_{pc} = add i32 %fixed_pending_{pc}, 1
+  store i32 %fixed_count_{pc}, ptr %pending
+  br label %pc_{}
+fixed_read_{pc}:
+  store i1 true, ptr %fixed_seen_{pc}", pc + 1).unwrap();
+    }
+}
+
+impl Fixed {
+    // One checked numeric writer is the only access to this backing in
+    // the loop. The receiver copy, four simple operands and five-argument
+    // window must be a single-entry straight line. Neither the return value
+    // (Buffer offset or DataView null) nor the operand window may escape.
+    fn writer(program: &Program, f: &Function, analysis: &Analysis, start: usize, end: usize, pc: usize) -> Option<Self> {
+        use Operation::Value as V;
+        let op = |index: usize| f.blocks[index].operation;
+        let V { opcode: 54, a: dest, b: 27, c } = op(pc) else { return None };
+        let alias = pc.checked_sub(10)?;
+        if alias < start || c >> 16 != 5 { return None; }
+        let base = c & 0xffff;
+        let V { opcode: 3, a: tmp, b: owner, c: 0 } = op(alias) else { return None };
+        if dest == owner || tmp == owner || (base..base + 5).contains(&owner)
+            || (base..base + 5).contains(&dest) || (base..base + 5).contains(&tmp)
+            || tmp < f.arity || dest < f.arity || base < f.arity
+            || !analysis.dirty_at[alias].is_empty() || !analysis.dirty_at[pc - 5].is_empty()
+            || analysis.dirty_at[pc].iter().any(|&r| !(base + 1..base + 5).contains(&r)) {
+            return None;
+        }
+        let operand = |at| match op(at) {
+            V { opcode: 0 | 3, a, .. } => Some(a),
+            _ => None,
+        };
+        let first = operand(alias + 1)?;
+        let second = operand(alias + 2)?;
+        let V { opcode: 0, a: order, b: order_id, .. } = op(alias + 3) else { return None };
+        let V { opcode: 0, a: tag, b: tag_id, .. } = op(alias + 4) else { return None };
+        let kind = crate::integer::unsigned_literal(program, tag_id)?;
+        if !matches!(kind, 0 | 1 | 3..=8) { return None; }
+        let uvm_runtime::aot::Constant::Bool(little) = program.constants.get(order_id)? else { return None };
+        let copy = |i: usize| match op(pc - 5 + i) {
+            V { opcode: 3, a, b, .. } if a == base + i => Some(b),
+            _ => None,
+        };
+        let mut inputs = [first, second, order, tag];
+        inputs.sort_unstable();
+        if inputs.windows(2).any(|w| w[0] == w[1]) || copy(0)? != tmp || copy(1)? != tag || copy(4)? != order ||
+            !matches!((copy(2)?, copy(3)?), (x, y) if (x == first && y == second) || (x == second && y == first)) {
+            return None;
+        }
+        for block in &f.blocks {
+            let at = block.pc;
+            if target(block.operation).is_some_and(|t| alias < t && t <= pc) { return None; }
+            // The old temporary is dead at this site (including loop exits).
+            // If a later, unrelated lifetime uses its register we decline too.
+            let mut stale = false;
+            reads(block.operation, |r| {
+                stale |= r == tmp && at != pc - 5 || (base..base + 5).contains(&r) && at != pc;
+            });
+            // With a separate result slot, it must start empty and have
+            // no other writer or consumer anywhere in this invocation.
+            if tmp != dest {
+                let mut used = false;
+                reads(block.operation, |r| used |= r == dest);
+                if used || at != pc && writes(block.operation).contains(&Some(dest)) {
+                    return None;
+                }
+            }
+            if at >= start && stale { return None; }
+            if !(start..=end).contains(&at) { continue; }
+            for r in writes(block.operation).into_iter().flatten() {
+                if r == owner || r == tmp && at != alias && at != pc ||
+                    (base..base + 5).contains(&r) && at != pc - 5 + (r - base) {
+                    return None;
+                }
+            }
+        }
+        let index = analysis.kinds[base + 2];
+        let source = analysis.kinds[base + 3];
+        if !matches!(index, Kind::UInt32 | Kind::Number) || !matches!(source, Kind::UInt32 | Kind::Number) {
+            return None;
+        }
+        Some(Self { alias, pc, numeric: Some(Numeric { base, dest, kind, little: *little,
+            integer: index == Kind::UInt32, store: Some(source) }) })
+    }
+
+    // Buffer.readInt16LE(4) and friends lower to a receiver copy, the
+    // offset, byte order and type literals, four operand moves and selector
+    // 26. The checked result is immutable over a read-only region. Its native
+    // and managed destinations survive together until the next iteration.
+    fn analyze(
+        program: &Program,
+        f: &Function,
+        analysis: &Analysis,
+        start: usize,
+        end: usize,
+        pc: usize,
+    ) -> Option<Self> {
+        use Operation::Value as V;
+        let op = |p: usize| f.blocks[p].operation;
+        let V {
+            opcode: 54,
+            a: dest,
+            b: 26,
+            c,
+        } = op(pc)
+        else {
+            return None;
+        };
+        let alias = pc.checked_sub(8)?;
+        let base = c & 0xffff;
+        if alias < start
+            || c >> 16 != 4
+            || analysis.kinds[dest] != Kind::Number
+            || !analysis.dirty_at[alias].is_empty()
+            || !analysis.dirty_at[pc - 4].is_empty()
+            || analysis.dirty_at[pc]
+                .iter()
+                .any(|&r| !(base + 1..base + 4).contains(&r))
+        {
+            return None;
+        }
+        let V {
+            opcode: 3,
+            a: temp,
+            b: owner,
+            ..
+        } = op(alias)
+        else {
+            return None;
+        };
+        let (offset, variable) = match op(pc - 7) {
+            V { opcode: 0, a, .. } => (a, false),
+            V { opcode: 3, a, .. } => (a, true),
+            _ => return None,
+        };
+        let V {
+            opcode: 0,
+            a: order,
+            b: order_id,
+            ..
+        } = op(pc - 6)
+        else {
+            return None;
+        };
+        let V {
+            opcode: 0, a: kind, b: kind_id, ..
+        } = op(pc - 5)
+        else {
+            return None;
+        };
+        for (i, source) in [temp, kind, offset, order].into_iter().enumerate() {
+            if !matches!(op(pc - 4 + i), V { opcode: 3, a, b, .. } if a == base + i && b == source)
+            {
+                return None;
+            }
+        }
+        // Every skipped assignment still has its previous value. Require
+        // dedicated temporary slots and one entry to the setup sequence.
+        let slots = [
+            temp,
+            offset,
+            order,
+            kind,
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            dest,
+        ];
+        if slots.iter().any(|&r| r < f.arity || r == owner) {
+            return None;
+        }
+        for b in &f.blocks {
+            if target(b.operation).is_some_and(|t| alias < t && t <= pc) {
+                return None;
+            }
+            if !(start..=end).contains(&b.pc) {
+                continue;
+            }
+            for reg in writes(b.operation).into_iter().flatten() {
+                if reg == owner {
+                    return None;
+                }
+                if let Some(i) = slots.iter().position(|&r| r == reg) {
+                    if b.pc != alias + i {
+                        return None;
+                    }
+                }
+            }
+        }
+        let numeric = if variable {
+            // The direct path updates the native destination only. No
+            // managed code can consume a stale copy, even on an early exit.
+            for block in &f.blocks {
+                if block.pc != pc && writes(block.operation).contains(&Some(dest)) {
+                    return None;
+                }
+                if !analysis.pure[block.pc] {
+                    let mut consumes = false;
+                    reads(block.operation, |r| consumes |= r == dest);
+                    if consumes { return None; }
+                }
+            }
+            let kind = crate::integer::unsigned_literal(program, kind_id)?;
+            if !matches!(kind, 0 | 1 | 3..=8) { return None; }
+            let uvm_runtime::aot::Constant::Bool(little) = program.constants.get(order_id)? else {
+                return None;
+            };
+            let integer = match analysis.kinds[base + 2] {
+                Kind::UInt32 => true,
+                Kind::Number => false,
+                _ => return None,
+            };
+            Some(Numeric { base, dest, kind, little: *little, integer, store: None })
+        } else {
+            None
+        };
+        Some(Self { alias, pc, numeric })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Read {
+    pc: usize,
+    // PC and receiver of the other side of a checked dense map.
+    pair: Option<(usize, usize)>,
+    length: Option<usize>,
+    copy: Option<usize>,
+    receiver: usize,
+    destination: usize,
+    index: usize,
+    index_type: &'static str,
+    // A dominating unsigned comparison uses this exact index and receiver.
+    bounded: bool,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Byte,
+    Packed(u8),
+    Number,
+    Store,
+}
+
+impl Loops {
+    pub(super) fn analyze(program: &Program, function: &Function, analysis: &Analysis) -> Self {
+        if !eligible(function) || analysis.suspends {
+            return Self::default();
+        }
+        // Analyze all accesses in the enclosing region together. Merge
+        // overlapping back edges before checking either a site or a pair.
+        let mut edges: Vec<_> = function
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                target(block.operation)
+                    .filter(|&t| t <= block.pc)
+                    .map(|t| (t, block.pc))
+            })
+            .collect();
+        edges.sort_unstable();
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in edges {
+            if let Some(last) = regions.last_mut().filter(|r| start <= r.1) {
+                last.1 = last.1.max(end);
+            } else {
+                regions.push((start, end));
+            }
+        }
+        let mut result = Self::default();
+        for (start, end) in regions {
+            // Bound emitted fallback code and stack slots per function.
+            if result.indexed.len() + result.fixed.len() == 4 {
+                break;
+            }
+            if end - start >= 128 {
+                continue;
+            }
+            let region = &function.blocks[start..=end];
+            if region
+                .iter()
+                .any(|b| matches!(b.operation, Operation::Call { .. }))
+            {
+                continue;
+            }
+            let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
+            if let [read] = effects.as_slice() {
+                if let Some(list) = Read::reduce(function, analysis, start, end, read.pc) {
+                    result.indexed.push(list);
+                }
+                continue;
+            }
+            if let [alias, copy, read] = effects.as_slice() {
+                if matches!(
+                    copy.operation,
+                    Operation::Value {
+                        opcode: 84,
+                        c: 0,
+                        ..
+                    }
+                ) && matches!(read.operation, Operation::Value { opcode: 81, .. })
+                {
+                    if let Some(list) = Read::list(
+                        function,
+                        analysis,
+                        start,
+                        end,
+                        copy.pc,
+                        read.pc,
+                        Some(alias.pc),
+                    ) {
+                        result.indexed.push(list);
+                    }
+                    continue;
+                }
+                if read.pc == alias.pc + 10 && copy.pc == alias.pc + 5 {
+                    if let Some(writer) = Fixed::writer(program, function, analysis, start, end, read.pc) {
+                        result.fixed.push(writer);
+                    }
+                } else if read.pc == alias.pc + 8 && copy.pc == alias.pc + 4 {
+                    if let Some(fixed) = Fixed::analyze(program, function, analysis, start, end, read.pc) {
+                        result.fixed.push(fixed);
+                    }
+                }
+                continue;
+            }
+            if let [first, access] = effects.as_slice() {
+                if result.indexed.len() + result.fixed.len() <= 2 {
+                    if let Some(pair) =
+                        Read::map_pair(function, analysis, start, end, first.pc, access.pc)
+                    {
+                        result.indexed.extend(pair);
+                        continue;
+                    }
+                }
+                if matches!(
+                    access.operation,
+                    Operation::Value {
+                        opcode: 81 | 82,
+                        ..
+                    }
+                ) {
+                    if let Some(list) =
+                        Read::list(function, analysis, start, end, first.pc, access.pc, None)
+                    {
+                        result.indexed.push(list);
+                    }
+                    continue;
+                }
+            }
+            let (copy, read, length) = match effects.as_slice() {
+                [copy, read] => (*copy, *read, None),
+                [arg, length, copy, read] => (*copy, *read, Some((*arg, *length))),
+                _ => continue,
+            };
+            let pc = read.pc;
+            let Operation::Value {
+                opcode: 3,
+                a: receiver,
+                b: owner,
+                ..
+            } = copy.operation
+            else {
+                continue;
+            };
+            let Operation::Value {
+                opcode: 54,
+                a,
+                b: 36,
+                c,
+            } = read.operation
+            else {
+                continue;
+            };
+            // A checked read followed by its in-place UNBOX establishes the
+            // scalar contract. At acquisition the backing must independently
+            // match this exact kind. Never trust a source-level annotation.
+            let Some(&(dest, tag)) = analysis.read_checks.get(&(pc + 1)) else {
+                continue;
+            };
+            let mode = match super::rep_kind(tag) {
+                Kind::Number => Mode::Byte,
+                Kind::Primitive(tag) => Mode::Packed(tag),
+                _ => continue,
+            };
+            if pc != copy.pc + 2
+                || c >> 16 != 2
+                || c & 0xffff != receiver
+                || dest != a
+                || !analysis.buffer_reads[pc]
+                || analysis.kinds[a] != super::rep_kind(tag)
+                || !analysis.dirty_at[copy.pc].is_empty()
+            {
+                continue;
+            }
+            let index = receiver + 1;
+            let Operation::Value {
+                opcode: 3,
+                a: moved,
+                b: index_source,
+                ..
+            } = function.blocks[pc - 1].operation
+            else {
+                continue;
+            };
+            if moved != index
+                || analysis.dirty_at[pc].as_slice() != [index]
+                || !matches!(
+                    analysis.kinds[index],
+                    Kind::UInt32 | Kind::Primitive(1 | 3 | 5)
+                )
+                || receiver < function.arity
+                || a < function.arity
+                || a == receiver
+                || a == index
+                || region
+                    .iter()
+                    .any(|b| writes(b.operation).contains(&Some(owner)))
+            {
+                continue;
+            }
+            // The length operand must be another dedicated copy of the same
+            // invariant receiver. Its own successful result is also invariant.
+            let mut bounded = false;
+            let length = if let Some((arg, length)) = length {
+                let Operation::Value {
+                    opcode: 3,
+                    a: slot,
+                    b,
+                    ..
+                } = arg.operation
+                else {
+                    continue;
+                };
+                let Operation::Value {
+                    opcode: 54,
+                    a: len,
+                    b: 3,
+                    c,
+                } = length.operation
+                else {
+                    continue;
+                };
+                let Operation::Branch { register, when_false } = function.blocks[length.pc + 2].operation
+                else {
+                    continue;
+                };
+                if b != owner
+                    || arg.pc + 1 != length.pc
+                    || c != ((1 << 16) | slot)
+                    || when_false <= pc
+                    || length.pc + 2 >= pc
+                    || analysis.kinds[len] != Kind::UInt32
+                    || slot < function.arity
+                    || region.iter().any(|other| {
+                        other.pc != length.pc && writes(other.operation).contains(&Some(len))
+                    })
+                    || function.blocks.iter().any(|other| {
+                        target(other.operation).is_some_and(|t| arg.pc < t && t <= pc)
+                    })
+                    || !analysis.dirty_at[arg.pc].is_empty()
+                    || !analysis.dirty_at[length.pc].is_empty()
+                    || function.blocks.iter().any(|other| {
+                        other.pc != arg.pc && writes(other.operation).contains(&Some(slot))
+                    })
+                {
+                    continue;
+                }
+                // The test can replace the element bound only when both
+                // operands come from this iteration. There must be no entry
+                // between the counter read and the access, nor a change to
+                // the counter after the comparison. Keep checking whether
+                // acquisition succeeded (including on the first iteration).
+                if let Operation::Value { opcode: 10, a: flag, b: lhs, c: rhs } =
+                    function.blocks[length.pc + 1].operation
+                {
+                    bounded = flag == register && rhs == len && arg.pc > start
+                        && matches!(function.blocks[arg.pc - 1].operation,
+                            Operation::Value { opcode: 3, a, b, .. } if a == lhs && b == index_source)
+                        && analysis.kinds[index_source] == Kind::UInt32
+                        && analysis.kinds[lhs] == Kind::UInt32
+                        && analysis.kinds[index] == Kind::UInt32
+                        && lhs != slot && lhs != len
+                        && !function.blocks.iter().any(|b| target(b.operation) == Some(arg.pc))
+                        && function.blocks[arg.pc..pc - 1].iter().all(|b| {
+                            !writes(b.operation).contains(&Some(index_source))
+                        });
+                }
+                Some(length.pc)
+            } else {
+                None
+            };
+            // Dedicated operand slots and a native-only result. The hot path
+            // can leave old scalars in the managed frame only because they
+            // never own resources and no subsequent effect consumes them.
+            let mut valid = true;
+            for b in &function.blocks {
+                if target(b.operation).is_some_and(|t| t == pc || t == pc - 1) {
+                    valid = false;
+                }
+                for reg in writes(b.operation).into_iter().flatten() {
+                    if reg == receiver && b.pc != copy.pc
+                        || reg == index && b.pc != pc - 1
+                        || reg == a && b.pc != pc
+                    {
+                        valid = false;
+                    }
+                }
+                reads(b.operation, |reg| {
+                    if (reg == receiver || reg == index) && b.pc != pc
+                        || reg == a && (!analysis.pure[b.pc] || !(start..=end).contains(&b.pc))
+                    {
+                        valid = false;
+                    }
+                });
+            }
+            if valid {
+                result.indexed.push(Read {
+                    pc,
+                    pair: None,
+                    length,
+                    copy: Some(copy.pc),
+                    receiver,
+                    destination: a,
+                    index,
+                    index_type: analysis.kinds[index].llvm(),
+                    bounded,
+                    mode,
+                });
+            }
+        }
+        result
+    }
+
+    pub(super) fn entry(&self, out: &mut String) {
+        for Fixed { pc, numeric, .. } in &self.fixed {
+            if let Some(load) = numeric {
+                load.entry(out, *pc);
+            }
+            writeln!(
+                out,
+                "  %fixed_seen_{pc} = alloca i1\n  store i1 false, ptr %fixed_seen_{pc}"
+            )
+            .unwrap();
+        }
+        for Read { pc, .. } in &self.indexed {
+            writeln!(out, "  %byte_base_{pc} = alloca ptr\n  %byte_len_{pc} = alloca i32\n  store i32 0, ptr %byte_len_{pc}\n  %byte_seen_{pc} = alloca i1\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
+        }
+    }
+    pub(super) fn read(&self, pc: usize) -> Option<Read> {
+        self.indexed.iter().copied().find(|r| r.pc == pc)
+    }
+    pub(super) fn numeric_writer(&self, pc: usize) -> bool {
+        self.fixed.iter().any(|r| r.pc == pc && r.numeric.as_ref().is_some_and(|n| n.store.is_some()))
+    }
+    pub(super) fn pin_numeric(&self, out: &mut String, pc: usize) {
+        if let Some(load) = self.fixed.iter().find(|r| r.pc == pc).and_then(|r| r.numeric.as_ref()) {
+            load.pin(out, pc);
+        }
+    }
+    pub(super) fn reuse_number(&self, out: &mut String, pc: usize) {
+        if let Some(read) = self
+            .indexed
+            .iter()
+            .find(|r| r.mode == Mode::Number && r.length == Some(pc))
+        {
+            // The hidden for-of index is normally flushed before SEQ_OP.
+            // A nonempty dense window proves every later read in this loop
+            // succeeds before the back edge. A declined window must keep
+            // that flush for the checked SEQ_GET on every iteration.
+            writeln!(
+                out,
+                "  %list_bound_{pc} = load i32, ptr %byte_len_{}
+  %list_cached_{pc} = icmp ne i32 %list_bound_{pc}, 0
+  br i1 %list_cached_{pc}, label %list_reuse_{pc}, label %list_length_{pc}
+list_reuse_{pc}:
+  %list_pending_{pc} = load i32, ptr %pending
+  %list_count_{pc} = add i32 %list_pending_{pc}, 1
+  store i32 %list_count_{pc}, ptr %pending
+  br label %pc_{}
+list_length_{pc}:",
+                read.pc,
+                pc + 1
+            )
+            .unwrap();
+        }
+        if let Some(fixed) = self.fixed.iter().find(|r| r.pc == pc) {
+            if let Some(load) = &fixed.numeric {
+                return load.emit(out, pc);
+            }
+            // A trap is terminal. A successful checked read initializes
+            // both copies of the result before this PC can execute again.
+            writeln!(
+                out,
+                "  %fixed_ready_{pc} = load i1, ptr %fixed_seen_{pc}
+  br i1 %fixed_ready_{pc}, label %fixed_reuse_{pc}, label %fixed_read_{pc}
+fixed_reuse_{pc}:
+  %fixed_pending_{pc} = load i32, ptr %pending
+  %fixed_count_{pc} = add i32 %fixed_pending_{pc}, 1
+  store i32 %fixed_count_{pc}, ptr %pending
+  br label %pc_{}
+fixed_read_{pc}:
+  store i1 true, ptr %fixed_seen_{pc}",
+                pc + 1
+            )
+            .unwrap();
+        }
+    }
+    pub(super) fn reuse_operands(&self, out: &mut String, pc: usize) {
+        if let Some(read) = self.fixed.iter().find(|r| r.alias == pc || r.pc == pc + (r.pc - r.alias) / 2) {
+            writeln!(
+                out,
+                "  %fixed_cached_{pc} = load i1, ptr %fixed_seen_{}
+  br i1 %fixed_cached_{pc}, label %pc_{}, label %fixed_move_{pc}
+fixed_move_{pc}:",
+                read.pc,
+                pc + 1
+            )
+            .unwrap();
+        }
+        if let Some(read) = self.indexed.iter().find(|r| {
+            r.copy == Some(pc)
+                || matches!(r.mode, Mode::Byte | Mode::Packed(_))
+                    && (r.length == Some(pc) || r.length == Some(pc + 1))
+        }) {
+            writeln!(
+                out,
+                "  %byte_cached_{pc} = load i1, ptr %byte_seen_{}
+  br i1 %byte_cached_{pc}, label %pc_{}, label %byte_move_{pc}
+byte_move_{pc}:",
+                read.pc,
+                pc + 1
+            )
+            .unwrap();
+        }
+    }
+}
+
+impl Read {
+    // A reduce over a closed number list has one checked access. The seed
+    // precedes the snapshot. No jump may re-enter with a different owner,
+    // and neither the update nor the callback can resize or release it.
+    fn reduce(f: &Function, analysis: &Analysis, start: usize, end: usize, pc: usize) -> Option<Self> {
+        use Operation::Value as V;
+        if start < 3 || pc != start + 3 || end < pc + 5 || end - start > 32 {
+            return None;
+        }
+        let op = |pos: usize| f.blocks[pos].operation;
+        let V { opcode: 84, a: length, b: receiver, c: 0 } = op(start - 3) else { return None };
+        let V { opcode: 81, a: item, b: owner, c: index } = op(pc) else { return None };
+        let V { opcode: 10, a: flag, b: lhs, c: rhs } = op(start + 1) else { return None };
+        if owner != receiver || lhs != index || rhs != length
+            || !matches!(op(start - 2), V { opcode: 0, a, .. } if a == index)
+            || !matches!(op(start - 1), V { opcode: 0, .. })
+            || !matches!(op(start), Operation::Poll)
+            || !matches!(op(start + 2), Operation::Branch { register, when_false } if register == flag && when_false == end + 1)
+            || !matches!(op(pc + 1), Operation::ProvenUnwrap)
+            || !(pc + 2..end - 1).all(|i| matches!(op(i), V { opcode: 0 | 3..=8 | 13, .. }))
+            || !matches!(op(end - 1), V { opcode: 4, a, b, .. } if a == index && b == index)
+            || !matches!(op(end), Operation::Jump { target } if target == start)
+            || index < f.arity || item < f.arity
+            || analysis.kinds[index] != Kind::UInt32
+            || analysis.kinds[length] != Kind::UInt32
+            || analysis.kinds[item] != Kind::Number
+            || !analysis.buffer_reads[pc]
+            || analysis.read_checks.get(&(pc + 1)) != Some(&(item, 1))
+            || analysis.dirty_at[pc].iter().any(|&r| r != index)
+        {
+            return None;
+        }
+        for block in &f.blocks {
+            let i = block.pc;
+            if i != end && target(block.operation).is_some_and(|t| (start - 2..=end).contains(&t) || i > end && t <= end) {
+                return None;
+            }
+            for r in writes(block.operation).into_iter().flatten() {
+                if (start - 2..=end).contains(&i) && (r == receiver || r == length)
+                    || r == item && i != pc
+                    || r == index && i != start - 2 && i != end - 1
+                {
+                    return None;
+                }
+            }
+            let mut valid = true;
+            reads(block.operation, |r| {
+                if (r == item || r == index) && i != pc && (!(start..=end).contains(&i) || !analysis.pure[i]) {
+                    valid = false;
+                }
+            });
+            if !valid { return None; }
+        }
+        Some(Self {
+            pc, pair: None, length: None, copy: None, receiver,
+            destination: item, index, index_type: "i32", bounded: true, mode: Mode::Number,
+        })
+    }
+
+    // An exact length snapshot followed by NUMBER_LIST(length) guarantees
+    // distinct owners and a pre-sized destination. The checked read and
+    // write are the only effects. There must be no other route into either
+    // the preheader or the region, including from a surrounding loop.
+    fn map_pair(
+        f: &Function,
+        analysis: &Analysis,
+        start: usize,
+        end: usize,
+        read: usize,
+        store: usize,
+    ) -> Option<[Self; 2]> {
+        use Operation::Value as V;
+        if start < 4
+            || read != start + 3
+            || store != end - 2
+            || store < read + 3
+            || end - start > 32
+        {
+            return None;
+        }
+        let op = |pc: usize| f.blocks[pc].operation;
+        let V {
+            opcode: 84,
+            a: length,
+            b: source,
+            c: 0,
+        } = op(start - 4)
+        else {
+            return None;
+        };
+        let V {
+            opcode: 55,
+            a: result,
+            b: 212,
+            c: args,
+        } = op(start - 3)
+        else {
+            return None;
+        };
+        let V {
+            opcode: 81,
+            a: item,
+            b: owner,
+            c: index,
+        } = op(read)
+        else {
+            return None;
+        };
+        let V {
+            opcode: 82,
+            a: dest,
+            b: pos,
+            c: value,
+        } = op(store)
+        else {
+            return None;
+        };
+        let V {
+            opcode: 10,
+            a: more,
+            b: lhs,
+            c: rhs,
+        } = op(start + 1)
+        else {
+            return None;
+        };
+        if source == result
+            || source == length
+            || result == length
+            || args != ((1 << 16) | length)
+            || owner != source
+            || dest != result
+            || pos != index
+            || lhs != index
+            || rhs != length
+            || !matches!(op(start - 2), V { opcode: 0, a, .. } if a == index)
+            || !matches!(op(start - 1), V { opcode: 0, .. })
+            || !matches!(op(start), Operation::Poll)
+            || !matches!(op(start + 2), Operation::Branch { register, when_false } if register == more && when_false == end + 1)
+            || !matches!(op(read + 1), Operation::ProvenUnwrap)
+            || !(read + 2..store).all(|pc| {
+                matches!(
+                    op(pc),
+                    V {
+                        opcode: 0 | 3..=8 | 13,
+                        ..
+                    }
+                )
+            })
+            || !writes(op(store - 1)).contains(&Some(value))
+            || !matches!(op(end - 1), V { opcode: 4, a, b, .. } if a == index && b == index)
+            || !matches!(op(end), Operation::Jump { target } if target == start)
+            || [index, item, value].iter().any(|&r| r < f.arity)
+            || analysis.kinds[index] != Kind::UInt32
+            || analysis.kinds[length] != Kind::UInt32
+            || analysis.kinds[item] != Kind::Number
+            || analysis.kinds[value] != Kind::Number
+            || !analysis.buffer_reads[read]
+            || analysis.read_checks.get(&(read + 1)) != Some(&(item, 1))
+            || analysis.dirty_at[read].as_slice() != [index]
+            || analysis.dirty_at[store].as_slice() != [value]
+        {
+            return None;
+        }
+        for block in &f.blocks {
+            let pc = block.pc;
+            if pc != end
+                && target(block.operation)
+                    .is_some_and(|t| (start - 3..=end).contains(&t) || pc > end && t <= end)
+            {
+                return None;
+            }
+            for reg in writes(block.operation).into_iter().flatten() {
+                if (start - 2..=end).contains(&pc) && [source, result, length].contains(&reg)
+                    || reg == item && pc != read
+                    || reg == value && pc != store - 1
+                    || reg == index && pc != start - 2 && pc != end - 1
+                {
+                    return None;
+                }
+            }
+            // A fast iteration leaves the managed copies stale. No later
+            // operation may consume them, including a later checked call.
+            let mut valid = true;
+            reads(block.operation, |r| {
+                if [index, item, value].contains(&r)
+                    && pc != read
+                    && pc != store
+                    && (!(start..=end).contains(&pc) || !analysis.pure[pc])
+                {
+                    valid = false;
+                }
+            });
+            if !valid {
+                return None;
+            }
+        }
+        let access = |pc, receiver, destination, mode, pair| Self {
+            pc,
+            pair: Some(pair),
+            bounded: false,
+            length: None,
+            copy: None,
+            receiver,
+            destination,
+            index,
+            index_type: "i32",
+            mode,
+        };
+        Some([
+            access(read, source, item, Mode::Number, (store, result)),
+            access(store, result, value, Mode::Store, (read, source)),
+        ])
+    }
+
+    fn list(
+        f: &Function,
+        analysis: &Analysis,
+        start: usize,
+        end: usize,
+        first: usize,
+        pc: usize,
+        alias: Option<usize>,
+    ) -> Option<Self> {
+        use Operation::Value as V;
+        let (mode, receiver, index, destination) = match f.blocks[pc].operation {
+            V {
+                opcode: 81,
+                a,
+                b,
+                c,
+            } if analysis.read_checks.get(&(pc + 1)) == Some(&(a, 1))
+                && analysis.buffer_reads[pc] =>
+            {
+                (Mode::Number, b, c, a)
+            }
+            V {
+                opcode: 82,
+                a,
+                b,
+                c,
+            } => (Mode::Store, a, b, c),
+            _ => return None,
+        };
+        if analysis.kinds[index] != Kind::UInt32
+            || analysis.kinds[destination] != Kind::Number
+            || index < f.arity
+            || destination < f.arity
+        {
+            return None;
+        }
+        let (copy, length, owner) = match f.blocks[first].operation {
+            V {
+                opcode: 3, a, b, ..
+            } if a == receiver
+                && a >= f.arity
+                && pc == first + 2 + usize::from(mode == Mode::Store) =>
+            {
+                if !analysis.dirty_at[first].is_empty() {
+                    return None;
+                }
+                if !matches!(f.blocks[first + 1].operation, V { opcode: 3, a, .. } if a == index) {
+                    return None;
+                }
+                if mode == Mode::Store
+                    && !matches!(f.blocks[pc - 1].operation,
+                    V { opcode: 3 | 0, a, .. } if a == destination)
+                {
+                    return None;
+                }
+                (Some(first), None, b)
+            }
+            V {
+                opcode: 84,
+                a,
+                b,
+                c: 0,
+            } if b == receiver
+                && pc == first + 3
+                && mode == Mode::Number
+                && analysis.kinds[a] == Kind::UInt32 =>
+            {
+                let V {
+                    opcode: 10,
+                    a: flag,
+                    b: lhs,
+                    c: rhs,
+                } = f.blocks[first + 1].operation
+                else {
+                    return None;
+                };
+                if lhs != index
+                    || rhs != a
+                    || !matches!(f.blocks[first + 2].operation,
+                    Operation::Branch { register, when_false } if register == flag && when_false > pc)
+                    || analysis.dirty_at[first].iter().any(|&r| r != index)
+                    // Subsequent headers reuse the original length. An
+                    // overwritten bound no longer proves a safe load.
+                    || f.blocks[start..=end].iter().any(|b| {
+                        b.pc != first && writes(b.operation).contains(&Some(a))
+                    })
+                {
+                    return None;
+                }
+                let owner = if let Some(copy) = alias {
+                    let V {
+                        opcode: 3,
+                        a: assigned,
+                        b: source,
+                        ..
+                    } = f.blocks[copy].operation
+                    else {
+                        return None;
+                    };
+                    let head = first
+                        - usize::from(matches!(f.blocks[first - 1].operation, Operation::Poll));
+                    if assigned != b
+                        || !analysis.dirty_at[copy].is_empty()
+                        || head != copy + 3
+                        || f.blocks.iter().any(|block| {
+                            target(block.operation).is_some_and(|t| {
+                                copy < t
+                                    && t <= first
+                                    && !(t == head && block.pc > pc && block.pc <= end)
+                            })
+                        })
+                    {
+                        return None;
+                    }
+                    source
+                } else {
+                    b
+                };
+                (alias, Some(first), owner)
+            }
+            _ => return None,
+        };
+        let dirty = &analysis.dirty_at[pc];
+        if !(dirty.contains(&index)
+            || length.is_some() && analysis.dirty_at[first].contains(&index))
+            || (mode == Mode::Store && !dirty.contains(&destination))
+            || dirty
+                .iter()
+                .any(|&r| r != index && (mode != Mode::Store || r != destination))
+        {
+            return None;
+        }
+        for b in &f.blocks {
+            if target(b.operation).is_some_and(|t| first < t && t <= pc) {
+                return None;
+            }
+            for reg in writes(b.operation).into_iter().flatten() {
+                if (start..=end).contains(&b.pc) {
+                    if reg == owner || reg == receiver && copy != Some(b.pc) {
+                        return None;
+                    }
+                    if length.is_some()
+                        && reg == index
+                        && b.pc != pc + 2
+                        && !matches!(b.operation, V { opcode: 0, .. })
+                    {
+                        return None;
+                    }
+                }
+                if reg == index && length.is_none() && b.pc != first + 1 {
+                    return None;
+                }
+                if reg == destination && b.pc != pc - usize::from(mode == Mode::Store) {
+                    return None;
+                }
+            }
+            // Keep consumers inside this call-free region. A nominally pure
+            // kernel call outside it may still need its managed arguments
+            // on the call-depth failure path.
+            let mut valid = true;
+            reads(b.operation, |r| {
+                if (r == index || r == destination)
+                    && b.pc != pc
+                    && (!analysis.pure[b.pc] || !(start..=end).contains(&b.pc))
+                {
+                    valid = false;
+                }
+            });
+            if !valid {
+                return None;
+            }
+        }
+        Some(Self {
+            pc,
+            pair: None,
+            bounded: length.is_some(),
+            length,
+            copy,
+            receiver,
+            destination,
+            index,
+            index_type: "i32",
+            mode,
+        })
+    }
+
+    pub(super) fn store(self) -> bool {
+        self.mode == Mode::Store
+    }
+
+    pub(super) fn emit(self, out: &mut String) {
+        let Self {
+            pc,
+            index,
+            destination,
+            index_type,
+            ..
+        } = self;
+        if index_type == "i32" {
+            writeln!(out, "  %byte_index_{pc} = load i32, ptr %r{index}").unwrap();
+        } else {
+            writeln!(out, "  %byte_small_{pc} = load {index_type}, ptr %r{index}\n  %byte_index_{pc} = zext {index_type} %byte_small_{pc} to i32").unwrap();
+        }
+        writeln!(out, "  %byte_limit_{pc} = load i32, ptr %byte_len_{pc}").unwrap();
+        if self.bounded {
+            writeln!(out, "  %byte_inside_{pc} = icmp ne i32 %byte_limit_{pc}, 0").unwrap();
+        } else {
+            writeln!(out, "  %byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}").unwrap();
+        }
+        writeln!(
+            out,
+            "  br i1 %byte_inside_{pc}, label %byte_load_{pc}, label %byte_checked_{pc}
+byte_load_{pc}:
+  ; silicts-pc {pc}
+  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}"
+        )
+        .unwrap();
+        // Cell<f64> is naturally aligned. Some 32-bit ABIs require only
+        // four-byte alignment, even though the slot width is eight bytes.
+        match self.mode {
+            Mode::Byte => writeln!(
+                out,
+                "  %byte_addr_{pc} = getelementptr i8, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %byte_{pc} = load i8, ptr %byte_addr_{pc}, align 1
+  %byte_number_{pc} = uitofp i8 %byte_{pc} to double
+  store double %byte_number_{pc}, ptr %r{destination}"
+            )
+            .unwrap(),
+            Mode::Packed(tag) => {
+                // PackedArray can share a byte allocation with another view.
+                // Only the scalar width and native endianness are guaranteed.
+                let ty = Kind::Primitive(tag).llvm();
+                writeln!(out, "  %packed_addr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %packed_value_{pc} = load {ty}, ptr %packed_addr_{pc}, align 1
+  store {ty} %packed_value_{pc}, ptr %r{destination}").unwrap();
+            }
+            Mode::Number => writeln!(
+                out,
+                "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %list_value_{pc} = load double, ptr %list_addr_{pc}, align 4
+  store double %list_value_{pc}, ptr %r{destination}"
+            )
+            .unwrap(),
+            Mode::Store => writeln!(
+                out,
+                "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %list_value_{pc} = load double, ptr %r{destination}
+  store double %list_value_{pc}, ptr %list_addr_{pc}, align 4"
+            )
+            .unwrap(),
+        }
+        writeln!(
+            out,
+            "  store i1 false, ptr %dirty_{destination}
+  store i1 false, ptr %dirty_{index}
+  %byte_charge_{pc} = load i32, ptr %pending
+  %byte_count_{pc} = add i32 %byte_charge_{pc}, 1
+  store i32 %byte_count_{pc}, ptr %pending
+  br label %pc_{}
+byte_checked_{pc}:",
+            pc + 1
+        )
+        .unwrap();
+    }
+
+    pub(super) fn pin(self, out: &mut String) {
+        let Self { pc, receiver, .. } = self;
+        let (window, kind) = match self.mode {
+            Mode::Byte => ("byte", String::new()),
+            Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
+            Mode::Store | Mode::Number => ("number", String::new()),
+        };
+        // Even a signed or wider view can reuse its receiver and length.
+        // A declined window has length zero and all reads stay checked.
+        writeln!(out, "byte_pin_{pc}:").unwrap();
+        if let Some((read, source)) = self.pair {
+            if !self.store() {
+                // Leave both bounds unchanged between the read and store.
+                // In particular a cold read must flush the current index
+                // before its matching store can use the managed frame.
+                writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+                return;
+            }
+            // Reacquire both pointers only after a successful checked
+            // store. A declined or mismatched window disables both sites.
+            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_number_window(ptr %ctx, i32 {source}, ptr %byte_len_{read})
+  %map_result_{pc} = call ptr @uvm_aot_number_window(ptr %ctx, i32 {receiver}, ptr %byte_len_{pc})
+  %map_input_size_{pc} = load i32, ptr %byte_len_{read}
+  %map_output_size_{pc} = load i32, ptr %byte_len_{pc}
+  %map_equal_{pc} = icmp eq i32 %map_input_size_{pc}, %map_output_size_{pc}
+  %map_distinct_{pc} = icmp ne ptr %map_source_{pc}, %map_result_{pc}
+  %map_valid_{pc} = and i1 %map_equal_{pc}, %map_distinct_{pc}
+  %map_bound_{pc} = select i1 %map_valid_{pc}, i32 %map_input_size_{pc}, i32 0
+  store i32 %map_bound_{pc}, ptr %byte_len_{read}
+  store i32 %map_bound_{pc}, ptr %byte_len_{pc}
+  store ptr %map_source_{pc}, ptr %byte_base_{read}
+  store ptr %map_result_{pc}, ptr %byte_base_{pc}
+  br label %pc_{next}", next = pc + 1).unwrap();
+            return;
+        }
+        // A checked store can extend a list and invalidate its old address.
+        // Always reacquire the pointer after a successful slow-path write.
+        if !self.store() {
+            writeln!(
+                out,
+                "  %byte_known_{pc} = load i1, ptr %byte_seen_{pc}
+  br i1 %byte_known_{pc}, label %pc_{}, label %byte_resolve_{pc}",
+                pc + 1
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "  br label %byte_resolve_{pc}").unwrap();
+        }
+        writeln!(out, "byte_resolve_{pc}:
+  store i1 true, ptr %byte_seen_{pc}
+  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
+  store ptr %byte_window_{pc}, ptr %byte_base_{pc}
+  br label %pc_{next}", next = pc + 1).unwrap();
+    }
+}

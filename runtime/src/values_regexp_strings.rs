@@ -115,7 +115,7 @@ impl Registry {
             self.allocations = self.allocations.saturating_add(1);
             Ok(Value::RegExpReplacePlan(plan))
         } else {
-            Ok(Value::String(text))
+            Ok(Value::String(text.into()))
         }
     }
     fn regexp_range_array(
@@ -218,7 +218,7 @@ impl Registry {
                 } else if index == plan.captures + 1 {
                     Value::Number(offset as f64)
                 } else {
-                    Value::String(plan.input.clone())
+                    Value::String(plan.input.as_str().into())
                 };
                 items.push(Some(value));
             }
@@ -250,7 +250,7 @@ impl Registry {
             return Ok(Value::Undefined);
         }
         Ok(Value::String(
-            plan.borrow_mut().finish(available, checkpoint)?,
+            plan.borrow_mut().finish(available, checkpoint)?.into(),
         ))
     }
 }

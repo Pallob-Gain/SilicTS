@@ -199,6 +199,7 @@ impl Audio {
                     }
                     Outcome::Resolved(OwnedValue::Handle(handle))
                 }
+                #[cfg(feature = "native-data")]
                 6 => Outcome::Resolved(OwnedValue::Data(decode_status(data)?.metadata())),
                 5 => Outcome::Rejected(if data.is_empty() {
                     "ENOMEM: audio completion allocation failed".into()
@@ -228,6 +229,7 @@ impl Audio {
 }
 
 // uvm_audio_status is an owned fixed scalar snapshot; no pointer is transported.
+#[cfg(feature = "native-data")]
 fn decode_status(bytes: &[u8]) -> Result<uvm_runtime::audio::DecoderInfo, String> {
     if bytes.len() != 180 {
         return Err("Invalid typed audio status length".into());

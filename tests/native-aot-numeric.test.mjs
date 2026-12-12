@@ -182,6 +182,16 @@ test('fixed UVM38 preserves async completion through awaited finally cleanup and
 	assert.deepEqual(await completeAsync(app.output, []), expected);
 });
 
+test('strict numeric calls reject type erasure, unsafe casts and untyped failures', () => {
+	for (const [source, diagnostic] of [
+		[`function mixed(value:any):any{return value+1;}`, /any is not supported/],
+		[`function late(value:number){return value*2;}late('bad' as unknown as number);`, /Unsafe type assertion/],
+		[`function late(value:number){return value*2;}late('bad');`, /not assignable/],
+		[`throw 2;`, /Error protocol/],
+		[`Promise.reject('rejected');`, /Error|not assignable/],
+	]) assert.throws(() => compileSource(source, { fileName: join(output, 'strict-numeric.ts'), target: 'desktop', packageVersion: 38 }), diagnostic);
+});
+
 test('native scalar lowering preserves numeric semantics and managed boundaries', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 600000,
@@ -194,7 +204,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		const id = sequence++;
 		const input = join(directory, `${id}.uvm`);
 		const ir = join(directory, `${id}.ll`);
-		await writeFile(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop' }));
+		await writeFile(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion: 38 }));
 		const app = await buildAot({ input, output: join(directory, `${id}${suffix}`), clang, opt, emitIr: ir }, { build: first, quiet: true });
 		first = false;
 		return { ...app, input, ir };
@@ -255,13 +265,16 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('calls, captured mutations and catch/finally see current scalar locals', async () => {
 			const app = await compile(`
-				function leaf(value:number):number {if(value===2)throw value;return value*2;}
-				function mixed(value:any):any {return value+1;}
+				function leaf(value:number):number {if(value===2)throw new Error(String(value));return value*2;}
+				function mixed(value:number|string):number|string {
+					if(typeof value==='number')return value+1;
+					return value+1;
+				}
 				function exercise():number {
 					let total=0;let captured=4;const mutate=()=>{captured+=7;};
 					for(let i=0;i<6;i++){
 						try{total+=leaf(i);if(i===3)mutate();}
-						catch(error){total-=3;console.log('caught',error,total);}
+						catch(error){total-=3;console.log('caught',error.message,total);}
 						finally{total+=0.5;}
 					}
 					console.log('locals',total,captured,mixed(5),mixed('value'));
@@ -328,16 +341,17 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			}
 		});
 
-		await t.test('failed scalar entry guards preserve effects before a fatal numeric operand trap', async () => {
+		await t.test('failed scalar unwrap preserves effects before a fatal numeric operand trap', async () => {
 			const app = await compile(`
-				function late(value:number):number{console.log('before operand');return value*2;}
-				try{console.log(late('not a number' as unknown as number));}
+				function late(value:number|undefined):number{console.log('before operand');return value!*2;}
+				try{console.log(late(undefined));}
 				finally{console.log('must not finalize');}
 			`);
 			const result = equivalent(app, ['reset']);
 			assert.equal(result.status, 1);
 			assert.deepEqual(result.replies[0].logs, ['before operand']);
 			assert.equal(result.replies[0].failure.kind, 'runtime');
+			assert.equal(result.replies[0].failure.message, 'panic: unwrap of null or undefined');
 		});
 
 		await t.test('async suspension preserves typed values and synchronous helpers', async () => {
@@ -357,23 +371,23 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			assert.deepEqual(actual, ['finally 22.75 9', 'answer 31.75', 'done']);
 		});
 
-		await t.test('async resume guards preserve initialized dynamic locals and rejection handlers', async () => {
+		await t.test('async resume guards preserve union locals and rejection handlers', async () => {
 			const app = await compile(`
-				async function work(value:number):Promise<void>{
+				async function work(value:number|string):Promise<void>{
 					console.log('before',value);
-					const joined=value+1;
+					const joined=typeof value==='number'?value+1:value+'1';
 					value=2;
 					await Promise.resolve();
 					console.log('after',joined,value);
 				}
 				async function rejection():Promise<number>{
 					let value=0.25;
-					try{value+=2;await Promise.reject('rejected');value=100;}
-					catch(error){value*=3;console.log(error,value);await Promise.resolve();value+=0.5;}
+					try{value+=2;await Promise.reject(new Error('rejected'));value=100;}
+					catch(error){value*=3;console.log(error.message,value);await Promise.resolve();value+=0.5;}
 					finally{await Promise.resolve();value+=1;console.log('finalized',value);}
 					return value;
 				}
-				await work('text' as unknown as number);
+				await work('text');
 				await work(4);
 				console.log('answer',await rejection());console.log('done');
 			`);
@@ -384,7 +398,11 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 				'rejected 6.75', 'finalized 8.25', 'answer 8.25', 'done']);
 			const ir = await readFile(app.ir, 'utf8');
 			assert.match(ir, /restore_entry:/, 'Async functions should enter the typed continuation restoration path');
-			assert.match(ir, /call i32 @uvm_aot_register_initialized/, 'Resumption must distinguish absent locals from initialized wrong-type values');
+			// UVM38 verifies each continuation's initialized slots. This fixture
+			// needs different saved inputs on fulfillment and rejection.
+			assert.match(ir, /%initialized_\d+ = icmp (?:eq|ne) i32 %resume_pc,/);
+			assert.match(ir, /%restore_\d+_input = load i64/);
+			assert.doesNotMatch(ir, /call i32 @uvm_aot_register_initialized/);
 		});
 
 		await t.test('sparse scalar flushes preserve dirty values across joins, backedges and clean resumes', async () => {

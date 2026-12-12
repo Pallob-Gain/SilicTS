@@ -27,7 +27,7 @@ for(const codec of ['mp3','aac']){
 	test(`${codec} async sink model validates ownership, EOF, close and reopen`,{timeout:60000},async()=>{
 		await run(`import {open} from '@silicts/audio/${codec}';
 import type {EncodedAudio} from '@silicts/audio/${codec}';
-async function reject(label:string,operation:Promise<unknown>):Promise<void>{try{await operation;console.log('BAD');}catch(error){console.log(label,error instanceof Error);}}
+async function reject<T>(label:string,operation:Promise<T>):Promise<void>{try{await operation;console.log('BAD');}catch(error){console.log(label,error instanceof Error);}}
 async function first(decoder:EncodedAudio):Promise<void>{console.log('SIMULATED',decoder.simulated);
 await reject('EXCLUSIVE',open());await reject('EMPTY',decoder.write(Buffer.alloc(0)));await reject('BIG',decoder.write(Buffer.alloc(4097)));
 console.log('ODD',await decoder.write(Buffer.from([1,2,3])));

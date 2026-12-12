@@ -1,0 +1,124 @@
+// SilicTS UVM38 local arrow specialization. Project license not selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+import { REP } from './types.mjs';
+
+const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken]);
+const updates = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken,
+	ts.SyntaxKind.MinusEqualsToken, ts.SyntaxKind.AsteriskEqualsToken]);
+
+// Substitute only a small numeric expression or one outermost write. Each
+// capture still reads the caller's live binding, including shared cells. The
+// cost limit keeps repeated call sites from duplicating a larger callback.
+function inlineOf(compiler, declaration, calls) {
+	if (calls.length > 2) return;
+	const arrow = declaration.initializer, parameter = compiler.resolveSymbol(arrow.parameters[0].name);
+	let expression = arrow.body, returned, discarded = false;
+	if (ts.isBlock(expression)) {
+		const [first, second, extra] = expression.statements;
+		if (!first || extra || !(ts.isExpressionStatement(first) || ts.isReturnStatement(first))) return;
+		expression = first.expression;
+		if (!expression) return;
+		if (second) {
+			if (!ts.isExpressionStatement(first) || !ts.isReturnStatement(second) ||
+				!second.expression || !ts.isIdentifier(second.expression)) return;
+			returned = second.expression;
+		} else discarded = ts.isExpressionStatement(first);
+	}
+	if (discarded && calls.some(call => !ts.isExpressionStatement(call.parent))) return;
+	if (arrow.type && arrow.type.kind !== (discarded ? ts.SyntaxKind.VoidKeyword : ts.SyntaxKind.NumberKeyword)) return;
+	const captures = [], argumentsUsed = [];
+	function capture(node, write) {
+		const target = compiler.resolveSymbol(node)?.valueDeclaration;
+		if (!target || !ts.isVariableDeclaration(target) || !ts.isIdentifier(target.name) ||
+			!ts.isVariableStatement(target.parent.parent) || target.parent.parent.parent !== declaration.parent.parent.parent ||
+			target.end > declaration.pos || !(target.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
+			!target.initializer || !ts.isNumericLiteral(target.initializer) ||
+			(target.type && target.type.kind !== ts.SyntaxKind.NumberKeyword) ||
+			!(compiler.checker.getTypeAtLocation(target.name).flags & ts.TypeFlags.NumberLike)) return false;
+		captures.push(node);
+		return true;
+	}
+	let budget = 2;
+	function numeric(node) {
+		if (ts.isParenthesizedExpression(node)) return numeric(node.expression);
+		if (ts.isNumericLiteral(node)) return true;
+		if (ts.isIdentifier(node)) {
+			if (compiler.resolveSymbol(node) !== parameter) return capture(node, false);
+			argumentsUsed.push(node);
+			return true;
+		}
+		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) &&
+			--budget >= 0 && numeric(node.left) && numeric(node.right);
+	}
+	while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+	if (ts.isBinaryExpression(expression) && updates.has(expression.operatorToken.kind)) {
+		const { left, right } = expression;
+		if (!ts.isIdentifier(left) || !capture(left, true)) return;
+		budget--;
+		if (!numeric(right)) return;
+		// For an ordinary number binding the write and immediate reread
+		// have the same value. No conversion or user code can intervene.
+		if (returned) {
+			if (compiler.resolveSymbol(returned) !== compiler.resolveSymbol(left)) return;
+			captures.push(returned);
+		}
+	} else if (returned || discarded || !numeric(expression)) return;
+	if (captures.length && argumentsUsed.length) return { expression, captures, argumentsUsed };
+}
+
+// Inspect every reference, including shorthand escapes and unreachable code.
+// The declaration must dominate every call in the same ordinary activation.
+// Keep aliases, deferred scopes, optional chains and spread on the closure path.
+export function localArrow(compiler, declaration) {
+	const arrow = declaration.initializer, statement = declaration.parent.parent;
+	if (!arrow || !ts.isArrowFunction(arrow) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
+		!ts.isIdentifier(declaration.name) || declaration.type || !ts.isVariableStatement(statement) ||
+		arrow.modifiers?.length || arrow.typeParameters?.length || arrow.parameters.length !== 1) return;
+	const block = statement.parent, owner = block.parent, parameter = arrow.parameters[0];
+	if (!ts.isBlock(block) || !ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
+		owner.parent.languageVariant === ts.LanguageVariant.JSX || owner.asteriskToken ||
+		owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+		!ts.isIdentifier(parameter.name) || parameter.type?.kind !== ts.SyntaxKind.NumberKeyword ||
+		parameter.initializer || parameter.dotDotDotToken || parameter.questionToken) return;
+	const symbol = compiler.resolveSymbol(declaration.name), calls = [];
+	if (!symbol) return;
+	function invalid(node) {
+		if (ts.isIdentifier(node) && node !== declaration.name && node.text === declaration.name.text &&
+			compiler.resolveSymbol(node) === symbol) {
+			const call = node.parent;
+			if (node.pos < declaration.end || !ts.isCallExpression(call) || call.expression !== node ||
+				call.questionDotToken || call.typeArguments || call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0])) return true;
+			for (let parent = call.parent; parent !== block; parent = parent.parent) {
+				if (ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isOptionalChain(parent)) return true;
+			}
+			calls.push(call);
+		}
+		return ts.forEachChild(node, invalid);
+	}
+	if (invalid(block) || !calls.length) return;
+	return { arrow, inline: inlineOf(compiler, declaration, calls) };
+}
+
+export function callLocalArrow(fn, node, local) {
+	const arg = node.arguments[0], value = fn.expression(arg);
+	if (!local.inline) {
+		fn.calls.add(local.callee.id);
+		fn.callSites.push({ function: local.callee.id, node });
+		return fn.callValues(OP.CALL, local.callee.id, [value], node);
+	}
+	// Arguments run first, even when the argument changes the same binding.
+	// Preserve the ordinary number parameter check across the removed call.
+	let checked = value;
+	if (!fn.compiler.typedHeap?.numberProducer(arg)) {
+		checked = fn.register(node);
+		fn.emit(OP.UNBOX, checked, value, REP.NUMBER, arg);
+	}
+	// Reuse ordinary expression lowering (including lexical lookup and
+	// CELL_GET/SET). Only parameter reads reuse the checked argument.
+	const saved = fn.expressionValues;
+	fn.expressionValues = new Map(saved);
+	for (const read of local.inline.argumentsUsed) fn.expressionValues.set(read, checked);
+	try { return fn.expression(local.inline.expression); }
+	finally { fn.expressionValues = saved; }
+}

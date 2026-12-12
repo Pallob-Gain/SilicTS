@@ -69,6 +69,33 @@ test('computed writes inspect each receiver, selector and type parameter', () =>
 	]);
 });
 
+test('asserted selector writes cannot hide a declared method behind a callback field', () => {
+	rejects([
+		"class C { slot=()=>1; run(){return 2;} } const c=new C(); let k:'slot'='slot'; (k as string)='run'; c[k]=()=>3;",
+		"const view:{slot:()=>number}=c; const alias=k; view[alias]=()=>4;",
+		"let next:'slot'='slot'; function write(){c[next]=()=>5;} (next as string)='run'; write();",
+	]);
+	const { program, diagnostics } = check(`
+		const values = [1, 2];
+		let i = 0;
+		(i as number | string) = 1;
+		values[i] = 3;
+		for (let n = 0; n < values.length; n++) values[n] += 1;
+		const c = { slot: () => 1, run() { return 2; } };
+		let key: 'slot' = 'slot';
+		(key as string) = 'slot';
+		c[key] = () => 4;
+	`);
+	assert.deepEqual([...ts.getPreEmitDiagnostics(program), ...diagnostics].map(d => d.messageText), []);
+});
+
+test('asserted selectors cannot redirect reads between an array index and length', () => {
+	rejects([
+		"const values=[7]; let index:number=0; (index as number|string)='length'; const first=values[index];",
+		"let size:'length'='length'; (size as string)='0'; const alias=size; const second=values[alias];",
+	], SOUND_CODES.assertion, /read.*selector/);
+});
+
 test('structural assignments cannot grant a write capability on a method', () => {
 	rejects([
 		'class C { run(){return 1} } type Slot={run:()=>number}; const alias:Slot=new C();',

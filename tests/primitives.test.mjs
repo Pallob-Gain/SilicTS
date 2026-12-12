@@ -128,3 +128,10 @@ test('string concatenation through a ternary-typed constant and a native integer
 	const source=`let index:usize=usize(0);const marker=index===usize(0)?'> ':'  ';console.log(marker+(index+1)+'. item');console.log('done');`;
 	assert.deepEqual((await execute(runtime,[compile(source,'hosyond-esp32s3-2.8cap').input])).logs,['> 1. item','done']);
 });
+
+test('generic shared payloads retain native widths at writes and callback returns', () => {
+	const sharedValue = "import {Shared} from '@silicts/thread';const value=new Shared<u64>(u64(1));";
+	assert.throws(() => compile(sharedValue + 'let n=1;value.write(n);'), /number cannot become u64/);
+	assert.throws(() => compile(sharedValue + 'value.update(n=>Number(n));'), /number cannot become u64/);
+	assert.throws(() => compile(sharedValue + 'value.update(()=>u32(2));'), /u32.*not assignable.*u64/);
+});

@@ -26,8 +26,12 @@ app.use(async(request,response,next)=>{response.setHeader('x-silicts','true');aw
 app.get('/',async(request,response)=>{await response.render(Page,{name:request.query.name ?? '<guest>'});});
 app.get('/status',async(request,response)=>{await response.json({ok:true,address:wifi.address});});
 app.post('/json',async(request,response)=>{await response.json(await request.json());});
-app.post('/form',async(request,response)=>{await response.json(await request.form());});
-app.get('/name/:name',async(request,response)=>{await response.text(request.params.name);});
+app.post('/json-typed',async(request,response)=>{
+	const data=await request.json<{count:u8; name:string}>({unknownFields:'reject'});
+	await response.text(data.name+':'+String(data.count));
+});
+app.post('/form',async(request,response)=>{const fields = await request.form();await response.json({a:fields.a??'',unicode:fields.unicode??''});});
+app.get('/name/:name',async(request,response)=>{await response.text(request.params.name ?? '');});
 }
 function moreRoutes():void {
 app.get('/delay',async(request,response)=>{await new Promise<void>(resolve=>setTimeout(resolve,200));await response.text('delayed');});
@@ -144,6 +148,10 @@ export async function webConversation(host) {
 	const json = await fetchHttp(port,'/json',{method:'POST',body:'{"value":42,"__proto__":{"safe":true}}'});
 	assert.equal(json.status,200);assert.equal(JSON.parse(json.body).value,42);
 	assert.equal((await fetchHttp(port,'/json',{method:'POST',body:'{"bad":'})).status,400);
+	const typed = body => fetchHttp(port, '/json-typed', { method: 'POST', body });
+	assert.equal((await typed('{"name":"café","count":255}')).body, 'café:255');
+	for (const body of ['{"count":256,"name":"x"}', '{"count":1}', '{"count":1,"name":"y","extra":2}', '{"count":1,"count":2,"name":"x"}'])
+		assert.equal((await typed(body)).status, 400, body);
 	assert.equal((await fetchHttp(port,'/form',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'a=hello+world&unicode=caf%C3%A9'})).body,'{"a":"hello world","unicode":"café"}');
 	assert.equal((await fetchHttp(port,'/fail')).body,'Internal Server Error');
 	assert.equal((await fetchHttp(port,'/header')).status,500);

@@ -1,7 +1,7 @@
 // SilicTS verified own-data property call specialization. No project license selected.
 use crate::ir::{Function, Operation, Program};
 use std::fmt::Write;
-use uvm_runtime::aot::{Constant, PropertyKernel};
+use uvm_runtime::aot::{self, Constant, PropertyKernel};
 
 fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
     Operation::Value { opcode, a, b, c }
@@ -78,14 +78,32 @@ fn recognize(program: &Program, function: &Function) -> Option<PropertyKernel> {
             Operation::Return { register: 11 },
         ]
     };
-    if function
-        .blocks
-        .iter()
-        .zip(expected)
-        .enumerate()
-        .any(|(pc, (block, expected))| block.pc != pc || block.operation != expected)
-    {
-        return None;
+    for (pc, (block, expected)) in function.blocks.iter().zip(expected).enumerate() {
+        if block.pc != pc {
+            return None;
+        }
+        if block.operation == expected {
+            continue;
+        }
+        // The verified final-use MOVE transfers ownership but preserves the
+        // source's byte charge through return. Only these branch-local copies
+        // have no further source use and a unique destination. In particular
+        // the setter's accessor arm still returns its original r2.
+        let Operation::Value { opcode: 3, a, b, c } = block.operation else {
+            return None;
+        };
+        if expected != value(3, a, b, 0)
+            || !matches!((set, pc), (false, 6 | 7 | 10) | (true, 6..=8 | 11))
+            || program.abi_version != aot::TYPED_ABI_VERSION
+            || function.verified_tags.len() != function.registers
+            || !matches!(
+                (c, function.verified_tags[a], function.verified_tags[b]),
+                (aot::MOVE_LAST_STRING, None | Some(3), Some(3))
+                    | (aot::MOVE_LAST_LEAF, None, None)
+            )
+        {
+            return None;
+        }
     }
     Some(PropertyKernel {
         version: 1,
@@ -182,6 +200,8 @@ mod tests {
                 registers: if set { 15 } else { 12 },
                 arity: if set { 3 } else { 2 },
                 verified_tags: Vec::new(),
+                suspensions: Vec::new(),
+                clock_import: None,
                 captures: 0,
                 is_async: false,
 
@@ -245,6 +265,45 @@ mod tests {
     }
 
     #[test]
+    fn property_proof_accepts_only_verified_final_use_moves_and_keeps_key_charges() {
+        for set in [false, true] {
+            let mut program = fixture(set);
+            let original = kernels(&program)[0].unwrap();
+            program.abi_version = aot::TYPED_ABI_VERSION;
+            let f = &mut program.functions[0];
+            f.verified_tags = vec![None; f.registers];
+            f.verified_tags[1] = Some(3);
+            let first = if set { 8 } else { 7 };
+            f.verified_tags[first + 1] = Some(3);
+            f.blocks[6].operation = value(3, first, 0, aot::MOVE_LAST_LEAF);
+            f.blocks[7].operation = value(3, first + 1, 1, aot::MOVE_LAST_STRING);
+            if set {
+                f.blocks[8].operation = value(3, 10, 2, aot::MOVE_LAST_LEAF);
+                f.blocks[11].operation = value(3, 12, 0, aot::MOVE_LAST_LEAF);
+            } else {
+                f.blocks[10].operation = value(3, 10, 0, aot::MOVE_LAST_LEAF);
+            }
+            assert_eq!(kernels(&program)[0], Some(original));
+            for case in 0..8 {
+                let mut changed = program.clone();
+                let f = &mut changed.functions[0];
+                match case {
+                    0 => changed.abi_version = aot::ABI_VERSION,
+                    1 => f.verified_tags.clear(),
+                    2 => f.verified_tags[1] = None,
+                    3 => f.verified_tags[first] = Some(3),
+                    4 => f.blocks[6].operation = value(3, first, 0, 99),
+                    5 => f.blocks[6].operation = value(3, first, 2, aot::MOVE_LAST_LEAF),
+                    6 => f.blocks[0].operation = value(3, f.arity, 0, aot::MOVE_LAST_LEAF),
+                    _ if set => f.blocks[12].operation = value(3, 13, 2, aot::MOVE_LAST_LEAF),
+                    _ => f.blocks[7].operation = value(3, 8, 1, aot::MOVE_LAST_LEAF),
+                }
+                assert!(kernels(&changed)[0].is_none(), "setter={set}, case={case}");
+            }
+        }
+    }
+
+    #[test]
     fn scalar_property_result_uses_exact_bits_and_continues_after_completed_getter() {
         let mut program = fixture(false);
         program.constants.push(Constant::Number(1.0));
@@ -253,6 +312,8 @@ mod tests {
             registers: 5,
             arity: 2,
             verified_tags: Vec::new(),
+            suspensions: Vec::new(),
+            clock_import: None,
             captures: 0,
             is_async: false,
 
@@ -309,6 +370,8 @@ mod tests {
             registers: 3,
             arity: 2,
             verified_tags: Vec::new(),
+            suspensions: Vec::new(),
+            clock_import: None,
             captures: 0,
             is_async: false,
 

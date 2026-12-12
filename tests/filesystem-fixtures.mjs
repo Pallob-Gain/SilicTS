@@ -1,6 +1,6 @@
 // SilicTS compiled filesystem conformance fixture. Project license not selected.
 export const filesystemSource = `import * as fs from '@silicts/fs/promises';
-async function reject(label:string, task:Promise<unknown>):Promise<void> {
+async function reject<T>(label:string, task:Promise<T>):Promise<void> {
 	try { await task; console.log('BAD',label); }
 	catch(error) { console.log(label,error instanceof fs.FsError ? error.code : 'UNEXPECTED'); }
 }

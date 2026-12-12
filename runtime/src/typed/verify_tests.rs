@@ -4,6 +4,95 @@ use crate::tests::{function, instruction};
 use crate::{primitives::Primitive, Handler, Value};
 
 #[test]
+fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
+    use super::verify_heap_features;
+    use crate::{record_layout::Layout, verify_binding, verify_function_with_hardware};
+    let layout = Layout::new(vec![("x".into(), 11)]).unwrap();
+    let constants = [
+        Value::RecordLayout(std::rc::Rc::new(layout)),
+        Value::String("x".into()),
+        Value::String(String::new().into()),
+        Value::String("é".repeat(2049).into()),
+    ];
+    let field = (11 << 16) | 1;
+    let new = instruction(72, 2, 0, 2 << 16);
+    let get = instruction(73, 3, 2, field);
+    let set = instruction(74, 1, 2, field);
+    let load = instruction(0, 0, 1, 0);
+    let ret = instruction(16, 0, 0, 0);
+    let verify = |op, flags| verify_heap_features(flags, &[function(vec![op], 4)], &constants);
+    verify(load, 0x101).unwrap();
+    assert!(verify(load, 0x103).is_err());
+    for op in [new, get, set] {
+        verify(op, 0x103).unwrap();
+        assert!(verify(op, 0x101).is_err());
+        assert!(verify(op, 0x107).is_err());
+        let f = function(vec![load, op, ret], 4);
+        assert!(verify_function_with_hardware(&f, 4, 0, None, 37).is_err());
+        assert!(verify_function_with_hardware(&f, 4, 0, None, 38)
+            .unwrap_err()
+            .contains("uninitialized register"));
+        assert_eq!(verify_binding(&f).is_ok(), op.opcode == 73);
+    }
+    for op in [
+        instruction(72, 2, 1, 2 << 16),
+        instruction(72, 2, 0, 3 << 16),
+        instruction(73, 3, 2, 11 << 16),
+        instruction(73, 3, 2, (11 << 16) | 2),
+        instruction(74, 1, 2, (11 << 16) | 3),
+        instruction(74, 1, 2, (11 << 16) | 4),
+    ] {
+        assert!(verify(op, 0x103).is_err());
+    }
+    let validate = |op| {
+        let code = vec![load, instruction(3, 1, 0, 0), new, op, ret];
+        verify_function_with_hardware(&function(code, 4), 4, 0, None, 38)
+    };
+    validate(get).unwrap();
+    validate(set).unwrap();
+    for op in [
+        instruction(72, 2, 0, (2 << 16) | 3),
+        instruction(73, 3, 2, 1),
+        instruction(74, 1, 2, (13 << 16) | 1),
+        instruction(74, 3, 2, field), // the source, not a destination
+        instruction(73, 4, 2, field),
+    ] {
+        assert!(validate(op).is_err());
+    }
+}
+
+#[test]
+fn uvm38_heap_field_proofs_are_derived_from_checked_kinds() {
+    for kind in 1..=12 {
+        let operand = kind << 16;
+        let mut f = function(
+            vec![
+                instruction(72, 2, 1, 2 << 16),
+                instruction(73, 3, 2, operand),
+                instruction(74, 3, 2, operand),
+                instruction(16, 3, 0, 0),
+            ],
+            4,
+        );
+        f.arity = 2;
+        let expected = match kind {
+            11 => Rep::Number,
+            12 => Rep::Bool,
+            _ => Rep::Primitive(kind as u8),
+        };
+        f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, Rep::Dyn, expected]));
+        verify_registers(&f, &[]).unwrap();
+        f.register_reps.as_mut().unwrap()[3] = Rep::Dyn;
+        assert!(verify_registers(&f, &[]).is_err());
+        f.register_reps.as_mut().unwrap()[3] = expected;
+        f.code[2].c = ((kind % 12) + 1) << 16;
+        assert!(verify_registers(&f, &[])
+            .unwrap_err()
+            .contains("heap operand"));
+    }
+}
+
+#[test]
 fn uvm38_contract_rounds_are_synchronous_and_bounded() {
     use Rep::{Dyn, Number};
     // The entry argument propagates right, the final constant propagates
@@ -173,6 +262,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(83, 2, 0, 1),
         instruction(84, 2, 0, 0),
         instruction(84, 2, 0, 2),
+        instruction(84, 2, 0, 0x10002),
     ] {
         assert!(verify(op, 37).is_err());
         verify(op, 38).unwrap();
@@ -186,6 +276,9 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(82, 0, 1, 3),
         instruction(83, 0, 3, 0),
         instruction(84, 0, 0, 4),
+        instruction(84, 0, 0, 0x10000),
+        instruction(84, 0, 0, 0x10004),
+        instruction(84, 0, 0, 0x20001),
     ] {
         assert!(verify(op, 38).unwrap_err().contains("invalid instruction"));
     }
@@ -195,6 +288,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(82, 0, 1, 2),
         instruction(83, 1, 2, 0),
         instruction(84, 0, 1, 3),
+        instruction(84, 0, 1, 0x10003),
     ] {
         assert!(verify(op, 38)
             .unwrap_err()
@@ -268,6 +362,19 @@ fn uvm38_boundaries_require_valid_operands_and_initialized_sources() {
 }
 
 #[test]
+fn unchecked_profiling_drops_move_hints_with_their_register_types() {
+    let mut package = crate::tests::fixture();
+    let mut f = function(vec![instruction(3, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    f.arity = 1;
+    f.register_reps = Some(Box::new([Rep::String, Rep::String]));
+    f.prepare_final_moves();
+    assert!(f.transfers_string(0));
+    package.functions[0] = f;
+    package.disable_register_checks_for_profiling();
+    assert_eq!(package.functions[0].move_operand(0), 0);
+}
+
+#[test]
 fn uvm38_box_forgets_exact_facts_and_unbox_establishes_a_new_one() {
     let mut package = crate::tests::fixture();
     assert_eq!(package.aot_register_tag(0, 0), None);
@@ -324,7 +431,7 @@ fn uvm38_tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
         Value::Buffer(std::rc::Rc::from([1u8, 2])),
         Value::Number(0.0),
         Value::Bool(false),
-        Value::String(String::new()),
+        Value::String(String::new().into()),
         Value::Null,
         Value::Undefined,
     ];

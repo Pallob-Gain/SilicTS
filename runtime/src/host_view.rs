@@ -120,7 +120,7 @@ impl Runtime {
                 match value {
                     InputValue::Bool(value) => super::Value::Bool(value),
                     InputValue::Number(value) => super::Value::Number(value),
-                    InputValue::Text(value) => super::Value::String(value),
+                    InputValue::Text(value) => super::Value::String(value.into()),
                 },
             ),
             HostInput::Serial { port, bytes } => self.serial_bytes(port, bytes),

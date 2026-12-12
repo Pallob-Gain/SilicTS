@@ -117,17 +117,15 @@ operations:
   per call. The log at hang-up shows blocks sent and dropped, the loudest
   microphone level (above 40 counts as sound) and how often the microphone was
   read too late to keep all its sound (its buffer holds 256 ms).
-- **Receiving.** Audio deltas are never parsed as JSON. Native string searches
-  locate the base64 text, `Buffer.write` decodes it in 32,768-character slices,
-  and `Buffer.copy` puts the audio in a 512 KiB playback ring (16 s). When the
-  ring is full the receive loop waits, which slows the server through TCP.
-  Other events are told apart by their `type` with the same searches and are
-  read in place: transcript text, billed seconds and the close reason come
-  straight from the message bytes. Only delegation requests and errors, which
-  are rare and small, go through the recoverable `@silicts/json` parser (at
-  most 16 KiB), as do transcript deltas with `\u` escapes. On the board that
-  parser needs about half a second for 3 KiB, so `session.started`, which
-  echoes the whole session with its instructions, is never parsed.
+- **Receiving.** Compact audio deltas still go straight to `quickAudio`.
+  Native string searches locate the base64 text, `Buffer.write` decodes it
+  in 32,768-character slices and `Buffer.copy` fills a 512 KiB ring (16 s).
+  The receive loop waits for space when the ring fills. For the remaining
+  messages up to 16 KiB, `decode<ServerEvent>` selects the variant by `type`
+  and keeps only the declared fields. This handles escaped transcript text,
+  usage, session changes, delegation and errors. Unknown event types are
+  ignored. Larger frames and events that reach a decoder limit use windowed
+  reads for audio, transcripts and session updates.
 - **Framing.** The WebSocket client reads at most the 14 header bytes of each
   frame from TypeScript; payloads move with `Buffer.copy` into a message
   buffer that starts at 4 KiB and doubles up to 512 KiB as needed, and
@@ -149,11 +147,12 @@ operations:
 - A server message larger than 512 KiB ends the call: the client closes the
   connection with code 1009 and the status line shows why. A delegation or
   error event over 16 KiB is skipped and logged.
-- This example has no automated tests yet; `npm test` only type-checks it.
-  It has been run against a local mock server in the headless runtime
-  (with the face off: that host never acknowledges Canvas drawing). Its
-  behaviour against the real service, network jitter and timing on the board
-  have not been measured yet.
+- [The offline event test](../../tests/voice-events.test.mjs) exercises
+  transcripts, billing, delegation, errors, session changes and the audio
+  paths using synthetic messages and a local sink. It does not open a socket
+  or load your settings. The full example has also run against a local mock
+  server with the face off. Live-service timing and board behaviour with the
+  typed decoder still need measurement.
 
 ## Files
 

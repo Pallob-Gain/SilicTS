@@ -1,6 +1,45 @@
 // SilicTS switch and built-in enumeration lowering. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { REP } from './types.mjs';
+
+// Find a collision-free projection of short literal cases. The native selector
+// probes a single byte and length, then compares the actual UTF-8 key. All
+// metadata bytes fit in ASCII so the table is a normal package string.
+function switchTable(cases) {
+	if (cases.length < 4 || cases.length > 32 ||
+		!cases.every(c => ts.isStringLiteralLike(c.expression))) return;
+	const texts = cases.map(c => c.expression.text);
+	if (new Set(texts).size !== texts.length ||
+		texts.some(t => !t.isWellFormed() || Buffer.byteLength(t) > 127)) return;
+	const keys = texts.map(t => Buffer.from(t));
+	const maxLength = Math.max(...keys.map(key => key.length));
+	for (let slots = 4; slots <= Math.min(64, 4 * keys.length); slots *= 2) {
+		if (slots < keys.length) continue;
+		const used = new Uint8Array(slots);
+		for (let probe = 0; probe < maxLength; probe++) {
+			weights: for (let weight = 0; weight < slots; weight++) {
+				used.fill(0);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					const slot = ((key[probe] ?? 0) + weight * key.length) & (slots - 1);
+					if (used[slot]) continue weights;
+					used[slot] = i + 1;
+				}
+				const header = [1, slots, probe, weight, keys.length], payload = [];
+				let offset = 0;
+				for (const id of used) {
+					if (!id) { header.push(0, 0, 0, 0); continue; }
+					const length = keys[id - 1].length;
+					header.push(id, offset & 127, offset >> 7, length);
+					payload.push(texts[id - 1]);
+					offset += length;
+				}
+				return String.fromCharCode(...header) + payload.join('');
+			}
+		}
+	}
+}
 
 export class ControlFlowLanguage {
 	constructor(compiler){this.compiler=compiler;}
@@ -43,23 +82,120 @@ export class ControlFlowLanguage {
 		if(!target)fn.fail(node,breaking?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
 		fn.loopJump(target,breaking?'breaks':'continues');
 	}
+	// A typed ordinal keeps subsequent comparisons native, including on MCUs
+	// without f64 hardware. The default leaf also covers non-string inputs.
+	stringDispatch(fn, node, source, cases, table, targets) {
+		const tableId = this.compiler.constant(table, node);
+		// Use an ordinary constant index so the runtime borrows table bytes.
+		// Constant IDs are append-only, independent of function pruning.
+		if (source !== fn.registers - 1) {
+			const copy = fn.register(node);
+			fn.emit(OP.MOVE, copy, source);
+			source = copy;
+		}
+		const id = fn.loadConstant({ primitive: 3, bits: String(tableId) }, node);
+		const index = fn.callValues(OP.VALUE_OP, 211, [source, id], node);
+		const dispatch = (start, end) => {
+			if (end - start === 1) {
+				const jump = fn.emit(OP.JUMP);
+				if (start === cases.length) return jump;
+				targets.push({ clause: cases[start], jump });
+				return;
+			}
+			const mid = (start + end) >>> 1;
+			const pivot = fn.loadConstant({ primitive: 1, bits: String(mid) }, node);
+			const lower = this.compiler.primitiveLanguage.op(fn, 1, 13, index, pivot, node);
+			const upper = fn.emit(OP.JUMP_FALSE, lower);
+			dispatch(start, mid);
+			fn.patch(upper);
+			return dispatch(mid, end);
+		};
+		return dispatch(0, cases.length + 1);
+	}
 	switch(fn,node){
 		const discriminant=fn.expression(node.expression),clauses=node.caseBlock.clauses,targets=[];
 		fn.scopes.push(new Map());
 		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
-		let defaultClause;
-		for(const clause of clauses){
-			if(ts.isDefaultClause(clause)){defaultClause=clause;continue;}
-			const value=fn.expression(clause.expression),matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);
-			const next=fn.emit(OP.JUMP_FALSE,matches);targets.push({clause,jump:fn.emit(OP.JUMP)});fn.patch(next);
+		const defaultClause = clauses.find(ts.isDefaultClause);
+		const cases = clauses.filter(ts.isCaseClause);
+		const table = this.compiler.packageVersion === 38 && this.compiler.sdk ? switchTable(cases) : undefined;
+		let otherwise;
+		if (table !== undefined) {
+			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets);
+		} else {
+			// Evaluate effectful expressions only on the original unmatched path.
+			for(const clause of cases){
+				const value=fn.expression(clause.expression),matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);
+				const next=fn.emit(OP.JUMP_FALSE,matches);targets.push({clause,jump:fn.emit(OP.JUMP)});fn.patch(next);
+			}
+			otherwise=fn.emit(OP.JUMP);
 		}
-		const otherwise=fn.emit(OP.JUMP),scope={kind:'switch',finalizerDepth:fn.finalizers.length,breaks:[]};fn.loops.push(scope);
+		const scope={kind:'switch',finalizerDepth:fn.finalizers.length,breaks:[]};fn.loops.push(scope);
 		for(const clause of clauses){
 			for(const target of targets)if(target.clause===clause)fn.patch(target.jump);
 			if(clause===defaultClause)fn.patch(otherwise);
 			for(const statement of clause.statements)fn.statement(statement);
 		}
 		fn.loops.pop();if(!defaultClause)fn.patch(otherwise);for(const exit of scope.breaks)fn.patch(exit);fn.scopes.pop();
+	}
+	// Follow only immutable lexical aliases. The expression itself still runs,
+	// so TDZ failures, argument evaluation and generator identity are unchanged.
+	generatorOrigin(node) {
+		const seen = new Set();
+		for (;;) {
+			while (ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+			if (!ts.isIdentifier(node)) return node;
+			const symbol = this.compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+			if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isIdentifier(decl.name) ||
+				!ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const)) return node;
+			if (symbol.declarations?.length !== 1 || seen.has(symbol)) return;
+			seen.add(symbol);
+			node = decl.initializer;
+		}
+	}
+	// Nested function declarations have writable cells. A direct-only binding
+	// cannot be reassigned or escape through an alias, even in another closure.
+	directOnly(declaration) {
+		if (!declaration.name) return false;
+		const symbol = this.compiler.resolveSymbol(declaration.name);
+		if (symbol?.declarations?.length !== 1) return false;
+		const escapes = child => {
+			if (ts.isIdentifier(child) && child !== declaration.name && child.text === declaration.name.text &&
+				this.compiler.resolveSymbol(child) === symbol)
+				return !ts.isCallExpression(child.parent) || child.parent.expression !== child;
+			return ts.forEachChild(child, escapes);
+		};
+		return !escapes(declaration.getSourceFile());
+	}
+	// Native generator instances have immutable iterator and next methods. A
+	// cursor skips only the unobserved IteratorResult inside synchronous for-of.
+	// Public next/return/throw and iterator closing still use the actual instance.
+	plainGenerator(fn, node, source) {
+		if (this.compiler.packageVersion !== 38) return false;
+		const last = fn.instructions.at(-1);
+		if (last?.[1] !== source) return false;
+		const call = this.generatorOrigin(node.expression);
+		if (!call || !ts.isCallExpression(call) || ts.isOptionalChain(call)) return false;
+		if (![OP.GENERATOR_CALL, OP.INVOKE, OP.INVOKE_ARRAY, OP.MOVE, OP.CELL_GET].includes(last[0])) return false;
+		const target = this.generatorOrigin(call.expression);
+		if (!target || (!ts.isIdentifier(target) && !ts.isFunctionExpression(target) &&
+			last[0] !== OP.GENERATOR_CALL)) return false;
+		const declaration = ts.isFunctionExpression(target) ? target : this.compiler.graph.functionDeclaration(target);
+		if (!declaration?.asteriskToken || !declaration.body ||
+			declaration.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+		const cache = this.generatorCursors ??= new WeakMap();
+		if (!cache.has(declaration)) {
+			// Computed keys still run in the enclosing generator. Only skip
+			// nested function bodies, whose delegated yields belong to them.
+			const delegates = child => {
+				if (ts.isYieldExpression(child) && child.asteriskToken) return true;
+				return ts.forEachChild(child, nested =>
+					!(ts.isFunctionLike(child) && nested === child.body) && delegates(nested));
+			};
+			cache.set(declaration, (ts.isFunctionExpression(declaration) || ts.isSourceFile(declaration.parent) ||
+				this.directOnly(declaration)) && !delegates(declaration.body));
+		}
+		return cache.get(declaration);
 	}
 	enumerate(fn,node){
 		const awaiting=ts.isForOfStatement(node)&&!!node.awaitModifier,collection=this.compiler.collectionLanguage;
@@ -74,7 +210,33 @@ export class ControlFlowLanguage {
 		fn.scopes.push(new Map());
 		const source=fn.expression(node.expression);
 		let record,start,value,exits,tail,indexing;
-		if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
+		if (indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+			this.compiler.libraryLanguage.use(fn, node);
+			// The proof excludes custom iterators and sparse writes. Re-read the
+			// length after every body, including push, pop and truncation.
+			const index = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
+			const length = fn.register(node), more = fn.register(node);
+			value = fn.register(node);
+			record = { builtin: true };
+			start = fn.instructions.length;
+			fn.emit(OP.SEQ_OP, length, source, 0);
+			fn.emit(OP.LT, more, index, length);
+			exits = [fn.emit(OP.JUMP_FALSE, more)];
+			fn.emit(OP.SEQ_GET, value, source, index);
+			fn.emit(OP.UNBOX, value, value, REP.NUMBER, node);
+			fn.emit(OP.ADD, index, index, one);
+		} else if (!isIn && !awaiting && this.plainGenerator(fn, node, source)) {
+			protocol.use(fn, node);
+			record = { iterator: source, builtin: false, awaiting: false };
+			start = fn.instructions.length;
+			value = fn.register(node);
+			const done = fn.register(node);
+			fn.emit(OP.GENERATOR_RESUME, value, 3, (1 << 16) | source, node);
+			fn.emit(OP.GENERATOR_RESUME, done, 4, (1 << 16) | source, node);
+			const enter = fn.emit(OP.JUMP_FALSE, done);
+			exits = [fn.emit(OP.JUMP)];
+			fn.patch(enter);
+		} else if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
 		else{
 			record=isIn?{iterator:collection.iterator(fn,source,4,node),builtin:true,awaiting:false}:protocol.prepare(fn,source,node,awaiting,type);
 			start=fn.instructions.length;const step=isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);

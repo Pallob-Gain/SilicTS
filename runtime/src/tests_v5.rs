@@ -365,7 +365,7 @@ fn v5_file_size_does_not_relax_legacy_or_executable_prefix_limits() {
     // Constants alone exceed the executable prefix, while the whole v5 file stays under8MiB.
     package
         .constants
-        .extend((0..17).map(|_| Value::String("x".repeat(65536))));
+        .extend((0..17).map(|_| Value::String("x".repeat(65536).into())));
     let bytes = encode(&package);
     assert!(bytes.len() > MAX_EXECUTABLE_BYTES && bytes.len() < MAX_PACKAGE_BYTES);
     assert!(Package::from_bytes(&bytes)

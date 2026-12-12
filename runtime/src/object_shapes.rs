@@ -320,6 +320,7 @@ impl Properties {
             _ => false,
         }
     }
+    #[cfg(test)]
     pub fn native_scalar(&self, key: &str, kind: u8) -> Option<u64> {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {
@@ -328,6 +329,7 @@ impl Properties {
         let _ = (key, kind);
         None
     }
+    #[cfg(test)]
     pub fn set_native_scalar(&mut self, key: &str, kind: u8, bits: u64) -> bool {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {
@@ -385,6 +387,7 @@ impl Properties {
     pub fn retain(&mut self, predicate: impl FnMut(&Property) -> bool) {
         self.dictionary().retain(predicate);
     }
+    #[cfg(test)]
     pub fn shape_id(&self) -> Option<u32> {
         match self {
             Self::Shaped { shape, .. } => Some(shape.id),
@@ -398,16 +401,6 @@ impl Properties {
             Self::Packed(data) => data.layout.fields()[..data.len()]
                 .iter()
                 .position(|field| &*field.key == key),
-            _ => None,
-        }
-    }
-    pub fn guarded_slot(&self, shape_id: u32, slot: usize, key: &str) -> Option<&Value> {
-        match self {
-            Self::Shaped { shape, slots }
-                if shape.id == shape_id && shape.keys.get(slot).is_some_and(|v| &**v == key) =>
-            {
-                slots.get(slot)
-            }
             _ => None,
         }
     }
@@ -540,12 +533,11 @@ impl Shapes {
             *previous.next.borrow_mut() = Some(Rc::downgrade(shape));
         }
     }
-    fn append(&mut self, previous: &Shape, key: &str) -> Option<Rc<Shape>> {
-        if previous.keys.len() >= MAX_FIELDS {
-            return None;
-        }
+    // A cached successor was created by appending exactly one absent key.
+    // Reuse this fact for plain data insertion without searching every slot.
+    pub(crate) fn cached_successor(&self, previous: &Shape, key: &str) -> Option<Rc<Shape>> {
         let matches = |shape: &Rc<Shape>| shape.keys.last().is_some_and(|last| &**last == key);
-        let cached = if previous.keys.is_empty() {
+        if previous.keys.is_empty() {
             self.root_next
                 .iter()
                 .flatten()
@@ -558,8 +550,13 @@ impl Shapes {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .filter(matches)
-        };
-        if let Some(shape) = cached {
+        }
+    }
+    fn append(&mut self, previous: &Shape, key: &str) -> Option<Rc<Shape>> {
+        if previous.keys.len() >= MAX_FIELDS {
+            return None;
+        }
+        if let Some(shape) = self.cached_successor(previous, key) {
             return Some(self.remember(shape));
         }
         let mut hash = previous.hash;
@@ -646,7 +643,13 @@ impl Shapes {
                 return;
             }
         }
-        properties.push(Property::data(key.into(), value));
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Properties::Packed(data) = properties {
+            if data.push(key, &value) { return; }
+        }
+        // The packed fast path borrows the schema key. Materialize a key
+        // only when the resulting dictionary actually owns it.
+        properties.dictionary().push(Property::data(key.into(), value));
     }
     pub fn cached_slot(
         &mut self,

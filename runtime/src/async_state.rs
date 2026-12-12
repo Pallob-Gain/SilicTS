@@ -20,25 +20,324 @@ pub(super) enum Callable {
         reject: bool,
     },
 }
-#[derive(Clone, Debug)]
+// Owned observation at the existing await, reaction and thread boundaries.
+// Adoption stays pending until the forwarding job runs.
+#[derive(Debug)]
 pub(super) enum Settlement {
     Pending,
     Fulfilled(Value),
     Rejected(Value),
-    Adopt(Rc<RefCell<Promise>>),
 }
+
+// The scheduler clock is needed only while the promise can still settle.
+// Keeping it and the flags inside their respective variants avoids a second
+// word of metadata on both Xtensa and desktop. Managed payloads stay inline.
+#[derive(Clone, Debug)]
+pub(super) enum PromiseState {
+    Pending {
+        clock: Option<Rc<std::cell::Cell<u64>>>,
+        handled: bool,
+    },
+    Adopt {
+        next: Rc<RefCell<Promise>>,
+        forwarding: bool,
+        handled: bool,
+    },
+    Number {
+        value: f64,
+        handled: bool,
+    },
+    Bool {
+        value: bool,
+        handled: bool,
+    },
+    Primitive {
+        value: super::primitives::Primitive,
+        handled: bool,
+    },
+    Fulfilled {
+        value: Value,
+        handled: bool,
+    },
+    Rejected {
+        value: Value,
+        handled: bool,
+    },
+}
+
+impl PromiseState {
+    fn fulfilled(value: Value, handled: bool) -> Self {
+        match value {
+            Value::Number(value) => Self::Number { value, handled },
+            Value::Bool(value) => Self::Bool { value, handled },
+            Value::Primitive(value) => Self::Primitive { value, handled },
+            value => Self::Fulfilled { value, handled },
+        }
+    }
+
+    fn set_handled(&mut self, observed: bool) {
+        let handled = match self {
+            Self::Pending { handled, .. }
+            | Self::Adopt { handled, .. }
+            | Self::Number { handled, .. }
+            | Self::Bool { handled, .. }
+            | Self::Primitive { handled, .. }
+            | Self::Fulfilled { handled, .. }
+            | Self::Rejected { handled, .. } => handled,
+        };
+        *handled = observed;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Promise {
-    pub state: Settlement,
-    pub handled: bool,
+    pub state: PromiseState,
     pub order: u64,
-    pub adoption_stage: u8,
-    clock: Rc<std::cell::Cell<u64>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Promise>() <= std::mem::size_of::<Value>() + 16);
+
+impl Promise {
+    // Pending adoption only becomes ready after its forwarding job. Readiness
+    // checks must never clone a settled payload just to inspect its tag.
+    pub fn ready(&self) -> bool {
+        !matches!(
+            self.state,
+            PromiseState::Pending { .. } | PromiseState::Adopt { .. }
+        )
+    }
+
+    pub fn mark_handled(&mut self) {
+        self.state.set_handled(true);
+    }
+
+    // Disposal severs pending resolvers as well as managed payloads. An
+    // outstanding completion cannot advance the discarded scheduler's clock.
+    pub fn clear(&mut self) {
+        self.state = PromiseState::Pending {
+            clock: None,
+            handled: false,
+        };
+    }
+}
+
+// A suspended frame owns every managed root until resume or cancellation.
+// Only identical actual scalar tags can share a lane. In particular Number,
+// f64 and u64 have distinct tags even though the bits occupy the same width.
+// Absent indices are uninitialized, distinct from runs of explicit undefined.
+const LANE_BYTES: usize = std::mem::size_of::<Value>();
+#[derive(Debug)]
+pub(super) enum SavedSlot {
+    // Inclusive first and last indices. Only Undefined repeats in this form.
+    Value(u8, u8, Value),
+    // Inclusive indices, scalar tag and naturally aligned native words.
+    U8(u8, u8, u8, [u8; LANE_BYTES]),
+    U16(u8, u8, u8, [u16; LANE_BYTES / 2]),
+    U32(u8, u8, u8, [u32; LANE_BYTES / 4]),
+    U64(u8, u8, u8, [u64; LANE_BYTES / 8]),
+}
+
+// Adding numeric lanes must not cost a byte in existing sparse frames.
+const _: () = assert!(
+    std::mem::size_of::<SavedSlot>() <= std::mem::size_of::<(u8, u8, Value)>()
+);
+
+impl SavedSlot {
+    const HOLE: u8 = 13;
+    const UNDEFINED: u8 = 14;
+
+    // Same scalar tags as scalar_parts. A noncanonical primitive stays in
+    // an ordinary slot rather than losing high bits on a narrow store.
+    #[inline]
+    fn tag(value: &Option<Value>) -> u8 {
+        match value {
+            None => Self::HOLE,
+            Some(Value::Undefined) => Self::UNDEFINED,
+            Some(Value::Number(_)) => 11,
+            Some(Value::Bool(_)) => 12,
+            Some(Value::Primitive(p)) => match p.kind {
+                1 | 2 if p.bits <= u8::MAX as u64 => p.kind,
+                3 | 4 if p.bits <= u16::MAX as u64 => p.kind,
+                5 | 6 | 9 if p.bits <= u32::MAX as u64 => p.kind,
+                7 | 8 | 10 => p.kind,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    fn run(input: &[Option<Value>]) -> (u8, usize) {
+        let tag = Self::tag(&input[0]);
+        let capacity = match tag {
+            Self::HOLE | Self::UNDEFINED => input.len(),
+            1 | 2 | 12 => LANE_BYTES,
+            3 | 4 => LANE_BYTES / 2,
+            5 | 6 | 9 => LANE_BYTES / 4,
+            7 | 8 | 10 | 11 => LANE_BYTES / 8,
+            _ => return (0, 1),
+        };
+        let mut n = 1;
+        while n < capacity.min(input.len()) && Self::tag(&input[n]) == tag {
+            n += 1;
+        }
+        (tag, n)
+    }
+
+    fn pack(first: u8, last: u8, tag: u8, run: &mut [Option<Value>]) -> Self {
+        // Singletons reuse their existing Value, with no conversion.
+        if first == last || tag == Self::UNDEFINED {
+            return Self::Value(first, last, run[0].take().expect("initialized run"));
+        }
+        fn words<T: Copy + Default, const N: usize>(
+            run: &[Option<Value>], word: impl Fn(u64) -> T,
+        ) -> [T; N] {
+            let mut data = [T::default(); N];
+            debug_assert!(run.len() <= N);
+            for (dst, value) in data.iter_mut().zip(run) {
+                *dst = word(super::aot::scalar_parts(value.as_ref().unwrap()).1);
+            }
+            data
+        }
+        match tag {
+            1 | 2 | 12 => Self::U8(first, last, tag, words(run, |v| v as u8)),
+            3 | 4 => Self::U16(first, last, tag, words(run, |v| v as u16)),
+            5 | 6 | 9 => Self::U32(first, last, tag, words(run, |v| v as u32)),
+            7 | 8 | 10 | 11 => Self::U64(first, last, tag, words(run, |v| v)),
+            _ => unreachable!("not a numeric lane"),
+        }
+    }
+
+    fn restore(self, registers: &mut [Option<Value>]) {
+        fn unpack<T: Copy + Into<u64>>(
+            registers: &mut [Option<Value>], first: u8, last: u8, kind: u8, data: &[T],
+        ) {
+            let run = &mut registers[first as usize..=last as usize];
+            debug_assert!(run.len() <= data.len());
+            for (item, word) in run.iter_mut().zip(data) {
+                let bits = (*word).into();
+                *item = Some(match kind {
+                    11 => Value::Number(f64::from_bits(bits)),
+                    12 => Value::Bool(bits != 0),
+                    _ => Value::Primitive(super::primitives::Primitive { kind, bits }),
+                });
+            }
+        }
+        match self {
+            Self::Value(first, last, value) => {
+                registers[first as usize] = Some(value);
+                for item in &mut registers[first as usize + 1..last as usize + 1] {
+                    *item = Some(Value::Undefined);
+                }
+            }
+            Self::U8(i, j, tag, data) => unpack(registers, i, j, tag, &data),
+            Self::U16(i, j, tag, data) => unpack(registers, i, j, tag, &data),
+            Self::U32(i, j, tag, data) => unpack(registers, i, j, tag, &data),
+            Self::U64(i, j, tag, data) => unpack(registers, i, j, tag, &data),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum SavedRegisters {
+    Dense(Box<[Option<Value>]>),
+    Sparse { len: u16, slots: Box<[SavedSlot]> },
+}
+
+// Generator quota accounting includes the size of the frame header. Neither
+// that charge nor the logical register-capacity charge changes with packing.
+const _: () = assert!(
+    std::mem::size_of::<SavedRegisters>() == std::mem::size_of::<Vec<Option<Value>>>()
+);
+
+impl Default for SavedRegisters {
+    fn default() -> Self {
+        Self::Dense(Box::default())
+    }
+}
+
+impl SavedRegisters {
+    pub fn save(mut registers: Vec<Option<Value>>, may_pack: bool) -> Self {
+        // Active await/generator frames are allocated at their exact length.
+        // Keep that allocation for short frames and hot immediate resumptions.
+        let len = registers.len();
+        if !may_pack || !(32..=256).contains(&len) {
+            return Self::Dense(registers.into_boxed_slice());
+        }
+        // Stop as soon as retained slot bytes cannot halve. Count before
+        // moving any roots, so even a failed reservation reuses the dense frame.
+        let limit = std::mem::size_of_val(registers.as_slice())
+            / (2 * std::mem::size_of::<SavedSlot>());
+        let mut count = 0;
+        let mut offset = 0;
+        while offset < len {
+            let (tag, n) = SavedSlot::run(&registers[offset..]);
+            if tag != SavedSlot::HOLE {
+                count += 1;
+                if count > limit {
+                    return Self::Dense(registers.into_boxed_slice());
+                }
+            }
+            offset += n;
+        }
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(count).is_err() {
+            return Self::Dense(registers.into_boxed_slice());
+        }
+        let mut offset = 0;
+        while offset < len {
+            let (tag, n) = SavedSlot::run(&registers[offset..]);
+            let end = offset + n;
+            if tag != SavedSlot::HOLE {
+                slots.push(SavedSlot::pack(
+                    offset as u8, (end - 1) as u8, tag, &mut registers[offset..end],
+                ));
+            }
+            offset = end;
+        }
+        debug_assert_eq!(slots.len(), count);
+        Self::Sparse {
+            len: len as u16,
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    pub fn restore(self) -> Result<Vec<Option<Value>>> {
+        let (len, slots) = match self {
+            Self::Dense(registers) => return Ok(registers.into_vec()),
+            Self::Sparse { len, slots } => (len as usize, slots),
+        };
+        let mut registers = Vec::new();
+        registers
+            .try_reserve_exact(len)
+            .map_err(|_| "suspended frame allocation failed")?;
+        registers.resize_with(len, || None);
+        for slot in slots.into_vec() {
+            slot.restore(&mut registers);
+        }
+        Ok(registers)
+    }
+
+    // GC and quota scans only need roots and charged payloads. Numeric lanes
+    // and extra Undefined slots contain neither, so scans never expand them.
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        let (dense, sparse): (&[_], &[_]) = match self {
+            Self::Dense(registers) => (registers, &[]),
+            Self::Sparse { slots, .. } => (&[], slots),
+        };
+        dense
+            .iter()
+            .flatten()
+            .chain(sparse.iter().filter_map(|slot| match slot {
+                SavedSlot::Value(_, _, value) => Some(value),
+                _ => None,
+            }))
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Task {
     pub function: usize,
-    pub registers: Vec<Option<Value>>,
+    pub registers: SavedRegisters,
     pub pc: usize,
     pub await_pc: usize,
     pub destination: usize,
@@ -125,11 +424,36 @@ impl Scheduler {
     }
 
     fn prune_promises(&mut self) {
+        drop(self.reclaim_promises(false));
+    }
+
+    // Keep at most one allocation, only during a new registration. A sole
+    // registry owner, no weak observers, and a fulfilled scalar guarantee
+    // that no identity or managed edge can escape into the new promise.
+    fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
+        let mut spare = None;
         self.promises.retain(|p| {
-            Rc::strong_count(p) > 1
-                || matches!(p.borrow().state, Settlement::Adopt(_))
-                || (!p.borrow().handled && matches!(settlement(p), Settlement::Rejected(_)))
+            if Rc::strong_count(p) != 1 {
+                return true;
+            }
+            let promise = p.borrow();
+            match &promise.state {
+                PromiseState::Adopt { .. } => true,
+                PromiseState::Rejected { handled, .. } => !handled,
+                PromiseState::Number { .. }
+                | PromiseState::Bool { .. }
+                | PromiseState::Primitive { .. }
+                | PromiseState::Fulfilled {
+                    value: Value::Null | Value::Undefined,
+                    ..
+                } if reuse && spare.is_none() && Rc::weak_count(p) == 0 => {
+                    spare = Some(p.clone());
+                    false
+                }
+                _ => false,
+            }
         });
+        spare
     }
 
     pub fn storage_bytes(&self) -> usize {
@@ -184,15 +508,16 @@ impl Scheduler {
             }
         }
         for p in &self.promises {
-            if let Settlement::Fulfilled(value) | Settlement::Rejected(value) = &p.borrow().state {
+            if let PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } =
+                &p.borrow().state
+            {
                 bytes += value.string_bytes();
             }
         }
         for task in &self.tasks {
             bytes += task
                 .registers
-                .iter()
-                .flatten()
+                .values()
                 .map(Value::string_bytes)
                 .sum::<usize>();
         }
@@ -231,20 +556,53 @@ impl Scheduler {
         }
     }
     pub fn promise(&mut self) -> Result<Rc<RefCell<Promise>>> {
-        self.prune_promises();
+        self.register_promise(PromiseState::Pending {
+            clock: Some(self.clock.clone()),
+            handled: false,
+        })
+    }
+
+    pub fn settled_promise(&mut self, value: Value, reject: bool) -> Result<Rc<RefCell<Promise>>> {
+        match (reject, value) {
+            // Promise.resolve and raw await preserve a Promise operand's identity.
+            (false, Value::Promise(p)) => Ok(p),
+            (false, value) => self.register_promise(PromiseState::fulfilled(value, false)),
+            (true, value) => self.register_promise(PromiseState::Rejected {
+                value,
+                handled: false,
+            }),
+        }
+    }
+
+    fn register_promise(&mut self, state: PromiseState) -> Result<Rc<RefCell<Promise>>> {
+        let spare = self.reclaim_promises(true);
         if self.promises.len() >= MAX_ASYNC {
             return Err("live promise limit exceeded (256)".into());
         }
-        let p = Rc::new(RefCell::new(Promise {
-            state: Settlement::Pending,
-            handled: false,
-            order: 0,
-            adoption_stage: 0,
-            clock: self.clock.clone(),
-        }));
+        // Preserve the pending-then-settle order and the logical allocation
+        // counter used for quota invalidation and GC, even when reusing storage.
+        let order = if matches!(state, PromiseState::Pending { .. }) {
+            0
+        } else {
+            self.next_order()
+        };
+        let initial = RefCell::new(Promise { state, order });
+        let p = if let Some(mut spare) = spare {
+            *Rc::get_mut(&mut spare).expect("exclusive pruned promise") = initial;
+            spare
+        } else {
+            Rc::new(initial)
+        };
         self.promises.push(p.clone());
         self.allocations = self.allocations.saturating_add(1);
         Ok(p)
+    }
+
+    pub fn register_wait(&self, waiting: &RefCell<Promise>) -> (u64, u64) {
+        let mut promise = waiting.borrow_mut();
+        promise.mark_handled();
+        let registered = self.next_order();
+        (registered, if promise.ready() { registered } else { 0 })
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
         self.closures.retain(|v| v.strong_count() > 0);
@@ -332,7 +690,7 @@ impl Scheduler {
         }
         self.tasks
             .iter()
-            .any(|t| !matches!(settlement(&t.waiting), Settlement::Pending))
+            .any(|t| t.waiting.borrow().ready())
             || self
                 .timers
                 .iter()
@@ -348,7 +706,7 @@ impl Scheduler {
             || self
                 .tasks
                 .iter()
-                .any(|t| !matches!(settlement(&t.waiting), Settlement::Pending))
+                .any(|t| t.waiting.borrow().ready())
     }
     pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
         self.promises
@@ -356,19 +714,18 @@ impl Scheduler {
             .enumerate()
             .filter_map(|(i, p)| {
                 let promise = p.borrow();
-                let Settlement::Adopt(next) = &promise.state else {
+                let PromiseState::Adopt {
+                    next, forwarding, ..
+                } = &promise.state
+                else {
                     return None;
                 };
-                if promise.adoption_stage == 0 {
+                if !forwarding {
                     return Some((i, (promise.order, promise.order)));
                 }
                 let next = next.borrow();
-                match next.state {
-                    Settlement::Fulfilled(_) | Settlement::Rejected(_) => {
-                        Some((i, (promise.order.max(next.order), promise.order)))
-                    }
-                    _ => None,
-                }
+                next.ready()
+                    .then_some((i, (promise.order.max(next.order), promise.order)))
             })
             .min_by_key(|(_, key)| *key)
     }
@@ -380,13 +737,7 @@ impl Scheduler {
         if self.reactions.len() >= MAX_ASYNC {
             return Err("pending Promise reaction limit exceeded (256)".into());
         }
-        waiting.borrow_mut().handled = true;
-        let registered_order = self.next_order();
-        let ready_order = if matches!(settlement(&waiting), Settlement::Pending) {
-            0
-        } else {
-            registered_order
-        };
+        let (registered_order, ready_order) = self.register_wait(&waiting);
         self.reactions.push_back(Reaction {
             waiting,
             registered_order,
@@ -404,31 +755,37 @@ impl Scheduler {
                     Some((i, (reaction.ready_order, reaction.registered_order)))
                 } else {
                     let promise = reaction.waiting.borrow();
-                    match promise.state {
-                        Settlement::Fulfilled(_) | Settlement::Rejected(_) => {
-                            Some((i, (promise.order, reaction.registered_order)))
-                        }
-                        _ => None,
-                    }
+                    promise
+                        .ready()
+                        .then_some((i, (promise.order, reaction.registered_order)))
                 }
             })
             .min_by_key(|(_, key)| *key)
     }
     pub fn run_adoption(&mut self, index: usize) {
         let promise = self.promises[index].clone();
-        let next = match &promise.borrow().state {
-            Settlement::Adopt(next) => next.clone(),
+        let (next, forwarding, handled) = match &promise.borrow().state {
+            PromiseState::Adopt {
+                next,
+                forwarding,
+                handled,
+            } => (next.clone(), *forwarding, *handled),
             _ => return,
         };
-        let stage = promise.borrow().adoption_stage;
         let order = self.next_order();
-        if stage == 0 {
-            next.borrow_mut().handled = true;
+        if !forwarding {
+            next.borrow_mut().mark_handled();
             let mut p = promise.borrow_mut();
-            p.adoption_stage = 1;
+            let PromiseState::Adopt { forwarding, .. } = &mut p.state else {
+                unreachable!()
+            };
+            *forwarding = true;
             p.order = order;
         } else {
-            let state = next.borrow().state.clone();
+            // The forwarded value belongs to the source. Whether a rejection
+            // has been observed belongs to this particular adopting promise.
+            let mut state = next.borrow().state.clone();
+            state.set_handled(handled);
             let mut p = promise.borrow_mut();
             p.state = state;
             p.order = order;
@@ -437,11 +794,16 @@ impl Scheduler {
     pub fn rejected(&mut self) -> Option<Value> {
         self.prune_promises();
         for p in &self.promises {
-            if !p.borrow().handled {
-                if let Settlement::Rejected(value) = settlement(&p) {
-                    p.borrow_mut().handled = true;
-                    return Some(value);
-                }
+            let promise = p.borrow();
+            if let PromiseState::Rejected {
+                value,
+                handled: false,
+            } = &promise.state
+            {
+                let reason = value.clone();
+                drop(promise);
+                p.borrow_mut().mark_handled();
+                return Some(reason);
             }
         }
         None
@@ -449,32 +811,49 @@ impl Scheduler {
 }
 pub(super) fn settlement(p: &Rc<RefCell<Promise>>) -> Settlement {
     match &p.borrow().state {
-        Settlement::Adopt(_) => Settlement::Pending,
-        state => state.clone(),
+        PromiseState::Pending { .. } | PromiseState::Adopt { .. } => Settlement::Pending,
+        PromiseState::Number { value, .. } => Settlement::Fulfilled(Value::Number(*value)),
+        PromiseState::Bool { value, .. } => Settlement::Fulfilled(Value::Bool(*value)),
+        PromiseState::Primitive { value, .. } => Settlement::Fulfilled(Value::Primitive(*value)),
+        PromiseState::Fulfilled { value, .. } => Settlement::Fulfilled(value.clone()),
+        PromiseState::Rejected { value, .. } => Settlement::Rejected(value.clone()),
     }
 }
 pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
-    if !matches!(p.borrow().state, Settlement::Pending) {
+    let pending = p.borrow();
+    let PromiseState::Pending {
+        clock: Some(clock),
+        handled,
+    } = &pending.state
+    else {
         return;
-    }
+    };
+    let handled = *handled;
     let state = if reject {
-        Settlement::Rejected(value)
+        PromiseState::Rejected { value, handled }
     } else if let Value::Promise(next) = value {
         if Rc::ptr_eq(p, &next) {
-            Settlement::Rejected(Value::Error(Rc::new(super::ErrorValue {
-                name: "TypeError",
-                message: "Promise cannot resolve to itself".into(),
-                errors: None,
-            })))
+            PromiseState::Rejected {
+                value: Value::Error(Rc::new(super::ErrorValue {
+                    name: "TypeError",
+                    message: "Promise cannot resolve to itself".into(),
+                    errors: None,
+                })),
+                handled,
+            }
         } else {
-            Settlement::Adopt(next)
+            PromiseState::Adopt {
+                next,
+                forwarding: false,
+                handled,
+            }
         }
     } else {
-        Settlement::Fulfilled(value)
+        PromiseState::fulfilled(value, handled)
     };
-    let clock = p.borrow().clock.clone();
     let order = clock.get().saturating_add(1);
     clock.set(order);
+    drop(pending);
     let mut promise = p.borrow_mut();
     promise.order = order;
     promise.state = state;
@@ -488,7 +867,7 @@ impl Drop for Scheduler {
             *cell.borrow_mut() = Value::Null;
         }
         for p in &self.promises {
-            p.borrow_mut().state = Settlement::Pending;
+            p.borrow_mut().clear();
         }
         self.tasks.clear();
         self.timers.clear();
@@ -501,17 +880,151 @@ pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
         return Some((task.ready_order, task.registered_order));
     }
     let promise = task.waiting.borrow();
-    match promise.state {
-        Settlement::Fulfilled(_) | Settlement::Rejected(_) => {
-            Some((promise.order, task.registered_order))
-        }
-        _ => None,
-    }
+    promise.ready().then_some((promise.order, task.registered_order))
 }
 // uVM async scheduler regression tests.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_frames_retain_aliases_and_distinguish_holes_from_undefined() {
+        let cell = Rc::new(RefCell::new(Value::Null));
+        let mut registers = vec![None; 256];
+        registers[0] = Some(Value::Cell(cell.clone()));
+        registers[1] = Some(Value::Cell(cell.clone()));
+        registers[2..87].fill(Some(Value::Undefined));
+        registers[88] = Some(Value::String("saved".into()));
+        registers[254..].fill(Some(Value::Undefined));
+        let saved = SavedRegisters::save(registers, true);
+        let SavedRegisters::Sparse { len, slots } = &saved else {
+            panic!("expected sparse frame")
+        };
+        assert_eq!((*len, slots.len()), (256, 5));
+        assert_eq!(Rc::strong_count(&cell), 3);
+        assert_eq!(saved.values().map(Value::string_bytes).sum::<usize>(), 5);
+        let restored = saved.restore().unwrap();
+        assert_eq!(restored.len(), 256);
+        for (i, slot) in restored.iter().enumerate() {
+            match i {
+                0 | 1 => assert!(matches!(slot, Some(Value::Cell(c)) if Rc::ptr_eq(c, &cell))),
+                2..=86 | 254..=255 => assert!(matches!(slot, Some(Value::Undefined))),
+                88 => assert!(matches!(slot, Some(Value::String(s)) if s == "saved")),
+                _ => assert!(slot.is_none()),
+            }
+        }
+        drop(restored);
+        assert_eq!(Rc::strong_count(&cell), 1);
+    }
+
+    #[test]
+    fn numeric_lanes_restore_exact_tags_bits_holes_and_roots() {
+        use crate::primitives::Primitive;
+        let mut registers = vec![None; 256];
+        let cell = Rc::new(RefCell::new(Value::Null));
+        registers[0] = Some(Value::Cell(cell.clone()));
+        registers[1..10].fill(Some(Value::Bool(false)));
+        registers[2] = Some(Value::Bool(true));
+        registers[10..20].fill(Some(Value::Number(-0.0)));
+        registers[12] = Some(Value::Number(f64::from_bits(0x7ff8_0000_0000_1234)));
+        for (i, high) in [
+            0xff, 0x80, 0xffff, 0x8000, 0xffff_ffff, 0x8000_0000, u64::MAX,
+            1 << 63, 0x7fc0_4321, 0xfff8_0000_0000_1234,
+        ].into_iter().enumerate() {
+            let start = 20 + 10 * i;
+            for (index, slot) in registers[start..start + 10].iter_mut().enumerate() {
+                let bits = if index % 2 == 0 { high } else { index as u64 };
+                *slot = Some(Value::Primitive(Primitive::new((i + 1) as u8, bits).unwrap()));
+            }
+        }
+        // An out-of-contract internal value cannot silently narrow.
+        registers[120..122].fill(Some(Value::Primitive(Primitive { kind: 1, bits: 256 })));
+        registers[123..180].fill(Some(Value::Undefined));
+        registers[180] = Some(Value::String("saved".into()));
+        registers[181] = Some(Value::Cell(cell.clone()));
+        registers[251..].fill(Some(Value::Number(f64::INFINITY)));
+        registers[255] = Some(Value::Number(f64::NEG_INFINITY));
+
+        let saved = SavedRegisters::save(registers.clone(), true);
+        let SavedRegisters::Sparse { slots, .. } = &saved else { panic!("expected lanes") };
+        assert!(slots.iter().any(|s| matches!(s, SavedSlot::U8(..))));
+        assert!(slots.iter().any(|s| matches!(s, SavedSlot::U16(..))));
+        assert!(slots.iter().any(|s| matches!(s, SavedSlot::U32(..))));
+        assert!(slots.iter().any(|s| matches!(s, SavedSlot::U64(..))));
+        assert_eq!(saved.values().map(Value::string_bytes).sum::<usize>(), 5);
+        assert_eq!(saved.values().filter(|v| matches!(v, Value::Cell(_))).count(), 2);
+        assert_eq!(Rc::strong_count(&cell), 5);
+        let restored = saved.restore().unwrap();
+        assert_eq!(restored.len(), registers.len());
+        for (index, (a, b)) in registers.iter().zip(&restored).enumerate() {
+            match (a, b) {
+                (Some(Value::Cell(a)), Some(Value::Cell(b))) => assert!(Rc::ptr_eq(a, b)),
+                (Some(a), Some(b)) if crate::aot::scalar_parts(a).0 != 0 => {
+                    assert_eq!(crate::aot::scalar_parts(a), crate::aot::scalar_parts(b), "r{index}");
+                }
+                _ => assert_eq!(a, b, "r{index}"),
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_suspension_is_bounded_and_hot_paths_reuse_the_vector() {
+        for bits in [1, 8, 16, 32, 64] {
+            let value = match bits {
+                1 => Value::Bool(true),
+                8 => Value::Primitive(crate::primitives::Primitive::new(1, 255).unwrap()),
+                16 => Value::Primitive(crate::primitives::Primitive::new(3, 65535).unwrap()),
+                32 => Value::Primitive(crate::primitives::Primitive::new(9, 1 << 31).unwrap()),
+                _ => Value::Number(42.0),
+            };
+            let registers = vec![Some(value); 96];
+            let dense_bytes = std::mem::size_of_val(registers.as_slice());
+            let per_slot = LANE_BYTES / (bits / 8).max(1);
+            let retained = registers.len().div_ceil(per_slot) * std::mem::size_of::<SavedSlot>();
+            let saved = SavedRegisters::save(registers.clone(), true);
+            match &saved {
+                SavedRegisters::Sparse { slots, .. } => {
+                    eprintln!("96 x {bits} bits: {dense_bytes} dense bytes, {retained} suspended bytes");
+                    assert_eq!(std::mem::size_of_val(slots.as_ref()), retained);
+                    assert!(2 * retained <= dense_bytes);
+                }
+                SavedRegisters::Dense(_) => assert!(2 * retained > dense_bytes),
+            }
+            assert_eq!(saved.restore().unwrap(), registers);
+            let ptr = registers.as_ptr();
+            let hot = SavedRegisters::save(registers, false);
+            let restored = hot.restore().unwrap();
+            assert_eq!(restored.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn frames_reuse_dense_storage_and_bound_sparse_payloads() {
+        for (registers, may_pack) in [
+            (vec![None; 31], true),
+            (vec![None; 96], false),
+            (vec![Some(Value::Null); 256], true),
+            // Adjacent scalar widths match, but losing the tags would be unsafe.
+            ((0..96).map(|i| Some(if i % 2 == 0 {
+                Value::Number(1.0)
+            } else {
+                Value::Primitive(crate::primitives::Primitive::new(7, 1).unwrap())
+            })).collect(), true),
+        ] {
+            let ptr = registers.as_ptr();
+            let saved = SavedRegisters::save(registers, may_pack);
+            assert!(matches!(&saved, SavedRegisters::Dense(_)));
+            let restored = saved.restore().unwrap();
+            assert_eq!(restored.as_ptr(), ptr);
+        }
+        for fill in [None, Some(Value::Undefined)] {
+            let saved = SavedRegisters::save(vec![fill.clone(); 256], true);
+            assert!(matches!(&saved, SavedRegisters::Sparse { slots, .. } if slots.len() <= 1));
+            let restored = saved.restore().unwrap();
+            assert_eq!(restored.len(), 256);
+            assert!(restored.iter().all(|v| v.is_some() == fill.is_some()));
+        }
+    }
 
     // Independent graph-walk oracle for the original quota semantics. Keep it
     // deliberately different from the production registry scan: aliases and
@@ -529,7 +1042,7 @@ mod tests {
         );
         roots.extend(s.promises.iter().cloned().map(Value::Promise));
         for task in &s.tasks {
-            roots.extend(task.registers.iter().flatten().cloned());
+            roots.extend(task.registers.values().cloned());
         }
         for reaction in &s.reactions {
             roots.push(Value::Promise(reaction.waiting.clone()));
@@ -590,11 +1103,15 @@ mod tests {
                 Value::Promise(promise) => {
                     if seen.insert((2, Rc::as_ptr(&promise) as usize)) {
                         match &promise.borrow().state {
-                            Settlement::Fulfilled(value) | Settlement::Rejected(value) => {
-                                roots.push(value.clone())
+                            PromiseState::Fulfilled { value, .. }
+                            | PromiseState::Rejected { value, .. } => roots.push(value.clone()),
+                            PromiseState::Adopt { next, .. } => {
+                                roots.push(Value::Promise(next.clone()))
                             }
-                            Settlement::Adopt(next) => roots.push(Value::Promise(next.clone())),
-                            Settlement::Pending => {}
+                            PromiseState::Pending { .. }
+                            | PromiseState::Number { .. }
+                            | PromiseState::Bool { .. }
+                            | PromiseState::Primitive { .. } => {}
                         }
                     }
                 }
@@ -637,14 +1154,14 @@ mod tests {
         let adopted = s.promise().unwrap();
         settle(&adopted, Value::String("settled".into()), false);
         settle(&completion, Value::Promise(adopted.clone()), false);
+        let mut registers = vec![None; 96];
+        registers[0] = Some(callback.clone());
+        registers[4] = Some(cell.clone());
+        registers[7] = Some(Value::Promise(adopted.clone()));
+        registers[95] = Some(Value::String("task".into()));
         s.tasks.push_back(Task {
             function: 0,
-            registers: vec![
-                Some(callback.clone()),
-                Some(cell.clone()),
-                Some(Value::Promise(adopted.clone())),
-                Some(Value::String("task".into())),
-            ],
+            registers: SavedRegisters::save(registers, true),
             pc: 0,
             await_pc: 0,
             destination: 0,
@@ -781,7 +1298,10 @@ mod tests {
         };
         s.reaction(source.clone(), action(one)).unwrap();
         s.reaction(source.clone(), action(two)).unwrap();
-        assert!(source.borrow().handled);
+        assert!(matches!(
+            source.borrow().state,
+            PromiseState::Pending { handled: true, .. }
+        ));
         assert!(s.reaction_job().is_none());
         settle(&source, Value::Number(7.0), true);
         assert!(s.rejected().is_none());
@@ -821,6 +1341,196 @@ mod tests {
             .unwrap_err()
             .contains("limit"));
     }
+    #[test]
+    fn immediate_promises_keep_identity_order_and_one_shot_rejections() {
+        let mut s = Scheduler::default();
+        let ready = s.settled_promise(Value::Number(-0.0), false).unwrap();
+        assert_eq!(ready.borrow().order, 1);
+        assert!(ready.borrow().ready());
+        assert!(matches!(&ready.borrow().state,
+            PromiseState::Number { value, handled: false } if value.to_bits() == (-0.0f64).to_bits()));
+        let same = s
+            .settled_promise(Value::Promise(ready.clone()), false)
+            .unwrap();
+        assert!(Rc::ptr_eq(&ready, &same));
+        assert_eq!(s.allocations, 1);
+        assert_eq!(s.register_wait(&ready), (2, 2));
+        assert!(matches!(
+            ready.borrow().state,
+            PromiseState::Number { handled: true, .. }
+        ));
+
+        // Reject does not adopt an existing promise. An unhandled rejection
+        // remains reportable even after dropping the last application owner.
+        let rejected = s
+            .settled_promise(Value::Promise(ready.clone()), true)
+            .unwrap();
+        assert_eq!(rejected.borrow().order, 3);
+        drop(rejected);
+        let adopted = s.promise().unwrap();
+        assert_eq!(adopted.borrow().order, 0);
+        assert!(matches!(s.rejected(), Some(Value::Promise(p)) if Rc::ptr_eq(&p, &ready)));
+        assert!(s.rejected().is_none());
+        settle(&adopted, Value::Promise(ready.clone()), false);
+        assert_eq!(s.register_wait(&adopted), (5, 0));
+        assert!(!adopted.borrow().ready());
+        for expected in [false, true] {
+            let (index, _) = s.adoption_job().unwrap();
+            s.run_adoption(index);
+            assert_eq!(adopted.borrow().ready(), expected);
+        }
+        assert_eq!(adopted.borrow().order, 7);
+    }
+
+    #[test]
+    fn typed_promise_slots_preserve_scalar_bits_and_release_the_pending_clock() {
+        use super::super::primitives::Primitive;
+        let mut scheduler = Scheduler::default();
+        let inputs = [
+            Value::Number(f64::from_bits(0x7ff8_0123_4567_89ab)),
+            Value::Number(-0.0),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Primitive(Primitive {
+                kind: 7,
+                bits: u64::MAX,
+            }),
+            Value::Primitive(Primitive {
+                kind: 9,
+                bits: 0x8000_0000,
+            }),
+        ];
+        for input in inputs {
+            let direct = scheduler.settled_promise(input.clone(), false).unwrap();
+            assert_eq!(Rc::strong_count(&scheduler.clock), 1);
+            let deferred = scheduler.promise().unwrap();
+            assert_eq!(Rc::strong_count(&scheduler.clock), 2);
+            scheduler.register_wait(&deferred);
+            settle(&deferred, input.clone(), false);
+            assert_eq!(Rc::strong_count(&scheduler.clock), 1);
+            let forwarded = scheduler.promise().unwrap();
+            settle(&forwarded, Value::Promise(deferred.clone()), false);
+            assert_eq!(Rc::strong_count(&scheduler.clock), 1);
+            for _ in 0..2 {
+                let (index, _) = scheduler.adoption_job().unwrap();
+                scheduler.run_adoption(index);
+            }
+            for promise in [&direct, &deferred, &forwarded] {
+                let before = scheduler.clock.get();
+                settle(promise, Value::String("ignored".into()), true);
+                assert_eq!(scheduler.clock.get(), before);
+                assert!(matches!(
+                    promise.borrow().state,
+                    PromiseState::Number { .. }
+                        | PromiseState::Bool { .. }
+                        | PromiseState::Primitive { .. }
+                ));
+                let Settlement::Fulfilled(observed) = settlement(promise) else {
+                    panic!()
+                };
+                match (&input, observed) {
+                    (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                    (Value::Bool(a), Value::Bool(b)) => assert_eq!(*a, b),
+                    (Value::Primitive(a), Value::Primitive(b)) => {
+                        assert_eq!((a.kind, a.bits), (b.kind, b.bits))
+                    }
+                    _ => panic!("settlement changed the scalar type"),
+                }
+            }
+            assert_storage(&scheduler, 0);
+        }
+    }
+
+    #[test]
+    fn forwarded_rejection_keeps_the_adopters_own_handled_status() {
+        for registered in [None, Some(0), Some(1), Some(2)] {
+            let mut s = Scheduler::default();
+            let source = s
+                .settled_promise(Value::String("bad".into()), true)
+                .unwrap();
+            let adopted = s.promise().unwrap();
+            if registered == Some(0) {
+                s.register_wait(&adopted);
+            }
+            settle(&adopted, Value::Promise(source.clone()), false);
+            for stage in 1..=2 {
+                if registered == Some(stage) {
+                    s.register_wait(&adopted);
+                }
+                let (index, _) = s.adoption_job().unwrap();
+                s.run_adoption(index);
+                assert_eq!(adopted.borrow().ready(), stage == 2);
+            }
+            assert_storage(&s, 6);
+            assert_eq!(
+                s.rejected(),
+                registered.is_none().then(|| Value::String("bad".into()))
+            );
+            assert!(s.rejected().is_none());
+        }
+    }
+
+    #[test]
+    fn scalar_promise_reuse_is_exclusive_and_keeps_heap_charges() {
+        let mut s = Scheduler::default();
+        let first = s.settled_promise(Value::Bool(true), false).unwrap();
+        let live = s.settled_promise(Value::Number(2.0), false).unwrap();
+        assert!(!Rc::ptr_eq(&first, &live));
+        s.register_wait(&first);
+        let address = Rc::as_ptr(&first);
+        drop(first);
+        assert_eq!(s.storage_bound(), 0);
+        let replacement = s.settled_promise(Value::String("é".into()), false).unwrap();
+        assert_eq!(Rc::as_ptr(&replacement), address);
+        assert!(matches!(
+            replacement.borrow().state,
+            PromiseState::Fulfilled { handled: false, .. }
+        ));
+        assert_eq!(replacement.borrow().order, 4);
+        assert_eq!(s.allocations, 3);
+        assert_eq!(s.storage_bound(), 2);
+        assert_storage(&s, 2);
+        assert!(Rc::ptr_eq(&s.promises[0], &live));
+        assert!(Rc::ptr_eq(&s.promises[1], &replacement));
+
+        // Even a weak observer must see the old promise disappear.
+        let weak = Rc::downgrade(&live);
+        drop(live);
+        let pending = s.promise().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(!pending.borrow().ready());
+        assert_eq!(pending.borrow().order, 0);
+        assert_eq!(s.promises.len(), 2);
+    }
+
+    #[test]
+    fn full_registry_preserves_direct_resolution_and_rejects_new_jobs_before_ticking() {
+        let mut s = Scheduler::default();
+        let mut live = (0..MAX_ASYNC)
+            .map(|i| s.settled_promise(Value::Number(i as f64), false).unwrap())
+            .collect::<Vec<_>>();
+        assert!(s.settled_promise(Value::Undefined, true).is_err());
+        let same = s
+            .settled_promise(Value::Promise(live[0].clone()), false)
+            .unwrap();
+        assert!(Rc::ptr_eq(&live[0], &same));
+        assert_eq!(s.allocations, MAX_ASYNC as u64);
+        assert_eq!(s.clock.get(), MAX_ASYNC as u64);
+        let old = live.remove(17);
+        let address = Rc::as_ptr(&old);
+        drop(old);
+        let pending = s.promise().unwrap();
+        assert_eq!(Rc::as_ptr(&pending), address);
+        assert!(matches!(
+            pending.borrow().state,
+            PromiseState::Pending { clock: Some(_), .. }
+        ));
+        assert_eq!(s.promises.len(), MAX_ASYNC);
+        assert_eq!(s.allocations, MAX_ASYNC as u64 + 1);
+        settle(&pending, Value::Number(9.0), false);
+        assert_eq!(pending.borrow().order, MAX_ASYNC as u64 + 1);
+    }
+
     #[test]
     fn settled_promises_are_reclaimed_but_unhandled_rejections_are_retained() {
         let mut s = Scheduler::default();
@@ -866,7 +1576,7 @@ mod tests {
         let mut s = Scheduler::default();
         let mut keep = Vec::new();
         for _ in 0..65 {
-            keep.push(s.cell(Value::String("x".repeat(65536))).unwrap());
+            keep.push(s.cell(Value::String("x".repeat(65536).into())).unwrap());
         }
         assert_eq!(s.storage_bytes(), 65 * 65536);
         assert!(s.check_storage().unwrap_err().contains("4 MiB"));
@@ -879,7 +1589,7 @@ mod tests {
         let completion = s.promise().unwrap();
         let task = |waiting| Task {
             function: 0,
-            registers: vec![],
+            registers: SavedRegisters::default(),
             pc: 0,
             await_pc: 0,
             destination: 0,
@@ -903,7 +1613,7 @@ mod tests {
         let completion = s.promise().unwrap();
         let a = Task {
             function: 0,
-            registers: vec![],
+            registers: SavedRegisters::default(),
             pc: 0,
             await_pc: 0,
             destination: 0,
@@ -915,7 +1625,7 @@ mod tests {
         settle(&later, Value::Null, false);
         let b = Task {
             function: 0,
-            registers: vec![],
+            registers: SavedRegisters::default(),
             pc: 0,
             await_pc: 0,
             destination: 0,

@@ -81,6 +81,25 @@ test('typed calls reuse contiguous argument registers without dropping a reachab
 	assert.deepEqual(code(build(37), 0).slice(0, 5).map(i => i.op), [OP.CONST, OP.CONST, OP.MOVE, OP.MOVE, OP.CALL]);
 });
 
+test('earlier contiguous capture cells feed a closure without temporary moves', () => {
+	const source = `
+		let a = 1;
+		let b = 2;
+		let c = 3;
+		function increment() { a++; b++; return a + b; }
+		setTimeout(() => console.log(increment(), c), 50);
+	`;
+	const bytes = compileSource(source, { fileName: 'app.ts', packageVersion: 38 });
+	const first = instructionOffset(bytes, 0);
+	const code = Array.from({ length: bytes.readUInt32LE(first - 4) }, (_, pc) => first + 8 * pc);
+	const cells = code.filter(at => bytes[at] === OP.CELL).map(at => bytes[at + 1]);
+	const closure = code.find(at => bytes[at] === OP.CLOSURE);
+	assert.deepEqual(cells, [0, 1, 2]);
+	assert.ok(closure !== undefined);
+	assert.equal(bytes.readUInt32LE(closure + 4), 3 << 16);
+	assert.ok(!code.some(at => bytes[at] === OP.MOVE));
+});
+
 test('loop facts propagate, mixed writes widen dependent values and unseeded cycles remain dynamic', () => {
 	const fn = { registers: 6, instructions: [
 		[OP.CONST, 0, 0, 0], [OP.MOVE, 1, 0, 0], [OP.ADD, 2, 1, 0], [OP.MOVE, 1, 2, 0],

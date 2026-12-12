@@ -5,9 +5,11 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileSource } from '../compiler/index.mjs';
+import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
+import { patchInstruction } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -220,20 +222,31 @@ test('changing only the GPIO input bias also removes its interrupt', () => {
 });
 
 test('GPIO writes use live mode and invalid dynamic modes remain fatal native errors', () => {
+	const program = operation => `import {gpio,type GpioMode} from '@silicts/hardware';
+		const pin=gpio.output({pin:7,initial:true});
+		try{${operation}}catch(error){console.log('caught');}finally{console.log('finally');}`;
+	function fatal(file, message) {
+		const result = execute(file);
+		assert.notEqual(result.status, 0);
+		assert.equal(result.replies[0].faulted, true);
+		assert.match(result.replies[0].failure.message, message);
+		assert.deepEqual(result.replies[0].logs, []);
+	}
 	for (const operation of [
 		`pin.setMode('input');pin.write(true);`,
 		`gpio.setMode(pin,'input-pulldown');gpio.write(pin,true);`,
-		`pin.setMode(invalid());`,
-	]) {
-		const result = execute(compile(`import {gpio,type GpioMode} from '@silicts/hardware';
-			const pin=gpio.output({pin:7,initial:true});
-			function invalid():GpioMode{return 'sideways' as GpioMode;}
-			try{${operation}}catch(error){console.log('caught');}finally{console.log('finally');}`));
-		assert.notEqual(result.status, 0);
-		assert.equal(result.replies[0].faulted, true);
-		assert.match(result.replies[0].failure.message, /output|mode/i);
-		assert.deepEqual(result.replies[0].logs, []);
-	}
+	]) fatal(compile(program(operation)), /output/i);
+
+	assert.throws(() => compile(program("pin.setMode('sideways' as GpioMode);")), /Unsafe type assertion/);
+	// A strict source cannot pass a bogus mode. Have the package's selected()
+	// return its raw argument (r0) to exercise the native guard and trap path.
+	const file = join(directory, `${sequence++}.uvm`);
+	const { binary, sourceMap } = compileSourceArtifact(program("pin.setMode(selected('sideways'));") +
+		"function selected(raw:string):GpioMode{return 'input';}",
+		{ fileName: file + '.ts', target: 'uvm-esp32s3-reference' });
+	const id = sourceMap.functions.find(fn => fn.name === 'selected').id;
+	writeFileSync(file, patchInstruction(binary, id, 0, [OP.RETURN, 0]));
+	fatal(file, /invalid GPIO mode/i);
 });
 
 test('runtime validates PWM duty and RMT payloads and releases resources on panic', () => {

@@ -278,3 +278,174 @@ of 0.75–0.90 MB used an older build with 225 dual-compiled functions and
 included wrappers, budgeted paths and strict code already eliminated in
 earlier stages. The same-package comparison isolates the remaining change.
 It gives no information about playback speed or peak memory during a call.
+
+## Typed heap and native loop checkpoint
+
+On 2026-12-12, ES3C28P on COM46 ran the S1c benchmark source from `94451eb2a` under the newer compiler. The reference is `out/home-s1/bench-final` and the comparison is `out/home-s1/bench-s2-cold`. Both use the speed profile, USB, 240 MHz and 32 KiB instruction cache. Three segments verified. Each entry is the median of rounds 2 through 26. The first round warms the caches. All 19 existing cases met the 3% gate at this checkpoint.
+
+| Case | S1c µs | New µs |
+|---|---:|---:|
+| Empty loop | 0.665 | 0.649 |
+| Direct call | 0.275 | 0.054 |
+| Closure call | 57.954 | 0.017 |
+| Method call | 0.265 | 0.088 |
+| Class field read | 12.753 | 0.063 |
+| Class field write | 13.621 | 0.062 |
+| Object field read | 12.856 | 0.063 |
+| Array index read, inclusive | 4.234 | 0.433 |
+| Array index write, inclusive | 4.917 | 0.600 |
+| Array push/pop | 29.004 | 28.626 |
+| Array for-of, inclusive | 14.236 | 0.415 |
+| String equality | 16.086 | 2.361 |
+| Switch, six strings | 59.274 | 4.091 |
+| String concatenation | 40.450 | 2.911 |
+| Map lookup | 17.482 | 11.241 |
+| Buffer index read, inclusive | 5.667 | 0.550 |
+| Buffer readInt16LE | 11.694 | 0.053 |
+| Class allocation | 163.245 | 23.379 |
+| JSON.parse | 85.456 | 77.201 |
+
+The benchmark normally subtracts the separate empty-loop time. The four inclusive rows restore the corresponding round's loop time **before** taking the median. These loops optimized below the cost of the separate accumulator, so the subtracted values are unsuitable as durations. The inlined arithmetic cases measure the resulting computation. General dynamic method calls can cost more.
+
+| Bytes | S1c | New |
+|---|---:|---:|
+| Application | 896,416 | 915,344 |
+| External assets | 0 | 0 |
+| Whole flash payload | 921,824 | 940,752 |
+| Static internal RAM | 87,915 | 87,915 |
+
+Initial power-of-two specialization speculatively executed a software floating-point routine. Xtensa disassembly exposed the call. Constraining the cold floating operation to its actual branch reduced the direct case from 0.369 to 0.054 µs.
+
+### Extended measurements and Music
+
+The extended source adds typed JSON, mapped output validation and a clock case. The first run (`bench-s2-extended`) used 911,840 application bytes, 937,248 payload bytes and 87,475 B static RAM. Typed JSON took 72.660 µs for the three-field document, the map took 1.910 µs per element including allocation, and the clock read took 2.787 µs after subtraction. This variant also measured 126.019 µs for dynamic JSON and 29.950 µs for push/pop. Both initially exceeded the previous gate. See the corrected run below. Source and code layout changed between the two runs.
+
+The separate `music-s2` check used the public template, muted bundled PCM, the test profile and no live service. All four segments verified. Console snapshots progressed from Ready to Playing at 0:05 and Paused at 0:09. The image used 2,712,096 B application, 1,810,920 B assets, 4,548,424 B total payload and 166,939 B static RAM. Profile sample 12 reported 96,611 B internal free, 94,208 B largest, 86,627 B minimum free, 7,726,448 B PSRAM free and 35,540 B main task stack margin. The earlier Music fixture had different volume and compilation settings. Its minimum free was also 86,627 B, with 144 B more free at the sample and 528 B more stack margin. No conclusion about audio quality, real touches or live radio follows from this test.
+
+### Extended benchmark after correcting the two regressions
+
+On 2026-12-12 all three segments of `bench-s2-gates` verified on the ES3C28P on COM46. The median of rounds 2–26 met the 3% gate for each of the 19 original cases against S1c. The dynamic JSON and push/pop paths now avoid staging the full argument window. Unused operation groups were omitted. The compiler also changed code placement, so these figures measure the combined result.
+
+| µs per operation | S1c | Extended after fixes |
+|---|---:|---:|
+| Direct call | 0.275 | 0.055 |
+| Method call | 0.265 | 0.055 |
+| Class allocation | 163.245 | 24.729 |
+| Dynamic JSON parse | 85.456 | 68.759 |
+| Array push/pop | 29.004 | 26.811 |
+| String switch | 59.274 | 4.075 |
+| Array read, including loop | 4.234 | 0.438 |
+| Array write, including loop | 4.917 | 0.607 |
+| Array for-of, including loop | 14.236 | 0.407 |
+| Byte read, including loop | 5.667 | 0.549 |
+| Closure call, including loop | 58.619 | 0.653 |
+
+Inclusive figures restore each round's measured loop cost before taking the median. Subtraction can yield negative numbers at this scale. The new three-field typed JSON case measured 71.546 µs with schema validation. The map took 1.828 µs per element including allocation and the clock read took 2.787 µs after loop subtraction.
+
+Application flash was 883,408 B with no external assets, total payload 908,816 B and static RAM 87,475 B. Application flash fell 28,432 B from the first extended run on the same source. Compared with S1c's original source the extended run used 13,008 B less application flash and 440 B less static RAM. This check did not measure peak runtime RAM. Later compiler and storage work requires a separate measurement.
+
+## Final-stage timing and board checks
+
+On 2026-12-12 the ES3C28P on COM46 ran at 240 MHz with the speed profile,
+32 KiB instruction cache, USB console and profiling disabled. Each median
+uses rounds 2–26. In this table all rows include the loop. The calculation
+restores each round's own loop cost before taking the median. This makes
+short loops comparable even when the separate empty accumulator costs
+more than the specialized loop. The source gained three cases after S1c.
+Inlining and motion of loop-invariant work are included.
+
+| µs per iteration, including loop | S1c | Final timing build |
+|---|---:|---:|
+| Direct call | 0.940 | 0.712 |
+| Closure call | 58.619 | 0.653 |
+| Method call | 0.930 | 0.712 |
+| Class field read | 13.418 | 0.703 |
+| Class field write | 14.286 | 0.719 |
+| Object field read | 13.521 | 0.703 |
+| Number list read | 4.234 | 0.438 |
+| Number list write | 4.917 | 0.608 |
+| Number list for-of | 14.236 | 0.398 |
+| Number list push/pop | 29.669 | 7.378 |
+| String equality | 16.751 | 2.964 |
+| Six-string switch | 59.939 | 4.740 |
+| String concatenation | 41.115 | 3.727 |
+| Map lookup | 18.147 | 12.516 |
+| Buffer index read | 5.667 | 0.549 |
+| Buffer readInt16LE | 12.359 | 0.714 |
+| Class allocation | 163.910 | 25.357 |
+| Dynamic JSON parse | 86.121 | 69.170 |
+| Typed JSON parse | — | 68.966 |
+| Clock read | — | 3.187 |
+
+The original 19 cases met the 3% timing gate against S1c. The table above
+uses `bench-packed` for the final timing build. `bench-charges`,
+`bench-grammar` and `bench-packed` used byte-identical input packages. In `bench-charges`, reusing the
+numeric clock slot and computing the incoming byte charge once reduced
+the clock case from 3.316 to 2.530 µs after loop subtraction. Push/pop
+fell from 8.022 to 6.720 µs.
+
+The `bench-grammar` build includes the unified string-to-number
+parser, pressure handling for scalar containers and additional frame
+write elimination. All 22 cases were within the 3% limit or faster than
+`bench-charges`. After loop subtraction, dynamic JSON moved from 78.113
+to 67.896 µs and typed JSON from 67.403 to 68.465 µs. The time to run a
+whole round increased from 1,510.761 to 1,605.993 ms. The benchmark
+adapts the iteration count to each case, so rounds can do different
+amounts of work.
+
+The final `bench-packed` image includes the bounds proof, packed array
+windows and collector corrections. It passed artifact verification and the
+three flash segments verified on COM46. All 22 cases stayed within the
+3% limit or improved compared with `bench-grammar`. The biggest increase
+was dynamic JSON at 0.9%. Number-list iteration fell from 0.407 to 0.398 µs
+including loop overhead. The median round took 1,605.291 ms. After the
+packed-array probe, the benchmark was restored on COM46. A second capture
+of 25 measured rounds gave a median of 1,605.217 ms.
+
+Three measurements remain slower than the earlier extended build
+`bench-s2-gates`. In the benchmark's reported units these are Map lookup
+(11.393 to 11.859 µs), concatenation (2.872 to 3.070 µs) and array map
+(1.828 to 1.941 µs per element including allocation). These measurements
+on one board do not establish C++ parity for arbitrary applications.
+
+| Build in `out/home-s1` | Application B | External assets B | Total payload B | Static internal RAM B |
+|---|---:|---:|---:|---:|
+| S1c `bench-final` | 896,416 | 0 | 921,824 | 87,915 |
+| `bench-s5` | 887,344 | 0 | 912,752 | 87,475 |
+| `bench-window` | 886,256 | 0 | 911,664 | 87,475 |
+| `bench-charges` | 892,608 | 0 | 918,016 | 87,475 |
+| `bench-grammar` | 893,536 | 0 | 918,944 | 87,475 |
+| `bench-packed` | 893,616 | 0 | 919,024 | 87,475 |
+| `packed-audit` | 683,872 | 0 | 709,280 | 87,443 |
+| `writer-s5` | 668,080 | 0 | 693,488 | 87,443 |
+| `widgets-s5` | 1,072,512 | 949,180 | 2,047,100 | 93,975 |
+| `music-s4` | 2,703,152 | 1,810,920 | 4,539,480 | 166,895 |
+
+The last pass added 80 application bytes relative to
+`bench-grammar`. The image remains 2,800 bytes below S1c and saves 440 bytes of
+static RAM. Peak stack, dynamic internal memory and PSRAM usage for this
+last build remain unmeasured.
+
+- Reusing contiguous argument ranges reduced package instructions from
+  2,003 to 1,974 and fixed IR calls to `uvm_aot_move` from 491 to 462.
+  The benchmark still contains 38 call preparations and 28 indirect
+  invocations in the IR. These counts describe call sites across the
+  image, not the dynamic cost of one iteration. The linked ELF retains
+  general runtime entry points.
+- The packed-array probe used the ten counted sums in
+  [the parity test](../../tests/number-lists-aot.test.mjs). The firmware
+  report shows ten direct window acquisitions in the IR and the acquisition
+  symbol in the ELF. The main benchmark has no such calls or linked symbol.
+  All ten results matched on COM46, including signed and unsigned sums
+  beyond the exact integer range of binary64 and the f32 rounding case.
+  This probe checked correctness. It did not measure packed-array latency.
+- The writer probe used unaligned DataView and Buffer paths. Readback
+  produced `words 4660 4660`, `view 52 515 515 18` and `float 1.25 1.25`.
+  The Xtensa writer contains byte stores (`s8i`). This image reported
+  `omitted-acyclic-v1` and passed firmware verification.
+- Widgets returned four 90-widget snapshots. Their widget trees, updates,
+  logs, fault state and disabled-control response matched the previous
+  test. Input came from the USB protocol. Physical touch accuracy was
+  outside this check.
+- The muted, offline Music build used a public template. No radio, live
+  Wi-Fi, Voice Assistant, Echo Bot or listening test was performed.

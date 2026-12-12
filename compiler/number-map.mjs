@@ -1,0 +1,66 @@
+// SilicTS UVM38 dense numeric Array.map and Array.reduce specialization. Project license not selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+import { REP } from './types.mjs';
+
+const K = ts.SyntaxKind;
+const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken]);
+
+// Only numeric parameters can be referenced. There is no call, capture,
+// coercion or write that could change the array or observe a partial result.
+export function numberCallback(compiler, call, numberProducer) {
+	const { checker } = compiler, reduce = call.expression.name.text === 'reduce';
+	if (call.questionDotToken || call.arguments.length !== (reduce ? 2 : 1)) return false;
+	if (call.typeArguments && !(reduce && call.typeArguments.length === 1 &&
+		call.typeArguments[0].kind === K.NumberKeyword)) return false;
+	// An explicit scalar seed keeps the empty-input path identical. An
+	// overload or annotation alone cannot prove its runtime representation.
+	if (reduce && (!numberProducer(call.arguments[1]) ||
+		checker.getTypeAtLocation(call).flags !== ts.TypeFlags.Number)) return false;
+	const arrow = call.arguments[0];
+	if (!ts.isArrowFunction(arrow) || arrow.modifiers?.length || arrow.typeParameters ||
+		arrow.parameters.length < 1 || arrow.parameters.length > (reduce ? 3 : 2) ||
+		arrow.type && arrow.type.kind !== K.NumberKeyword) return false;
+	const params = new Set();
+	for (const param of arrow.parameters) {
+		if (!ts.isIdentifier(param.name) || param.dotDotDotToken || param.questionToken || param.initializer ||
+			checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.Number) return false;
+		const symbol = compiler.resolveSymbol(param.name);
+		if (!symbol) return false;
+		params.add(symbol);
+	}
+	let remaining = 15;
+	function simple(node) {
+		if (--remaining < 0) return false;
+		if (ts.isParenthesizedExpression(node)) return simple(node.expression);
+		if (ts.isIdentifier(node)) return params.has(compiler.resolveSymbol(node));
+		if (ts.isNumericLiteral(node)) return !compiler.primitiveLanguage.context(node);
+		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken) && simple(node.operand);
+		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && simple(node.left) && simple(node.right);
+	}
+	return simple(arrow.body) && !compiler.primitiveLanguage.context(arrow.body) &&
+		!compiler.primitiveLanguage.kind(arrow.body);
+}
+
+// The caller snapshotted length and initialized a fresh output or accumulator.
+export function emitNumberCallback(fn, array, node, length, result) {
+	const arrow = node.arguments[0], reduce = node.expression.name.text === 'reduce';
+	const index = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
+	const start = fn.instructions.length, more = fn.register(node), item = fn.register(node);
+	fn.emit(OP.LT, more, index, length);
+	const end = fn.emit(OP.JUMP_FALSE, more);
+	fn.emit(OP.SEQ_GET, item, array, index);
+	fn.emit(OP.UNBOX, item, item, REP.NUMBER, arrow.parameters[reduce ? 1 : 0] ?? node);
+	fn.scopes.push(new Map());
+	try {
+		const inputs = reduce ? [result, item, index] : [item, index];
+		for (const [i, parameter] of arrow.parameters.entries()) fn.bind(parameter.name, { register: inputs[i] });
+		const next = fn.expression(arrow.body);
+		if (reduce) fn.emit(OP.MOVE, result, next);
+		else fn.emit(OP.SEQ_SET, result, index, next);
+	} finally { fn.scopes.pop(); }
+	fn.emit(OP.ADD, index, index, one);
+	fn.emit(OP.JUMP, 0, 0, start);
+	fn.patch(end);
+	return result;
+}

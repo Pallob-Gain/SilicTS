@@ -1,6 +1,7 @@
 // uVM asynchronous language lowering. Project license not yet selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { localArrow, callLocalArrow } from './local-arrows.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
@@ -12,6 +13,8 @@ export class AsyncLanguage {
 	constructor(compiler) {
 		this.compiler = compiler;
 		this.captured = new Set();
+		this.localArrows = new Map();
+		this.inlineCaptures = new Set();
 		this.namedValues = new Map();
 		// Share the existing capture/materialization reachability with feature selection.
 		this.reachableFunctions = new Set();
@@ -61,6 +64,13 @@ export class AsyncLanguage {
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
 			// Pruned classes and members are never compiled.
 			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node))return;
+			if (this.compiler.packageVersion === 38 && ts.isVariableDeclaration(node) && !this.localArrows.has(node)) {
+				const plan = localArrow(this.compiler, node);
+				if (plan) {
+					this.localArrows.set(node, plan);
+					if (plan.inline) for (const read of plan.inline.captures) this.inlineCaptures.add(read);
+				}
+			}
 			// Declaring an unused helper does not materialize its environment.
 			if (ts.isFunctionDeclaration(node)) return;
 			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
@@ -72,7 +82,7 @@ export class AsyncLanguage {
 			}
 			if (ts.isIdentifier(node)) {
 				const symbol = this.compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
-				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && owner(declaration) !== owner(node))
+				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && owner(declaration) !== owner(node) && !this.inlineCaptures.has(node))
 					this.captured.add(symbol);
 			}
 			ts.forEachChild(node, visit);
@@ -191,6 +201,15 @@ export class AsyncLanguage {
 		if (callee.async || captures.size) this.use(fn, node);
 		return callee;
 	}
+	bindLocalArrow(fn, declaration) {
+		const plan = this.localArrows.get(declaration);
+		if (!plan) return false;
+		const callee = plan.inline ? undefined : this.function(fn, plan.arrow, declaration);
+		if (callee && (callee.captureCount || callee.receivesThis)) return false;
+		this.use(fn, declaration);
+		fn.bind(declaration.name, { mutable: false, directArrow: { callee, inline: plan.inline } });
+		return true;
+	}
 	closure(fn, declaration, node = declaration) {
 		this.use(fn, node);
 		const callee = this.function(fn, declaration, node);
@@ -258,6 +277,7 @@ export class AsyncLanguage {
 				fn.emit(OP.SET_TIMER, result, callback, delay | (name === 'setInterval' ? 1 << 16 : 0)); return result;
 			}
 			const local = fn.local(expression);
+			if (local?.directArrow) return callLocalArrow(fn, node, local.directArrow);
 			if (local && this.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
 				this.use(fn, node);
 				return this.compiler.libraryLanguage.invoke(fn,fn.expression(expression),args,node);

@@ -88,6 +88,7 @@ impl Registry {
         let old=object.borrow().symbols.as_ref().and_then(|properties|properties.iter().find(|(key,_)|*key==symbol)).map(|(_,p)|p.bytes());
         let extra=if old.is_none(){1+if object.borrow().symbols.is_none(){std::mem::size_of::<Vec<(u8,Property)>>() }else{0}}else{0};
         self.check_growth(property.bytes().saturating_sub(old.unwrap_or(0))+extra,other)?;
+        if object.borrow().properties.is_packed(){self.promote_record(&object);}
         let mut object=object.borrow_mut();let properties=object.symbols.get_or_insert_with(||Box::new(Vec::new()));
         if let Some((_,existing))=properties.iter_mut().find(|(key,_)|*key==symbol){*existing=property;}else{properties.push((symbol,property));}
         Ok(())
@@ -97,7 +98,7 @@ impl Registry {
             220=>Ok(Value::Bool(object_like(args[0]))),
             221=>Ok(Value::Bool(matches!(args[0],Value::Callable(_)))),
             222=>Ok(Value::Error(Rc::new(ErrorValue{name:"TypeError",message:args[0].display(),errors:None}))),
-            224=>if matches!(args[0],Value::Symbol(_)){Ok(args[0].clone())}else{key(args[0]).map(Value::String)},
+            224=>if matches!(args[0],Value::Symbol(_)|Value::String(_)){Ok(args[0].clone())}else{key(args[0]).map(|k|Value::String(k.into()))},
             223=>{let keys=metadata(args[0]).map(|object|object.borrow().symbols.as_ref().map(|properties|properties.iter().filter(|(_,p)|p.enumerable).map(|(key,_)|Some(Value::Symbol(*key))).collect()).unwrap_or_default()).unwrap_or_default();self.new_array(keys,other)},
             _=>unreachable!()
         });}

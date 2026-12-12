@@ -109,7 +109,7 @@ impl OwnedValue {
             Self::Null => Value::Undefined,
             Self::Number(v) => Value::Number(v),
             Self::Boolean(v) => Value::Bool(v),
-            Self::String(v) => Value::String(v),
+            Self::String(v) => Value::String(v.into()),
             Self::Buffer(v) => Value::Buffer(Rc::from(v)),
             Self::Handle(token) => Value::NativeHandle(Rc::new(ManagedHandle { mount, token })),
             Self::Data(data) => return data.into_managed(registry, other),
@@ -429,7 +429,7 @@ fn arguments(
             Value::Number(v) => OwnedValue::Number(*v),
             Value::Primitive(v) => OwnedValue::Number(v.lossless_number()?),
             Value::Bool(v) => OwnedValue::Boolean(*v),
-            Value::String(v) => OwnedValue::String(v.clone()),
+            Value::String(v) => OwnedValue::String(v.as_str().to_owned()),
             Value::NativeHandle(v) => OwnedValue::Handle(v.token),
             v => OwnedValue::Buffer(super::buffers::bytes(v)?.as_ref().to_vec()),
         });
@@ -757,7 +757,7 @@ mod tests {
                 instruction(18, 2, 0, 0),
                 instruction(16, 2, 0, 0),
             ],
-            4,
+            96, // Exercise sparse suspension and both resume destinations.
         )];
         package.functions[0].is_async = true;
         package.functions[0].modern_values = true;
@@ -835,7 +835,7 @@ mod tests {
         let registered_order = scheduler.next_order();
         scheduler.tasks.push_back(async_state::Task {
             function: 0,
-            registers: vec![None; 4],
+            registers: async_state::SavedRegisters::save(vec![None; 96], false),
             pc: 3,
             await_pc: 2,
             destination: 2,
@@ -1177,7 +1177,7 @@ mod tests {
             assert!(observed.borrow().cancelled.is_empty());
             runtime.poll_events();
             let handle = match &promise.borrow().state {
-                async_state::Settlement::Fulfilled(value @ Value::NativeHandle(_)) => value.clone(),
+                async_state::PromiseState::Fulfilled { value: value @ Value::NativeHandle(_), .. } => value.clone(),
                 other => panic!("expected the original handle completion, got {other:?}"),
             };
             let mount = runtime.native.native_async.mount;
@@ -1242,7 +1242,7 @@ mod tests {
             .contains("managed storage limit"));
         assert!(matches!(
             promise.borrow().state,
-            async_state::Settlement::Pending
+            async_state::PromiseState::Pending { .. }
         ));
     }
     #[test]
@@ -1326,6 +1326,10 @@ mod tests {
             for cancel in [false, true] {
                 let observed = Rc::new(RefCell::new(Observed::default()));
                 let mut runtime = mount(observed.clone(), compiled);
+                assert!(matches!(
+                    &runtime.native.asynchronous.tasks[0].registers,
+                    async_state::SavedRegisters::Sparse { len: 96, .. }
+                ));
                 let sender = observed.borrow().requests[0].1.clone();
                 if cancel {
                     assert!(runtime.cancel_native_operation(sender.id()));

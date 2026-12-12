@@ -58,18 +58,18 @@ pub(crate) fn reads(operation: Operation, mut visit: impl FnMut(usize)) {
     };
     match operation {
         Operation::Value { opcode, a, b, c } => {
-            if matches!(opcode, 2 | 18 | 19 | 22 | 28 | 39 | 47 | 67 | 82) {
+            if matches!(opcode, 2 | 18 | 19 | 22 | 28 | 39 | 47 | 67 | 74 | 82) {
                 visit(a);
             }
             if matches!(
                 opcode,
-                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63 | 68 | 70 | 81..=84
+                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63 | 68 | 70 | 73 | 74 | 81..=84
             ) || (opcode == 37 && b != 65535)
             {
                 visit(b);
             }
             if opcode == 84 && c != 0 {
-                visit(c - 1);
+                visit((c & 0xffff) - 1);
             }
             if matches!(opcode, 4..=11 | 31 | 56 | 81..=83) {
                 visit(c);
@@ -80,7 +80,7 @@ pub(crate) fn reads(operation: Operation, mut visit: impl FnMut(usize)) {
             if opcode == 60 && !primitive::unary(((c >> 8) & 255) as u8) {
                 visit(c >> 16);
             }
-            if matches!(opcode, 35 | 36 | 40 | 41 | 53..=55 | 57..=59 | 61 | 64) {
+            if matches!(opcode, 35 | 36 | 40 | 41 | 53..=55 | 57..=59 | 61 | 64 | 72) {
                 window(c, &mut visit);
             }
         }
@@ -113,6 +113,7 @@ pub(crate) fn writes(operation: Operation) -> [Option<usize>; 2] {
                     | 64
                     | 68
                     | 70
+                    | 72 | 73
                     | 81
                     | 83..=84
             )
@@ -132,6 +133,7 @@ fn exceptional(operation: Operation) -> bool {
         operation,
         Operation::Throw { .. }
             | Operation::Call { .. }
+            | Operation::Value { opcode: 55, b: 209, .. }
             | Operation::Value {
                 opcode: 40 | 42 | 43 | 56..=58 | 61 | 64,
                 ..

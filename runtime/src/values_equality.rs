@@ -250,16 +250,16 @@ pub(super) fn builtin(value: &Value, mode: &Value) -> Result<Value> {
         | Value::Primitive(_)
         | Value::String(_) => value.clone(),
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-        Value::RegExp(_) => Value::String(value.display()),
-        Value::Date(time) => Value::String(date_string(**time)?),
-        Value::ArrayBuffer(_) => Value::String("[object ArrayBuffer]".into()),
-        Value::ByteView(view) if view.kind == 9 => Value::String("[object DataView]".into()),
+        Value::RegExp(_) => Value::String(value.display().into()),
+        Value::Date(time) => Value::String(date_string(**time)?.into()),
+        Value::ArrayBuffer(_) => fixed_text!("[object ArrayBuffer]"),
+        Value::ByteView(view) if view.kind == 9 => fixed_text!("[object DataView]"),
         Value::ByteView(view) if view.kind != 10 => {
-            Value::String(typed_array_string(value, view.length)?)
+            Value::String(typed_array_string(value, view.length)?.into())
         }
         Value::ByteView(_) | Value::Buffer(_) => Value::String(buffers::utf8_text(value)?),
         Value::Error(_) | Value::Map(_) | Value::Set(_) | Value::Promise(_) => {
-            Value::String(value.display())
+            Value::String(value.display().into())
         }
         Value::Iterator(iterator) => Value::String(iterator.borrow().to_string_tag().into()),
         Value::Callable(_) => return Err("function source string coercion is unsupported".into()),

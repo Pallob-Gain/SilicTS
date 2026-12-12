@@ -1,0 +1,164 @@
+// SilicTS UVM38 native module constants. Project license not selected.
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import test from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { instructionOffset } from './package-sections.mjs';
+import { root, runtime, execute } from './thread-fixtures.mjs';
+
+function compile(source, files = {}, target = 'desktop') {
+	const { binary, sourceMap } = compileSourceArtifact(source, { files, target, fileName: 'literals.ts', packageVersion: 38 });
+	const body = name => {
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		const start = instructionOffset(binary, id);
+		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + i * 8]);
+	};
+	return { binary, body };
+}
+
+async function check(t, binary, expected) {
+	const out = join(root, 'out');
+	await mkdir(out, { recursive: true });
+	const dir = await mkdtemp(join(out, 'module-literals-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'literals.uvm');
+	await writeFile(file, binary);
+	const { logs } = await execute(runtime, [file], { reset: true });
+	assert.deepEqual(logs, [...expected,'done',...expected,'done']);
+}
+
+test('native names, imports and aliases use exact constants without cells or per-read conversion', async t => {
+	const { binary, body } = compile(`
+		import { LIMIT as limit, NEG } from './values';
+		import * as values from './values';
+		const alias=limit, next=alias;
+		function high():u64 { return next; }
+		function low():i64 { return values.MIN; }
+		function local():f64 { return NEG; }
+		function show(){console.log(limit, values.MIN, values.FLOAT);}
+		show();
+		console.log(high()+u64(1),low()-i64(1),f64(1)/local());
+		console.log('done');
+	`, { 'values.ts': `
+		export const LIMIT:u64=18446744073709551615;
+		export const MIN=i64('-9223372036854775808');
+		export const FLOAT=f32(16777217);
+		export const NEG:f64=-0;
+	` });
+	for (const name of ['high', 'low', 'local']) assert.deepEqual(body(name), [OP.CONST, OP.RETURN]);
+	assert.ok(!body('show').some(op => [OP.CELL_GET, OP.PRIMITIVE].includes(op)));
+	assert.ok(!body('startup').some(op => [OP.CELL, OP.CELL_SET, OP.CLOSURE, OP.INVOKE].includes(op)));
+	await check(t, binary, ['18446744073709551615 -9223372036854775808 16777216','0 9223372036854775807 -Infinity']);
+});
+
+test('native module arithmetic retains target width, f32 rounding and 64-bit equality', async t => {
+	const source = `
+		const width:usize=4294967295;
+		const rounded:f32=16777217;
+		const hi:u64=9007199254740993;
+		const wrapped=width+1===0;
+		const same=rounded===16777216;
+		const different=hi!==9007199254740992;
+		const report=different && same ? 1 : 2;
+		console.log(wrapped,same,different,report);
+		const copy=hi;
+		const mismatch=copy===9007199254740992;
+		console.log(mismatch);
+		console.log('done');
+	`;
+	await check(t, compile(source).binary, ['false true true 1','false']);
+	await check(t, compile(source, {}, 'hosyond-esp32s3-2.8cap').binary, ['true true true 1','false']);
+});
+
+test('module folding preserves getter order, lexical shadowing and later captured bindings', async t => {
+	const { binary, body } = compile(`
+		const amount=u8(4);
+		function shadow(amount:u8){return amount;}
+		class Counter {get amount(){console.log('read');return u8(7);}}
+		const counter=new Counter();
+		const later=counter.amount;
+		function show(){console.log(amount,later,shadow(u8(8)));}
+		show();
+		console.log('done');
+	`);
+	assert.ok(body('show').includes(OP.CELL_GET));
+	await check(t, binary, ['read','4 7 8']);
+});
+
+test('native constants retain TDZ, import-cycle and conversion errors', () => {
+	assert.throws(() => compile('read(); const v=u8(1); function read(){console.log(v);}'), /before initialization/);
+	assert.throws(() => compile("import './a';", { 'a.ts': "import './b';", 'b.ts': "import './a';" }), /Circular/);
+	assert.throws(() => compile('const v=u8(256);'), /Invalid u8 literal/);
+	assert.throws(() => compile('const v=u8(4);const invalid:number=v;'), /explicit numeric conversion|Number\(value\)/);
+	assert.throws(() => compile('const v=u8(4);const invalid:i8=v;'), /not assignable|different native|disjoint/);
+});
+
+test('closed module objects read literals through named, namespace and re-export bindings', async t => {
+	const { binary, body } = compile(`
+		import { labels as settings } from './barrel';
+		import * as values from './values';
+		function label() { return settings['title']; }
+		function wide(): u64 { return values.data.wide; }
+		function enabled() { return settings.enabled; }
+		function rounded(): f32 { return settings.rounded; }
+		function zero() { return settings.zero; }
+		function missing() { return values.data.missing; }
+		console.log(label(), wide(), enabled(), rounded(), 1 / zero(), missing());
+		console.log('done');
+	`, {
+		'values.ts': `export const data = { title: 'device', wide: u64('9007199254740993'), enabled: false,
+			rounded: f32(16777217), zero: -0, missing: null } as const;`,
+		'barrel.ts': `export { data as labels } from './values';`,
+	});
+	for (const name of ['label', 'wide', 'enabled', 'rounded', 'zero', 'missing'])
+		assert.deepEqual(body(name), [OP.CONST, OP.RETURN], name);
+	assert.ok(!body('startup').some(op => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.STRUCT_NEW, OP.VALUE_OP].includes(op)));
+	await check(t, binary, ['device 9007199254740993 false 16777216 -Infinity null']);
+});
+
+test('module object reads use lexical identity and keep aliases, indirect writes and computed reads live', async t => {
+	const { binary, body } = compile(`
+		interface Settings { readonly value: number }
+		const fixed: Settings = { value: 5 };
+		const mutable = { value: 6 };
+		const wrapped = { value: 7 };
+		const pattern = { value: 8 };
+		const dynamic = { value: 9 };
+		const exported = { value: 10 };
+		function stable() { return fixed.value; }
+		function shadow(fixed: Settings) { return fixed.value; }
+		function live() { return mutable.value; }
+		function effect() { return wrapped.value; }
+		function destructured() { return pattern.value; }
+		function computed() { return dynamic.value; }
+		function passed() { return exported.value; }
+		const holder = { mutable };
+		holder.mutable.value = 16;
+		(wrapped.value as number | string) = 17;
+		[pattern.value] = [18];
+		function access(key: 'value') { return dynamic[key]; }
+		function change(obj: { value: number }) { obj.value = 20; }
+		change(exported);
+		console.log(stable(), shadow({ value: 4 }), live(), effect(), destructured(), computed(), access('value'), passed());
+		console.log('done');
+	`);
+	assert.deepEqual(body('stable'), [OP.CONST, OP.RETURN]);
+	for (const name of ['live', 'effect', 'destructured', 'computed', 'passed'])
+		assert.ok(body(name).includes(OP.CELL_GET), name);
+	await check(t, binary, ['5 4 16 17 18 9 9 20']);
+});
+
+test('module data folding preserves getters, effect order, TDZ and primitive conversion errors', async t => {
+	const { binary, body } = compile(`
+		const object = { get rate() { console.log('getter'); return 4; } };
+		function read() { return object.rate; }
+		console.log(read(), read());
+		console.log('done');
+	`);
+	assert.ok(body('read').includes(OP.CELL_GET));
+	await check(t, binary, ['getter', 'getter', '4 4']);
+	assert.throws(() => compile('read(); const cfg = { rate: 2 }; function read() { return cfg.rate; }'), /before initialization/);
+	assert.throws(() => compile('const cfg = { rate: u8(256) }; console.log(cfg.rate);'), /Invalid u8 literal/);
+});

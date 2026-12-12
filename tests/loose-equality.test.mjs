@@ -69,7 +69,12 @@ test('proven scalar UI equality is pure while asserted mutable values cannot inv
 	assert.equal(result.status, 0, result.stderr);
 	assert.ok(result.replies.every(reply => !reply.faulted), JSON.stringify(result.replies));
 	assert.match(JSON.stringify(result.replies), /zero/);
-	assert.throws(() => compile(prefix + `let value:any={valueOf(){return 0;}};function App(){return <Text>{(value as number)==0?'zero':'nonzero'}</Text>;}render(App,{display:createDisplay()});`), /[Rr]eactive|[Pp]ure|mutable|[Ee]ffect|any|assertion/);
+	assert.throws(() => compile(prefix + `let value:any={valueOf(){return 0;}};function App(){return <Text>{(value as number)==0?'zero':'nonzero'}</Text>;}render(App,{display:createDisplay()});`), /any is not supported/);
+	assert.throws(() => compile(prefix + `
+		function coerce(value:number|{valueOf():number}){return value==0;}
+		function App(){return <Text>{coerce({valueOf(){return 0;}})?'zero':'nonzero'}</Text>;}
+		render(App,{display:createDisplay()});
+	`), /Reactive bindings cannot access mutable objects/);
 });
 
 const asyncSource = `function equal(a:number|{valueOf():number},b:number|{valueOf():number}){return a==b;}let calls=0;const value={valueOf(){calls++;return 3;}};

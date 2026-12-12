@@ -1,5 +1,5 @@
 // SilicTS bounded owner-local pull-driven generator frames. No project license selected.
-use super::{Result, Value, MAX_STRING_STORAGE_BYTES};
+use super::{async_state::SavedRegisters, Result, Value, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -10,7 +10,7 @@ pub(super) enum Phase { Executing, Start, Yield, Completed }
 pub(super) struct Generator {
 	pub function: usize,
 	pub phase: Phase,
-	pub registers: Vec<Option<Value>>,
+	pub registers: SavedRegisters,
 	pub register_capacity: usize,
 	pub pc: usize,
 	pub destination: usize,
@@ -21,12 +21,12 @@ pub(super) struct Generator {
 impl Generator {
 	pub fn storage_bytes(&self)->usize {
 		std::mem::size_of::<Self>()+self.register_capacity*std::mem::size_of::<Option<Value>>()
-			+self.registers.iter().flatten().map(Value::string_bytes).sum::<usize>()
+			+self.registers.values().map(Value::string_bytes).sum::<usize>()
 			+self.yielded.as_ref().map_or(0,Value::string_bytes)
 	}
-	pub fn clear(&mut self){self.phase=Phase::Completed;self.registers=Vec::new();self.register_capacity=0;self.yielded=None;}
+	pub fn clear(&mut self){self.phase=Phase::Completed;self.registers=SavedRegisters::default();self.register_capacity=0;self.yielded=None;}
 	pub fn visit_values<E>(&self,visitor:&mut impl FnMut(&Value)->std::result::Result<(),E>)->std::result::Result<(),E>{
-		for value in self.registers.iter().flatten(){visitor(value)?;}
+		for value in self.registers.values(){visitor(value)?;}
 		if let Some(value)=&self.yielded{visitor(value)?;}Ok(())
 	}
 }
@@ -37,7 +37,7 @@ impl Registry {
 	pub fn allocate(&mut self,function:usize,registers:usize,other:usize)->Result<Rc<RefCell<Generator>>>{
 		self.frames.retain(|frame|frame.strong_count()!=0);
 		if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (256)".into());}
-		let frame=Generator{function,phase:Phase::Executing,registers:Vec::new(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
+		let frame=Generator{function,phase:Phase::Executing,registers:SavedRegisters::default(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
 		if other.saturating_add(self.storage_bytes()).saturating_add(frame.storage_bytes())>MAX_STRING_STORAGE_BYTES{return Err("generator storage exceeds 4 MiB".into());}
 		let frame=Rc::new(RefCell::new(frame));self.frames.push(Rc::downgrade(&frame));self.allocations=self.allocations.saturating_add(1);Ok(frame)
 	}
@@ -52,18 +52,37 @@ mod tests {
     #[test]
     fn suspended_generator_cycles_are_collected_and_disposal_clears_storage(){
         let mut native=NativeState::default();
-        let generator=native.generators.allocate(0,2,0).unwrap();
+        let generator=native.generators.allocate(0,128,0).unwrap();
         let object=native.values.new_object(None,native.generators.storage_bytes()).unwrap();
         native.values.operation(2,&[&object,&Value::String("generator".into()),&Value::Generator(generator.clone())],native.generators.storage_bytes()).unwrap();
-        generator.borrow_mut().registers=vec![Some(object.clone()),None];generator.borrow_mut().phase=Phase::Yield;
+        let mut slots = vec![None; 128];
+        slots[1..64].fill(Some(Value::Number(-0.0)));
+        slots[126] = Some(object.clone());
+        generator.borrow_mut().registers = SavedRegisters::save(slots, true);
+        generator.borrow_mut().phase = Phase::Start;
         drop(object);drop(generator);
         assert_eq!(native.collect_cycles().reclaimed_nodes,2);
         assert_eq!(native.generators.storage_bytes(),0);
         let generator=native.generators.allocate(0,16,0).unwrap();
-        generator.borrow_mut().registers=vec![Some(Value::String("retained".into()))];
+        generator.borrow_mut().registers=SavedRegisters::save(vec![Some(Value::String("retained".into()))], true);
         assert!(native.generators.storage_bytes()>0);native.release_managed_values();
-        assert_eq!(native.generators.storage_bytes(),0);assert_eq!(generator.borrow().phase,Phase::Completed);assert!(generator.borrow().registers.is_empty());
+        assert_eq!(native.generators.storage_bytes(),0);assert_eq!(generator.borrow().phase,Phase::Completed);assert!(generator.borrow().registers.values().next().is_none());
     }
+    #[test]
+    fn packed_generator_retains_logical_quota_until_release() {
+        let mut registry = Registry::default();
+        let generator = registry.allocate(0, 96, 0).unwrap();
+        let before = registry.storage_bytes();
+        let mut registers = vec![None; 96];
+        registers[..56].fill(Some(Value::Number(0.5)));
+        registers[79] = Some(Value::String("saved".into()));
+        generator.borrow_mut().registers = SavedRegisters::save(registers, true);
+        assert!(matches!(&generator.borrow().registers, SavedRegisters::Sparse { .. }));
+        assert_eq!(registry.storage_bytes(), before + 5);
+        assert!(registry.allocate(0, 96, MAX_STRING_STORAGE_BYTES - 2 * before - 4).is_err());
+        assert!(registry.allocate(0, 96, MAX_STRING_STORAGE_BYTES - 2 * before - 5).is_ok());
+    }
+
     #[test]
     fn generator_register_capacity_is_charged_while_executing(){
         let mut registry=Registry::default();let generator=registry.allocate(0,256,0).unwrap();

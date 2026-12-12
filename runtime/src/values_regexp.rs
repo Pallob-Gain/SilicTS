@@ -30,7 +30,7 @@ impl Registry {
             return Err("operation requires a RegExp".into());
         };
         if op == 195 {
-            return regexp_get(instance, &key(args[1])?);
+            return regexp_get(instance, &key_ref(args[1])?);
         }
         if op == 196 {
             if regexp_scalar(args[1]) {
@@ -119,11 +119,16 @@ impl Registry {
             + "groups".len()
             + input.len();
         self.check_growth(result_bytes, other)?;
+        let original = match args[1] {
+            Value::String(_) => args[1].clone(),
+            _ => Value::String(input.into()),
+        };
         let items = ranges
             .into_iter()
             .map(|range| {
                 Some(match range {
-                    Some((start, end)) => Value::String(input[start..end].to_owned()),
+                    Some((0, end)) if end == input.len() => original.clone(),
+                    Some((start, end)) => Value::String(input[start..end].into()),
                     None => Value::Undefined,
                 })
             })
@@ -136,7 +141,7 @@ impl Registry {
                 Value::Number(found.start as f64),
                 other,
             )?;
-            registry.set(&array, "input".into(), Value::String(input.into()), other)?;
+            registry.set(&array, "input".into(), original, other)?;
             registry.set(&array, "groups".into(), Value::Undefined, other)?;
             Ok(array)
         })
@@ -162,13 +167,14 @@ pub(super) fn regexp_get(instance: &Rc<RefCell<Instance>>, key: &str) -> Result<
     let program = &instance.program;
     Ok(match key {
         "lastIndex" => instance.last_index.clone(),
-        "source" => Value::String(program.source.clone()),
+        "source" => Value::String(program.source.as_str().into()),
         "flags" => Value::String(
             [(1, 'g'), (2, 'i'), (4, 'm'), (8, 's'), (16, 'y')]
                 .iter()
                 .filter(|(bit, _)| program.flags & bit != 0)
                 .map(|(_, flag)| flag)
-                .collect(),
+                .collect::<String>()
+                .into(),
         ),
         "global" => Value::Bool(program.flags & 1 != 0),
         "ignoreCase" => Value::Bool(program.flags & 2 != 0),
@@ -194,26 +200,9 @@ fn utf16_byte_range(input: &str, start: usize, end: usize) -> Result<(usize, usi
             Err("RegExp capture exceeds input".into())
         };
     }
-    let mut units = 0;
-    let mut first = None;
-    for (byte, ch) in input
-        .char_indices()
-        .chain(std::iter::once((input.len(), '\0')))
-    {
-        if units == start {
-            first = Some(byte);
-        }
-        if units == end {
-            return first
-                .map(|first| (first, byte))
-                .ok_or_else(|| "RegExp capture splits a UTF-16 surrogate pair".into());
-        }
-        if units > end {
-            break;
-        }
-        units += ch.len_utf16();
-    }
-    Err("RegExp capture splits a UTF-16 surrogate pair or exceeds input".into())
+    unicode_range(input, start, end).ok_or_else(|| {
+        "RegExp capture splits a UTF-16 surrogate pair or exceeds input".into()
+    })
 }
 
 #[cfg(test)]
@@ -237,7 +226,7 @@ mod tests {
         let alias = value.clone();
         assert_eq!(registry.storage_bytes(), before);
         registry
-            .regexp_operation(196, &[&value, &Value::String("x".repeat(1000))], 0, || {
+            .regexp_operation(196, &[&value, &Value::String("x".repeat(1000).into())], 0, || {
                 Ok(())
             })
             .unwrap();
@@ -245,7 +234,7 @@ mod tests {
         assert!(registry
             .regexp_operation(
                 196,
-                &[&value, &Value::String("y".repeat(1001))],
+                &[&value, &Value::String("y".repeat(1001).into())],
                 MAX_STRING_STORAGE_BYTES - before - 1000,
                 || Ok(())
             )
@@ -268,7 +257,7 @@ mod tests {
         let Value::RegExpProgram(program) = &program else {
             unreachable!()
         };
-        let input = Value::String("a".repeat(2048));
+        let input = Value::String("a".repeat(2048).into());
         let remaining = program.scratch_bytes(&"a".repeat(2048), true) + 100;
         assert!(registry
             .regexp_operation(
@@ -280,11 +269,17 @@ mod tests {
             .is_err());
         assert_eq!(registry.allocations, allocations);
         assert_eq!(registry.storage_bytes(), before);
+        let source = Value::String("abc".into());
         let result = registry
-            .regexp_operation(194, &[&value, &Value::String("abc".into())], 0, || Ok(()))
+            .regexp_operation(194, &[&value, &source], 0, || Ok(()))
             .unwrap();
         assert_eq!(get(&result, "index").unwrap(), Value::Number(0.0));
-        assert_eq!(get(&result, "input").unwrap(), Value::String("abc".into()));
+        let retained = get(&result, "input").unwrap();
+        assert_eq!(retained, Value::String("abc".into()));
+        assert_eq!(
+            string(&retained).unwrap().as_ptr(),
+            string(&source).unwrap().as_ptr()
+        );
         assert_eq!(keys(&result).unwrap(), ["0", "index", "input", "groups"]);
         assert!(has(&result, "groups").unwrap());
         assert!(registry.storage_bytes() > before);

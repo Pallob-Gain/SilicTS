@@ -17,7 +17,7 @@ export const imports = `import {Thread,Shared,Mutex,Notify,Signal,SignalQueue} f
 export const iteratorWorkerSource = `
 const iteratorWorker=Thread.spawn(()=>{
     let closed=0;let sum=0;
-    const synchronous={*[Symbol.iterator](){try{yield 2;yield 3;}finally{closed++;}}};
+    const synchronous={*[Symbol.iterator]():Generator<number,void,undefined>{try{yield 2;yield 3;}finally{closed++;}}};
     for(const value of synchronous){sum+=value;}
     return String(sum)+':'+String(closed);
 });

@@ -2,6 +2,9 @@
 // The native representation is private to generated code. Managed values cross
 // the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
 pub(super) mod budgeted;
+#[path = "seq.rs"]
+mod seq;
+mod scaling;
 
 use crate::ir::{Function, Operation, Program};
 use crate::primitive;
@@ -75,6 +78,17 @@ fn verified_kind(function: &Function, register: usize) -> Option<Kind> {
     Some(rep_kind(usize::from(tag)))
 }
 
+// FIELD_GET encodes its checked result in the scalar ABI's kind space,
+// which differs from the UVM38 register representation IDs.
+fn field_kind(operand: usize) -> Kind {
+    match (operand >> 16) & 255 {
+        1..=10 => Kind::Primitive((operand >> 16) as u8),
+        11 => Kind::Number,
+        12 => Kind::Bool,
+        _ => Kind::Dynamic,
+    }
+}
+
 fn rep_kind(tag: usize) -> Kind {
     match tag {
         1 => Kind::Number,
@@ -129,10 +143,16 @@ pub(crate) struct Kernel {
     result: Kind,
     pub(crate) instructions: usize,
     pub(crate) return_pc: usize,
+    shared: bool,
     pub(crate) depth: usize,
 }
 
 impl Kernel {
+    // Private, reusable kernels can stay out of line. External adapters
+    // retain the stable platform ABI. Tiny calls disappear even at -Os.
+    fn convention(&self) -> &'static str {
+        if self.shared { "fastcc " } else { "" }
+    }
     pub(crate) fn parameter_tags(&self) -> Vec<u32> {
         self.parameters.iter().map(|kind| kind.tag()).collect()
     }
@@ -179,8 +199,28 @@ pub(crate) fn kernels(program: &Program) -> Vec<Option<Kernel>> {
             break;
         }
     }
+    if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+        let mut calls = vec![0usize; result.len()];
+        for block in program.functions.iter().flat_map(|f| &f.blocks) {
+            if let Operation::Call { target, .. } = block.operation {
+                if let Some(sites) = calls.get_mut(target) { *sites += 1; }
+            }
+        }
+        for (kernel, sites) in result.iter_mut().zip(calls) {
+            if let Some(kernel) = kernel {
+                // The verifier counts expanded callees. Limit duplication
+                // across a call DAG as well as across immediate callers.
+                kernel.shared = share_kernel(kernel.instructions, sites);
+            }
+        }
+    }
     result
 }
+
+fn share_kernel(instructions: usize, sites: usize) -> bool {
+    instructions > 12 && sites > 1 && instructions.saturating_mul(sites) > 48
+}
+
 fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Option<Kernel> {
     let function = &program.functions[id];
     if function.is_async
@@ -309,6 +349,7 @@ fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Opt
         required,
         instructions,
         return_pc: last,
+        shared: false,
         depth,
     })
 }
@@ -337,7 +378,11 @@ pub(crate) fn emit_kernels(
                 .map(|(i, kind)| format!("{} %arg{i}", kind.llvm()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(out, "\n; verified pure scalar call DAG, {} expanded original instructions\ndefine internal {result_type} @uvm_aot_scalar_kernel_{id}({parameters}) alwaysinline strictfp {{\nentry:", kernel.instructions).unwrap();
+            let cc = kernel.convention();
+            // Let the target optimizer decide at each larger call site,
+            // including constant specialization and the target size profile.
+            let inline = if kernel.shared { "" } else { "alwaysinline " };
+            writeln!(out, "\n; verified pure scalar call DAG, {} expanded original instructions\ndefine internal {cc}{result_type} @uvm_aot_scalar_kernel_{id}({parameters}) {inline}strictfp {{\nentry:", kernel.instructions).unwrap();
             for (register, kind) in kernel
                 .kinds
                 .iter()
@@ -436,8 +481,8 @@ pub(crate) fn emit_kernels(
         }
         writeln!(
             out,
-            "  %value = call {result_type} @uvm_aot_scalar_kernel_{id}({})",
-            arguments.join(", ")
+            "  %value = call {}{result_type} @uvm_aot_scalar_kernel_{id}({})",
+            kernel.convention(), arguments.join(", ")
         )
         .unwrap();
         let bits = match kernel.result {
@@ -493,7 +538,7 @@ fn emit_kernel_call(
         };
         parameters.push(format!("{} {value}", expected.llvm()));
     }
-    writeln!(out, "  %kernel_result_{pc} = call {} @uvm_aot_scalar_kernel_{target}({})\n  store {} %kernel_result_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}", kernel.result.llvm(), parameters.join(", "), kernel.result.llvm()).unwrap();
+    writeln!(out, "  %kernel_result_{pc} = call {}{} @uvm_aot_scalar_kernel_{target}({})\n  store {} %kernel_result_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}", kernel.convention(), kernel.result.llvm(), parameters.join(", "), kernel.result.llvm()).unwrap();
 }
 
 fn binary_type(left: Kind, right: Kind, output: Kind, booleans: bool) -> Kind {
@@ -684,11 +729,13 @@ fn never_number(program: &Program, function: &Function, values: &Values) -> Vec<
                                 | Constant::String(_)
                                 | Constant::BigInt(_)
                                 | Constant::RegExp(_)
+                                | Constant::JsonSchema(_)
                                 | Constant::RecordLayout(_)
                                 | Constant::Symbol(_)
                         )
                     ),
-                    Operation::KnownTagTest { .. } | Operation::Value { opcode: 68, .. } => true,
+                    Operation::KnownTagTest { .. } | Operation::Value { opcode: 68 | 72, .. } => true,
+                    Operation::Value { opcode: 73, c, .. } => field_kind(c) != Kind::Number,
                     Operation::Value { opcode: 3, b, .. } => operand(pc, b),
                     Operation::Value {
                         opcode: 4, b, c, ..
@@ -791,6 +838,7 @@ fn speculated_numbers(
                     Operation::Value { opcode: 0, b, .. } => {
                         matches!(program.constants.get(b), Some(Constant::Number(_)))
                     }
+                    Operation::Value { opcode: 73, c, .. } => field_kind(c) == Kind::Number,
                     Operation::Value { opcode: 3, b, .. } => operand(pc, b, &number),
                     Operation::Value {
                         opcode: 4, b, c, ..
@@ -974,6 +1022,10 @@ fn requirements(
                             require(b, Kind::Number, &mut need);
                             require(c, Kind::Number, &mut need);
                         }
+                    }
+                    Operation::Value { opcode: 74, a, c, .. }
+                        if verified_kind(function, a) == Some(field_kind(c)) => {
+                        require(a, field_kind(c), &mut need);
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number, &mut need),
@@ -1190,6 +1242,21 @@ fn infer_values(
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
                         3 => kinds[b],
+                        // The checked producer guarantees the exact kind on
+                        // success. Raw/legacy IR keeps using the managed result.
+                        73 if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => field_kind(c),
+                        35 | 48 | 49 if function.clock_binding(block.operation).is_some() && proof == Proof::Function
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
+                        // Every successful numeric Buffer/DataView read is a
+                        // Number. The managed operation still checks its input.
+                        54 if b == 26 && c >> 16 == 4 && proof == Proof::Function
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
+                        55 if b == 213 && c >> 16 == 2 && proof == Proof::Function
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                            && verified_kind(function, a) == Some(Kind::Number) => Kind::Number,
+                        55 if b == 211 && c >> 16 == 2 && proof == Proof::Function
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                            && verified_kind(function, a) == Some(Kind::Primitive(1)) => Kind::Primitive(1),
                         68 if evidence.defaults.contains_key(&block.pc) => Kind::Bool,
                         70 if block.pc >= 4 && evidence.defaults.contains_key(&(block.pc - 4)) => rep_kind(c),
                         // The omitted test of a recognized default-parameter
@@ -1540,10 +1607,10 @@ fn prune_dead_scalar_temporaries(
     let mut candidates = vec![false; function.registers];
     for (pc, block) in function.blocks.iter().enumerate() {
         // Reuse the same operand roles as the definition webs. In particular
-        // SEQ_SET consumes three registers, and SEQ_OP encodes length as c-1.
+        // SEQ_SET consumes three registers, and SEQ_OP packs a one-based source in the low bits.
         if let Operation::Value { opcode, .. } = block.operation {
             // Keep full materialization for suspension or a future opcode.
-            if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 81..=84) {
+            if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
                 return;
             }
         }
@@ -1614,32 +1681,36 @@ fn prune_dead_scalar_temporaries(
 impl Analysis {
     /// Fixed typed code can keep an accumulator or loop counter in native
     /// storage across unrelated effects, including repeated checked reads.
-    /// Restrict this to scalar-only locals with at most one managed consumer
-    /// site. That site must already test its dirty flag, so no new writeback
-    /// sites or tests are introduced, even at control-flow joins.
+    /// Every managed consumer must already have an explicit writeback site.
+    /// This also covers mutually exclusive readers without adding a dirty
+    /// check to a loop or relying on a spill to dominate a catch edge.
     pub(crate) fn keep_native_locals(&mut self, function: &Function) {
         if function.verified_tags.is_empty() || function.is_async || function.is_generator
-            || self.suspends || !function.handlers.is_empty()
+            || self.suspends
         {
             return;
         }
         let mut eligible: Vec<_> = self.kinds.iter().enumerate()
             .map(|(reg, kind)| reg >= function.arity && kind.native()).collect();
-        let mut consumer = vec![None; function.registers];
         for block in &function.blocks {
             let pc = block.pc;
             // A mixed result can continue in managed code at the next PC.
             // Such a continuation can observe locals outside the read operands.
-            if block.catch.is_some() || ((self.property_reads[pc] || self.buffer_reads[pc])
-                && !self.read_checks.contains_key(&(pc + 1)) && !self.optional_reads.contains_key(&pc))
+            if (self.property_reads[pc] || self.buffer_reads[pc])
+                && !self.read_checks.contains_key(&(pc + 1)) && !self.optional_reads.contains_key(&pc)
             {
                 return;
+            }
+            if let Some(catch) = block.catch {
+                // The exceptional edge writes a managed Error independently
+                // of the operation's normal destination.
+                eligible[catch.register] = false;
             }
             if self.pure[pc] {
                 continue;
             }
             if let Operation::Value { opcode, .. } = block.operation {
-                if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 81..=84) {
+                if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
                     return;
                 }
             }
@@ -1648,16 +1719,16 @@ impl Analysis {
                 eligible[reg] = false;
             }
             crate::values::reads(block.operation, |reg| {
-                if let Some(previous) = consumer[reg] {
-                    eligible[reg] &= previous == pc;
-                } else {
-                    consumer[reg] = Some(pc);
-                    eligible[reg] &= self.dirty_at[pc].contains(&reg);
-                }
+                eligible[reg] &= self.dirty_at[pc].contains(&reg);
             });
         }
+        let mut last_read = vec![None; function.registers];
         for (pc, registers) in self.dirty_at.iter_mut().enumerate() {
-            registers.retain(|&reg| !eligible[reg] || consumer[reg] == Some(pc));
+            if registers.is_empty() {
+                continue;
+            }
+            crate::values::reads(function.blocks[pc].operation, |reg| last_read[reg] = Some(pc));
+            registers.retain(|&reg| !eligible[reg] || last_read[reg] == Some(pc));
         }
     }
 
@@ -2016,6 +2087,7 @@ impl Analysis {
                 *kind = Kind::UInt32;
             }
         }
+        seq::narrow_counters(program, function, &mut kinds);
         let nonzero = nonzero_constants(program, function);
         let omitted: Vec<Option<usize>> = function
             .blocks
@@ -2077,7 +2149,8 @@ impl Analysis {
         prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
         let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
             property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation,
-                Operation::Value { opcode: 60, a, .. } | Operation::Call { destination: a, .. } if kinds[a].native())
+                Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213, .. }
+                | Operation::Call { destination: a, .. } if kinds[a].native())
         }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
             + reload_slots
@@ -2946,12 +3019,14 @@ pub(crate) fn emit(
     kernels: &[Option<Kernel>],
     property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
     verified_fixed: bool,
+    xtensa: bool,
     definition: &str,
 ) -> bool {
     let mut body = String::new();
     let out_final = out;
     let out = &mut body;
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
+    let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let sites = check_sites(function, analysis, kernels);
     let mixed_reads = verified_fixed && !analysis.suspends && (0..function.blocks.len()).any(|pc| {
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
@@ -2960,7 +3035,8 @@ pub(crate) fn emit(
     // Managed consumers already see the frame. Only native consumers need
     // a second copy, including reads on loop back edges and in catch blocks.
     let reloads = verified_fixed && function.blocks.iter().any(|block| {
-        !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60, .. })
+        !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
+            | Operation::Value { opcode: 55, b: 211 | 213, .. })
     });
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
         .then(|| NativeUses::new(function, &analysis.pure)).flatten();
@@ -2987,6 +3063,28 @@ pub(crate) fn emit(
     let exact_restore = |reg: usize, kind| verified_fixed && (single || verified_kind(function, reg) == Some(kind)
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || integers[reg].is_some());
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
+    let field_loops = if single && !mixed_reads && function.blocks.iter().any(|block|
+        matches!(block.operation, Operation::Value { opcode: 73 | 74, .. }))
+    {
+        crate::heap::Loops::analyze(function, &analysis.pure, |pc, dst, src, operand| {
+            let expected = field_kind(operand);
+            needs_copy(pc, dst) && analysis.kinds[dst] == expected
+                && (analysis.kinds[src] == expected
+                    || (analysis.kinds[src] == Kind::UInt32 && expected == Kind::Number))
+        })
+    } else {
+        crate::heap::Loops::default()
+    };
+    field_loops.entry(out);
+    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36, .. }
+            | Operation::Value { opcode: 81 | 82, .. }))
+    {
+        seq::Loops::analyze(program, function, analysis)
+    } else {
+        seq::Loops::default()
+    };
+    byte_loops.entry(out);
     let has_scalar_calls =
         function.blocks.iter().enumerate().any(|(pc, block)| {
             analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
@@ -3058,11 +3156,19 @@ pub(crate) fn emit(
     };
     // Index, property and call results are consumed immediately. All three
     // can use the same scratch slot, even on the slow path through a getter.
-    let mut scalar_output = analysis.property_reads.iter().any(|&read| read);
+    let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
+        || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
+        || function.blocks.iter().any(|block| match block.operation {
+            Operation::Value { opcode: 54, a, b, .. } =>
+                matches!((b, analysis.kinds[a]), (3, Kind::UInt32) | (26, Kind::Number)),
+            Operation::Value { opcode: 84, a, c: 0, .. } => analysis.kinds[a] == Kind::UInt32,
+            _ => false,
+        });
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
-            Operation::Value { opcode: 60, a, .. } if needs_copy(pc, a) => (a, produces(analysis.kinds[a])),
+            Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213, .. }
+                if needs_copy(pc, a) => (a, produces(analysis.kinds[a])),
             Operation::Value { opcode, a, b, .. } if analysis.buffer_reads[pc] =>
                 (a, produces_index(pc, opcode, a, b)),
             Operation::Call { destination, .. } => (destination, produces(analysis.kinds[destination])),
@@ -3363,6 +3469,12 @@ pub(crate) fn emit(
                     );
                     continue;
                 }
+                if block.pc > start && scale_regions.as_ref().is_some_and(|hot| hot[block.pc])
+                    && scaling::emit(out, block.pc, function.blocks[block.pc - 1].operation,
+                        block.operation, &analysis.kinds, &program.constants)
+                {
+                    continue;
+                }
                 emit_scalar(
                     out,
                     block.operation,
@@ -3394,7 +3506,21 @@ pub(crate) fn emit(
         // one: `uvm_aot_enter` set it, and the runtime gives it back to this
         // frame whenever a callee, kernel or caught exception completes here.
         writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
-        flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
+        if let Some(read) = byte_loops.read(pc) { read.emit(out); }
+        byte_loops.reuse_number(out, pc);
+        let direct_store = match function.blocks[pc].operation {
+            Operation::Value { opcode: 74, a, c, .. }
+                if field_loops.at(pc) == Some(crate::heap::Access::ScalarStore)
+                    && (analysis.kinds[a] == field_kind(c)
+                        || (analysis.kinds[a] == Kind::UInt32 && field_kind(c) == Kind::Number)) => Some(a),
+            _ => None,
+        };
+        if let Some(source) = direct_store {
+            let dirty: Vec<_> = analysis.dirty_at[pc].iter().copied().filter(|&r| r != source).collect();
+            flush(out, &analysis.kinds, &dirty, pc);
+        } else {
+            flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
+        }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
         let block = &function.blocks[pc];
@@ -3409,6 +3535,98 @@ pub(crate) fn emit(
         let next_site = sites.get(group + 1).copied().flatten();
         match block.operation {
             Operation::Value { opcode, a, b, c } => {
+                byte_loops.reuse_operands(out, pc);
+                if opcode == 82 {
+                    if let Some(write) = byte_loops.read(pc).filter(|write| write.store()) {
+                        let status = format!("store_{pc}");
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_seq_set(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
+                        fast_status(out, &status, &status, &format!("byte_pin_{pc}"));
+                        write.pin(out);
+                        continue;
+                    }
+                }
+                if let Some(clock) = function.clock_binding(block.operation).filter(|_| single) {
+                    let status = format!("clock_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_{clock}(ptr %ctx, i32 {a}, ptr %produced_bits)").unwrap();
+                    if analysis.kinds[a] == Kind::Number {
+                        let ready = format!("clock_ready_{pc}");
+                        fast_status(out, &status, &status, &ready);
+                        writeln!(out, "{ready}:").unwrap();
+                        produced_bits(out, pc, a, Kind::Number);
+                        writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    } else {
+                        fast_status(out, &status, &status, &next);
+                    }
+                    continue;
+                }
+                if opcode == 54 && b == 27 && byte_loops.numeric_writer(pc) {
+                    let status = format!("writer_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_op(ptr %ctx, i32 {a}, i32 27, i32 {c})").unwrap();
+                    fast_status(out, &status, &status, &format!("writer_ready_{pc}"));
+                    writeln!(out, "writer_ready_{pc}:").unwrap();
+                    byte_loops.pin_numeric(out, pc);
+                    writeln!(out, "  br label %{next}").unwrap();
+                    continue;
+                }
+                if opcode == 54 && b == 26 && analysis.kinds[a] == Kind::Number {
+                    let status = format!("numeric_{pc}");
+                    let ready = format!("numeric_ready_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {a}, i32 26, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    fast_status(out, &status, &status, &ready);
+                    writeln!(out, "{ready}:").unwrap();
+                    produced_bits(out, pc, a, Kind::Number);
+                    byte_loops.pin_numeric(out, pc);
+                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    continue;
+                }
+                if (opcode == 54 && b == 3 || opcode == 84 && c == 0) && analysis.kinds[a] == Kind::UInt32 {
+                    // Only the canonical counted loop proof assigns this
+                    // representation. A successful length fits exactly.
+                    let status = format!("length_{pc}");
+                    let ready = format!("length_ready_{pc}");
+                    if opcode == 84 {
+                        writeln!(out, "  %len_op_{pc} = call i32 @uvm_aot_seq_op(ptr %ctx, i32 {a}, i32 {b}, i32 0)").unwrap();
+                        fast_status(out, &format!("len_op_{pc}"), &format!("len_op_{pc}"), &format!("len_load_{pc}"));
+                        writeln!(out, "len_load_{pc}:\n  %{status} = call i32 @uvm_aot_get_number(ptr %ctx, i32 {a}, ptr %produced_bits)").unwrap();
+                    } else {
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {a}, i32 3, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    }
+                    fast_status(out, &status, &status, &ready);
+                    writeln!(out, "{ready}:\n  %length_raw_{pc} = load double, ptr %produced_bits\n  %length_value_{pc} = fptoui double %length_raw_{pc} to i32\n  store i32 %length_value_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    continue;
+                }
+                if direct_store.is_some() {
+                    crate::heap::scalar_store(out, pc, a, b, c, analysis.kinds[a] == Kind::UInt32);
+                    continue;
+                }
+                if let Some(crate::heap::Access::ReloadAfterStore(store)) = field_loops.at(pc) {
+                    crate::heap::reload(out, pc, store, a, c);
+                }
+                if field_loops.at(pc) == Some(crate::heap::Access::ReuseRead) {
+                    crate::heap::reuse_read(out, pc);
+                }
+                if (opcode == 73 || opcode == 55 && matches!(b, 211 | 213))
+                    && needs_copy(pc, a) && produces(analysis.kinds[a])
+                {
+                    // Both checked operations publish their exact bits with
+                    // the managed result. No kind probe or retry is needed.
+                    let kind = analysis.kinds[a];
+                    let (operation, expected) = if opcode == 73 {
+                        ("field_get_scalar", field_kind(c))
+                    } else {
+                        ("value_scalar", if b == 211 { Kind::Primitive(1) } else { Kind::Number })
+                    };
+                    debug_assert_eq!(kind, expected);
+                    let tag = kind.tag();
+                    let status = format!("exact_{pc}");
+                    let ready = format!("exact_ready_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {a}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    fast_status(out, &status, &status, &ready);
+                    writeln!(out, "{ready}:").unwrap();
+                    produced_bits(out, pc, a, kind);
+                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    continue;
+                }
                 let delivered = produces_index(pc, opcode, a, b)
                     || (opcode == 60 && needs_copy(pc, a) && produces(analysis.kinds[a]));
                 if delivered {
@@ -3442,8 +3660,14 @@ pub(crate) fn emit(
                 } else if analysis.buffer_reads[pc] {
                     let reload = format!("buffer_reload_{pc}");
                     fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
-                    scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
-                } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) {
+                    if let Some(read) = byte_loops.read(pc) {
+                        scalar_reload_after_effect(out, id, pc, a, analysis, &format!("byte_pin_{pc}"),
+                            "buffer", delivered, None, next_site);
+                        read.pin(out);
+                    } else {
+                        scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
+                    }
+                } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
                     fast_throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
@@ -3545,6 +3769,8 @@ mod tests {
             registers,
             arity: 0,
             verified_tags: Vec::new(),
+            suspensions: Vec::new(),
+            clock_import: None,
             captures: 0,
             is_async: false,
             is_generator: false,
@@ -3586,11 +3812,15 @@ mod tests {
             (op(67, 2, 0, 0), &[2][..]),
             (op(68, 3, 1, 0xffff), &[1][..]),
             (op(70, 3, 2, 15), &[2][..]),
+            (op(72, 3, 4, 2 << 16 | 1), &[1, 2][..]),
+            (op(73, 3, 1, 11 << 16 | 2), &[1][..]),
+            (op(74, 0, 1, 11 << 16 | 2), &[0, 1][..]),
             (op(81, 3, 1, 2), &[1, 2][..]),
             (op(82, 0, 1, 2), &[0, 1, 2][..]),
             (op(83, 3, 1, 2), &[1, 2][..]),
             (op(84, 3, 1, 0), &[1][..]),
             (op(84, 3, 1, 3), &[1, 2][..]),
+            (op(84, 3, 1, 0x10003), &[1, 2][..]),
         ] {
             let function = function(
                 vec![
@@ -3994,6 +4224,27 @@ mod tests {
         );
     }
     #[test]
+    fn sharing_is_reserved_for_reused_nontrivial_kernels() {
+        assert!(!share_kernel(4, 100));
+        assert!(!share_kernel(128, 1));
+        assert!(!share_kernel(16, 3));
+        assert!(share_kernel(17, 3));
+        let mut operations = vec![constant(0); 31];
+        operations.push(Operation::Return { register: 0 });
+        let mut program = leaf_program(operations, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let call = Operation::Call { target: 0, destination: 1, arguments: 0 };
+        program.functions.push(function(vec![call, call, Operation::Return { register: 1 }], 2));
+        let proof = kernels(&program);
+        assert!(proof[0].as_ref().unwrap().shared);
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &program, &proof, true, crate::MAX_LLVM_BYTES).unwrap();
+        assert!(ir.contains("define internal fastcc i32 @uvm_aot_scalar_kernel_0() strictfp"));
+        assert!(ir.contains("call fastcc i32 @uvm_aot_scalar_kernel_0()"));
+        assert!(ir.contains("define i32 @uvm_aot_scalar_adapter_0("));
+    }
+
+    #[test]
     fn scalar_kernel_size_cap_and_strict_fallback_keep_original_instructions() {
         let mut operations = vec![constant(0); 127];
         operations.push(Operation::Return { register: 0 });
@@ -4336,6 +4587,88 @@ mod tests {
     }
 
     #[test]
+    fn native_clock_reads_select_only_verified_clock_operations_and_keep_units() {
+        let mut program = guard_program(vec![
+            op(48, 0, 0, 0), op(48, 1, 0, 0), op(5, 2, 1, 0),
+            op(49, 3, 0, 0), op(35, 4, 7, 0), op(5, 5, 4, 3),
+            op(4, 6, 2, 5), Operation::Return { register: 6 },
+        ], 7, 0);
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        program.functions[0].name = "uvm.clock.microseconds".into();
+        let raw = emit(&program);
+        assert!(!raw.contains("@uvm_aot_wall_time_ms("));
+        assert!(!raw.contains("@uvm_aot_clock_us("));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![Some(1); 7];
+        let unbound = emit(&program);
+        assert_eq!(unbound.matches("call i32 @uvm_aot_clock_us(").count(), 1);
+        assert!(unbound.contains("call i32 @uvm_aot_native_call("));
+        program.functions[0].clock_import = Some(7);
+        for ir in [emit(&program), fast_body(&program)] {
+            assert_eq!(ir.matches("call i32 @uvm_aot_wall_time_ms(").count(), 2);
+            assert_eq!(ir.matches("call i32 @uvm_aot_clock_us(").count(), 2);
+            assert_eq!(ir.matches("fsub double").count(), 2);
+            assert!(!ir.contains("call i32 @uvm_aot_native_call("));
+            assert!(!ir.contains("call i32 @uvm_aot_get_number("));
+        }
+        for other in [op(35, 4, 6, 0), op(35, 4, 7, 1 << 16), op(48, 1, 2, 0), op(49, 1, 0, 4)] {
+            assert_eq!(program.functions[0].clock_binding(other), None);
+        }
+    }
+
+    #[test]
+    fn string_switch_keeps_verified_ordinal_and_pivots_native() {
+        let mut program = guard_program(vec![
+            op(0, 1, 6, 0), op(55, 2, 211, 2 << 16), op(0, 3, 7, 0),
+            op(60, 4, 2, 1 | (13 << 8) | (3 << 16)),
+            Operation::Branch { register: 4, when_false: 6 }, Operation::Return { register: 3 },
+            Operation::Return { register: 2 },
+        ], 5, 1);
+        program.constants.extend([Constant::Primitive { kind: 3, bits: 3 },
+            Constant::Primitive { kind: 1, bits: 2 }]);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(8), Some(6), Some(6), Some(2)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let ir = emit(&program);
+        assert_eq!(ir.matches("call i32 @uvm_aot_value_scalar(").count(), 1);
+        assert!(ir.contains("icmp ult i8"));
+        for helper in ["unbox", "value_op", "primitive", "primitive_scalar", "condition"] {
+            assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}(")), "{helper}");
+        }
+        program.functions[0].verified_tags[2] = None;
+        assert!(!emit(&program).contains("call i32 @uvm_aot_value_scalar("));
+    }
+
+    #[test]
+    fn verified_field_reads_deliver_exact_native_bits_without_a_second_frame_load() {
+        for kind in 1usize..=12 {
+            let field = kind << 16 | 3; // "x"
+            let (tag, operation) = match kind {
+                11 => (1, op(4, 2, 1, 1)),
+                12 => (2, op(12, 2, 1, 0)),
+                _ => (kind as u8 + 5, op(60, 2, 1, kind | 1 << 8 | 1 << 16)),
+            };
+            let mut program = guard_program(vec![
+                op(73, 1, 0, field), operation, op(74, 2, 0, field),
+                Operation::Return { register: 2 },
+            ], 3, 1);
+            program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            program.functions[0].verified_tags = vec![None, Some(tag), Some(tag)];
+            let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+            assert!(ir.contains(&format!("call i32 @uvm_aot_field_get_scalar(ptr %ctx, i32 1, i32 0, i32 {field}, i32 {kind}, ptr %produced_bits)")));
+            assert!(ir.contains("call i32 @uvm_aot_field_set("));
+            assert!(!ir.contains("call i32 @uvm_aot_try_get_"));
+            assert!(!ir.contains("mixed_tag_0"));
+            assert!(!ir.contains("call i32 @uvm_aot_primitive("));
+            program.abi_version = uvm_runtime::aot::ABI_VERSION;
+            program.functions[0].verified_tags.clear();
+            let legacy = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+            assert!(legacy.contains("call i32 @uvm_aot_field_get("));
+            assert!(!legacy.contains("call i32 @uvm_aot_field_get_scalar("));
+        }
+    }
+
+    #[test]
     fn verified_forwarding_calls_use_the_direct_native_scalar_body() {
         let mut program = guard_program(
             vec![
@@ -4609,6 +4942,226 @@ mod tests {
     }
 
     #[test]
+    fn byte_loop_dense_map_uses_the_checked_snapshot_for_native_comparisons() {
+        let mut program = guard_program(vec![
+            op(84, 1, 0, 0), op(55, 2, 212, (1 << 16) | 1), op(0, 3, 6, 0), constant(4),
+            Operation::Poll, op(10, 5, 3, 1), Operation::Branch { register: 5, when_false: 13 },
+            op(81, 6, 0, 3), op(70, 6, 6, 1), op(4, 7, 6, 3),
+            op(82, 2, 3, 7), op(4, 3, 3, 4), Operation::Jump { target: 4 },
+            Operation::Return { register: 2 },
+        ], 8, 1);
+        program.constants.push(Constant::Number(0.0));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(1), None, Some(1), Some(1), Some(2), None, Some(1)];
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert_eq!(fixed.matches("call i32 @uvm_aot_seq_op(").count(), 1);
+        assert!(fixed.contains("icmp ult i32"));
+        assert!(fixed.contains("%scalar_11 = add i32"));
+        assert!(!fixed.contains("call i32 @uvm_aot_lt("));
+        assert!(fixed.contains("%map_distinct_10"));
+        assert!(fixed.contains("%list_value_7 = load double"));
+        assert!(fixed.contains("store double %list_value_10, ptr %list_addr_10"));
+        assert!(fixed.contains("call i32 @uvm_aot_seq_get_scalar("));
+        assert!(fixed.contains("call i32 @uvm_aot_seq_set("));
+        for case in 0..6 {
+            let mut changed = program.clone();
+            let blocks = &mut changed.functions[0].blocks;
+            match case {
+                0 => blocks[1].operation = op(3, 2, 0, 0), // alias instead of allocation
+                1 => blocks[1].operation = op(55, 2, 212, 0), // growing destination
+                2 => blocks[9].operation = Operation::Call { target: 0, destination: 7, arguments: 1 << 16 },
+                3 => blocks[13].operation = Operation::Jump { target: 7 }, // alternate entry
+                4 => blocks[13].operation = Operation::Return { register: 7 }, // managed consumer
+                _ => blocks[10].operation = op(82, 0, 3, 7), // overwrite source
+            }
+            let fixed = crate::emit_fixed_llvm(&changed, "xtensa-esp-elf").unwrap();
+            assert!(!fixed.contains("%map_distinct_"), "case {case}");
+        }
+        // An extra write to the snapshot invalidates the range proof.
+        program.functions[0].blocks[9].operation = op(4, 1, 6, 3);
+        let analysis = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_ne!(analysis.kinds[1], Kind::UInt32);
+    }
+
+    #[test]
+    fn byte_loop_dense_for_of_retains_cold_length_and_index_checks() {
+        let mut program = guard_program(vec![
+            op(0, 1, 6, 0), Operation::Poll, op(3, 2, 0, 0), op(0, 3, 6, 0), constant(4),
+            Operation::Poll, op(84, 5, 2, 0), op(10, 6, 3, 5),
+            Operation::Branch { register: 6, when_false: 14 },
+            op(81, 7, 2, 3), op(70, 7, 7, 1), op(4, 3, 3, 4), op(4, 1, 1, 7),
+            Operation::Jump { target: 5 }, op(10, 8, 1, 4),
+            Operation::Branch { register: 8, when_false: 17 }, Operation::Jump { target: 1 },
+            op(3, 9, 1, 0), Operation::Return { register: 9 },
+        ], 10, 1);
+        program.constants.push(Constant::Number(0.0));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(1), None, Some(1), Some(1),
+            Some(1), Some(2), None, Some(2), Some(1)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let fixed = emit(&program);
+        assert!(fixed.contains("list_reuse_6:"));
+        assert!(fixed.contains("call i32 @uvm_aot_seq_op("));
+        assert!(fixed.contains("call i32 @uvm_aot_seq_get_scalar("));
+        assert!(fixed.contains("read_trap_10:"));
+        assert!(fixed.contains("%list_value_9 = load double"));
+        assert!(fixed.contains("%byte_inside_9 = icmp ne i32 %byte_limit_9, 0"));
+        assert!(fixed.contains("%scalar_11 = add i32"));
+        let add = program.functions[0].blocks[12].operation;
+        program.functions[0].blocks[12].operation = op(3, 5, 3, 0);
+        assert!(!emit(&program).contains("list_reuse_6:"));
+        program.functions[0].blocks[12].operation = add;
+        // Skip the index reset. The previous iteration's counter is no
+        // longer guaranteed to start at zero when the loop is entered.
+        program.functions[0].blocks[16].operation = Operation::Jump { target: 4 };
+        assert!(!emit(&program).contains("list_reuse_6:"));
+    }
+
+    #[test]
+    fn byte_loop_dense_store_reacquires_after_checked_growth() {
+        let mut program = guard_program(vec![
+            op(0, 1, 6, 0), op(0, 2, 6, 0), op(3, 3, 2, 0),
+            Operation::Poll, op(3, 4, 3, 0), op(0, 5, 4, 0), op(10, 6, 4, 5),
+            Operation::Branch { register: 6, when_false: 18 },
+            op(3, 7, 0, 0), op(3, 8, 3, 0), op(0, 9, 7, 0), op(82, 7, 8, 9), op(4, 1, 1, 3),
+            op(3, 10, 3, 0), op(0, 11, 0, 0), op(4, 12, 10, 11), op(3, 3, 12, 0),
+            Operation::Jump { target: 3 }, op(3, 13, 1, 0), Operation::Return { register: 13 },
+        ], 14, 1);
+        program.constants.extend([Constant::Number(0.0), Constant::Number(-1.5)]);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(1), Some(1), Some(1), Some(1), Some(1),
+            Some(2), None, Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let fixed = emit(&program);
+        assert!(fixed.contains("store double %list_value_11, ptr %list_addr_11, align 4"));
+        assert!(fixed.contains("call i32 @uvm_aot_seq_set("));
+        assert!(fixed.contains("call ptr @uvm_aot_number_window("));
+        assert!(!fixed.contains("%byte_known_11"));
+        program.functions[0].blocks[12].operation = op(3, 0, 1, 0);
+        assert!(!emit(&program).contains("call ptr @uvm_aot_number_window("));
+    }
+
+    #[test]
+    fn byte_loop_reuses_checked_number_only_for_invariant_arguments() {
+        let mut program = guard_program(vec![
+            op(0, 1, 0, 0), Operation::Poll, op(3, 2, 0, 0),
+            op(0, 3, 4, 0), op(0, 4, 5, 0), op(0, 5, 6, 0),
+            op(3, 6, 2, 0), op(3, 7, 5, 0), op(3, 8, 3, 0), op(3, 9, 4, 0),
+            op(54, 10, 26, (4 << 16) | 6), op(4, 1, 1, 10),
+            op(10, 11, 1, 3), Operation::Branch { register: 11, when_false: 15 },
+            Operation::Jump { target: 1 }, op(3, 12, 1, 0), Operation::Return { register: 12 },
+        ], 13, 1);
+        program.constants.push(Constant::Number(3.0));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(1), None, Some(1), Some(2), Some(1),
+            None, Some(1), Some(1), Some(2), None, Some(2), Some(1)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let fixed = emit(&program);
+        assert!(fixed.contains("%fixed_cached_2 ="));
+        assert!(fixed.contains("%fixed_cached_6 ="));
+        assert!(fixed.contains("fixed_reuse_10:"));
+        assert!(fixed.contains("%numeric_10 = call i32 @uvm_aot_buffer_get_scalar"));
+        assert!(!fixed.contains("call i32 @uvm_aot_add("));
+        for (pc, replacement) in [
+            (3, op(3, 3, 1, 0)), // offset changes
+            (12, op(54, 11, 37, 3 << 16)), // store through an alias
+            (14, Operation::Jump { target: 6 }), // second entry into setup
+        ] {
+            let saved = program.functions[0].blocks[pc].operation;
+            program.functions[0].blocks[pc].operation = replacement;
+            let changed = emit(&program);
+            if pc == 3 {
+                assert!(changed.contains("%raw_limit_10 ="));
+                assert!(!changed.contains("%fixed_ready_10 ="));
+            } else {
+                assert!(!changed.contains("fixed_reuse_10:"), "pc {pc}");
+            }
+            program.functions[0].blocks[pc].operation = saved;
+        }
+    }
+
+    #[test]
+    fn byte_loop_reuses_checked_length_only_for_the_same_view() {
+        let mut program = guard_program(vec![
+            op(0, 2, 6, 0), op(0, 3, 6, 0), op(3, 4, 3, 0),
+            Operation::Poll, op(3, 5, 4, 0), op(3, 6, 0, 0), op(54, 7, 3, (1 << 16) | 6),
+            op(10, 8, 5, 7), Operation::Branch { register: 8, when_false: 19 },
+            op(3, 9, 0, 0), op(3, 10, 4, 0), op(54, 11, 36, (2 << 16) | 9),
+            op(70, 11, 11, 1), op(4, 2, 2, 11),
+            op(3, 12, 4, 0), op(0, 13, 0, 0), op(4, 14, 12, 13), op(3, 4, 14, 0),
+            Operation::Jump { target: 3 }, op(3, 15, 2, 0), Operation::Return { register: 15 },
+        ], 16, 2);
+        program.constants.push(Constant::Number(0.0));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, None, Some(1), Some(1), Some(1), Some(1),
+            None, None, Some(2), None, Some(1), None, Some(1), Some(1), Some(1), Some(1)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let fixed = emit(&program);
+        assert!(fixed.contains("%byte_cached_5 ="));
+        assert!(fixed.contains("%byte_cached_6 ="));
+        assert!(fixed.contains("%length_6 = call i32 @uvm_aot_buffer_get_scalar"));
+        assert!(fixed.contains("%scalar_7 = icmp ult i32"));
+        assert!(fixed.contains("%byte_11 = load i8"));
+        assert!(fixed.contains("%byte_inside_11 = icmp ne i32 %byte_limit_11, 0"));
+        // Replacing < with a different comparison, or reading another
+        // index, must never make an unchecked access reachable.
+        for (pc, op) in [(7, op(10, 8, 7, 5)), (10, op(3, 10, 3, 0))] {
+            let old = program.functions[0].blocks[pc].operation;
+            program.functions[0].blocks[pc].operation = op;
+            assert!(!emit(&program).contains("%byte_inside_11 = icmp ne i32"));
+            program.functions[0].blocks[pc].operation = old;
+        }
+        program.functions[0].blocks[5].operation = op(3, 6, 1, 0);
+        let other = emit(&program);
+        assert!(!other.contains("call ptr @uvm_aot_byte_window("));
+        assert!(other.contains("%length_6 = call i32 @uvm_aot_buffer_get_scalar"));
+    }
+
+    #[test]
+    fn byte_loop_lowers_checked_loads_in_nested_counted_loops_only() {
+        let mut program = guard_program(vec![
+            op(0, 1, 6, 0), Operation::Poll,
+            op(0, 2, 6, 0), op(3, 3, 2, 0),
+            Operation::Poll, op(3, 4, 3, 0), op(0, 5, 4, 0), op(10, 6, 4, 5),
+            Operation::Branch { register: 6, when_false: 19 },
+            op(3, 7, 0, 0), op(3, 8, 3, 0), op(54, 9, 36, (2 << 16) | 7),
+            op(70, 9, 9, 1), op(4, 1, 1, 9),
+            op(3, 10, 3, 0), op(0, 11, 0, 0), op(4, 12, 10, 11), op(3, 3, 12, 0),
+            Operation::Jump { target: 4 },
+            op(10, 13, 1, 5), Operation::Branch { register: 13, when_false: 22 },
+            Operation::Jump { target: 1 }, Operation::Return { register: 1 },
+        ], 14, 1);
+        program.constants.push(Constant::Number(0.0));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].verified_tags = vec![None, Some(1), Some(1), Some(1), Some(1), Some(1),
+            Some(2), None, Some(1), None, Some(1), Some(1), Some(1), Some(2)];
+        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        let fixed = emit(&program);
+        assert!(fixed.contains("%byte_inside_11 = icmp ult i32"));
+        assert!(fixed.contains("%byte_11 = load i8"));
+        assert!(fixed.contains("%scalar_16 = add i32"));
+        assert_eq!(fixed.matches("call ptr @uvm_aot_byte_window(").count(), 1);
+        assert!(fixed.contains("call i32 @uvm_aot_buffer_get_scalar("));
+        assert!(fixed.contains("read_trap_12:"));
+        let hot = fixed.split("byte_load_11:").nth(1).unwrap().split("byte_checked_11:").next().unwrap();
+        assert!(!hot.contains("call "));
+        // No cache across an aliased store, a possibly new receiver, or
+        // when a managed consumer observes the read register.
+        for (pc, replacement) in [
+            (19, op(54, 13, 37, 3 << 16)),
+            (19, op(3, 0, 1, 0)),
+            (22, Operation::Return { register: 9 }),
+            (6, op(0, 5, 3, 0)),
+            (3, op(3, 3, 0, 0)),
+        ] {
+            let saved = program.functions[0].blocks[pc].operation;
+            program.functions[0].blocks[pc].operation = replacement;
+            assert!(!emit(&program).contains("call ptr @uvm_aot_byte_window("), "pc {pc}");
+            program.functions[0].blocks[pc].operation = saved;
+        }
+    }
+
+    #[test]
     fn fixed_loop_keeps_accumulator_native_across_checked_reads() {
         let mut program = guard_program(vec![
             constant(2), constant(3), Operation::Poll,
@@ -4651,6 +5204,38 @@ mod tests {
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(fixed.contains("%flushed_status_1_0 ="));
         assert!(fixed.contains("%flushed_status_3_0 ="));
+    }
+
+    #[test]
+    fn multiple_return_sites_do_not_force_a_spill_at_an_unrelated_effect() {
+        let mut program = guard_program(vec![
+            constant(1), op(0, 2, 5, 0), effect(0), op(4, 1, 1, 1),
+            Operation::Branch { register: 2, when_false: 6 },
+            Operation::Return { register: 1 }, Operation::Return { register: 1 },
+        ], 3, 1);
+        program.functions[0].verified_tags = vec![None, Some(1), Some(2)];
+        let f = &program.functions[0];
+        let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
+        assert!(analysis.dirty_at[2].contains(&1));
+        analysis.keep_native_locals(f);
+        assert!(!analysis.dirty_at[2].contains(&1));
+        assert!(analysis.dirty_at[5].contains(&1));
+        assert!(analysis.dirty_at[6].contains(&1));
+    }
+
+    #[test]
+    fn catch_reader_without_a_writeback_requires_the_pre_throw_spill() {
+        let mut program = guard_program(vec![
+            constant(1), Operation::Throw { register: 0 },
+            Operation::Return { register: 1 },
+        ], 3, 1);
+        program.functions[0].verified_tags = vec![None, Some(1), None];
+        program.functions[0].blocks[1].catch = Some(CatchTarget { block: 2, register: 2 });
+        let f = &program.functions[0];
+        let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
+        analysis.keep_native_locals(f);
+        assert!(analysis.dirty_at[1].contains(&1));
+        assert!(!analysis.dirty_at[2].contains(&1));
     }
 
     #[test]

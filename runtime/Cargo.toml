@@ -25,6 +25,14 @@ bigint = ["dep:num-bigint", "dep:num-traits"]
 regexp = []
 regexp-strings = ["regexp"]
 packed-records = []
+json-decode = []
+json-base64 = ["json-decode"]
+json-parse = []
+json-stringify = []
+string-switch = []
+number-lists = []
+reuse-scalar-block = ["packed-records"]
+reuse-list-block = ["number-lists"]
 iterator-protocols = []
 generators = ["iterator-protocols"]
 # Dynamic scalar ToNumeric/update support does not imply BigInt or coercion.
@@ -34,6 +42,17 @@ loose-coercion = ["loose-equality"]
 # Fixed ESP-IDF native images omit interpreter opcode dispatch. Host/simulator
 # behavior is unchanged; ordinary VM firmware leaves this feature disabled.
 fixed-aot = []
+# Verified fixed images with no class, descriptor, prototype or private operations.
+fixed-data-properties = ["fixed-aot"]
+fixed-no-array-ends = ["fixed-aot"]
+fixed-no-array-transforms = ["fixed-aot"]
+fixed-no-property-reflection = ["fixed-aot"]
+fixed-no-pow = ["fixed-aot"]
+fixed-no-string-methods = ["fixed-aot"]
+fixed-no-math = ["fixed-aot"]
+fixed-no-collections = ["fixed-aot"]
+# Only selected from host-verified scalar-v1 fixed packages on ESP-IDF.
+fixed-no-cycle-collector = ["fixed-aot"]
 
 [dependencies]
 num-bigint = { version = "=0.4.6", optional = true }

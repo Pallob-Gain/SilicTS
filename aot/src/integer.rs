@@ -487,6 +487,8 @@ mod tests {
                 registers: 6,
                 arity: 0,
                 verified_tags: Vec::new(),
+                suspensions: Vec::new(),
+                clock_import: None,
                 captures: 0,
                 is_async: false,
 

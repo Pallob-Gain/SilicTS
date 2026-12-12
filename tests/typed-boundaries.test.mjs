@@ -114,13 +114,15 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	assert.ok(body('numeric').some(ins => ins.op === OP.TAG_TEST && ins.c === 0xffc2));
 	assert.ok(!body('numeric').some(ins => ins.op === OP.UNBOX));
 	assert.ok(body('label').some(ins => ins.op === OP.UNBOX && ins.c === REP.STRING));
-	assert.equal(body('copyLoop').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.DEFINE).length, 2);
-	// mark() itself is a zero-argument closure. The constructor invocation
-	// alone passes the receiver and an argument array.
-	const constructorCall = i => i.op === OP.INVOKE && (i.c >>> 16) === 2;
-	assert.ok(!body('copyLoop').some(constructorCall));
-	assert.ok(!body('copyLoop').some(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY));
-	assert.ok(body('secondLoop').some(constructorCall));
+	// Both named and immediately consumed Pair instances lower to a sealed
+	// constructor with the prototype and two values. Preserve both mark calls.
+	for (const loop of ['copyLoop', 'secondLoop']) {
+		const instructions = body(loop);
+		assert.equal(instructions.filter(i => i.op === OP.STRUCT_NEW && (i.c >>> 16) === 3).length, 1);
+		assert.ok(!instructions.some(i => i.op === OP.INVOKE && (i.c >>> 16) === 2));
+		assert.ok(!instructions.some(i => i.op === OP.VALUE_OP && [VALUE.ARRAY, VALUE.DEFINE].includes(i.b)));
+	}
+	assert.equal(body('copyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
 		[[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
 	// Directly proven parameters need no entry check. In sum, slot zero
@@ -330,7 +332,10 @@ test('direct targets follow construction and keep polymorphism when an override 
 	assert.deepEqual(direct('exact'), [base, child, base]);
 	assert.deepEqual(direct('same'), [base]);
 	assert.deepEqual(direct('fresh'), [child]);
-	for (const name of ['dispatch', 'mixed', 'withSuper']) {
+	const viaSuper = method('ViaSuper');
+	assert.ok(body('withSuper').some(i => i.op === OP.CALL && i.b === viaSuper));
+	assert.ok(functions[viaSuper].code.some(i => i.op === OP.CALL && i.b === base));
+	for (const name of ['dispatch', 'mixed']) {
 		assert.deepEqual(direct(name), []);
 		assert.ok(body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}

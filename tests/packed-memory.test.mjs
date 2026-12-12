@@ -53,9 +53,15 @@ test('packed constructors and stores reject invalid element types and constants'
 		`const view=new DataView(new ArrayBuffer(8));view.setU64(0,-1);`,
 	])assert.throws(()=>compile(source));
 });
+test('packed writes require explicit dynamic conversion and discard void setters',()=>{
+	assert.throws(()=>compile(`const values=new PackedArray<u8>(1);let x=300;x+=0;values[0]=x;`),
+		/native numeric kinds are disjoint: number cannot become u8/);
+	assert.throws(()=>compile(`const view=new DataView(new ArrayBuffer(8));console.log(typeof view.setU64(0,81985529216486895,true));`),
+		/A void result cannot be stored/);
+});
 test('invalid dynamic packed writes, alignment and byte accesses trap',async()=>{
 	for(const source of [
-		`const values=new PackedArray<u8>(1);let x=300;x+=0;values[0]=x;`,
+		`const values=new PackedArray<u8>(1);let x=300;x+=0;values[0]=u8(x);`,
 		`const values=new PackedArray<u16>(new ArrayBuffer(8),1);console.log(values.length);`,
 		`const view=new DataView(new ArrayBuffer(8));console.log(view.getU64(1));`,
 		`const bytes=Buffer.alloc(8);bytes.writeUInt64LE(1,1);`,

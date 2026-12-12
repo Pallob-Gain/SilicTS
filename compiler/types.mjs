@@ -26,6 +26,11 @@ function directResult([opcode, , b, c], constants) {
 		case OP.TAG_TEST: return REP.BOOL;
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
+		case OP.VALUE_OP: return b === 211 ? REP.U8 : b === 213 ? REP.NUMBER : REP.DYN;
+		case OP.FIELD_GET: {
+			const kind = c >>> 16;
+			return kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;
+		}
 		case OP.PRIMITIVE: {
 			const operation = (c >>> 8) & 255;
 			return operation >= 12 && operation <= 14 ? REP.BOOL : REP.U8 + (c & 255) - 1;
@@ -173,7 +178,9 @@ export function programTypes(program) {
 
 export function writeRegisterTypes(writer, program) {
 	const { registers, parameters, results } = programTypes(program);
-	writer.u32(0x101); // TYPED | CONTRACTS
+	const heap = program.functions.some(fn => fn.instructions.some(([op]) =>
+		op === OP.STRUCT_NEW || op === OP.FIELD_GET || op === OP.FIELD_SET));
+	writer.u32(0x101 | (heap ? 2 : 0)); // TYPED | CONTRACTS | optional HEAP
 	writer.u16(program.functions.length);
 	for (const reps of registers) {
 		writer.u16(reps.length);

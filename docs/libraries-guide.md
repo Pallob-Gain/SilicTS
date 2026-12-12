@@ -57,10 +57,34 @@ Native hardware and C/C++ APIs still require trusted binding definitions. Matchi
 | BigInt | Global `bigint`/`n` literals, `BigInt`, exact arithmetic and comparisons, radix `toString`, `asIntN`/`asUintN`, copied thread values; bounded to 4096-bit magnitudes. See [BigInt](bigint-guide.md). |
 | RegExp | Build-time literal/static-string compilation; `test`, `exec`, mutable `lastIndex`, source/flag reads; string `match`, `search`, `replace` (templates/synchronous callbacks), `split`; `g`, `i`, `m`, `s`, `y`. Bounded syntax and UTF-16 results; see [regular expressions](regexp-guide.md). |
 | Conversion | `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isFinite`, `isNaN`, and the corresponding supported `Number` static methods |
-| JSON | One-argument `parse`/`stringify` for plain data; no custom serialization callbacks |
+| JSON | Plain-data `parse` and `stringify`, typed `JSON.parse<T>`, and recoverable `decode<T>` with optional Base64 fields |
 | Functions | Ordinary calls, receiver-aware methods, `call`, `apply`, supported array spread calls; `bind` is not implemented |
 
-These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, array sorting, iterator helper methods, regex `matchAll`/`replaceAll`, general Symbol construction, and JSON accessors are not implemented. Invalid built-ins currently produce fatal runtime traps rather than catchable built-in error subclasses. For recoverable input validation, use [the ordinary `@silicts/json` module](collections-guide.md#recoverable-json-input). Promise chaining/combinators have their own [async contract](async-guide.md).
+These are bounded operations on supported value kinds, not full ECMAScript coercion or reflection. For example, array sorting, iterator helper methods, regex `matchAll`/`replaceAll`, general Symbol construction, and JSON accessors are not implemented. Invalid built-in operations generally trap. [Typed JSON parsing](collections-guide.md#typed-json-input) supports both catchable errors and result values. Promise chaining/combinators have their own [async contract](async-guide.md).
+
+## Binary fields in typed JSON
+
+Import the `Base64` type from `@silicts/json` to turn a Base64-encoded JSON string into a mutable `Buffer` during decoding. Both `decode<T>()` and `JSON.parse<T>()` use the same schema.
+
+```ts
+import { decode, type Base64 } from '@silicts/json';
+
+interface Packet {
+    payload: Base64;
+}
+
+const packet = decode<Packet>('{"payload":"AAEC/v8="}');
+if (packet.ok) {
+    const bytes = packet.value.payload;
+    console.log(bytes.length, bytes.readUInt8(4)); // 5 255
+} else {
+    console.log(packet.code, packet.path, packet.offset);
+}
+```
+
+Pass JSON text as input. Standard Base64 padding is required for incomplete groups. Whitespace, URL-safe characters and nonzero padding bits produce a `range` error. A field declared as `string` keeps the encoded text. Decoded bytes share a 16 KiB allowance with strings and record keys. See [UVM38 schema limits](spec/package-v38.md#compiled-json-schemas).
+
+For switches with four to 32 distinct short string literals, the compiler can select a case using one table lookup and an exact byte comparison. Write an ordinary `switch` statement. Fallthrough, labels, `break` and `default` behave as usual.
 
 ## Ownership and limits
 

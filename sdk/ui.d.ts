@@ -31,23 +31,24 @@ declare module '@uvm/ui' {
 	 * stateTuple(length, initial) or `new Array<string>(length).fill('')` for exact element types.
 	 */
 	export function stateTuple<const T extends readonly StateScalar[]>(values: T): { -readonly [K in keyof T]: State<StateValueOf<T[K]>> };
-	/** Tuple of N copies of T for a literal N; a plain number gives T[]. */
-	type StateRepeat<T, N extends number, R extends T[] = []> = number extends N ? T[] : R['length'] extends N ? R : StateRepeat<T, N, [...R, T]>;
+	/** Stop at the compiler's limit so invalid lengths reach its range diagnostic. */
+	type StateRepeat<T, N extends number, R extends T[] = []> = number extends N ? T[] :
+		R['length'] extends N ? R : R['length'] extends 64 ? never : StateRepeat<T, N, [...R, T]>;
 	/**
 	 * Fixed-size array of `length` independent scalar states that all start at `initial`.
 	 * `length` must be a compile-time integer constant from 1 to 64, such as a module-level
 	 * `const`, so the result is a tuple of that length.
 	 */
-	export function stateTuple<const N extends number, const T extends StateScalar>(length: N, initial: T): StateRepeat<State<StateValueOf<T>>, N>;
+	export function stateTuple<const N extends number | usize, const T extends StateScalar>(length: N, initial: T): StateRepeat<State<StateValueOf<T>>, N>;
 	/**
 	 * Fixed-shape object of independent scalar states (1..64 literal fields). Each field is one
 	 * ordinary state; the object itself exists only at compile time.
 	 */
-	export function stateObject<const T extends Record<string, StateScalar>>(values: T): { readonly [K in keyof T]: State<StateValueOf<T[K]>> };
+	export function stateObject<const T extends { readonly [K in keyof T]: StateScalar }>(values: T): { readonly [K in keyof T]: State<StateValueOf<T[K]>> };
 	/** Opaque compile-time TrueType asset supplied by a relative .ttf import. */
 	export interface FontSource { readonly __silictsFontSource: unique symbol }
-	/** One face serves both weights; a distinct bold face falls back to normal. */
-	export type FontFamily = FontSource | { normal: FontSource; bold?: FontSource };
+	/** Static face mapping. Omit bold to use the normal face for both weights. */
+	export type FontFamily = FontSource | { readonly normal: FontSource; readonly bold?: FontSource };
 	/**
 	 * A color string (#rgb, #rgba, #rrggbb, #rrggbbaa or a supported name), or a
 	 * 0xRRGGBBAA number. Reactive colors must be string literals (also through

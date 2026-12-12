@@ -100,6 +100,34 @@ export function archiveStackFrames(input) {
 	return result;
 }
 
+// Scalar kernels form a verified, nonrecursive DAG. Small bodies disappear
+// into callers, but a reused private fastcc body can keep a physical frame.
+// Walking even inlined definitions preserves edges to their shared children.
+// A scalar path cannot call a managed function, so charge its largest chain
+// once above the managed path, never at every level of managed recursion.
+function scalarStackBytes(llvm, frames) {
+	if (!llvm.includes('internal fastcc ')) return 0;
+	const bodies = new Map(), costs = new Map(), visiting = new Set();
+	for (const [, symbol, body] of llvm.matchAll(/^define\b[^\n]*?@(uvm_aot_scalar_(?:adapter|kernel)_\d+)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm))
+		bodies.set(symbol, body);
+	function cost(symbol) {
+		if (costs.has(symbol)) return costs.get(symbol);
+		if (visiting.has(symbol) || !bodies.has(symbol) || visiting.size > 8)
+			throw new Error('Invalid generated scalar stack path for ' + symbol);
+		visiting.add(symbol);
+		let child = 0;
+		for (const [, callee] of bodies.get(symbol).matchAll(/\bcall\s+(?:fastcc\s+)?\w+\s+@(uvm_aot_scalar_kernel_\d+)\(/g))
+			child = Math.max(child, cost(callee));
+		visiting.delete(symbol);
+		const size = (frames.get(symbol) ?? 0) + child;
+		costs.set(symbol, size);
+		return size;
+	}
+	let maximum = 0;
+	for (const symbol of bodies.keys()) maximum = Math.max(maximum, cost(symbol));
+	return maximum;
+}
+
 function applicationFunctions(llvm, frames) {
 	// Source maps and strict floating-point lowering append !dbg/strictfp (and
 	// LLVM attribute groups) between the parameter list and opening brace. They
@@ -182,13 +210,14 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	}
 	// At thread entry async jobs may resume functions outside the entry's direct
 	// call graph. Reserve the maximum candidate path for every worker context.
-	const maximumPathBytes = Math.max(...costs);
+	const scalarPathBytes = mode === 'aot' ? scalarStackBytes(llvm, frames) : 0;
+	const maximumPathBytes = Math.max(...costs) + scalarPathBytes;
 	const allocationBytes = align((runtimeReserveBytes + maximumPathBytes) * 1.125);
 	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
 	return {
 		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
 		maxCallDepth: MAX_CALL_DEPTH, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum,
-		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, marginPercent: 12.5,
+		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, scalarPathBytes, marginPercent: 12.5,
 		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
 		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),
 	};

@@ -1,8 +1,8 @@
 // SilicTS HTTP request/response API. Project license not selected.
 import * as native from '../net/native';
 import type { NativeHandle, AddressInfo, HttpRequestInfo } from '../net/types';
-import { tryParse } from '../json/index';
-import type { JsonValue } from '../json/index';
+import { decode } from '../json/index';
+import type { DecodeOptions, JsonValue } from '../json/index';
 import { render } from '../ssr/index';
 import type { Component } from '../ssr/index';
 import { timer } from '../system/index';
@@ -52,9 +52,10 @@ export class Request {
 		if (!Buffer.from(text).equals(bytes)) throw new HttpError(400, 'Request body is not UTF-8');
 		return text;
 	}
-	async json(): Promise<JsonValue> {
-		const result = tryParse(await this.text());
-		if (!result.ok) throw new HttpError(400, result.error);
+	/** Decode the bounded request body with a schema selected at the call site. */
+	async json<T = JsonValue>(options?: DecodeOptions): Promise<NoInfer<T>> {
+		const result = decode<T>(await this.bytes(), options);
+		if (!result.ok) throw new HttpError(400, 'JSON ' + result.code + ' at ' + result.path + ' (byte ' + result.offset + ')');
 		return result.value;
 	}
 	async form(): Promise<Fields> {

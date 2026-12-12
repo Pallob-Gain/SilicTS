@@ -46,8 +46,9 @@ scalar block does not make not-yet-initialized properties observable.
 
 This is a private runtime representation, not a C ABI declaration. No native
 library may reinterpret an application object as a struct pointer. Native struct
-bindings need their own explicit ABI contract. JSON parsing, classes and dynamic
-objects continue using safe general storage rather than speculative conversion.
+bindings need their own explicit ABI contract. JSON input needs validation at
+the boundary. Class specialization requires separate evidence about construction,
+member lookup and observable identity.
 
 ## General compact records
 
@@ -96,10 +97,10 @@ the original native calls before any work; recursive or effectful helpers keep
 the general path. Cancellation checkpoints remain bounded at 256 completed
 instructions. Explicit instruction budgets select strict execution.
 
-UVM34 adds immutable record metadata and its construction selector; ordinary
-operations and aliases retain their behavior. The simulator interprets the same
-package. Native artifacts must be rebuilt for ABI8. Simulator audio backends
-are independent of this object representation.
+UVM34 introduced immutable record metadata and a construction selector. Current
+[UVM38](spec/package-v38.md) packages use [AOT ABI v9](spec/aot-abi-v9.md) by
+default for fixed builds. The desktop simulator interprets the same package.
+The AOT option `--legacy-lowering` selects ABI v8 for comparison.
 
 ## Ownership boundaries
 
@@ -109,37 +110,114 @@ scalar/byte storage is deliberate and must not become unsafe cross-thread `Rc`
 sharing. Native calls retain their declared borrowed/owned ABI contracts. Passing
 a struct-like object does not authorize a driver to retain an application pointer.
 
-## Deferred: typed JSON parsing and enforced fixed records
+## Closed scalar records in UVM38
 
-This is a future-phase design note, not an implemented API or a change to current
-TypeScript behavior. An interface annotation or an `as T` assertion does not
-validate JSON input or guarantee a native layout. Removing `any` alone would not
-prove that aliases, dynamic writes or external values preserve field kinds.
+The [compiler](../compiler/typed-heap.mjs) follows aliases of object literals
+and simple class instances back to their allocations. It checks the writers of
+each required data field before selecting `FIELD_GET` or `FIELD_SET`. A getter,
+dynamic key, replacement or escape can require ordinary property access. A
+record with mixed fields can still use a direct operation for a proven scalar.
 
-Investigate a compiler-supported typed parsing boundary that validates required
-fields, numeric ranges and supported shapes once, then constructs an enforced
-fixed-layout record directly. Field values may remain mutable, but their kinds
-and offsets must stay fixed across every alias and write. Missing/extra fields,
-optional fields, nulls, exact 64-bit values, conversion policy and failure
-behavior need an explicit design before implementation. API spelling is undecided;
-do not assume ordinary `JSON.parse(text) as T` provides this contract.
+`STRUCT_NEW` takes a prototype and up to 31 field values. A copy-only
+constructor can use it after its arguments have run once in source order.
+This instruction alone does not imply that the object can lose its property
+table. A class definition can disappear only if the compiler also accounts
+for every use of the class and preserves initialization order.
 
-Within a region where the compiler proves the representation and all writes,
-emit direct typed field loads/stores and native call arguments, eliminating
-redundant kind guards. Validate again at genuinely untrusted or dynamic entry
-points when that proof is unavailable. Retain bounds, ownership, lifetime and
-resource-limit checks where required. Serialization remains explicit at
-`JSON.stringify` and external text boundaries; ordinary calls should not add it.
+Fully closed scalar allocations use [ObjRef](../runtime/src/typed/heap.rs). Each body stores naturally aligned numeric and boolean fields in shared, owner-local words. The handle keeps the immutable layout and budget alive. The logical charge is eight bytes plus the aligned payload, so a four-double body costs 40 bytes against the quota. This excludes shared descriptor storage and register handles. The last release returns the quota immediately. These records cannot form cycles. Ordinary mutable packed records enter cycle tracking before they acquire a reference.
 
-Also evaluate an opt-in strict native subset that restricts `any` and dynamic
-shape changes, with explicit conversion to general objects. This is not a decision
-to remove `any`, break existing programs, or change the current packed-record
-fallback behavior. Native C struct bindings require a separate ABI contract.
+A fixed native loop can reuse a successful field read or a validated destination address if the receiver and result lifetimes are proven. Resolution occurs on first access, preserving zero-trip loops and failure positions. Re-entry, ambiguous control flow and interfering operations exclude this optimization. Dynamic property operations and nontrivial classes still use the general representation. A paired update such as `p.x += i` can load the last stored value through the same validated slot. General reference-bearing layouts and virtual dispatch still require separate handling.
 
-Acceptance requires measured MCU speed improvements without lost safety or
-semantic surprises. Compare execution time and responsiveness first, peak RAM
-and stack second, and firmware plus assets third. No speedup is assumed before
-measurement. Implementation is explicitly deferred at the user's request.
+Fixed firmware borrows field tables from flash. Speed builds may retain one
+released scalar block and one empty [numeric list](collections-guide.md#dense-number-lists-in-uvm38)
+backing per owner, each bounded by 256 bytes. These caches retain no live
+application values and do not extend the logical quota charge.
+
+For external data, use [schema-validated JSON](collections-guide.md#typed-json-input).
+An interface declaration alone supplies no evidence about a wire payload.
+
+### Local records with scalar and reference fields
+
+For a block-local `const` with up to eight fields, the compiler can put each
+field in its own register and omit the outer object. Initializers still run
+once in source order. A register holding a reference keeps its original value
+alive. The same rule lets eligible copy-only data classes use local slots.
+
+```ts
+function firstByte() {
+    const packet = { bytes: new Uint8Array(4), size: 4 };
+    packet.bytes[0] = 19;
+    packet.size++;
+    return packet.bytes[0] + packet.size; // 24
+}
+```
+
+Here the byte array still exists and its writes are visible through any aliases
+of `packet.bytes`. A plain literal can combine scalar slots with string,
+object or array literals and recognized binary allocations. Replacing a
+reference field, aliasing the outer object, observing its identity or capturing
+it keeps the container. The compiler also skips this replacement in async
+functions, generators and across `try` regions.
+
+A small, private, one-argument function that reads an interface field can
+use the caller's slots or verified field instructions directly. The supported
+forms return one ordinary number or boolean, or combine two number fields
+with `+`, `-` or `*`. The compiler limits this expansion to two sites per
+helper. See the [record tests](../tests/typed-heap.test.mjs) for examples.
+
+### Read-only module data
+
+At the start of a module the compiler can replace a field read with a literal
+and omit the object and its captured cell. This includes named imports,
+re-exports and direct namespace reads. Binding identity distinguishes a
+shadowing local from the module constant.
+
+```ts
+const defaults = { rate: 44100, enabled: false, id: u64('9007199254740993') } as const;
+function deviceId(): u64 { return defaults.id; }
+```
+
+The [module analysis](../compiler/module-literals.mjs) stops collecting
+candidates at the first declaration or statement whose effects it cannot
+exclude. This preserves errors from calling a hoisted function before a later
+binding is initialized. Eligible objects have 1–31 literal data fields,
+including supported primitive constructors with literal arguments. A read
+preserves the exact integer bits, floating-point rounding and signed zero.
+
+Every use must read an own field with a fixed name, such as `defaults.rate`
+or `defaults['rate']`. An alias of the whole object, a write through any
+view, an uncertain namespace use, a dynamic key or a getter prevents folding.
+`readonly` and `as const` alone cannot establish those conditions. See the
+[module literal tests](../tests/module-literals.test.mjs).
+
+### Private scalar slots and accessors
+
+A file-local class with 1–31 scalar fields can use a closed layout even with
+a private field. Its constructor must copy one matching parameter to each
+field in declaration order. Every argument must have the proven scalar kind,
+and the compiler must follow every use of the class and its instances. A
+getter returning a field, its matching single-assignment setter or a
+zero-argument method returning a field can then become a direct field
+operation. Private storage never becomes an enumerable public property.
+
+```ts
+class Meter {
+	#raw: number;
+	constructor(n: number) { this.#raw = n; }
+	get value() { return this.#raw; }
+	set value(n: number) { this.#raw = n; }
+	sample() { return this.#raw; }
+}
+const meter = new Meter(5);
+meter.value++;
+console.log(meter.sample()); // 6
+```
+
+The [class analysis](../compiler/scalar-classes.mjs) skips classes with
+inheritance, decorators, escaping instances, reflective access or custom
+initialization. An exact `instanceof` can be folded only after proving the
+receiver and evaluating the left operand. Ordinary class dispatch preserves
+overrides, private brands and observable getter or setter behavior.
 
 ## Measuring the result
 

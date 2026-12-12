@@ -155,6 +155,12 @@ export function encodePackage(program) {
 			if ((program.minimumVersion ?? 1) < 34 || ![1, 2].includes(constant.symbol)) throw new Error('Invalid well-known Symbol constant');
 			writer.u8(9); writer.u8(constant.symbol);
 		}
+		else if (constant && typeof constant === 'object' && constant.jsonSchema !== undefined) {
+			const bytes = constant.jsonSchema;
+			if ((program.minimumVersion ?? 1) < 38 || !Array.isArray(bytes) || bytes.length < 5 || bytes.length > 65536 ||
+				bytes.some(byte => !Number.isInteger(byte) || byte < 0 || byte > 255)) throw new Error('Invalid JSON schema constant');
+			writer.u8(10); writer.u32(bytes.length); writer.parts.push(Buffer.from(bytes));
+		}
 		else if (constant === null) writer.u8(0);
 		else if (constant === undefined) {
 			if ((program.minimumVersion ?? 1) < 13) throw new Error('Undefined constants require UVM13');

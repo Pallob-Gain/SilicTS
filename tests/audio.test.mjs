@@ -28,7 +28,7 @@ try {await device.read(2);} catch(error) {console.log('CLOSED',error instanceof 
 const next=await open({sampleRate:48000,volume:0});console.log('NEXT',next.sampleRate,await next.write(Buffer.alloc(2)));await next.close();console.log('DONE');`;
 const logs = ['FORMAT 16000 1 true', 'PCM 64 0 0', 'WRITE 64', 'DRAINED', 'CLOSED true', 'NEXT 48000 2', 'DONE'];
 const closeSource = `import {open} from '@silicts/audio';
-async function rejected(label:string,pending:Promise<unknown>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
+async function rejected<T>(label:string,pending:Promise<T>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
 const device=await open();
 const reading=device.read(4096).then(()=>false,error=>error instanceof Error);
 const closing=device.close();
@@ -48,7 +48,7 @@ test('audio links only reachable operations and preserves opaque handles', () =>
   assert.ok(binary.readUInt16LE(4)<28,'Unused audio must retain older package encoding');
   assert.equal(binary.readUInt8(packageSections(binary).boardPolicy),3);
  }
- assert.throws(()=>compileSource(`import {audioRead} from '../sdk/audio/native';import type {NativeAudioHandle} from '../sdk/audio/types';await audioRead(1 as unknown as NativeAudioHandle,2,1);`,options),/Type assertions cannot forge an opaque SDK native handle/);
+ assert.throws(()=>compileSource(`import {audioRead} from '../sdk/audio/native';import type {NativeAudioHandle} from '../sdk/audio/types';await audioRead(1 as unknown as NativeAudioHandle,2,1);`,options),/a genuine sdk:audioHandle value is required/);
 });
 
 test('audio PCM buffers and device lifecycle work through compiled SDK modules',{timeout:60000},async()=>{
@@ -66,9 +66,15 @@ test('audio PCM buffers and device lifecycle work through compiled SDK modules',
  finally {await host.stop();}
 });
 
+test('audio rejects invalid sample rates and channel counts before acquiring a device',()=>{
+ for (const property of ['sampleRate:12345 as 16000','channels:2 as 1']) {
+  assert.throws(()=>compileSource(`import {open} from '@silicts/audio'; await open({${property}});`,options), /Unsafe type assertion|is not assignable/);
+ }
+});
+
 test('audio validation and exclusive operations reject errors without losing the device',{timeout:60000},async()=>{
  const {input}=await fixture(`import {open} from '@silicts/audio';import type {AudioDevice} from '@silicts/audio';
-async function rejected(label:string,pending:Promise<unknown>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
+async function rejected<T>(label:string,pending:Promise<T>):Promise<void>{try{await pending;console.log('BAD',label);}catch(error){console.log(label,error instanceof Error);}}
 async function validateDrain(device:AudioDevice):Promise<void>{
 await rejected('DRAINZERO',device.drain(0));await rejected('DRAINLARGE',device.drain(60001));await rejected('DRAINFRACTION',device.drain(1.5));
 const drain=device.drain();await rejected('DRAINBUSY',device.write(Buffer.alloc(2)));await drain;
@@ -76,8 +82,7 @@ const drain=device.drain();await rejected('DRAINBUSY',device.write(Buffer.alloc(
 async function validateGain(device:AudioDevice):Promise<void>{
 await rejected('GAIN',device.setOutputGain(25));await rejected('GAINFRACTION',device.setOutputGain(0.5));await rejected('GAINNEGATIVE',device.setOutputGain(-1));
 }
-await rejected('RATE',open({sampleRate:12345 as 16000}));
-await rejected('CHANNELS',open({channels:2 as 1}));await rejected('VOLUME',open({volume:1.5}));
+await rejected('VOLUME',open({volume:1.5}));
 const device=await open();await rejected('EXCLUSIVE',open());
 await rejected('ODD',device.read(3));await rejected('ZERO',device.read(0));await rejected('LARGE',device.read(4098));
 await rejected('TIMEOUT',device.read(2,0));await rejected('VOLUME2',device.setVolume(101));await validateGain(device);
@@ -87,7 +92,7 @@ const pending=device.read(2);await rejected('BUSY',device.drain());await pending
 
 console.log('RECOVERED',(await device.read(2)).length);await device.close();console.log('DONE');`);
  const host=startHost(runtime,[input],root);
- try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['RATE true','CHANNELS true','VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','GAIN true','GAINFRACTION true','GAINNEGATIVE true','WRITEODD true','DRAINZERO true','DRAINLARGE true','DRAINFRACTION true','DRAINBUSY true','BUSY true','RECOVERED 2','DONE']);}
+ try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','GAIN true','GAINFRACTION true','GAINNEGATIVE true','WRITEODD true','DRAINZERO true','DRAINLARGE true','DRAINFRACTION true','DRAINBUSY true','BUSY true','RECOVERED 2','DONE']);}
  finally {await host.stop();}
 });
 

@@ -1,10 +1,10 @@
 # Classes and modern decorators
 
-SilicTS lowers user-defined classes to ordinary compiled functions, bounded objects, prototypes, and private slots. Applications are not evaluated by a JavaScript engine at runtime. The interpreter and LLVM AOT share class and decorator operations. See [examples/classes](../examples/classes/main.ts).
+SilicTS compiles user-defined classes to functions, objects, prototypes and private slots. For some classes the compiler can remove the prototype or the entire instance allocation. The simulator and LLVM AOT use the same package and preserve constructor, member and decorator behavior. See [examples/classes](../examples/classes/main.ts).
 
 ## Classes
 
-Class declarations and expressions support constructors, parameter properties, instance/static fields and methods, static blocks, inheritance, overrides, `super`, and `instanceof`. Getters/setters use normal calls with the actual receiver. Field initialization defines own properties without invoking an inherited setter.
+Class declarations and expressions support constructors, parameter properties, instance/static fields and methods, static blocks, inheritance, overrides, `super`, and `instanceof`. Getters and setters see the actual receiver. Field initialization defines own properties without invoking an inherited setter.
 
 ```ts
 class Counter {
@@ -22,7 +22,54 @@ Base fields initialize before the constructor body; derived fields initialize af
 
 `#private` fields, methods, and accessors use identity brands, stay absent from `Object.keys`, and are not inherited through prototype lookup. TypeScript `private`/`protected` provide compile-time checks and are distinct from branded storage.
 
-A class with no decorator on itself or any member compiles directly. Its constructor evaluates field initializers inline in declaration order (static blocks and static fields in theirs during class definition) and defines each public field as an own property; there are no initializer queues or extra-initializer lists. The class keeps a small hidden slot table only for what it needs at run time: private brands and private method/accessor values, auto-accessor backing storage, computed field keys (evaluated once, at definition), and the base class of a derived class. Methods, accessors and callbacks capture that table only when they use a private name or `super`, so most methods and constructors carry no class environment. `new C(...)` checks the constructor, reads its non-writable `prototype` directly and passes the arguments as one array. Classes with any decorator keep the decorator lowering described below, which also evaluates every computed key, field initializer and decorator in the same JavaScript order.
+When a class needs a runtime definition and has no decorators, the compiler emits its initialization code directly. Its constructor evaluates field initializers inline in declaration order (static blocks and static fields in theirs during class definition) and defines each public field as an own property; there are no initializer queues or extra-initializer lists. The class keeps a small hidden slot table only for what it needs at run time: private brands and private method/accessor values, auto-accessor backing storage, computed field keys (evaluated once, at definition), and the base class of a derived class. Methods, accessors and callbacks capture that table only when they use a private name or `super`, so most methods and constructors carry no class environment. `new C(...)` checks the constructor, reads its non-writable `prototype` directly and passes the arguments as one array. Classes with any decorator keep the decorator lowering described below, which also evaluates every computed key, field initializer and decorator in the same JavaScript order.
+
+## Scalar classes in UVM38
+
+A file-local class that only copies proven scalar arguments into fields can use a fixed layout. If every use is accounted for, the compiler can omit the class definition, prototype and constructor closure. A private field may qualify when its getter or zero-argument method simply returns the field and any setter simply stores its argument. The [private scalar example](object-layout-guide.md#private-scalar-slots-and-accessors) shows how these reads and writes become field operations.
+
+The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
+
+## Direct calls in UVM38
+
+When the compiler can trace a receiver to a concrete construction, it can call its method, getter or setter directly. A `const` alias or an interface view can preserve that evidence. Lookup follows the actual class hierarchy, including overrides. A derived getter shadows the complete base descriptor, even if the derived class has no setter. A compound update evaluates the receiver, getter, right-hand side and setter in order.
+
+Decorators, constructor replacements, fields that mask methods, captured environments and writes through unknown keys can prevent this optimization. When several possible receiver classes reach a call, direct dispatch requires the same target in every case. For a small, closed set of constructor inputs, an existing `instanceof` or identity branch can narrow the alternatives to a single implementation. This needs no additional type test. Lexical `super` selects the declaring base implementation with the actual derived receiver. Ordinary prototype lookup handles the remaining cases.
+
+### Forwarding an interface method
+
+Consider a private helper with a single return statement and two calls.
+
+```ts
+interface Transform { apply(x: number): number }
+class Offset { apply(x: number) { return x + 1; } }
+class Double { apply(x: number) { return x * 2; } }
+
+function applyTo(t: Transform, x: number) { return t.apply(x); }
+
+console.log(applyTo(new Offset(), 5), applyTo(new Double(), 5)); // 6 10
+```
+
+The two calls need different implementations. If the [dispatch analysis](../compiler/direct-methods.mjs) can identify the exact target at every call site, it can emit a direct call to each implementation and omit the intervening helper. The receiver expression runs once before the remaining arguments, even if the method never reads `this`. No extra type test is needed.
+
+This optimization covers directly called, module-local helpers with at least two call sites and up to eight distinct method implementations. The helper must forward its parameters in order with matching argument and result contracts. Optional calls, spread arguments, defaults, generic methods, escaping helpers or an unresolved target keep the ordinary call path. A direct call can remain a separate function, limiting code duplication.
+
+### Local numeric arrows
+
+In an ordinary top-level function a local `const` arrow with one required `number` parameter can use a direct call when it captures nothing and every use calls it directly in the same activation. Some small arrows that read or update earlier numeric locals can also inline.
+
+```ts
+function weighted() {
+    let total = 0;
+    const scale = 2;
+    const add = (x: number) => { total += x * scale; return total; };
+    return add(3) + add(4); // 6 + 14
+}
+```
+
+The [arrow analysis](../compiler/local-arrows.mjs) limits this expansion to two call sites and a budget of two arithmetic or assignment operations. Captured locals must start with ordinary numeric literals in the same block. Arguments run once before the captured reads, and another closure sharing the variable still observes its updates. Unproven numeric arguments keep a checked boundary. Aliases, deferred calls and wider signatures keep ordinary closure handling.
+
+In [the benchmark](../examples/benchmark/main.ts), `methodCall` lowers the tiny method to multiplication and `closureCall` updates the local accumulator without creating or invoking a closure. The [dispatch tests](../tests/typed-heap.test.mjs) and [arrow tests](../tests/local-arrows.test.mjs) check generated operations, evaluation order, lexical shadowing and escaped callbacks.
 
 ## Decorators
 
@@ -52,7 +99,7 @@ Auto-accessors use hidden backing slots. Wrappers retain original accessor funct
 - methods and getters nothing reads, and setters nothing writes (`x.value` keeps only the getter, `x.value = 1` only the setter, `x.value += 1` both);
 - public fields nothing reads, when no instance can reach code the analysis cannot follow (enumeration, `JSON.stringify`, spread, native calls); private fields nothing names.
 
-The analysis is conservative. Dynamic keys (`x[name]`), `in`, `delete`, `Object.defineProperty`-style writers and decorators keep every member they could name; casts and `any` values follow the actual values, not the declared type; values passed to SDK or native code may be read or called there. Members the compiler or runtime read without a property access (`next`, `return`, `throw`, `then`, `toString`, `valueOf`, `toJSON`, `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive` and similar) stay on every instantiated class. Field initializers with effects always run, and a static block always keeps its class.
+The analysis is conservative. Dynamic keys (`x[name]`), `in`, `delete`, `Object.defineProperty`-style writers and decorators keep every member they could name. A type assertion cannot by itself prove the receiver's identity. Values passed to SDK or native code may be read or called there. Members the compiler or runtime read without a property access (`next`, `return`, `throw`, `then`, `toString`, `valueOf`, `toJSON`, `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive` and similar) stay on every instantiated class. Field initializers with effects always run, and a static block always keeps its class.
 
 Nonliteral property keys stay conservative even when TypeScript assigns a literal or numeric type: an erased assertion can disagree with the runtime key. A method projected to a native call must still remain if another dynamic access could reach it. Stronger key pruning needs sound value evidence; annotations alone are not sufficient.
 
@@ -64,7 +111,7 @@ Removed code is never compiled, so it costs no bytecode, constants or native cod
 
 ## Boundaries
 
-- Classes select UVM13 and share container, closure, call, argument, and storage bounds. Generated definition/decorator helpers use separate frames and reuse temporary registers.
+- Class support dates to UVM13. Classes share container, closure, call, argument and storage bounds. Generated definition/decorator helpers use separate frames and reuse temporary registers.
 - Extending built-in/native-host constructors, arbitrary function constructors, proxies, arbitrary Symbol creation, and complete function/property reflection are not implemented.
 - Classes may contain native handles and call supported APIs, but inheritance or a matching interface cannot create a physical resource.
 - Explicit throws preserve catch/finally. Invalid runtime operations/resource limits retain fatal traps; full JavaScript built-in error conformance is not claimed.

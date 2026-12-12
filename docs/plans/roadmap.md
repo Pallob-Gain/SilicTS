@@ -77,14 +77,14 @@ Line numbers quoted in the designs refer to commit `448b9fda5`. The phase 1-3a e
 | 6.2 | S1a: sound rules as compile errors | integrated | main checkout | soundness (enabler) |
 | 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked operations in current builds | main checkout | enabler |
 | 6.4 | S1c: one guard-free native body per function | Implemented for current UVM38 builds | main checkout | VA application −350,784 B on the same package |
-| 6.5 | S2a: typed heap, structs, classes, interfaces | later | — | class-field-read 155 µs (measured, default cache) → 0.05-0.1 µs (est.) |
-| 6.6 | S2b: typed JSON decode | later | — | 3 KiB event 0.5 s → 0.05-0.2 ms (est.) |
-| 6.7 | S2c: native lists, bytes, strings, loops | later | — | element access 6-10 cycles (est.) |
-| 6.8 | S2d: gate legacy machinery out of UVM38 firmware | later | — | runtime −40-150 KB (est.) |
-| 6.9 | S3a: native calling convention, SSA references, Rule L | later | — | call 15-40 cycles (est.) |
-| 6.10 | S3b: typed closures, callbacks, native shims | later | — | closure call about 1 µs (est.) |
-| 6.11 | S4: typed async and generator frames | later | — | task RAM 2.8 KB → 0.1-0.3 KB (est.) |
-| 6.12 | S5: measured refinements | later | — | small alloc+free 5-12 µs → 0.3-1 µs (est.) |
+| 6.5 | S2a: typed heap, structs, classes, interfaces | in progress | main checkout | class-field-read 155 µs (measured, default cache) → 0.05-0.1 µs (est.) |
+| 6.6 | S2b: typed JSON decode | in progress | main checkout | 3 KiB event 0.5 s → 0.05-0.2 ms (est.) |
+| 6.7 | S2c: native lists, bytes, strings, loops | in progress | main checkout | element access 6-10 cycles (est.) |
+| 6.8 | S2d: gate legacy machinery out of UVM38 firmware | in progress | main checkout | runtime −40-150 KB (est.) |
+| 6.9 | S3a: native calling convention, SSA references, Rule L | in progress | main checkout | call 15-40 cycles (est.) |
+| 6.10 | S3b: typed closures, callbacks, native shims | in progress | main checkout | closure call about 1 µs (est.) |
+| 6.11 | S4: typed async and generator frames | in progress | main checkout | task RAM 2.8 KB → 0.1-0.3 KB (est.) |
+| 6.12 | S5: measured refinements | in progress | main checkout | small alloc+free 5-12 µs → 0.3-1 µs (est.) |
 | 7 | Hybrid cycle collection | later (a P follow-up or the first step of S2a, then S2a/S2d) | — | no collector linked for acyclic apps |
 | 8 | Typed JSON | later (= S2b) | — | see 6.6 |
 | 9 | Strings plan | later (S0.4, S2c, S3a) | — | string constants cost 0.1-0.2 µs, then 1-2 cycles (est.) |
@@ -549,7 +549,7 @@ The [opt-in firmware profile](../firmware-guide.md#firmware-performance-profiles
 
 ## 5. Phase 3b: the next dynamic hot-path wave (narrowed)
 
-**Status:** later.
+**Status:** Shared strings and synchronous register storage are implemented. The following sections retain their original acceptance targets.
 - S0.4 is next after the merge.
 - S0.5's arena is next after S0.4.
 - The other items are optional, obsolete or dropped, as explained below.
@@ -897,7 +897,7 @@ So far the worktree has:
 
 ### 6.5 S2a: typed heap, structs, classes, interfaces, methods
 
-**Status:** later.
+**Status:** Sealed scalar classes and records, direct field and accessor calls, private fields, nonescaping mixed record locals and readonly module fields are implemented. Interface adapters can resolve targets per caller. General escaping mixed records, mutable module statics and virtual dispatch tables remain open.
 
 **Goal:** objects have fixed layouts in one typed heap used by both executors, and calls are direct. This replaces property lookup, shapes and dictionaries for typed code.
 
@@ -969,11 +969,11 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.6 S2b: typed JSON decode
 
-See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voice-assistant parsing is the blocker; it would then decode into legacy objects through a second sink. Effort about 2 weeks.
+**Status:** The [typed decoder](../collections-guide.md#typed-json-input) handles UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. Equivalent schemas share storage. General mixed object sinks and live service measurements remain open.
 
 ### 6.7 S2c: native lists, bytes, strings, loops
 
-**Status:** later.
+**Status:** Dense numbers, numeric map and reduce callbacks, direct push, checked byte loads and stores, native PackedArray reads for all ten primitive kinds and literal switches are implemented. A dominating length test can remove the duplicate bounds comparison for eligible reads. General callbacks, wider ordinary typed arrays, packed stores and broader bounds proofs remain open.
 
 **Goal:** arrays, buffers and strings are accessed like C++: dense, with known element kinds and hoisted bounds checks. See items [9](#9-strings) and [10](#10-arrays).
 
@@ -1015,7 +1015,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ### 6.8 S2d: gate legacy machinery out of UVM38 fixed firmware
 
-**Status:** later.
+**Status:** Fixed firmware can omit unused collections, array transforms and ends, reflection, structured native replies, string and math operations and selected class operations. Ordinary objects and unproven calls still require general lookup.
 
 **Goal and win:** UVM38 fixed images stop linking shapes, packed records, prototype chains, property kernels, bridges and ABI v8 helpers. Est. −40-150 KB of `uvm_runtime`.
 
@@ -1032,7 +1032,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ### 6.9 S3a: native calling convention, SSA references, Rule L
 
-**Status:** later. This is the riskiest stage: native reference counting.
+**Status:** Selected scalar kernels use private calls, contiguous windows avoid argument copies and synchronous calls share an arena. [Liveness](../spec/package-v38.md#reference-lifetimes) supports final transfers and suspension releases. General reference SSA and wider borrowing require more quota and unwind validation.
 
 **Goal:** native references live in SSA registers, with inline retain and release, +0 borrowed parameters, `fastcc` typed calls, and string constants as flash addresses.
 
@@ -1072,7 +1072,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ### 6.10 S3b: typed closures, cells, callbacks, native shims, LVGL bindings
 
-**Status:** later.
+**Status:** Eligible local arrows use direct calls or inline numeric capture operations. Widget handlers transfer captures and inputs directly to callee slots. Bindings and owner turns reuse masks. Generated callback entry points, typed cells and general native shims remain open.
 
 **Win (est.):** closure call about 1 µs; `timer.getMicroseconds` 19 µs → 60-150 cycles; widget binding refresh without `display()` allocation.
 
@@ -1102,7 +1102,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ### 6.11 S4: typed async and generator frames
 
-**Status:** later.
+**Status:** Sparse frames pack exact-width scalar runs. Suspension masks preserve success, rejection and cleanup inputs. Small settled results can remain inline. Eligible plain generators use cursor steps. General protocol calls still create results.
 
 **Win (est.):**
 - no boxing on resume (77-117 registers in the VA's `open`, `reply` and `talk`);
@@ -1129,7 +1129,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ### 6.12 S5: measured refinements
 
-**Status:** later. Each item is gated by its own bench and RAM measurement, and is a builder option until accepted.
+**Status:** The speed profile supports bounded reuse of scalar and numeric list blocks. Fixed strings, layouts and suspension masks live in flash. [Board measurements](es3c28p-typed-checks.md) cover Xtensa binary64 scaling and the combined changes. General pools and additional statics remain open.
 
 | Refinement | Win (est.) |
 |---|---|
@@ -1148,7 +1148,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ## 7. Hybrid cycle collection
 
-**Status:** later. The cycle-capability analysis is **not** part of the running P stage: its task (workflow `stage-s1a-p-sound-types`) has no cycle or `ACYCLIC` work, and `compiler/typeflow.mjs` in the SilicTS-s1 worktree has none. Do the analysis as a follow-up to P or as the first step of S2a (6.5); `ACYCLIC` registration comes in S2a, and collector gating in S2a and S2d.
+**Status:** The [collector policy](../memory-stability.md#proving-that-a-collector-can-be-omitted) excludes sealed numeric bodies, numeric lists, capture-free callables and plain errors without nested errors from the graph. Proven acyclic programs can skip collection in the simulator and omit it in firmware. The compiler warns about field paths and some self-captures. Candidate-only tracking and a decision on weak references remain open.
 
 **User decision (2026-12-11, 08:45):**
 - Keep reference counting with deterministic frees, and add no tracing GC.
@@ -1157,7 +1157,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 - The build warns at each cycle-capable field and suggests `WeakRef`.
 
 **Today:**
-- The trial-deletion collector (`runtime/src/gc.rs`) tracks every managed container.
+- The trial-deletion collector (`runtime/src/gc.rs`) skips proven leaves. Other mutable containers are still tracked conservatively.
 - It runs at allocation-pressure boundaries every 64 managed allocations (`ALLOCATION_INTERVAL`).
 - Each collection costs about 1-2 ms on the benchmark heap (est.), about 15-30 µs amortized per allocation (est.), and more on larger heaps.
 - Phase 3a made the gate and graph hashing cheaper (#12a/#12b), but it is still whole-graph.
@@ -1208,7 +1208,7 @@ See [item 8](#8-typed-json). **Status:** later. It may move ahead of S2a if voic
 
 ## 8. Typed JSON
 
-**Status:** later (= design stage S2b). The defaults are an open user question.
+**Status:** in progress. [Typed JSON input](../collections-guide.md#typed-json-input) documents the implemented defaults. Base64, borrowed UTF-8 views and `Request.json<T>()` are implemented. Live-service checks and complete firmware comparisons remain open.
 
 **Goal:** JSON decodes straight into declared types in one pass. Undeclared fields are skipped without allocation; a missing required field fails.
 
@@ -1273,7 +1273,7 @@ Also open: numeric kinds, dates, and whether an opt-in strict mode that rejects 
 
 ## 9. Strings
 
-**Status:** later. These are the user's string decisions, with the stage that delivers each:
+**Status:** Strings use shared storage or static flash descriptors. Cached UTF-16 lengths and fingerprints support comparisons and literal switches. Dynamic joins can allocate. The original decisions follow.
 
 | Decision | Delivered by | Win |
 |---|---|---|
@@ -1290,7 +1290,7 @@ Also open: numeric kinds, dates, and whether an opt-in strict mode that rejects 
 
 ## 10. Arrays
 
-**Status:** later.
+**Status:** Dense number lists use contiguous binary64 storage. Checked indexing, append, truncation, optional reads, numeric map and reduce loops and selected typed byte windows are implemented. Reference lists retain ordinary storage.
 
 **User direction:** "make the array access more faster like native C++".
 - Arrays are dense and have a known element kind; `number[]` is contiguous `f64`.

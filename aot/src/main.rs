@@ -25,6 +25,7 @@ struct Options {
     async_native_registry: Option<PathBuf>,
     async_native_module: Option<PathBuf>,
     describe: bool,
+    describe_lifetimes: bool,
     fixed_firmware: bool,
     fixed_shape: bool,
     legacy_lowering: bool,
@@ -61,7 +62,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware | --fixed-shape] [--legacy-lowering]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--legacy-lowering selects ABI v8 even for UVM38. Package verification stays enabled.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes] [--fixed-firmware | --fixed-shape] [--legacy-lowering]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM38 reference releases as JSON without code generation.\n--legacy-lowering selects ABI v8 even for UVM38. Package verification stays enabled.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -91,6 +92,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_registry = None;
     let mut async_native_module = None;
     let mut describe = false;
+    let mut describe_lifetimes = false;
     let mut fixed_firmware = false;
     let mut fixed_shape = false;
     let mut legacy_lowering = false;
@@ -100,6 +102,13 @@ fn parse() -> Result<Option<Options>, String> {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
             describe = true;
+            continue;
+        }
+        if option == "--describe-lifetimes" {
+            if describe_lifetimes {
+                return Err("duplicate AOT option: --describe-lifetimes".into());
+            }
+            describe_lifetimes = true;
             continue;
         }
         if option == "--validate-fonts" && !validate_fonts {
@@ -190,8 +199,13 @@ fn parse() -> Result<Option<Options>, String> {
     {
         return Err("--fixed-shape requires --emit-llvm and excludes --fixed-firmware, --emit-registration and --emit-fixed-image".into());
     }
-    if llvm.is_none() && !describe && fixed_image.is_none() {
-        return Err("--emit-llvm, --describe or --emit-fixed-image is required".into());
+    if describe_lifetimes
+        && (describe || llvm.is_some() || fixed_image.is_some() || host.is_some() || registration.is_some())
+    {
+        return Err("--describe-lifetimes excludes --describe and code generation".into());
+    }
+    if llvm.is_none() && !describe && !describe_lifetimes && fixed_image.is_none() {
+        return Err("--emit-llvm, --describe, --describe-lifetimes or --emit-fixed-image is required".into());
     }
     if fixed_firmware && (registration.is_none() || host.is_some()) {
         return Err(
@@ -295,6 +309,7 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_registry,
         async_native_module,
         describe,
+        describe_lifetimes,
         fixed_firmware,
         fixed_shape,
         legacy_lowering,
@@ -407,6 +422,11 @@ fn run() -> Result<(), String> {
             package.load_font(font.id)?;
         }
     }
+    if options.describe_lifetimes {
+        return package
+            .describe_lifetimes(std::io::BufWriter::new(std::io::stdout().lock()))
+            .map_err(|error| error.to_string());
+    }
     if options.describe {
         println!("{}", package.description_json());
     }
@@ -511,22 +531,26 @@ fn check_fixed_image(
     async_bindings: &'static [uvm_runtime::native_async::Binding],
 ) -> Result<(), String> {
     use uvm_runtime::aot::{FixedExecution, FixedFunction};
-    let functions: Vec<FixedFunction> = package
-        .aot_ir()
+    let ir = package.aot_ir();
+    let functions: Vec<FixedFunction> = ir
         .functions
         .iter()
-        .map(|function| FixedFunction {
+        .enumerate()
+        .map(|(id, function)| FixedFunction {
             instructions: function.code.len() as u32,
+            suspensions: Box::leak(package.aot_suspensions(id).into()),
             handlers: &[],
             catches: &[],
         })
         .collect();
     // Leaked once per run; this process exits after publishing its outputs.
+    let image: &'static [u8] = Box::leak(image.to_vec().into_boxed_slice());
     let execution: &'static FixedExecution = Box::leak(Box::new(FixedExecution {
+        strings: uvm_runtime::aot::FixedString::leak_for_probe(image)?,
         fingerprint: 0,
+        layouts: uvm_runtime::aot::FixedLayout::leak_for_probe(&ir.constants)?,
         functions: Box::leak(functions.into_boxed_slice()),
     }));
-    let image: &'static [u8] = Box::leak(image.to_vec().into_boxed_slice());
     // SAFETY: the image was just derived from the package that the checked
     // loader accepted with these registries. It is only parsed and read here;
     // nothing is mounted or executed.
@@ -541,7 +565,8 @@ fn check_fixed_image(
     .map_err(|error| format!("derived fixed image does not load: {error}"))?;
     let mismatch = || String::from("derived fixed image disagrees with the verified package");
     let assets = package.asset_descriptors();
-    if fixed.asset_descriptors() != assets
+    if fixed.aot_ir().constants != ir.constants
+        || fixed.asset_descriptors() != assets
         || fixed.font_descriptors().len() != package.font_descriptors().len()
     {
         return Err(mismatch());

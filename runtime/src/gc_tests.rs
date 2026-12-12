@@ -147,9 +147,11 @@ fn gc_keeps_suspended_await_frames_and_timer_callbacks_rooted() {
     let weak = Rc::downgrade(&value);
     let waiting = native.asynchronous.promise().unwrap();
     let completion = native.asynchronous.promise().unwrap();
+    let mut slots = vec![None; 96];
+    slots[94] = Some(Value::Array(value.clone()));
     native.asynchronous.tasks.push_back(async_state::Task {
         function: 0,
-        registers: vec![Some(Value::Array(value.clone()))],
+        registers: async_state::SavedRegisters::save(slots, true),
         pc: 0,
         await_pc: 0,
         destination: 0,
@@ -236,6 +238,31 @@ fn gc_defers_without_mutation_when_a_tracked_value_is_borrowed() {
     assert_eq!(collect(&mut native).reclaimed_nodes, 1);
     assert!(unreachable.upgrade().is_none());
 }
+#[test]
+fn gc_capture_free_callbacks_and_plain_errors_do_not_use_graph_edge_slots() {
+    let mut native = NativeState::default();
+    let callback = native.asynchronous.callable(async_state::Callable::Function {
+        function: 0, captures: Vec::new(),
+    }).unwrap();
+    let error = Value::Error(Rc::new(ErrorValue {
+        name: "Error", message: String::new(), errors: None,
+    }));
+    let root = array(&mut native);
+    let weak = Rc::downgrade(&root);
+    root.borrow_mut().items = (0..MAX_EDGES + 1)
+        .map(|i| Some(if i % 2 == 0 { callback.clone() } else { error.clone() }))
+        .collect();
+    root.borrow_mut().items.push(Some(Value::Array(root.clone())));
+    drop(root);
+    let stats = collect(&mut native);
+    assert_eq!(stats.scanned_nodes, 1);
+    assert_eq!(stats.reclaimed_nodes, 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(native.asynchronous.closures.len(), 1);
+    let Value::Callable(owner) = callback else { unreachable!() };
+    assert_eq!(Rc::strong_count(&owner), 1);
+}
+
 #[test]
 fn gc_bounds_graph_scratch_and_releases_deep_immutable_chains_iteratively() {
     let mut native = NativeState::default();
@@ -602,7 +629,7 @@ fn gc_async_payload_pressure_requires_growth_or_a_new_allocation() {
         roots.push(
             native
                 .asynchronous
-                .cell(Value::String("x".repeat(65536)))
+                .cell(Value::String("x".repeat(65536).into()))
                 .unwrap(),
         );
     }
@@ -623,7 +650,7 @@ fn gc_async_payload_pressure_requires_growth_or_a_new_allocation() {
     let Value::Cell(cell) = &roots[0] else {
         unreachable!()
     };
-    *cell.borrow_mut() = Value::String("x".repeat(2 * 1024 * 1024));
+    *cell.borrow_mut() = Value::String("x".repeat(2 * 1024 * 1024).into());
     for _ in 0..2 {
         assert!(native
             .asynchronous
@@ -689,7 +716,9 @@ fn oversized_teardown_cycle(native: &mut NativeState) -> TeardownProbes {
     };
     // Preserve a scheduler obligation too; teardown must retire it even though
     // ordinary collection deliberately retains unresolved adoption promises.
-    promise.borrow_mut().state = async_state::Settlement::Adopt(promise.clone());
+    promise.borrow_mut().state = async_state::PromiseState::Adopt {
+        next: promise.clone(), forwarding: false, handled: false,
+    };
     array.borrow_mut().items.extend([
         Some(next),
         Some(callback_value.clone()),
@@ -819,9 +848,11 @@ fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliase
     native.values.set(&value, "field".into(), Value::Number(1.0), 0).unwrap();
     let Value::Object(object) = &value else { unreachable!() };
     assert!(object.borrow().properties.is_packed());
+    assert_eq!(native.tracked_gc_nodes(), 0);
     let weak = Rc::downgrade(object);
     native.values.set(&value, "field".into(), value.clone(), 0).unwrap();
     assert!(!object.borrow().properties.is_packed());
+    assert_eq!(native.tracked_gc_nodes(), 1);
     let alias = value.clone();
     drop(value);
     assert_eq!(collect(&mut native).reclaimed_nodes, 0);
@@ -829,6 +860,180 @@ fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliase
     assert_eq!(collect(&mut native).reclaimed_nodes, 1);
     assert!(weak.upgrade().is_none());
     assert_eq!(native.values.storage_bytes(), 0);
+}
+
+fn scalar_record(native: &mut NativeState, prototype: &Value) -> Value {
+    let layout = Rc::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
+    native.values.new_struct(&layout, prototype, &[Some(Value::Number(1.0))], 0).unwrap()
+}
+
+#[test]
+fn gc_scalar_records_still_count_toward_byte_and_container_quotas() {
+    let mut native = NativeState::default();
+    let mut leaves = Vec::new();
+    for _ in 0..1024 {
+        leaves.push(scalar_record(&mut native, &Value::Null));
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc_allocations(), 0);
+    assert_eq!(native.gc.attempts, 0);
+    assert_eq!(native.tracked_gc_nodes(), 0);
+    assert!(native.values.new_object(None, 0).is_err());
+    assert_eq!(collect(&mut native).scanned_nodes, 0);
+    let bytes = native.values.storage_bytes();
+    assert!(bytes > 0);
+    leaves.truncate(1);
+    assert_eq!(native.values.storage_bytes() * 1024, bytes);
+    let cycle = cycle(&mut native);
+    // cycle() pushes a self-reference directly, outside Registry's mutation API.
+    native.values.storage_bytes();
+    for _ in 1..CONTAINER_PRESSURE - 1 {
+        leaves.push(scalar_record(&mut native, &Value::Null));
+    }
+    assert_eq!(native.gc_allocations(), 1);
+    assert!(native.collect_cycles_if_needed());
+    assert!(cycle.upgrade().is_none());
+    assert_eq!(native.gc.last.scanned_nodes, 1);
+    native.values.clear();
+    assert_eq!(native.tracked_gc_nodes(), 0);
+    assert_eq!(native.values.storage_bytes(), 0);
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+#[test]
+fn gc_packed_promotion_uses_the_same_container_limit_as_regexp_allocation() {
+    let mut native = NativeState::default();
+    let mut bytes = b"RXP1".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0; 8]);
+    let pattern = Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+    let regexps: Vec<_> = (0..17).map(|_| {
+        native.values.regexp_operation(192, &[&pattern], 0, || Ok(())).unwrap()
+    }).collect();
+    let mut leaves: Vec<_> = (0..1007).map(|_| scalar_record(&mut native, &Value::Null)).collect();
+    assert_eq!(native.values.container_slots(), 1024);
+    assert!(!native.collect_cycles_if_needed());
+    let leaf = leaves.pop().unwrap();
+    native.values.set(&leaf, "x".into(), leaf.clone(), 0).unwrap();
+    drop(leaf);
+    assert!(native.collect_cycles_if_needed());
+    assert_eq!(native.gc.last.reclaimed_nodes, 1);
+    let replacement = native.values.new_object(None, 0).unwrap();
+    assert_eq!(native.values.container_slots(), 1024);
+    assert_eq!(regexps.len() + leaves.len(), 1023);
+    drop(replacement);
+}
+
+#[test]
+fn gc_leaf_growth_cannot_hide_pressure_inside_a_quiet_window() {
+    for prototype in [Value::Null, Value::Undefined] {
+        let mut native = NativeState::default();
+        assert!(!native.collect_cycles_if_needed());
+        let leaves: Vec<_> = (0..CONTAINER_PRESSURE - 1)
+            .map(|_| scalar_record(&mut native, &prototype))
+            .collect();
+        let weak = cycle(&mut native);
+        assert!(native.gc_allocations() < native.gc.quiet_until);
+        assert!(native.collect_cycles_if_needed());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(native.gc.last.scanned_nodes, 1);
+        assert_eq!(native.values.object_count(), leaves.len());
+    }
+}
+
+#[test]
+fn gc_number_list_pressure_reclaims_prior_cycles_and_idle_turns_stay_quiet() {
+    let mut native = NativeState::default();
+    let weak = cycle(&mut native);
+    native.values.storage_bytes();
+    assert!(!native.collect_cycles_if_needed());
+    let mut lists: Vec<_> = (0..CONTAINER_PRESSURE - 1)
+        .map(|_| native.values.operation(212, &[], 0).unwrap())
+        .collect();
+    assert!(native.collect_cycles_if_needed());
+    assert!(weak.upgrade().is_none());
+    lists.push(native.values.operation(212, &[], 0).unwrap());
+    assert!(!native.collect_cycles_if_needed());
+    assert!(!native.values.gc_requested.get());
+    for _ in 0..128 {
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!(native.gc.attempts, 1);
+    assert_eq!(native.values.object_count(), lists.len());
+}
+
+#[test]
+fn gc_scalar_records_skip_incoming_edges_but_preserve_live_owners() {
+    let mut native = NativeState::default();
+    let leaf = scalar_record(&mut native, &Value::Null);
+    let Value::Object(object) = &leaf else { unreachable!() };
+    let weak = Rc::downgrade(object);
+    let owner = native.values.new_object(None, 0).unwrap();
+    native.values.set_key(&owner, "self", owner.clone(), 0).unwrap();
+    native.values.set_key(&owner, "leaf", leaf.clone(), 0).unwrap();
+    drop(owner);
+    let stats = collect(&mut native);
+    assert_eq!((stats.scanned_nodes, stats.reclaimed_nodes), (1, 1));
+    assert_eq!(weak.strong_count(), 1);
+    assert_eq!(native.tracked_gc_nodes(), 0);
+    drop(leaf);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn gc_scalar_records_track_prototypes_hidden_edges_and_dictionary_transitions() {
+    for case in 0..7 {
+        let mut native = NativeState::default();
+        let leaf = scalar_record(&mut native, &Value::Null);
+        let key = Value::String("x".into());
+        let expected = match case {
+            0 | 1 => {
+                let child = if case == 0 {
+                    scalar_record(&mut native, &leaf)
+                } else {
+                    let child = scalar_record(&mut native, &Value::Null);
+                    native.values.operation(22, &[&child, &leaf], 0).unwrap();
+                    child
+                };
+                assert_eq!(native.tracked_gc_nodes(), 1);
+                native.values.set_key(&leaf, "child", child, 0).unwrap();
+                2
+            }
+            2 => {
+                native.values.operation(30, &[&leaf, &leaf, &leaf], 0).unwrap();
+                1
+            }
+            3 => {
+                native.values.operation(2, &[&leaf, &Value::Symbol(0), &leaf], 0).unwrap();
+                1
+            }
+            4 => {
+                native.values.operation(25, &[&leaf, &key], 0).unwrap();
+                native.values.set_key(&leaf, "x", leaf.clone(), 0).unwrap();
+                1
+            }
+            5 => {
+                let cell = native.asynchronous.cell(leaf.clone()).unwrap();
+                let getter = native.asynchronous.callable(async_state::Callable::Function {
+                    function: 0, captures: vec![cell],
+                }).unwrap();
+                native.values.operation(20, &[&leaf, &key, &getter, &Value::Undefined], 0).unwrap();
+                3
+            }
+            _ => {
+                let other_kind = Value::Bool(true);
+                assert!(values::existing_data_store(&[&leaf, &key, &other_kind]).is_none());
+                native.values.set_key(&leaf, "x", other_kind, 0).unwrap();
+                native.values.set_key(&leaf, "x", leaf.clone(), 0).unwrap();
+                1
+            }
+        };
+        assert_eq!(native.tracked_gc_nodes(), expected, "case {case}");
+        assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+        drop(leaf);
+        assert_eq!(collect(&mut native).reclaimed_nodes, expected, "case {case}");
+        assert_eq!(native.values.storage_bytes(), 0);
+    }
 }
 
 fn xorshift(state: &mut u64) -> usize {
@@ -913,16 +1118,96 @@ fn gc_reclaims_exactly_the_unreachable_part_of_random_cyclic_graphs() {
     }
 }
 
+#[cfg(not(target_os = "espidf"))]
+#[test]
+fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
+    use crate::aot::Identity;
+    use crate::native::{Binding, Call, Import, Invoke, Type};
+    use crate::tests::{function, instruction as op};
+
+    let mut p = crate::tests_v3::serial_package();
+    assert!(!p.acyclic_collector_proof());
+    p.identity = Identity::Fixed(1, true);
+    assert!(!p.acyclic_collector_proof());
+    p.identity = Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None, Some(0)]);
+    p.native_imports = vec![Import::ClockMicroseconds, Import::SchedulerYield];
+    p.functions[0] = function(vec![op(35, 0, 0, 0), op(33, 0, 1, 0), op(16, 0, 0, 0)], 1);
+    p.functions.push(function(vec![op(49, 0, 0, 0), op(16, 0, 0, 0)], 1));
+    assert!(p.description_json().contains("\"collectorProof\":{\"kind\":\"acyclic-v1\",\"nativeImportCount\":2}"));
+
+    // A same-named external registry entry is never evidence of a builtin.
+    unsafe extern "C" fn unused(_: *mut Call) -> i32 { -1 }
+    static SHADOW: Binding = Binding {
+        name: "uvm.clock.microseconds", version: 1, library: "test",
+        parameters: &[], result: Type::Number, invoke: Invoke::V1(unused), dispose: None,
+    };
+    for import in [Import::External(&SHADOW), Import::SsrSnapshot, Import::ResourceInfo] {
+        p.native_imports.push(import);
+        assert!(!p.acyclic_collector_proof());
+        p.native_imports.pop();
+    }
+    p.hardware.as_mut().unwrap().uarts[0].on_readable = Some(1);
+    assert!(!p.acyclic_collector_proof());
+    p.hardware.as_mut().unwrap().uarts[0].on_readable = None;
+    p.on_data = Some(vec![Some(1)]);
+    assert!(!p.acyclic_collector_proof());
+    p.on_data = Some(vec![None]);
+    p.functions[1].is_async = true;
+    assert!(!p.acyclic_collector_proof());
+    p.functions[1].is_async = false;
+    p.functions[1].rest_index = Some(0);
+    assert!(!p.acyclic_collector_proof());
+    p.functions[1].rest_index = None;
+    assert!(p.acyclic_collector_proof());
+
+    // Never ignore cold functions or an opcode without an explicit proof.
+    p.functions.push(function(vec![op(55, 0, 32, 0)], 1));
+    assert!(p.acyclic_collector_proof());
+    for (opcode, selector) in [(54, 37), (55, 6), (55, 7), (55, 211), (55, 212), (55, 213),
+        (72, 0), (73, 0), (74, 0), (81, 0), (82, 0), (83, 0), (84, 0)] {
+        p.functions[2].code[0] = op(opcode, 0, selector, 0);
+        assert!(p.acyclic_collector_proof(), "{opcode} / {selector}");
+    }
+    for (opcode, selector) in [(36, 0), (37, 0), (40, 0), (42, 0), (54, 38), (55, 0), (55, 5),
+        (55, 76), (55, 160), (55, 210), (57, 0), (75, 0), (255, 0)] {
+        p.functions[2].code[0] = op(opcode, 0, selector, 0);
+        assert!(!p.acyclic_collector_proof(), "{opcode} / {selector}");
+    }
+    p.functions[2].code.clear();
+    assert!(!p.acyclic_collector_proof());
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
+fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None]);
+    p.functions[0].is_async = true;
+    assert!(p.acyclic_collector_proof());
+    let mut runtime = Runtime::new(p, 100).unwrap();
+    assert!(!runtime.is_faulted());
+    let scheduler = &mut runtime.native.asynchronous;
+    assert_eq!(scheduler.promises.len(), 1);
+    assert_eq!(Rc::strong_count(&scheduler.promises[0]), 1);
+    assert!(scheduler.rejected().is_none());
+    assert!(scheduler.promises.is_empty());
+    // Pressure from a backing store cannot make this program form cycles.
+    runtime.native.buffers.gc_requested = true;
+    assert!(!runtime.native.collect_cycles_if_needed());
+    assert_eq!(runtime.collect_cycles(), CollectionStats::default());
+    assert_eq!(runtime.memory_statistics().collection_attempts, 0);
+    runtime.reset();
+    assert!(runtime.native.gc.acyclic);
+}
+
 /// The collection rule as written before the quiet-window fast path.
 fn original_gate(native: &NativeState) -> bool {
     let allocations = native.gc_allocations();
     let count = native.tracked_gc_nodes();
     let node_pressure = allocations != native.gc.attempted_at
-        && (native.values.objects.len()
-            + native.values.arrays.len()
-            + native.values.tables.len()
-            + native.values.iterators.len()
-            >= 1008
+        && (native.values.container_slots() >= 1008
             || native.asynchronous.cells.len() >= 248
             || native.asynchronous.closures.len() >= 248
             || native.asynchronous.promises.len() >= 248

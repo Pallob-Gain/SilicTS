@@ -35,8 +35,10 @@ test('compiled Music control wake preserves Promise ordering and retires cancell
 	const source=`import {controlWake} from '../../examples/music/control-wake';
 const notifyControls=()=>controlWake.notify();const waitForControls=(ms:number)=>controlWake.wait(ms);
 let resumed=false;
+function hasResumed():boolean { return resumed; }
 const wait=waitForControls(1000).then(()=>{resumed=true;console.log('resumed');});
-notifyControls();console.log('deferred',resumed);await wait;
+notifyControls();console.log('deferred',hasResumed());await wait;
+if(!hasResumed())throw new Error('control continuation did not run');
 notifyControls();notifyControls();await waitForControls(1000);console.log('coalesced');
 await waitForControls(1);console.log('timeout');
 const next=waitForControls(1000);notifyControls();await next;console.log('done');`;

@@ -542,13 +542,14 @@ fn fixed_registration_emits_sparse_innermost_exception_ranges() {
 
 // Descriptor built from the checked inspection IR, independently of the text
 // generator, as the registration's FIXED_EXECUTION would be.
-fn descriptor(package: &Package) -> &'static uvm_runtime::aot::FixedExecution {
+fn descriptor(package: &Package, image: &'static [u8]) -> &'static uvm_runtime::aot::FixedExecution {
     use uvm_runtime::aot::{FixedCatch, FixedExecution, FixedFunction};
     let ir = package.aot_ir();
     let functions: Vec<FixedFunction> = ir
         .functions
         .iter()
-        .map(|function| {
+        .enumerate()
+        .map(|(id, function)| {
             let mut catches: Vec<FixedCatch> = Vec::new();
             for (pc, handler) in function.handler_at.iter().enumerate() {
                 let Some(handler) = *handler else { continue };
@@ -566,12 +567,15 @@ fn descriptor(package: &Package) -> &'static uvm_runtime::aot::FixedExecution {
             FixedFunction {
                 instructions: function.code.len() as u32,
                 handlers: Box::leak(function.handlers.clone().into_boxed_slice()),
+                suspensions: Box::leak(package.aot_suspensions(id).into()),
                 catches: Box::leak(catches.into_boxed_slice()),
             }
         })
         .collect();
     Box::leak(Box::new(FixedExecution {
         fingerprint: ir.fingerprint,
+        strings: uvm_runtime::aot::FixedString::leak_for_probe(image).unwrap(),
+        layouts: uvm_runtime::aot::FixedLayout::leak_for_probe(&ir.constants).unwrap(),
         functions: Box::leak(functions.into_boxed_slice()),
     }))
 }
@@ -618,7 +622,7 @@ fn fixed_image_resolves_embedded_fonts_of_a_compiled_gui_package() {
     // SAFETY: the image was derived from bytes the checked loader accepted, and
     // the descriptor comes from that package's unchanged inspection IR.
     let fixed = unsafe {
-        Package::from_fixed_aot_execution_with_registries(image, descriptor(&checked), &[], &[])
+        Package::from_fixed_aot_execution_with_registries(image, descriptor(&checked, image), &[], &[])
     }
     .unwrap();
     let fonts = checked.font_descriptors();

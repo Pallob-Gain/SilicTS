@@ -23,14 +23,15 @@ test('real workers, shared wrappers, async joins and throws agree under LLVM O0/
 			const first=Thread.spawn(async()=>{for(let i=0;i<30;i++){total.update(value=>value+1);}await new Promise<void>(resolve=>setTimeout(resolve,2));return 1;});
 			const second=Thread.spawn(()=>{for(let i=0;i<30;i++){total.update(value=>value+1);}return 2;});
 			console.log('joined',await first.join(),await second.join(),total.value);
-			const failed=Thread.spawn(async()=>{try{await Promise.resolve();throw new Error('native worker');}finally{total.update(value=>value+1);}});
+			const failed=Thread.spawn(async():Promise<void>=>{try{await Promise.resolve();throw new Error('native worker');}finally{total.update(value=>value+1);}});
 			try{await failed.join();}catch(error){console.log('failure',String(error));}
 			console.log('final',total.value);
 			const tracks=new Shared<{title:string;seconds:number;tags:string[]}[]>([{title:'a',seconds:2,tags:['x','y']},{title:'b',seconds:3,tags:[]}]);
 			const reader=Thread.spawn(()=>{const list=tracks.value;let text='';let seconds=0;
 				for(let i=0;i<list.length;i++){const track=list[i];seconds+=track.seconds;text+=track.title+track.tags.length;}
 				for(const track of list){text+=track.tags.join('');}
-				return {text,seconds,json:JSON.stringify(list[0]),keys:Object.keys(list[1]).join(),same:tracks.value===list,copy:[...list,{...list[0],title:'c'}]};});
+				const copy=list.slice();copy.push({title:'c',seconds:list[0].seconds,tags:list[0].tags});
+				return {text,seconds,json:JSON.stringify(list[0]),keys:Object.keys(list[1]).join(),same:tracks.value===list,copy};});
 			const read=await reader.join();
 			console.log('frozen',read.text,read.seconds,read.json,read.keys,read.same,read.copy.length,read.copy[2].title,read.copy[2].tags[1]);
 			const requests=SignalQueue.create<number>({capacity:1});const answers=SignalQueue.create<number[]>({capacity:1});const ready=new Notify();

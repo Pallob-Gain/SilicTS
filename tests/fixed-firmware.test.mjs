@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { FIXED_EXECUTION_VERSION, firmwarePackageValidation, isFixedImageOf, validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols, validateFirmwareExecutionValidatorSymbols, validateFirmwareRuntimeExecution, validateFirmwareNativeDispatch, validateFirmwareImageIntegrityConfig, validateFirmwareImageHash, validateFixedImageLink } from '../tools/firmware-package-policy.mjs';
+import { firmwareAotHelpers, FIXED_EXECUTION_VERSION, firmwarePackageValidation, isFixedImageOf, validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols, validateFirmwareExecutionValidatorSymbols, validateFirmwareRuntimeExecution, validateFirmwareNativeDispatch, validateFirmwareImageIntegrityConfig, validateFirmwareImageHash, validateFixedImageLink } from '../tools/firmware-package-policy.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 
 // Header of the stripped image uvm-aot derives; the body here is arbitrary.
@@ -140,8 +140,8 @@ test('execution plans preserve legacy firmware but reject weakened current metad
 	const bytes = Buffer.alloc(32, 29), image = strippedImage(bytes), plan = firmwarePackageValidation('aot', bytes, image);
 	assert.equal(plan.version, 3);
 	assert.equal(plan.execution, 'build-time');
-	assert.equal(plan.executionMetadata, 'precomputed-sparse-v2');
-	for (const changed of [{ execution: 'load-time' }, { executionMetadata: 'decoded' }, { executionMetadata: 'precomputed-sparse-v1' }, { version: 4 }, { imageIntegrity: 'none' }])
+	assert.equal(plan.executionMetadata, 'precomputed-sparse-v3');
+	for (const changed of [{ execution: 'load-time' }, { executionMetadata: 'decoded' }, { executionMetadata: 'precomputed-sparse-v1' }, { executionMetadata: 'precomputed-sparse-v2' }, { version: 4 }, { imageIntegrity: 'none' }])
 		assert.throws(() => validateFirmwarePackageValidation({ ...plan, ...changed }, 'aot', bytes, image), /validation plan/);
 	// Firmware built before stripped images embedded the whole package.
 	const { fixedImageBytes, fixedImageSha256, imageIntegrity, ...rest } = plan;
@@ -196,6 +196,30 @@ test('native-only firmware omits interpreter dispatch while VM firmware retains 
 	assert.throws(() => validateFirmwareRuntimeExecution('native-only', 'vm', ''), /execution policy/);
 });
 
+test('firmware verification separates generated helper calls from linked functions', () => {
+	const llvm = [
+		'declare void @uvm_aot_unused()',
+		'define i32 @uvm_aot_fn_3(ptr %ctx) {',
+		'  ; call void @uvm_aot_comment()',
+		'  %value_1 = call i32 @uvm_aot_value_op(ptr %ctx)',
+		'  %value_2 = call i32 @uvm_aot_value_op(ptr %ctx)',
+		'  %fast = call fastcc double @uvm_aot_scalar_kernel_42()',
+		'  %callee = call i32 @uvm_aot_fn_2(ptr %ctx)',
+		'  tail call void @uvm_aot_account(ptr %ctx)',
+		'}',
+	].join('\r\n');
+	const symbols = [
+		'42010000 T uvm_aot_value_op', '42010004 T uvm_aot_fn_2',
+		'42010008 t uvm_aot_scalar_adapter_42', '42010010 W uvm_aot_invoke',
+		'42010014 D uvm_aot_data',
+	].join('\r\n');
+	assert.deepEqual(firmwareAotHelpers(llvm, symbols), {
+		uvm_aot_account: { irCallSites: 1, linked: false },
+		uvm_aot_invoke: { irCallSites: 0, linked: true },
+		uvm_aot_value_op: { irCallSites: 2, linked: true },
+	});
+});
+
 test('fixed AOT ABI v9 matches registration and excludes speculative or duplicate bodies', () => {
 	const registration = `        uvm_aot_fn_0,
     let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(1)?.fast_only();
@@ -210,6 +234,12 @@ entry:
 		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 9, legacyLowering: false, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
+	const withHeap = llvm + '; AOT feature HEAP\ndeclare i32 @uvm_aot_field_get(ptr, i32, i32, i32)\n';
+	const heapRegistration = registration.replace('typed_features(1)', 'typed_features(3)');
+	assert.equal(validate({ llvm: withHeap, registration: heapRegistration }), 'fast-only');
+	assert.throws(() => validate({ llvm: withHeap }), /typed features/);
+	assert.throws(() => validate({ registration: heapRegistration }), /typed features/);
+	assert.throws(() => validate({ llvm: withHeap.replace('; AOT feature HEAP', '') }), /heap operations/);
 	assert.throws(() => validate({ llvm: llvm + 'declare i32 @uvm_aot_enter_strict(ptr, i32)\n' }), /speculative/);
 	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_budgeted(ptr %ctx) {\n}\n' }), /budgeted/);
 	assert.throws(() => validate({ symbols: '42000100 t uvm_aot_fn_0_strict\n' }), /strict transfer/);

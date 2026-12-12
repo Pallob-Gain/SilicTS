@@ -171,6 +171,8 @@ mod tests {
                 registers: 4,
                 arity: 2,
                 verified_tags: vec![Some(1), Some(2), Some(1), None],
+                suspensions: Vec::new(),
+                clock_import: None,
                 captures: 0,
                 is_async: operations.iter().any(|op| matches!(op, Operation::Value { opcode: 42, .. })),
                 is_generator: false,

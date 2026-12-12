@@ -1,8 +1,16 @@
 // SilicTS UVM38 register and direct-call contracts. Project license not selected.
 use crate::{Function, Reader, Result};
 
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+pub(crate) mod decode;
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+pub(crate) mod heap;
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+pub(crate) mod list;
 pub(crate) mod panic;
 mod reps;
+#[cfg(not(target_os = "espidf"))]
+mod liveness;
 #[cfg(not(target_os = "espidf"))]
 mod verify;
 pub(super) use reps::Rep;
@@ -12,6 +20,7 @@ pub(super) use verify::verify_program;
 use verify::verify_registers;
 
 const TYPED: usize = 1;
+const HEAP: usize = 2;
 const CONTRACTS: usize = 1 << 8;
 const MAY_FAIL: u8 = 4;
 
@@ -28,9 +37,49 @@ pub(super) type Contracts = Vec<Signature>;
 #[cfg(target_os = "espidf")]
 pub(super) type Contracts = ();
 
+// Recompute the capability from all code, including unreachable instructions.
+// Neither the feature word nor compiler register claims establish that a
+// constant is a checked layout or a usable field key.
+fn verify_heap_features(
+    features: usize,
+    functions: &[Function],
+    constants: &[crate::Value],
+) -> Result<()> {
+    let mut expected = TYPED | CONTRACTS;
+    for function in functions {
+        for (pc, op) in function.code.iter().enumerate() {
+            let valid = match op.opcode {
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                72 => matches!(constants.get(op.b), Some(crate::Value::RecordLayout(layout))
+                    if (op.c >> 16) == layout.len() + 1),
+                #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+                72 => false,
+                73 | 74 => matches!(constants.get(op.c & 0xffff), Some(crate::Value::String(key))
+                    if !key.is_empty() && key.len() <= 4096),
+                _ => continue,
+            };
+            if !valid {
+                return Err(format!(
+                    "invalid UVM38 heap operand in {} at {pc}",
+                    function.name
+                ));
+            }
+            expected |= HEAP;
+        }
+    }
+    if features != expected {
+        return Err("unsupported UVM38 type features or inconsistent HEAP flag".into());
+    }
+    Ok(())
+}
+
 // Called by full-package readers only. Registration gets no copy of these
 // bytes: fixed images omit the complete section, including its header.
-pub(super) fn read(reader: &mut Reader<'_>, functions: &mut [Function]) -> Result<Contracts> {
+pub(super) fn read(
+    reader: &mut Reader<'_>,
+    functions: &mut [Function],
+    constants: &[crate::Value],
+) -> Result<Contracts> {
     let features = reader.u32()?;
     if features == TYPED {
         return Err(
@@ -38,9 +87,7 @@ pub(super) fn read(reader: &mut Reader<'_>, functions: &mut [Function]) -> Resul
                 .into(),
         );
     }
-    if features != (TYPED | CONTRACTS) {
-        return Err("unsupported UVM38 type features".into());
-    }
+    verify_heap_features(features, functions, constants)?;
     if functions.is_empty() || reader.u16()? != functions.len() {
         return Err("invalid UVM38 type function count".into());
     }

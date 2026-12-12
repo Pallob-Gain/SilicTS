@@ -11,8 +11,12 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
         0 => Rep::of(&constants[instruction.b]),
         9..=12 | 20 | 26 | 68 => Rep::Bool,
         69 => Rep::Dyn, // BOX intentionally forgets the source representation.
+        73 => field_rep(instruction), // The successful read already checked the exact kind.
         17 | 24 | 25 | 32 => Rep::String,
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
+        // String switch returns a checked u8 ordinal, including 255 for a miss.
+        55 if instruction.b == 211 => Rep::Primitive(1),
+        55 if instruction.b == 213 => Rep::Number,
         60 => match (instruction.c >> 8) & 255 {
             12..=14 => Rep::Bool,
             _ => Rep::Primitive((instruction.c & 255) as u8),
@@ -20,6 +24,14 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
         // Includes state, native/indirect calls, legacy heap reads, closure
         // cells, await and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
+    }
+}
+
+fn field_rep(instruction: Instruction) -> Rep {
+    match instruction.c >> 16 {
+        11 => Rep::Number,
+        12 => Rep::Bool,
+        kind => Rep::Primitive(kind as u8), // operand validation bounds this to 1..=10
     }
 }
 
@@ -121,6 +133,25 @@ fn derive_registers(
 }
 
 fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
+    // Concrete incompatible operands cannot be valid. Dyn values are checked
+    // at consumption. STRUCT_NEW field kinds are storage hints, so a wider
+    // initializer can still construct an ordinary data object without coercion.
+    for (pc, op) in function.code.iter().enumerate() {
+        let valid = match op.opcode {
+            72 => matches!(facts[op.c & 0xffff], Rep::Dyn | Rep::Null | Rep::Undefined),
+            73 | 74 => {
+                facts[op.b] == Rep::Dyn
+                    && (op.opcode == 73 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op))
+            }
+            _ => continue,
+        };
+        if !valid {
+            return Err(format!(
+                "UVM38 heap operand mismatch in {} at {pc}",
+                function.name
+            ));
+        }
+    }
     let claims = function
         .register_reps
         .as_deref()

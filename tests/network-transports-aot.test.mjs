@@ -22,18 +22,18 @@ test('LLVM O0/O2 preserve UDP packets, verified TLS streams and recoverable cert
 		peers.add(socket); socket.on('error', () => {}); socket.on('close', () => peers.delete(socket)); socket.on('data', bytes => socket.write(bytes));
 	});
 	server.on('tlsClientError', () => {}); server.listen(0, '127.0.0.1'); await once(server, 'listening');
-	await mkdir(join(root, 'out'), { recursive: true }); const directory = await mkdtemp(join(root, 'out', 'transports-aot-'));
-	const input = join(directory, 'transports.uvm');
-	await writeFile(input, compileSource(`import {bind} from '@silicts/udp';import {listen,connect} from '@silicts/tls';
+	try {
+		await mkdir(join(root, 'out'), { recursive: true }); const directory = await mkdtemp(join(root, 'out', 'transports-aot-'));
+		const input = join(directory, 'transports.uvm');
+		await writeFile(input, compileSource(`import {bind} from '@silicts/udp';import {listen,connect,type ConnectOptions} from '@silicts/tls';
 		async function datagram():Promise<void>{const socket=await bind({host:'127.0.0.1',port:0});console.log('UDP',(await socket.info()).port);
 			for(let i=0;i<2;i++){const message=await socket.receive(4096,5000);await socket.send(message.data,{address:message.address,port:message.port});}await socket.close();}
 		async function incoming():Promise<void>{const server=await listen({host:'127.0.0.1',port:0,certificate:${JSON.stringify(certificate)},privateKey:${JSON.stringify(privateKey)}});
 			console.log('PORT',(await server.info()).port);const socket=await server.accept();await socket.write(await socket.read());await socket.close();await server.close();}
-		async function outgoing():Promise<void>{const options={host:'127.0.0.1',port:${server.address().port},ca:${JSON.stringify(ca)},serverName:'localhost'};
+		async function outgoing():Promise<void>{const options:ConnectOptions={host:'127.0.0.1',port:${server.address().port},ca:${JSON.stringify(ca)},serverName:'localhost'};
 			const socket=await connect(options);await socket.write('LLVM TLS');console.log('ECHO',(await socket.read()).toString());await socket.close();
-			try{await connect({...options,serverName:'wrong.example'});}catch(error){console.log('VERIFIED',error instanceof Error);}}
+			try{await connect({host:options.host,port:options.port,ca:options.ca,serverName:'wrong.example'});}catch(error){console.log('VERIFIED',error instanceof Error);}}
 		await datagram();await incoming();await outgoing();console.log('DONE');`, { fileName: join(directory, 'main.ts'), target: 'desktop' }));
-	try {
 		let build = true;
 		for (const opt of ['0', '2']) {
 			const result = await buildAot({ input, clang, opt, output: join(directory, `transports-${opt}${process.platform === 'win32' ? '.exe' : '.native'}`) }, { build, quiet: true }); build = false;

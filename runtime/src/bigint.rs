@@ -526,7 +526,7 @@ pub(super) fn operation(op: usize, args: &[&super::Value]) -> Result<super::Valu
             if !radix.is_finite() || !(2.0..37.0).contains(&radix) {
                 return Err("BigInt radix must be in 2..36".into());
             }
-            Value::String(value.to_radix(radix.trunc() as u32)?)
+            Value::String(value.to_radix(radix.trunc() as u32)?.into())
         }
         _ => return Err("invalid BigInt value operation".into()),
     })

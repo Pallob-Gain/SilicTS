@@ -15,11 +15,11 @@ const geometryFunctions=['directions','createTaper','initialize','createData','c
 function geometrySource(text){
 	const ast=ts.createSourceFile('canvas.ts',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
 	return 'const artSize=226;\n'+ast.statements.filter(statement=>{
-		if(ts.isImportDeclaration(statement))return false;
+		if(ts.isImportDeclaration(statement))return statement.importClause?.isTypeOnly;
 		if(ts.isFunctionDeclaration(statement)&&!geometryFunctions.includes(statement.name?.text))return false;
 		if(ts.isVariableStatement(statement)&&statement.declarationList.declarations.some(declaration=>['spectrum','context'].includes(declaration.name.getText(ast))))return false;
 		return true;
-	}).map(statement=>statement.getFullText(ast).replaceAll('CanvasRenderingContext2D','unknown')).join('\n')
+	}).map(statement=>statement.getFullText(ast)).join('\n')
 		+'\nconst bucketIds=motion.bucket;\nfunction geometry(levels:Float32Array):void {prepareGeometry(levels);updateGeometry(0,40,f32(artSize/2));}\n';
 }
 const f=Math.fround;

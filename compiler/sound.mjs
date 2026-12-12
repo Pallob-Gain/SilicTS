@@ -49,9 +49,11 @@ class SoundValidator {
 		this.types = new SoundTypes(this.checker, options);
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
 		this.errorType=errorSymbol && this.types.type(this.checker.getDeclaredTypeOfSymbol(errorSymbol));
+		this.httpJson = [...this.types.trustedIntrinsics.values()].find(entry => entry.kind === 'http-json')?.declaration;
 		this.files = options.sourceFiles ?? program.getSourceFiles();
 		this.diagnostics = []; this.reported = new Set(); this.assignments = new Map(); this.functions = new Map();
 		this.writeTargets = new WeakSet();
+		this.widenedSelectors = new Set();
 	}
 	error(node, code, message) {
 		if (!node) return;
@@ -160,8 +162,37 @@ class SoundValidator {
 		if (visit(this.checker.getTypeAtLocation(source)))
 			this.error(source, SOUND_CODES.prototype, 'Object.assign cannot replace a declared method or class prototype');
 	}
+	// A write through an assertion can leave the selector's narrowed type
+	// unchanged even though its runtime value is now a method name.
+	widenedSelector(node, seen = new Set()) {
+		while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
+			ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+		if (ts.isConditionalExpression(node)) return this.widenedSelector(node.whenTrue, seen) || this.widenedSelector(node.whenFalse, seen);
+		const symbol = ts.isIdentifier(node) ? this.types.symbol(node) :
+			ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ? this.memberSymbol(node) : undefined;
+		if (!symbol || seen.has(symbol)) return false;
+		if (this.widenedSelectors.has(symbol)) return true;
+		seen.add(symbol);
+		const declaration = symbol.valueDeclaration;
+		if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer &&
+			this.widenedSelector(declaration.initializer, seen)) return true;
+		return this.assignments.get(symbol)?.some(write => isWrite(write) && write.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			this.widenedSelector(write.right, seen));
+	}
 	recordWrite(target, node) {
-		while(ts.isParenthesizedExpression(target) || ts.isAsExpression(target) || ts.isTypeAssertionExpression(target) || ts.isNonNullExpression(target) || ts.isSatisfiesExpression(target)) target=target.expression;
+		const original = target;
+		let assertion;
+		while (ts.isParenthesizedExpression(target) || ts.isAsExpression(target) || ts.isTypeAssertionExpression(target) ||
+			ts.isNonNullExpression(target) || ts.isSatisfiesExpression(target)) {
+			if (ts.isAsExpression(target) || ts.isTypeAssertionExpression(target)) assertion ??= target;
+			target = target.expression;
+		}
+		if (assertion) {
+			const value = isWrite(node) && node.left === original && node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node.right : assertion;
+			const symbol = ts.isIdentifier(target) ? this.types.symbol(target) : this.memberSymbol(target);
+			if (symbol && !this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(value), this.checker.getTypeAtLocation(target)))
+				this.widenedSelectors.add(symbol);
+		}
 		if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) this.writeMember(target);
 		if(ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return this.recordWrite(target.expression,node);
 		const symbol = this.types.symbol(target);
@@ -175,6 +206,12 @@ class SoundValidator {
 	}
 	visit(node) {
 		const parent = node.parent;
+		// Validate after gathering writes from every scope, including deferred callbacks.
+		if (this.widenedSelectors.size && ts.isElementAccessExpression(node) && this.widenedSelector(node.argumentExpression)) {
+			if (this.writeTargets.has(node))
+				this.error(node, SOUND_CODES.prototype, 'A selector changed through an incompatible assertion could replace a declared method');
+			else this.error(node, SOUND_CODES.assertion, 'Cannot read with a selector changed through an incompatible assertion');
+		}
 		if (ts.isPrivateIdentifier(node) && ts.isBinaryExpression(parent) && parent.left===node && parent.operatorToken.kind===ts.SyntaxKind.InKeyword) return;
 		if (ts.isIdentifier(node) && parent && (ts.isJsxOpeningElement(parent) || ts.isJsxClosingElement(parent) || ts.isJsxSelfClosingElement(parent)) && parent.tagName === node && /^[a-z]/.test(node.text)) return;
 		if (ts.isTypeNode(node) || node.getSourceFile().isDeclarationFile) {
@@ -250,7 +287,12 @@ class SoundValidator {
 	}
 	voidDiscarded(node) {
 		const parent = node.parent;
-		if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent) || ts.isBinaryExpression(parent) && parent.operatorToken.kind===ts.SyntaxKind.CommaToken && parent.left===node) return true;
+		if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+		if (ts.isForStatement(parent) && (parent.initializer === node || parent.incrementor === node)) return true;
+		// The comma's left operand is discarded. Its right operand inherits the
+		// surrounding context, which may still store or test the result.
+		if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
+			return parent.left === node || this.voidDiscarded(parent);
 		if (ts.isArrowFunction(parent) && parent.body === node) return true;
 		if (ts.isReturnStatement(parent)) {
 			const owner = functionOwner(parent), signature = owner && this.checker.getSignatureFromDeclaration(owner);
@@ -356,6 +398,9 @@ class SoundValidator {
 			if (!value.classType) return false;
 			const field = this.types.property(value, name, access);
 			if (!field || field.declaration && (hasModifier(field.declaration, ts.SyntaxKind.PrivateKeyword) || hasModifier(field.declaration, ts.SyntaxKind.ProtectedKeyword))) return false;
+			// A compatible public signature alone cannot justify changing
+			// which implementation receives the compiler's private schema.
+			if (this.httpJson && (field.declaration === this.httpJson) !== (destination.declaration === this.httpJson)) return false;
 			if (field.optional && !destination.optional || this.types.assignable(field.value, destination.value)) return false;
 			if (writing && (field.readonly || this.types.assignable(destination.write ?? destination.value, field.write ?? field.value))) return false;
 			return true;
@@ -494,7 +539,8 @@ class SoundValidator {
 	checkNumericOperands(node) {
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
 		const left = this.types.expression(node.left), right = this.types.expression(node.right);
-		if (node.operatorToken.kind === ts.SyntaxKind.PlusToken && [left.kind,right.kind].includes('string')) return;
+		if (node.operatorToken.kind === ts.SyntaxKind.PlusToken && [left, right].some(value =>
+			value.kind === 'string' || value.kind === 'union' && value.items.every(item => item.kind === 'string'))) return;
 		if (left.kind !== 'native' && right.kind !== 'native') return;
 		if (left.kind === 'native' && right.kind === 'native' && left.name === right.name) return;
 		const native = left.kind === 'native' ? left : right, other = left.kind === 'native' ? node.right : node.left;
@@ -753,7 +799,18 @@ class SoundValidator {
 			if(results.some(item=>item===undefined) || !results.every(item=>item===results[0])) return undefined;
 			return expression.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken?results[0]:!results[0];
 		};
+		// A pure identity implementation returns the exact argument type of
+		// this overload. Defaults, writes, parameter patterns and additional
+		// statements need their own proof before this substitution is safe.
+		const required = parameter => ts.isIdentifier(parameter.name) && parameter.name.text !== 'this'
+			&& !parameter.dotDotDotToken && !parameter.initializer && !parameter.questionToken;
+		const directReturn = ts.isBlock(implementation.body) && implementation.body.statements.length === 1
+			&& implementation.parameters.length === overload.parameters.length
+			&& implementation.parameters.every(required) && overload.parameters.every(required)
+			&& implementation.body.statements[0];
 		const result = expression => {
+			if (directReturn && ts.isReturnStatement(directReturn) && directReturn.expression === expression
+				&& ts.isIdentifier(unparen(expression))) return domain(expression);
 			expression=unparen(expression);
 			if(ts.isConditionalExpression(expression)) { const selected=condition(expression.condition); return selected===undefined ? this.types.union([result(expression.whenTrue),result(expression.whenFalse)]) : result(selected?expression.whenTrue:expression.whenFalse); }
 			return this.types.expression(expression);
@@ -799,6 +856,13 @@ class SoundValidator {
 			};
 			for (const member of node.members) {
 				if (ts.isPropertyDeclaration(member)) checkField(member);
+				// The trusted body accepts a compiler-owned schema, which must
+				// never be observable by an application-defined override.
+				if (member.name && !hasModifier(member, ts.SyntaxKind.StaticKeyword) &&
+					(nameOf(member.name) === 'json' || ts.isComputedPropertyName(member.name)) &&
+					this.types.intrinsic(this.checker.getTypeAtLocation(base).getProperty('json'), 'http-json') &&
+					(!ts.isComputedPropertyName(member.name) || !ts.isStringLiteralLike(member.name.expression) || member.name.expression.text === 'json'))
+					this.error(member, SOUND_CODES.prototype, 'Request.json is an SDK decoding intrinsic; use a separate method name');
 				if (ts.isConstructorDeclaration(member)) for (const parameter of member.parameters)
 					if (ts.isParameterPropertyDeclaration(parameter, member)) checkField(parameter);
 			}
@@ -876,6 +940,23 @@ class SoundValidator {
 	checkMethodExtraction(node) {
 		if (this.writeTargets.has(node)) return;
 		const symbol = this.memberSymbol(node), declaration = this.types.receiverDeclaration(symbol?.valueDeclaration ?? symbol?.declarations?.[0]);
+		if (this.httpJson && symbol?.name === 'json') {
+			// A structural alias can preserve the SDK signature on a different
+			// receiver. A union can instead choose a non-SDK signature for the
+			// real method. Neither may cross the hidden schema argument boundary.
+			const call = ts.isCallExpression(node.parent) && node.parent.expression === node;
+			const resolved = call && this.checker.getResolvedSignature(node.parent)?.declaration;
+			if (resolved === this.httpJson || symbol.declarations?.includes(this.httpJson) ||
+				this.checker.getNonNullableType(this.checker.getTypeAtLocation(node)).getCallSignatures().some(s => s.declaration === this.httpJson)) {
+				const receiver = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.expression));
+				const request = this.checker.getDeclaredTypeOfSymbol(this.types.symbol(this.httpJson.parent.name));
+				if (!ts.isPropertyAccessExpression(node) || node.expression.kind === ts.SyntaxKind.SuperKeyword ||
+					resolved !== this.httpJson || !this.checker.isTypeAssignableTo(receiver, request)) {
+					this.error(node, SOUND_CODES.receiver, 'Call Request.json directly on an HTTP Request so the compiler can select the body schema');
+					return;
+				}
+			}
+		}
 		if (!symbol && this.checker.getTypeAtLocation(node).getCallSignatures().length && !this.isArray(node.expression) && !(ts.isCallExpression(node.parent) && node.parent.expression===node)) this.error(node,SOUND_CODES.receiver,'Dynamic callable member extraction needs an arrow that preserves its receiver');
 		if (!this.types.needsReceiver(declaration)) return;
 		if (this.isFreshGuardRead(node)) return;
@@ -902,6 +983,9 @@ class SoundValidator {
 	}
 	checkNarrowing(node) {
 		if (this.isDeclarationName(node)) return;
+		// In { source: local }, source names a property. A computed [source]
+		// still reads a value and must keep its normal narrowing checks.
+		if (ts.isIdentifier(node) && ts.isBindingElement(node.parent) && node.parent.propertyName === node) return;
 		if(isWrite(node.parent)&&node.parent.operatorToken.kind===ts.SyntaxKind.EqualsToken&&node.parent.left===node || ts.isDeleteExpression(node.parent)&&node.parent.expression===node)return;
 		for(let parent=node.parent;parent;parent=parent.parent) { if(ts.isHeritageClause(parent)) return; if(ts.isStatement(parent) || isFunction(parent)) break; }
 		const symbol = this.types.symbol(ts.isPropertyAccessExpression(node) ? node.name : node);

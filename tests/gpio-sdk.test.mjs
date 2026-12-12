@@ -177,5 +177,10 @@ test('RMT symbol packing is executable SDK source rather than compiler API dispa
 	assert.notEqual(altered, text);
 	const binary = compile(source);
 	assert.equal(binary.readUInt16LE(4), 26);
-	assert.notDeepEqual(compile(source, { [helper]: altered }), binary);
+	assert.throws(() => compile(source, { [helper]: altered }), /cannot replace trusted SDK sources/);
+	// The same TS helper in application space must produce the same code,
+	// and changing only its arithmetic must change the compiled package.
+	const local = `import {symbol} from './rmt-local';console.log(symbol(true,500,false,500));`;
+	assert.deepEqual(compile(local, { 'rmt-local.ts': text }), binary);
+	assert.notDeepEqual(compile(local, { 'rmt-local.ts': altered }), binary);
 });

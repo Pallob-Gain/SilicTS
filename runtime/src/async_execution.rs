@@ -450,7 +450,7 @@ impl Machine<'_> {
             live_strings: self.live_strings,
             native: self.native,
             function_id: function,
-            registers,
+            registers: registers.into(),
             register_strings: strings,
             retained_storage,
             suspended: Vec::new(),
@@ -744,27 +744,14 @@ impl Machine<'_> {
                 if self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC {
                     return Err("suspended async task limit exceeded (256)".into());
                 }
-                let operand = get(b)?;
-                let waiting = if let Value::Promise(p) = operand {
-                    p
-                } else {
-                    let p = self.native.asynchronous.promise()?;
-                    async_state::settle(&p, operand, false);
-                    p
-                };
-                waiting.borrow_mut().handled = true;
-                let registered_order = self.native.asynchronous.next_order();
-                let ready_order = if matches!(
-                    async_state::settlement(&waiting),
-                    async_state::Settlement::Pending
-                ) {
-                    0
-                } else {
-                    registered_order
-                };
+                let waiting = self.native.asynchronous.settled_promise(get(b)?, false)?;
+                let (registered_order, ready_order) =
+                    self.native.asynchronous.register_wait(&waiting);
+                let mut registers = self.registers.suspend();
+                self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
                 self.native.asynchronous.tasks.push_back(async_state::Task {
                     function: self.function_id,
-                    registers: std::mem::take(&mut self.registers),
+                    registers: async_state::SavedRegisters::save(registers, ready_order == 0),
                     pc: self.failure_pc() + 1,
                     await_pc: self.failure_pc(),
                     destination: a,
@@ -800,16 +787,9 @@ impl Machine<'_> {
                 }
                 Value::Promise(promise)
             }
-            44 | 45 => {
-                let value = get(b)?;
-                if OPCODE == 44 && matches!(value, Value::Promise(_)) {
-                    value
-                } else {
-                    let p = self.native.asynchronous.promise()?;
-                    async_state::settle(&p, value, OPCODE == 45);
-                    Value::Promise(p)
-                }
-            }
+            44 | 45 => Value::Promise(
+                self.native.asynchronous.settled_promise(get(b)?, OPCODE == 45)?,
+            ),
             46 => {
                 let callback = get(b)?;
                 if c >> 16 == 2 {
@@ -896,7 +876,7 @@ pub(super) fn poll(
         function: package
             .functions
             .get(function)
-            .map_or("<async>", |f| f.name.as_str())
+            .map_or("<async>", |f| f.name.as_ref())
             .into(),
         pc,
     };
@@ -952,12 +932,12 @@ pub(super) fn poll(
                     live_strings,
                     native,
                     function_id: 0,
-                    registers: vec![None; package.functions[0].registers],
+                    registers: vec![None; package.functions[0].registers].into(),
                     register_strings: 0,
                     retained_storage: None,
                     suspended: Vec::new(),
                     suspended_strings: 0,
-                    dependencies: vec![0; package.states.len().div_ceil(64)],
+                    dependencies: Vec::new(), // owner turns are never reactive reads
                     returned: None,
                     error: None,
                     failure: aot::Position::at(0, 0),
@@ -982,26 +962,28 @@ pub(super) fn poll(
         let task_index = ready_task.map(|(i, _)| i);
         let (function, registers, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
-            match async_state::settlement(&task.waiting) {
-                async_state::Settlement::Fulfilled(value) => {
-                    task.registers[task.destination] = Some(value)
-                }
+            let (destination, value) = match async_state::settlement(&task.waiting) {
+                async_state::Settlement::Fulfilled(value) => (task.destination, value),
                 async_state::Settlement::Rejected(value) => {
                     if let Some(handler) =
                         package.functions[task.function].exception_handler(task.await_pc)
                     {
-                        task.registers[handler.register] = Some(value);
                         task.pc = handler.catch_pc;
+                        (handler.register, value)
                     } else {
                         async_state::settle(&task.completion, value, true);
                         continue;
                     }
                 }
                 _ => unreachable!(),
-            }
+            };
+            let mut registers = task.registers
+                .restore()
+                .map_err(|error| fail(error.into(), task.function, task.await_pc))?;
+            registers[destination] = Some(value);
             (
                 task.function,
-                task.registers,
+                registers,
                 task.pc,
                 Some(task.completion),
                 None,
@@ -1068,12 +1050,12 @@ pub(super) fn poll(
             live_strings,
             native,
             function_id: function,
-            registers,
+            registers: registers.into(),
             register_strings: strings,
             retained_storage: None,
             suspended: Vec::new(),
             suspended_strings: 0,
-            dependencies: vec![0; package.states.len().div_ceil(64)],
+            dependencies: Vec::new(), // owner turns are never reactive reads
             returned: None,
             error: None,
             failure: aot::Position::at(function, pc),
@@ -1129,12 +1111,7 @@ pub(super) fn poll(
         .map_err(|e| fail(e.into(), 0, 0))?;
     if native.asynchronous.adoption_job().is_none()
         && native.asynchronous.reaction_job().is_none()
-        && !native.asynchronous.tasks.iter().any(|t| {
-            !matches!(
-                async_state::settlement(&t.waiting),
-                async_state::Settlement::Pending
-            )
-        })
+        && !native.asynchronous.tasks.iter().any(|t| t.waiting.borrow().ready())
     {
         if let Some(value) = native.asynchronous.rejected() {
             return Err(fail(ExecutionError::Thrown(value), 0, 0));

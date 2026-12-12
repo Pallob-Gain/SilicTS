@@ -10,13 +10,39 @@ and requires no application import. It does not create a thread, run application
 callbacks, move values, or inspect another runtime's heap. Each real thread owns
 its own collector and asynchronous scheduler.
 
+## Proving that a collector can be omitted
+
+For verified UVM38 packages the host inspects the full instruction stream,
+including cold functions and resolved native imports. An eligible program
+can hold scalars, sealed numeric records, dense number lists and binary
+views. A view owns its byte backing and no references to other application
+values. A struct constructor can also create an ordinary object with edges
+to previously constructed objects. Subsequent permitted field writes accept
+only scalars, so those edges cannot form a cycle. Unproved operations,
+ordinary mutable arrays, closures, user promises, external bindings and
+widget or peripheral callbacks keep collection enabled.
+
+The desktop skips collection for an owner with this proof. Fixed ABI v9
+firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder
+excludes the collector and the verifier checks the ELF for leftover collector
+symbols. The usual allocation and byte quotas still apply.
+
+The compiler can issue `SILICTS_CYCLE` for a field with a path back to its
+owner or for a stored arrow that captures its receiver. For example, a
+`Parent.children` array and an optional `Child.parent` can form a cycle.
+The warning refers to possible ownership, including when the application
+never assigns the back-reference. Clear the back-reference during cleanup
+or keep a stable ID. This diagnostic covers common application declarations.
+Its absence never authorizes collector removal.
+
 ## What stays alive
 
 Collection counts the owning references inside each managed graph, then treats
 remaining references as roots. This preserves values held by active or suspended
 function registers, timers, Promise reactions, native operations, thread joins,
-application state and native call arguments. Awaiting a Promise does not make its
-locals collectible.
+application state and native call arguments. A suspended function keeps
+every register needed for success, rejection or cleanup. Verified suspension
+masks can release dead references once the awaited or yielded operand is safe.
 
 Tracked edges include object properties, getters and setters, constructors,
 prototypes, private fields and brands, arrays, Map keys and values, Set entries,
@@ -24,6 +50,11 @@ iterator sources, closure captures, captured-variable cells, Promise results and
 AggregateError contents. Duplicate references are counted separately. Buffer
 backing stores and packed arrays remain reference counted leaves; releasing a
 cycle also releases their storage when no other view or owner retains it.
+A function without captures, a built-in iterator or generator method and
+an Error without nested errors cannot point back into the graph. The
+collector skips those leaves at entry and while scanning edges. Closure
+quotas still apply. Promise resolvers and functions with captures remain
+candidates.
 
 Unhandled rejections remain rooted until the scheduler reports them. Promise
 adoption remains a scheduler obligation until processed. Consequently, unresolved
@@ -68,6 +99,12 @@ existing quotas still apply; collection does not turn an oversized graph or an
 out-of-memory condition into an unbounded allocation. Deferred cycles remain
 charged until a later successful pass or reset/disposal. Reclamation and graph
 traversal are iterative, including deep immutable Error/callback ownership chains.
+
+Container headroom uses the same slot count as allocation, including
+regular expression instances and replacement plans. These consume slots
+even though the collector need not trace them. When a scalar record grows a
+reference field near the limit, the next boundary can reclaim a dead cycle
+before another allocation reports a full heap.
 
 ## Runtime diagnostics
 

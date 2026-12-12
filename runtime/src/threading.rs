@@ -112,6 +112,8 @@ enum Data {
     Primitive(super::primitives::Primitive),
     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     BigInt(u8, Vec<u8>),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    JsonSchema(Vec<u8>),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExpProgram(Vec<u8>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -120,6 +122,9 @@ enum Data {
     WellKnownSymbol(u8),
     Bool(bool),
     String(String),
+    /// Package constants only. The immutable linked descriptor is static;
+    /// owner-local Rc storage never enters the worker program.
+    FixedText(&'static crate::text::FixedString),
     Buffer(Vec<u8>),
     ByteView(Vec<u8>, usize),
     Date(f64),
@@ -164,7 +169,12 @@ impl Data {
     // internal variants do not extend the ordinary message/capture data API.
     fn from_constant(value: &Value) -> Result<Self> {
         match value {
-            Value::String(text) => Ok(Self::String(text.clone())),
+            Value::String(text) => Ok(match text.as_fixed() {
+                Some(literal) => Self::FixedText(literal),
+                None => Self::String(text.as_str().to_owned()),
+            }),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Value::JsonSchema(schema) => Ok(Self::JsonSchema(schema.bytes().to_vec())),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Value::RegExpProgram(program) => Ok(Self::RegExpProgram(program.encode())),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -311,7 +321,7 @@ impl Data {
                 Self::BigInt(sign, bytes)
             }
             Value::Bool(v) => Self::Bool(*v),
-            Value::String(v) => Self::String(v.clone()),
+            Value::String(v) => Self::String(v.as_str().to_owned()),
             Value::Buffer(v) => Self::Buffer(v.to_vec()),
             Value::ByteView(view) if matches!(view.kind, 1 | 10 | 11..=20) => {
                 Self::ByteView(buffers::bytes(value)?.as_ref().to_vec(), view.kind)
@@ -333,6 +343,10 @@ impl Data {
             Self::BigInt(sign, bytes) => Value::BigInt(
                 super::bigint::BigInt::from_bytes(*sign, bytes).expect("validated thread BigInt"),
             ),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Self::JsonSchema(bytes) => Value::JsonSchema(Rc::new(
+                crate::typed::decode::Schema::parse(bytes).expect("validated thread JSON schema"),
+            )),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(bytes) => Value::RegExpProgram(Rc::new(
                 super::regexp::Program::decode(bytes)
@@ -346,7 +360,8 @@ impl Data {
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
             Self::WellKnownSymbol(id) => Value::Symbol(*id),
             Self::Bool(v) => Value::Bool(*v),
-            Self::String(v) => Value::String(v.clone()),
+            Self::String(v) => Value::String(v.into()),
+            Self::FixedText(literal) => Value::String(Str::fixed(literal)),
             Self::Buffer(v) | Self::ByteView(v, _) => Value::Buffer(Rc::from(v.clone())),
             Self::Date(time) => Value::Date(Rc::new(*time)),
             // One atomic increment, whatever the size of the shared block.
@@ -398,11 +413,14 @@ impl Data {
         match self {
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(_, v) => v.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Self::JsonSchema(bytes) => bytes.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(bytes) => bytes.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::RecordLayout(fields) => fields.iter().map(|(key, _)| key.len() + 3).sum(),
             Self::String(v) => v.len(),
+            Self::FixedText(literal) => Str::fixed(literal).len(),
             Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
             Self::Frozen(frozen) => frozen.bytes(),
             Self::Array(items) => {
@@ -1608,6 +1626,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         states: Vec::new(),
         widgets: Vec::new(),
         dependencies: Vec::new(),
+        change_mask: Vec::new(),
         updates: Vec::new(),
         style_revision: 0,
         metrics: Metrics::default(),
@@ -1640,7 +1659,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         let Value::Promise(promise) = value else {
             return Data::from_value(&value).map_err(Into::into);
         };
-        promise.borrow_mut().handled = true;
+        promise.borrow_mut().mark_handled();
         loop {
             match async_state::settlement(&promise) {
                 async_state::Settlement::Fulfilled(value) => {
@@ -2095,6 +2114,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_constants_share_linked_text_but_messages_still_copy_and_enforce_limits() {
+        use crate::text::FixedString;
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Data>();
+        static LABEL: FixedString = FixedString::new("a\u{1f680}");
+        let value = Value::String(Str::fixed(&LABEL));
+        let constant = Data::from_constant(&value).unwrap();
+        assert_eq!(constant.bytes(), 5);
+        std::thread::spawn(move || {
+            let Value::String(text) = constant.value() else {
+                panic!("expected a text constant");
+            };
+            assert!(std::ptr::eq(text.as_fixed().unwrap(), &LABEL));
+            assert_eq!(text.utf16_len(), 3);
+        })
+        .join()
+        .unwrap();
+
+        assert!(matches!(Data::from_value(&value).unwrap(), Data::String(_)));
+        let local = Value::String("owned".into());
+        assert!(matches!(Data::from_constant(&local).unwrap(), Data::String(_)));
+        static BYTES: [u8; MAX_DATA + 1] = [b'x'; MAX_DATA + 1];
+        static LARGE: FixedString = FixedString::from_image(&BYTES, 0, BYTES.len());
+        let large = Value::String(Str::fixed(&LARGE));
+        assert_eq!(Data::from_constant(&large).unwrap().bytes(), MAX_DATA + 1);
+        assert!(Data::from_value(&large).is_err());
+    }
+
+    #[test]
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     fn immutable_well_known_symbols_restore_on_workers_without_enabling_message_transfer() {
         fn assert_send<T: Send>() {}
@@ -2322,7 +2370,7 @@ mod tests {
             .contains("512 values"));
         let large = source
             .values
-            .new_array(vec![Some(Value::String("x".repeat(4000))); 5], 0)
+            .new_array(vec![Some(Value::String("x".repeat(4000).into())); 5], 0)
             .unwrap();
         assert!(Data::from_value(&large)
             .unwrap_err()
@@ -2507,7 +2555,7 @@ mod tests {
             handles.push(
                 invoke(
                     Operation::SharedCreate,
-                    &[Value::String("a".repeat(4096))],
+                    &[Value::String("a".repeat(4096).into())],
                     &mut native,
                 )
                 .unwrap(),

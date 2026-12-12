@@ -294,7 +294,7 @@ impl values::Registry {
     }
     fn iterator_next(&mut self, iterator: &Rc<RefCell<Iterator>>, other: usize) -> Result<Value> {
         if iterator.borrow().mode == 4 {
-            let value = self.enumerate_next(iterator, other)?.map(Value::String);
+            let value = self.enumerate_next(iterator, other)?.map(|key| Value::String(key.into()));
             return self.iterator_result(value, other);
         }
         let state = iterator.borrow();
@@ -384,11 +384,13 @@ impl values::Registry {
             Value::String(string) => {
                 if let Some(character) = string[index..].chars().next() {
                     self.check_growth(character.len_utf8(), other)?;
-                    (
-                        Some(Value::String(character.to_string())),
-                        index + character.len_utf8(),
-                        state.next_sequence,
-                    )
+                    let end = index + character.len_utf8();
+                    let value = if index == 0 && end == string.len() {
+                        source.clone()
+                    } else {
+                        Value::String(string[index..end].into())
+                    };
+                    (Some(value), end, state.next_sequence)
                 } else {
                     (None, index, state.next_sequence)
                 }
@@ -443,7 +445,7 @@ impl values::Registry {
                     * (std::mem::size_of::<String>() + 10)
             }
             Value::String(string) => {
-                (string.encode_utf16().count() + 1) * (std::mem::size_of::<String>() + 10)
+                (string.utf16_len() + 1) * (std::mem::size_of::<String>() + 10)
             }
             Value::ByteView(_) | Value::Buffer(_) => {
                 buffers::element_length(value).unwrap_or(0) * (std::mem::size_of::<String>() + 10)
@@ -495,7 +497,7 @@ impl values::Registry {
                 keys
             }
             Value::String(string) => {
-                let count = string.encode_utf16().count();
+                let count = string.utf16_len();
                 let mut keys = Vec::with_capacity(count + 1);
                 keys.extend((0..count).map(|index| index.to_string()));
                 keys.push("length".into());
@@ -720,7 +722,7 @@ fn own_enumerable(value: &Value, key: &str) -> Result<Option<bool>> {
                 Some(false)
             } else {
                 numeric_key(key)
-                    .filter(|index| (*index as usize) < string.encode_utf16().count())
+                    .filter(|index| (*index as usize) < string.utf16_len())
                     .map(|_| true)
             }
         }
@@ -1031,7 +1033,7 @@ mod tests {
     fn key_iteration_does_not_reserve_a_copy_of_large_unread_values() {
         let mut registry = values::Registry::default();
         let map = run(&mut registry, 160, &[]);
-        let payload = Value::String("x".repeat(65536));
+        let payload = Value::String("x".repeat(65536).into());
         run(
             &mut registry,
             162,

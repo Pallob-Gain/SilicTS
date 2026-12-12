@@ -1,0 +1,1946 @@
+// SilicTS typed JSON. Project license not yet selected.
+// Schemas are verified once at package load. Decoding creates only the requested
+// values, never a second JSON tree or an intermediate serialized representation.
+use crate::{
+    primitives::{self, Primitive},
+    values::Registry,
+    Value,
+};
+use std::borrow::Cow;
+use std::mem::{size_of, size_of_val};
+
+const MAX_INPUT: usize = 65536;
+const MAX_DEPTH: usize = 16;
+const MAX_VALUES: usize = 256;
+const MAX_ITEMS: usize = 256;
+const MAX_DECODED: usize = 16384;
+const MAX_KEY: usize = 4096;
+const MAX_NODES: usize = 256;
+const INVALID: &str = "invalid typed JSON schema";
+
+#[derive(Debug)]
+pub(crate) struct Schema {
+    bytes: Cow<'static, [u8]>,
+    nodes: Box<[Node]>,
+    storage: usize,
+}
+
+#[derive(Debug)]
+struct Field {
+    key: Cow<'static, str>,
+    child: u16,
+    optional: bool,
+    // Only these keys may be compared with the input verbatim, including
+    // its two unescaped quotes. Uses the padding after the optional flag.
+    plain: bool,
+}
+
+#[derive(Debug)]
+struct Object {
+    fields: Box<[Field]>,
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    layout: Option<std::rc::Rc<crate::record_layout::Layout>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Literal {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(Cow<'static, str>),
+}
+
+#[derive(Debug)]
+enum Node {
+    Any,
+    Bool,
+    Number,
+    Text,
+    Base64,
+    Primitive(u8),
+    Literal(Literal),
+    Array(u16),
+    Tuple(Box<[u16]>),
+    Record(u16),
+    Object(Object),
+    // Index in the first object branch's field table, when needed.
+    Union(Box<[u16]>, Option<u16>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Null,
+    Bool,
+    Number,
+    Text,
+    Array,
+    Object,
+}
+
+impl Node {
+    fn kind(&self) -> Option<Kind> {
+        Some(match self {
+            Self::Literal(Literal::Null) => Kind::Null,
+            Self::Bool | Self::Literal(Literal::Bool(_)) => Kind::Bool,
+            Self::Number | Self::Primitive(_) | Self::Literal(Literal::Number(_)) => Kind::Number,
+            Self::Text | Self::Base64 | Self::Literal(Literal::Text(_)) => Kind::Text,
+            Self::Array(_) | Self::Tuple(_) => Kind::Array,
+            Self::Record(_) | Self::Object(_) => Kind::Object,
+            Self::Union(..) | Self::Any => return None,
+        })
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    fn packed_kind(&self) -> Option<u8> {
+        match self {
+            Self::Bool | Self::Literal(Literal::Bool(_)) => Some(12),
+            Self::Number | Self::Literal(Literal::Number(_)) => Some(11),
+            Self::Primitive(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    text: fn(&'a str) -> Cow<'static, str>,
+    heights: Vec<u8>,
+    height: u8,
+    storage: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> crate::Result<&'a [u8]> {
+        if n > self.data.len() {
+            return Err(INVALID.into());
+        }
+        let (bytes, tail) = self.data.split_at(n);
+        self.data = tail;
+        Ok(bytes)
+    }
+    fn byte(&mut self) -> crate::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn word(&mut self) -> crate::Result<u16> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+    fn flag(&mut self) -> crate::Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(INVALID.into()),
+        }
+    }
+    fn count(&mut self) -> crate::Result<usize> {
+        let n = self.word()? as usize;
+        if n > MAX_ITEMS {
+            return Err(INVALID.into());
+        }
+        Ok(n)
+    }
+    fn string(&mut self, max: usize) -> crate::Result<Cow<'static, str>> {
+        let len = self.word()? as usize;
+        if len > max {
+            return Err(INVALID.into());
+        }
+        self.storage += len;
+        let value = std::str::from_utf8(self.take(len)?).map_err(|_| INVALID)?;
+        Ok((self.text)(value))
+    }
+    fn child(&mut self) -> crate::Result<u16> {
+        let id = self.word()?;
+        let height = self.heights.get(id as usize).ok_or(INVALID)?;
+        self.height = self.height.max(1 + height);
+        if self.height > 32 {
+            return Err(INVALID.into());
+        }
+        Ok(id)
+    }
+    fn node(&mut self, nodes: &[Node]) -> crate::Result<Node> {
+        self.height = 1;
+        let node = match self.byte()? {
+            0 => Node::Literal(Literal::Null),
+            1 => Node::Bool,
+            2 => Node::Number,
+            3 => Node::Text,
+            4 => {
+                let kind = self.byte()?;
+                primitives::width(kind).ok_or(INVALID)?;
+                Node::Primitive(kind)
+            }
+            5 => Node::Array(self.child()?),
+            6 => {
+                let count = self.count()?;
+                let mut fields: Vec<Field> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let key = self.string(MAX_KEY)?;
+                    if fields.iter().any(|f| f.key == key) {
+                        return Err(INVALID.into());
+                    }
+                    fields.push(Field {
+                        plain: !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\')),
+                        key,
+                        child: self.child()?,
+                        optional: self.flag()?,
+                    });
+                }
+                // Charge the original owned key + metadata on both loaders.
+                self.storage += fields.len() * size_of::<(Box<str>, u16, bool, bool)>();
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                let layout = {
+                    use crate::record_layout::{Layout, MAX_FIELDS};
+                    // Check eligibility first. Mixed schemas need no temporary
+                    // copies of the keys preceding their first reference field.
+                    if count > 0
+                        && count <= MAX_FIELDS
+                        && fields
+                            .iter()
+                            .all(|f| !f.optional && nodes[f.child as usize].packed_kind().is_some())
+                    {
+                        let kinds = fields
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.key.to_string(),
+                                    nodes[f.child as usize].packed_kind().unwrap(),
+                                )
+                            })
+                            .collect();
+                        let layout = Layout::new(kinds).ok();
+                        if let Some(ref layout) = layout {
+                            self.storage += layout.storage_bytes() + 2 * size_of::<usize>();
+                        }
+                        layout.map(std::rc::Rc::new)
+                    } else {
+                        None
+                    }
+                };
+                Node::Object(Object {
+                    fields: fields.into_boxed_slice(),
+                    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                    layout,
+                })
+            }
+            7 => Node::Record(self.child()?),
+            8 => Node::Literal(Literal::Text(self.string(u16::MAX as usize)?)),
+            tag @ (9 | 11) => {
+                let count = self.count()?;
+                let mut ids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ids.push(self.child()?);
+                }
+                self.storage += size_of_val(&ids[..]);
+                if tag == 11 {
+                    Node::Tuple(ids.into_boxed_slice())
+                } else {
+                    let discriminator = validate_union(nodes, &ids)?;
+                    Node::Union(ids.into_boxed_slice(), discriminator)
+                }
+            }
+            10 => Node::Any,
+            12 => Node::Literal(Literal::Bool(self.flag()?)),
+            13 => {
+                let n = f64::from_le_bytes(self.take(8)?.try_into().map_err(|_| INVALID)?);
+                if !n.is_finite() {
+                    return Err(INVALID.into());
+                }
+                Node::Literal(Literal::Number(n))
+            }
+            14 if cfg!(any(not(target_os = "espidf"), feature = "json-base64")) => Node::Base64,
+            _ => return Err(INVALID.into()),
+        };
+        self.heights.push(self.height);
+        Ok(node)
+    }
+}
+
+fn discriminator<'a>(nodes: &'a [Node], object: &Object, key: &str) -> Option<&'a Literal> {
+    let field = object
+        .fields
+        .iter()
+        .find(|f| !f.optional && &*f.key == key)?;
+    if let Node::Literal(lit) = &nodes[field.child as usize] {
+        Some(lit)
+    } else {
+        None
+    }
+}
+
+// Disallow speculative decoding. One JSON token, or a unique literal tag, must
+// select the branch before any branch-specific values are constructed.
+fn validate_union(nodes: &[Node], ids: &[u16]) -> crate::Result<Option<u16>> {
+    if ids.len() < 2 {
+        return Err(INVALID.into());
+    }
+    let mut objects = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let node = &nodes[id as usize];
+        let kind = node.kind().ok_or(INVALID)?;
+        if let Node::Object(object) = node {
+            objects.push(object);
+        }
+        for &earlier in &ids[..i] {
+            let other = &nodes[earlier as usize];
+            if id == earlier {
+                return Err(INVALID.into());
+            }
+            if other.kind() != Some(kind) {
+                continue;
+            }
+            match (node, other) {
+                (Node::Literal(a), Node::Literal(b)) if a != b => {}
+                (Node::Object(_), Node::Object(_)) => {}
+                _ => return Err(INVALID.into()),
+            }
+        }
+    }
+    if objects.len() < 2 {
+        return Ok(None);
+    }
+    let mut tags = Vec::with_capacity(objects.len());
+    for (i, field) in objects[0].fields.iter().enumerate() {
+        tags.clear();
+        if objects.iter().all(|obj| {
+            let Some(lit) = discriminator(nodes, obj, &field.key) else {
+                return false;
+            };
+            if tags.contains(&lit) {
+                return false;
+            }
+            tags.push(lit);
+            true
+        }) {
+            return Ok(Some(i as u16));
+        }
+    }
+    Err(INVALID.into())
+}
+
+impl Schema {
+    #[cfg(any(test, feature = "threading"))]
+    pub(crate) fn parse(bytes: &[u8]) -> crate::Result<Self> {
+        Self::from_wire(Cow::Owned(bytes.to_vec()))
+    }
+
+    // The executable identity and worker export both need the original wire.
+    // Retain the checked reader's allocation, or map the immutable fixed image
+    // directly. Borrow key and literal text only when its lifetime is static.
+    pub(crate) fn from_wire(bytes: Cow<'static, [u8]>) -> crate::Result<Self> {
+        let (nodes, storage) = match &bytes {
+            Cow::Borrowed(data) => Self::read_nodes(data, Cow::Borrowed)?,
+            Cow::Owned(data) => Self::read_nodes(data, |s| Cow::Owned(s.to_owned()))?,
+        };
+        Ok(Self {
+            bytes,
+            nodes,
+            storage,
+        })
+    }
+
+    fn read_nodes<'a>(
+        bytes: &'a [u8],
+        text: fn(&'a str) -> Cow<'static, str>,
+    ) -> crate::Result<(Box<[Node]>, usize)> {
+        let mut reader = Reader {
+            data: bytes,
+            text,
+            heights: Vec::new(),
+            height: 1,
+            // Keep the old logical charge even when the bytes live in flash.
+            storage: size_of::<(Box<[u8]>, Box<[Node]>, usize)>() + bytes.len(),
+        };
+        if reader.byte()? != 1 {
+            return Err(INVALID.into());
+        }
+        reader.flag()?;
+        let n = reader.word()? as usize;
+        if n == 0 || n > MAX_NODES {
+            return Err(INVALID.into());
+        }
+        reader.heights.reserve_exact(n);
+        let mut nodes = Vec::with_capacity(n);
+        for _ in 0..n {
+            let node = reader.node(&nodes)?;
+            nodes.push(node);
+        }
+        if !reader.data.is_empty() {
+            return Err(INVALID.into());
+        }
+        let storage = reader.storage + size_of_val(&nodes[..]);
+        Ok((nodes.into_boxed_slice(), storage))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub(crate) fn storage_bytes(&self) -> usize {
+        self.storage
+    }
+
+    pub(crate) fn has_base64(&self) -> bool {
+        self.nodes.iter().any(|node| matches!(node, Node::Base64))
+    }
+
+    fn input_limit(&self) -> usize {
+        if matches!(self.nodes.last(), Some(Node::Any)) {
+            16384
+        } else {
+            MAX_INPUT
+        }
+    }
+
+    pub(crate) fn utf8<'a>(&self, bytes: &'a [u8]) -> Decoded<&'a str> {
+        let limit = self.input_limit();
+        if bytes.len() > limit {
+            return Err(error("limit", limit));
+        }
+        std::str::from_utf8(bytes).map_err(|e| error("syntax", e.valid_up_to()))
+    }
+
+    pub(crate) fn decode(
+        &self,
+        text: &str,
+        registry: &mut Registry,
+        _buffers: &mut crate::buffers::Registry,
+        other: &mut usize,
+    ) -> Decoded<Value> {
+        // A dynamic root backs the SDK's existing bounded tryParse API.
+        let root = &self.nodes[self.nodes.len() - 1];
+        let dynamic = matches!(root, Node::Any);
+        let input_limit = self.input_limit();
+        if text.len() > input_limit {
+            return Err(error("limit", input_limit));
+        }
+        // No callbacks or asynchronous work can run while the builder owns
+        // this scope. Its accounting snapshot is discarded even on data errors.
+        registry.with_storage_scope(|registry| {
+            let mut decoder = Decoder {
+                cursor: Cursor { text, pos: 0 },
+                dynamic,
+                schema: self,
+                registry,
+                #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+                buffers: _buffers,
+                other: *other,
+                values: MAX_VALUES,
+                bytes: MAX_DECODED,
+            };
+            let result = decoder.value(root, 0).and_then(|value| {
+                decoder.cursor.space();
+                if decoder.cursor.pos == text.len() {
+                    Ok(value)
+                } else {
+                    Err(error("syntax", decoder.cursor.pos))
+                }
+            });
+            // Failed parses drop the entire tree, including any adopted
+            // buffers. Only publish backing charges with a completed value.
+            if result.is_ok() {
+                *other = decoder.other;
+            }
+            Ok(result)
+        })?
+    }
+}
+
+type Decoded<T> = Result<T, DecodeError>;
+
+#[derive(Debug)]
+pub(crate) struct DecodeError {
+    pub code: &'static str,
+    pub path: String,
+    pub offset: usize,
+    pub fatal: Option<String>,
+}
+
+fn error(code: &'static str, offset: usize) -> DecodeError {
+    DecodeError {
+        code,
+        offset,
+        path: "$".into(),
+        fatal: None,
+    }
+}
+
+impl From<String> for DecodeError {
+    fn from(message: String) -> Self {
+        Self {
+            fatal: Some(message),
+            ..error("limit", 0)
+        }
+    }
+}
+
+impl DecodeError {
+    // Build the path only on failure, while unwinding the verified nesting.
+    // Limit rejected input's diagnostic storage before copying attacker-
+    // supplied keys. Byte offsets remain exact even for truncated paths.
+    fn prepend(&mut self, segment: &str) {
+        const PATH_BYTES: usize = 128;
+        fn prefix(text: &str, max: usize) -> usize {
+            let mut n = text.len().min(max);
+            while !text.is_char_boundary(n) {
+                n -= 1;
+            }
+            n
+        }
+        let n = prefix(segment, PATH_BYTES);
+        self.path.insert_str(1, &segment[..n]);
+        if n < segment.len() || self.path.len() > PATH_BYTES {
+            self.path.truncate(prefix(&self.path, PATH_BYTES - 3));
+            self.path.push_str("...");
+        }
+    }
+    fn field(mut self, key: &str) -> Self {
+        self.prepend(key);
+        self.prepend(".");
+        self
+    }
+    fn index(mut self, index: usize) -> Self {
+        self.prepend(&format!("[{index}]"));
+        self
+    }
+}
+
+enum Token<'a> {
+    Null,
+    Bool(bool),
+    Number(&'a str),
+    ComparedNumber(f64),
+    Text(Cow<'a, str>),
+    Array,
+    Object,
+}
+
+impl Token<'_> {
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Null => Kind::Null,
+            Self::Bool(_) => Kind::Bool,
+            Self::Number(_) | Self::ComparedNumber(_) => Kind::Number,
+            Self::Text(_) => Kind::Text,
+            Self::Array => Kind::Array,
+            Self::Object => Kind::Object,
+        }
+    }
+    fn matches(&mut self, literal: &Literal) -> bool {
+        // Only literal comparisons use binary64. Fixed-width integer schemas
+        // retain the exact decimal spelling, even above 2^53. Cache a numeric
+        // tag once for all candidate branches and the final scalar sink.
+        if let (Self::Number(text), Literal::Number(_)) = (&*self, literal) {
+            let Ok(number) = text.parse::<f64>() else {
+                return false;
+            };
+            *self = Self::ComparedNumber(number);
+        }
+        match (&*self, literal) {
+            (Self::Null, Literal::Null) => true,
+            (Self::Bool(a), Literal::Bool(b)) => a == b,
+            (Self::Text(a), Literal::Text(b)) => a.as_ref() == &**b,
+            (Self::ComparedNumber(a), Literal::Number(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, byte: u8) -> Decoded<()> {
+        if self.eat(byte) {
+            Ok(())
+        } else {
+            Err(error("syntax", self.pos))
+        }
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\r' | b'\n' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+    fn hex(&mut self) -> Decoded<u32> {
+        let mut n = 0;
+        for _ in 0..4 {
+            let digit = self
+                .peek()
+                .and_then(|b| (b as char).to_digit(16))
+                .ok_or_else(|| error("syntax", self.pos))?;
+            n = (n << 4) | digit;
+            self.pos += 1;
+        }
+        Ok(n)
+    }
+    fn escape(&mut self) -> Decoded<char> {
+        let at = self.pos;
+        let byte = self.peek().ok_or_else(|| error("syntax", at))?;
+        self.pos += 1;
+        Ok(match byte {
+            b'"' | b'/' | b'\\' => byte as char,
+            b'b' => '\x08',
+            b'f' => '\x0c',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let mut code = self.hex()?;
+                if (0xd800..=0xdbff).contains(&code) {
+                    if !self.eat(b'\\') || !self.eat(b'u') {
+                        return Err(error("syntax", at - 1));
+                    }
+                    let low = self.hex()?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err(error("syntax", at - 1));
+                    }
+                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                }
+                char::from_u32(code).ok_or_else(|| error("syntax", at - 1))?
+            }
+            _ => return Err(error("syntax", at)),
+        })
+    }
+
+    // A schema-order hit consumes both quotes and the key in one comparison.
+    // Mismatches leave the cursor untouched for escape handling and diagnostics.
+    fn ordered_key(&mut self, field: &Field) -> Option<&'a str> {
+        let start = self.pos + 1;
+        let end = start + field.key.len();
+        let bytes = self.text.as_bytes();
+        if !field.plain
+            || bytes.get(self.pos) != Some(&b'"')
+            || bytes.get(end) != Some(&b'"')
+            || &bytes[start..end] != field.key.as_bytes()
+        {
+            return None;
+        }
+        self.pos = end + 1;
+        Some(&self.text[start..end])
+    }
+
+    // No copy for plain keys and literals. None validates and discards a string,
+    // including its escapes, without ever materializing its decoded bytes.
+    fn quoted(&mut self, max: Option<usize>) -> Decoded<Cow<'a, str>> {
+        let at = self.pos;
+        self.need(b'"')?;
+        let mut start = self.pos;
+        let mut out: Option<String> = None;
+        loop {
+            match self.peek() {
+                Some(c @ (b'"' | b'\\')) => {
+                    // These delimiters cannot occur inside a UTF-8 code point.
+                    let chunk = &self.text[start..self.pos];
+                    self.pos += 1;
+                    if let Some(limit) = max {
+                        if out.as_ref().map_or(0, String::len) + chunk.len() > limit {
+                            return Err(error("limit", at));
+                        }
+                        if c == b'"' && out.is_none() {
+                            return Ok(Cow::Borrowed(chunk));
+                        }
+                        out.get_or_insert_with(String::new).push_str(chunk);
+                    }
+                    if c == b'"' {
+                        return Ok(match out {
+                            Some(s) => Cow::Owned(s),
+                            None => Cow::Borrowed(""),
+                        });
+                    }
+                    let escaped = self.escape()?;
+                    if let (Some(s), Some(limit)) = (&mut out, max) {
+                        if s.len() + escaped.len_utf8() > limit {
+                            return Err(error("limit", at));
+                        }
+                        s.push(escaped);
+                    }
+                    start = self.pos;
+                }
+                Some(0..=31) | None => return Err(error("syntax", self.pos)),
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    // Standard padded Base64. Consume JSON escapes directly (notably \/).
+    // No decoded string is created. For plain input the closing quote gives
+    // the exact backing size before decoding the first quartet.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+    fn base64(&mut self, limit: usize) -> Decoded<Vec<u8>> {
+        self.need(b'"')?;
+        let remaining = &self.text[self.pos..];
+        let end = remaining
+            .find('"')
+            .ok_or_else(|| error("syntax", self.text.len()))?;
+        let raw = &remaining.as_bytes()[..end];
+        let padding = usize::from(raw.ends_with(b"=")) + usize::from(raw.ends_with(b"=="));
+        let capacity = (end / 4 * 3).saturating_sub(padding);
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(capacity.min(limit))
+            .map_err(|_| DecodeError::from(String::from("buffer allocation failed")))?;
+        while !self.eat(b'"') {
+            let mut data = [0u8; 4];
+            let mut pad = 0;
+            for i in 0..4 {
+                let at = self.pos;
+                let byte = self.peek().ok_or_else(|| error("syntax", at))?;
+                if byte < 32 {
+                    return Err(error("syntax", at));
+                }
+                self.pos += 1;
+                let ch = if byte == b'\\' {
+                    self.escape()?
+                } else {
+                    byte as char
+                };
+                if ch == '=' && i >= 2 {
+                    // Unused bits in the last non-padding sextet must be zero.
+                    if (i == 2 && data[1] & 15 != 0) || (i == 3 && pad == 0 && data[2] & 3 != 0) {
+                        return Err(error("range", at));
+                    }
+                    pad += 1;
+                    continue;
+                }
+                if pad != 0 {
+                    return Err(error("range", at));
+                }
+                data[i] = match ch {
+                    'A'..='Z' => ch as u8 - b'A',
+                    'a'..='z' => ch as u8 - b'a' + 26,
+                    '0'..='9' => ch as u8 - b'0' + 52,
+                    '+' => 62,
+                    '/' => 63,
+                    _ => return Err(error("range", at)),
+                };
+            }
+            if pad != 0 && self.peek() != Some(b'"') {
+                return Err(error("range", self.pos));
+            }
+            let n = 3 - pad;
+            if output.len() + n > limit {
+                return Err(error("limit", self.pos));
+            }
+            let [a, b, c, d] = data;
+            let decoded = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d];
+            // Padded malformed input can make the initial estimate short.
+            if output.len() + n > output.capacity() {
+                output
+                    .try_reserve_exact(n)
+                    .map_err(|_| DecodeError::from(String::from("buffer allocation failed")))?;
+            }
+            output.extend_from_slice(&decoded[..n]);
+        }
+        // Escapes can overestimate the decoded length. Do not retain that
+        // surplus after the buffer registry charges its actual byte count.
+        output.shrink_to_fit();
+        Ok(output)
+    }
+
+    fn digits(&mut self) -> Decoded<()> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if start == self.pos {
+            Err(error("syntax", start))
+        } else {
+            Ok(())
+        }
+    }
+    fn number(&mut self) -> Decoded<&'a str> {
+        let start = self.pos;
+        self.eat(b'-');
+        if self.eat(b'0') {
+            if matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(error("syntax", self.pos));
+            }
+        } else {
+            self.digits()?;
+        }
+        if self.eat(b'.') {
+            self.digits()?;
+        }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'-') {
+                self.eat(b'+');
+            }
+            self.digits()?;
+        }
+        Ok(&self.text[start..self.pos])
+    }
+    // Nine decimal digits fit in a machine word on the MCU and convert to
+    // binary64 exactly. Other spellings, including malformed prefixes, go
+    // through number() for the same rounding and syntax error positions.
+    fn short_number(&mut self) -> Option<f64> {
+        let bytes = self.text.as_bytes();
+        let negative = bytes.get(self.pos) == Some(&b'-');
+        let start = self.pos + usize::from(negative);
+        let mut end = start;
+        let mut magnitude = 0u32;
+        while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+            if end - start == 9 {
+                return None;
+            }
+            magnitude = magnitude * 10 + u32::from(digit - b'0');
+            end += 1;
+        }
+        if end == start
+            || (end - start > 1 && bytes[start] == b'0')
+            || matches!(bytes.get(end), Some(b'.' | b'e' | b'E'))
+        {
+            return None;
+        }
+        self.pos = end;
+        let n = f64::from(magnitude);
+        Some(if negative { -n } else { n })
+    }
+
+    fn token(&mut self, limit: Option<usize>) -> Decoded<Token<'a>> {
+        match self.peek() {
+            Some(b'"') => Ok(Token::Text(self.quoted(limit)?)),
+            Some(b'-' | b'0'..=b'9') => Ok(Token::Number(self.number()?)),
+            Some(b'{') => {
+                self.pos += 1;
+                Ok(Token::Object)
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                Ok(Token::Array)
+            }
+            Some(c @ (b'n' | b'f' | b't')) => {
+                let (word, token) = match c {
+                    b'n' => ("null", Token::Null),
+                    b'f' => ("false", Token::Bool(false)),
+                    _ => ("true", Token::Bool(true)),
+                };
+                for byte in word.bytes() {
+                    self.need(byte)?;
+                }
+                Ok(token)
+            }
+            _ => Err(error("syntax", self.pos)),
+        }
+    }
+
+    // Bit stack for discarded subtrees. Unknown arrays/objects do not consume
+    // decoded-value slots but must obey the same nesting and syntax rules.
+    fn skip(&mut self, depth: usize) -> Decoded<()> {
+        let mut stack = 1u32;
+        let mut level = depth;
+        'next: loop {
+            self.space();
+            let token = self.token(None)?;
+            if matches!(token, Token::Array | Token::Object) {
+                if level >= MAX_DEPTH {
+                    return Err(error("limit", self.pos - 1));
+                }
+                let object = matches!(token, Token::Object);
+                self.space();
+                if !self.eat(if object { b'}' } else { b']' }) {
+                    stack = (stack << 1) | u32::from(object);
+                    level += 1;
+                    if object {
+                        self.quoted(None)?;
+                        self.space();
+                        self.need(b':')?;
+                    }
+                    continue;
+                }
+            }
+            while stack != 1 {
+                self.space();
+                let object = stack & 1 != 0;
+                if self.eat(if object { b'}' } else { b']' }) {
+                    stack >>= 1;
+                    level -= 1;
+                } else {
+                    self.need(b',')?;
+                    if object {
+                        self.space();
+                        self.quoted(None)?;
+                        self.space();
+                        self.need(b':')?;
+                    }
+                    continue 'next;
+                }
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn numeric(text: &str, node: &Node, at: usize) -> Decoded<Value> {
+    let range = || error("range", at);
+    let Node::Primitive(kind) = node else {
+        let n = text.parse::<f64>().map_err(|_| range())?;
+        return if n.is_finite() || matches!(node, Node::Any) {
+            Ok(Value::Number(n))
+        } else {
+            Err(range())
+        };
+    };
+    let bits = match *kind {
+        9 => {
+            let n = text.parse::<f32>().map_err(|_| range())?;
+            if !n.is_finite() {
+                return Err(range());
+            }
+            u64::from(n.to_bits())
+        }
+        10 => {
+            let n = text.parse::<f64>().map_err(|_| range())?;
+            if !n.is_finite() {
+                return Err(range());
+            }
+            n.to_bits()
+        }
+        _ => {
+            // Decode the digits exactly, including integers above 2^53. Fixed
+            // integers require integer tokens, and never wrap on external input.
+            let width = primitives::width(*kind).ok_or_else(range)?;
+            let mask = u64::MAX >> (64 - width);
+            if kind & 1 == 1 {
+                let n = text.parse::<u64>().map_err(|_| range())?;
+                if n > mask {
+                    return Err(range());
+                }
+                n
+            } else {
+                let n = text.parse::<i64>().map_err(|_| range())?;
+                let max = (mask >> 1) as i64;
+                if n > max || n < !max {
+                    return Err(range());
+                }
+                n as u64 & mask
+            }
+        }
+    };
+    Ok(Value::Primitive(
+        Primitive::new(*kind, bits).map_err(|_| range())?,
+    ))
+}
+
+struct Decoder<'a, 's, 'r> {
+    cursor: Cursor<'a>,
+    schema: &'s Schema,
+    registry: &'r mut Registry,
+    #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+    buffers: &'r mut crate::buffers::Registry,
+    other: usize,
+    dynamic: bool,
+    values: usize,
+    bytes: usize,
+}
+
+struct First<'a> {
+    key: Cow<'a, str>,
+    at: usize,
+    token: Token<'a>,
+}
+
+impl<'a, 's> Decoder<'a, 's, '_> {
+    #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+    fn binary(&mut self) -> Decoded<Value> {
+        let bytes = self.cursor.base64(self.bytes)?;
+        let length = bytes.len();
+        // other includes all existing backing bytes. adopt_bytes charges them
+        // itself, together with live ordinary objects. Resolve the conservative
+        // bound only when pressure or quota decisions could actually change.
+        let bound = self.registry.storage_bound();
+        let retained = if bound.saturating_add(self.other).saturating_add(length)
+            >= crate::MAX_STRING_STORAGE_BYTES * 3 / 4
+        {
+            self.registry.storage_bytes()
+        } else {
+            bound
+        };
+        let external = self.other.saturating_sub(self.buffers.storage_bytes());
+        let result = self
+            .buffers
+            .adopt_bytes(bytes, external.saturating_add(retained))?;
+        self.other += length;
+        self.bytes -= length;
+        Ok(result)
+    }
+
+    fn number_leaf(&mut self, node: &Node) -> Decoded<Value> {
+        let at = self.cursor.pos;
+        if matches!(node, Node::Number) {
+            if let Some(n) = self.cursor.short_number() {
+                return Ok(Value::Number(n));
+            }
+        }
+        numeric(self.cursor.number()?, node, at)
+    }
+
+    fn value(&mut self, node: &'s Node, depth: usize) -> Decoded<Value> {
+        self.cursor.space();
+        let at = self.cursor.pos;
+        if self.dynamic && depth > 8 {
+            return Err(error("limit", at));
+        }
+        self.values = self
+            .values
+            .checked_sub(1)
+            .ok_or_else(|| error("limit", at))?;
+        #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+        if self.cursor.peek() == Some(b'"')
+            && match node {
+                Node::Base64 => true,
+                Node::Union(ids, _) => ids
+                    .iter()
+                    .any(|&id| matches!(self.schema.nodes[id as usize], Node::Base64)),
+                _ => false,
+            }
+        {
+            return self.binary();
+        }
+        // The schema fixes these leaf types. Skip union resolution and the
+        // general token representation only after observing the required kind.
+        // Mismatches still pass through token() to prioritize syntax errors.
+        match (node, self.cursor.peek()) {
+            (Node::Number | Node::Primitive(_), Some(b'-' | b'0'..=b'9')) => {
+                return self.number_leaf(node);
+            }
+            (Node::Text, Some(b'"')) => {
+                let text = self.cursor.quoted(Some(self.bytes))?;
+                self.bytes -= text.len();
+                return Ok(Value::String(text.as_ref().into()));
+            }
+            _ => {}
+        }
+        let mut token = self.cursor.token(Some(self.bytes))?;
+        if depth >= MAX_DEPTH && matches!(token, Token::Array | Token::Object) {
+            return Err(error("limit", at));
+        }
+        let mut selected = node;
+        if let Node::Union(ids, discriminator) = node {
+            if let (Token::Object, Some(index)) = (&token, discriminator) {
+                let (object, first) = self.tagged(ids, *index, depth + 1)?;
+                return self.object(object, depth + 1, first);
+            }
+            selected = ids
+                .iter()
+                .map(|&id| &self.schema.nodes[id as usize])
+                .find(|candidate| match candidate {
+                    Node::Literal(lit) => token.matches(lit),
+                    _ => candidate.kind() == Some(token.kind()),
+                })
+                .ok_or_else(|| error("variant", at))?;
+        }
+        if selected.kind().is_some_and(|k| k != token.kind()) {
+            return Err(error("kind", at));
+        }
+        if let Node::Literal(lit) = selected {
+            if !token.matches(lit) {
+                return Err(error("variant", at));
+            }
+        }
+        match token {
+            Token::Object => self.object(selected, depth + 1, None),
+            Token::Array => self.array(selected, depth + 1),
+            _ => self.scalar(token, selected, at),
+        }
+    }
+
+    fn scalar(&mut self, token: Token<'a>, node: &Node, at: usize) -> Decoded<Value> {
+        match token {
+            Token::Null => Ok(Value::Null),
+            Token::Bool(v) => Ok(Value::Bool(v)),
+            Token::Text(text) => {
+                self.bytes = self
+                    .bytes
+                    .checked_sub(text.len())
+                    .ok_or_else(|| error("limit", at))?;
+                Ok(Value::String(text.as_ref().into()))
+            }
+            Token::Number(text) => numeric(text, node, at),
+            Token::ComparedNumber(n) => Ok(Value::Number(n)),
+            _ => Err(error("kind", at)),
+        }
+    }
+
+    // The common discriminator-first case consumes the tag once. A late tag
+    // requires only syntax lookahead over the preceding bytes, never trial
+    // decoding or allocating values for branches that will be discarded.
+    fn tagged(
+        &mut self,
+        ids: &[u16],
+        index: u16,
+        depth: usize,
+    ) -> Decoded<(&'s Node, Option<First<'a>>)> {
+        let nodes = &self.schema.nodes;
+        let key = ids
+            .iter()
+            .find_map(|&id| match &nodes[id as usize] {
+                Node::Object(obj) => Some(&*obj.fields[index as usize].key),
+                _ => None,
+            })
+            .ok_or_else(|| error("variant", self.cursor.pos))?;
+        let mut scan = self.cursor;
+        let mut first = true;
+        loop {
+            scan.space();
+            if scan.peek() == Some(b'}') {
+                return Err(error("missing", scan.pos).field(key));
+            }
+            if !first {
+                scan.need(b',')?;
+                scan.space();
+            }
+            let name = scan.quoted(Some(MAX_KEY))?;
+            scan.space();
+            scan.need(b':')?;
+            scan.space();
+            if name == key {
+                let at = scan.pos;
+                let mut token = scan.token(Some(self.bytes)).map_err(|e| e.field(key))?;
+                for &id in ids {
+                    let node = &nodes[id as usize];
+                    if let Node::Object(object) = node {
+                        if discriminator(nodes, object, key).is_some_and(|lit| token.matches(lit)) {
+                            if first {
+                                self.cursor = scan;
+                                return Ok((
+                                    node,
+                                    Some(First {
+                                        key: name,
+                                        at,
+                                        token,
+                                    }),
+                                ));
+                            }
+                            return Ok((node, None));
+                        }
+                    }
+                }
+                return Err(error("variant", at).field(key));
+            }
+            scan.skip(depth).map_err(|e| e.field(&name))?;
+            first = false;
+        }
+    }
+
+    fn object(
+        &mut self,
+        node: &'s Node,
+        depth: usize,
+        mut first: Option<First<'a>>,
+    ) -> Decoded<Value> {
+        let mut seen = [0u64; MAX_ITEMS / 64];
+        let fields = match node {
+            Node::Object(obj) => Some(&*obj.fields),
+            _ => None,
+        };
+        let value = match node {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Node::Object(Object {
+                layout: Some(layout),
+                ..
+            }) => self.registry.new_record(layout.clone(), self.other)?,
+            _ => self.registry.new_object(None, self.other)?,
+        };
+        let Value::Object(object) = &value else {
+            return Err(error("kind", self.cursor.pos));
+        };
+        if self.dynamic {
+            // Object.create(null) has an explicit null prototype marker.
+            object.borrow_mut().constructor = Some(Value::Undefined);
+        } else if let Some(fields) = fields {
+            // Ordinary mixed records use slots until shape promotion. Reserve
+            // only a bounded required prefix, never an optional or skipped
+            // value. Each append still charges its actual key and payload.
+            if !fields.is_empty() && fields.len() <= 16 {
+                if let crate::object_shapes::Properties::Shaped { slots, .. } =
+                    &mut object.borrow_mut().properties
+                {
+                    let required = fields.iter().take_while(|f| !f.optional).count();
+                    slots.reserve_exact(required);
+                }
+            }
+        }
+        let mut count = 0;
+        loop {
+            self.cursor.space();
+            if first.is_none() && self.cursor.eat(b'}') {
+                break;
+            }
+            let (key, at, prefetched, ordered) = if let Some(item) = first.take() {
+                (item.key, item.at, Some(item.token), None)
+            } else {
+                if count > 0 {
+                    self.cursor.need(b',')?;
+                    self.cursor.space();
+                }
+                let at = self.cursor.pos;
+                let (key, ordered) = match fields
+                    .and_then(|fields| fields.get(count))
+                    .and_then(|field| self.cursor.ordered_key(field))
+                {
+                    Some(key) => (Cow::Borrowed(key), Some(count)),
+                    None => {
+                        let limit = if self.dynamic { self.bytes } else { MAX_KEY };
+                        (self.cursor.quoted(Some(limit))?, None)
+                    }
+                };
+                self.cursor.space();
+                self.cursor.need(b':').map_err(|e| e.field(&key))?;
+                (key, at, None, ordered)
+            };
+            count += 1;
+            let child = if let Some(fields) = fields {
+                // The common schema-order case needs one key comparison.
+                // Out-of-order fields still go through the duplicate bitset.
+                let found = ordered.or_else(|| fields.iter().position(|f| &*f.key == key.as_ref()));
+                let Some(i) = found else {
+                    if self.schema.bytes[1] != 0 {
+                        return Err(error("kind", at).field(&key));
+                    }
+                    self.cursor.skip(depth).map_err(|e| e.field(&key))?;
+                    continue;
+                };
+                let bit = 1u64 << (i % 64);
+                if seen[i / 64] & bit != 0 {
+                    return Err(error("duplicate", at).field(&key));
+                }
+                seen[i / 64] |= bit;
+                &self.schema.nodes[fields[i].child as usize]
+            } else {
+                if !self.dynamic && object.borrow().properties.find(&key).is_some() {
+                    return Err(error("duplicate", at).field(&key));
+                }
+                if count > MAX_ITEMS {
+                    return Err(error("limit", at).field(&key));
+                }
+                self.bytes = self
+                    .bytes
+                    .checked_sub(key.len())
+                    .ok_or_else(|| error("limit", at).field(&key))?;
+                if let Node::Record(id) = node {
+                    &self.schema.nodes[*id as usize]
+                } else {
+                    node
+                }
+            };
+            let item = if let Some(token) = prefetched {
+                self.values = self
+                    .values
+                    .checked_sub(1)
+                    .ok_or_else(|| error("limit", at).field(&key))?;
+                self.scalar(token, child, at)
+            } else {
+                self.value(child, depth)
+            }
+            .map_err(|e| e.field(&key))?;
+            if fields.is_some() {
+                self.registry
+                    .append_schema_field(object, &key, item, self.other)?;
+            } else {
+                self.registry.put_data(object, &key, item, self.other)?;
+            }
+        }
+        if let Some(fields) = fields {
+            for (i, field) in fields.iter().enumerate() {
+                if !field.optional && seen[i / 64] & (1 << (i % 64)) == 0 {
+                    return Err(error("missing", self.cursor.pos - 1).field(&field.key));
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn array(&mut self, node: &'s Node, depth: usize) -> Decoded<Value> {
+        // The element type is invariant for a declared array. A short tuple
+        // also tells us how many slots it needs, without pre-scanning input.
+        let (element, capacity) = match node {
+            Node::Array(id) => (&self.schema.nodes[*id as usize], 0),
+            Node::Tuple(ids) if ids.len() <= 16 => (node, ids.len()),
+            _ => (node, 0),
+        };
+        let value = self
+            .registry
+            .new_array(Vec::with_capacity(capacity), self.other)?;
+        let Value::Array(items) = &value else {
+            return Err(error("kind", self.cursor.pos));
+        };
+        let mut count = 0;
+        loop {
+            self.cursor.space();
+            if self.cursor.eat(b']') {
+                break;
+            }
+            if count > 0 {
+                self.cursor.need(b',')?;
+                self.cursor.space();
+            }
+            if count >= MAX_ITEMS {
+                return Err(error("limit", self.cursor.pos).index(count));
+            }
+            let child = if let Node::Tuple(ids) = node {
+                let id = *ids
+                    .get(count)
+                    .ok_or_else(|| error("kind", self.cursor.pos).index(count))?;
+                &self.schema.nodes[id as usize]
+            } else {
+                element
+            };
+            // Numeric leaves cannot recurse or retain strings. Preserve the
+            // per-element value and storage limits, including the failure
+            // index. Mismatched tokens still take the full syntax path.
+            let (item, extra) = if matches!(child, Node::Number | Node::Primitive(_))
+                && matches!(self.cursor.peek(), Some(b'-' | b'0'..=b'9'))
+            {
+                if self.values == 0 {
+                    return Err(error("limit", self.cursor.pos).index(count));
+                }
+                self.values -= 1;
+                (self.number_leaf(child).map_err(|e| e.index(count))?, 0)
+            } else {
+                let item = self.value(child, depth).map_err(|e| e.index(count))?;
+                let bytes = item.string_bytes();
+                (item, bytes)
+            };
+            self.registry
+                .check_growth(size_of::<Value>() + extra, self.other)?;
+            items.borrow_mut().items.push(Some(item));
+            count += 1;
+        }
+        if matches!(node, Node::Tuple(ids) if count < ids.len()) {
+            return Err(error("missing", self.cursor.pos - 1).index(count));
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(all(test, not(target_os = "espidf")))]
+mod tests {
+    use super::*;
+
+    fn schema(nodes: &[&[u8]]) -> Schema {
+        let mut bytes = vec![1, 0, nodes.len() as u8, 0];
+        for node in nodes {
+            bytes.extend_from_slice(node);
+        }
+        let schema = Schema::parse(&bytes).unwrap();
+        assert_eq!(schema.bytes(), bytes);
+        assert!(schema.storage_bytes() >= bytes.len());
+        schema
+    }
+
+    // Registry teardown clears container references. Tests that inspect a
+    // value keep their own registry alive through the assertions.
+    fn parse(schema: &Schema, input: &str) -> Decoded<()> {
+        schema
+            .decode(
+                input,
+                &mut Registry::default(),
+                &mut crate::buffers::Registry::default(),
+                &mut 0,
+            )
+            .map(drop)
+    }
+
+    fn field(value: &Value, key: &str) -> Value {
+        let Value::Object(object) = value else {
+            panic!("not an object")
+        };
+        let object = object.borrow();
+        assert!(object.prototype.is_none());
+        let properties = &object.properties;
+        let field = properties.get(properties.find(key).unwrap()).unwrap();
+        field.value.as_ref().clone()
+    }
+
+    #[test]
+    fn base64_fields_use_canonical_standard_encoding_and_json_escapes() {
+        let s = schema(&[&[14], &[0], &[9, 2, 0, 0, 0, 1, 0]]);
+        assert!(s.has_base64());
+        assert!(!schema(&[&[3]]).has_base64());
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        for (text, expected) in [
+            (r#""""#, &[][..]),
+            (r#""AA==""#, &[0]),
+            (r#""AQI=""#, &[1, 2]),
+            (r#""AQID""#, &[1, 2, 3]),
+            (r#""AAEC\/v8=""#, &[0, 1, 2, 254, 255]),
+            (r#""\u002fw\u003d\u003d""#, &[255]),
+        ] {
+            let mut other = 0;
+            let value = s
+                .decode(text, &mut registry, &mut buffers, &mut other)
+                .unwrap();
+            assert_eq!(crate::buffers::bytes(&value).unwrap().as_ref(), expected);
+            assert_eq!(other, expected.len());
+            assert_eq!(buffers.storage_bytes(), other);
+        }
+        assert_eq!(buffers.storage_bytes(), 0);
+        assert_eq!(
+            s.decode("null", &mut registry, &mut buffers, &mut 0)
+                .unwrap(),
+            Value::Null
+        );
+        for bad in [
+            "A",
+            "AA",
+            "AAA",
+            "A===",
+            "A?==",
+            "AA=A",
+            "AA==AA==",
+            "AAA==",
+            "AB==",
+            "AAB=",
+            "AA-_",
+            "AA =",
+            "\u{e9}===",
+        ] {
+            let input = format!("\"{bad}\"");
+            assert_eq!(parse(&s, &input).unwrap_err().code, "range", "{bad}");
+        }
+        for bad in [r#""\uD800""#, r#""\z===""#, "\"A\n==\"", "\"AA=="] {
+            assert_eq!(parse(&s, bad).unwrap_err().code, "syntax", "{bad}");
+        }
+    }
+
+    #[test]
+    fn base64_charges_decoded_bytes_and_rolls_back_failed_values() {
+        let s = schema(&[&[14], &[3], &[11, 2, 0, 0, 0, 1, 0]]);
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        let kept = buffers.adopt_bytes(vec![7; 5], 0).unwrap();
+        let mut other = 5;
+        let prefix = "AAAA".repeat(5461); // 16383 decoded bytes
+        let over = format!(r#"["{prefix}","ab"]"#);
+        let exact = format!(r#"["{prefix}","a"]"#);
+        let error = s
+            .decode(&over, &mut registry, &mut buffers, &mut other)
+            .unwrap_err();
+        assert_eq!((error.code, error.path.as_str()), ("limit", "$[1]"));
+        let error = s
+            .decode(r#"["YQ==","ok"]!"#, &mut registry, &mut buffers, &mut other)
+            .unwrap_err();
+        assert_eq!(error.code, "syntax");
+        assert_eq!(other, 5);
+        assert_eq!(buffers.storage_bytes(), 5);
+        assert_eq!(registry.storage_bytes(), 0);
+        let v = s
+            .decode(&exact, &mut registry, &mut buffers, &mut other)
+            .unwrap();
+        assert_eq!(other, 5 + 16383);
+        assert_eq!(buffers.storage_bytes(), other);
+        drop(v);
+        assert_eq!(buffers.storage_bytes(), 5);
+        let direct = schema(&[&[14]]);
+        let mut full = crate::MAX_STRING_STORAGE_BYTES;
+        let error = direct
+            .decode(r#""YQ==""#, &mut registry, &mut buffers, &mut full)
+            .unwrap_err();
+        assert!(error.fatal.is_some());
+        assert_eq!(full, crate::MAX_STRING_STORAGE_BYTES);
+        assert_eq!(buffers.storage_bytes(), 5);
+        full -= 1;
+        let one = direct
+            .decode(r#""YQ==""#, &mut registry, &mut buffers, &mut full)
+            .unwrap();
+        assert_eq!(full, crate::MAX_STRING_STORAGE_BYTES);
+        assert_eq!(crate::buffers::bytes(&one).unwrap().as_ref(), b"a");
+        assert_eq!(crate::buffers::bytes(&kept).unwrap().as_ref(), &[7; 5]);
+    }
+
+    #[test]
+    fn validates_wire_before_use() {
+        for bytes in [
+            &[1, 2, 1, 0, 0][..],
+            &[1, 0, 0, 0],
+            &[1, 0, 1, 0, 15],
+            &[1, 0, 3, 0, 14, 3, 9, 2, 0, 0, 0, 1, 0],
+            &[1, 0, 1, 0, 1, 0],
+            &[1, 0, 1, 0, 4, 11],
+            &[1, 0, 1, 0, 5, 0, 0],
+            &[1, 0, 1, 0, 8, 1, 0, 255],
+            &[1, 0, 1, 0, 11, 1, 1],
+            &[1, 0, 2, 0, 1, 6, 1, 0, 1, 0, b'x', 0, 0, 2],
+            &[1, 0, 3, 0, 2, 4, 1, 9, 2, 0, 0, 0, 1, 0],
+            &[1, 0, 3, 0, 6, 0, 0, 6, 0, 0, 9, 2, 0, 0, 0, 1, 0],
+        ] {
+            assert!(Schema::parse(bytes).is_err(), "{bytes:?}");
+        }
+        let mut nested = vec![1, 0, 33, 0, 1];
+        for i in 0..32 {
+            nested.extend_from_slice(&[5, i, 0]);
+        }
+        assert!(Schema::parse(&nested).is_err());
+    }
+
+    #[test]
+    fn fixed_schema_borrows_names_and_literals_from_immutable_wire() {
+        static WIRE: &[u8] = &[
+            1, 0, 2, 0, 8, 2, 0, b'o', b'k', 6, 1, 0, 1, 0, b'x', 0, 0, 0,
+        ];
+        let linked = Schema::from_wire(Cow::Borrowed(WIRE)).unwrap();
+        let Node::Object(object) = &linked.nodes[1] else {
+            panic!()
+        };
+        let Node::Literal(Literal::Text(tag)) = &linked.nodes[0] else {
+            panic!()
+        };
+        let range = WIRE.as_ptr_range();
+        assert!(range.contains(&object.fields[0].key.as_ptr()));
+        assert!(range.contains(&tag.as_ptr()));
+        parse(&linked, r#"{"x":"ok"}"#).unwrap();
+        assert_eq!(parse(&linked, r#"{"x":"no"}"#).unwrap_err().code, "variant");
+        let wire = WIRE.to_vec();
+        let address = wire.as_ptr();
+        let owned = Schema::from_wire(Cow::Owned(wire)).unwrap();
+        assert_eq!(owned.bytes().as_ptr(), address);
+        assert_eq!(owned.storage_bytes(), linked.storage_bytes());
+    }
+
+    #[test]
+    fn numeric_array_leaves_preserve_limits_and_exact_integer_errors() {
+        let s = schema(&[&[4, 7], &[5, 0, 0]]);
+        let mut registry = Registry::default();
+        let Value::Array(value) = s
+            .decode(
+                "[0, 18446744073709551615]",
+                &mut registry,
+                &mut crate::buffers::Registry::default(),
+                &mut 0,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            value.borrow().items[1],
+            Some(Value::Primitive(Primitive {
+                kind: 7,
+                bits: u64::MAX,
+            }))
+        ));
+        for (text, code, at) in [
+            ("[0,1.0]", "range", 3),
+            ("[0,01]", "syntax", 4),
+            ("[0,null]", "kind", 3),
+            ("[0,falsx]", "syntax", 7),
+        ] {
+            let e = parse(&s, text).unwrap_err();
+            assert_eq!((e.code, e.path.as_str(), e.offset), (code, "$[1]", at));
+        }
+        let list = schema(&[&[2], &[5, 0, 0]]);
+        let full = format!("[{}0]", "0,".repeat(MAX_VALUES - 2));
+        parse(&list, &full).unwrap();
+        let overflow = format!("[{}0]", "0,".repeat(MAX_VALUES - 1));
+        let e = parse(&list, &overflow).unwrap_err();
+        assert_eq!(
+            (e.code, e.path.as_str(), e.offset),
+            ("limit", "$[255]", 511)
+        );
+    }
+
+    #[test]
+    fn integer_shortcut_preserves_signed_zero_and_number_errors() {
+        let s = schema(&[&[2]]);
+        for text in [
+            "0",
+            "-0",
+            "7",
+            "-12",
+            "999999999",
+            "-999999999",
+            "1000000000",
+            "9007199254740993",
+            "7.5",
+            "-2e-100",
+            "-0E+20",
+        ] {
+            let Value::Number(n) = s
+                .decode(
+                    text,
+                    &mut Registry::default(),
+                    &mut crate::buffers::Registry::default(),
+                    &mut 0,
+                )
+                .unwrap()
+            else {
+                panic!("expected a number")
+            };
+            assert_eq!(
+                n.to_bits(),
+                text.parse::<f64>().unwrap().to_bits(),
+                "{text}"
+            );
+        }
+        for (text, code, at) in [
+            ("-01", "syntax", 2),
+            ("-", "syntax", 1),
+            ("1.", "syntax", 2),
+            ("1E+", "syntax", 3),
+            ("1e999", "range", 0),
+            ("42x", "syntax", 2),
+            ("tru!", "syntax", 3),
+            ("null", "kind", 0),
+        ] {
+            let err = parse(&s, text).unwrap_err();
+            assert_eq!((err.code, err.offset), (code, at), "{text}");
+        }
+    }
+
+    #[test]
+    fn ordered_keys_preserve_escaped_names_input_order_and_failure_charges() {
+        let s = schema(&[
+            &[2],
+            &[3],
+            &[1],
+            &[
+                6, 3, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0, 1, 0, b'z', 2, 0, 0,
+            ],
+        ]);
+        let mut cost = None;
+        for (input, first) in [
+            (r#"{"x":-0,"y":"lamp","z":true}"#, "x"),
+            (r#"{"z":true,"y":"lamp","\u0078":-0}"#, "z"),
+            (r#"{"xx":false,"x":-0,"y":"l\u0061mp","z":true}"#, "x"),
+        ] {
+            let mut registry = Registry::default();
+            let value = s
+                .decode(
+                    input,
+                    &mut registry,
+                    &mut crate::buffers::Registry::default(),
+                    &mut 0,
+                )
+                .unwrap();
+            assert!(matches!(field(&value,"x"),Value::Number(n) if n.is_sign_negative()));
+            assert!(matches!(field(&value,"y"),Value::String(t) if t.as_ref() == "lamp"));
+            let Value::Object(obj) = &value else { panic!() };
+            assert_eq!(obj.borrow().properties.find(first), Some(0));
+            let bytes = registry.storage_bytes();
+            assert_eq!(*cost.get_or_insert(bytes), bytes);
+            drop(value);
+            assert_eq!(registry.storage_bytes(), 0);
+        }
+        // A previously seen key can occur exactly at its expected ordinal.
+        let dupe = parse(&s, r#"{"y":"a","y":"b"}"#).unwrap_err();
+        assert_eq!(
+            (dupe.code, dupe.offset, dupe.path.as_str()),
+            ("duplicate", 9, "$.y")
+        );
+        let mut registry = Registry::default();
+        let mut other = crate::MAX_STRING_STORAGE_BYTES - cost.unwrap() + 1;
+        let err = s
+            .decode(
+                r#"{"x":-0,"y":"lamp","z":true}"#,
+                &mut registry,
+                &mut crate::buffers::Registry::default(),
+                &mut other,
+            )
+            .unwrap_err();
+        assert!(err.fatal.is_some());
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn schema_keys_that_require_escaping_never_match_invalid_input() {
+        for (key, good, bad) in [
+            (b'"', r#"{"\"":1}"#, r#"{""":1}"#),
+            (b'\\', r#"{"\\":1}"#, r#"{"\":1}"#),
+            (b'\n', r#"{"\n":1}"#, "{\"\n\":1}"),
+        ] {
+            let s = schema(&[&[2], &[6, 1, 0, 1, 0, key, 0, 0, 0]]);
+            parse(&s, good).unwrap();
+            assert_eq!(parse(&s, bad).unwrap_err().code, "syntax");
+        }
+    }
+
+    #[test]
+    fn packed_record_retains_exact_integer_bits() {
+        let s = schema(&[
+            &[4, 7],
+            &[4, 8],
+            &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0],
+        ]);
+        for text in [
+            r#"{"x":18446744073709551615,"y":-9223372036854775808}"#,
+            r#"{"y":-9223372036854775808,"x":18446744073709551615}"#,
+        ] {
+            let mut registry = Registry::default();
+            let v = s
+                .decode(
+                    text,
+                    &mut registry,
+                    &mut crate::buffers::Registry::default(),
+                    &mut 0,
+                )
+                .unwrap();
+            assert!(matches!(
+                field(&v, "x"),
+                Value::Primitive(Primitive {
+                    kind: 7,
+                    bits: u64::MAX
+                })
+            ));
+            assert!(matches!(
+                field(&v, "y"),
+                Value::Primitive(Primitive {
+                    kind: 8,
+                    bits: 0x8000_0000_0000_0000
+                })
+            ));
+            if text.starts_with("{\"x") {
+                let Value::Object(obj) = v else { panic!() };
+                assert!(obj.borrow().properties.is_packed());
+            }
+        }
+        for (kind, text) in [
+            (1, "256"),
+            (2, "-129"),
+            (7, "18446744073709551616"),
+            (8, "1e0"),
+            (9, "1e39"),
+            (10, "1e309"),
+        ] {
+            assert_eq!(
+                parse(&schema(&[&[4, kind]]), text).unwrap_err().code,
+                "range"
+            );
+        }
+        assert_eq!(parse(&schema(&[&[2]]), "1e309").unwrap_err().code, "range");
+    }
+
+    #[test]
+    fn discarded_subtrees_validate_syntax_without_managed_allocations() {
+        let s = schema(&[&[1], &[6, 1, 0, 1, 0, b'x', 0, 0, 0]]);
+        let mut registry = Registry::default();
+        let text = format!(
+            r#"{{"z":[{{"data":"{}"}},null,-12.5e-2,[]],"x":true}}"#,
+            "\\u006A".repeat(9000)
+        );
+        let obj = s
+            .decode(
+                &text,
+                &mut registry,
+                &mut crate::buffers::Registry::default(),
+                &mut 0,
+            )
+            .unwrap();
+        // The one packed scalar leaf is registered but never advances the GC
+        // interval. No object or array is built for the skipped subtree.
+        assert_eq!(registry.objects.len(), 1);
+        assert!(registry.arrays.is_empty());
+        assert_eq!(registry.allocations, 0);
+        assert_eq!(field(&obj, "x"), Value::Bool(true));
+        for bad in [
+            "[1,]",
+            r#"{"x":1,}"#,
+            r#""\ud800""#,
+            r#""\u+123""#,
+            "1.e3",
+            "01",
+            "[[]{}]",
+        ] {
+            let text = format!(r#"{{"skip":{bad},"x":true}}"#);
+            let err = parse(&s, &text).unwrap_err();
+            assert_eq!(err.code, "syntax", "{bad}");
+            assert_eq!(err.path, "$.skip");
+        }
+        let mut reject = s.bytes().to_vec();
+        reject[1] = 1;
+        assert_eq!(
+            parse(&Schema::parse(&reject).unwrap(), &text)
+                .unwrap_err()
+                .code,
+            "kind"
+        );
+    }
+
+    #[test]
+    fn declared_key_errors_have_utf8_offsets_and_paths() {
+        let s = schema(&[
+            &[3],
+            &[1],
+            &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 1],
+            &[5, 2, 0],
+        ]);
+        assert!(parse(&s, r#"[{"x":"\ud83d\ude00"}]"#).is_ok());
+        for (text, code, path, offset) in [
+            (r#"[{}]"#, "missing", "$[0].x", 2),
+            (r#"[{"x":null}]"#, "kind", "$[0].x", 6),
+            (r#"[{"x":"a","y":null}]"#, "kind", "$[0].y", 14),
+            (
+                "[{\"x\":\"\u{00e9}\",\"\\u0078\":\"b\"}]",
+                "duplicate",
+                "$[0].x",
+                11,
+            ),
+        ] {
+            let err = parse(&s, text).unwrap_err();
+            assert_eq!(
+                (err.code, err.path.as_str(), err.offset),
+                (code, path, offset)
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_diagnostics_and_rejects_bad_escapes_on_character_boundaries() {
+        let s = schema(&[&[1], &[7, 0, 0], &[5, 1, 0]]);
+        let key = "\u{1F600}".repeat(1024);
+        let input = format!(r#"[{{"{key}":0}}]"#);
+        let e = parse(&s, &input).unwrap_err();
+        assert_eq!((e.code, e.offset), ("kind", input.find('0').unwrap()));
+        assert!(e.path.starts_with("$[0].\u{1F600}") && e.path.ends_with("..."));
+        assert!(e.path.len() <= 128);
+        let over = format!(r#"[{{"{key}x":true}}]"#);
+        assert_eq!(parse(&s, &over).unwrap_err().code, "limit");
+        let dynamic = schema(&[&[10]]);
+        for bad in [
+            "\"\\\u{00e9}\"",
+            "\"\\u1\u{00e9}00\"",
+            "\"\\ud83d\u{1F600}\"",
+            "tru\u{00e9}",
+        ] {
+            let e = parse(&dynamic, bad).unwrap_err();
+            assert_eq!(e.code, "syntax");
+            assert!(bad.is_char_boundary(e.offset));
+        }
+        let long = format!(r#"{{"{}":?}}"#, "\u{00E9}".repeat(8188));
+        let e = parse(&dynamic, &long).unwrap_err();
+        assert_eq!(e.code, "syntax");
+        assert!(e.path.len() <= 128 && e.path.ends_with("..."));
+        assert_eq!(e.offset, long.find('?').unwrap());
+    }
+
+    #[test]
+    fn numeric_tag_cache_preserves_signed_zero_and_null_discriminators() {
+        let mut token = Token::Number("-0");
+        assert!(!token.matches(&Literal::Number(7.0)));
+        assert!(matches!(token, Token::ComparedNumber(n) if n.is_sign_negative()));
+        assert!(token.matches(&Literal::Number(0.0)));
+
+        let s = schema(&[
+            &[0],
+            &[13, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[6, 1, 0, 1, 0, b't', 0, 0, 0],
+            &[6, 1, 0, 1, 0, b't', 1, 0, 0],
+            &[9, 2, 0, 2, 0, 3, 0],
+        ]);
+        parse(&s, r#"{"t":null}"#).unwrap();
+        for input in [r#"{"t":-0}"#, r#"{"x":1,"t":-0e5}"#] {
+            let mut registry = Registry::default();
+            let output = s
+                .decode(
+                    input,
+                    &mut registry,
+                    &mut crate::buffers::Registry::default(),
+                    &mut 0,
+                )
+                .unwrap();
+            assert!(matches!(field(&output,"t"),Value::Number(n) if n.is_sign_negative()));
+        }
+        for (input, code, offset) in [
+            (r#"{"t":1e309}"#, "variant", 5),
+            (r#"{"t":1e+}"#, "syntax", 8),
+            (r#"{"t":00}"#, "syntax", 6),
+            (r#"{"t":null,"t":0}"#, "duplicate", 10),
+        ] {
+            let e = parse(&s, input).unwrap_err();
+            assert_eq!((e.code, e.path.as_str(), e.offset), (code, "$.t", offset));
+        }
+    }
+
+    #[test]
+    fn tagged_union_discards_unselected_fields_and_accepts_late_tag() {
+        let s = schema(&[
+            &[8, 1, 0, b'a'],
+            &[8, 1, 0, b'b'],
+            &[2],
+            &[6, 2, 0, 1, 0, b't', 0, 0, 0, 1, 0, b'x', 2, 0, 0],
+            &[6, 1, 0, 1, 0, b't', 1, 0, 0],
+            &[9, 2, 0, 3, 0, 4, 0],
+        ]);
+        for text in [r#"{"t":"a","x":3}"#, r#"{"x":3,"t":"a"}"#] {
+            let mut registry = Registry::default();
+            let value = s
+                .decode(
+                    text,
+                    &mut registry,
+                    &mut crate::buffers::Registry::default(),
+                    &mut 0,
+                )
+                .unwrap();
+            assert_eq!(field(&value, "x"), Value::Number(3.0));
+        }
+        assert!(parse(&s, r#"{"x":false,"t":"b"}"#).is_ok());
+        for (text, code) in [
+            (r#"{"t":"c"}"#, "variant"),
+            (r#"{"x":1}"#, "missing"),
+            (r#"{"t":"b","t":"a"}"#, "duplicate"),
+        ] {
+            let err = parse(&s, text).unwrap_err();
+            assert_eq!((err.code, err.path.as_str()), (code, "$.t"));
+        }
+    }
+
+    #[test]
+    fn tuple_record_and_literal_union() {
+        let mut number = vec![13];
+        number.extend_from_slice(&42f64.to_le_bytes());
+        let s = schema(&[
+            &[0],
+            &[12, 1],
+            &number,
+            &[9, 3, 0, 0, 0, 1, 0, 2, 0],
+            &[7, 3, 0],
+            &[11, 2, 0, 4, 0, 2, 0],
+        ]);
+        assert!(parse(&s, r#"[{"a":null,"b":true,"c":42},42]"#).is_ok());
+        assert_eq!(
+            parse(&s, r#"[{"a":false},42]"#).unwrap_err().code,
+            "variant"
+        );
+        assert_eq!(parse(&s, "[{}]").unwrap_err().code, "missing");
+        assert_eq!(parse(&s, "[{},42,42]").unwrap_err().code, "kind");
+    }
+
+    #[test]
+    fn dynamic_root_keeps_try_parse_limits_and_duplicates() {
+        let s = schema(&[&[10]]);
+        let mut registry = Registry::default();
+        let obj = s
+            .decode(
+                r#"{"__proto__":1,"__proto__":2,"x":1e309}"#,
+                &mut registry,
+                &mut crate::buffers::Registry::default(),
+                &mut 0,
+            )
+            .unwrap();
+        assert!(matches!(&obj, Value::Object(o) if !o.borrow().has_implicit_prototype()));
+        assert_eq!(field(&obj, "__proto__"), Value::Number(2.0));
+        assert_eq!(field(&obj, "x"), Value::Number(f64::INFINITY));
+        for (depth, success) in [(8, true), (9, false)] {
+            let text = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(parse(&s, &text).is_ok(), success);
+        }
+        for (n, success) in [(254, true), (255, false)] {
+            let text = format!("[{}0]", "0,".repeat(n));
+            assert_eq!(parse(&s, &text).is_ok(), success);
+        }
+        assert!(parse(&s, &format!("{}0", " ".repeat(16383))).is_ok());
+        assert_eq!(parse(&s, &" ".repeat(16385)).unwrap_err().code, "limit");
+    }
+}

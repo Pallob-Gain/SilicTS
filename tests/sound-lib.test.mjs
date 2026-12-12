@@ -60,17 +60,19 @@ test('noLib declarations are self-contained and contain no explicit top types or
 test('JSON boundaries require narrowing and stringify accounts for undefined results', () => {
 	accepts(assertions + `
 		const parsed = JSON.parse('{"value":1}');
+		const typed = JSON.parse<{name:string; id?:number}>('{"name":"lamp"}');
 		const scalar = JSON.stringify(1);
 		const maybe = JSON.stringify({ value: 1 });
 		const custom = JSON.stringify({ toJSON() { return undefined; } });
 		type Parsed = Check<Equal<typeof parsed, import('../../sdk/json/types').JsonValue>>;
+		type Typed = Check<Equal<typeof typed, {name:string; id?:number}>>;
 		type Scalar = Check<Equal<typeof scalar, string>>;
 		type Maybe = Check<Equal<typeof maybe, string | undefined>>;
 		type Custom = Check<Equal<typeof custom, string | undefined>>;
 	`);
 	rejects(`const value: { name: string } = JSON.parse('{}');`, /not assignable/s);
 	rejects(`const value: string = JSON.stringify(undefined);`, /undefined.*not assignable/s);
-	rejects(`JSON.parse<{name: string}>('{}');`, /Expected 0 type arguments/);
+	rejects(`const name: number = JSON.parse<{name: string}>('{}').name;`, /not assignable/);
 });
 
 test('Promise payloads and rejection reasons have concrete contracts', () => {

@@ -135,7 +135,7 @@ impl Runtime {
             .states
             .iter()
             .enumerate()
-            .map(|(id, value)| (self.package.states[id].name.clone(), state_scalar(value)))
+            .map(|(id, value)| (self.package.states[id].name.to_string(), state_scalar(value)))
             .collect();
         let widgets = self
             .widgets

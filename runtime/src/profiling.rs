@@ -154,7 +154,7 @@ impl super::Runtime {
                             .package
                             .functions
                             .get(function)
-                            .map(|function| function.name.clone())
+                            .map(|function| function.name.to_string())
                             .unwrap_or_default(),
                         calls: counts.calls,
                         segments: counts.segments,

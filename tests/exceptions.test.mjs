@@ -47,7 +47,7 @@ test('bootstrap errors, scalars and UART retain board policy while direct App.ts
 	assert.throws(() => compile(legacy, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
-test('strict unknown catch values support nested catch, rethrow and Error narrowing', () => {
+test('strict Error catch values support nested catch, rethrow and Error narrowing', () => {
 	const result = execute(compile(`
 		try {
 			try { throw new Error('inner'); }
@@ -61,17 +61,17 @@ test('strict unknown catch values support nested catch, rethrow and Error narrow
 	assert.deepEqual(result.replies[0].logLevels, ['error', 'log', 'log']);
 });
 
-test('empty try, optional catch, scalar throws and shadowed bindings preserve control flow', () => {
+test('empty try, optional catch, Error throws and shadowed bindings preserve control flow', () => {
 	const result = execute(compile(`
 		try {} catch { console.log('unreachable'); }
-		try { throw 42; } catch { console.log('optional'); }
-		try { throw null; } catch(error) { console.error(error); }
-		try { throw 'outer'; } catch(error) {
-			try { throw false; } catch(error) { console.log(error instanceof Error, error); }
-			console.log(error);
+		try { throw new Error('optional'); } catch { console.log('optional'); }
+		try { throw new Error('inner'); } catch(error) { console.error(error.message); }
+		try { throw new Error('outer'); } catch(error) {
+			try { throw new Error('nested'); } catch(error) { console.log(error instanceof Error, error.message); }
+			console.log(error.message);
 		}`));
 	healthy(result);
-	assert.deepEqual(result.replies[0].logs, ['optional', 'null', 'false false', 'outer']);
+	assert.deepEqual(result.replies[0].logs, ['optional', 'inner', 'true nested', 'outer']);
 	assert.deepEqual(result.replies[0].logLevels, ['log', 'error', 'log', 'log']);
 });
 
@@ -89,7 +89,7 @@ test('Error identity survives aliases and catch routing while new instances stay
 test('return from protected code or catch skips later handler code without leaking handlers', () => {
 	for (const [body, expected] of [
 		[`try {console.log('try');return;}catch(error){console.error(error);}console.log('unreachable');`, ['try']],
-		[`try {throw 'caught';}catch(error){console.log(error);return;}console.log('unreachable');`, ['caught']],
+		[`try {throw new Error('caught');}catch(error){console.log(error.message);return;}console.log('unreachable');`, ['caught']],
 	]) {
 		const result = execute(gui(body), ['click 1', 'click 1']);
 		healthy(result);
@@ -112,21 +112,22 @@ test('resource guards treat static handles as truthy without hiding invalid hard
 
 test('unsupported exception constructs, values and legacy use fail at the source', () => {
 	for (const [source, pattern] of [
-		[`throw new TypeError('subclass');`, /Only new Error|Runtime function values/],
-		[`throw new Error('message',{cause:1});`, /cause/],
-		[`{const Error:any=1; throw new Error('shadowed');}`, /Only new Error|Runtime function values/],
-		[`const error=new Error(); error.message='changed';`, /Assignment requires/],
-		[`const error=new Error(); console.log(error.stack);`, /Runtime function values|message and name/],
+		...['42', 'null', 'false', "'outer'"].map(value => [`throw ${value};`, /Thrown values must satisfy the Error protocol/]),
+		[`throw new TypeError('subclass');`, /Cannot find name 'TypeError'/],
+		[`throw new Error('message',{cause:1});`, /Expected 0-1 arguments/],
+		[`{const Error=1; throw new Error('shadowed');}`, /not constructable|no construct signatures/],
+		[`const error=new Error(); error.message='changed';`, /read-only property/],
+		[`const error=new Error(); console.log(error.stack);`, /Property 'stack' does not exist/],
 		[`import {state} from '@uvm/core'; const error=state(new Error());`, /No overload/],
 	]) assert.throws(() => compile(source), pattern);
 	for (const body of [`throw new Error('legacy');`, `try{}catch{}`, `console.error('legacy');`]) {
 		assert.throws(() => compile(`import {View,Button} from '@uvm/ui'; export function App(){return <View><Button onClick={()=>{${body}}}>Run</Button></View>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 	}
-	assert.throws(() => compile(`import {View,Text,render} from '@uvm/ui'; import {createDisplay} from '@uvm/display'; const display=createDisplay({driver:'virtual',width:320,height:240}); function Screen(){return <View><Text>{new Error('binding')}</Text></View>;} render(Screen,{display});`, { fileName: 'main.tsx' }), /bindings cannot construct/);
+	assert.throws(() => compile(`import {View,Text,render} from '@uvm/ui'; import {createDisplay} from '@uvm/display'; const display=createDisplay({driver:'virtual',width:320,height:240}); function Screen(){return <View><Text>{new Error('binding').message}</Text></View>;} render(Screen,{display});`, { fileName: 'main.tsx' }), /bindings cannot construct/);
 });
 
 test('protected region depth is bounded and malformed handler tables are rejected before execution', () => {
-	const nest = count => 'try {'.repeat(count) + 'throw null;' + '} catch {}'.repeat(count);
+	const nest = count => 'try {'.repeat(count) + 'throw new Error();' + '} catch {}'.repeat(count);
 	healthy(execute(compile(nest(32))));
 	assert.throws(() => compile(nest(33)), /32 nested/);
 	const original = compile(`try{throw new Error('caught');}catch(error){console.error(error);}`);
@@ -182,11 +183,11 @@ test('uncaught click exceptions stop the application and reset restores a health
 test('UART callback throws report serial panic, discard unsent output and recover on reset', () => {
 	const result = execute(compile(`${uart}
 		serial.write('ready');
-		serial.onReadable(()=>{serial.read();serial.write('discard');throw 'serial failed';});`), ['serial 1 ff', 'reset']);
+		serial.onReadable(()=>{serial.read();serial.write('discard');throw new Error('serial failed');});`), ['serial 1 ff', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].faulted, true);
 	assert.equal(result.replies[1].failure.phase, 'serial');
-	assert.equal(result.replies[1].failure.name, 'ThrownValue');
+	assert.equal(result.replies[1].failure.name, 'Error');
 	assert.equal(result.replies[1].failure.message, 'serial failed');
 	assert.deepEqual(result.replies[1].serialTx, []);
 	assert.deepEqual(result.replies[1].serial, []);

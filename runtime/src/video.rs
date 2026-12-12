@@ -166,7 +166,7 @@ mod surface {
                     .native_async
                     .checked_capability(args[0], FRAMER_KIND)?;
                 Ok(Value::String(
-                    native.video.framer(token)?.error().to_owned(),
+                    native.video.framer(token)?.error().into(),
                 ))
             }
             Operation::FinishFramer => {
@@ -179,7 +179,7 @@ mod surface {
                     .finish()
                     .err()
                     .unwrap_or_default();
-                Ok(Value::String(error))
+                Ok(Value::String(error.into()))
             }
             Operation::CloseFramer => {
                 let token = native

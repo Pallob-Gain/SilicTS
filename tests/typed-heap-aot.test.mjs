@@ -1,0 +1,147 @@
+// SilicTS UVM38 scalar records and native field loops. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compareTyped } from './typed-executors.mjs';
+
+const fixture = `
+import { timer } from '@silicts/system';
+class Ticks {
+	#counter: u8;
+	constructor(n: u8) { this.#counter = n; }
+	get count(): u8 { return this.#counter; }
+	set count(n: u8) { this.#counter = n; }
+	read(): u8 { return this.#counter; }
+}
+class Point {
+	x: number; y: number;
+	constructor(x: number, y: number) { this.x = x; this.y = y; }
+}
+interface Size { width: number; height: number }
+function pixels(size: Size) { return size.width * size.height; }
+function area(n: number) {
+	let sum = 0;
+	for (let i = 0; i < n; i++) {
+		const size = { width: i, height: 2 };
+		size.height++;
+		sum += pixels(size);
+	}
+	return sum;
+}
+if (area(8) !== 84 || area(0) !== 0) throw new Error('bad promoted fields');
+const start = timer.getMicroseconds();
+const ticks = new Ticks(u8(255));
+ticks.count++;
+console.log('private', ticks.read(), ticks instanceof Ticks, timer.getMicroseconds() >= start);
+const point = new Point(7, 12);
+const record = { width: 3, name: 'mixed' };
+function sum(n: number) {
+	const p = point;
+	let total = 0;
+	for (let i = 0; i < n; i++) total += p.x;
+	return total;
+}
+function write(n: number) {
+	const p = point;
+	for (let i = 0; i < n; i++) p.y = i;
+	return p.y;
+}
+function mixed(n: number) {
+	const r = record;
+	let total = 0;
+	for (let i = 0; i < n; i++) total += r.width;
+	return total;
+}
+console.log('loop', sum(0), sum(3), write(0), write(6), write(0), point.y, mixed(9));
+point.x = 8;
+console.log('again', sum(3), write(3), record.name);
+const packed = { wide: u64(1), tiny: u8(255), fraction: f32(0.5), enabled: true };
+packed.wide = u64('9007199254740993');
+packed.tiny++;
+function disable() { packed.enabled = false; }
+disable();
+const enabled = packed.enabled;
+console.log('bits', packed.wide, packed.tiny, packed.fraction, enabled);
+
+const narrow = { a: u8(7), ok: true, b: u16(515), c: f32(0.25) };
+function writeBytes(n: number) {
+	const target = narrow;
+	for (let i = 0; i < n; i++) target.a = u8(i);
+	for (let i = 0; i < n; i++) target.c = f32(i);
+}
+function twoFields(n: number) {
+	const target = point;
+	let total = 0;
+	for (let i = 0; i < n; i++) total += target.x + target.y;
+	return total;
+}
+writeBytes(249);
+console.log('neighbors', narrow.a, narrow.ok, narrow.b, narrow.c, twoFields(3));
+const counter = { value: 3, tiny: u8(254) };
+function addToCounter(n: number) {
+	const p = counter;
+	for (let i = 0; i < n; i++) {
+		if (i > 0) p.value += i;
+	}
+	for (let i = 0; i < n; i++) p.tiny++;
+	return p.value;
+}
+console.log('updated', addToCounter(0), addToCounter(1), addToCounter(5), counter.value, counter.tiny);
+const observed = { value: 5 };
+const alias = observed;
+function change() { alias.value++; }
+function withEffect(n: number) {
+	const p = observed;
+	let total = 0;
+	for (let i = 0; i < n; i++) { total += p.value; change(); }
+	return total;
+}
+console.log('effect', withEffect(3), observed.value);
+
+class Base { get value(): number { return 3; } }
+class Derived extends Base { override get value(): number { return super.value + 2; } }
+function read(p: Base) { return p.value; }
+const derived = new Derived();
+const visible = new Point(1, 2);
+function* sequence(): Generator<number | undefined, number, void> {
+    try { yield 1; yield undefined; yield 3; return 7; }
+    finally {console.log('closed');}
+}
+for (const value of sequence()) console.log('item', value);
+for (const value of sequence()) { console.log('early',value); break; }
+function* indirect() {yield* sequence();}
+for(const value of indirect()) console.log('delegate',value);
+console.log('prototype', read(derived), derived instanceof Base, visible instanceof Point, JSON.stringify(visible));
+async function continuation(reject:boolean) {
+	const left = {label:'kept on success'}, right = {label:'kept on reject'};
+	const cleanup = {value:8};
+	try {
+		const n = await (reject ? Promise.reject<number>(new Error('no')) : Promise.resolve(2));
+		console.log('resume', left.label, n);
+	} catch {
+		console.log('reject', right.label);
+	} finally {
+		await Promise.resolve(0);
+		console.log('finally', cleanup.value);
+	}
+}
+await continuation(false);
+await continuation(true);
+`;
+const expected = [
+	'private 0 true true',
+	'loop 0 21 12 5 5 5 27', 'again 24 2 mixed', 'bits 9007199254740993 0 0.5 false',
+	'neighbors 248 true 515 248 30', 'updated 3 3 13 13 4', 'effect 18 8',
+	'item 1', 'item undefined', 'item 3', 'closed', 'early 1', 'closed', 'delegate 1', 'delegate undefined', 'delegate 3', 'closed',
+	'prototype 5 true true {"x":1,"y":2}',
+	'resume kept on success 2', 'finally 8', 'reject kept on reject', 'finally 8',
+];
+
+test('UVM38 field loops preserve zero trips, exact bits, observable mutations and prototype identity', { timeout: 300000 }, async t => {
+	await compareTyped(t, fixture, expected, ir => {
+		assert.equal((ir.match(/call i32 @uvm_aot_clock_us\(/g) ?? []).length, 2);
+		assert.ok(/%seen_field_\d+ = load i1/.test(ir), 'cache the first successful read');
+		assert.ok(ir.includes('call ptr @uvm_aot_scalar_field_slot'), 'resolve a writable slot once');
+		assert.ok(/store double %stored_\d+, ptr %destination_/.test(ir), 'write the exact native value');
+		assert.match(ir, /%field_value_\d+ = load double, ptr %source_/, 'read back the stored value on later iterations');
+	});
+});

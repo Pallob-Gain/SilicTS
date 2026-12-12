@@ -436,3 +436,11 @@ test('soundness rejects undefined for genuinely required parameters and wrong de
   'function f(value:number):number; function f(value=1):number{return value;} f(undefined);',
  ]) rejects(source, C.assignment);
 });
+
+test('overloaded identity uses only the unchanged argument of each signature', () => {
+	const signatures = 'function f(x:number):number;function f(x:string):string;';
+	accepts(signatures + 'function f(x:number|string){return (x);}');
+	rejects(signatures + "function f(x:number|string){x='wrong';return x;}", C.overload);
+	rejects('function f(x:number):string;function f(x:string):number;function f(x:number|string){return x;}', C.overload);
+	rejects("function f():number;function f(x:string):string;function f(x:number|string='wrong'){return x;}", C.overload);
+});

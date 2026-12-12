@@ -1,0 +1,122 @@
+// SilicTS UVM38 captured numeric arrows. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { REP } from '../compiler/types.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { instructionOffset } from './package-sections.mjs';
+
+const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
+	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+
+function compile(source, packageVersion = 38) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'arrows.ts', packageVersion });
+	function body(name) {
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		const first = instructionOffset(binary, id);
+		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
+			const offset = first + pc * 8;
+			return { op: binary[offset], c: binary.readUInt32LE(offset + 4) };
+		});
+	}
+	return { binary, body };
+}
+
+async function check(t, binary, expected) {
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'local-arrows-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'app.uvm');
+	await writeFile(file, binary);
+	const result = spawnSync(runtime, [file], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+	assert.ifError(result.error);
+	assert.equal(result.status, 0, result.stderr);
+	const frames = decodeOutput(result.stdout);
+	assert.equal(frames.length, 2);
+	for (const frame of frames) {
+		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+		assert.deepEqual(frame.logs, [expected]);
+	}
+}
+
+test('local arrows inline small captured reads and returned writes with live bindings and one argument evaluation', async t => {
+	const source = `
+		function scaled() {
+			const scale = 2;
+			const mult = (x: number) => x * scale;
+			let sum = 0;
+			for (let i = 0; i < 4; i++) sum += mult(i);
+			return sum;
+		}
+		function mutate() {
+			let sum = 2;
+			const scale = 3;
+			const grow = (x: number) => { sum += x * scale; return sum; };
+			const first = grow(++sum);
+			{ let sum = 50; const scale = 9; return first + grow(sum); }
+		}
+		function read() {
+			let bias = 4;
+			const f = (x: number): number => x * x + bias;
+			return f(++bias) + f(bias++);
+		}
+		function assign() {
+			let sum = 1;
+			const add = (x: number) => (sum = sum + x);
+			return add(2) + add(4);
+		}
+		console.log(scaled(), mutate(), read(), assign());`;
+	const { binary, body } = compile(source);
+	for (const name of ['scaled', 'mutate', 'read', 'assign']) {
+		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.CALL].includes(i.op)), name);
+	}
+	assert.ok(body('scaled').some(i => i.op === OP.MUL));
+	assert.ok(!body('scaled').some(i => i.op === OP.UNBOX));
+	assert.ok(compile(source, 37).body('scaled').some(i => i.op === OP.INVOKE));
+	await check(t, binary, '12 174 61 10');
+});
+
+test('local arrows keep other closure observers and the checked argument boundary', async t => {
+	const { binary, body } = compile(`
+		function shared() {
+			let total = 2;
+			const multiply = (x: number) => total *= x;
+			const read = () => total;
+			return multiply(5) + read();
+		}
+		console.log(shared());`);
+	const code = body('shared');
+	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
+	assert.equal(code.filter(i => i.op === OP.INVOKE).length, 1);
+	assert.ok(code.some(i => i.op === OP.CELL_SET));
+	await check(t, binary, '20');
+	const guard = compile(`
+		function guard() {
+			const bias = 2;
+			const f = (x: number) => x + bias;
+			let arg: number = 1;
+			(arg as number | string) = 'changed';
+			return f(arg);
+		}
+		console.log(guard());`).body('guard');
+	assert.ok(guard.some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
+});
+
+test('local arrows keep captures for later declarations, calls, aliases and larger or repeated expressions', async t => {
+	const { binary, body } = compile(`
+		function late() { const f = (x: number) => x + b; let b = 2; return f(5); }
+		function costly() { const b = 2; const f = (x: number) => x * b + b + x; return f(5); }
+		function broad() { const b = 2; const f = (x: number) => x * b; return f(5) + f(6) + f(7); }
+		function alias() { let b = 2; const f = (x: number) => b *= x; const box = { f }; return box.f(5) + f(2); }
+		function convert() { let gain: u8 = 3; const f = (x: number) => x + Number(gain); return f(2); }
+		console.log(late(), costly(), broad(), alias(), convert());`);
+	for (const name of ['late', 'costly', 'broad', 'alias', 'convert']) {
+		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
+		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
+	}
+	await check(t, binary, '7 17 36 30 5');
+});

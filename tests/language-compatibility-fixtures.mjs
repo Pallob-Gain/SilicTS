@@ -18,7 +18,7 @@ export const languageCases = [
 	},
 	{
 		name:'nested declarations hoist mutual recursion and retain lexical captures',
-		source:`function outer(){console.log(f(3));let n=4;
+		source:`function outer(){let n=4;console.log(f(3));
 		function f(x:number):number{return x?g(x-1):n;}function g(x:number):number{return x?f(x-1):2;}
 		const first=f;n=8;console.log(first===f);return f;}const f=outer();console.log(f(0));
 		function factory(value:number){return add;function add(delta:number){value+=delta;return value;}}
@@ -35,7 +35,7 @@ export const languageCases = [
 	},
 	{
 		name:'nested async declarations preserve independent awaited environments',
-		source:`async function outer(n:number){const result=inner();let value=n;await Promise.resolve();return await result;
+		source:`async function outer(n:number){let value=n;const result=inner();await Promise.resolve();return await result;
 		async function inner(){await Promise.resolve();return value;}}
 		console.log(await outer(3),await outer(7));`,
 	},
@@ -58,19 +58,21 @@ export const languageCases = [
 		source:`function bindings(){const events:string[]=[];
 		const key=():'a'=>{events.push('key');return 'a';},fallback=()=>{events.push('default');return 8;};
 		const source={get a():number|undefined{events.push('a');return undefined;},get b(){events.push('b');return 2;},keep:3};
-		const {[key()]:selected=fallback(),...rest}=source;
+		const {[key()]:selected=fallback()}=source;
+		const {a,...rest}={a:selected,b:source.b,keep:source.keep};
 		console.log(selected,Object.keys(rest).join(','),rest.b,rest.keep,events.join(','));}
 		function numeric(){const {1:first,...rest}={1:'one',2:'two',label:'yes'};console.log(first,Object.keys(rest).join(','),rest[2]);}
-		function parameter({a,...rest}:{a:number,b:number,c:number}){return a+rest.b+rest.c;}
+		function parameter({a,b,c}:{a:number,b:number,c:number}){const {a:first,...rest}={a,b,c};return first+rest.b+rest.c;}
 		bindings();numeric();console.log(parameter({a:1,b:2,c:3}));`,
 	},
 	{
 		name:'object rest copies own properties as data and skips deleted keys',
-		source:`function copy(){const source=Object.create({inherited:1}) as {own:number,inherited:number};source.own=2;
+		source:`function copy(){const source=Object.create<number>(null);source.own=2;
 		const {...rest}=source;console.log(Object.keys(rest).join(','),Object.hasOwn(rest,'inherited'),rest.own);}
-		function special(){const source={['__proto__']:5,a:1};const {a,...rest}=source;console.log(a,Object.hasOwn(rest,'__proto__'),rest['__proto__']);}
-		function mutate(){const source:{a?:number,b?:number,c?:number}={get a(){delete source.b;return 1;},b:2,c:3};
-		const {...rest}=source;console.log(Object.keys(rest).join(','),rest.a,rest.c);}
+		function special(){const source=Object.create<number>(null);source['__proto__']=5;source.a=1;const {a,...rest}=source;console.log(a,Object.hasOwn(rest,'__proto__'),rest['__proto__']);}
+		function mutate(){const source:{a:number,b?:number,c:number}={a:1,b:2,c:3};
+		const trigger={get value(){delete source.b;return 1;}};
+		const {value}=trigger;const {...rest}=source;console.log(Object.keys(rest).join(','),rest.a,rest.c);}
 		copy();special();mutate();`,
 	},
 	{
@@ -79,18 +81,18 @@ export const languageCases = [
 		const receiver=()=>{events.push('receiver');return box;},key=():'item'=>{events.push('key');return 'item';};
 		const fallback=()=>{events.push('default');return 9;};
 		const source=()=>{events.push('rhs');return {get item():number|undefined{events.push('getter');return undefined;},keep:2};};
-		let rest={keep:0};const returned=({[key()]:receiver().value=fallback(),...rest}=source());
+		const returned=({[key()]:receiver().value=fallback()}=source());const {...rest}={keep:returned.keep};
 		console.log(box.value,rest.keep,Object.keys(returned).join(','),events.join(','));}
-		function arrays(){let a=1,b=2,tail:number[]=[];const values=[5,6,7];
-		console.log(([a,b]=[b,a]).join(','),a,b);const returned=([a,,b=8,...tail]=values);
-		console.log(a,b,tail.length,returned===values);[a,b=8,...tail]=[3];console.log(a,b,tail.length);}
+		function arrays(){let a=1,b=2,skipped=0;const values:[number,number,number]=[5,6,7];
+		console.log(([a,b]=[b,a]).join(','),a,b);const returned=([a,skipped,b=8]=values);const [,,,...tail]=values;
+		console.log(a,b,tail.length,returned===values);const short:[number,undefined]=[3,undefined];[a,b=8]=short;const [,,...empty]=[3];console.log(a,b,empty.length);}
 		objectAssignment();arrays();`,
 	},
 	{
 		name:'nested assignment patterns support built-in iterables and loop assignment',
-		source:`function nested(){let a=0,b=0,rest={extra:[] as number[]};({a,b:{value:b=4},...rest}={a:2,b:{value:undefined},extra:[8,9]});console.log(a,b,rest.extra.join(','));}
+		source:`function nested(){let a=0,b=0;const source={a:2,b:{value:undefined},extra:[8,9]};({a,b:{value:b=4}}=source);const {...rest}=source;console.log(a,b,rest.extra.join(','));}
 		function iterables(){let first='',last='';[first,last]='A😀';console.log(first,last);
-		let a=0,b=0,tail:number[]=[];[a,,b,...tail]=new Set([2,3,4,5]);console.log(a,b,tail.join(','));
+		const items=new Set([2,3,4,5]);const [a,,b,...tail]=items;console.log(a,b,tail.join(','));
 		let x=0,y=0;for([x,y] of [[1,2],[3,4]])console.log(x,y);}
 		nested();iterables();`,
 	},

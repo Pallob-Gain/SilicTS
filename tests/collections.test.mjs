@@ -9,7 +9,8 @@ import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
 import {crc32} from '../compiler/bytecode.mjs';
 import {collectionCases} from './collection-fixtures.mjs';
-import {packageSections} from './package-sections.mjs';
+import {OP} from '../compiler/opcodes.mjs';
+import {instructionOffset,packageSections,patchInstruction} from './package-sections.mjs';
 import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
@@ -37,10 +38,37 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	assert.deepEqual(logs,oracle.stdout.trimEnd().split(/\r?\n/));
 });
 test('unsupported iterator protocols and untrusted collection methods fail explicitly',()=>{
-	for(const source of [
-		`const values=new Map();const get=values.get;get('key');`,
-		`const iterator=[1,2].values();iterator.return?.();`,
-	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),/unsupported|not implemented|direct call|next\(|Labeled/i,source);
+	for(const [source,reason] of [
+		[`const values=new Map<string,number>();const get=values.get;get('key');`,/method cannot be extracted/],
+		[`const iterator=[1,2].values();iterator.return?.();`,/Built-in iterators support next/],
+	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
+});
+
+test('iterable covariance is limited to compatible readonly results and safe iteration protocols',()=>{
+	for(const [source,reason] of [
+		[`const m=new Map<string,string>();new Map<string,number>(m);`,/not assignable/],
+		[`const m=new Map<string,u8>();new Map<string,number>(m);`,/Argument:.*not assignable|native numeric kinds/],
+		[`new Set<number>(new Set<string>());`,/not assignable/],
+		[`const m={ [Symbol.iterator](){return {next():IteratorResult<[string,number]>{return {done:false,value:['key',1]};},
+			return(x:number){return {done:true};}};}};new Map<string,number>(m);`,/Argument:.*not assignable|iterator return/],
+		[`const pair={get 0(){return 'k';},get 1(){return 3;}};new Map<string,number>([pair]);`,/not assignable/],
+		[`const a:IteratorYieldResult<readonly [string,number]>={value:['k',2]};
+			const b:IteratorYieldResult<[string,number]>=a;`,/readonly.*mutable/],
+		[`interface Box<T>{value:T}const mutable:Box<[string,number]>={value:['k',1]};
+			const wide:Box<readonly [string,number]>=mutable;`,/mutable|invariant/],
+	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
+});
+
+test('strict source rejects sparse arrays, prototype mutation, method replacement and void reads',()=>{
+	for(const [source,reason] of [
+		[`const values=[1,,3];`,/Sparse array/],
+		[`const values=[1,2];values.length=5;`,/length may only shrink/],
+		[`const values=[1];function* replacement():Generator<number>{yield 4;}values[Symbol.iterator]=replacement;`,/Cannot replace/],
+		[`const object=Object.create({x:1});`,/not assignable.*null/],
+		[`Object.setPrototypeOf({},{x:1});`,/setPrototypeOf.*does not exist/],
+		[`const object={b:1};delete object.b;`,/must be optional/],
+		[`const map=new Map<string,number>();console.log(map.clear()===undefined);`,/void result/],
+	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
 });
 
 test('unused collection helpers preserve older package selection and collection effects remain transitive',()=>{
@@ -59,9 +87,18 @@ test('unused collection helpers preserve older package selection and collection 
 });
 
 test('Map and Set validate callbacks even when empty and retain fatal operand policy',()=>{
-	for(const constructor of ['new Map()','new Map([[1,2]])','new Set()','new Set([1])']) {
-		const source=`try{${constructor}.forEach(123 as any);console.log('unexpected');}catch(error){console.log('unexpected catch');}finally{console.log('unexpected finally');}`;
-		const file=join(temporary,`invalid-${sequence++}.uvm`);writeFileSync(file,compileSource(source,{fileName:join(temporary,'main.ts')}));
+	for(const constructor of ['new Map<number,number>()','new Map([[1,2]])','new Set<number>()','new Set([1])']) {
+		const fileName=join(temporary,'main.ts');
+		assert.throws(()=>compileSource(`${constructor}.forEach(123);`,{fileName}),/not assignable|callback/);
+		// Feed an invalid operand through a checked package to exercise runtime validation
+		// independently of the source checker. The first constant load initializes invalid.
+		const source=`let invalid=123;try{${constructor}.forEach(()=>{});console.log('unexpected',invalid);}catch(error){console.log('unexpected catch');}finally{console.log('unexpected finally');}`;
+		const binary=compileSource(source,{fileName}),start=instructionOffset(binary,0),length=binary.readUInt32LE(start-4);
+		assert.equal(binary[start],OP.CONST);
+		const closures=Array.from({length},(_,pc)=>pc).filter(pc=>binary[start+8*pc]===OP.CLOSURE);
+		assert.equal(closures.length,1);
+		const pc=closures[0],invalid=patchInstruction(binary,0,pc,[OP.CONST,binary[start+8*pc+1],binary.readUInt16LE(start+2)]);
+		const file=join(temporary,`invalid-${sequence++}.uvm`);writeFileSync(file,invalid);
 		const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 		assert.equal(result.status,1,result.stderr||result.stdout);
 		const snapshot=decodeOutput(result.stdout)[0];assert.equal(snapshot.faulted,true);
@@ -101,7 +138,7 @@ test('imported aliases and namespace reads share one named function identity',()
 test('collection brand checks remain pure inside reactive helper expressions',()=>{
 	const source=`import {View,Text,render,state} from '@silicts/ui';import {createDisplay} from '@silicts/display';
 		const count=state(1);const display=createDisplay({driver:'virtual',width:320,height:240});
-		function label(value:unknown):string{return value instanceof Map?'map':value instanceof Set?'set':'scalar';}
+		function label(value:number|Map<string,number>|Set<number>):string{return value instanceof Map?'map':value instanceof Set?'set':'scalar';}
 		function Screen(){return <View><Text>{label(count.value)}</Text></View>;}render(Screen,{display});`;
 	const file=join(temporary,'pure-brands.uvm');writeFileSync(file,compileSource(source,{fileName:join(temporary,'main.tsx')}));
 	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);

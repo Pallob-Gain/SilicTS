@@ -296,9 +296,9 @@ interface String {
 	repeat(count: number): string;
 	split(separator?: string, limit?: number): string[];
 	/** Capturing groups can insert undefined entries into regex split results. */
-	split(separator: RegExp, limit?: number): (string | undefined)[];
+	split(separator: RegExp, limit?: number | string): (string | undefined)[];
 	replace(search: string, replacement: string): string;
-	replace(search: RegExp, replacement: string | ((match: string, ...capturesAndOffset: (string | number | undefined | Record<string, string | undefined>)[]) => string)): string;
+	replace(search: RegExp, replacement: string | ((match: string, ...capturesAndOffset: (string | number | undefined | Record<string, string | undefined>)[]) => string | number | boolean | null | undefined)): string;
 	match(pattern?: RegExp | string): RegExpMatchArray | null;
 	search(pattern?: RegExp | string): number;
 	[Symbol.iterator](): StringIterator<string>;
@@ -367,8 +367,10 @@ interface DateConstructor {
 }
 declare const Date: DateConstructor;
 interface JSON {
-	/** Validate/narrow before use. Typed schema decoding is a later milestone. */
+	/** Untyped input still requires narrowing before use. */
 	parse(text: string): import('../json/types').JsonValue;
+	/** Validate against a concrete JSON data schema. Undeclared fields are stripped. */
+	parse<T>(text: string): T;
 	stringify(value: string | number | boolean | null): string;
 	/** Objects may define toJSON returning undefined; do not promise a string. */
 	stringify<T>(value: T): string | undefined;
@@ -396,6 +398,8 @@ interface RegExp {
 	readonly dotAll: boolean;
 	readonly unicode: boolean;
 	readonly sticky: boolean;
+	readonly hasIndices: false;
+	readonly unicodeSets: false;
 	test(value: string): boolean;
 	exec(value: string): RegExpExecArray | null;
 }

@@ -124,17 +124,39 @@ test('changing only SDK configure defaults changes emitted metadata without a co
 	assert.deepEqual(result.serialTx, [{ port: 1, data: Buffer.from('ready').toString('hex') }]);
 });
 
-test('resource identity cannot be forged by a structurally matching SDK bus type', () => {
+// A virtual application file cannot change an SDK contract. Use an isolated
+// SDK to test handle enforcement independently of the public type declaration.
+async function compilerWithSpiTypes(name, types) {
+	const directory = join(temporary, name);
+	mkdirSync(directory);
+	for (const sourceDirectory of ['compiler', 'sdk', 'hardware'])
+		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
+	writeFileSync(join(directory, 'sdk/hardware/types.ts'), types);
+	const copied = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);
+	return (source, files = {}) => copied.compileSource(source, { fileName: join(directory, 'main.ts'), files, target });
+}
+
+test('resource identity cannot be forged by a structurally matching SDK bus type', async () => {
 	const typesPath = join(root, 'sdk/hardware/types.ts');
 	const types = readFileSync(typesPath, 'utf8');
 	const weakened = types.replace(/export interface SpiBus\s*\{[^}]*\}/,
 		`export interface SpiBus { readonly resource:'bus';readonly index:number;readonly kind:'spi' }`);
 	assert.notEqual(weakened, types);
-	assert.throws(() => compile(`import {type SpiBus} from '@uvm/hardware';import {createDisplay} from '@uvm/display';
-		const bus:SpiBus={resource:'bus',index:0,kind:'spi'};
-		const display=createDisplay({driver:'st7789',width:320,height:240,connection:{bus,dc:9}});`, {
-		[typesPath]: weakened,
-	}), /resource|declared|handle|bus/i);
+	const files = { 'screen.tsx': component };
+	const program = bus => `import {spi,type SpiBus} from '@uvm/hardware';import {createDisplay} from '@uvm/display';
+		import {render} from '@uvm/ui';import {Screen} from './screen';
+		const bus:SpiBus=${bus};
+		const display=createDisplay({driver:'st7789',width:320,height:240,connection:{bus,dc:9}});
+		render(Screen,{display});`;
+	const forged = program("{resource:'bus',index:0,kind:'spi'}");
+	assert.throws(() => compile(forged, files), /'resource' does not exist in type 'SpiBus'/);
+	assert.throws(() => compile(forged, { ...files, [typesPath]: weakened }), /cannot replace trusted SDK sources/);
+	const isolated = await compilerWithSpiTypes('structural-spi', weakened);
+	const opened = "spi.open({port:'SPI2',pins:{sck:12,mosi:11}})";
+	assert.doesNotThrow(() => compile(program(opened), files));
+	const setup = `import {spi,type SpiBus} from '@uvm/hardware';const bus:SpiBus=${opened};`;
+	assert.deepEqual(isolated(setup), compile(setup));
+	assert.throws(() => isolated(forged, files), /a genuine sdk:spi value is required/);
 });
 
 test('SDK method and callback declarations define UART dispatch without compiler name changes', async () => {
@@ -198,17 +220,19 @@ test('unsupported SDK instruction signatures fail before arguments can be silent
 	}), /Invalid SDK static binding write/);
 });
 
-test('resource handles do not expose scalar descriptor properties to application code', () => {
+test('resource handles do not expose scalar descriptor properties to application code', async () => {
 	const typesPath = join(root, 'sdk/hardware/types.ts');
 	const types = readFileSync(typesPath, 'utf8');
 	const exposed = types.replace(/export interface SpiBus\s*\{[^}]*\}/,
 		`export interface SpiBus { readonly __spiBus:unique symbol;readonly index:number;readonly kind:string }`);
 	assert.notEqual(exposed, types);
+	const isolated = await compilerWithSpiTypes('exposed-spi', exposed);
 	for (const property of ['index', 'kind']) {
-		assert.throws(() => compile(`import {spi} from '@uvm/hardware';
-			const bus=spi.open({port:'SPI2',pins:{sck:12,mosi:11}});console.log(bus.${property});`, {
-			[typesPath]: exposed,
-		}), /resource|handle|property|unsupported/i);
+		const source = `import {spi} from '@uvm/hardware';
+			const bus=spi.open({port:'SPI2',pins:{sck:12,mosi:11}});console.log(bus.${property});`;
+		assert.throws(() => compile(source), new RegExp(`Property '${property}' does not exist on type 'SpiBus'`));
+		assert.throws(() => compile(source, { [typesPath]: exposed }), /cannot replace trusted SDK sources/);
+		assert.throws(() => isolated(source), new RegExp(`Unknown static property or target pin alias ${property}`));
 	}
 });
 

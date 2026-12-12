@@ -40,10 +40,10 @@ test('reset/disposal closes old network resources and invalidates outstanding ac
 	} finally {peer?.destroy();await host.stop();}
 });
 test('native timeouts and closing a listener settle all queued accepts without starving the scheduler', {timeout:30000},async()=>{
-	const host=await fixture(`import {listen} from '@silicts/tcp';
+	const host=await fixture(`import {listen, type Socket} from '@silicts/tcp';
 		const server=await listen({host:'127.0.0.1',port:0});
 		try{await server.accept(10);}catch(error){console.log('TIMEOUT',error instanceof Error);}
-		const pending:Promise<unknown>[]=[];
+		const pending:Promise<Socket>[]=[];
 		for(let index=0;index<32;index++)pending.push(server.accept());
 		const settled=Promise.allSettled(pending);
 		await server.close();const results=await settled;let rejected=0;
@@ -52,10 +52,12 @@ test('native timeouts and closing a listener settle all queued accepts without s
 	try{await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['TIMEOUT true','CLOSED 32','DONE']);}finally{await host.stop();}
 });
 test('native network capabilities cannot be forged by TypeScript assertions',()=>{
-	assert.throws(()=>compileSource(`import {Socket} from '@silicts/tcp';import type {NativeHandle} from '../sdk/net/types';new Socket(1 as unknown as NativeHandle);`,{fileName:join(root,'out','forge-network.ts')}),/Type assertions cannot forge an opaque SDK native handle/);
+	assert.throws(()=>compileSource(`import {Socket} from '@silicts/tcp';import type {NativeHandle} from '../sdk/net/types';new Socket(1 as unknown as NativeHandle);`,{fileName:join(root,'out','forge-network.ts')}),/a genuine sdk:networkHandle value is required/);
 });
 
 test('compiled Wi-Fi SDK supports station power saving and rejects invalid options', {timeout:30000}, async()=>{
+	assert.throws(()=>compileSource("import * as wifi from '@silicts/wifi'; await wifi.connect({ssid:'SilicTS',powerSave:'maximum' as 'none'});",
+		{fileName:join(root,'out','invalid-power-mode.ts')}), /Unsafe type assertion/);
 	const host=await fixture(`import * as wifi from '@silicts/wifi';
 		console.log('DEFAULT',(await wifi.connect({ssid:'SilicTS'})).simulated);
 		await wifi.stop();
@@ -63,7 +65,7 @@ test('compiled Wi-Fi SDK supports station power saving and rejects invalid optio
 		await wifi.stop();
 		console.log('NONE',(await wifi.connect({ssid:'SilicTS',powerSave:'none'})).simulated);
 		await wifi.stop();
-		try{await wifi.connect({ssid:'SilicTS',powerSave:'maximum' as 'none'});}
+		try{await wifi.connect({ssid:'SilicTS',timeoutMs:0});}
 		catch(error){console.log('INVALID',error instanceof Error);}
 		console.log('DONE');`);
 	try {

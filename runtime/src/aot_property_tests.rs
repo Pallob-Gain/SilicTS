@@ -54,7 +54,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         live_strings: &mut live,
         native: &mut native,
         function_id: 2,
-        registers: vec![None; 16],
+        registers: vec![None; 16].into(),
         register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
@@ -265,7 +265,7 @@ fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
             .set(&object, "value".into(), initial, 0)
             .unwrap();
         m.assign(0, object.clone()).unwrap();
-        m.assign(4, Value::String("old".repeat(64))).unwrap();
+        m.assign(4, Value::String("old".repeat(64).into())).unwrap();
         let before = m.register_strings;
         let mut bits = 0;
         assert_eq!(m.try_property_scalar(0, 4, 2 << 16, 7, &mut bits), OK);

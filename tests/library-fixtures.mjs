@@ -79,14 +79,16 @@ export const libraryCases = [
 		logs:['undefined undefined 0','5 1','a undefined'],
 	},
 	{
-		name:'object copying invokes accessors and sparse arrays preserve missing elements',
+		name:'object copying reads accessors explicitly and dense arrays retain undefined entries',
+		packageHeader:'UVMY', // A fresh scalar record is the source of each copy.
 		source:`let effects=0;const source={get value(){effects++;return 4;}};const target={set value(value:number){effects+=value;}};
-			console.log(Object.assign(target,source)===target,effects);const copy={...source};console.log(copy.value,effects,Object.keys(copy).join(','));
-			const sparse=[,2,,];let visited=0;const mapped=sparse.map(value=>{visited++;return value;});
-			console.log(sparse.length,Object.keys(sparse).join(','),0 in sparse,1 in sparse,visited,Object.keys(mapped).join(','));
-			console.log(Array.isArray(copy),Array.isArray(sparse),Object.hasOwn(sparse,'0'),Object.hasOwn(sparse,'1'));
-			const filled=[...sparse];console.log(Object.keys(filled).join(','),filled[0]===undefined);`,
-		logs:['true 5','4 6 value','3 1 false true 1 1','false true false true','0,1,2 true'],
+			console.log(Object.assign(target,{value:source.value})===target,effects);
+			const data={value:source.value};const copy={...data};data.value=11;console.log(copy.value,effects,Object.keys(copy).join(','));
+			const list=[undefined,2,undefined];let visited=0;const mapped=list.map(value=>{visited++;return value;});
+			console.log(list.length,Object.keys(list).join(','),3 in list,0 in list,visited,Object.keys(mapped).join(','));
+			console.log(Array.isArray(copy),Array.isArray(list),Object.hasOwn(list,'3'),Object.hasOwn(list,'0'));
+			const filled=[...list];console.log(Object.keys(filled).join(','),filled[0]===undefined);`,
+		logs:['true 5','4 6 value','3 0,1,2 false true 3 0,1,2','false true false true','0,1,2 true'],
 	},
 	{
 		name:'computed method calls preserve receivers and left-to-right single evaluation',
@@ -131,7 +133,8 @@ export const libraryCases = [
 		name:'callback properties, indirect rest calls, and dynamic spread arrays',
 		source:`const callbacks={run:(value:number)=>value*2};console.log(callbacks.run(4));
 			const sum=(first:number,...rest:number[])=>{let value=first;for(let i=0;i<rest.length;i++)value+=rest[i];return value;};
-			const inputs=[2,3,4];console.log(sum(...inputs as [number,...number[]]));`,
-		logs:['8','9'],
+			const tuple:[number,number,number]=[2,3,4];console.log(sum(...tuple));
+			const inputs=[3];inputs.push(4);console.log(sum(2,...inputs));`,
+		logs:['8','9','9'],
 	},
 ];

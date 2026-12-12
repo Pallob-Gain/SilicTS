@@ -1,6 +1,6 @@
 # AOT ABI v5: bounded scalar calls
 
-Historical contract. ABI v5 introduced bounded scalar calls; [v6](aot-abi-v6.md) retains them and adds guarded record-slot calls. [v7](aot-abi-v7.md) specializes guarded scalar field and packed-read results. Current native builds use [v8](aot-abi-v8.md).
+Historical contract. ABI v5 introduced bounded scalar calls; [v6](aot-abi-v6.md) retains them and adds guarded record-slot calls. [v7](aot-abi-v7.md) specializes guarded scalar field and packed-read results. Current verified UVM38 builds use [v9](aot-abi-v9.md) by default and [v8](aot-abi-v8.md) for legacy lowering.
 
 ABI v5 native objects require version **5**. Rebuild native objects and generated registration together. The package fingerprint incorporates the AOT ABI version; attaching an older or mismatched function table fails validation. The `.uvm` package format and interpreter execution are unchanged by this ABI revision. Native third-party library ABI v2 is a separate contract.
 
@@ -61,7 +61,7 @@ Ordinary arrays still use managed values, checked indexing, reference counting, 
 
 [ABI v9](aot-abi-v9.md) uses the same instruction semantics with typed registration for verified UVM38. Use `--legacy-lowering` to request the ABI v8 path.
 
-The experimental [UVM38 instructions](package-v38.md#checked-instructions) add eight optional C entry points to [ABI v8](aot-abi-v8.md). Rebuild the runtime and generated code together for packages using them. The registration format, opaque context, status values and fixed descriptor v2 stay unchanged. The emitter declares and checks signatures for the additional operations used by the lowered program.
+The [UVM38 instructions](package-v38.md#checked-instructions) add the following optional C entry points to [ABI v8](aot-abi-v8.md). Rebuild the runtime and generated code together for packages using them. These operations use the existing opaque context and status values. Rebuild fixed firmware with descriptor version 3. The emitter declares and checks signatures for the additional operations used by the lowered program.
 
 | Entry point | Opcode |
 | --- | --- |
@@ -69,6 +69,9 @@ The experimental [UVM38 instructions](package-v38.md#checked-instructions) add e
 | `uvm_aot_unwrap` | 67 |
 | `uvm_aot_tag_test` | 68 |
 | `uvm_aot_unbox` | 70 |
+| `uvm_aot_struct_new` | 72 |
+| `uvm_aot_field_get` | 73 |
+| `uvm_aot_field_set` | 74 |
 | `uvm_aot_seq_get` | 81 |
 | `uvm_aot_seq_set` | 82 |
 | `uvm_aot_seq_at` | 83 |
@@ -76,13 +79,15 @@ The experimental [UVM38 instructions](package-v38.md#checked-instructions) add e
 
 Each has the existing operation signature `int32_t name(Context *ctx, uint32_t a, uint32_t b, uint32_t c)`. The three operands are the decoded instruction fields. Buffer selectors 36 and 37 use the existing `uvm_aot_buffer_op` entry point. A fatal panic returns `TRAP` (2) at the failing function and PC, bypassing application handlers. The native exit path preserves runtime cleanup.
 
-During verified [package lowering](../../aot/src/ir.rs), an `UNWRAP` on a Number, Boolean, String or numeric primitive becomes a fallthrough with no unwrap call. A verified Null or Undefined becomes a kind-1 panic at the same PC. A `Dyn` operand retains the runtime check. These decisions use the host-verified representation across all writes to the slot. The original instruction still counts toward execution budgets. The host discards the proof table when it derives the fixed image.
+ABI v8 uses the original field operand, including a zero high byte. Opcode 84 also supports [one-item numeric push](package-v38.md#dense-number-lists). [Generator cursor modes](package-v38.md#plain-generator-cursors) reuse the existing opcode 64 entry point.
 
-A verified exact source tag can fold a `TAG_TEST` to a Boolean literal. `BOX` lowers to a move. A matching verified tag or an exclusive true edge from a singleton test on the same register can discharge `UNBOX`. A broader mask, competing entry or overwritten operand prevents that edge proof. Otherwise an explicit conversion retains its fatal check. `POLL` participates in the existing deferred checkpoint algorithm. No new registration fields are needed.
+During verified [ABI v9 lowering](../../aot/src/ir.rs), an `UNWRAP` on a Number, Boolean, String or numeric primitive becomes a fallthrough with no unwrap call. A verified Null or Undefined becomes a kind-1 panic at the same PC. A `Dyn` operand retains the runtime check. These decisions use the host-verified representation across all writes to the slot. The original instruction still counts toward execution budgets. The host discards the proof table when it derives the fixed image.
 
-Sequence operations still use managed storage and checked operations. The scalar optimizer can specialize eligible checked indexed read results. General native array layouts, branch-sensitive presence proofs and guard-free typed execution remain future work.
+A verified exact source tag can fold a `TAG_TEST` to a Boolean literal. `BOX` lowers to a move. A matching verified tag or an exclusive true edge from a singleton test on the same register can discharge `UNBOX`. A broader mask, competing entry or overwritten operand prevents that edge proof. Otherwise an explicit conversion retains its fatal check. `POLL` participates in the existing deferred checkpoint algorithm.
 
-## Fixed execution descriptor version 2
+For the conditions under which ABI v9 can specialize scalar fields and access sequences through guarded native windows, see [ABI v9](aot-abi-v9.md#scalar-field-loops).
+
+## Fixed execution descriptor version 3
 
 Fixed MCU AOT firmware no longer ships the `.uvm` package. The trusted builder
 (`uvm-aot --fixed-firmware`) validates the package with the normal checked loader,
@@ -91,9 +96,10 @@ writes it next to the registration (`--emit-fixed-image FILE` selects another
 path; the option alone derives only the image). It also emits immutable execution
 metadata: the executable fingerprint, function instruction counts, original
 exception records, and maximal nonoverlapping segments identifying the innermost
-handler. Handler-free functions have empty exception tables. Version 2 covers the
-image header and the descriptor together; it does not change AOT ABI 5 or any
-`.uvm` format, and nothing on the device reads a version 1 descriptor.
+handler. Handler-free functions have empty exception tables. Version 3 also
+places packed field names, kinds and offsets in immutable Rust tables.
+Each current `FixedFunction` also carries a static slice of suspension masks.
+Rebuild the registration, runtime, native object and image together.
 
 The fixed image is little-endian:
 
@@ -101,15 +107,35 @@ The fixed image is little-endian:
 | --- | --- |
 | 0..4 | magic `SFXI` (no `.uvm` loader accepts it; it does not start with `UVM`) |
 | 4..6 | source package version (1..38) |
-| 6..8 | `FIXED_EXECUTION_VERSION` (2) |
+| 6..8 | `FIXED_EXECUTION_VERSION` (3) |
 | 8..12 | body length |
 | 12..16 | CRC32 of the whole source `.uvm` file, for tools only; the device never checks it |
-| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records). [UVM38](package-v38.md) also omits the entire register representation suffix after host verification. |
+| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records). From UVM34, each record layout constant keeps just tag 8. [UVM38](package-v38.md) also omits the entire register representation suffix after host verification. |
+
+Tag 8 consumes the next `FixedLayout` in declaration order. The checked builder
+validates the key set, widths, alignment and size. Rust constant evaluation
+checks the generated offsets. The loader verifies the descriptor count and
+borrows the field slice directly. One owner-local layout handle remains.
+
+Tag 10 retains its length and schema bytes. The fixed loader bounds-checks the
+span, validates the schema and builds an owner-local node table. It borrows the
+wire bytes, key names and string literals from the immutable image. The same
+logical quota applies when a checked reader owns those bytes. Exporting a
+schema through [thread data](../../runtime/src/threading.rs) still copies the
+wire bytes and rebuilds the schema for the receiving owner. Decoded objects
+remain local to each decode.
+
+String constants retain their original UTF-8 spans in the fixed image. The
+builder supplies a parallel table of `FixedString` descriptors. Generated Rust
+constant evaluation checks the ranges, computes the UTF-16 length and derives
+a fingerprint. The loader advances over the encoded bytes and borrows each
+literal for the image lifetime. Shared dynamic strings cache the same metadata.
+Equality always confirms bytes after a length and fingerprint match.
 
 Every other section, including embedded images, fonts and resources, is copied
 unchanged, so their offsets simply move with the image. `firmware.json` records
 the package SHA-256, length and CRC32 together with the image length and SHA-256
-(`packageValidation` version 3, `executionMetadata: "precomputed-sparse-v2"`,
+(`packageValidation` version 3, `executionMetadata: "precomputed-sparse-v3"`,
 `imageIntegrity: "bootloader-sha256"`). `tools/verify-firmware.mjs` re-derives the
 image from `application.uvm`, requires it byte for byte inside `firmware.bin` (and
 the package header absent), checks that `application.rs` embeds
@@ -117,15 +143,16 @@ the package header absent), checks that `application.rs` embeds
 and header, that the application image has `hash_appended = 1`, and that the
 resolved sdkconfig keeps `BOOTLOADER_SKIP_VALIDATE_ALWAYS`, `_ON_POWER_ON` and
 `_IN_DEEP_SLEEP` off. Before publishing, the builder also parses the derived
-image once with the fixed loader and compares its embedded images and fonts with
+image once with the fixed loader and compares its constants, embedded images and fonts with
 the verified package, so a builder or format-version mistake fails the build, not
 the boot.
 
 The generated registration embeds the image as `const FIXED_IMAGE: &[u8] =
 include_bytes!(...)` and calls the narrowly unsafe
 `Package::from_fixed_aot_execution_with_registries(image, &FIXED_EXECUTION,
-...)`. `const _: () = assert!(...)` items compare `aot::ABI_VERSION` and
-`aot::FIXED_EXECUTION_VERSION` when the firmware compiles, and require the linked
+...)`. `const _: () = assert!(...)` items check the selected ABI version
+(`aot::TYPED_ABI_VERSION` or `aot::ABI_VERSION`) and
+`aot::FIXED_EXECUTION_VERSION` when the firmware compiles. They require the linked
 file to have the length and 16-byte header (magic, versions, body length and
 source package CRC32) of the image derived with the registration, so a stale or
 replaced image fails to compile. None of this reaches the device, and the
@@ -156,6 +183,31 @@ remain owner-local. The full executable fingerprint scanner is reachable through
 checked loaders; fixed native attachment uses the build-time fingerprint.
 Inspection IR of a fixed package has empty instruction lists.
 
+### Suspension masks
+
+For verified UVM38 input, both lowerings copy the host's [release proof](package-v38.md#releases-at-suspension)
+into the generated registration. These static Rust rows are separate from the
+`SFXI` bytes. Each `SuspendMask` describes a 32-slot window.
+
+| Field | Meaning |
+| --- | --- |
+| `pc: u16` | Original instruction index of the await, generator start or yield. |
+| `first: u8` | Zero-based register index divisible by 32. |
+| `dead: u32` | Bit `i` clears the previous contents of slot `first + i`. |
+
+The builder omits zero masks. Rows are strictly ordered by `(pc, first)`.
+The host fixed loader checks instruction bounds, alignment, nonempty masks,
+register bounds and ordering. Generated Rust also calls
+`FixedFunction::valid_suspensions` in a constant assertion for each nonempty
+table against the verified register count. ESP-IDF skips this table scan at
+startup. The host liveness proof determines which bits are safe to set.
+
+At suspension the executor locates the first matching PC by binary search and
+applies just that PC's rows. An empty slice preserves every slot. The release
+step precedes [optional frame packing](aot-abi-v9.md#suspended-frame-storage).
+
+### Continuations and execution
+
 Native instruction/checkpoint bounds use the saved instruction count directly.
 Synchronous exceptions keep their generated native catch branches. Only rejected
 `await` continuations binary-search the sparse exception segments; no lookup is
@@ -184,8 +236,8 @@ Fixed ESP-IDF firmware also enables the runtime's `fixed-aot` Cargo feature.
 Only the conjunction of that feature and `target_os = "espidf"` excludes the
 interpreter dispatch body and rejects mounts without native registration. A
 remaining internal attempt to fall back returns a fatal diagnostic; it cannot
-execute bytecode or pull every opcode helper into the firmware link. Native
-scalar guard misses still select the generic **compiled** (strict) copy of the
-function. This feature
-does not remove safe package validation. VM firmware leaves it disabled, and
+execute bytecode or pull every opcode helper into the firmware link. A legacy
+v8 scalar guard miss can select a compiled strict copy of the function.
+Fixed v9 uses one body and retains checks at uncertain boundaries. Safe package
+validation remains available. VM firmware leaves this feature disabled, and
 host/simulator builds retain interpreter behavior even if it is requested.

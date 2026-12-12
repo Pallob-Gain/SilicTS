@@ -196,15 +196,19 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | Phase 1: stripped fixed image, no boot checksums | main checkout | done, tested, board-verified | `out/overnight/phase-1.patch` |
 | Phase 2: batched ticks, fast-only fixed dispatch, guard rules, HTTP server gate | main checkout (on top of phase 1) | integrated and tested, combined board checks recorded below | `out/overnight/phase-2.patch` |
 | Phase 3a: runtime hot paths, class/for-of compiler step | integrated in main; source worktree retained | integrated and tested, speed settings available as an opt-in | `out/overnight/phase-3a.patch` |
-| Stage P (type flow, pruning) | integrated in main | reviewed and checked; final combined suite pending | `out/overnight/phase-P.patch` |
+| Stage P (type flow, pruning) | integrated in main | reviewed, integrated and rechecked after strict decorator fixture fixes | `out/overnight/phase-P.patch` |
 | S1a (sound source rules) | integrated into main; source worktree retained | local checkpoint `afa23a52e`, display and offline playback checks complete | `out/s1a-main-merge/phase-s1a.patch` |
 | S1b register proofs | main checkout | UVM38 CLI builds, independent verifier, checked desktop modes and firmware benchmarks | [format](../spec/package-v38.md) |
+| S2a–S2d | main checkout | Closed records, direct field access, module constants, typed JSON, dense numeric loops, byte stores, packed reads, checked bounds reuse and selective feature gates in progress | [Package](../spec/package-v38.md) |
+| S3a–S3b | main checkout | Scalar kernels, contiguous argument ranges, string ownership transfers, local arrows and direct widget arguments in progress | [ABI](../spec/aot-abi-v9.md) |
+| S4–S5 | main checkout | Sparse suspensions and root masks, frame arena, bounded block reuse, flash descriptors and Xtensa arithmetic in progress | [Progress and remaining work](roadmap.md#611-s4-typed-async-and-generator-frames) |
+| Cycle collection | main checkout | Verified omission for acyclic programs and advisory field and capture diagnostics. Mixed-graph analysis remains open. | [Memory](../memory-stability.md#proving-that-a-collector-can-be-omitted) |
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
 
-The full npm sequence, live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
+The [combined npm run and focused reruns](changes.md#final-integrated-checks) are recorded. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 
-The user authorized local checkpoints for S1a, S1b and S1c. Do not push or publish. The starting base commit was `448b9fda5` on branch `dev`. The worktrees' base tree, `58a09847fc286616fefad011c1ed2b5c1c142370`, is that commit plus `out/overnight/phase-1.patch` and `examples/benchmark/main.ts`. The FFI-backed SNTP and WebSocket client std modules are already in `448b9fda5` and are not pending.
+The S1c baseline on `dev` is `94451eb2a`. The [next checkpoint](NEXT.md) includes the measured optimizations from S2 through S5 and the cycle analysis. The starting base commit was `448b9fda5` on branch `dev`. The worktrees' base tree, `58a09847fc286616fefad011c1ed2b5c1c142370`, is that commit plus `out/overnight/phase-1.patch` and `examples/benchmark/main.ts`. The FFI-backed SNTP and WebSocket client std modules are already in `448b9fda5` and are not pending.
 
 Raw workflow/status files and captured board/probe outputs are retained locally outside this source checkpoint. Historical links to those artifacts require the original workspace; the committed roadmap, design and change log remain the continuation guide.
 

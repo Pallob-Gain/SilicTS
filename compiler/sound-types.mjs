@@ -59,6 +59,24 @@ export class SoundTypes {
 		try {
 		if (!type) return { kind: 'unknown' };
 		if (substitutions.has(type)) return substitutions.get(type);
+		// The checker can leave a conditional alias on an uninstantiated
+		// method even when we know its receiver's exact numeric argument.
+		// Prove T extends U ? T : ... only for an unchanged, concrete T.
+		// Never substitute a widened number or a structurally forged view.
+		if (type.flags & ts.TypeFlags.Conditional) {
+			const actual = substitutions.get(type.checkType);
+			const { checkType, node } = type.root;
+			if ((actual?.kind === 'native' || actual?.nativeOrigin === 'PackedArray' && actual.args?.[0]?.kind === 'native')
+				&& actual.type && actual === this.type(actual.type)
+				&& (checkType.flags & ts.TypeFlags.TypeParameter) && checkType.symbol
+				&& ts.isTypeReferenceNode(node.trueType) && !node.trueType.typeArguments
+				&& this.symbol(node.trueType.typeName) === checkType.symbol
+				&& this.checker.isTypeAssignableTo(actual.type, type.extendsType)) return actual;
+		}
+		// NoInfer<T> affects inference only. TypeScript represents it as a
+		// substitution with the top constraint. Retain T's exact contract.
+		if ((type.flags & ts.TypeFlags.Substitution) && (type.constraint?.flags & ts.TypeFlags.Unknown))
+			return this.type(type.baseType, substitutions);
 		let cache = this.typeCache;
 		if (substitutions.size) { cache = this.boundTypeCache.get(substitutions); if (!cache) this.boundTypeCache.set(substitutions, cache = new Map()); }
 		if (cache.has(type)) return cache.get(type);
@@ -585,10 +603,15 @@ export class SoundTypes {
 		if(target.nativeOrigin==='Map' && target.symbol?.name==='ReadonlyMap' && source.nativeOrigin==='Map' && source.args.length===2 && target.args.length===2) return this.assignable(source.args[0],target.args[0],new Set(state),path+'readonly map key: ') ?? this.assignable(target.args[0],source.args[0],new Set(state),path+'readonly map key is invariant: ') ?? this.assignable(source.args[1],target.args[1],new Set(state),path+'readonly map value: ');
 		if(target.nativeOrigin==='Set' && target.symbol?.name==='ReadonlySet' && source.nativeOrigin==='Set' && source.args.length===1 && target.args.length===1)return this.assignable(source.args[0],target.args[0],new Set(state),path+'readonly set element: ') ?? this.assignable(target.args[0],source.args[0],new Set(state),path+'readonly set input is invariant: ');
 		if (source.symbol === target.symbol && source.args.length && target.args.length) {
+			// The SDK iterator results only expose T through readonly value. A Map's
+			// [K,V] can therefore be read as readonly [K,V] by an iterable consumer.
+			// Keep checking the actual properties and do not trust user lookalikes.
+			const readonlyResult = this.trustedIntrinsics.has(target.symbol) &&
+				['IteratorYieldResult', 'IteratorReturnResult'].includes(target.symbol.name);
 			// Conservative invariance also covers Map, Set, Signal, Shared and native generic handles.
 			for (let index = 0; index < target.args.length; index++) {
 				const issue = this.assignable(source.args[index], target.args[index], new Set(state), path + 'type argument: ') ??
-					((target.symbol?.name==='ReadonlyMap' && target.nativeOrigin==='Map' && index===1 || ['ArrayIterator','MapIterator','SetIterator','StringIterator'].includes(target.nativeOrigin) && index===0) ? undefined : this.assignable(target.args[index], source.args[index], new Set(state), path + 'generic type argument is invariant: '));
+					(readonlyResult ? undefined : this.assignable(target.args[index], source.args[index], new Set(state), path + 'generic type argument is invariant: '));
 				if (issue) return issue;
 			}
 		}

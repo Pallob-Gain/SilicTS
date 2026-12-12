@@ -8,6 +8,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { FontAssets, MAX_FONT_BYTES, preflightTrueType } from '../compiler/fonts.mjs';
 import { packageSections } from './package-sections.mjs';
+import { assertSameArtifact } from './asset-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), output = join(root, 'out');
 const directory = process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(root, '.cache/vendor/lvgl');
@@ -91,6 +92,8 @@ test('explicit normal/bold mappings, imported aliases and content deduplication 
 	assert.deepEqual(metadata.families, [{ normal: 0, bold: 1 }, { normal: 0, bold: 0 }]);
 	assert.deepEqual(metadata.refs, [{ widget: 0, family: 0 }, { widget: 1, family: 1 }, { widget: 2, family: 0 }]);
 	assert.deepEqual(fonts(compile('fontFamily:{normal:regular}').binary).families, [{ normal: 0, bold: 0 }]);
+	const normalOnly = compile('fontFamily:family', { prefix: 'const family={normal:regular} as const;' });
+	assert.deepEqual(fonts(normalOnly.binary).families, [{ normal: 0, bold: 0 }]);
 });
 
 test('external font sidecars contain original bounded bytes and full checksums', () => {
@@ -102,7 +105,7 @@ test('external font sidecars contain original bounded bytes and full checksums',
 		assert.equal(face.path, result.assets[index].path); assert.equal(face.byteLength, result.assets[index].data.length);
 		assert.equal(face.crc32, crc32(result.assets[index].data));
 	}
-	assert.deepEqual(compile('fontFamily:{normal:regular,bold}', { assets: 'external' }), result);
+	assertSameArtifact(compile('fontFamily:{normal:regular,bold}', { assets: 'external' }), result);
 });
 
 test('native controls accept inherited or explicit font families', () => {
@@ -114,12 +117,13 @@ test('native controls accept inherited or explicit font families', () => {
 test('font values cannot be forged, read dynamically, or imported through unsupported forms', () => {
 	for (const style of ['fontFamily:"regular.ttf"', 'fontFamily:{normal:"regular.ttf"}', 'fontFamily:{bold:regular}'])
 		assert.throws(() => compile(style), /FontFamily|FontSource|normal/);
-	assert.throws(() => compile('fontFamily:fake', { prefix: 'const fake={} as import("@silicts/ui").FontSource;' }), /fontFamily requires/);
+	assert.throws(() => compile('fontFamily:fake', { prefix: 'const fake={} as import("@silicts/ui").FontSource;' }),
+		/Unsafe type assertion: missing property __silictsFontSource/);
 	assert.throws(() => compile('fontFamily:missing', { imports: `import missing from './missing.ttf';` }), /Cannot compile font/);
 	assert.throws(() => compile('fontFamily:named', { imports: `import {default as named} from './regular.ttf';` }), /relative default import/);
 	assert.throws(() => compile('fontFamily:absolute', { imports: `import absolute from 'external.ttf';` }), /relative default import/);
 	assert.throws(() => compile('fontFamily:regular', { prefix: 'console.log(regular);' }), /Unsupported|Unknown|runtime|value|scalar/i);
-	assert.throws(() => compile('fontFamily:family', { prefix: 'const family={normal:regular};console.log(family);' }), /Unsupported|Unknown|runtime|value|scalar/i);
+	assert.throws(() => compile('fontFamily:family', { prefix: 'const family={normal:regular};console.log(family);' }), /scalar configuration values/);
 	assert.throws(() => compileSourceArtifact(`import {View} from '@silicts/ui';import regular from './regular.ttf';export function App(){return <View style={{fontFamily:regular}}/>;}`, { fileName: join(temporary, 'app.tsx') }), /main.ts bootstrap/);
 	assert.throws(() => compile('fontFamily:regular,fontSize:257'), /fontSize.*256/);
 	assert.doesNotThrow(() => compile('fontFamily:regular,fontSize:256'));

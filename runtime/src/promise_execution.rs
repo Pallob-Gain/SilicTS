@@ -9,17 +9,6 @@ impl Machine<'_> {
             .values
             .operation(operation, &args.iter().collect::<Vec<_>>(), other)
     }
-    fn resolved_promise(
-        &mut self,
-        value: Value,
-    ) -> Result<Rc<std::cell::RefCell<async_state::Promise>>> {
-        if let Value::Promise(promise) = value {
-            return Ok(promise);
-        }
-        let promise = self.native.asynchronous.promise()?;
-        async_state::settle(&promise, value, false);
-        Ok(promise)
-    }
     fn aggregate_error(values: Value) -> Value {
         Value::Error(Rc::new(ErrorValue {
             name: "AggregateError",
@@ -99,7 +88,7 @@ impl Machine<'_> {
                 let value = array.borrow().items[index]
                     .clone()
                     .unwrap_or(Value::Undefined);
-                let waiting = self.resolved_promise(value)?;
+                let waiting = self.native.asynchronous.settled_promise(value, false)?;
                 self.native.asynchronous.reaction(
                     waiting,
                     ReactionAction::Collect {
@@ -151,7 +140,7 @@ impl Machine<'_> {
                         Ok(result) => {
                             // PromiseResolve(result).then(valueThunk/thrower) is adopted by
                             // the outer reaction; these are distinct JS microtasks.
-                            let waiting = self.resolved_promise(result)?;
+                            let waiting = self.native.asynchronous.settled_promise(result, false)?;
                             let inner = self.native.asynchronous.promise()?;
                             self.native.asynchronous.reaction(
                                 waiting,
@@ -188,7 +177,7 @@ impl Machine<'_> {
                 };
                 // Reactions remain attached to every input even after early completion,
                 // so later rejections are observed and no user work is cancelled.
-                if !matches!(async_state::settlement(&completion), Settlement::Pending) {
+                if completion.borrow().ready() {
                     return Ok(());
                 }
                 if kind == 3 || (kind == 2 && rejected) || (kind == 5 && !rejected) {

@@ -327,7 +327,7 @@ fn tx_limit_is_aggregate_across_ports_and_fault_discards_pending_output() {
     let mut package = serial_package();
     package
         .constants
-        .push(Value::String("x".repeat(MAX_SERIAL_TX_BYTES)));
+        .push(Value::String("x".repeat(MAX_SERIAL_TX_BYTES).into()));
     let mut other = uart();
     other.port = 2;
     other.tx = 4;

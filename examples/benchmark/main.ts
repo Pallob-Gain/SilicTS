@@ -5,7 +5,8 @@ import type { JsonValue } from '@silicts/json';
 
 // Each case grows its operation count until one timed run lasts at least
 // TARGET_MICROS, so a round stays near two seconds on an ESP32-S3 and on a
-// desktop alike. Reported values subtract the empty loop's cost per step.
+// desktop alike. Repeated loop cases subtract the empty loop cost. The fixed
+// map sample reports inclusive time per output element, allocation included.
 const TARGET_MICROS = 50000;
 /** A multiple of ARRAY_SIZE, so array passes always cover whole arrays. */
 const MAX_OPERATIONS = 1048576;
@@ -196,6 +197,30 @@ function arrayForOf(count: number): number {
 	return elapsed;
 }
 
+function arrayMap(): number {
+	const input = values;
+	const started = timer.getMicroseconds();
+	const mapped = input.map((sample, index) => sample * 2 + index);
+	const elapsed = timer.getMicroseconds() - started;
+	if (mapped.length !== ARRAY_SIZE || mapped[ARRAY_SIZE - 1] !== (ARRAY_SIZE - 1) * 3)
+		throw new Error('Invalid mapped samples');
+	sink += mapped[0] + mapped[ARRAY_SIZE - 1];
+	return elapsed / ARRAY_SIZE;
+}
+
+function readClock(count: number): number {
+	let sum = 0;
+	let last = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		last = timer.getMicroseconds();
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum + last;
+	return elapsed;
+}
+
 function stringEquals(count: number): number {
 	const word = holder.word;
 	let sum = 0;
@@ -320,6 +345,22 @@ function jsonParse(count: number): number {
 	return elapsed;
 }
 
+interface Device { id: number; name: string; on: boolean }
+function jsonTyped(count: number): number {
+	const text = holder.text;
+	let latest = JSON.parse<Device>(text);
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		latest = JSON.parse<Device>(text);
+		sum += i;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	if (latest.id !== 7 || latest.name !== 'lamp' || !latest.on) throw new Error('Invalid typed device');
+	sink += sum + latest.id;
+	return elapsed;
+}
+
 /** Returns microseconds per operation from the first run reaching TARGET_MICROS. */
 function measure(run: (count: number) => number, first: number): number {
 	let count = first;
@@ -362,6 +403,9 @@ function runRound(): void {
 	report('buffer-readInt16LE', measure(bufferReadInt16, 16) - loop);
 	report('class-allocation', measure(classAllocation, 16) - loop);
 	report('json-parse', measure(jsonParse, 16) - loop);
+	report('json-typed', measure(jsonTyped, 16) - loop);
+	report('array-map-inclusive', arrayMap());
+	report('clock-read', measure(readClock, 16) - loop);
 	report('round-ms', (timer.getMicroseconds() - started) / 1000);
 }
 

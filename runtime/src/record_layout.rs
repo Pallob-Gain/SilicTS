@@ -5,18 +5,14 @@ use std::rc::Rc;
 pub(crate) const MAX_FIELDS: usize = 64;
 const MAX_KEY_BYTES: usize = 4096;
 
-#[derive(Debug)]
-pub(crate) struct Field {
-    pub key: Rc<str>,
-    pub kind: u8,
-    pub offset: u16,
-}
+use super::aot::FixedField as Field;
+use std::borrow::Cow;
 
 /// Immutable, checked metadata shared by every record created from one hint.
 /// The wire format contains names and kinds only; offsets are always derived.
 #[derive(Debug)]
 pub(crate) struct Layout {
-    fields: Box<[Field]>,
+    fields: Cow<'static, [Field]>,
     byte_len: usize,
     storage_bytes: usize,
 }
@@ -29,7 +25,7 @@ impl Layout {
         let mut bytes = 0usize;
         let mut keys = 0usize;
         for (key, kind) in fields {
-            let width = width(kind).ok_or("invalid packed record field kind")?;
+            let width = Field::width(kind).ok_or("invalid packed record field kind")?;
             keys = keys.saturating_add(key.len());
             if key.is_empty() || keys > MAX_KEY_BYTES {
                 return Err(
@@ -41,7 +37,7 @@ impl Layout {
             }
             bytes = (bytes + width - 1) & !(width - 1);
             output.push(Field {
-                key: Rc::from(key),
+                key: Cow::Owned(key),
                 kind,
                 offset: bytes as u16,
             });
@@ -52,13 +48,20 @@ impl Layout {
             return Err("packed record storage exceeds 512 bytes".into());
         }
         let storage_bytes = std::mem::size_of::<Self>()
-            + output.len() * (std::mem::size_of::<Field>() + 2 * std::mem::size_of::<usize>())
+            + output.len() * std::mem::size_of::<Field>()
             + keys;
         Ok(Self {
-            fields: output.into_boxed_slice(),
+            fields: Cow::Owned(output),
             byte_len,
             storage_bytes,
         })
+    }
+    pub(crate) fn linked(layout: &super::aot::FixedLayout) -> Self {
+        Self {
+            fields: Cow::Borrowed(layout.fields),
+            byte_len: layout.byte_len,
+            storage_bytes: std::mem::size_of::<Self>(),
+        }
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -74,15 +77,7 @@ impl Layout {
     }
 }
 
-fn width(kind: u8) -> Option<usize> {
-    match kind {
-        1 | 2 | 12 => Some(1),
-        3 | 4 => Some(2),
-        5 | 6 | 9 => Some(4),
-        7 | 8 | 10 | 11 => Some(8),
-        _ => None,
-    }
-}
+
 // Constant comparisons avoid a variable 64-bit shift on 32-bit MCUs. Float
 // fields accept every bit pattern, including signed zero and NaN payloads.
 #[inline(always)]
@@ -202,6 +197,13 @@ impl Packed {
         self.key_bytes += key.len() as u16;
         true
     }
+    // The layout proves alignment and bounds. A lease may only write the
+    // exact field width; adjacent fields can occupy the rest of the word.
+    pub(crate) fn scalar_slot(&mut self, index: usize, kind: u8) -> Option<*mut u8> {
+        if !self.scalar_kind_at(index, kind) { return None; }
+        let offset = usize::from(self.layout.fields[index].offset);
+        Some(self.words.as_mut_ptr().cast::<u8>().wrapping_add(offset))
+    }
     pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
         index < self.len() && self.layout.fields[index].kind == kind
     }
@@ -226,12 +228,14 @@ impl Packed {
         Self::write_field(&mut self.words, field, bits);
         true
     }
+    #[cfg(test)]
     pub fn native_scalar(&self, key: &str, kind: u8) -> Option<u64> {
         let index = self.layout.fields[..self.len()]
             .iter()
             .position(|field| &*field.key == key)?;
         self.native_scalar_at(index, kind)
     }
+    #[cfg(test)]
     pub fn set_native_scalar(&mut self, key: &str, kind: u8, bits: u64) -> bool {
         let Some(index) = self.layout.fields[..self.len()]
             .iter()

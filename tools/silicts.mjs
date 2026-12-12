@@ -378,6 +378,9 @@ async function main() {
 		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune, packageVersion: CURRENT_PACKAGE_VERSION });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
+		for (const warning of artifact.warnings) {
+			console.warn(`${warning.file}:${warning.line}:${warning.column}: warning ${warning.code}: ${warning.message}`);
+		}
 		await publishArtifact(output, artifact);
 		console.log(`Compiled ${options.input}\n${output} (${artifact.binary.length} bytes)`);
 		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} bytes in ${join(dirname(output), "assets")}`);

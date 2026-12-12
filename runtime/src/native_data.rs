@@ -148,7 +148,7 @@ impl OwnedData {
             Self::Null => Value::Null,
             Self::Boolean(value) => Value::Bool(value),
             Self::Number(value) => Value::Number(value),
-            Self::String(value) => Value::String(value),
+            Self::String(value) => Value::String(value.into()),
             Self::Array(values) => {
                 let mut items = Vec::with_capacity(values.len());
                 for value in values {
@@ -387,7 +387,7 @@ mod tests {
                     status().metadata().into_managed(&mut registry, 0).unwrap()
                 } else {
                     registry
-                        .operation(129, &[&Value::String(status().metadata().legacy_json())], 0)
+                        .operation(129, &[&Value::String(status().metadata().legacy_json().into())], 0)
                         .unwrap()
                 };
                 std::hint::black_box(result);
@@ -397,7 +397,7 @@ mod tests {
                 status().metadata().into_managed(&mut registry, 0).unwrap()
             } else {
                 registry
-                    .operation(129, &[&Value::String(status().metadata().legacy_json())], 0)
+                    .operation(129, &[&Value::String(status().metadata().legacy_json().into())], 0)
                     .unwrap()
             };
             output.push(registry.operation(128, &[&result], 0).unwrap());

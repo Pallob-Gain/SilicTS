@@ -14,15 +14,10 @@
 // listening (muted, or dropping its own echo) the call keeps sending silence in
 // real time from one prebuilt frame of 512 ms.
 //
-// Audio deltas are the only large messages. They are never parsed as JSON: the
-// base64 text is located with native string searches and decoded by
-// Buffer.write in slices, so TypeScript touches a few bytes per message. Events
-// are told apart by their type before anything else is read, and the fields the
-// robot needs are read in place. Only rare delegation and error events go
-// through the recoverable @silicts/json parser, which takes the board about
-// half a second for 3 KiB.
-import { tryParse, limits } from '@silicts/json';
-import type { JsonValue, JsonObject } from '@silicts/json';
+// Compact audio deltas take the direct Buffer path. Decode only the fields
+// used by the remaining events. Large messages and session echoes that hit
+// decoder limits keep the windowed Buffer path, including audio backpressure.
+import { decode, limits } from '@silicts/json';
 import { timer } from '@silicts/system';
 import { connect } from '@silicts/websocket/client';
 import type { ClientWebSocket, RawMessage, Headers } from '@silicts/websocket/client';
@@ -508,7 +503,7 @@ function escaped(message: Buffer, start: number, quote: number): boolean {
 /**
  * The text of string field `name`, or null when the message has none. Simple
  * escapes are decoded here; text with \u escapes, which may pair surrogates,
- * returns null so that the caller can use the JSON parser instead.
+ * returns null. Bounded transcripts already went through the typed decoder.
  */
 function textValue(message: Buffer, length: number, name: string): string | null {
 	const at = stringValue(message, length, name, 0);
@@ -578,59 +573,70 @@ function put(call: Call, bytes: number): void {
 	call.size += bytes;
 }
 
-/**
- * Handle one server event. Only the rare delegation and error events go through
- * the JSON parser; everything else, session.started included (it echoes the
- * whole session and takes the board over a second to parse), is read in place.
- */
+interface Usage { seconds?: number | null }
+interface SessionError { message?: string | null; code?: string | number | null }
+interface Delegation { id?: string | null; target?: string | null }
+
+type ServerEvent =
+	| { type: 'session.started' }
+	| { type: 'session.output_audio.delta' } // Read base64 directly from the original bytes.
+	| { type: 'session.input_transcript.delta'; delta: string }
+	| { type: 'session.output_transcript.delta'; delta: string }
+	| { type: 'session.usage.updated'; usage?: Usage | null }
+	| { type: 'session.closed'; usage?: Usage | null; reason?: string | null }
+	| { type: 'session.delegation.created'; delegation?: Delegation | null }
+	| { type: 'error'; error?: SessionError | null };
+
+/** Decode the event envelope once. Unrecognized variants do not change the call. */
 async function handle(call: Call, message: Buffer, length: number): Promise<void> {
+	if (length > limits.maxLength) return handleLarge(call, message, length);
+	const parsed = decode<ServerEvent>(message.toString('utf8', 0, length));
+	if (!parsed.ok) {
+		if (parsed.code === 'limit') return handleLarge(call, message, length);
+		if (parsed.code !== 'variant') console.log('Unreadable event:', parsed.code, parsed.path, parsed.offset);
+		return;
+	}
+	const event = parsed.value;
+	if (event.type === 'session.output_audio.delta') {
+		await audioDelta(call, message, length);
+	} else if (event.type === 'session.input_transcript.delta' || event.type === 'session.output_transcript.delta') {
+		transcript(call, event.type === 'session.input_transcript.delta', event.delta);
+	} else if (event.type === 'session.started') {
+		call.started = true;
+		changed(call);
+	} else if (event.type === 'session.usage.updated' || event.type === 'session.closed') {
+		const seconds = event.usage?.seconds;
+		if (typeof seconds === 'number' && seconds >= 0) call.seconds = seconds;
+		if (event.type === 'session.closed') ended(call, event.reason ?? '');
+	} else if (event.type === 'error') {
+		serverError(call, errorMessage(event.error));
+	} else if (event.type === 'session.delegation.created') {
+		await delegated(call, event.delegation);
+	}
+}
+
+/** Keep large frames out of a single string and respect the playback ring's capacity. */
+async function handleLarge(call: Call, message: Buffer, length: number): Promise<void> {
 	const type = eventType(message, length);
 	if (type === 'session.output_audio.delta') {
 		await audioDelta(call, message, length);
 	} else if (type === 'session.input_transcript.delta' || type === 'session.output_transcript.delta') {
-		const user = type === 'session.input_transcript.delta';
 		const delta = textValue(message, length, 'delta');
-		if (delta !== null) {
-			transcript(call, user, delta);
-		} else if (length <= limits.maxLength) {
-			const fields = parse(message, length);
-			if (fields !== null && typeof fields.delta === 'string') transcript(call, user, fields.delta);
-		}
+		if (delta !== null) transcript(call, type === 'session.input_transcript.delta', delta);
 	} else if (type === 'session.started') {
 		call.started = true;
 		changed(call);
-	} else if (type === 'session.usage.updated') {
+	} else if (type === 'session.usage.updated' || type === 'session.closed') {
 		usage(call, message, length);
-	} else if (type === 'session.closed') {
-		// The closing event carries the final billed usage.
-		usage(call, message, length);
-		ended(call, shortValue(message, length, 'reason'));
+		if (type === 'session.closed') ended(call, shortValue(message, length, 'reason'));
 	} else if (type === 'session.delegation.created' || type === 'error') {
-		const fields = length <= limits.maxLength ? parse(message, length) : null;
-		if (fields === null) {
-			console.log('Skipped a', length, 'byte', type, 'event');
-		} else if (type === 'error') {
-			serverError(call, errorMessage(fields.error));
-		} else {
-			await delegated(call, fields.delegation);
-		}
+		console.log('Skipped a', length, 'byte', type, 'event');
 	}
 }
 
 function transcript(call: Call, user: boolean, text: string): void {
 	if (user) call.lastHeard = timer.getMicroseconds();
 	call.listener.transcript(user, text);
-}
-
-/** A small event as a JSON object, or null. */
-function parse(message: Buffer, length: number): JsonObject | null {
-	const parsed = tryParse(message.toString('utf8', 0, length));
-	const event = parsed.value;
-	if (!parsed.ok || event === null || typeof event !== 'object' || Array.isArray(event)) {
-		console.log('Unreadable message:', parsed.error);
-		return null;
-	}
-	return event;
 }
 
 function serverError(call: Call, text: string): void {
@@ -659,13 +665,9 @@ function ended(call: Call, reason: string): void {
 	changed(call);
 }
 
-function errorMessage(error: JsonValue | undefined): string {
-	if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
-		const message = error.message;
-		if (typeof message === 'string' && message !== '') return message;
-		const code = error.code;
-		if (typeof code === 'string') return code;
-	}
+function errorMessage(error: SessionError | null | undefined): string {
+	if (error?.message) return error.message;
+	if (typeof error?.code === 'string') return error.code;
 	return 'Server error';
 }
 
@@ -681,8 +683,8 @@ function closedText(reason: string): string {
  * tools, so it tells the model to answer by itself. Responses delegations are
  * answered by the backend model and need nothing from the device.
  */
-async function delegated(call: Call, delegation: JsonValue | undefined): Promise<void> {
-	if (delegation === null || typeof delegation !== 'object' || Array.isArray(delegation)) return;
+async function delegated(call: Call, delegation: Delegation | null | undefined): Promise<void> {
+	if (delegation === null || delegation === undefined) return;
 	const id = delegation.id;
 	const ws = call.ws;
 	if (delegation.target !== 'client' || typeof id !== 'string' || ws === null || ws.closed) return;

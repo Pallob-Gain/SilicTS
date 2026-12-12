@@ -18,7 +18,7 @@ import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
-import { firmwareFeatures, firmwareComponents, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -265,7 +265,7 @@ export async function buildFirmware(options) {
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
-	const {cargoFeatures}=firmwareComponents(features,{nativeImports:description.nativeImports??[],valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const cargoFeatures=[];
 	// Old packages have no font table. Only that compatibility path embeds the
 	// renderer's pinned builtins; new GUI packages supply their selected faces.
 	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');
@@ -312,6 +312,15 @@ export async function buildFirmware(options) {
 		// each AOT function and its literal pool together in larger SDK programs.
 		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
 	}
+	cargoFeatures.push(...firmwareComponents(features,{nativeImports:description.nativeImports??[],lowering,nativeDataProof:description.nativeDataProof,valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).cargoFeatures);
+	if(mode==='aot' && buildOptions.performance.profile==='speed') {
+		if(cargoFeatures.includes('packed-records'))cargoFeatures.push('reuse-scalar-block');
+		if(cargoFeatures.includes('number-lists'))cargoFeatures.push('reuse-list-block');
+	}
+	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
+	cargoFeatures.push(...firmwareFixedValueFeatures(lowering,description.valueOperations,description.languageFeatures));
+	const cycleCollector=firmwareCycleCollector(lowering,description,native.libraries);
+	if(cycleCollector==='omitted-acyclic-v1')cargoFeatures.push('fixed-no-cycle-collector');
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -377,6 +386,8 @@ export async function buildFirmware(options) {
 	manifest.ownerLoopProfiling=Boolean(touchProfileSources.length);
 	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
+	manifest.cycleCollector=cycleCollector;
+	manifest.nativeData=cargoFeatures.includes('native-data');
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
 	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};
 	if(networkSelection)manifest.networkSelection=networkSelection;

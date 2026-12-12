@@ -2,9 +2,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
+
+test('only verified acyclic fixed packages can omit cycle collection', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, nativeLibraries: [], cycleCollector: 'omitted-acyclic-v1' };
+	const scalar = {
+		collectorProof: { kind: 'acyclic-v1', nativeImportCount: 1 },
+		nativeImports: [{ name: 'uvm.clock.microseconds', version: 1 }],
+		application: {}, widgets: [], languageFeatures: [], valueOperations: [32, 44, 96, 115],
+	};
+	const choose = (description, lowering = fixed) => firmwareCycleCollector(lowering, description, lowering.nativeLibraries);
+	assert.equal(choose(scalar), fixed.cycleCollector);
+	assert.equal(choose({ ...scalar, valueOperations: [6, 7, 211, 212, 213],
+		languageFeatures: ['packed-records'] }), fixed.cycleCollector);
+	for (const change of [
+		{ collectorProof: undefined }, { collectorProof: { kind: 'scalar-v2', nativeImportCount: 1 } },
+		{ nativeImports: [] }, { widgets: [{}] }, { languageFeatures: ['packed-records', 'generators'] },
+		{ application: { interrupts: [{}] } }, { application: { uarts: [{ onData: 0 }] } },
+		{ valueOperations: undefined }, { valueOperations: [32, 32] }, { valueOperations: [0] },
+		{ valueOperations: [76] }, { valueOperations: [129] }, { valueOperations: [5, 6, 212] },
+	]) assert.equal(choose({ ...scalar, ...change }), 'retained');
+	for (const change of [{ aotAbiVersion: 8 }, { legacyLowering: true }, { nativeLibraries: ['external'] }])
+		assert.equal(choose(scalar, { ...fixed, ...change }), 'retained');
+	assert.equal(firmwareCycleCollector(undefined, scalar, []), 'retained');
+	const clean = '42000100 T uvm_runtime::NativeState::release_managed_values';
+	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, scalar, clean));
+	assert.throws(() => validateFirmwareCycleCollector({ ...fixed, mode: 'vm' }, scalar, clean), /policy disagrees/);
+	assert.throws(() => validateFirmwareCycleCollector(fixed, { ...scalar, collectorProof: undefined }, clean), /policy disagrees/);
+	for (const name of ['uvm_runtime::gc::Graph::trace', '<uvm_runtime::gc::Node>::clear',
+		'uvm_runtime::NativeState::collect_cycles_when_due::h123', '<uvm_runtime::Runtime>::collect_cycles'])
+		assert.throws(() => validateFirmwareCycleCollector(fixed, scalar, clean + '\n42000200 t ' + name), /collector symbols/);
+});
 
 test('resolved firmware configuration must preserve PSRAM even without display components', () => {
 	const valid = { SPIRAM: true, SPIRAM_MODE_OCT: true, SPIRAM_USE_MALLOC: true, STDATOMIC_S32C1I_SPIRAM_WORKAROUND: true };
@@ -88,6 +118,25 @@ test('SSR snapshot is omitted from unrelated firmware; every build has the event
 	const audio = firmwareComponents({ ...headless, audio: true });
 	assert.equal(audio.cargoFeatures.includes('ssr'), false);
 	assert.equal(audio.cargoFeatures.includes('native-data'), true);
+});
+
+test('fixed object dispatch is reduced only for verified typed packages with complete selectors', () => {
+	const typed = { aotAbiVersion: 9, legacyLowering: false };
+	const reduced = ['fixed-data-properties'];
+	assert.deepEqual(firmwareFixedObjectFeatures(typed, []), reduced);
+	// Ordinary objects, getter probes, is-object, packed records and lists do
+	// not create descriptors, classes, prototypes or private slots.
+	assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, 1, 2, 18, 19, 29, 32, 44, 47, 128, 208, 212]), reduced);
+	for (const op of [20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 45, 46, 132]) {
+		assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, op, 208]), [], 'retain selector ' + op);
+	}
+	for (const metadata of [undefined, null, '0', [-1], [65536], [2, 1], [1, 1], new Array(1)]) {
+		assert.deepEqual(firmwareFixedObjectFeatures(typed, metadata), []);
+	}
+	for (const lowering of [undefined, {}, { aotAbiVersion: 8, legacyLowering: false },
+		{ aotAbiVersion: 8, legacyLowering: true }, { aotAbiVersion: 9, legacyLowering: true }]) {
+		assert.deepEqual(firmwareFixedObjectFeatures(lowering, []), []);
+	}
 });
 
 test('loose equality firmware selects only the required numeric or coercion helpers', () => {
@@ -358,4 +407,65 @@ test('firmware never selects runtime simulation inputs, in ordinary or test-mode
 	const renderer = read('platforms/lvgl/Cargo.toml');
 	assert.match(renderer.slice(renderer.indexOf('[dev-dependencies]')), /^uvm-runtime = /m);
 	assert.doesNotMatch(renderer.slice(0, renderer.indexOf('[dev-dependencies]')), /uvm-runtime/);
+});
+
+test('fixed native metadata follows verified reply types and retains legacy fallbacks', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const withoutData = { version: 1, importCount: 1, required: false };
+	const withData = { ...withoutData, required: true };
+	const selected = (description, lowering) => firmwareComponents(firmwareFeatures(description),
+		{ ...description, lowering }).cargoFeatures.includes('native-data');
+	for (const name of ['silicts.fs.read', 'silicts.audio.write', 'silicts.tcp.connect']) {
+		const app = { nativeImports: [{ name, version: 1 }], nativeDataProof: withoutData };
+		assert.equal(selected(app, fixed), false);
+		for (const proof of [undefined, { ...withoutData, importCount: 2 }, { ...withoutData, version: 2 },
+			{ ...withoutData, required: 0 }, withData])
+			assert.equal(selected({ ...app, nativeDataProof: proof }, fixed), true);
+		assert.equal(selected(app), true);
+		assert.equal(selected(app, { aotAbiVersion: 8, legacyLowering: true }), true);
+		const manifest = { ...fixed, nativeData: false };
+		assert.doesNotThrow(() => validateFirmwareNativeData(manifest, app, '42000000 t uvm_runtime::native_data::OwnedData::into_managed'));
+		assert.throws(() => validateFirmwareNativeData(manifest, { ...app, nativeDataProof: withData }, ''), /disagrees/);
+		for (const symbol of ['uvm_runtime::native_data::Reader::value',
+			'<uvm_runtime::native_data::OwnedData>::materialize', 'uvm_esp32s3::audio::decode_status'])
+			assert.throws(() => validateFirmwareNativeData(manifest, app, '42000000 T ' + symbol), /decoder was linked/);
+	}
+	for (const name of ['silicts.fs.stat', 'silicts.audio.encoded.info', 'silicts.http.info', 'uvm.resource.info'])
+		assert.equal(selected({ nativeImports: [{ name, version: 2 }], nativeDataProof: withData }, fixed), true);
+});
+
+test('JSON readers and writer are independent firmware dependencies', () => {
+	const app = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	const select = (...valueOperations) => firmwareComponents(app, { valueOperations }).cargoFeatures;
+	assert.deepEqual(select(), []);
+	assert.deepEqual(select(128), ['json-stringify']);
+	assert.deepEqual(select(129), ['json-parse']);
+	assert.deepEqual(select(209, 210), ['json-decode']);
+	assert.deepEqual(select(128, 129, 209), ['json-decode', 'json-stringify', 'json-parse']);
+});
+
+test('compact arrays and typed pop keep native number list storage', () => {
+	const app = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [5, 6, 7]}).cargoFeatures, []);
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [6, 7, 212]}).cargoFeatures, ['number-lists']);
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [213]}).cargoFeatures, ['number-lists']);
+});
+
+test('verified value families are independently removed, preserving implicit iterator calls', () => {
+	const fixed = { aotAbiVersion: 9, legacyLowering: false };
+	const families = [["array-ends",6,9],["array-transforms",10,16],["property-reflection",3,4],["pow",44,44],["string-methods",64,79],["math",96,115],["collections",160,179]];
+	const all = families.map(([key]) => 'fixed-no-' + key);
+	assert.deepEqual(firmwareFixedValueFeatures(fixed, [], []), all);
+	for (const [key, first, last] of families) {
+		for (let op = first; op <= last; op++)
+			assert.deepEqual(firmwareFixedValueFeatures(fixed, [op], []), all.filter(name => name !== 'fixed-no-' + key));
+	}
+	for (const op of [17, 48])
+		assert.ok(!firmwareFixedValueFeatures(fixed, [op], []).includes('fixed-no-property-reflection'));
+	assert.deepEqual(firmwareFixedValueFeatures(fixed, [2, 5, 128], ['generators']), all);
+	for (const [ops, features] of [[[222], []], [[], ['iterator-protocols']]])
+		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
+	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],
+		[{ ...fixed, legacyLowering: true }, [], []], [{ ...fixed, aotAbiVersion: 8 }, [], []]])
+		assert.deepEqual(firmwareFixedValueFeatures(...metadata), []);
 });

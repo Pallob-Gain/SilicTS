@@ -30,7 +30,10 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 
 
 test('dynamic numeric updates honor ECMAScript whitespace without selecting BigInt',()=>{
-	const source=`let value:any='\\uFEFF4\\uFEFF';const previous=value++;console.log(previous,value);`;
+	// A union exercises ToNumeric without introducing a BigInt constant.
+	const source=`function increment(value:number|bigint){const previous=value++;console.log(previous,value);}
+	increment(Number('\\uFEFF4\\uFEFF'));`;
+	assert.throws(()=>compileSource("let value:any='4';value++;",{fileName:join(directory,'invalid.ts')}),/any is not supported/);
 	const id=sequence++,input=join(directory,`${id}.uvm`);
 	writeFileSync(input,compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'}));
 	const executable=join(root,'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');

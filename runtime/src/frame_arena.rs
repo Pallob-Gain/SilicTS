@@ -1,0 +1,102 @@
+// SilicTS synchronous call-frame storage. Project license not selected.
+use super::{Result, Value};
+
+/// Frames grow in one owner-local vector. Each frame has a stable *index*,
+/// never a borrowed pointer across a call. Caller roots remain alive during
+/// a callee, including during callback re-entry and exception unwinding.
+#[derive(Default)]
+pub(super) struct Registers {
+    slots: Vec<Option<Value>>,
+    base: usize,
+}
+
+impl From<Vec<Option<Value>>> for Registers {
+    fn from(slots: Vec<Option<Value>>) -> Self {
+        Self { slots, base: 0 }
+    }
+}
+
+impl std::ops::Deref for Registers {
+    type Target = [Option<Value>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.slots[self.base..]
+    }
+}
+
+impl std::ops::DerefMut for Registers {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots[self.base..]
+    }
+}
+
+impl Registers {
+    /// The verifier and push_frame have already bounded depth, argument
+    /// window, number of registers and logical storage. Grow only at a new
+    /// high water mark, without geometric over-allocation on the device.
+    pub(super) fn enter(&mut self, args: std::ops::Range<usize>, size: usize) -> Result<usize> {
+        let caller = self.base;
+        let next = self.slots.len();
+        self.slots.try_reserve_exact(size).map_err(|_| "call frame allocation failed")?;
+        self.slots.extend_from_within(caller + args.start..caller + args.end);
+        self.slots.resize_with(next + size, || None);
+        self.base = next;
+        Ok(caller)
+    }
+
+    /// Drop every local before writing the result into the restored caller.
+    /// The backing allocation remains available to all subsequent calls.
+    pub(super) fn leave(&mut self, caller: usize) {
+        self.slots.truncate(self.base);
+        self.base = caller;
+    }
+
+    pub(super) fn suspend(&mut self) -> Vec<Option<Value>> {
+        // Only a root await or yield may suspend. SavedRegisters compacts a
+        // suspended frame to its live storage, excluding unused capacity.
+        debug_assert_eq!(self.base, 0);
+        std::mem::take(&mut self.slots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unwind_drops_all_active_frames_even_without_explicit_leave() {
+        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut regs = Registers::from(vec![Some(Value::Cell(root.clone()))]);
+            regs.enter(0..1, 5).unwrap();
+            regs.enter(0..1, 8).unwrap();
+            panic!("interrupt nested calls");
+        }));
+        assert!(result.is_err());
+        assert_eq!(std::rc::Rc::strong_count(&root), 1);
+    }
+
+    #[test]
+    fn nested_frames_reuse_storage_drop_roots_and_suspend_only_the_parent() {
+        let mut regs = Registers::from(vec![Some(Value::Number(5.)), None]);
+        let outer = regs.enter(0..1, 30).unwrap();
+        let text = crate::Str::from("child");
+        regs[1] = Some(Value::String(text.clone()));
+        let inner = regs.enter(1..2, 7).unwrap();
+        let pointer = regs.slots.as_ptr();
+        assert!(matches!(&regs[0], Some(Value::String(s)) if s.as_ptr() == text.as_ptr()));
+        regs[1] = Some(Value::Bool(true));
+        regs.leave(inner);
+        assert_eq!(regs.len(), 30);
+        assert!(matches!(regs[1], Some(Value::String(_))));
+        regs.leave(outer);
+        assert_eq!(&*regs, &[Some(Value::Number(5.)), None]);
+        let caller = regs.enter(0..0, 35).unwrap();
+        assert_eq!(regs.slots.as_ptr(), pointer);
+        assert!(regs.iter().all(Option::is_none));
+        regs.leave(caller);
+        assert_eq!(regs.suspend(), vec![Some(Value::Number(5.)), None]);
+        assert!(regs.is_empty());
+    }
+}

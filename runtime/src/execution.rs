@@ -8,14 +8,21 @@ impl Package {
     /// register. This never changes type verification or execution semantics.
     pub fn disable_register_checks_for_profiling(&mut self) {
         for function in &mut self.functions {
+            // The interpreter decodes final moves using the source register's
+            // representation. Unchecked profiling no longer has that table.
+            function.final_moves = Box::default();
             function.register_reps = None;
         }
     }
 }
 
+#[path = "frame_arena.rs"]
+mod frame_arena;
+use frame_arena::Registers;
+
 struct SuspendedFrame {
     function: usize,
-    registers: Vec<Option<Value>>,
+    base: usize,
     register_strings: usize,
     destination: usize,
 }
@@ -32,7 +39,7 @@ pub(super) struct Machine<'a> {
     live_strings: &'a mut usize,
     native: &'a mut NativeState,
     function_id: usize,
-    registers: Vec<Option<Value>>,
+    registers: Registers,
     register_strings: usize,
     // Invocation-local upper bound. Reads can release values, but cannot grow
     // the retained heap; every potentially mutating operation invalidates it.
@@ -246,18 +253,25 @@ impl Machine<'_> {
     }
 
     fn assign(&mut self, id: usize, value: Value) -> Result<()> {
+        let slot = self.assignment_slot(id, &value)?;
+        *slot = Some(value);
+        Ok(())
+    }
+
+    fn assignment_slot(&mut self, id: usize, value: &Value) -> Result<&mut Option<Value>> {
         // Arguments, catch slots and resume destinations are opaque in v38.
         // Check each computed value in its owning frame before publishing it.
         #[cfg(not(target_os = "espidf"))]
         if self.compiled.is_none() {
-            self.functions[self.function_id].check_register(id, &value, self.failure_pc())?;
+            self.functions[self.function_id].check_register(id, value, self.failure_pc())?;
         }
-        if value.string_bytes() > MAX_STRING_BYTES {
+        let incoming = value.string_bytes();
+        if incoming > MAX_STRING_BYTES {
             return Err("produced string exceeds 65536 bytes".into());
         }
         let destination = self.registers.get_mut(id).ok_or("invalid register")?;
         let previous = destination.as_ref().map_or(0, Value::string_bytes);
-        let next = self.register_strings - previous + value.string_bytes();
+        let next = self.register_strings - previous + incoming;
         if next > self.register_strings {
             let active = *self.live_strings + self.suspended_strings + next;
             let retained = self
@@ -276,8 +290,24 @@ impl Machine<'_> {
             }
         }
         self.register_strings = next;
-        *destination = Some(value);
-        Ok(())
+        Ok(destination)
+    }
+
+    // The source slot is never read, overwritten or suspended again. Its
+    // original byte charge stays in register_strings through frame exit.
+    // The destination still incurs the exact same charge and checks as a copy.
+    fn transfer_value(&mut self, destination: usize, source: usize) -> Result<()> {
+        let value = self.registers[source].take().expect("checked move source");
+        match self.assignment_slot(destination, &value) {
+            Ok(slot) => {
+                *slot = Some(value);
+                Ok(())
+            }
+            Err(error) => {
+                self.registers[source] = Some(value);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn condition(&mut self, register_id: usize) -> i32 {
@@ -360,31 +390,13 @@ impl Machine<'_> {
                 }
             }
         }
-        // Reuse the smallest emptied vector that already fits (see
-        // SPARE_REGISTERS); otherwise allocate exactly as without spares, so
-        // nothing is copied or grown.
-        let registers = target.registers;
-        let spares = &mut self.native.spare_registers;
-        let mut fit: Option<(usize, usize)> = None;
-        if SPARE_REGISTERS.contains(&registers) {
-            for (index, spare) in spares.iter().enumerate() {
-                let capacity = spare.capacity();
-                if capacity >= registers && fit.map_or(true, |(_, best)| capacity < best) {
-                    fit = Some((index, capacity));
-                }
-            }
-        }
-        let mut parameters = match fit {
-            Some((index, _)) => spares.remove(index),
-            None => Vec::with_capacity(registers),
-        };
-        parameters.resize(target.registers, None);
-        for (parameter, id) in range.enumerate() {
-            parameters[parameter] = Some(register(&self.registers, id)?.clone());
-        }
+        // Reserve both halves before switching frames. Once enter succeeds
+        // the caller descriptor must be installed without another allocation.
+        self.suspended.try_reserve(1).map_err(|_| "call frame allocation failed")?;
+        let base = self.registers.enter(range, target.registers)?;
         self.suspended.push(SuspendedFrame {
             function: self.function_id,
-            registers: std::mem::replace(&mut self.registers, parameters),
+            base,
             register_strings: self.register_strings,
             destination,
         });
@@ -428,16 +440,7 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
         self.suspended_strings -= caller.register_strings;
-        let mut spent = std::mem::replace(&mut self.registers, caller.registers);
-        spent.clear();
-        if SPARE_REGISTERS.contains(&spent.capacity()) {
-            // Oldest first: a full pool drops the spare unused the longest, so
-            // vectors that startup calls left behind make room for hot callees.
-            if self.native.spare_registers.len() == SPARE_REGISTER_VECTORS {
-                self.native.spare_registers.remove(0);
-            }
-            self.native.spare_registers.push(spent);
-        }
+        self.registers.leave(caller.base);
         self.register_strings = caller.register_strings;
         self.function_id = caller.function;
         match status {
@@ -471,7 +474,9 @@ impl Machine<'_> {
             }
             return self.generator_operation::<OPCODE>(a, b, c);
         }
-        if (35..=59).contains(&OPCODE) && self.native.collect_cycles_if_needed() {
+        if (matches!(OPCODE, 35..=59 | 72) || (OPCODE == 84 && c >> 16 == 1))
+            && self.native.collect_cycles_if_needed()
+        {
             self.retained_storage = None;
         }
         #[cfg(feature = "threading")]
@@ -531,8 +536,8 @@ impl Machine<'_> {
         // Clock reads return a scalar and cannot add owner-managed payload.
         // External completion/network/thread bytes are still checked separately
         // by retained_storage_bound, including arrivals during a platform read.
-        let fixed_native_storage =
-            OPCODE == 35 && matches!(self.imports.get(b), Some(native::Import::ClockMicroseconds));
+        let fixed_native_storage = matches!(OPCODE, 48 | 49)
+            || OPCODE == 35 && matches!(self.imports.get(b), Some(native::Import::ClockMicroseconds));
         // Canvas commands append into capacity charged and reserved at acquire.
         // They cannot grow the command/save-stack allocations; mounted only reads
         // a capability. Other native imports remain conservatively dirty.
@@ -561,7 +566,7 @@ impl Machine<'_> {
         // This is shared by the interpreter and every AOT opcode helper. Only
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
-        if (35..=59).contains(&OPCODE)
+        if matches!(OPCODE, 35..=59 | 72)
             && !fixed_native_storage
             // Reading a captured cell only clones existing roots. A returned
             // string is still charged by assign; cell writes remain dirty.
@@ -588,6 +593,13 @@ impl Machine<'_> {
                 Err(error) => self.trap(error),
             };
         }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        if OPCODE == 55 && matches!(b, 209 | 210) {
+            return match self.decode_json(a, b, c) {
+                Ok(status) => status,
+                Err(error) => self.trap(error),
+            };
+        }
         if OPCODE == 55 {
             return match self.value_operation(a, b, c) {
                 Ok(()) => OK,
@@ -601,6 +613,54 @@ impl Machine<'_> {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn number_window(&self, receiver: usize) -> Option<(*mut f64, u32)> {
+        let Value::List(list) = register(&self.registers, receiver).ok()? else { return None };
+        Some(list.window())
+    }
+
+    // Keep the native call's collection point and commit exactly once. A
+    // clock read has no arguments, captures, retained payload or async work.
+    pub(super) fn read_clock<const WALL: bool>(&mut self, destination: usize, out: &mut f64) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let sample = if WALL { self.native.wall_time_ms() } else { self.native.monotonic_us() };
+        let time = match sample {
+            Ok(time) => time,
+            Err(message) => return self.trap(message),
+        };
+        // Replacing a compiled clock's previous numeric sample cannot
+        // change ownership or byte charges. Initial and reused mixed slots
+        // still need ordinary assignment, as does checked interpretation.
+        if self.compiled.is_some() {
+            if let Some(Some(Value::Number(last))) = self.registers.get_mut(destination) {
+                *last = time;
+                *out = time;
+                return OK;
+            }
+        }
+        match self.assign(destination, Value::Number(time)) {
+            Ok(()) => {
+                *out = time;
+                OK
+            }
+            Err(message) => self.trap(message),
+        }
+    }
+
+    pub(super) fn byte_window(&self, receiver: usize) -> Option<(*const u8, u32)> {
+        buffers::byte_window(register(&self.registers, receiver).ok()?)
+    }
+
+    pub(super) fn packed_window(&self, receiver: usize, kind: u32) -> Option<(*const u8, u32)> {
+        buffers::packed_window(register(&self.registers, receiver).ok()?, kind)
+    }
+
+    pub(super) fn byte_store_window(&self, receiver: usize) -> Option<(*mut u8, u32)> {
+        buffers::byte_store_window(register(&self.registers, receiver).ok()?)
     }
 
     // Numeric array writes need no temporary key or argument window. As with
@@ -620,6 +680,97 @@ impl Machine<'_> {
         self.retained_storage = None;
         let other = active + self.native.non_value_storage_bytes();
         self.native.values.sequence_set(target, index, value, other)
+    }
+
+    // A successful lease is scoped to a native region with an invariant
+    // receiver and no other heap operations. See uvm_aot_scalar_field_slot.
+    pub(super) fn scalar_field_slot(&self, receiver: usize, operand: usize) -> Option<*mut u8> {
+        let kind = (operand >> 16) as u8;
+        if operand >> 24 > 64 { return None; }
+        let Value::String(key) = self.constants.get(operand & 0xffff)? else { return None };
+        let value = self.registers.get(receiver)?.as_ref()?;
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Value::Heap(record) = value {
+            return record.slot(key, operand >> 16);
+        }
+        let Value::Object(object) = value else { return None };
+        let mut object = object.try_borrow_mut().ok()?;
+        let properties = &mut object.properties;
+        let index = properties.find(key)?;
+        use crate::object_shapes::Properties;
+        let slot = match properties {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Properties::Packed(fields) => return fields.scalar_slot(index, kind),
+            Properties::Shaped { slots, .. } => slots.get_mut(index)?,
+            Properties::Dictionary(fields) => {
+                let field = fields.get_mut(index)?;
+                if field.accessor || !field.writable { return None; }
+                &mut field.value
+            }
+        };
+        match slot {
+            Value::Number(value) if kind == 11 => Some(std::ptr::from_mut(value).cast()),
+            Value::Bool(value) if kind == 12 => Some(std::ptr::from_mut(value).cast()),
+            Value::Primitive(value) if value.kind == kind => {
+                // Primitive payloads are canonical (unused high bits zero).
+                // Modify just the low bytes, with native byte order, leaving
+                // the upper bytes and the discriminant unchanged.
+                let bits = std::ptr::from_mut(&mut value.bits).cast::<u8>();
+                #[cfg(target_endian = "big")]
+                let bits = bits.wrapping_add(8 - primitives::width(kind)? as usize / 8);
+                Some(bits)
+            }
+            _ => None,
+        }
+    }
+
+    // FIELD_GET and FIELD_SET never walk the prototype, invoke an accessor
+    // or change the shape. A missing or incompatible field is a fatal trap.
+    fn checked_field(&mut self, receiver: usize, operand: usize, store: Option<usize>) -> Result<Value> {
+        let Some(Value::String(key)) = self.constants.get(operand & 0xffff) else {
+            return Err(typed::panic::typed_violation());
+        };
+        let kind = (operand >> 16) as u8;
+        let target = register(&self.registers, receiver)?;
+        let incoming = if let Some(id) = store {
+            let value = register(&self.registers, id)?;
+            let bits = aot::scalar_bits(value, kind.into()).ok_or_else(typed::panic::typed_violation)?;
+            // A verified same-kind scalar replacement never allocates,
+            // releases a reference or changes the object's logical size.
+            // Only growth operations have to consult external queue totals.
+            Some((value, bits))
+        } else {
+            None
+        };
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if let Value::Heap(record) = target {
+            return record.access(key, operand >> 16, incoming.map(|(_, bits)| bits));
+        }
+        let Value::Object(target) = target else { return Err(typed::panic::typed_violation()) };
+        let mut target = target.try_borrow_mut().map_err(|_| typed::panic::typed_violation())?;
+        let slot = self.native.values.cached_property_slot(
+            &target, key, self.function_id as u32, self.failure_pc() as u32,
+        ).or_else(|| target.properties.find(key)).ok_or_else(typed::panic::typed_violation)?;
+        if let Some((_, bits)) = incoming {
+            if target.properties.is_packed() {
+                if !target.properties.set_native_scalar_at(slot, kind, bits) {
+                    return Err(typed::panic::typed_violation());
+                }
+                return Ok(Value::Undefined);
+            }
+        }
+        let field = target.properties.get(slot).ok_or_else(typed::panic::typed_violation)?;
+        if field.accessor || (incoming.is_some() && !field.writable)
+            || aot::scalar_bits(&field.value, kind.into()).is_none()
+        {
+            return Err(typed::panic::typed_violation());
+        }
+        if let Some((value, _)) = incoming {
+            target.properties.set_value(slot, value.clone());
+            Ok(Value::Undefined)
+        } else {
+            Ok(field.value.into_owned())
+        }
     }
 
     // Keep operand decoding and trap order identical for ordinary execution
@@ -656,16 +807,36 @@ impl Machine<'_> {
         tag: u32,
         out: &mut u64,
     ) -> i32 {
-        // Only buffer reads have a collection point. They do not grow a
-        // backing or need the general buffer argument scratch array.
-        if OPCODE == 54 && self.native.collect_cycles_if_needed() {
+        // Keep the original BUFFER_OP and VALUE_OP collection points.
+        // Neither scalar producer can grow retained storage.
+        if matches!(OPCODE, 54 | 55) && self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        let compute = || -> Result<Value> {
+        let mut compute = || -> Result<Value> {
+            if OPCODE == 73 {
+                return self.checked_field(b, c, None);
+            }
             let slots = &self.registers;
             match OPCODE {
                 60 => Self::primitive_result(slots, b, c),
+                #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+                55 if b == 211 => self.switch_result(c),
+                #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+                55 if b == 213 => self.number_pop_or(c),
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
+                54 if b == 3 && c >> 16 == 1 => {
+                    let length = buffers::element_length(register(slots, c & 0xffff)?)?;
+                    let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
+                    Ok(Value::Number(f64::from(bound)))
+                }
+                54 if b == 26 && c >> 16 == 4 => {
+                    // Keep the same DataView/Buffer offset, endian and range
+                    // rules as the interpreter. Reads cannot grow storage.
+                    let base = c & 0xffff;
+                    let args = [register(slots, base)?, register(slots, base + 1)?,
+                        register(slots, base + 2)?, register(slots, base + 3)?];
+                    self.native.buffers.operation(26, &args, 0)
+                }
                 54 if matches!(b, 7 | 36) => {
                     let args = arguments(c, slots.len()).ok_or("invalid buffer arguments")?;
                     if args.len() != 2 {
@@ -743,15 +914,172 @@ impl Machine<'_> {
         self.assign(destination, self.buffer_result(value))
     }
 
+    // The decoder never re-enters application code. Only a schema or input
+    // failure can reach a catch block. Budget failures remain terminal traps.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    fn decode_json(&mut self, destination: usize, op: usize, window: usize) -> Result<i32> {
+        let args = arguments(window, self.registers.len())
+            .filter(|range| range.len() == 2)
+            .ok_or("invalid JSON decode arguments")?;
+        let input = register(&self.registers, args.start)?;
+        let Value::JsonSchema(schema) = register(&self.registers, args.start + 1)? else {
+            return Err("JSON decoding requires a verified schema".into());
+        };
+        self.retained_storage = None;
+        let mut other = *self.live_strings + self.register_strings + self.suspended_strings
+            + self.native.non_value_storage_bytes();
+        let registry = &mut self.native.values;
+        // Borrow only the selected view for this synchronous decode. No
+        // staging String, callbacks or mutations of the source backing. Drop
+        // the borrow before publishing the result, even when slots overlap.
+        let result = match input {
+            Value::String(text) => schema.decode(text, registry, &mut self.native.buffers, &mut other),
+            _ if op == 210 => {
+                let bytes = crate::buffers::bytes(input)?;
+                schema.utf8(bytes.as_ref()).and_then(|text| {
+                    schema.decode(text, registry, &mut self.native.buffers, &mut other)
+                })
+            }
+            _ => return Err("JSON.parse input must be text".into()),
+        };
+        let decoded = match result {
+            Ok(value) if op == 209 => return self.assign(destination, value).map(|()| OK),
+            Err(error) => {
+                if let Some(fatal) = error.fatal {
+                    return Err(fatal);
+                }
+                if op == 209 {
+                    let message = format!("JSON {} at {} (byte {})", error.code, error.path, error.offset);
+                    if message.len() > MAX_STRING_BYTES {
+                        return Err("JSON error path exceeds string budget".into());
+                    }
+                    registry.check_growth(message.len(), other)?;
+                    self.error = Some(ExecutionError::Thrown(Value::Error(Rc::new(ErrorValue {
+                        name: "SyntaxError",
+                        message,
+                        errors: None,
+                    }))));
+                    return Ok(THROWN);
+                }
+                Err(error)
+            }
+            Ok(value) => Ok(value),
+        };
+        let result = registry.with_storage_scope(|registry| {
+            let record = registry.new_object(None, other)?;
+            let Value::Object(object) = &record else { unreachable!() };
+            registry.put_data(object, "ok", Value::Bool(decoded.is_ok()), other)?;
+            match decoded {
+                Ok(value) => registry.put_data(object, "value", value, other)?,
+                Err(error) => {
+                    registry.put_data(object, "code", Value::String(error.code.into()), other)?;
+                    registry.put_data(object, "path", Value::String(error.path.into()), other)?;
+                    registry.put_data(object, "offset", Value::Number(error.offset as f64), other)?;
+                }
+            }
+            Ok(record)
+        })?;
+        self.assign(destination, result)?;
+        Ok(OK)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+    fn switch_result(&self, window: usize) -> Result<Value> {
+        let range = arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
+        if range.len() != 2 { return Err("invalid string switch arguments".into()); }
+        super::string_switch::select(
+            register(&self.registers, range.start)?,
+            register(&self.registers, range.start + 1)?,
+            self.constants,
+        )
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    fn push_number(&mut self, receiver: usize, source: usize) -> Result<Value> {
+        let (Value::List(list), Value::Number(number)) =
+            (register(&self.registers, receiver)?, register(&self.registers, source)?)
+        else {
+            return Err(typed::panic::typed_violation());
+        };
+        const GROWTH: usize = std::mem::size_of::<f64>();
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        // If even the combined bound cannot reach collection pressure, the
+        // registry only needs to charge itself. Re-read external queues at
+        // every push. A failed reservation may overstate, never understate.
+        let other = if active + bound + GROWTH < MAX_STRING_STORAGE_BYTES * 3 / 4 {
+            self.retained_storage = self.retained_storage.map(|n| n + GROWTH);
+            0
+        } else {
+            self.retained_storage = None;
+            active + self.native.non_value_storage_bytes()
+        };
+        list.push_number(*number, &self.native.values, other)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    fn number_pop_or(&self, window: usize) -> Result<Value> {
+        let base = window & 0xffff;
+        if window >> 16 != 2 {
+            return Err("invalid number list arguments".into());
+        }
+        let (Value::List(list), Value::Number(fallback)) =
+            (register(&self.registers, base)?, register(&self.registers, base + 1)?)
+        else {
+            return Err(typed::panic::typed_violation());
+        };
+        Ok(match list.pop() {
+            Value::Undefined => Value::Number(*fallback),
+            item => item,
+        })
+    }
+
     fn value_operation(
         &mut self,
         destination: usize,
         operation: usize,
         window: usize,
     ) -> Result<()> {
+        #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+        if operation == 211 {
+            let value = self.switch_result(window)?;
+            return self.assign(destination, value);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        if operation == 213 {
+            return self.assign(destination, self.number_pop_or(window)?);
+        }
         let range =
             arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
         let count = range.len();
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        if (operation == 6 && count == 2) || (operation == 7 && count == 1) {
+            if let Value::List(list) = register(&self.registers, range.start)? {
+                // A single-number push and a pop cover most dense mutations.
+                // Do not build a 32-entry argument window or enter the general
+                // object dispatcher. Pop can only reduce the retained bound.
+                let value = if operation == 7 {
+                    list.pop()
+                } else {
+                    let item = register(&self.registers, range.start + 1)?;
+                    self.retained_storage = None;
+                    let other = *self.live_strings + self.register_strings + self.suspended_strings
+                        + self.native.non_value_storage_bytes();
+                    list.push(&[item], &self.native.values, other)?
+                };
+                return self.assign(destination, value);
+            }
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+        if operation == 129 && count == 1 {
+            if let Value::String(text) = register(&self.registers, range.start)? {
+                self.retained_storage = None;
+                let other = *self.live_strings + self.register_strings + self.suspended_strings
+                    + self.native.non_value_storage_bytes();
+                let value = self.native.values.parse_json(text, other)?;
+                return self.assign(destination, value);
+            }
+        }
         let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
         for (slot, id) in slots.iter_mut().zip(range) {
             *slot = register(&self.registers, id)?;
@@ -856,9 +1184,21 @@ impl Machine<'_> {
         let function = &self.functions[self.function_id];
         let imports = self.imports;
         let result = match OPCODE {
-            0 => Some(constants[b].clone()),
+            0 => {
+                let value = &constants[b];
+                if let Value::String(text) = value {
+                    if matches!(registers[a].as_ref(), Some(Value::String(old)) if old == text) {
+                        return Ok(());
+                    }
+                }
+                Some(value.clone())
+            }
             1 => {
-                set_bit(dependencies, b);
+                // Only a reactive binding consumes the read mask. Callback
+                // and async machines still report every changed state.
+                if !dependencies.is_empty() {
+                    set_bit(dependencies, b);
+                }
                 Some(states[b].clone())
             }
             2 => {
@@ -894,11 +1234,42 @@ impl Machine<'_> {
                     }
                     states[b] = value.clone();
                     *live_strings = next;
-                    set_bit(changed, b);
+                    if !changed.is_empty() {
+                        set_bit(changed, b);
+                    }
                 }
                 None
             }
-            3 => Some(register(&registers, b)?.clone()),
+            3 => {
+                let source = register(&registers, b)?;
+                // An opaque slot may contain a handle, closure or cycle root.
+                // Only transfer leaf storage. Views retain their backing, and
+                // the verifier keeps this destination alive through frame exit.
+                if c == aot::MOVE_LAST_LEAF && a != b {
+                    match source {
+                        Value::String(_) | Value::Buffer(_) | Value::ArrayBuffer(_)
+                        | Value::ByteView(_) | Value::Date(_) => return self.transfer_value(a, b),
+                        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                        Value::Heap(_) => return self.transfer_value(a, b),
+                        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+                        Value::List(_) => return self.transfer_value(a, b),
+                        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                        Value::BigInt(_) => return self.transfer_value(a, b),
+                        _ => {}
+                    }
+                }
+                // Strings are immutable. An identical string already in the
+                // destination has the same verified tag and live-byte charge.
+                if let Value::String(text) = source {
+                    if c == aot::MOVE_LAST_STRING && a != b {
+                        return self.transfer_value(a, b);
+                    }
+                    if matches!(registers[a].as_ref(), Some(Value::String(old)) if old == text) {
+                        return Ok(());
+                    }
+                }
+                Some(source.clone())
+            }
             4 => {
                 let left = register(&registers, b)?;
                 let right = register(&registers, c)?;
@@ -907,12 +1278,32 @@ impl Machine<'_> {
                     return Err("cannot implicitly convert a Symbol for arithmetic".into());
                 }
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                    let mut text = left.display();
-                    let suffix = right.display();
-                    if text.len() + suffix.len() > MAX_STRING_BYTES {
+                    // Borrow existing UTF-8 text and materialize only an
+                    // actual conversion. Check both inputs before overwriting
+                    // a destination that might also be one of the operands.
+                    fn as_text(value: &Value) -> std::borrow::Cow<'_, str> {
+                        match value {
+                            Value::String(v) => std::borrow::Cow::Borrowed(v),
+                            _ => std::borrow::Cow::Owned(value.display()),
+                        }
+                    }
+                    let prefix = as_text(left);
+                    let suffix = as_text(right);
+                    let len = prefix.len() + suffix.len();
+                    if len > MAX_STRING_BYTES {
                         return Err("produced string exceeds 65536 bytes".into());
                     }
-                    text.push_str(&suffix);
+                    if matches!(registers[a].as_ref(), Some(Value::String(old))
+                        if old.len() == len && old.starts_with(prefix.as_ref()) && old.ends_with(suffix.as_ref()))
+                    {
+                        return Ok(());
+                    }
+                    let text = match (left, right) {
+                        (Value::String(value), _) if suffix.is_empty() => value.clone(),
+                        (_, Value::String(value)) if prefix.is_empty() => value.clone(),
+                        (Value::String(value), _) => value.append(&suffix),
+                        _ => crate::Str::concat(&prefix, &suffix),
+                    };
                     Some(Value::String(text))
                 } else {
                     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
@@ -990,7 +1381,7 @@ impl Machine<'_> {
                 Some(Value::BigInt(value.neg()?))
             }
             13 => Some(Value::Number(-register(&registers, b)?.number()?)),
-            17 => Some(Value::String(register(&registers, b)?.display())),
+            17 => Some(values::display_text(register(&registers, b)?)),
             18 | 28 => {
                 let text = register(&registers, a)?.display();
                 #[cfg(feature = "threading")]
@@ -1074,7 +1465,7 @@ impl Machine<'_> {
                 };
                 Some(Value::Error(Rc::new(ErrorValue {
                     name: "Error",
-                    message: message.clone(),
+                    message: message.to_string(),
                     errors: None,
                 })))
             }
@@ -1083,7 +1474,7 @@ impl Machine<'_> {
                     return Err("Error property access requires an Error value".into());
                 };
                 Some(Value::String(if OPCODE == 24 {
-                    error.message.clone()
+                    crate::Str::from(&error.message)
                 } else {
                     error.name.into()
                 }))
@@ -1118,13 +1509,13 @@ impl Machine<'_> {
                         }
                         Value::Number(f64::from(buffer[index as usize]))
                     }
-                    _ if c == 0 => Value::String(String::from_utf8_lossy(buffer).into_owned()),
+                    _ if c == 0 => Value::String(String::from_utf8_lossy(buffer).as_ref().into()),
                     _ => {
                         let mut text = String::with_capacity(buffer.len() * 2);
                         for byte in buffer.iter() {
                             let _ = write!(text, "{byte:02x}");
                         }
-                        Value::String(text)
+                        Value::String(text.into())
                     }
                 })
             }
@@ -1217,12 +1608,37 @@ impl Machine<'_> {
                 // In-place validation keeps the existing root and string charge.
                 (a != b).then(|| value.clone())
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            72 => {
+                let Some(Value::RecordLayout(layout)) = constants.get(b) else {
+                    return Err(typed::panic::typed_violation());
+                };
+                let args = arguments(c, registers.len())
+                    .filter(|args| args.len() == layout.len() + 1)
+                    .ok_or_else(typed::panic::typed_violation)?;
+                let other = *live_strings + register_strings + suspended_strings
+                    + native.non_value_storage_bytes();
+                Some(native.values.new_struct(
+                    layout, register(registers, args.start)?, &registers[args.start + 1..args.end], other,
+                )?)
+            }
+            73 => Some(self.checked_field(b, c, None)?),
+            74 => {
+                self.checked_field(b, c, Some(a))?;
+                None
+            }
             81 | 83 => Some(values::sequence::read(
                 register(registers, b)?,
                 register(registers, c)?,
                 OPCODE == 83,
             )?),
             84 => {
+                #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+                if c >> 16 == 1 {
+                    let source = (c & 0xffff).checked_sub(1).ok_or("invalid numeric source")?;
+                    let value = self.push_number(b, source)?;
+                    return self.assign(a, value);
+                }
                 let target = register(registers, b)?;
                 Some(if c == 0 {
                     values::sequence::length(target)?
@@ -1279,8 +1695,12 @@ impl Machine<'_> {
                 0 => self.perform::<0>(a, b, c),
                 1 => self.perform::<1>(a, b, c),
                 2 => self.perform::<2>(a, b, c),
-                // BOX changes the proof, but has MOVE's managed copy semantics.
-                3 | 69 => self.perform::<3>(a, b, c),
+                // BOX changes the proof, but has MOVE's managed value semantics.
+                3 | 69 => {
+                    #[cfg(not(target_os = "espidf"))]
+                    let c = self.functions[self.function_id].move_operand(pc);
+                    self.perform::<3>(a, b, c)
+                }
                 4 => self.perform::<4>(a, b, c),
                 5 => self.perform::<5>(a, b, c),
                 6 => self.perform::<6>(a, b, c),
@@ -1346,6 +1766,10 @@ impl Machine<'_> {
                 67 => self.perform::<67>(a, b, c),
                 68 => self.perform::<68>(a, b, c),
                 70 => self.perform::<70>(a, b, c),
+                #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                72 => self.perform::<72>(a, b, c),
+                73 => self.perform::<73>(a, b, c),
+                74 => self.perform::<74>(a, b, c),
                 81 => self.perform::<81>(a, b, c),
                 82 => self.perform::<82>(a, b, c),
                 83 => self.perform::<83>(a, b, c),
@@ -1396,7 +1820,7 @@ pub(super) fn invoke_thread(
         live_strings: &mut live_strings,
         native,
         function_id: 0,
-        registers: vec![None; package.functions[0].registers],
+        registers: vec![None; package.functions[0].registers].into(),
         register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
@@ -1415,6 +1839,7 @@ pub(super) fn invoke_thread(
     machine.invoke_values(callback, Vec::new())
 }
 
+#[cfg(test)]
 pub(super) fn execute(
     functions: &[Function],
     entry: usize,
@@ -1446,6 +1871,7 @@ pub(super) fn execute(
     )
 }
 
+#[cfg(test)]
 pub(super) fn execute_arguments(
     functions: &[Function],
     entry: usize,
@@ -1461,14 +1887,43 @@ pub(super) fn execute_arguments(
     assets: &Assets,
     compiled: Option<&CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
-    if arguments.len() != functions[entry].arity {
+    let dependencies = vec![0; states.len().div_ceil(64)];
+    execute_bound(functions, entry, Inputs { arguments, dependencies, ..Inputs::default() },
+        imports, constants, states, changed, budget, metrics, live_strings, native, assets, compiled)
+}
+
+// Keep the closure owner alive while copying directly into the callee.
+// Captures precede the user arguments, just like the compiler's arity table.
+#[derive(Default)]
+pub(super) struct Inputs<'a> {
+    pub captures: &'a [Value],
+    pub arguments: &'a [Value],
+    pub dependencies: Vec<u64>,
+}
+
+pub(super) fn execute_bound(
+    functions: &[Function],
+    entry: usize,
+    inputs: Inputs<'_>,
+    imports: &[native::Import],
+    constants: &[Value],
+    states: &mut [Value],
+    changed: &mut [u64],
+    budget: u64,
+    metrics: &mut Metrics,
+    live_strings: &mut usize,
+    native: &mut NativeState,
+    assets: &Assets,
+    compiled: Option<&CompiledProgram>,
+) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
+    let Inputs { captures, arguments, dependencies } = inputs;
+    if captures.len() + arguments.len() != functions[entry].arity {
         return Err(ExecutionFailure {
             error: "application callback argument count mismatch".into(),
-            function: functions[entry].name.clone(),
+            function: functions[entry].name.to_string(),
             pc: 0,
         });
     }
-    let dependencies = vec![0; states.len().div_ceil(64)];
     let mut machine = Machine {
         assets,
         functions,
@@ -1481,7 +1936,7 @@ pub(super) fn execute_arguments(
         live_strings,
         native,
         function_id: entry,
-        registers: vec![None; functions[entry].registers],
+        registers: vec![None; functions[entry].registers].into(),
         register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
@@ -1497,11 +1952,11 @@ pub(super) fn execute_arguments(
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         generator: None,
     };
-    for (register, value) in arguments.iter().enumerate() {
+    for (register, value) in captures.iter().chain(arguments).enumerate() {
         if let Err(error) = machine.assign(register, value.clone()) {
             return Err(ExecutionFailure {
                 error: error.into(),
-                function: functions[entry].name.clone(),
+                function: functions[entry].name.to_string(),
                 pc: 0,
             });
         }
@@ -1512,7 +1967,7 @@ pub(super) fn execute_arguments(
             Err(error) => {
                 return Err(ExecutionFailure {
                     error: error.into(),
-                    function: functions[entry].name.clone(),
+                    function: functions[entry].name.to_string(),
                     pc: 0,
                 })
             }
@@ -1566,7 +2021,7 @@ pub(super) fn execute_arguments(
             .error
             .take()
             .unwrap_or_else(|| ExecutionError::Trap("invalid native execution completion".into())),
-        function: functions[machine.failure_function()].name.clone(),
+        function: functions[machine.failure_function()].name.to_string(),
         pc: machine.failure_pc(),
     })
 }
@@ -1626,15 +2081,34 @@ mod accounting_tests {
         imports: &[native::Import],
         test: impl FnOnce(&mut Machine<'_>),
     ) {
-        let assets = Assets::default();
+        with_constants(native, imports, &[], test)
+    }
+
+    fn with_constants(
+        native: &mut NativeState,
+        imports: &[native::Import],
+        constants: &[Value],
+        test: impl FnOnce(&mut Machine<'_>),
+    ) {
         let functions = [function(vec![instruction(16, 0, 0, 0)], 16)];
+        with_function(native, imports, constants, &functions, test)
+    }
+
+    fn with_function(
+        native: &mut NativeState,
+        imports: &[native::Import],
+        constants: &[Value],
+        functions: &[Function],
+        test: impl FnOnce(&mut Machine<'_>),
+    ) {
+        let assets = Assets::default();
         let mut metrics = Metrics::default();
         let mut live_strings = 0;
         let mut machine = Machine {
             assets: &assets,
-            functions: &functions,
+            functions,
             imports,
-            constants: &[],
+            constants,
             states: &mut [],
             changed: &mut [],
             budget: 0,
@@ -1642,7 +2116,7 @@ mod accounting_tests {
             live_strings: &mut live_strings,
             native,
             function_id: 0,
-            registers: vec![None; 16],
+            registers: vec![None; 16].into(),
             register_strings: 0,
             retained_storage: None,
             suspended: Vec::new(),
@@ -1659,6 +2133,164 @@ mod accounting_tests {
             generator: None,
         };
         test(&mut machine);
+    }
+
+    #[test]
+    fn frame_arena_failure_and_nested_async_interruption_keep_the_caller_intact() {
+        let ret = || instruction(16, 0, 0, 0);
+        let mut sync = function(vec![ret()], 8);
+        sync.arity = 2;
+        let args = 2 << 16;
+        let mut child = function(vec![
+            instruction(33, 2, 1, args), // grow and leave the child's own arena
+            instruction(42, 2, 1, 0),
+            ret(),
+        ], 3);
+        child.arity = 2;
+        child.is_async = true;
+        // Force a deterministic capacity error without actually exhausting RAM.
+        let mut too_large = function(vec![ret()], 1);
+        too_large.registers = usize::MAX;
+        let functions = [function(vec![ret()], 16), sync, child, too_large];
+        let mut native = NativeState::default();
+        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(0, Value::Cell(root.clone())).unwrap();
+            m.assign(1, Value::String("held".into())).unwrap();
+            assert_eq!(m.push_frame(3, 0, args).unwrap_err(), "call frame allocation failed");
+            assert_eq!((m.call_depth(), m.registers.len(), m.register_strings), (1, 16, 4));
+            assert_eq!(Rc::strong_count(&root), 2);
+
+            m.push_frame(1, 0, args).unwrap();
+            let values = m.registers[..2].iter().flatten().cloned().collect();
+            assert!(matches!(m.call_values(2, values, true), Ok(Value::Promise(_))));
+            assert_eq!((m.call_depth(), m.registers.len(), m.suspended_strings), (2, 8, 4));
+            assert_eq!(m.throw_value(1), THROWN);
+            assert_eq!(m.finish_call(THROWN), THROWN);
+            assert_eq!(m.catch_value(2), OK);
+            assert_eq!((m.call_depth(), m.registers.len(), m.suspended_strings), (1, 16, 0));
+            assert_eq!(m.register_strings, 8);
+            assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            let task = m.native.asynchronous.tasks.pop_front().unwrap();
+            let saved = task.registers.restore().unwrap();
+            assert_eq!(saved.len(), 3);
+            assert!(matches!(&saved[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+        });
+        assert_eq!(Rc::strong_count(&root), 1);
+    }
+
+    #[test]
+    fn uvm38_heap_preserves_aliases_prototypes_exact_bits_and_storage_charges() {
+        let layout = record_layout::Layout::new(vec![("wide".into(), 7), ("flag".into(), 12)]).unwrap();
+        let mut native = NativeState::default();
+        let prototype = native.values.new_object(None, 0).unwrap();
+        let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+        let constants = [
+            Value::RecordLayout(Rc::new(layout)),
+            Value::String("wide".into()),
+            prototype.clone(),
+            wide.clone(),
+            Value::Bool(true),
+        ];
+        let operand = (7 << 16) | 1;
+        let instance = run(vec![
+            instruction(0, 0, 2, 0), instruction(0, 1, 3, 0), instruction(0, 2, 4, 0),
+            instruction(72, 0, 0, 3 << 16), // overwrite the prototype register
+            instruction(16, 0, 0, 0),
+        ], &constants, &mut native).unwrap();
+        let Value::Object(object) = &instance else { panic!() };
+        assert!(object.borrow().properties.is_packed());
+        assert_eq!(Value::Object(object.borrow().prototype.clone().unwrap()), prototype);
+        let charged = native.values.storage_bytes();
+        with_constants(&mut native, &[], &constants, |m| {
+            m.assign(0, instance.clone()).unwrap();
+            m.assign(1, instance.clone()).unwrap();
+            m.assign(2, Value::String("drop".into())).unwrap();
+            let mut bits = 0;
+            assert_eq!(m.produce_scalar::<73>(2, 0, operand, 7, &mut bits), OK);
+            assert_eq!(bits, u64::MAX);
+            assert_eq!(m.register_strings, 0);
+            let next = Value::Primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap());
+            m.assign(3, next.clone()).unwrap();
+            assert_eq!(m.perform::<74>(3, 0, operand), OK);
+            assert_eq!(m.perform::<73>(1, 1, operand), OK);
+            assert_eq!(m.registers[1], Some(next));
+            assert_eq!(m.native.values.storage_bytes(), charged);
+            m.assign(3, Value::Number(7.0)).unwrap();
+            assert_eq!(m.perform::<74>(3, 0, operand), TRAP);
+            assert_eq!(object.borrow().properties.native_scalar("wide", 7), Some(9_007_199_254_740_993));
+        });
+        let Value::RecordLayout(layout) = &constants[0] else { panic!() };
+        let fields = [Some(wide), Some(Value::Bool(true))];
+        let mut empty = values::Registry::default();
+        let trial = empty.new_struct(layout, &Value::Null, &fields, 0).unwrap();
+        let available = MAX_STRING_STORAGE_BYTES - empty.storage_bytes();
+        drop(trial);
+        assert!(empty.new_struct(layout, &Value::Null, &fields, available + 1).is_err());
+        empty.new_struct(layout, &Value::Null, &fields, available).unwrap();
+    }
+
+    #[test]
+    fn string_switch_scalar_preserves_destination_and_checks_the_table() {
+        let mut native = NativeState::default();
+        let table = [1, 4, 0, 0, 4, 4, 0, 0, 1, 1, 1, 0, 1, 2, 2, 0, 1, 3, 3, 0, 1,
+            b'd', b'a', b'b', b'c'];
+        let constants = [Value::String(String::from_utf8(table.to_vec()).unwrap().into())];
+        with_constants(&mut native, &[], &constants, |m| {
+            let byte = |bits| Value::Primitive(primitives::Primitive { kind: 1, bits });
+            m.assign(1, Value::Primitive(primitives::Primitive { kind: 3, bits: 0 })).unwrap();
+            let mut bits = 0;
+            for (key, expected) in [("c", 2), ("g", 255)] {
+                m.assign(0, Value::String(key.into())).unwrap();
+                assert_eq!(m.produce_scalar::<55>(2, 211, 2 << 16, 1, &mut bits), OK);
+                assert_eq!(bits, expected);
+                assert_eq!(m.registers[2], Some(byte(expected)));
+            }
+            m.assign(1, Value::Number(0.0)).unwrap();
+            assert_eq!(m.produce_scalar::<55>(2, 211, 2 << 16, 1, &mut bits), TRAP);
+            assert_eq!(m.registers[2], Some(byte(255)));
+        });
+    }
+
+    #[test]
+    fn uvm38_heap_uses_only_own_data_even_after_a_layout_miss() {
+        let mut native = NativeState::default();
+        let layout = Rc::new(record_layout::Layout::new(vec![("x".into(), 1)]).unwrap());
+        let prototype = native.values.new_object(None, 0).unwrap();
+        let Value::Object(parent) = &prototype else { panic!() };
+        native.values.put_data(parent, "y", Value::Number(8.0), 0).unwrap();
+        let instance = native.values.new_struct(
+            &layout, &prototype, &[Some(Value::Number(3.25))], 0,
+        ).unwrap();
+        let Value::Object(object) = &instance else { panic!() };
+        assert!(object.borrow().properties.shape_id().is_some());
+        let constants = [Value::String("x".into()), Value::String("y".into())];
+        let operand = 11 << 16;
+        with_constants(&mut native, &[], &constants, |m| {
+            m.assign(0, instance.clone()).unwrap();
+            m.assign(1, Value::Number(4.5)).unwrap();
+            assert_eq!(m.perform::<73>(2, 0, operand), OK);
+            assert_eq!(m.try_number(2), Some(3.25));
+            assert_eq!(m.perform::<74>(1, 0, operand), OK);
+            assert_eq!(m.perform::<73>(2, 0, operand), OK);
+            assert_eq!(m.try_number(2), Some(4.5));
+        });
+        let trap = |native: &mut NativeState, op, key| {
+            let failure = run(vec![
+                instruction(0, 0, 2, 0), instruction(0, 1, 3, 0),
+                instruction(op, 1, 0, key), instruction(16, 1, 0, 0),
+            ], &[constants[0].clone(), constants[1].clone(), instance.clone(), Value::Number(2.0)], native).unwrap_err();
+            assert_eq!(failure.pc, 2);
+            assert!(matches!(failure.error, ExecutionError::Trap(s) if s == "panic: typed violation"));
+        };
+        trap(&mut native, 73, 1 << 16); // same width as the hint, different live kind
+        trap(&mut native, 73, operand | 1); // a prototype property is not an own slot
+        trap(&mut native, 74, operand | 1);
+        object.borrow_mut().properties.dictionary()[0].writable = false;
+        trap(&mut native, 74, operand);
+        object.borrow_mut().properties.dictionary()[0].accessor = true;
+        trap(&mut native, 73, operand);
+        trap(&mut native, 74, operand);
     }
 
     #[test]
@@ -1799,13 +2431,416 @@ mod accounting_tests {
         }
     }
 
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn verified_leaf_move_preserves_quota_old_roots_and_aliases() {
+        let mut f = function(vec![instruction(3, 1, 0, 0), instruction(16, 1, 0, 0)], 16);
+        f.arity = 2;
+        f.register_reps = Some(vec![typed::Rep::Dyn; 16].into_boxed_slice());
+        f.prepare_final_moves();
+        assert_eq!(f.move_operand(0), aot::MOVE_LAST_LEAF);
+        for path in ["interpreter", "v9", "copy"] {
+            for short in [0, 1] {
+                let mut native = NativeState::default();
+                let old = native.values.new_object(None, 0).unwrap();
+                let Value::Object(root) = &old else { panic!() };
+                let weak = Rc::downgrade(root);
+                with_function(&mut native, &[], &[], std::slice::from_ref(&f), |m| {
+                    let bytes: Rc<[u8]> = Rc::from([1, 2, 3, 4]);
+                    m.assign(0, Value::Buffer(bytes.clone())).unwrap();
+                    m.assign(1, old).unwrap();
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 8 + short;
+                    let status = if path == "interpreter" {
+                        m.interpret()
+                    } else {
+                        let flag = if path == "v9" { f.move_operand(0) } else { 0 };
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        // SAFETY: same active frame and operands as the verified body.
+                        unsafe {
+                            let status = aot::uvm_aot_move(ctx, 1, 0, flag as u32);
+                            if status == OK { aot::uvm_aot_return(ctx, 1) } else { status }
+                        }
+                    };
+                    if short != 0 {
+                        assert_eq!(status, TRAP);
+                        assert_eq!(m.register_strings, 4);
+                        assert!(weak.upgrade().is_some());
+                        assert!(matches!(&m.registers[0], Some(Value::Buffer(root)) if Rc::ptr_eq(root, &bytes)));
+                        assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e.contains("4 MiB")));
+                    } else {
+                        assert_eq!(status, OK);
+                        assert_eq!(m.register_strings, 8);
+                        assert!(weak.upgrade().is_none());
+                        assert!(matches!(&m.returned, Some(Value::Buffer(root)) if Rc::ptr_eq(root, &bytes)));
+                        assert_eq!(Rc::strong_count(&bytes), if path == "copy" { 3 } else { 2 });
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn verified_leaf_moves_keep_views_pinned_and_leave_graph_roots_in_place() {
+        let mut f = function(vec![
+            instruction(3, 1, 0, 0),
+            instruction(69, 2, 1, 0),
+            instruction(16, 2, 0, 0),
+        ], 16);
+        f.arity = 1;
+        f.register_reps = Some(vec![typed::Rep::Dyn; 16].into_boxed_slice());
+        f.prepare_final_moves();
+        for pc in 0..2 {
+            assert_eq!(f.move_operand(pc), aot::MOVE_LAST_LEAF);
+        }
+        for aot in [false, true] {
+            for kind in ["view", "record", "list", "graph"] {
+                let mut native = NativeState::default();
+                let value = match kind {
+                    "view" => native.buffers.copy_bytes(&[7, 8], 1, 0).unwrap(),
+                    "record" => {
+                        let layout = record_layout::Layout::new(vec![("x".into(), 11)]).unwrap();
+                        native.values.new_struct(
+                            &Rc::new(layout), &Value::Undefined, &[Some(Value::Number(42.0))], 0,
+                        ).unwrap()
+                    }
+                    "list" => native.values.operation(212, &[&Value::Number(2.0)], 0).unwrap(),
+                    _ => native.values.new_object(None, 0).unwrap(),
+                };
+                let weak = match &value {
+                    Value::ByteView(v) => Some(Rc::downgrade(v)),
+                    _ => None,
+                };
+                let charge = native.retained_storage_bytes();
+                with_function(&mut native, &[], &[], std::slice::from_ref(&f), |m| {
+                    m.assign(0, value).unwrap();
+                    let original = m.byte_window(0);
+                    assert_eq!(original.is_some(), kind == "view");
+                    let status = if aot {
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        // SAFETY: these are the same verified operations as above.
+                        unsafe {
+                            assert_eq!(aot::uvm_aot_move(ctx, 1, 0, f.move_operand(0) as u32), OK);
+                            assert_eq!(aot::uvm_aot_move(ctx, 2, 1, f.move_operand(1) as u32), OK);
+                            aot::uvm_aot_return(ctx, 2)
+                        }
+                    } else {
+                        m.interpret()
+                    };
+                    assert_eq!(status, OK);
+                    assert_eq!(m.native.retained_storage_bytes(), charge);
+                    assert_eq!(buffers::byte_window(m.returned.as_ref().unwrap()), original);
+                    for slot in &m.registers[..2] {
+                        assert_eq!(slot.is_none(), kind != "graph");
+                        if kind == "graph" {
+                            assert_eq!(slot, &m.returned);
+                        }
+                    }
+                    if let Some(weak) = &weak {
+                        assert_eq!(weak.strong_count(), 1);
+                    }
+                });
+                if let Some(weak) = weak {
+                    assert!(weak.upgrade().is_none());
+                }
+                assert_eq!(native.retained_storage_bytes(), 0);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn verified_string_move_transfers_allocation_with_identical_quota_traps() {
+        use aot::{uvm_aot_const, uvm_aot_move, uvm_aot_return, uvm_aot_tick};
+        let mut f = function(vec![
+            instruction(3, 1, 0, 0),
+            instruction(0, 2, 0, 0),
+            instruction(16, 1, 0, 0),
+        ], 16);
+        f.arity = 1;
+        f.register_reps = Some(vec![typed::Rep::String; 16].into_boxed_slice());
+        f.prepare_final_moves();
+        assert!(f.transfers_string(0));
+        for path in ["interpreter", "v9", "copy"] {
+            for available in 9..=11 {
+                let mut native = NativeState::default();
+                let constants = [Value::String("x".into())];
+                with_function(&mut native, &[], &constants, std::slice::from_ref(&f), |m| {
+                    let text = crate::Str::from("owned");
+                    let ptr = text.as_ptr();
+                    m.assign(0, Value::String(text)).unwrap();
+                    m.assign(1, Value::String("z".into())).unwrap();
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - available;
+                    let status = if path == "interpreter" {
+                        m.interpret()
+                    } else {
+                        let flag = if path == "v9" { aot::MOVE_LAST_STRING } else { 0 };
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        // Mirror the strict AOT body using the exported operations.
+                        unsafe {
+                            let mut status = OK;
+                            for pc in 0..3 {
+                                assert_eq!(uvm_aot_tick(ctx, 0, pc), OK);
+                                status = match pc {
+                                    0 => uvm_aot_move(ctx, 1, 0, flag as u32),
+                                    1 => uvm_aot_const(ctx, 2, 0, 0),
+                                    _ => uvm_aot_return(ctx, 1),
+                                };
+                                if status != OK { break; }
+                            }
+                            status
+                        }
+                    };
+                    if available < 11 {
+                        assert_eq!(status, TRAP);
+                        assert_eq!(m.failure_pc(), available - 9);
+                        assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e.contains("4 MiB")));
+                    } else {
+                        assert_eq!(status, OK);
+                        let Some(Value::String(result)) = &m.returned else { panic!("missing result") };
+                        assert_eq!(result, "owned");
+                        assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
+                    }
+                    assert_eq!(m.register_strings, if available == 9 { 6 } else { available });
+                    if available == 9 {
+                        assert_eq!(m.registers[1], Some(Value::String("z".into())));
+                        assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
+                    } else {
+                        assert_eq!(m.registers[0].is_none(), path != "copy");
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn verified_string_move_into_opaque_slot_drops_previous_root_only_on_success() {
+        let mut f = function(vec![instruction(69, 1, 0, 0), instruction(16, 1, 0, 0)], 16);
+        f.arity = 2;
+        let mut reps = vec![typed::Rep::Dyn; 16];
+        reps[0] = typed::Rep::String;
+        f.register_reps = Some(reps.into_boxed_slice());
+        f.prepare_final_moves();
+        assert!(f.transfers_string(0));
+        for path in ["interpreter", "v9", "copy"] {
+            for short in [0, 1] {
+                let mut native = NativeState::default();
+                let old = native.values.new_object(None, 0).unwrap();
+                let Value::Object(root) = &old else { panic!() };
+                let weak = Rc::downgrade(root);
+                with_function(&mut native, &[], &[], std::slice::from_ref(&f), |m| {
+                    let text = crate::Str::from("é");
+                    let ptr = text.as_ptr();
+                    m.assign(0, Value::String(text)).unwrap();
+                    m.assign(1, old).unwrap();
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 4 + short;
+                    let status = if path == "interpreter" {
+                        m.interpret()
+                    } else {
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        let flag = if path == "v9" { aot::MOVE_LAST_STRING } else { 0 };
+                        unsafe {
+                            let status = aot::uvm_aot_move(ctx, 1, 0, flag as u32);
+                            if status == OK { aot::uvm_aot_return(ctx, 1) } else { status }
+                        }
+                    };
+                    if short != 0 {
+                        assert_eq!(status, TRAP);
+                        assert_eq!(m.register_strings, 2);
+                        assert!(weak.upgrade().is_some());
+                        assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
+                    } else {
+                        assert_eq!(status, OK);
+                        assert_eq!(m.register_strings, 4);
+                        assert!(weak.upgrade().is_none());
+                        let Some(Value::String(result)) = &m.returned else { panic!() };
+                        assert_eq!(result, "é");
+                        assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_await_preserves_high_registers_and_exact_resume_quota_in_both_engines() {
+        // Fulfilment overwrites r255, rejection overwrites r254. The other
+        // payload survives and must still be charged when the MOVE copies it.
+        let mut f = function(vec![
+            instruction(0, 254, 0, 0),
+            instruction(0, 255, 1, 0),
+            instruction(42, 255, 0, 0),
+            instruction(3, 1, 254, 0),
+            instruction(16, 1, 0, 0),
+            instruction(3, 1, 255, 0),
+            instruction(16, 1, 0, 0),
+        ], 256);
+        f.arity = 1;
+        f.is_async = true;
+        f.modern_values = true;
+        f.handlers.push(crate::Handler { start: 2, end: 3, catch_pc: 5, register: 254 });
+        prepare_handlers(&mut f).unwrap();
+        verify_function_full(&f, 2, 0, None, 38, 1, &[None], &[]).unwrap();
+        let mut package = crate::tests::fixture();
+        package.functions = vec![f];
+        package.constants = vec![Value::String("éé".into()), Value::String("catch".into())];
+        // Trusted native fixture with the same instructions and resume PCs.
+        unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+            use crate::aot::*;
+            for pc in uvm_aot_resume_pc(ctx)..7 {
+                let tick = uvm_aot_tick(ctx, 0, pc);
+                if tick != OK { return tick; }
+                let status = match pc {
+                    0 | 1 => uvm_aot_const(ctx, 254 + pc, pc, 0),
+                    2 => return uvm_aot_await(ctx, 255, 0, 0),
+                    3 => uvm_aot_move(ctx, 1, 254, 0),
+                    5 => uvm_aot_move(ctx, 1, 255, 0),
+                    _ => return uvm_aot_return(ctx, 1),
+                };
+                if status != OK { return status; }
+            }
+            TRAP
+        }
+        let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+        for compiled in [None, Some(&abi)] {
+            for pending in [false, true] {
+                for (reject, pc, expected) in [(false, 3, "éé"), (true, 5, "catch")] {
+                    for short in [0, 1] {
+                        let mut native = NativeState::default();
+                        let waiting = native.asynchronous.promise().unwrap();
+                        let settle = || async_state::settle(&waiting, Value::String("r".into()), reject);
+                        if !pending { settle(); }
+                        let mut metrics = Metrics::default();
+                        execute_arguments(
+                            &package.functions, 0, &[Value::Promise(waiting.clone())],
+                            &[], &package.constants, &mut [], &mut [], 0, &mut metrics,
+                            &mut 0, &mut native, &package.assets, compiled,
+                        ).unwrap();
+                        let task = &native.asynchronous.tasks[0];
+                        let completion = task.completion.clone();
+                        assert_eq!(matches!(&task.registers, async_state::SavedRegisters::Sparse { .. }), pending);
+                        assert_eq!(native.asynchronous.storage_bytes(), 9 + usize::from(!pending));
+                        if pending { settle(); }
+                        // The result "r" lives once in the promise and once
+                        // in the resumed register. All charges use UTF-8 bytes.
+                        let mut live = MAX_STRING_STORAGE_BYTES - 2 - 2 * expected.len() + short;
+                        let result = poll(&package, &mut [], &mut [], 0, &mut metrics, &mut live, &mut native, compiled);
+                        assert!(native.asynchronous.tasks.is_empty());
+                        if short == 0 {
+                            result.unwrap();
+                            assert!(matches!(async_state::settlement(&completion),
+                                async_state::Settlement::Fulfilled(Value::String(s)) if s == expected));
+                        } else {
+                            let failure = result.unwrap_err();
+                            assert_eq!(failure.pc, pc);
+                            assert!(matches!(failure.error, ExecutionError::Trap(s) if s.contains("4 MiB")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn transferred_string_charge_survives_nested_call_and_its_unwind() {
+        use crate::aot::*;
+        let mut caller = function(vec![
+            instruction(3, 1, 0, 0),
+            instruction(33, 2, 1, (1 << 16) | 1),
+            instruction(16, 1, 0, 0),
+            instruction(16, 3, 0, 0),
+        ], 16);
+        caller.arity = 1;
+        caller.handlers.push(crate::Handler { start: 1, end: 2, catch_pc: 3, register: 3 });
+        prepare_handlers(&mut caller).unwrap();
+        verify_function_full(&caller, 1, 0, None, 38, 1, &[None, Some(1)], &[]).unwrap();
+        let mut reps = vec![typed::Rep::Dyn; 16];
+        reps[0..2].fill(typed::Rep::String);
+        caller.register_reps = Some(reps.into_boxed_slice());
+        caller.prepare_final_moves();
+        assert!(caller.transfers_string(0));
+        let mut child = function(vec![instruction(0, 1, 0, 0), instruction(27, 1, 0, 0)], 2);
+        child.arity = 1;
+        let functions = [caller, child];
+        let constants = [Value::String("x".into())];
+        for flag in [0, MOVE_LAST_STRING as u32] {
+            for available in 14..=16 {
+                let mut native = NativeState::default();
+                with_function(&mut native, &[], &constants, &functions, |m| {
+                    m.assign(0, Value::String("owned".into())).unwrap();
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - available;
+                    let ctx = (m as *mut Machine<'_>).cast();
+                    // Synchronous caller keeps the ten-byte logical charge
+                    // even if the source String allocation has moved away.
+                    unsafe {
+                        assert_eq!(uvm_aot_move(ctx, 1, 0, flag), OK);
+                        assert_eq!(m.register_strings, 10);
+                        let status = uvm_aot_prepare_call(ctx, 1, 2, (1 << 16) | 1);
+                        if available == 14 {
+                            assert_eq!(status, TRAP);
+                            assert!(m.suspended.is_empty());
+                            return;
+                        }
+                        assert_eq!(status, OK);
+                        assert_eq!((m.suspended_strings, m.register_strings), (10, 5));
+                        let status = uvm_aot_const(ctx, 1, 0, 0);
+                        let status = if status == OK { uvm_aot_throw(ctx, 1) } else { status };
+                        let status = uvm_aot_finish_call(ctx, status);
+                        assert_eq!((m.suspended_strings, m.register_strings), (0, 10));
+                        if available == 15 {
+                            assert_eq!(status, TRAP);
+                        } else {
+                            assert_eq!(status, THROWN);
+                            assert_eq!(uvm_aot_catch(ctx, 3), OK);
+                            assert_eq!(m.register_strings, 11);
+                            assert_eq!(m.registers[3], Some(Value::String("x".into())));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_text_writes_preserve_storage_and_change_only_on_new_bytes() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[Value::String("hé".into())], |m| {
+            let ptr = |m: &Machine<'_>, r: usize| match &m.registers[r] {
+                Some(Value::String(text)) => text.as_ptr(),
+                _ => panic!("missing text"),
+            };
+            m.operation::<0>(0, 0, 0).unwrap();
+            m.operation::<3>(1, 0, 0).unwrap();
+            m.operation::<4>(2, 0, 1).unwrap();
+            let first = [ptr(m, 0), ptr(m, 1), ptr(m, 2)];
+            m.operation::<0>(0, 0, 0).unwrap();
+            m.operation::<3>(1, 0, 0).unwrap();
+            m.operation::<4>(2, 0, 1).unwrap();
+            assert_eq!(first, [ptr(m, 0), ptr(m, 1), ptr(m, 2)]);
+            assert_eq!(m.register_strings, 12);
+            m.assign(0, Value::String("new".into())).unwrap();
+            m.operation::<3>(1, 0, 0).unwrap();
+            m.operation::<4>(2, 0, 1).unwrap();
+            assert_eq!(m.registers[2], Some(Value::String("newnew".into())));
+            m.assign(3, Value::Number(42.0)).unwrap();
+            m.operation::<4>(2, 2, 3).unwrap();
+            assert_eq!(m.registers[2], Some(Value::String("newnew42".into())));
+            assert_eq!(m.register_strings, 14);
+            m.assign(0, Value::String("x".repeat(MAX_STRING_BYTES).into())).unwrap();
+            assert!(m.operation::<4>(2, 0, 1).is_err());
+            assert_eq!(m.registers[2], Some(Value::String("newnew42".into())));
+        });
+    }
+
     #[test]
     fn cached_accounting_cell_reads_still_charge_copied_strings() {
         let mut native = NativeState::default();
         let _roots = almost_full(&mut native, 6000);
         let cell = native
             .asynchronous
-            .cell(Value::String("x".repeat(4000)))
+            .cell(Value::String("x".repeat(4000).into()))
             .unwrap();
         with_accounting_machine(&mut native, &[], |machine| {
             machine.assign(0, cell).unwrap();
@@ -1818,6 +2853,72 @@ mod accounting_tests {
             );
             assert!(machine.registers[2].is_none());
         });
+    }
+
+    #[test]
+    fn native_clock_reads_preserve_samples_and_trap_before_publishing_on_failure() {
+        use crate::platform::{HardwareDescription, PlatformHardware};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct Clock(Rc<RefCell<Vec<&'static str>>>);
+        impl PlatformHardware for Clock {
+            fn configure(&mut self, _: &HardwareDescription) -> Result<()> { unreachable!() }
+            fn gpio_read(&mut self, _: u16) -> Result<bool> { unreachable!() }
+            fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> { unreachable!() }
+            fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> { unreachable!() }
+            fn shutdown(&mut self) {}
+            fn wall_time_ms(&mut self) -> Result<f64> {
+                let mut events = self.0.borrow_mut();
+                events.push("wall");
+                if events.len() == 5 { return Err("wall clock unavailable".into()); }
+                Ok(-1_234.5)
+            }
+            fn monotonic_us(&mut self) -> Result<f64> {
+                self.0.borrow_mut().push("mono");
+                Ok(9_876_543.25)
+            }
+        }
+        for compiled in [false, true] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let mut native = NativeState::default();
+            native.platform = Some(Rc::new(RefCell::new(Box::new(Clock(events.clone())))));
+            with_accounting_machine(&mut native, &[native::Import::ClockMicroseconds], |m| {
+                m.assign(0, Value::String("old".into())).unwrap();
+                let mut sample = 0.0;
+                for (pc, op) in [48, 49, 35, 48, 48].into_iter().enumerate() {
+                    m.set_failure(0, pc);
+                    let reg = usize::from(pc == 4);
+                    let status = if compiled {
+                        sample = 42.0;
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        unsafe {
+                            if op == 48 { aot::uvm_aot_wall_time_ms(ctx, reg as u32, &mut sample) }
+                            else { aot::uvm_aot_clock_us(ctx, reg as u32, &mut sample) }
+                        }
+                    } else {
+                        match op {
+                            48 => m.perform::<48>(reg, 0, 0),
+                            49 => m.perform::<49>(reg, 0, 0),
+                            _ => m.perform::<35>(reg, 0, 0),
+                        }
+                    };
+                    if pc == 4 {
+                        assert_eq!(status, TRAP);
+                        assert_eq!(m.failure_pc(), pc);
+                        assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e == "wall clock unavailable"));
+                        assert!(m.registers[reg].is_none());
+                        if compiled { assert_eq!(sample, 42.0); }
+                    } else {
+                        assert_eq!(status, OK);
+                        let expected = if op == 48 { -1_234.5 } else { 9_876_543.25 };
+                        assert_eq!(m.registers[reg], Some(Value::Number(expected)));
+                        assert_eq!(m.register_strings, 0);
+                        if compiled { assert_eq!(sample, expected); }
+                    }
+                }
+            });
+            assert_eq!(*events.borrow(), ["wall", "mono", "mono", "wall", "wall"]);
+        }
     }
 
     #[test]
@@ -1862,7 +2963,7 @@ mod accounting_tests {
                     assert!(machine.retained_storage.is_none());
                     assert_eq!(machine.perform::<35>(15, 0, 0), OK);
                     assert!(machine
-                        .assign(3, Value::String("x".repeat(2000)))
+                        .assign(3, Value::String("x".repeat(2000).into()))
                         .unwrap_err()
                         .contains("4 MiB"));
                     assert!(machine.registers[3].is_none());
@@ -1984,7 +3085,7 @@ mod accounting_tests {
                     matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
                 );
                 machine.error = None;
-                machine.assign(0, Value::String("x".repeat(1500))).unwrap();
+                machine.assign(0, Value::String("x".repeat(1500).into())).unwrap();
                 assert_eq!(
                     invoke(machine),
                     TRAP,
@@ -2109,7 +3210,7 @@ mod accounting_tests {
                 Value::String("warm".into()),
                 Value::Undefined,
                 Value::Number(9000.0),
-                Value::String("x".repeat(2000)),
+                Value::String("x".repeat(2000).into()),
             ],
             &mut native,
         )
@@ -2136,9 +3237,9 @@ mod accounting_tests {
             ],
             &[
                 cell,
-                Value::String("x".repeat(2000)),
+                Value::String("x".repeat(2000).into()),
                 Value::Undefined,
-                Value::String("y".repeat(4000)),
+                Value::String("y".repeat(4000).into()),
             ],
             &mut native,
         )
@@ -2147,6 +3248,28 @@ mod accounting_tests {
         assert!(
             matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB"))
         );
+    }
+
+    #[test]
+    fn dense_push_checks_pressure_and_actual_growth_before_mutation() {
+        let mut native = NativeState::default();
+        let list = native.values.operation(212, &[], 0).unwrap();
+        with_accounting_machine(&mut native, &[], |machine| {
+            machine.assign(0, list.clone()).unwrap();
+            machine.assign(1, Value::Number(42.0)).unwrap();
+            let before = machine.native.owner_retained_storage_bytes();
+            assert_eq!(machine.perform::<84>(2, 0, 0x10002), OK);
+            assert_eq!(machine.retained_storage, Some(before + 8));
+            let Value::List(ref items) = list else { unreachable!() };
+            assert_eq!(items.pop(), Value::Number(42.0));
+            // The cached bound still includes the popped element. At the
+            // boundary an exact check must allow one push and reject the next.
+            *machine.live_strings = MAX_STRING_STORAGE_BYTES - before - 8;
+            assert_eq!(machine.push_number(0, 1).unwrap(), Value::Number(1.0));
+            assert!(machine.push_number(0, 1).unwrap_err().contains("4 MiB"));
+            assert_eq!(items.len(), 1);
+            *machine.live_strings = 0;
+        });
     }
 
     #[test]
@@ -2218,7 +3341,7 @@ mod accounting_tests {
                 &[
                     &object,
                     &Value::String("value".into()),
-                    &Value::String("x".repeat(1000)),
+                    &Value::String("x".repeat(1000).into()),
                 ],
                 0,
             )
@@ -2226,7 +3349,7 @@ mod accounting_tests {
         with_accounting_machine(&mut native, &[], |machine| {
             machine.assign(0, object).unwrap();
             machine.assign(1, Value::String("value".into())).unwrap();
-            machine.assign(2, Value::String("y".repeat(1000))).unwrap();
+            machine.assign(2, Value::String("y".repeat(1000).into())).unwrap();
             assert_eq!(machine.perform::<55>(3, 2, 3 << 16), TRAP);
             assert!(
                 matches!(&machine.error, Some(ExecutionError::Trap(message)) if message.contains("4 MiB"))
@@ -2254,9 +3377,9 @@ mod accounting_tests {
             &[
                 object,
                 Value::String("value".into()),
-                Value::String("x".repeat(1300)),
+                Value::String("x".repeat(1300).into()),
                 Value::Undefined,
-                Value::String("y".repeat(4000)),
+                Value::String("y".repeat(4000).into()),
             ],
             &mut native,
         )
@@ -2347,7 +3470,7 @@ mod accounting_tests {
                     Value::String("warm".into()),
                     Value::Undefined,
                     Value::Number(9000.0),
-                    Value::String("x".repeat(2000)),
+                    Value::String("x".repeat(2000).into()),
                 ],
                 &mut [],
                 &mut [],
@@ -2388,7 +3511,7 @@ mod accounting_tests {
                 Value::Number((buffers::MAX_BUFFER_BYTES - 1024) as f64),
                 Value::String("warm".into()),
                 Value::Undefined,
-                Value::String("x".repeat(65536)),
+                Value::String("x".repeat(65536).into()),
             ],
             &mut native,
         )

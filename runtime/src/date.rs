@@ -59,7 +59,7 @@ pub(super) fn get(value: f64, kind: usize) -> Result<Value> {
         return Ok(Value::Null);
     }
     if kind == 1 || kind == 11 {
-        return Ok(Value::String(iso(value)?));
+        return Ok(Value::String(iso(value)?.into()));
     }
     if !value.is_finite() {
         return Ok(Value::Number(f64::NAN));

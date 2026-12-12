@@ -94,7 +94,9 @@ const source = `
 		for (let i = 0; i < 1; i++) sum += r.amount;
 		return sum;
 	}
-	const gauge = new Gauge();
+	// Read through a collection so the compiler cannot bind the getters
+	// directly. The parity checks redirect a dynamic key, keeping its tag.
+	const gauge = [new Gauge()][0];
 	const list = [12, 30];
 	const bytes = new Uint8Array(2);
 	bytes[0] = 250;
@@ -104,11 +106,12 @@ const source = `
 	console.log(sumLoop(list), wide(new PackedArray<u64>([u64('9007199254740993')])));
 	console.log(optional({ mixed: null, caption: '*' }, list, bytes, 'ab'));
 	console.log(countEnabled({ enabled: true }), countEnabled({ enabled: false }), apply(multiply));
-	const mixed = new Varying();
+	const variants = [new Varying(), new Varying()];
+	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
 	console.log(nullableField({}), nullableField({ amount: null }), nullableField({ amount: 0 }), nullableField({ amount: 5, label: 'invalid' }));
 	console.log(nullableFlag({}), nullableFlag({ enabled: false }), nullableAt(list));
-	const other = new Varying();
+	const other = variants[1];
 	console.log(mixedLoop(other), other.n);
 	console.log(lastRead(gauge));
 `;

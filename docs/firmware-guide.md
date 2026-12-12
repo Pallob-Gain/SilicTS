@@ -84,10 +84,11 @@ console settings and native-library resource claims. Its Rust AOT tool fully
 validates one bounded, owned package snapshot with the normal loader before
 emitting native code. From that same snapshot, rather than reopening the source
 after validation, it derives the stripped fixed image `application.fixed`: the
-package without bytecode instruction bytes or exception records, which native
-code and the generated execution descriptor replace. The firmware links only this
+package without bytecode, exception records, packed field descriptors or the
+UVM38 verification tables. Native
+code and static Rust tables replace them. The firmware links only this
 image; `application.uvm` stays in the output directory for tools and is not
-flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-2).
+flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-3).
 
 Generated registration uses an unsafe loader restricted to this immutable image
 and its matching registries/native program. It asserts at compile time that the
@@ -226,6 +227,14 @@ needed for a safe automatic choice.
 | Data cache | 32 KiB | 32 KiB |
 | ESP-IDF heap component | `-Os` | `-O2` |
 | Rust firmware and its standard library | `opt-level = "s"` | `opt-level = 2` |
+| Closed scalar records in AOT builds | Release every block | Retain at most one free block per owner |
+
+The speed profile selects `reuse-scalar-block` only with packed records. The
+allocator can reuse the last released block for another record of the same
+aligned size. It retains at most 256 bytes of record storage per owner on
+ESP32-S3, plus the cache handle and allocator overhead. A live alias prevents
+reuse. All declared fields are initialized on every allocation and the
+logical quota is returned on the last release in either profile.
 
 ```powershell
 node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-speed --performance-profile speed
@@ -380,6 +389,16 @@ ESP image checksum/hash, package identity, and merged flash offsets. Firmware wh
 `networkSelection` omits the HTTP server must link no `httpd_*` symbol. External
 resource payloads are checked against the compiled package CRCs. The report
 explicitly records that physical execution has not been tested.
+
+For a fixed AOT image, the report's `aotHelpers` table lists native support
+functions by symbol. Each row shows the number of direct call sites in
+`application.ll` and whether the ELF defines the symbol. For example, check
+`uvm_aot_prepare_call` and `uvm_aot_value_op` to locate remaining managed
+work. LLVM may remove or inline calls. A linked function can also have
+callers outside the application IR. These counts cannot tell how many times
+a loop executed or how much time it spent in a helper. Application functions
+and their scalar kernels and adapters are excluded. This inspection runs
+only on the build computer.
 
 ### Rust panic diagnostics
 

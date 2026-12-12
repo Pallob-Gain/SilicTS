@@ -23,27 +23,51 @@ for (const secure of [false, true]) test(`compiled ${secure ? 'HTTPS' : 'HTTP'} 
 test('HTTP client validates outgoing options before connecting', {timeout:30000}, async()=>{
 	const server=await peer();let app;
 	try {
-		app=await fixture(`import {request} from '@silicts/http/client';
-		async function invalid(kind:number):Promise<void>{try{await request({host:'127.0.0.1',port:${server.port},path:kind===0?'/bad\\r\\nInjected: yes':'/',headers:kind===1?{'Content-Length':'1'}:kind===2?{'x-test':'a\\0b'}:{},body:kind===3?Buffer.alloc(16385):undefined,timeoutMs:kind===4?0:5000});console.log('BAD',kind);}catch(error){console.log('INVALID',kind,error instanceof Error);}}
+		app=await fixture(`import {request,type RequestOptions} from '@silicts/http/client';
+		async function invalid(kind:number):Promise<void>{
+			const options:RequestOptions={
+				host:'127.0.0.1',port:${server.port},path:kind===0?'/bad\\r\\nInjected: yes':'/',
+				headers:kind===1?{'Content-Length':'1'}:kind===2?{'x-test':'a\\0b'}:{},
+				timeoutMs:kind===4?0:5000
+			};
+			if(kind===3)options.body=Buffer.alloc(16385);
+			try{await request(options);console.log('BAD',kind);}
+			catch(error){console.log('INVALID',kind,error instanceof Error,error.message);}
+		}
 		for(let index=0;index<5;index++)await invalid(index);console.log('DONE');`);
-		await app.waitLog(log=>log==='DONE');assert.equal(app.logs.filter(log=>log.startsWith('INVALID')).length,5);assert.equal(server.requests.length,0);assert.equal(server.accepted.length,0);
+		await app.waitLog(log=>log==='DONE');
+		const invalid=app.logs.filter(log=>log.startsWith('INVALID'));
+		assert.equal(invalid.length,5);
+		for(const [index,reason] of [/HTTP path/,/headers are managed/,/Invalid HTTP header value/,/body exceeds/,/HTTP timeout/].entries()){
+			assert.ok(invalid[index].startsWith(`INVALID ${index} true `),invalid[index]);
+			assert.match(invalid[index],reason);
+		}
+		assert.equal(server.requests.length,0);assert.equal(server.accepted.length,0);
 	} finally {if(app)await app.stop();await server.close();}
 });
 test('HTTP client snapshots option accessors once before validation and wire framing', {timeout:30000}, async()=>{
 	const server=await peer();let app;
 	try {
-		app=await fixture(`import {request} from '@silicts/http/client';
+		app=await fixture(`import {request,type RequestOptions,type Headers} from '@silicts/http/client';
 		const reads={host:0,port:0,path:0,method:0,headers:0,body:0,timeout:0};
-		class Options {
-			get host():string{reads.host++;return reads.host===1?'127.0.0.1':'bad\\r\\nInjected: yes';}
-			get port():number{reads.port++;return reads.port===1?${server.port}:1;}
-			get path():string{reads.path++;return reads.path===1?'/echo':'/unexpected';}
-			get method():'POST'|'GET'{reads.method++;return reads.method===1?'POST':'GET';}
-			get headers():{[name:string]:string}{reads.headers++;return {'X-Snapshot':'captured'};}
-			get body():Buffer|undefined{reads.body++;return reads.body===1?Buffer.from([0,128,255]):undefined;}
-			get timeoutMs():number{reads.timeout++;return reads.timeout===1?5000:0;}
-		}
-		const response=await request(new Options());try{const bytes=await response.read();console.log('ECHO',response.status,bytes.toString('hex'));}finally{await response.close();}
+		// The public options type is writable. A setter call is a test failure.
+		const options:RequestOptions={
+			get host():string{reads.host++;return reads.host===1?'127.0.0.1':'bad\\r\\nInjected: yes';},
+			set host(_:RequestOptions['host']){throw new Error('unexpected write: host');},
+			get port():number{reads.port++;return reads.port===1?${server.port}:1;},
+			set port(_:RequestOptions['port']){throw new Error('unexpected write: port');},
+			get path():string{reads.path++;return reads.path===1?'/echo':'/unexpected';},
+			set path(_:RequestOptions['path']){throw new Error('unexpected write: path');},
+			get method():'POST'|'GET'{reads.method++;return reads.method===1?'POST':'GET';},
+			set method(_:RequestOptions['method']){throw new Error('unexpected write: method');},
+			get headers():Headers{reads.headers++;return {'X-Snapshot':'captured'};},
+			set headers(_:RequestOptions['headers']){throw new Error('unexpected write: headers');},
+			get body():Buffer{reads.body++;return reads.body===1?Buffer.from([0,128,255]):Buffer.alloc(0);},
+			set body(_:RequestOptions['body']){throw new Error('unexpected write: body');},
+			get timeoutMs():number{reads.timeout++;return reads.timeout===1?5000:0;},
+			set timeoutMs(_:RequestOptions['timeoutMs']){throw new Error('unexpected write: timeoutMs');},
+		};
+		const response=await request(options);try{const bytes=await response.read();console.log('ECHO',response.status,bytes.toString('hex'));}finally{await response.close();}
 		console.log('READS',JSON.stringify(reads));console.log('DONE');`);
 		await app.waitLog(log=>log==='DONE');
 		assert.ok(app.logs.includes('ECHO 201 0080ff'),app.logs.join('\n'));

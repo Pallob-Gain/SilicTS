@@ -74,6 +74,7 @@ class TypeFlow {
 		this.sites = new Map();
 		this.callSites = new Map();
 		this.live = new Map();
+		this.enumerations = new Set();
 		this.namespaces = new Set();
 		this.freshSites = new Map();
 		this.prototypesChanged = false;
@@ -898,6 +899,7 @@ class TypeFlow {
 		if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
 			// Iteration reads elements, protocol results or enumerated keys.
 			const source = this.expression(node.expression, ctx);
+			if (ts.isForInStatement(node)) this.enumerations.add(source);
 			this.escape(source);
 			const element = ts.isForOfStatement(node) ? this.unknown : this.primitiveNode;
 			if (ts.isForOfStatement(node) && node.awaitModifier && ctx.owner) this.owner(ctx.owner).effects.awaits = true;
@@ -1490,6 +1492,16 @@ class TypeFlow {
 	}
 	results() {
 		const unusedMembers = new Set(), definedClasses = new Set(), instantiated = new Set();
+		// for-in visits even nonenumerable names before walking up the prototype
+		// chain. Keep masks on derived classes without treating enumeration as
+		// a method call or getter read. Parent links are complete after solving.
+		for (const source of this.enumerations) for (const value of source.values) {
+			if (value.kind !== KIND.INSTANCE && value.kind !== KIND.CONSTRUCTOR) continue;
+			for (const cls of this.chain(this.classInfo(value.node))) {
+				if (value.kind === KIND.CONSTRUCTOR) cls.enumeratedStatic = true;
+				else cls.enumeratedInstance = true;
+			}
+		}
 		for (const cls of this.classes.values()) {
 			if (cls.defined) definedClasses.add(cls.node);
 			if ([...cls.instThis.values].some(value => value.kind === KIND.INSTANCE)) instantiated.add(cls.node);
@@ -1534,6 +1546,8 @@ class TypeFlow {
 		if (ts.isConstructorDeclaration(member)) return !constructed;
 		// Without instances, no instance member or initializer can run.
 		if (!isStatic(member) && !constructed) return true;
+		if ((isStatic(member) ? cls.enumeratedStatic : cls.enumeratedInstance) && (cls.parents.size || cls.builtinBase) &&
+			!ts.isPrivateIdentifier(member.name) && (!ts.isPropertyDeclaration(member) || isAutoAccessor(member))) return false;
 		if (ts.isMethodDeclaration(member)) return !member.body ? false : !any && !modes.has('get');
 		if (ts.isGetAccessorDeclaration(member)) return !any && !modes.has('get');
 		if (ts.isSetAccessorDeclaration(member)) return !any && !modes.has('set');

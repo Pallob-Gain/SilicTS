@@ -251,7 +251,7 @@ asserts at compile time that the linked image has the length and header it was
 generated with, and the builder parses the image once with the fixed loader
 before publishing it; neither adds a byte to the device. External assets, fonts
 and resources keep their length/CRC checks, so `crc32_update` stays linked. See
-[fixed execution descriptor version 2](spec/aot-abi-v5.md#fixed-execution-descriptor-version-2).
+[fixed execution descriptor version 3](spec/aot-abi-v5.md#fixed-execution-descriptor-version-3).
 
 Voice assistant (`out/voice-assistant.uvm`, 216,350 bytes, ES3C28P, `--console
 usb`), same package, board, options and sdkconfig:

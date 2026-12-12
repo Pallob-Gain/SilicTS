@@ -153,7 +153,7 @@ test('SDK classes the program never uses are removed without an SDK allow-list',
 
 test('decorators keep their targets and every member of a decorated class', () => {
 	const { pruned, flow } = analyze(`
-		function logged<T>(value: T, context: ClassMethodDecoratorContext) { console.log('decorate', String(context.name)); return value; }
+		function logged<T extends () => number>(value: T, context: ClassMethodDecoratorContext<Service, T>) { console.log('decorate', String(context.name)); return value; }
 		class Service {
 			@logged ping() { return 1; }
 			other() { return 2; }
@@ -168,12 +168,12 @@ test('decorators keep their targets and every member of a decorated class', () =
 test('decorator replacements of members and classes are followed', { skip: !fs.existsSync(runtime) && 'build uvm-runtime first' }, () => {
 	const { pruned } = parity(`
 		class Extra { describe() { return 'extra'; } unused() { return 0; } }
-		function wrap(value: (this: Service) => Extra | null, context: ClassMethodDecoratorContext) {
+		function wrap(value: (this: Service) => Extra | null, context: ClassMethodDecoratorContext<Service, (this: Service) => Extra | null>) {
 			return function (this: Service) { return new Extra(); };
 		}
 		class Service { @wrap ping(): Extra | null { return null; } }
 		const result = new Service().ping(); if (result !== null) console.log(result.describe());
-		function enhanced(Base: typeof Counter, context: ClassDecoratorContext) { return class extends Base { override read() { return super.read() + 10; } }; }
+		function enhanced(Base: typeof Counter, context: ClassDecoratorContext<typeof Counter>) { return class extends Base { override read() { return super.read() + 10; } }; }
 		@enhanced class Counter { value = 2; read() { return this.value; } }
 		const counter = new Counter();
 		console.log(counter.read(), counter instanceof Counter);
