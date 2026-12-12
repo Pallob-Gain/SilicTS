@@ -1776,3 +1776,13 @@ measured 15.99 versus 19.53 µs for a two-way choice and 41.02 versus 53.32 µs
 for four ways, including the index read and accumulation. The same firmware
 also includes the block-local callback improvement. See the combined report
 in [hardware checks](es3c28p-typed-checks.md).
+
+### S3b · block-local callbacks
+
+Allow a small numeric arrow to read a proven live parameter or earlier
+local and update one binding in its original activation. Cap substitution
+at two sites. Preserve the closure when a reference escapes or crosses a
+function boundary. The focused suite covers nested handlers, iteration
+lifetimes and mutation. ES3C28P measured 10.78 versus 26.52 µs per captured
+counter iteration. The combined S3a/S3b probe used 566,528 versus 573,280
+flash bytes and unchanged 76,271 bytes of static RAM.

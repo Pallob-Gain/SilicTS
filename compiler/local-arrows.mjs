@@ -7,12 +7,24 @@ const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, t
 const updates = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken,
 	ts.SyntaxKind.MinusEqualsToken, ts.SyntaxKind.AsteriskEqualsToken]);
 
+// A local may be declared in an enclosing block (including a per-iteration
+// block), but a new activation, class environment or future initializer
+// invalidates the lexical proof. Keep using the actual symbol at each call.
+function availableIn(origin, declaration, owner) {
+	if (origin.end > declaration.pos || !ts.isVariableStatement(origin.parent.parent)) return false;
+	const scope = origin.parent.parent.parent;
+	for (let node = declaration.parent.parent.parent; node !== owner; node = node.parent) {
+		if (node === scope && ts.isBlock(node)) return true;
+	}
+	return false;
+}
+
 // Substitute only a small numeric expression or one outermost write. Each
 // capture still reads the caller's live binding, including shared cells. The
 // cost limit keeps repeated call sites from duplicating a larger callback.
-function inlineOf(compiler, declaration, calls) {
+function inlineOf(compiler, declaration, calls, owner) {
 	if (calls.length > 2) return;
-	const arrow = declaration.initializer, block = declaration.parent.parent.parent;
+	const arrow = declaration.initializer;
 	const parameters = new Map(arrow.parameters.map((p, index) => [compiler.resolveSymbol(p.name), index]));
 	if (parameters.has(undefined) || parameters.size !== arrow.parameters.length) return;
 	let expression = arrow.body, returned, discarded = false;
@@ -34,15 +46,14 @@ function inlineOf(compiler, declaration, calls) {
 		const target = compiler.resolveSymbol(node)?.valueDeclaration;
 		// A required numeric argument of the owner already has a live
 		// binding. Its value can change between calls, just like a let.
-		if (target && ts.isParameter(target) && target.parent === block.parent &&
+		if (target && ts.isParameter(target) && target.parent === owner &&
 			ts.isIdentifier(target.name) && target.type?.kind === ts.SyntaxKind.NumberKeyword &&
 			!target.initializer && !target.questionToken && !target.dotDotDotToken) {
 			captures.push(node);
 			return true;
 		}
 		if (!target || !ts.isVariableDeclaration(target) || !ts.isIdentifier(target.name) ||
-			!ts.isVariableStatement(target.parent.parent) || target.parent.parent.parent !== block ||
-			target.end > declaration.pos || !(target.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
+			!availableIn(target, declaration, owner) || !(target.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
 			!target.initializer || !ts.isNumericLiteral(target.initializer) ||
 			(target.type && target.type.kind !== ts.SyntaxKind.NumberKeyword) ||
 			!(compiler.checker.getTypeAtLocation(target.name).flags & ts.TypeFlags.NumberLike)) return false;
@@ -87,9 +98,11 @@ export function localArrow(compiler, declaration) {
 	if (!arrow || !ts.isArrowFunction(arrow) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
 		!ts.isIdentifier(declaration.name) || declaration.type || !ts.isVariableStatement(statement) ||
 		arrow.modifiers?.length || arrow.typeParameters?.length || !arrow.parameters.length || arrow.parameters.length > 4) return;
-	const block = statement.parent, owner = block.parent;
-	if (!ts.isBlock(block) || !ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
-		owner.parent.languageVariant === ts.LanguageVariant.JSX || owner.asteriskToken ||
+	const block = statement.parent;
+	if (!ts.isBlock(block)) return;
+	const owner = ts.findAncestor(block, node => ts.isFunctionLike(node) || ts.isClassLike(node));
+	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isFunctionExpression(owner) || ts.isArrowFunction(owner)) ||
+		owner.asteriskToken ||
 		owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
 		arrow.parameters.some(p => !ts.isIdentifier(p.name) || p.type?.kind !== ts.SyntaxKind.NumberKeyword ||
 			p.initializer || p.dotDotDotToken || p.questionToken)) return;
@@ -110,7 +123,13 @@ export function localArrow(compiler, declaration) {
 		return ts.forEachChild(node, invalid);
 	}
 	if (invalid(block) || !calls.length) return;
-	return { arrow, inline: inlineOf(compiler, declaration, calls) };
+	// Nested event handlers have their own activation. Only substitute
+	// proven local scalar operations there, never manufacture a new capture
+	// prefix across an enclosing callback or a TSX component boundary.
+	const inline = inlineOf(compiler, declaration, calls, owner);
+	if (!inline && (!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
+		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
+	return { arrow, inline };
 }
 
 export function callLocalArrow(fn, node, local) {

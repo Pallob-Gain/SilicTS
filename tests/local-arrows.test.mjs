@@ -23,7 +23,7 @@ function compile(source, packageVersion = 38) {
 			return { op: binary[offset], c: binary.readUInt32LE(offset + 4) };
 		});
 	}
-	return { binary, body };
+	return { binary, body, functions: sourceMap.functions };
 }
 
 async function check(t, binary, ...expected) {
@@ -200,4 +200,54 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 	assert.equal(calls.length, 3);
 	assert.ok(calls.every(i => (i.c >>> 16) === 3));
 	await check(t, binary, 'caught 6 12 12', '9');
+});
+
+test('block-local numeric updates and nested event activations reuse their own live slots', async t => {
+	const { binary, body, functions } = compile(`
+		function work(seed: number) {
+			let total = 0;
+			for (let i = 0; i < 3; i++) {
+				const update = (n: number) => { total += n * seed; return total; };
+				{ let seed = 10; update(i + seed); }
+			}
+			return total;
+		}
+		function register() {
+			return (sample: number) => {
+				let last = 0;
+				if (sample > 0) {
+					const add = (n: number) => { last += n; return last; };
+					add(sample++);
+					add(sample);
+				}
+				return last;
+			};
+		}
+		const event = register();
+		console.log(work(2), event(4), event(7), event(-1));`);
+	const handlers = functions.filter(f => f.name.startsWith('callback_'));
+	assert.equal(handlers.length, 1);
+	for (const name of ['work', handlers[0].name]) {
+		const code = body(name);
+		assert.ok(!code.some(i => [OP.CLOSURE, OP.INVOKE, OP.CELL, OP.CALL].includes(i.op)), name);
+	}
+	await check(t, binary, '66 9 15 0');
+});
+
+test('retained callbacks keep separate iteration captures and late mutation', async t => {
+	const { binary, body } = compile(`
+		function retain() {
+			let count = 0;
+			const callbacks: ((n: number) => number)[] = [];
+			for (let i = 0; i < 2; i++) {
+				let local = 1;
+				const add = (n: number) => { local += n; return local; };
+				callbacks.push(add);
+				count += add(1);
+			}
+			return count + callbacks[0](3) + callbacks[1](4);
+		}
+		console.log(retain());`);
+	assert.ok(body('retain').some(i => i.op === OP.CLOSURE));
+	await check(t, binary, '15');
 });
