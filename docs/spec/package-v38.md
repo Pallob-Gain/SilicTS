@@ -378,3 +378,13 @@ The desktop interpreter and native executors use these masks with verified UVM38
 - Opcodes 71, 75–80 and 88, including `CAST_CLASS` (71) and its proof, remain reserved for S2a. The loader rejects these instructions. Broader branch-sensitive proofs, general typed heap access and removing remaining dynamic guards are later stages.
 
 Targeted tests live in [typed-panic-aot.test.mjs](../../tests/typed-panic-aot.test.mjs), [unwrap-compiler.test.mjs](../../tests/unwrap-compiler.test.mjs), [typed-registers.test.mjs](../../tests/typed-registers.test.mjs), [verify_tests.rs](../../runtime/src/typed/verify_tests.rs) and [tests_fixed_aot.rs](../../runtime/src/tests_fixed_aot.rs).
+
+### Static class identities
+
+For a proven unconstructed class, UVM38 value operation 26 accepts a null
+initializer in place of a closure. This preserves the class brand and the
+prototype links used by static inheritance, `typeof` and `instanceof`.
+Operation 27 returns that same marker for a brand check. It cannot be
+invoked. A class reachable through construction of a descendant must retain
+a callable initializer. The explicit null-prototype marker on an ordinary
+object remains `undefined`.

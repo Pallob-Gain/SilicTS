@@ -18,7 +18,7 @@ import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -336,6 +336,18 @@ export async function buildFirmware(options) {
 	}
 	const cargoTarget=process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?resolve(root,process.env.UVM_FIRMWARE_CARGO_TARGET_DIR):join(root,'.cache/esp/target');
 	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_AUDIO:features.audio?'1':'0',UVM_FIRMWARE_VIDEO:videoDecoder.jpeg?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading,performance:buildOptions.performance});
+	const ioSelection=firmwareIoSelection(lowering,description,native.libraries);
+	for(const kind of ['gpio','uart','spi','i2c']) {
+		const omit=ioSelection?.[kind]===false;
+		env[`UVM_FIRMWARE_APP_${kind.toUpperCase()}`]=omit?'0':'1';
+		if(omit&&!ioSelection.shared&&(kind==='spi'||kind==='i2c'))native.defines.push(`UVM_OMIT_${kind.toUpperCase()}_REGISTRY`);
+	}
+	env.UVM_FIRMWARE_APP_PERIPHERALS=ioSelection?(ioSelection.peripherals.join(',')||'none'):'all';
+	if(ioSelection) {
+		if(!ioSelection.peripherals.includes('gpio-interrupt'))native.defines.push('UVM_OMIT_GPIO_INTERRUPT_BRIDGE');
+		if(!ioSelection.peripherals.includes('encoder-generator'))native.defines.push('UVM_OMIT_RMT_ENCODER');
+		if(!ioSelection.peripherals.includes('rmt'))native.defines.push('UVM_OMIT_RMT_TX');
+	}
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
@@ -397,6 +409,7 @@ export async function buildFirmware(options) {
 	if(mode==='aot')manifest.optimization=opt;
 	manifest.features=features;
 	manifest.cycleCollector=cycleCollector;
+	if(ioSelection)manifest.ioSelection=ioSelection;
 	manifest.nativeData=cargoFeatures.includes('native-data');
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
 	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};

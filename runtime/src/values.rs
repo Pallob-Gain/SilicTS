@@ -126,10 +126,10 @@ impl Object {
     #[cfg(not(any(not(target_os="espidf"),feature="iterator-protocols")))]
     pub(crate) fn symbol_storage_bytes(&self)->usize { 0 }
     pub(super) fn is_class(&self) -> bool {
-        matches!(self.constructor, Some(Value::Callable(_)))
+        matches!(self.constructor, Some(Value::Callable(_) | Value::Null))
     }
-    // Undefined marks an explicit null prototype without growing every object.
-    // Ordinary objects retain None and class constructors are always Callable.
+    // Undefined marks an explicit null prototype. A class has a callable
+    // initializer, or Null when only its static identity can be observed.
     pub(super) fn has_implicit_prototype(&self) -> bool {
         self.constructor.is_none()
     }
@@ -216,11 +216,9 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         || cfg!(all(target_os = "espidf", feature = "fixed-no-property-get")) && op == 1
         || cfg!(all(target_os = "espidf", feature = "fixed-no-property-set")) && op == 2
         || cfg!(all(target_os = "espidf", feature = "fixed-no-accessor-probes")) && (18..=19).contains(&op)
-        || cfg!(all(target_os = "espidf", feature = "fixed-no-conversions")) && (34..=36).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-bitwise")) && (37..=43).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-array-ends")) && (6..=9).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-array-transforms")) && (10..=16).contains(&op)
-        || cfg!(all(target_os = "espidf", feature = "fixed-no-property-reflection")) && matches!(op, 3 | 4 | 17 | 48)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-pow")) && op == 44
         || cfg!(all(target_os = "espidf", feature = "fixed-no-string-methods")) && (64..=79).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-math")) && (96..=115).contains(&op)
@@ -245,12 +243,11 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
-        | 4
         | 7
         | 8
         | 15
         | 29
-        | 32..=36
+        | 32..=33
         | 40
         | 47
         | 64
@@ -262,13 +259,11 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 128..=129
         | 133 => count == 1,
         1
-        | 3
         | 14
         | 18
         | 19
         | 37..=39
         | 41..=44
-        | 48
         | 65
         | 66
         | 78
@@ -276,20 +271,46 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 114
         | 130..=131 => count == 2,
         2 | 10 | 12..=13 | 67..=72 | 76 | 77 => count == 3,
-        // Keep validation and dispatch in sync with firmwareFixedObjectFeatures.
-        // Select the arms at build time, without a per-operation feature check.
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
-        21 | 27 | 28 | 132 => count == 1,
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
-        22 | 23 | 25 | 31 | 46 => count == 2,
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
-        26 | 30 | 45 => count == 3,
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+        // Match the fixed dispatcher arm for arm. No extra runtime check
+        // is needed when just one selector in a family is omitted.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has")))]
+        3 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-keys")))]
+        4 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-assign")))]
+        17 => (1..=32).contains(&count),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-accessor-definition")))]
         20 => count == 4 || count == 6,
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-get")))]
+        21 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-set")))]
+        22 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-test")))]
+        23 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-define")))]
         24 => count == 6,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-delete")))]
+        25 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+        26 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+        27 | 28 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
+        30 | 45 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
+        31 | 46 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-typeof")))]
+        34 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-number")))]
+        35 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-string")))]
+        36 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has-own")))]
+        48 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-create")))]
+        132 => count == 1,
         5 | 79 | 101 | 102 => count <= 32,
-        6 | 9 | 16 | 17 => (1..=32).contains(&count),
+        6 | 9 | 16 => (1..=32).contains(&count),
         11 => (3..=32).contains(&count),
         134 | 138 | 192 => count == 1,
         135..=137 | 139 => count == 2,
@@ -1500,7 +1521,7 @@ impl Registry {
             },
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
             2 => self.set_key(args[0], &key_ref(args[1])?, args[2].clone(), other)?,
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has")))]
             3 => Value::Bool(match (args[0], numeric_array_index(args[1])) {
                 (Value::Array(array), Some(index)) => {
                     array.borrow().items.get(index).is_some_and(Option::is_some)
@@ -1509,7 +1530,7 @@ impl Registry {
                 (Value::Frozen(frozen), _) => frozen.has(&key_ref(args[1])?),
                 _ => has(args[0], &key_ref(args[1])?)?,
             }),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-keys")))]
             4 => {
                 let keys = keys(args[0])?;
                 self.new_array(
@@ -1691,7 +1712,7 @@ impl Registry {
                 }
                 self.new_array(items, other)?
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-assign")))]
             17 => {
                 object(args[0])?;
                 for source in &args[1..] {
@@ -1724,7 +1745,7 @@ impl Registry {
                     Value::Undefined
                 }
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-accessor-definition")))]
             20 => {
                 let o = object(args[0])?;
                 let key = key(args[1])?;
@@ -1751,13 +1772,13 @@ impl Registry {
                 self.put(o, p, other)?;
                 args[0].clone()
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-get")))]
             21 => object(args[0])?
                 .borrow()
                 .prototype
                 .as_ref()
                 .map_or(Value::Null, |p| Value::Object(p.clone())),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-set")))]
             22 => {
                 let o = object(args[0])?;
                 let p = match args[1] {
@@ -1788,7 +1809,7 @@ impl Registry {
                 object.prototype = p;
                 args[0].clone()
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-test")))]
             23 => {
                 let proto = object(args[0])?;
                 let mut current = if let Value::Object(o) = args[1] {
@@ -1812,7 +1833,7 @@ impl Registry {
                 }
                 Value::Bool(found)
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-define")))]
             24 => {
                 let o = object(args[0])?;
                 let k = key_ref(args[1])?;
@@ -1838,7 +1859,7 @@ impl Registry {
                 }
                 args[0].clone()
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-delete")))]
             25 => {
                 let k = key(args[1])?;
                 match args[0] {
@@ -1875,10 +1896,10 @@ impl Registry {
                 }
                 Value::Bool(true)
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
             26 => {
-                if !matches!(args[0], Value::Callable(_)) {
-                    return Err("class initializer must be callable".into());
+                if !matches!(args[0], Value::Callable(_) | Value::Null) {
+                    return Err("invalid class initializer".into());
                 }
                 object(args[1])?;
                 let base = match args[2] {
@@ -1901,14 +1922,14 @@ impl Registry {
                 self.put(o, p, other)?;
                 value
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
             27 => object(args[0])?
                 .borrow()
                 .constructor
                 .clone()
-                .filter(|value| matches!(value, Value::Callable(_)))
+                .filter(|value| matches!(value, Value::Callable(_) | Value::Null))
                 .ok_or("value is not a class")?,
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
             28 => Value::Bool(matches!(args[0],Value::Object(o)if o.borrow().is_class())),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             29 if matches!(args[0], Value::BigInt(_)) => Value::Bool(false),
@@ -1921,7 +1942,7 @@ impl Registry {
                     | Value::String(_)
                     | Value::Bool(_)
             )),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
             30 | 31 | 45 | 46 => {
                 let target = object(args[0])?;
                 let brand = object(args[1])?;
@@ -1972,7 +1993,7 @@ impl Registry {
             }
             32 => Value::Bool(truthy(args[0])),
             33 => Value::Bool(matches!(args[0], Value::Undefined | Value::Null)),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-typeof")))]
             34 => match args[0] {
                 Value::Undefined => fixed_text!("undefined"),
                 Value::Bool(_) => fixed_text!("boolean"),
@@ -1986,14 +2007,14 @@ impl Registry {
                 Value::Object(o) if o.borrow().is_class() => fixed_text!("function"),
                 _ => fixed_text!("object"),
             },
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-number")))]
             35 => Value::Number(match args[0] {
                 Value::Primitive(v) => v.float(),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 Value::BigInt(v) => v.to_number(),
                 value => number(value)?,
             }),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-conversions")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-string")))]
             36 => match args[0] {
                 Value::String(_) | Value::Number(_) | Value::Undefined | Value::Null | Value::Bool(_) => display_text(args[0]),
                 Value::Object(_) => fixed_text!("[object Object]"),
@@ -2034,7 +2055,7 @@ impl Registry {
                 Value::Frozen(frozen) => frozen.is_array(),
                 _ => false,
             }),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has-own")))]
             48 => Value::Bool(has_own(args[0], &key_ref(args[1])?)?),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-methods")))]
             64..=79 => self.string_operation(op, args, other)?,
@@ -2055,7 +2076,7 @@ impl Registry {
             130 => equality::probe(args[0], args[1])?,
             #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]
             131 => equality::builtin(args[0], args[1])?,
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-data-properties")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-create")))]
             132 => {
                 let prototype = match args[0] {
                     Value::Null => None,
@@ -2205,7 +2226,8 @@ fn get(value: &Value, k: &str) -> Result<Value> {
         _ => Err("property read requires an ordinary object, array, or string".into()),
     }
 }
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+// Object.hasOwn delegates its array case to has.
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-property-has"), not(feature = "fixed-no-property-has-own")))]
 fn has(value: &Value, k: &str) -> Result<bool> {
     match value {
         Value::Object(o) => Ok(property(o, k, |_| ())?.is_some()),
@@ -2228,7 +2250,7 @@ fn has(value: &Value, k: &str) -> Result<bool> {
         _ => Err("in requires an object or array".into()),
     }
 }
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-reflection")))]
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has-own")))]
 fn has_own(value: &Value, k: &str) -> Result<bool> {
     match value {
         Value::Object(o) => Ok(o
@@ -2246,8 +2268,13 @@ fn has_own(value: &Value, k: &str) -> Result<bool> {
         _ => Ok(false),
     }
 }
-// Stringification still enumerates keys without an explicit Object.keys call.
-#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-property-reflection"), feature = "json-stringify"))]
+// Both Object.assign and JSON.stringify enumerate keys without Object.keys.
+#[cfg(any(
+    not(target_os = "espidf"),
+    not(feature = "fixed-no-property-keys"),
+    not(feature = "fixed-no-property-assign"),
+    feature = "json-stringify"
+))]
 fn keys(value: &Value) -> Result<Vec<String>> {
     let mut keys: Vec<String> = match value {
         Value::Object(o) => o
@@ -2294,6 +2321,7 @@ fn keys(value: &Value) -> Result<Vec<String>> {
     });
     Ok(keys)
 }
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-transforms"), not(feature = "fixed-no-to-string")))]
 fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
     if depth > 32 {
         return Err("array string conversion exceeds 32 levels or contains a cycle".into());
@@ -2316,6 +2344,7 @@ fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
     }
     Ok(text)
 }
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-transforms"), not(feature = "fixed-no-to-string")))]
 fn to_string(value: &Value, depth: usize) -> Result<String> {
     match value {
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]

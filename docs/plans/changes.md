@@ -1581,3 +1581,25 @@ The fixture retains a previous record and checks a 64-bit ID.
 These are in-memory results. The test does not force a heap region or include
 I/O. The 22 decoder tests passed, including duplicate fields, malformed keys,
 negative zero, failed scans and error positions.
+
+### S2d · inherited members and linked dependencies
+
+Reachable classes that never construct an instance, including through a
+subclass, keep their identity and prototype without a constructor closure.
+Consecutive literal instance overrides and hidden static literals can drop
+a base value under a closed hierarchy proof. Preserve reads during
+initialization, protocol behavior, deletion, sibling use and key order.
+The inheritance and pruning batch passed 10 checks across the compiler,
+interpreter and both AOT modes. The [linked image checks](../firmware-size-audit.md)
+also confirmed both overrides, the getter, static and instance `super` and
+child field values on ES3C28P.
+
+Select descriptor, prototype, conversion and reflection paths from verified
+operations. Select platform trait implementations, callback entry points and
+cleanup by actual I/O use. The verifier checks the manifest and linked
+symbols. The identical 1,717-byte two-method package saved 80,096 B of
+application flash and 11,204 B of static RAM on ES3C28P. Reference-target
+builds verified the four-port fixture and the GPIO example without flashing
+them. The Display test image handled two coordinate inputs and brightness
+100 → 80 → 100 with four fault-free snapshots on ES3C28P. Console injection
+does not test the physical touch sensor.

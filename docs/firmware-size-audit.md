@@ -8,6 +8,70 @@ The initial audit below records retained code and the remaining implementation
 sequence. The follow-up section records implemented changes and controlled
 before/after measurements separately from historical artifacts.
 
+## Checking reachability in the linked image
+
+The compiler starts at module effects and follows resolved references through
+functions, classes, overrides and captures. Unreachable pure literal tables
+and closures can disappear with their contents. A getter read, a computed
+call, a decorator or an initializer with effects can make a member necessary
+even if its name never appears in a direct call. The simulator and native
+compiler consume this same pruned package.
+
+For fixed AOT firmware, verified operations select the required conversion,
+reflection, prototype and class paths. The builder also specializes the
+platform for the application's GPIO, UART, SPI and I²C needs. A display or
+touch driver may still need pins and buses independently. Unknown native
+library dependencies keep conservative platform support. The linker can
+discard unreferenced function and data sections. A function reached through
+a registration table remains live, which is why selection happens before
+linking.
+
+Reproduce the class and inheritance checks from the repository root in
+PowerShell with the ESP32 toolchain installed. This builds local files only.
+
+```powershell
+foreach ($case in 'pruning', 'inheritance') {
+    $name = "firmware-$case"
+    node tools/silicts.mjs build "tests/fixtures/$name.ts" --target ES3C28P -o "out/$name.uvm"
+    node tools/silicts.mjs firmware "out/$name.uvm" -o "out/$name" --console usb --performance-profile speed
+    node tools/verify-firmware.mjs "out/$name"
+}
+$env:SILICTS_PRUNING_FIRMWARE = 'out/firmware-pruning'
+$env:SILICTS_INHERITANCE_FIRMWARE = 'out/firmware-inheritance'
+node --test tests/firmware-pruning.test.mjs
+Remove-Item Env:SILICTS_PRUNING_FIRMWARE, Env:SILICTS_INHERITANCE_FIRMWARE
+```
+
+The [test](../tests/firmware-pruning.test.mjs) checks live and dead markers
+in the application package, ELF and flashable binary, compares the LLVM entry
+count with the compiled function list and runs the hierarchy on both execution
+paths. The positive markers catch stale or unrelated images. The
+[reference I/O fixture](../tests/fixtures/firmware-io.ts) is a build-only
+positive control for all four application bridges on `uvm-esp32s3-reference`.
+
+The same 1,717-byte [two-method package](../tests/fixtures/firmware-pruning.ts)
+was linked twice for ES3C28P at 240 MHz with the speed profile and USB console.
+The first build included the generic application I/O paths. The second applied
+the narrower platform and operation selection. Both had zero external assets.
+
+| Link report | Before | After | Saved |
+|---|---:|---:|---:|
+| Application flash | 629,520 B | 549,424 B | 80,096 B |
+| Static internal RAM | 87,443 B | 76,239 B | 11,204 B |
+
+The [inheritance fixture](../tests/fixtures/firmware-inheritance.ts) also ran
+on the ES3C28P. Its two concrete readers produced different results through
+the same base type. The inherited getter, instance and static `super` calls
+and final child values were present. The overwritten literal, unreachable
+constructor and unused subclass markers did not occur in any of the three
+artifacts. This fixture linked at 569,088 B with 76,239 B of static RAM.
+
+These numbers measure the linked images. Heap and stack peaks require
+separate measurements. The checks prove absence for the tested markers and
+symbols. They cannot establish that every byte in every application is
+necessary. In particular, a runtime-selected method name can require keeping
+several implementations.
+
 ## Implemented follow-up: whole-program class pruning (2026-12-11)
 
 `silicts build` omits classes and class members that the whole-program type

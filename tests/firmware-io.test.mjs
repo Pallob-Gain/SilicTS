@@ -1,0 +1,111 @@
+// SilicTS ESP32 fixed-image I/O reachability. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { firmwareIoSelection } from '../tools/firmware-features.mjs';
+import { validateFirmwareIoSymbols } from '../tools/firmware-symbols.mjs';
+
+const lowering = { aotAbiVersion: 9, legacyLowering: false };
+const describe = (hardware = {}, names = []) => ({
+	application: { boardPolicy: {}, gpios: [], buses: [], ...hardware },
+	nativeImports: names.map(name => ({ name, version: 1 })),
+});
+const headless = { version: 1, gpio: false, uart: false, spi: false, i2c: false, peripherals: [], shared: false };
+const manifest = data => ({
+	mode: 'aot', ...lowering, nativeLibraries: [], ioSelection: firmwareIoSelection(lowering, data, []),
+});
+const symbols = (...names) => names.map(name => '42001000 T ' + name).join('\n');
+
+test('only a verified fixed image with a closed import table can omit application I/O', () => {
+	const data = describe();
+	assert.deepEqual(firmwareIoSelection(lowering, data, []), headless);
+	for (const input of [undefined, { ...lowering, legacyLowering: true }, { ...lowering, aotAbiVersion: 8 }])
+		assert.equal(firmwareIoSelection(input, data, []), undefined);
+	for (const input of [{}, { ...data, nativeImports: undefined }, { ...data, nativeImports: [{}] },
+		describe({ peripherals: null }), describe({ peripherals: [{ kind: 'future' }] }),
+		describe({ gpios: null }), describe({ buses: undefined }), describe({ uarts: null }), describe({ boardPolicy: null })])
+		assert.equal(firmwareIoSelection(lowering, input, []), undefined);
+	assert.equal(firmwareIoSelection(lowering, data, ['third-party-driver']), undefined);
+	assert.equal(validateFirmwareIoSymbols(symbols('uvm_gpio_write'), { mode: 'vm' }, data).gpio, true);
+	assert.throws(() => validateFirmwareIoSymbols('', { mode: 'vm' }, data), /Missing physical GPIO/);
+});
+
+test('GPIO and UART startup retain hardware paths even without calls, buses use the verified imports', () => {
+	const basic = describe({ gpios: [{ pin: 7 }], uarts: [{ port: 1 }] });
+	assert.deepEqual(manifest(basic).ioSelection, { ...headless, gpio: true, uart: true });
+	assert.deepEqual(manifest(describe({ interrupts: [{ gpio: 0 }] })).ioSelection, { ...headless, gpio: true, peripherals: ['gpio-interrupt'] });
+	const bus = { buses: [{ kind: 'spi' }, { kind: 'i2c' }] };
+	const handles = describe(bus, ['uvm.spi.handle', 'uvm.i2c.handle']);
+	assert.deepEqual(manifest(handles).ioSelection, headless);
+	assert.throws(() => validateFirmwareIoSymbols(symbols('uvm_spi_transfer'), manifest(handles), handles), /Unused/);
+	for (const name of ['uvm.i2c.read', 'uvm.i2c.write', 'uvm.i2c.writeRead', 'uvm.spi.transfer']) {
+		const data = describe(bus, [name]);
+		const kind = name.split('.')[1];
+		assert.deepEqual(manifest(data).ioSelection, { ...headless, [kind]: true });
+		assert.throws(() => validateFirmwareIoSymbols('', manifest(data), data), /Missing selected/);
+		assert.equal(validateFirmwareIoSymbols(symbols('uvm_' + kind + '_transfer'), manifest(data), data)[kind], true);
+	}
+	assert.throws(() => validateFirmwareIoSymbols(symbols('uvm_uart_open'), manifest(basic), basic), /Missing selected gpio/);
+	assert.throws(() => validateFirmwareIoSymbols(symbols('uvm_gpio_open', 'uvm_gpio_read', 'uvm_gpio_write'),
+		manifest(basic), basic), /Missing selected uart/);
+});
+
+test('native touch, display and audio retain shared registries independently of the generic transfers', () => {
+	const panel = describe({ display: { driver: 'ili9341' }, touch: { driver: 'ft6336g' },
+		buses: [{ kind: 'spi' }, { kind: 'i2c' }] });
+	assert.deepEqual(manifest(panel).ioSelection, { ...headless, shared: true });
+	assert.deepEqual(manifest(describe({ audio: { driver: 'es8311' } })).ioSelection, { ...headless, shared: true });
+	const linked = symbols('uvm_gpio_open', 'uvm_gpio_write', 'uvm_i2c_device_open', 'spi_bus_initialize', 'uvm_buses_close');
+	assert.deepEqual(validateFirmwareIoSymbols(linked, manifest(panel), panel),
+		{ gpio: true, uart: false, spi: false, i2c: false });
+});
+
+test('verification checks exact firmware symbols and independently recomputes the I/O selection', () => {
+	const data = describe(), plan = manifest(data);
+	const unrelated = symbols('gpio_set_level', 'uart_driver_install', 'uvm_gpio_write_extra', 'spi_bus_free') +
+		'\n         U uvm_spi_transfer\n42001000 D uvm_i2c_transfer';
+	assert.deepEqual(validateFirmwareIoSymbols(unrelated, plan, data),
+		{ gpio: false, uart: false, spi: false, i2c: false });
+	for (const name of ['uvm_gpio_write', 'uvm_spi_transfer', 'uvm_i2c_transfer', 'uvm_uart_read'])
+		assert.throws(() => validateFirmwareIoSymbols(symbols(name), plan, data), /Unused/);
+	assert.throws(() => validateFirmwareIoSymbols('', plan, describe({ gpios: [{ pin: 7 }] })), /disagrees/);
+	assert.throws(() => validateFirmwareIoSymbols('', { ...plan, mode: 'vm' }, data), /disagrees/);
+});
+
+test('fixed-image resource selection excludes sibling bridges using the same native driver', () => {
+	const kinds = {
+		adc: ['uvm_adc_open', 'uvm_adc_read'],
+		ledc: ['uvm_ledc_open', 'uvm_pwm_set_duty'],
+		mcpwm: ['uvm_mcpwm_open', 'uvm_pwm_set_duty'],
+		pcnt: ['uvm_pcnt_open', 'uvm_pcnt_read', 'uvm_pcnt_clear'],
+		encoder: ['uvm_pcnt_encoder_open', 'uvm_pcnt_read', 'uvm_pcnt_clear'],
+		rmt: ['uvm_rmt_open', 'uvm_rmt_transmit'],
+		'encoder-generator': ['uvm_rmt_encoder_open', 'uvm_encoder_generate', 'uvm_encoder_start', 'uvm_encoder_stop'],
+	};
+	const all = new Set(Object.values(kinds).flat());
+	for (const [kind, required] of Object.entries(kinds)) {
+		const data = describe({ peripherals: [{ kind }, { kind }] });
+		const plan = manifest(data);
+		assert.deepEqual(plan.ioSelection.peripherals, [kind]);
+		const selected = [...required, 'uvm_peripherals_close_all'];
+		validateFirmwareIoSymbols(symbols(...selected), plan, data);
+		assert.throws(() => validateFirmwareIoSymbols(symbols(...selected.slice(1)), plan, data), /Missing selected peripheral/);
+		for (const name of all) if (!required.includes(name))
+			assert.throws(() => validateFirmwareIoSymbols(symbols(...selected, name), plan, data), /Unused peripheral/);
+	}
+	const backlight = describe({ display: { driver: 'ili9341', backlightPin: 45 } });
+	const names = ['uvm_backlight_set', 'uvm_backlight_close', 'ledc_timer_config'];
+	validateFirmwareIoSymbols(symbols(...names), manifest(backlight), backlight);
+	assert.throws(() => validateFirmwareIoSymbols(symbols(...names, 'uvm_pwm_set_duty'), manifest(backlight), backlight),
+		/Unused peripheral/);
+});
+
+test('GPIO interrupts use dedicated shutdown only without other resources', () => {
+	const irq = { gpios: [{ pin: 7 }], interrupts: [{ gpio: 0 }] };
+	const data = describe(irq);
+	const names = ['uvm_gpio_open', 'uvm_gpio_read', 'uvm_gpio_write', 'uvm_gpio_interrupt_open',
+		'uvm_gpio_interrupt_next', 'uvm_gpio_interrupt_remove'];
+	assert.throws(() => validateFirmwareIoSymbols(symbols(...names), manifest(data), data), /uvm_gpio_interrupt_close_all/);
+	validateFirmwareIoSymbols(symbols(...names, 'uvm_gpio_interrupt_close_all'), manifest(data), data);
+	const both = describe({ ...irq, peripherals: [{ kind: 'adc' }] });
+	validateFirmwareIoSymbols(symbols(...names, 'uvm_adc_open', 'uvm_adc_read', 'uvm_peripherals_close_all'), manifest(both), both);
+});

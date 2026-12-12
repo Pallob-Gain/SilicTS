@@ -27,6 +27,34 @@ fn main() {
         fs::copy(input, out.join(name)).expect("copy generated firmware source");
     }
     println!("cargo:rustc-check-cfg=cfg(uvm_aot)");
+    // Default to the full platform when built outside the fixed-image builder.
+    let fixed = env::var("UVM_FIRMWARE_MODE").as_deref() == Ok("aot")
+        && env::var_os("CARGO_FEATURE_FIXED_AOT").is_some();
+    for kind in ["gpio", "uart", "spi", "i2c"] {
+        let key = format!("UVM_FIRMWARE_APP_{}", kind.to_ascii_uppercase());
+        println!("cargo:rerun-if-env-changed={key}");
+        println!("cargo:rustc-check-cfg=cfg(uvm_app_{kind})");
+        if !fixed || env::var(key).as_deref() != Ok("0") {
+            println!("cargo:rustc-cfg=uvm_app_{kind}");
+        }
+    }
+    // Resource kinds are finer than IDF driver families. In particular,
+    // a backlight never requires the application's PWM host methods.
+    println!("cargo:rerun-if-env-changed=UVM_FIRMWARE_APP_PERIPHERALS");
+    println!("cargo:rustc-check-cfg=cfg(uvm_app_peripherals)");
+    let selection = env::var("UVM_FIRMWARE_APP_PERIPHERALS").unwrap_or_else(|_| "all".into());
+    let mut resources = false;
+    for kind in ["adc", "ledc", "pcnt", "mcpwm", "rmt", "encoder", "encoder-generator", "gpio-interrupt"] {
+        let tag = kind.replace('-', "_");
+        println!("cargo:rustc-check-cfg=cfg(uvm_app_{tag})");
+        if !fixed || selection == "all" || selection.split(',').any(|name| name == kind) {
+            println!("cargo:rustc-cfg=uvm_app_{tag}");
+            resources |= kind != "gpio-interrupt";
+        }
+    }
+    if resources {
+        println!("cargo:rustc-cfg=uvm_app_peripherals");
+    }
     println!("cargo:rustc-check-cfg=cfg(uvm_network)");
     println!("cargo:rustc-check-cfg=cfg(uvm_filesystem)");
     println!("cargo:rustc-check-cfg=cfg(uvm_audio)");

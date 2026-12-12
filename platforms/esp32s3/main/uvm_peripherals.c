@@ -659,7 +659,9 @@ int32_t uvm_encoder_stop(uint32_t id) { return ESP_ERR_NOT_SUPPORTED; }
 #endif
 
 void uvm_peripherals_close_all(void) {
+#ifndef UVM_OMIT_GPIO_INTERRUPT_BRIDGE
     uvm_gpio_interrupt_close_all();
+#endif
     for (uint32_t id = 0; id < MAX_RESOURCES; id++) {
         resource *state = &resources[id];
         switch (state->kind) {
@@ -698,13 +700,15 @@ void uvm_peripherals_close_all(void) {
             if (state->data.counter.unit) pcnt_del_unit(state->data.counter.unit);
             break;
 #endif
-#if UVM_PERIPHERAL_RMT
+#if UVM_PERIPHERAL_RMT && !defined(UVM_OMIT_RMT_TX)
         case RMT:
             if (state->enabled) rmt_disable(state->data.pulse.channel);
             if (state->data.pulse.channel) rmt_del_channel(state->data.pulse.channel);
             if (state->data.pulse.encoder) rmt_del_encoder(state->data.pulse.encoder);
             free(state->data.pulse.symbols);
             break;
+#endif
+#if UVM_PERIPHERAL_RMT && !defined(UVM_OMIT_RMT_ENCODER)
         case ENCODER_OUTPUT:
             uvm_encoder_stop(id);
             if (state->data.quadrature.sync) rmt_del_sync_manager(state->data.quadrature.sync);

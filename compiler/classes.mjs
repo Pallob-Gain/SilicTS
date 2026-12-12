@@ -751,6 +751,13 @@ export class ClassLanguage {
 		return copies;
 	}
 	constructorCallable(owner, record) {
+		// A static-only class still has identity and a prototype. The class
+		// brand needs no closure when neither it nor any derived class can
+		// instantiate it. Type flow propagates derived instances to bases.
+		const flow = this.compiler.typeFlow;
+		if (this.compiler.packageVersion === 38 && this.compiler.prune && record.plain &&
+			!record.constructor && flow.definedClasses.has(record.node) && !flow.instantiated.has(record.node))
+			return owner.loadConstant(null, record.node);
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
 		const captured = this.captures(owner, record.node, environment ? record : undefined), fn = this.compiler.makeFunction(`${record.name}_constructor`);

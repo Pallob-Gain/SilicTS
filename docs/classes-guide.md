@@ -107,7 +107,23 @@ Construction analysis follows object values explicitly returned by constructors,
 
 The exported `classesAt()` result includes all observed abstract kinds and an `observed` flag, but reports `proofComplete: false`. This reachability summary is not a proof that a source type is sound: it cannot justify smart downcasts, removing runtime checks or selecting an unboxed layout. Primitive/undefined, plain-object and Promise alternatives must not disappear from a later proof.
 
-Removed code is never compiled, so it costs no bytecode, constants or native code. `silicts build --no-prune` keeps every class and member, to check whether a fault comes from pruning. Field removal changes no observable key order: a removed field's name can be neither read nor enumerated.
+The compiler follows uses from startup code, including calls through a base
+type, inherited field initializers, `super`, callbacks and observable getters.
+For example, when a function receives either of two subclasses, it keeps both
+reachable overrides. If neither calls the overwritten base method, the base
+body can disappear. Constructing a subclass keeps every required base
+initializer. A static-only hierarchy keeps its class identity and prototypes
+without allocating an unused initializer closure.
+
+A derived literal can replace a hidden base literal when the compiler proves
+that initialization cannot observe the earlier value. The instance case
+requires consecutive definitions of the same key. A base instance, a sibling
+that relies on the value, a constructor that reads it or observable key order
+can require the base data to remain.
+
+`silicts build --no-prune` retains class members and module declarations for
+comparison. The [linked firmware check](firmware-size-audit.md#checking-reachability-in-the-linked-image)
+shows how to check both the functions and their data.
 
 ## Boundaries
 

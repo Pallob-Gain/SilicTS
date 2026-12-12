@@ -75,6 +75,7 @@ class TypeFlow {
 		this.sites = new Map();
 		this.callSites = new Map();
 		this.live = new Map();
+		this.directFieldReads = new Set();
 		this.enumerations = new Set();
 		this.namespaces = new Set();
 		this.freshSites = new Map();
@@ -637,7 +638,8 @@ class TypeFlow {
 		for (const [name, entry] of statics ? cls.statics : cls.instance) {
 			if (!IMPLICIT_MEMBER_NAMES.has(name)) continue;
 			for (const member of [...entry.methods, ...entry.getters, ...entry.setters, ...entry.auto, ...entry.fields]) {
-				this.markMember(member, 'any', cls);
+				const field = !statics && ts.isPropertyDeclaration(member) && !isAutoAccessor(member);
+				this.markMember(member, field ? 'implicit' : 'any', cls);
 				if (isFunctionLike(member)) this.escapeFunction(this.memberInfo(member, cls));
 			}
 		}
@@ -704,8 +706,18 @@ class TypeFlow {
 		while (queue.length) { const current = queue.shift(); if (!seen.has(current)) { seen.add(current); queue.push(...current.parents); } }
 		return seen;
 	}
-	markFields(cls, name, statics, mode) {
-		const run = () => { for (const current of this.chain(cls)) for (const member of (statics ? current.statics : current.instance).get(name)?.fields ?? []) this.markMember(member, mode, current); };
+	markFields(cls, name, statics, mode, throughSuper = false) {
+		// Keep the conservative live set for the solver. Distinguish a real
+		// base read from one propagated up the chain from a subclass.
+		const run = () => {
+			for (const current of this.chain(cls)) {
+				const fields = (statics ? current.statics : current.instance).get(name)?.fields ?? [];
+				for (const member of fields) {
+					if (mode === 'get' && (current === cls || throughSuper)) this.directFieldReads.add(member);
+					this.markMember(member, mode, current);
+				}
+			}
+		};
 		for (const current of this.chain(cls)) current.requests.push(run);
 		run();
 	}
@@ -763,7 +775,7 @@ class TypeFlow {
 			this.instantiate(cls, [{ spread: this.unknown }], result, ctx);
 			return;
 		}
-		this.markFields(cls, name, true, 'get');
+		this.markFields(cls, name, true, 'get', startAtParents);
 		const visit = (current, entry) => {
 			for (const method of entry.methods) { this.markMember(method, 'get', current); this.memberInfo(method, current); this.add(result, this.value(KIND.FUNCTION, method)); }
 			for (const getter of entry.getters) { this.markMember(getter, 'get', current); const info = this.memberInfo(getter, current); this.reach(info); this.recordCall(ctx, undefined, getter); this.flow(info.ret, result); }
@@ -1541,6 +1553,49 @@ class TypeFlow {
 		}
 		return this.report({ unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated });
 	}
+	// A root data field may be live only because a lookup on a subclass
+	// conservatively marked every ancestor. Require a closed, one-level
+	// hierarchy where every child installs its own literal before any code
+	// can observe it. Other reachability and escape guards still apply.
+	shadowedField(cls, member) {
+		if (this.directFieldReads.has(member) || this.prototypesChanged || !cls.children.size ||
+			cls.parents.size || cls.node.heritageClauses?.some(h => h.token === ts.SyntaxKind.ExtendsKeyword) ||
+			!ts.isIdentifier(member.name) || ['name', 'prototype', '__proto__'].includes(member.name.text)) return false;
+		const statics = isStatic(member);
+		const fields = owner => {
+			if (!ts.isClassDeclaration(owner.node) || !ts.isSourceFile(owner.node.parent) ||
+				owner.decorated || owner.builtinBase || owner.ownEscaped || owner.enumeratedStatic || owner.enumeratedInstance) return;
+			const result = [];
+			for (const item of owner.node.members) {
+				if (ts.isSemicolonClassElement(item)) continue;
+				if (!item.name || !ts.isIdentifier(item.name)) return;
+				if (ts.isMethodDeclaration(item)) continue;
+				// Exclude constructors, blocks, computed keys, accessors,
+				// declarations without storage and even seemingly pure reads.
+				if (!ts.isPropertyDeclaration(item) || isAutoAccessor(item) || !item.initializer ||
+					hasModifier(item, ts.SyntaxKind.DeclareKeyword) || hasModifier(item, ts.SyntaxKind.AbstractKeyword)) return;
+				const value = item.initializer;
+				if (!ts.isNumericLiteral(value) && !ts.isStringLiteralLike(value) &&
+					![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(value.kind)) return;
+				if (isStatic(item) === statics) result.push(item);
+			}
+			return result;
+		};
+		const base = fields(cls);
+		if (!base || !base.includes(member)) return false;
+		// Instances share one own-property table across super(). Elide only
+		// consecutive definitions, so no key can move in enumeration order.
+		if (!statics && (base.at(-1) !== member ||
+			[...cls.instThis.values].some(v => v.kind !== KIND.INSTANCE || v.node === cls.node))) return false;
+		for (const child of cls.children) {
+			if (child.parents.size !== 1 || child.children.size) return false;
+			const declaredBase = child.node.heritageClauses?.find(h => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+			if (!declaredBase || !ts.isIdentifier(declaredBase) || this.symbolOf(declaredBase)?.valueDeclaration !== cls.node) return false;
+			const derived = fields(child);
+			if (!derived || !derived.some((field, i) => (statics || i === 0) && field.name.text === member.name.text)) return false;
+		}
+		return true;
+	}
 	deadMember(cls, member, instantiated) {
 		if (ts.isClassStaticBlockDeclaration(member) || ts.isSemicolonClassElement(member) || ts.isIndexSignatureDeclaration(member)) return false;
 		if (hasModifier(member, ts.SyntaxKind.DeclareKeyword) || hasModifier(member, ts.SyntaxKind.AbstractKeyword)) return false;
@@ -1556,9 +1611,12 @@ class TypeFlow {
 		if (ts.isSetAccessorDeclaration(member)) return !any && !modes.has('set');
 		if (!ts.isPropertyDeclaration(member)) return false;
 		if (isAutoAccessor(member)) return !any && !modes.has('get') && !modes.has('set') && (!member.initializer || this.pureExpression(member.initializer));
+		// Protocols can observe e.g. iterator.value, but only after the
+		// complete construction of an unescaped, literal-only hierarchy.
+		if (modes.has('implicit')) return !any && !modes.has('set') && this.shadowedField(cls, member);
 		// Fields: unread, unenumerable and without initializer effects. A
 		// removed field must not uncover an inherited accessor either.
-		if (any || modes.has('get')) return false;
+		if (any || (modes.has('get') && (modes.has('set') || !this.shadowedField(cls, member)))) return false;
 		if (member.initializer && !this.pureExpression(member.initializer)) return false;
 		const name = this.memberName(member.name);
 		if (name === undefined || IMPLICIT_MEMBER_NAMES.has(name)) return false;

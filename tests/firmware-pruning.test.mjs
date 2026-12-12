@@ -7,12 +7,12 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
-const markers = fixture.match(/SILICTS_\w+/g);
+const inheritance = readFileSync(new URL('./fixtures/firmware-inheritance.ts', import.meta.url), 'utf8');
 const artifact = (text, options = {}) => compileSourceArtifact(text, {
 	fileName: 'prune.ts', packageVersion: 38, target: 'ES3C28P', ...options,
 });
-function checkBytes(bytes, label) {
-	for (const marker of markers) {
+function checkBytes(bytes, label, source = fixture) {
+	for (const marker of source.match(/SILICTS_\w+/g)) {
 		assert.equal(bytes.includes(marker), marker.includes('_ALIVE_'), label + ' ' + marker);
 	}
 }
@@ -87,15 +87,65 @@ test('classes used only in dead closures and hidden namespace entries have no em
 	assert.ok(binary.includes('USED_NAMESPACE_DATA'));
 });
 
-// After building the fixture, use this variable to check its actual linked
-// outputs. A positive marker guards against scanning a stale or unrelated file.
-if (process.env.SILICTS_PRUNING_FIRMWARE) {
-	test('unused data is absent from linked ESP32 firmware', () => {
-		for (const name of ['application.uvm', 'firmware.elf', 'firmware.bin']) {
-			checkBytes(readFileSync(join(process.env.SILICTS_PRUNING_FIRMWARE, name)), name);
+test('base references retain the selected overrides, super and getter without the hidden base body', async t => {
+	const current = artifact(inheritance);
+	const names = current.sourceMap.functions.map(f => f.name).join(' ');
+	assert.match(names, /SensorBase_label/);
+	assert.match(names, /Temperature_read/);
+	assert.match(names, /Pressure_read/);
+	assert.doesNotMatch(names, /SensorBase_read|deadBase|deadGetter|deadDerived|UnusedLeaf|Pressure_unused|Catalogue_constructor|Listing_constructor/);
+	checkBytes(current.binary, 'inheritance package', inheritance);
+	const control = artifact(inheritance, { prune: false });
+	for (const marker of inheritance.match(/SILICTS_\w+/g))
+		assert.ok(control.binary.includes(marker), marker);
+	await compareTyped(t, inheritance, [
+		'SILICTS_BASE_FIELD_ALIVE_D83A6ASILICTS_SUPER_ALIVE_694BF2 SILICTS_OVERRIDE_ALIVE_946CD2',
+		'SILICTS_BASE_FIELD_ALIVE_D83A6A SILICTS_SECOND_ALIVE_E97126',
+		'SILICTS_STATIC_SUPER_ALIVE_39CA22',
+		'SILICTS_CHILD_STATIC_ALIVE_23CD16 SILICTS_CHILD_FIELD_ALIVE_C48E61',
+	], () => {});
+});
+
+test('static inheritance keeps the class brand without generating callable constructors', async t => {
+	const source = `
+		class StaticBase {
+			constructor() { console.log('SILICTS_DEAD_CONSTRUCTOR'); }
+			static label() { return 'ready'; }
 		}
-		const ir = readFileSync(join(process.env.SILICTS_PRUNING_FIRMWARE, 'application.ll'), 'utf8');
+		class StaticDerived extends StaticBase {
+			static status() { return super.label(); }
+		}
+		class ActiveBase {
+			constructor() { console.log('base initialized'); }
+		}
+		class Active extends ActiveBase {}
+		const active = new Active();
+		console.log(StaticDerived.status(), typeof StaticBase, typeof StaticDerived);
+		console.log(active instanceof ActiveBase, active instanceof StaticDerived);
+	`;
+	const current = artifact(source);
+	const names = current.sourceMap.functions.map(f => f.name).join(' ');
+	assert.doesNotMatch(names, /Static(Base|Derived)_constructor/);
+	assert.match(names, /ActiveBase_constructor/);
+	assert.match(names, /Active_constructor/);
+	assert.ok(!current.binary.includes('SILICTS_DEAD_CONSTRUCTOR'));
+	assert.ok(artifact(source, { prune: false }).binary.includes('SILICTS_DEAD_CONSTRUCTOR'));
+	await compareTyped(t, source, ['base initialized', 'ready function function', 'true false'], () => {});
+});
+
+// After building each fixture, use its directory to check the actual linked
+// outputs. A positive marker guards against scanning a stale or unrelated file.
+for (const [label, source, directory] of [
+	['class', fixture, process.env.SILICTS_PRUNING_FIRMWARE],
+	['inheritance', inheritance, process.env.SILICTS_INHERITANCE_FIRMWARE],
+]) {
+	if (!directory) continue;
+	test('unused ' + label + ' data is absent from linked ESP32 firmware', () => {
+		for (const name of ['application.uvm', 'firmware.elf', 'firmware.bin']) {
+			checkBytes(readFileSync(join(directory, name)), name, source);
+		}
+		const ir = readFileSync(join(directory, 'application.ll'), 'utf8');
 		assert.equal((ir.match(/^define i32 @uvm_aot_fn_/gm) ?? []).length,
-			artifact(fixture).sourceMap.functions.length);
+			artifact(source).sourceMap.functions.length);
 	});
 }

@@ -196,7 +196,10 @@ int32_t uvm_gpio_set_mode(uint32_t pin, uint32_t mode, uint32_t initial) {
     if (gpio_modes[pin] == mode) return ESP_OK;
     /* Only this pin's owned subscription is retired; other/native subscribers
      * and the shared ISR service remain alive. Removed callbacks never rearm. */
-    esp_err_t error = uvm_gpio_interrupt_remove(pin);
+    esp_err_t error = ESP_OK;
+#ifndef UVM_OMIT_GPIO_INTERRUPT_BRIDGE
+    error = uvm_gpio_interrupt_remove(pin);
+#endif
     if (error == ESP_OK) error = gpio_apply_mode(pin, mode, initial);
     if (error != ESP_OK) {
         gpio_reset_pin((gpio_num_t)pin);
@@ -217,7 +220,9 @@ int32_t uvm_gpio_write(uint32_t pin, uint32_t value) {
 }
 void uvm_gpio_close(uint32_t pin) {
     if (valid_pin(pin) && (gpio_owned & (1ULL << pin))) {
+#ifndef UVM_OMIT_GPIO_INTERRUPT_BRIDGE
         uvm_gpio_interrupt_remove(pin);
+#endif
         gpio_reset_pin((gpio_num_t)pin);
         gpio_owned &= ~(1ULL << pin);
     }
@@ -354,24 +359,32 @@ int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
 }
 
 void uvm_buses_close(void) {
+#ifndef UVM_OMIT_I2C_REGISTRY
     if(!i2c_registry_lock())return;
+#endif
     for (unsigned i=0; i<2; i++) {
+#ifndef UVM_OMIT_I2C_REGISTRY
         if (generic_i2c[i]) {
             /* Failed device teardown retains its bus and pins until retry. */
             if(i2c_del_master_bus(generic_i2c[i])!=ESP_OK)continue;
             generic_i2c[i] = NULL;
         }
-        if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : SPI3_HOST); generic_spi_owned[i] = false; }
         for (unsigned j=0; j<2; j++) {
             if (generic_i2c_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_i2c_pins[i][j]);
             generic_i2c_pins[i][j] = -1;
         }
+#endif
+#ifndef UVM_OMIT_SPI_REGISTRY
+        if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : SPI3_HOST); generic_spi_owned[i] = false; }
         for (unsigned j=0; j<3; j++) {
             if (generic_spi_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_spi_pins[i][j]);
             generic_spi_pins[i][j] = -1;
         }
+#endif
     }
+#ifndef UVM_OMIT_I2C_REGISTRY
     i2c_registry_unlock();
+#endif
 }
 
 #ifdef UVM_WITH_GUI

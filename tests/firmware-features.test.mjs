@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -127,9 +127,21 @@ test('fixed object dispatch is reduced only for verified typed packages with com
 	// Ordinary objects, getter probes, is-object, packed records and lists do
 	// not create descriptors, classes, prototypes or private slots.
 	assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, 1, 2, 18, 19, 29, 32, 44, 47, 128, 208, 212]), reduced);
-	for (const op of [20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 45, 46, 132]) {
-		assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, op, 208]), [], 'retain selector ' + op);
+	const groups = [
+		['accessor-definition', 20], ['prototype-get', 21], ['prototype-set', 22], ['prototype-test', 23],
+		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28],
+		['private-slots', 30, 31, 45, 46], ['object-create', 132],
+	];
+	const all = groups.map(([name]) => 'fixed-no-' + name);
+	for (const [name, ...ops] of groups) for (const op of ops) {
+		assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, op, 208]),
+			all.filter(flag => flag !== 'fixed-no-' + name), 'retain selector ' + op);
 	}
+	// A normal class uses data-property definition and the class selectors.
+	// Neither prototype mutation nor private storage is implied by a class.
+	assert.deepEqual(firmwareFixedObjectFeatures(typed, [24, 26, 27, 28]),
+		all.filter(flag => flag !== 'fixed-no-property-define' && flag !== 'fixed-no-class-ops'));
+	assert.deepEqual(firmwareFixedObjectFeatures(typed, groups.map(([, op]) => op)), []);
 	for (const metadata of [undefined, null, '0', [-1], [65536], [2, 1], [1, 1], new Array(1)]) {
 		assert.deepEqual(firmwareFixedObjectFeatures(typed, metadata), []);
 	}
@@ -457,16 +469,56 @@ test('verified value families are independently removed, preserving implicit ite
 		["array-ends",6,9],["array-transforms",10,16],["property-reflection",3,4],["pow",44,44],["string-methods",64,79],["math",96,115],["collections",160,179]];
 	const all = families.map(([key]) => 'fixed-no-' + key);
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [], []), all);
+	const divided = {
+		conversions: [[34, 'typeof'], [35, 'to-number'], [36, 'to-string']],
+		'property-reflection': [[3, 'property-has'], [4, 'property-keys'], [17, 'property-assign'], [48, 'property-has-own']],
+	};
 	for (const [key, first, last] of families) {
-		for (let op = first; op <= last; op++)
-			assert.deepEqual(firmwareFixedValueFeatures(fixed, [op], []), all.filter(name => name !== 'fixed-no-' + key));
+		const group = divided[key];
+		const selectors = group?.map(([op]) => op) ?? Array.from({ length: last - first + 1 }, (_, i) => first + i);
+		for (const op of selectors) {
+			const omitted = group?.filter(([id]) => op !== id).map(([, name]) => 'fixed-no-' + name) ?? [];
+			assert.deepEqual(firmwareFixedValueFeatures(fixed, [op], []),
+				all.flatMap(name => name === 'fixed-no-' + key ? omitted : [name]), 'retain selector ' + op);
+		}
+		assert.deepEqual(firmwareFixedValueFeatures(fixed, selectors, []), all.filter(name => name !== 'fixed-no-' + key));
 	}
-	for (const op of [17, 48])
-		assert.ok(!firmwareFixedValueFeatures(fixed, [op], []).includes('fixed-no-property-reflection'));
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [5, 128], ['generators']), all);
 	for (const [ops, features] of [[[214], []], [[215], []], [[216], []], [[217], []], [[222], []], [[], ['iterator-protocols']]])
 		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
 	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],
 		[{ ...fixed, legacyLowering: true }, [], []], [{ ...fixed, aotAbiVersion: 8 }, [], []]])
 		assert.deepEqual(firmwareFixedValueFeatures(...metadata), []);
+});
+
+test('field-only images exclude generic access and reflection, dynamic reads retain only the selected operations', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const flags = ops => firmwareFixedValueFeatures(fixed, ops, ['packed-records']);
+	const fields = flags([208]);
+	for (const flag of ['property-get', 'property-set', 'accessor-probes', 'conversions', 'property-reflection'])
+		assert.ok(fields.includes('fixed-no-' + flag));
+	const dynamic = flags([1, 18, 35, 48, 208]);
+	for (const flag of ['property-get', 'accessor-probes', 'to-number', 'property-has-own'])
+		assert.ok(!dynamic.includes('fixed-no-' + flag));
+	for (const flag of ['property-set', 'to-string', 'typeof', 'property-keys', 'property-has', 'property-assign'])
+		assert.ok(dynamic.includes('fixed-no-' + flag));
+});
+
+test('fixed value verification rejects unused symbols but preserves indirect array and JSON dependencies', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const verify = (name, valueOperations, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest,
+		{ languageFeatures: ['packed-records'], valueOperations }, '42000111 t uvm_runtime::values::' + name + '\r\n');
+	for (const [name, callers] of [
+		['keys', [4, 17, 128]], ['has', [3, 48]], ['has_own', [48]],
+		['join', [14, 36]], ['to_string', [14, 36]],
+	]) {
+		assert.throws(() => verify(name, [208]), /Unused fixed value helper/);
+		assert.throws(() => verify(name + '::h112233abcd', [208]), /Unused fixed value helper/);
+		for (const op of callers) assert.doesNotThrow(() => verify(name, [op, 208]));
+		assert.doesNotThrow(() => verify(name, [208], { ...fixed, legacyLowering: true }));
+		assert.doesNotThrow(() => verify(name, [208], { ...fixed, mode: 'vm' }));
+		assert.doesNotThrow(() => verify(name + '_other', [208]));
+	}
+	assert.throws(() => verify('has_own', [3]), /Unused fixed value helper/);
+	assert.throws(() => verify('keys', [48]), /Unused fixed value helper/);
 });

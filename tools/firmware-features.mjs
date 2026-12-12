@@ -194,15 +194,55 @@ export function validateFirmwareCycleCollector(manifest, description, symbols) {
 		throw new Error('Acyclic fixed firmware must omit cycle collector symbols');
 }
 
+// The application I/O vtable is separate from buses and pins used inside a
+// native display, touch or audio driver. Only the verified fixed image has a
+// closed set of imports. Unknown metadata and external libraries keep all I/O.
+export function firmwareIoSelection(lowering, description, nativeLibraries) {
+	const hardware = description?.application, imports = description?.nativeImports;
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+		!Array.isArray(nativeLibraries) || nativeLibraries.length ||
+		!hardware?.boardPolicy || !Array.isArray(hardware.gpios) || !Array.isArray(hardware.buses) ||
+		(hardware.uarts !== undefined && !Array.isArray(hardware.uarts)) ||
+		(hardware.interrupts !== undefined && !Array.isArray(hardware.interrupts)) ||
+		!Array.isArray(imports) || imports.some(entry => typeof entry?.name !== 'string')) return;
+	if (hardware.peripherals !== undefined && (!Array.isArray(hardware.peripherals) ||
+		hardware.peripherals.some(resource => !Object.hasOwn(resourceDrivers, resource?.kind)))) return;
+	// Backlight LEDC and application PWM share an IDF driver, not a host
+	// resource. Keep the actual resource kinds for distinct encoder bridges.
+	const peripherals = new Set((hardware.peripherals ?? []).map(resource => resource.kind));
+	if (hardware.interrupts?.length) peripherals.add('gpio-interrupt');
+	const uses = kind => imports.some(({ name }) => name.startsWith(`uvm.${kind}.`) && name !== `uvm.${kind}.handle`);
+	// GPIO/UART are opened at startup even without a transfer. SPI/I2C
+	// transactions are lazy, exclusively through runtime/src/io.rs imports.
+	return {
+		version: 1,
+		gpio: !!(hardware.gpios.length || hardware.interrupts?.length || uses('gpio')),
+		uart: !!(hardware.uarts?.length || uses('uart')),
+		spi: uses('spi'),
+		i2c: uses('i2c'),
+		peripherals: [...peripherals].sort(),
+		shared: !!(hardware.display || hardware.touch || hardware.audio),
+	};
+}
+
+// Keep the aggregate Cargo feature for images using none of a family. A
+// single retained operation must not pull in every sibling dispatch arm.
+function exclusions(operations, aggregate, groups) {
+	const absent = groups.filter(([, ...selectors]) => !selectors.some(op => operations.includes(op)));
+	return absent.length === groups.length ? [aggregate] : absent.map(([name]) => 'fixed-no-' + name);
+}
+
 // readAotLowering verifies ABI 9 against the exact fixed UVM38 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
 // Missing metadata, VM builds and legacy lowering retain the full dispatcher.
 export function firmwareFixedObjectFeatures(lowering, valueOperations) {
 	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(valueOperations)) return [];
-	const descriptors = valueOperations.some(op => (op >= 20 && op <= 28) ||
-		op === 30 || op === 31 || op === 45 || op === 46 || op === 132);
-	return descriptors ? [] : ['fixed-data-properties'];
+	return exclusions(valueOperations, 'fixed-data-properties', [
+		['accessor-definition', 20], ['prototype-get', 21], ['prototype-set', 22], ['prototype-test', 23],
+		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28],
+		['private-slots', 30, 31, 45, 46], ['object-create', 132],
+	]);
 }
 
 // All platform sources/dependencies added to the generated IDF component live
@@ -221,18 +261,44 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	if (!operations.includes(1)) disabled.push('fixed-no-property-get');
 	if (!operations.includes(2)) disabled.push('fixed-no-property-set');
 	if (!uses(18, 19)) disabled.push('fixed-no-accessor-probes');
-	if (!uses(34, 36)) disabled.push('fixed-no-conversions');
+	disabled.push(...exclusions(operations, 'fixed-no-conversions', [
+		['typeof', 34], ['to-number', 35], ['to-string', 36],
+	]));
 	if (!uses(37, 43)) disabled.push('fixed-no-bitwise');
 	if (!uses(6, 9)) disabled.push('fixed-no-array-ends');
 	if (!uses(10, 16)) disabled.push('fixed-no-array-transforms');
-	if (!uses(3, 4) && !operations.includes(17) && !operations.includes(48))
-		disabled.push('fixed-no-property-reflection');
+	disabled.push(...exclusions(operations, 'fixed-no-property-reflection', [
+		['property-has', 3], ['property-keys', 4], ['property-assign', 17], ['property-has-own', 48],
+	]));
 	if (!operations.includes(44)) disabled.push('fixed-no-pow');
 	if (!uses(64, 79)) disabled.push('fixed-no-string-methods');
 	if (!uses(96, 115)) disabled.push('fixed-no-math');
 	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
 		disabled.push('fixed-no-collections');
 	return disabled;
+}
+
+// Only check definitions with no remaining callers. Object.hasOwn uses has
+// for arrays, Object.assign and JSON.stringify enumerate keys, and array
+// transforms include join, which shares the recursive String conversion.
+export function validateFirmwareFixedValueSymbols(manifest, description, symbols) {
+	const ops = description.valueOperations;
+	if (manifest.mode !== 'aot' || manifest.aotAbiVersion !== 9 || manifest.legacyLowering !== false ||
+		!validSelectors(ops) || !Array.isArray(description.languageFeatures)) return;
+	if (typeof symbols !== 'string') throw new Error('Invalid firmware value symbols');
+	const unused = new Set();
+	if (!ops.includes(48)) {
+		unused.add('has_own');
+		if (!ops.includes(3)) unused.add('has');
+	}
+	if (![4, 17, 128].some(op => ops.includes(op))) unused.add('keys');
+	if (!ops.includes(36) && !ops.some(op => op >= 10 && op <= 16)) {
+		unused.add('join');
+		unused.add('to_string');
+	}
+	const definitions = /^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_runtime::values::(\w+)(?:::h[\da-f]+)?\s*$/gm;
+	for (const [, name] of symbols.matchAll(definitions))
+		if (unused.has(name)) throw new Error('Unused fixed value helper linked into firmware: ' + name);
 }
 
 // Scalar, handle and buffer replies need no owned metadata tree. The proof

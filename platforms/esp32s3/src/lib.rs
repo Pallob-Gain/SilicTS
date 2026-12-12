@@ -1,8 +1,9 @@
 // uVM physical ESP32-S3 host. Project license not yet selected.
 // The application is verified bytecode or genuine LLVM functions; no source evaluation.
+#[cfg(any(uvm_app_uart, feature = "console-input"))]
+use std::collections::VecDeque;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     io::{self, Read},
     rc::Rc,
 };
@@ -12,8 +13,14 @@ use uvm_lvgl::{PixelFormat, Renderer};
 type Renderer = ();
 #[cfg(feature = "gui")]
 use uvm_runtime::platform::Connection;
+#[cfg(any(uvm_app_spi, uvm_app_i2c))]
+use uvm_runtime::platform::Bus;
+#[cfg(uvm_app_gpio)]
+use uvm_runtime::platform::GpioMode;
+#[cfg(uvm_app_gpio_interrupt)]
+use uvm_runtime::platform::GpioEvent;
 use uvm_runtime::{
-    platform::{Bus, GpioEvent, GpioMode, HardwareDescription, PlatformHardware},
+    platform::{HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 #[cfg(uvm_filesystem)]
@@ -72,30 +79,57 @@ extern "C" {
     ) -> i32;
     #[cfg(all(feature = "gui", uvm_touch))]
     fn uvm_touch_close();
+    #[cfg(uvm_app_gpio)]
     fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
+    #[cfg(uvm_app_gpio)]
     fn uvm_gpio_set_mode(pin: u32, mode: u32, initial: u32) -> i32;
+    #[cfg(uvm_app_gpio)]
     fn uvm_gpio_read(pin: u32) -> i32;
+    #[cfg(uvm_app_gpio)]
     fn uvm_gpio_write(pin: u32, value: u32) -> i32;
+    #[cfg(uvm_app_gpio)]
     fn uvm_gpio_close(pin: u32);
+    #[cfg(uvm_app_gpio_interrupt)]
     fn uvm_gpio_interrupt_open(pin: u32, edge: u32) -> i32;
+    #[cfg(uvm_app_gpio_interrupt)]
     fn uvm_gpio_interrupt_remove(pin: u32) -> i32;
+    #[cfg(uvm_app_gpio_interrupt)]
     fn uvm_gpio_interrupt_next(pin: *mut u32, level: *mut u32, timestamp_us: *mut u64) -> i32;
+    #[cfg(uvm_app_adc)]
     fn uvm_adc_open(id: u32, pin: u32, attenuation: u32) -> i32;
+    #[cfg(uvm_app_adc)]
     fn uvm_adc_read(id: u32, raw: *mut u32) -> i32;
+    #[cfg(uvm_app_ledc)]
     fn uvm_ledc_open(id: u32, pin: u32, channel: u32, frequency: u32, bits: u32, duty: f64) -> i32;
+    #[cfg(uvm_app_mcpwm)]
     fn uvm_mcpwm_open(id: u32, pin: u32, group: u32, frequency: u32, duty: f64) -> i32;
+    #[cfg(any(uvm_app_ledc, uvm_app_mcpwm))]
     fn uvm_pwm_set_duty(id: u32, duty: f64) -> i32;
+    #[cfg(uvm_app_pcnt)]
     fn uvm_pcnt_open(id: u32, pin: u32, edge: u32, glitch_ns: u32) -> i32;
+    #[cfg(uvm_app_encoder)]
     fn uvm_pcnt_encoder_open(id: u32, pin_a: u32, pin_b: u32, glitch_ns: u32) -> i32;
+    #[cfg(any(uvm_app_pcnt, uvm_app_encoder))]
     fn uvm_pcnt_read(id: u32, count: *mut i32) -> i32;
+    #[cfg(any(uvm_app_pcnt, uvm_app_encoder))]
     fn uvm_pcnt_clear(id: u32) -> i32;
+    #[cfg(uvm_app_rmt)]
     fn uvm_rmt_open(id: u32, pin: u32, resolution_hz: u32) -> i32;
+    #[cfg(uvm_app_rmt)]
     fn uvm_rmt_transmit(id: u32, bytes: *const u8, length: u32) -> i32;
+    #[cfg(uvm_app_encoder_generator)]
     fn uvm_rmt_encoder_open(id: u32, pin_a: u32, pin_b: u32, frequency_hz: u32) -> i32;
+    #[cfg(uvm_app_encoder_generator)]
     fn uvm_encoder_generate(id: u32, cycles: u32, direction: i32) -> i32;
+    #[cfg(uvm_app_encoder_generator)]
     fn uvm_encoder_start(id: u32, direction: i32) -> i32;
+    #[cfg(uvm_app_encoder_generator)]
     fn uvm_encoder_stop(id: u32) -> i32;
+    #[cfg(uvm_app_peripherals)]
     fn uvm_peripherals_close_all();
+    #[cfg(all(uvm_app_gpio_interrupt, not(uvm_app_peripherals)))]
+    fn uvm_gpio_interrupt_close_all();
+    #[cfg(uvm_app_uart)]
     fn uvm_uart_open(
         port: u32,
         tx: u32,
@@ -105,9 +139,13 @@ extern "C" {
         parity: u32,
         stop: u32,
     ) -> i32;
+    #[cfg(uvm_app_uart)]
     fn uvm_uart_read(port: u32, bytes: *mut u8, len: u32) -> i32;
+    #[cfg(uvm_app_uart)]
     fn uvm_uart_write_some(port: u32, bytes: *const u8, len: u32) -> i32;
+    #[cfg(uvm_app_uart)]
     fn uvm_uart_close(port: u32);
+    #[cfg(uvm_app_spi)]
     fn uvm_spi_transfer(
         port: u32,
         sck: i32,
@@ -119,6 +157,7 @@ extern "C" {
         rx: *mut u8,
         length: u32,
     ) -> i32;
+    #[cfg(uvm_app_i2c)]
     fn uvm_i2c_transfer(
         port: u32,
         sda: u32,
@@ -130,6 +169,7 @@ extern "C" {
         rx: *mut u8,
         rx_length: u32,
     ) -> i32;
+    #[cfg(any(uvm_app_spi, uvm_app_i2c, uvm_audio, feature = "gui"))]
     fn uvm_buses_close();
     #[cfg(feature = "gui")]
     fn uvm_display_open(
@@ -219,8 +259,10 @@ struct OwnerProfile {
     refresh: OwnerPhase,
     present: OwnerPhase,
 }
+#[cfg(uvm_app_uart)]
 const TX_LIMIT: usize = 65536;
 /// UART output without a completion wakeup is retried this often while queued.
+#[cfg(uvm_app_uart)]
 const TX_RETRY_MICROS: u64 = 1_000;
 /// Longest owner sleep. Every source wakes the owner or names its own retry
 /// time; this only bounds the delay a missed wakeup could cause.
@@ -250,9 +292,13 @@ struct Device {
     audio: audio::Audio,
     #[cfg(uvm_video)]
     video: video::Video,
+    #[cfg(uvm_app_gpio)]
     gpios: Vec<u16>,
+    #[cfg(any(uvm_app_spi, uvm_app_i2c))]
     buses: Vec<Bus>,
+    #[cfg(uvm_app_uart)]
     ports: Vec<u8>,
+    #[cfg(uvm_app_uart)]
     tx: [VecDeque<u8>; 3],
     #[cfg(feature = "gui")]
     display: Option<(u32, u32)>,
@@ -345,6 +391,7 @@ impl Console {
         Ok(())
     }
 }
+#[cfg(uvm_app_uart)]
 fn drain_tx(device: &mut Device) -> Result<(), String> {
     for port in &device.ports {
         let queue = &mut device.tx[usize::from(*port)];
@@ -449,8 +496,13 @@ impl PlatformHardware for Hardware {
         if hardware.resolved_touch()?.is_some() {
             return Err("Touch driver is not included in this firmware".into());
         }
+        #[cfg(any(uvm_app_gpio, uvm_app_uart, uvm_app_spi, uvm_app_i2c, feature = "gui"))]
         let mut device = self.0.borrow_mut();
-        device.buses = hardware.buses.clone();
+        #[cfg(any(uvm_app_spi, uvm_app_i2c))]
+        {
+            device.buses = hardware.buses.clone();
+        }
+        #[cfg(uvm_app_gpio)]
         for gpio in &hardware.gpios {
             checked(
                 unsafe {
@@ -465,12 +517,15 @@ impl PlatformHardware for Hardware {
             )?;
             device.gpios.push(gpio.pin as u16);
         }
+        #[cfg(uvm_app_peripherals)]
         for (id, peripheral) in hardware.peripherals.iter().enumerate() {
             let pin = peripheral.pin as u32;
             let id = id as u32;
             let code = unsafe {
                 match peripheral.kind {
+                    #[cfg(uvm_app_adc)]
                     0 => uvm_adc_open(id, pin, peripheral.attenuation.into()),
+                    #[cfg(uvm_app_ledc)]
                     1 => uvm_ledc_open(
                         id,
                         pin,
@@ -479,12 +534,14 @@ impl PlatformHardware for Hardware {
                         peripheral.resolution.into(),
                         peripheral.initial_duty,
                     ),
+                    #[cfg(uvm_app_pcnt)]
                     2 => uvm_pcnt_open(
                         id,
                         pin,
                         peripheral.resolution.into(),
                         peripheral.filter_ns as u32,
                     ),
+                    #[cfg(uvm_app_mcpwm)]
                     3 => uvm_mcpwm_open(
                         id,
                         pin,
@@ -492,13 +549,16 @@ impl PlatformHardware for Hardware {
                         peripheral.frequency as u32,
                         peripheral.initial_duty,
                     ),
+                    #[cfg(uvm_app_rmt)]
                     4 => uvm_rmt_open(id, pin, peripheral.frequency as u32),
+                    #[cfg(uvm_app_encoder)]
                     5 => uvm_pcnt_encoder_open(
                         id,
                         pin,
                         peripheral.pin_b.unwrap_or(usize::MAX) as u32,
                         peripheral.filter_ns as u32,
                     ),
+                    #[cfg(uvm_app_encoder_generator)]
                     6 => uvm_rmt_encoder_open(
                         id,
                         pin,
@@ -513,6 +573,7 @@ impl PlatformHardware for Hardware {
                 return Err(error);
             }
         }
+        #[cfg(uvm_app_gpio_interrupt)]
         for interrupt in &hardware.interrupts {
             let gpio = hardware
                 .gpios
@@ -523,6 +584,7 @@ impl PlatformHardware for Hardware {
                 "GPIO interrupt configure",
             )?;
         }
+        #[cfg(uvm_app_uart)]
         for port in &hardware.uarts {
             checked(
                 unsafe {
@@ -644,6 +706,7 @@ impl PlatformHardware for Hardware {
         }
         Ok(())
     }
+    #[cfg(uvm_app_gpio)]
     fn gpio_read(&mut self, pin: u16) -> Result<bool, String> {
         match unsafe { uvm_gpio_read(pin.into()) } {
             0 => Ok(false),
@@ -651,6 +714,7 @@ impl PlatformHardware for Hardware {
             _ => Err("GPIO read failed".into()),
         }
     }
+    #[cfg(uvm_app_spi)]
     fn spi_transfer(
         &mut self,
         port: u8,
@@ -687,6 +751,7 @@ impl PlatformHardware for Hardware {
         checked(status, "SPI transfer")?;
         Ok(Some(received))
     }
+    #[cfg(uvm_app_i2c)]
     fn i2c_transfer(
         &mut self,
         port: u8,
@@ -723,12 +788,14 @@ impl PlatformHardware for Hardware {
         checked(status, "I2C transfer")?;
         Ok(Some(received))
     }
+    #[cfg(uvm_app_gpio)]
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String> {
         checked(
             unsafe { uvm_gpio_write(pin.into(), value.into()) },
             "GPIO write",
         )
     }
+    #[cfg(uvm_app_gpio)]
     fn gpio_set_mode(&mut self, pin: u16, mode: GpioMode, initial: bool) -> Result<bool, String> {
         checked(
             unsafe { uvm_gpio_set_mode(pin.into(), mode.as_u8().into(), initial.into()) },
@@ -736,6 +803,7 @@ impl PlatformHardware for Hardware {
         )?;
         self.gpio_read(pin)
     }
+    #[cfg(uvm_app_gpio_interrupt)]
     fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
         let mut events = Vec::new();
         for _ in 0..64 {
@@ -756,12 +824,22 @@ impl PlatformHardware for Hardware {
         }
         Ok(events)
     }
+    #[cfg(uvm_app_gpio_interrupt)]
     fn gpio_remove_interrupt(&mut self, pin: u16) -> Result<(), String> {
         checked(
             unsafe { uvm_gpio_interrupt_remove(pin.into()) },
             "GPIO interrupt removal",
         )
     }
+    #[cfg(not(uvm_app_gpio))]
+    fn gpio_read(&mut self, _: u16) -> Result<bool, String> {
+        Err("GPIO is not configured".into())
+    }
+    #[cfg(not(uvm_app_gpio))]
+    fn gpio_write(&mut self, _: u16, _: bool) -> Result<(), String> {
+        Err("GPIO is not configured".into())
+    }
+    #[cfg(uvm_app_adc)]
     fn adc_read(&mut self, resource: u16) -> Result<u16, String> {
         let mut value = 0;
         checked(
@@ -773,12 +851,14 @@ impl PlatformHardware for Hardware {
         }
         Ok(value as u16)
     }
+    #[cfg(any(uvm_app_ledc, uvm_app_mcpwm))]
     fn pwm_duty(&mut self, resource: u16, duty: f64) -> Result<(), String> {
         checked(
             unsafe { uvm_pwm_set_duty(resource.into(), duty) },
             "PWM duty",
         )
     }
+    #[cfg(any(uvm_app_pcnt, uvm_app_encoder))]
     fn pcnt_read(&mut self, resource: u16) -> Result<i32, String> {
         let mut value = 0;
         checked(
@@ -787,15 +867,18 @@ impl PlatformHardware for Hardware {
         )?;
         Ok(value)
     }
+    #[cfg(any(uvm_app_pcnt, uvm_app_encoder))]
     fn pcnt_clear(&mut self, resource: u16) -> Result<(), String> {
         checked(unsafe { uvm_pcnt_clear(resource.into()) }, "PCNT clear")
     }
+    #[cfg(uvm_app_rmt)]
     fn rmt_transmit(&mut self, resource: u16, bytes: &[u8]) -> Result<(), String> {
         checked(
             unsafe { uvm_rmt_transmit(resource.into(), bytes.as_ptr(), bytes.len() as u32) },
             "RMT transmit",
         )
     }
+    #[cfg(uvm_app_encoder_generator)]
     fn encoder_generate(
         &mut self,
         resource: u16,
@@ -807,18 +890,21 @@ impl PlatformHardware for Hardware {
             "Quadrature encoder generate",
         )
     }
+    #[cfg(uvm_app_encoder_generator)]
     fn encoder_start(&mut self, resource: u16, direction: i32) -> Result<(), String> {
         checked(
             unsafe { uvm_encoder_start(resource.into(), direction) },
             "Quadrature encoder start",
         )
     }
+    #[cfg(uvm_app_encoder_generator)]
     fn encoder_stop(&mut self, resource: u16) -> Result<(), String> {
         checked(
             unsafe { uvm_encoder_stop(resource.into()) },
             "Quadrature encoder stop",
         )
     }
+    #[cfg(uvm_app_uart)]
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String> {
         let mut device = self.0.borrow_mut();
         if !device.ports.contains(&port) {
@@ -831,7 +917,12 @@ impl PlatformHardware for Hardware {
         device.tx[usize::from(port)].extend(bytes);
         Ok(())
     }
+    #[cfg(not(uvm_app_uart))]
+    fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<(), String> {
+        Err("UART is not open".into())
+    }
     fn scheduler_yield(&mut self) -> Result<(), String> {
+        #[cfg(uvm_app_uart)]
         drain_tx(&mut self.0.borrow_mut())?;
         // Test and profiling builds read console commands here, so a reset,
         // dispose or reboot cancels a long-running callback. Production
@@ -876,8 +967,12 @@ impl PlatformHardware for Hardware {
             println!("console.error: {error}");
         }
         let mut device = self.0.borrow_mut();
+        #[cfg(any(uvm_app_peripherals, uvm_app_gpio_interrupt, feature = "gui"))]
         unsafe {
+            #[cfg(uvm_app_peripherals)]
             uvm_peripherals_close_all();
+            #[cfg(all(uvm_app_gpio_interrupt, not(uvm_app_peripherals)))]
+            uvm_gpio_interrupt_close_all();
             #[cfg(feature = "gui")]
             {
                 #[cfg(uvm_touch)]
@@ -894,26 +989,33 @@ impl PlatformHardware for Hardware {
         device.video.shutdown();
         #[cfg(uvm_filesystem)]
         device.filesystem.shutdown();
+        // Display/touch and audio drivers can own registry devices even
+        // when no generic SPI or I2C transaction is exposed to the app.
+        #[cfg(any(uvm_app_spi, uvm_app_i2c, uvm_audio, feature = "gui"))]
         unsafe {
             uvm_buses_close();
         }
         #[cfg(uvm_network)]
         device.network.shutdown();
+        #[cfg(any(uvm_app_spi, uvm_app_i2c))]
         device.buses.clear();
         #[cfg(feature = "gui")]
         {
             device.display = None;
         }
+        #[cfg(uvm_app_gpio)]
         for pin in device.gpios.drain(..) {
             unsafe {
                 uvm_gpio_close(pin.into());
             }
         }
+        #[cfg(uvm_app_uart)]
         for port in device.ports.drain(..) {
             unsafe {
                 uvm_uart_close(port.into());
             }
         }
+        #[cfg(uvm_app_uart)]
         for queue in &mut device.tx {
             queue.clear();
         }
@@ -1435,6 +1537,7 @@ fn test_command(
     }
 }
 /// Deliver one typed hardware input event and refresh, as a command would.
+#[cfg(any(uvm_app_uart, feature = "gui"))]
 fn deliver(
     runtime: &mut Runtime,
     device: &Rc<RefCell<Device>>,
@@ -1467,6 +1570,7 @@ fn control_input(event: uvm_lvgl::InputEvent) -> uvm_runtime::host_view::HostInp
         },
     }
 }
+#[cfg(any(uvm_app_uart, feature = "gui", feature = "console-input"))]
 fn refresh_or_dispose(
     runtime: &mut Runtime,
     device: &Rc<RefCell<Device>>,
@@ -1492,6 +1596,7 @@ fn write_frame(frame: &[u8]) {
 /// hidden, disabled, or stale widget) are a documented, recoverable outcome.
 /// Log them as a quoted string and keep the application running; fatal VM
 /// failures surface through host failure reports.
+#[cfg(any(uvm_app_uart, feature = "gui"))]
 fn report_rejected(error: &str) {
     let mut quoted = String::with_capacity(error.len() + 2);
     quoted.push('"');
@@ -1553,6 +1658,7 @@ fn run() -> Result<(), String> {
         runtime.host_dispose();
         renderer = None;
     }
+    #[cfg(uvm_app_uart)]
     let mut bytes = [0u8; 256];
     // Start of the last animation frame, in monotonic microseconds.
     #[cfg(feature = "gui")]
@@ -1560,6 +1666,7 @@ fn run() -> Result<(), String> {
     loop {
         // A bounded batch this turn left input or completions waiting: serve
         // them on the next turn without sleeping.
+        #[allow(unused_mut)]
         let mut more = false;
         // When LVGL last ran its timers; its next timer is relative to this.
         #[cfg(feature = "gui")]
@@ -1635,38 +1742,41 @@ fn run() -> Result<(), String> {
                 renderer = None;
             }
         }
-        let transmitted = drain_tx(&mut device.borrow_mut());
-        if let Err(error) = transmitted {
-            println!("console.error: {error}");
-            runtime.host_dispose();
-            renderer = None;
-        }
-        let ports = device.borrow().ports.clone();
-        for port in ports {
-            if !device.borrow().ports.contains(&port) {
-                break;
-            }
-            let received =
-                unsafe { uvm_uart_read(port.into(), bytes.as_mut_ptr(), bytes.len() as u32) };
-            if received < 0 {
-                println!("console.error: UART{port} receiver failed; reset required");
+        #[cfg(uvm_app_uart)]
+        {
+            let transmitted = drain_tx(&mut device.borrow_mut());
+            if let Err(error) = transmitted {
+                println!("console.error: {error}");
                 runtime.host_dispose();
                 renderer = None;
-                break;
             }
-            // A full read may leave more buffered.
-            more |= received as usize == bytes.len();
-            if received > 0 {
-                // Hand the received bytes straight to the runtime.
-                deliver(
-                    &mut runtime,
-                    &device,
-                    &mut renderer,
-                    uvm_runtime::host_view::HostInput::Serial {
-                        port: port.into(),
-                        bytes: &bytes[..received as usize],
-                    },
-                );
+            let ports = device.borrow().ports.clone();
+            for port in ports {
+                if !device.borrow().ports.contains(&port) {
+                    break;
+                }
+                let received =
+                    unsafe { uvm_uart_read(port.into(), bytes.as_mut_ptr(), bytes.len() as u32) };
+                if received < 0 {
+                    println!("console.error: UART{port} receiver failed; reset required");
+                    runtime.host_dispose();
+                    renderer = None;
+                    break;
+                }
+                // A full read may leave more buffered.
+                more |= received as usize == bytes.len();
+                if received > 0 {
+                    // Hand the received bytes straight to the runtime.
+                    deliver(
+                        &mut runtime,
+                        &device,
+                        &mut renderer,
+                        uvm_runtime::host_view::HostInput::Serial {
+                            port: port.into(),
+                            bytes: &bytes[..received as usize],
+                        },
+                    );
+                }
             }
         }
         // Test and profiling builds: console input wakes the owner and reads
@@ -1730,6 +1840,7 @@ fn run() -> Result<(), String> {
             sooner(0);
         }
         // Queued UART output has no completion wakeup.
+        #[cfg(uvm_app_uart)]
         if device.borrow().tx.iter().any(|queue| !queue.is_empty()) {
             sooner(TX_RETRY_MICROS);
         }
