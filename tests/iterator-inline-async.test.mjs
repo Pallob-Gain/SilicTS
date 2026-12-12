@@ -106,6 +106,55 @@ await pending;
 `, ['start', 'parent', 'child', 'reaction 7', 'next 3', 'sum 120', 'fulfilled 12', 'expected', 'cleanup'],
 	ir => assert.match(ir, /call i32 @uvm_aot_await\(/)));
 
+test('directly awaited scalar resolutions keep one job each and only evaluate the argument once', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let i = 0;
+	const earlier = Promise.resolve(7);
+	earlier.then(n => { console.log('before', n, i); i += n; });
+	const first = await Promise.resolve(++i);
+	console.log('after', first, i);
+	earlier.then(() => console.log('second'));
+	await Promise.resolve();
+	console.log('flag', await Promise.resolve(i === 8));
+	const count: u8 = 255;
+	console.log('byte', await Promise.resolve(count));
+	console.log('escaped', await Promise.resolve(earlier), await Promise.resolve('string'));
+	{
+		const Promise = { resolve: (n: number) => n + 1 };
+		console.log('local', await Promise.resolve(9));
+	}
+}
+const job = consume();
+console.log('caller');
+await job;
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 7);
+	// The escaping value, a Promise operand and a quota-bearing string stay on
+	// the normal path. The shadowed resolve call must still run its own body.
+	assert.equal(ops.filter(op => op === OP.PROMISE_RESOLVE).length, 3);
+});
+
+test('a private scalar resolution still needs a free Promise slot', async t => {
+	const { binary } = compileSourceArtifact(`
+const keep: Promise<number>[] = [];
+for (let i = 0; i < 255; ++i) keep.push(Promise.resolve(i));
+console.log('full', keep.length);
+await Promise.resolve(7);
+console.log('unexpected', keep.length);
+`, { fileName: 'capacity.ts', packageVersion: 38 });
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'scalar-capacity-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'app.uvm');
+	await writeFile(file, binary);
+	const result = spawnSync(runtime, [file], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+	assert.ifError(result.error);
+	const [failure] = decodeOutput(result.stdout);
+	assert.deepEqual(failure.logs, ['full 255']);
+	assert.equal(failure.failure.message, 'live promise limit exceeded (256)');
+});
+
 test('numeric async iterator has a scalar loop with one await and no captured counter', async t => {
 	const ops = await check(t, `
 async function consume() {

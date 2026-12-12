@@ -17,7 +17,7 @@ impl CallbackArgs<'_> {
         }
     }
 
-    fn get<'a>(&'a self, slots: &'a Registers, index: usize) -> Option<&'a Value> {
+    fn get<'a>(&'a self, slots: &'a [Option<Value>], index: usize) -> Option<&'a Value> {
         match self {
             Self::Window(range) => slots[range.clone()].get(index)?.as_ref(),
             Self::Event(values) => values.get(index),
@@ -25,7 +25,7 @@ impl CallbackArgs<'_> {
         }
     }
 
-    fn take(&mut self, slots: &Registers, index: usize) -> Option<Value> {
+    fn take(&mut self, slots: &[Option<Value>], index: usize) -> Option<Value> {
         match self {
             Self::Owned(values) => Some(std::mem::replace(values.get_mut(index)?, Value::Undefined)),
             Self::Event(values) => Some(std::mem::replace(values.get_mut(index)?, Value::Undefined)),
@@ -458,6 +458,16 @@ impl Machine<'_> {
         values: &mut CallbackArgs<'_>,
     ) -> (Vec<Option<Value>>, usize) {
         let mut registers = vec![None; target.registers];
+        let strings = Self::fill_call_registers(
+            target, &self.registers, &mut registers, captures, receiver, values,
+        );
+        (registers, strings)
+    }
+
+    fn fill_call_registers(
+        target: &Function, caller: &[Option<Value>], registers: &mut [Option<Value>],
+        captures: &[Value], receiver: Option<Value>, values: &mut CallbackArgs<'_>,
+    ) -> usize {
         // The closure stays rooted through execution. Fill the callee once,
         // keeping unused owned extras alive until the original return point.
         let inputs = &mut registers[..target.arity];
@@ -466,14 +476,13 @@ impl Machine<'_> {
             *slot = Some(value);
         }
         for (i, slot) in inputs.iter_mut().skip(prefix).enumerate() {
-            *slot = Some(values.take(&self.registers, i).unwrap_or(if target.modern_values {
+            *slot = Some(values.take(caller, i).unwrap_or(if target.modern_values {
                 Value::Undefined
             } else {
                 Value::Null
             }));
         }
-        let strings = inputs.iter().flatten().map(Value::string_bytes).sum();
-        (registers, strings)
+        inputs.iter().flatten().map(Value::string_bytes).sum()
     }
 
     fn call_inputs(
@@ -527,7 +536,23 @@ impl Machine<'_> {
         } else {
             None
         };
-        let (registers, strings) = self.call_registers(target, captures, receiver, &mut values);
+        // Synchronous callbacks cannot suspend. Lend the entire allocation
+        // to the child while keeping all caller roots in its hidden prefix.
+        // A failed contiguous reserve has consumed no inputs, so a separate
+        // allocation still works on a fragmented heap. Async frames must own
+        // their slots because they can outlive this invocation.
+        let shared = if asynchronous || self.registers.is_empty() {
+            None
+        } else {
+            self.registers.enter_callback(target.registers).ok()
+        };
+        let (registers, strings, caller) = if let Some((caller, source, frame)) = shared {
+            let strings = Self::fill_call_registers(target, source, frame, captures, receiver, &mut values);
+            (std::mem::take(&mut self.registers), strings, Some(caller))
+        } else {
+            let (slots, strings) = self.call_registers(target, captures, receiver, &mut values);
+            (Registers::from(slots), strings, None)
+        };
         self.native.asynchronous.depth += 1;
         let mut child = Machine {
             assets: self.assets,
@@ -541,7 +566,7 @@ impl Machine<'_> {
             live_strings: self.live_strings,
             native: self.native,
             function_id: function,
-            registers: registers.into(),
+            registers,
             register_strings: strings,
             retained_storage,
             suspended: Vec::new(),
@@ -567,6 +592,11 @@ impl Machine<'_> {
         let failed_function = child.failure_function();
         let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
+        if let Some(caller) = caller {
+            // Restore before interpreting any exit, including a nested trap.
+            child.registers.leave(caller);
+            self.registers = std::mem::take(&mut child.registers);
+        }
         drop(child);
         if inherit_bound {
             // Dropping the child frame can only release roots, leaving an upper

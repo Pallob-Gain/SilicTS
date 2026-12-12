@@ -247,6 +247,18 @@ export class AsyncLanguage {
 		const value = fn.expression(node.expression), result = fn.register(node);
 		fn.emit(OP.AWAIT, result, value); return result;
 	}
+	// AWAIT already performs PromiseResolve. For a private scalar wrapper
+	// it also accounts for the temporary Promise slot and its scheduler
+	// order, even when no allocation is needed. Never elide AWAIT itself.
+	immediateScalarResolve(node) {
+		if (this.compiler.packageVersion !== 38 || !ts.isAwaitExpression(node.parent)
+			|| node.parent.expression !== node) return false;
+		if (!node.arguments.length) return true;
+		const type = this.compiler.checker.getTypeAtLocation(node.arguments[0]);
+		const scalar = ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+		return (type.isUnion() ? type.types : [type]).every(t =>
+			(t.flags & scalar) !== 0 || this.compiler.primitiveLanguage.typeKind(t) !== 0);
+	}
 	construct(fn, node) {
 		if (this.global(node.expression, 'Promise')) {
 			this.use(fn, node);
@@ -311,7 +323,9 @@ export class AsyncLanguage {
 				return this.promiseOperation(fn,{all:2,race:3,allSettled:4,any:5}[name],[fn.expression(args[0])],node);
 			}
 			if (!['resolve', 'reject'].includes(name) || args.length > 1 || args.some(ts.isSpreadElement)) fn.fail(node, 'Unsupported Promise static operation');
-			const value = args.length ? fn.expression(args[0]) : fn.implicitReturnValue(node), result = fn.register(node);
+			const value = args.length ? fn.expression(args[0]) : fn.implicitReturnValue(node);
+			if (name === 'resolve' && this.immediateScalarResolve(node)) return value;
+			const result = fn.register(node);
 			fn.emit(name === 'resolve' ? OP.PROMISE_RESOLVE : OP.PROMISE_REJECT, result, value); return result;
 		}
 		if(this.isPromise(this.compiler.checker.getTypeAtLocation(receiver))){

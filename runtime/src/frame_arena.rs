@@ -84,6 +84,17 @@ impl Registers {
         Ok(caller)
     }
 
+    /// A callback can combine captures, a receiver and a caller window.
+    /// Reserve first, then expose disjoint slices only while filling its
+    /// arguments. Neither slice survives a nested call or arena growth.
+    pub(super) fn enter_callback(
+        &mut self, size: usize,
+    ) -> Result<(Caller, &[Option<Value>], &mut [Option<Value>])> {
+        let caller = self.enter(0..0, size, false)?;
+        let (prefix, frame) = self.slots.split_at_mut(self.base);
+        Ok((caller, &prefix[caller.start as usize..], frame))
+    }
+
     /// Drop every local before writing the result into the restored caller.
     /// The backing allocation remains available to all subsequent calls.
     pub(super) fn leave(&mut self, caller: Caller) {
@@ -162,6 +173,33 @@ mod tests {
         assert_eq!(regs.len(), 2);
         assert!(matches!(&regs[1], Some(Value::Cell(v)) if std::rc::Rc::ptr_eq(v, &cell)));
         assert_eq!(std::rc::Rc::strong_count(&cell), 2);
+    }
+
+    #[test]
+    fn callback_windows_reuse_capacity_and_preserve_a_borrowed_parent() {
+        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Number(17.)));
+        let mut regs = Registers::from(vec![None, Some(Value::Cell(root.clone())), None]);
+        let parent = regs.enter(1..2, 4, true).unwrap();
+        assert!(regs.enter_callback(usize::MAX).is_err());
+        assert_eq!(regs.len(), 4);
+        let mut allocation = None;
+        for _ in 0..2 {
+            let (caller, source, frame) = regs.enter_callback(12).unwrap();
+            assert_eq!(source.len(), 4);
+            assert!(frame.iter().all(Option::is_none));
+            frame[3] = source[0].clone();
+            let (inner, source, frame) = regs.enter_callback(20).unwrap();
+            frame[0] = source[3].clone();
+            assert_eq!(std::rc::Rc::strong_count(&root), 4);
+            regs.leave(inner);
+            regs.leave(caller);
+            assert_eq!(std::rc::Rc::strong_count(&root), 2);
+            assert_eq!(regs.len(), 4);
+            let ptr = regs.slots.as_ptr();
+            assert_eq!(*allocation.get_or_insert(ptr), ptr);
+        }
+        regs.leave(parent);
+        assert!(matches!(&regs[1], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
     }
 
     #[test]
