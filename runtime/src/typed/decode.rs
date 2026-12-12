@@ -753,6 +753,28 @@ impl<'a> Cursor<'a> {
         Some(())
     }
 
+    // A bounded permutation preserves insertion order without intermediate
+    // objects or a second scan. Only mismatches pay for lookup and seen bits.
+    #[inline(never)]
+    fn reordered_key<'s>(
+        &mut self, fields: &'s [Field], i: usize, order: &mut Option<(u32, [u8; 16])>,
+    ) -> Option<&'s Field> {
+        if fields.len() > 16 { return None; }
+        let (seen, indices) = order.get_or_insert_with(|| {
+            ((1u32 << i) - 1, std::array::from_fn(|index| index as u8))
+        });
+        let key = self.quoted(Some(MAX_KEY)).ok()?;
+        let position = Field::lookup(fields, &key)?;
+        let bit = 1u32 << position;
+        if *seen & bit != 0 { return None; }
+        *seen |= bit;
+        indices[i] = position as u8;
+        self.space();
+        if !self.eat(b':') { return None; }
+        self.space();
+        Some(&fields[position])
+    }
+
     fn owned_text(&mut self, limit: usize) -> Decoded<crate::Str> {
         if let Some(text) = crate::Str::json_string(self.text, &mut self.pos, limit) {
             return Ok(text);
@@ -928,12 +950,27 @@ impl<'a> Cursor<'a> {
         }
         if end == start
             || (end - start > 1 && bytes[start] == b'0')
-            || matches!(bytes.get(end), Some(b'.' | b'e' | b'E'))
         {
             return None;
         }
+        // Up to nine total digits fit in u32. Both operands are exact
+        // doubles, so one IEEE division gives the correctly rounded value.
+        // Keep exponent forms and longer fractions on the general path.
+        let mut divisor = 1u32;
+        if bytes.get(end) == Some(&b'.') {
+            end += 1;
+            while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+                if end - start >= 10 { return None; }
+                magnitude = magnitude * 10 + u32::from(digit - b'0');
+                divisor *= 10;
+                end += 1;
+            }
+            if divisor == 1 { return None; }
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) { return None; }
         self.pos = end;
-        let n = f64::from(magnitude);
+        let mut n = f64::from(magnitude);
+        if divisor != 1 { n /= f64::from(divisor); }
         Some(if negative { -n } else { n })
     }
 
@@ -1281,17 +1318,22 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let values = self.values.checked_sub(fields.len())?;
         let mut bytes = self.bytes;
         let mut cursor = self.cursor;
-        cursor.space();
-        cursor.flat_key(&fields[0])?;
+        let mut order = None;
         let mut slots = self.registry.json_slots(fields.len());
         for (i, field) in fields.iter().enumerate() {
-            if i != 0 {
-                if !cursor.eat(b',') {
-                    return None;
-                }
-                cursor.space();
-                cursor.flat_key(field)?;
+            if i != 0 && !cursor.eat(b',') {
+                return None;
             }
+            cursor.space();
+            let key_start = cursor.pos;
+            let field = if order.is_none() && cursor.flat_key(field).is_some() {
+                field
+            } else {
+                // A whitespace-tolerant match can consume the quote before a
+                // malformed colon. Retry from the original opening byte.
+                cursor.pos = key_start;
+                cursor.reordered_key(fields, i, &mut order)?
+            };
             let at = cursor.pos;
             let value = match field.action {
                 Action::Text => {
@@ -1329,7 +1371,13 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         if !cursor.eat(b'}') {
             return None;
         }
-        let shape = self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?;
+        let shape = if let Some((_, indices)) = order {
+            // Never install a different wire order in the schema-order cache.
+            let keys = indices[..fields.len()].iter().map(|&i| fields[i as usize].key.as_ref());
+            self.registry.schema_shape(&Default::default(), keys)?
+        } else {
+            self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?
+        };
         let text_and_keys = plan.key_bytes + (self.bytes - bytes);
         self.bytes = bytes;
         self.values = values;
@@ -1914,6 +1962,12 @@ mod tests {
             for text in [
                 input,
                 r#"{"x":0,"z":true,"y":"a"}"#,
+                r#"{"z":true,"y":"lamp","x":-0}"#,
+                r#"{"\u0079":"a","x":1,"z":false}"#,
+                r#"{"x" "y":"a","z":false,"x":1}"#,
+                r#"{"x":1,"y" "z":false,"y":"a"}"#,
+                r#"{"z":true,"y":"a","z":false}"#,
+                r#"{"y":"a","x":1,"z":"wrong"}"#,
                 r#"{"x":1,"y":"a","z":true,"z":false}"#,
                 r#"{"x":1,"y":"a","z":true,"skip":[{"a":0}]}"#,
                 r#"{"x":1,"y":"a","\u007a":false}"#,
@@ -2255,6 +2309,8 @@ mod tests {
             "\"\\\u{00e9}\"",
             "\"\\u1\u{00e9}00\"",
             "\"\\ud83d\u{1F600}\"",
+            r#""\u+041""#,
+            r#""\u00g0""#,
             "tru\u{00e9}",
         ] {
             let e = parse(&dynamic, bad).unwrap_err();
@@ -2266,6 +2322,20 @@ mod tests {
         assert_eq!(e.code, "syntax");
         assert!(e.path.len() <= 128 && e.path.ends_with("..."));
         assert_eq!(e.offset, long.find('?').unwrap());
+    }
+
+    #[test]
+    fn short_decimals_are_exact_and_failed_scans_never_advance() {
+        for input in ["0.0", "-0.00", "-12.75", "0.12345678", "99999999.9", "1.005", "0.01"] {
+            let mut c = Cursor { text: input, pos: 0 };
+            assert_eq!(c.short_number().unwrap().to_bits(), input.parse::<f64>().unwrap().to_bits());
+            assert_eq!(c.pos, input.len());
+        }
+        for input in ["-0.", "00.0", ".5", "1.000000000", "1.2e3", "1.2E-4", "-1.2e"] {
+            let mut c = Cursor { text: input, pos: 0 };
+            assert_eq!(c.short_number(), None);
+            assert_eq!(c.pos, 0);
+        }
     }
 
     #[test]

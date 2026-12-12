@@ -1557,3 +1557,27 @@ The fixed-image emitter and linked constant loader agree on the inclusive signed
 Follow resolved symbols from startup effects and retained declarations. Dead pure module constants, literal tables and callback chains stop rooting classes, captured cells and function bodies. Static function tables follow only the selected members. Keep class bases, runtime object escapes, initializer effects, temporal dead zones, callbacks and computed calls. Use `--no-prune` as a control.
 
 38 targeted checks passed, including the [linked fixture](../../tests/firmware-pruning.test.mjs). Its two live markers were present in application.uvm, firmware.elf and firmware.bin. The unused method, accessor, field, static data, helper and callback markers were absent. The separate platform audit found generic hardware paths in the original linked image.
+
+### S2b · reordered telemetry and short decimals
+
+The typed decoder accepts a permutation of up to 16 required flat fields
+without an intermediate object. Only out-of-order keys need a lookup mask.
+Each result preserves wire order without changing the ordered schema cache.
+Short decimal fractions use exact integer operands and a single division.
+On any miss the ordinary decoder still checks shape, limits and offsets.
+Both raw and typed parsers reject signed or malformed Unicode escapes.
+
+[Telemetry fixture](../../tests/fixtures/typed-json-benchmark/README.md)
+on ES3C28P at 240 MHz with the speed profile. Each value is the median
+of three batches after warm-up, in microseconds per decode, 64 per batch.
+The fixture retains a previous record and checks a 64-bit ID.
+
+| Payload | Bytes | Before | After |
+|---|---:|---:|---:|
+| Schema order | 128 | 42.172 | 39.984 |
+| Reordered | 128 | 131.453 | 78.875 |
+| Escaped text | 134 | 56.734 | 54.109 |
+
+These are in-memory results. The test does not force a heap region or include
+I/O. The 22 decoder tests passed, including duplicate fields, malformed keys,
+negative zero, failed scans and error positions.

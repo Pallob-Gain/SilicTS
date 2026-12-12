@@ -2946,9 +2946,13 @@ impl<'a> JsonParser<'a> {
                             .get(self.pos..self.pos + 4)
                             .ok_or("invalid JSON unicode escape")?;
                         self.pos += 4;
-                        let text =
-                            std::str::from_utf8(raw).map_err(|_| "invalid JSON unicode escape")?;
-                        u16::from_str_radix(text, 16).map_err(|_| "invalid JSON unicode escape")?
+                        // JSON requires four hex digits. Integer parsing also accepts a sign.
+                        let mut code = 0u16;
+                        for &byte in raw {
+                            let digit = (byte as char).to_digit(16).ok_or("invalid JSON unicode escape")?;
+                            code = (code << 4) | digit as u16;
+                        }
+                        code
                     }
                     _ => return Err("invalid JSON escape".into()),
                 };
@@ -4126,6 +4130,9 @@ mod tests {
                             .get(pos..pos + 4)
                             .ok_or("invalid JSON unicode escape")?;
                         pos += 4;
+                        if !raw.iter().all(u8::is_ascii_hexdigit) {
+                            return Err("invalid JSON unicode escape".into());
+                        }
                         let text =
                             std::str::from_utf8(raw).map_err(|_| "invalid JSON unicode escape")?;
                         u16::from_str_radix(text, 16).map_err(|_| "invalid JSON unicode escape")?
@@ -4139,6 +4146,14 @@ mod tests {
                 pos += 1;
             }
         }
+    }
+
+    #[test]
+    fn json_unicode_escapes_require_four_hex_digits() {
+        for input in [r#""\u+041""#, r#""\u-001""#, r#""\u00g0""#] {
+            assert_eq!(JsonParser::new(input).text().unwrap_err(), "invalid JSON unicode escape");
+        }
+        assert_eq!(JsonParser::new(r#""\u00aF""#).text().unwrap(), "\u{af}");
     }
 
     #[test]
