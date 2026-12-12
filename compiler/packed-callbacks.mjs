@@ -10,15 +10,27 @@ function inlineBody(compiler, literal, reduce) {
 		!literal.parameters.every(p => ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken)) return;
 	const typed = compiler.packageVersion === 38;
 	let body = literal.body;
+	const locals = [];
 	if (ts.isBlock(body)) {
-		if (!typed || body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0])) return;
-		body = body.statements[0].expression;
-		if (!body) return;
+		const last = body.statements.at(-1);
+		if (!typed || !last || !ts.isReturnStatement(last) || !last.expression) return;
+		for (const statement of body.statements.slice(0, -1)) {
+			if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return;
+			for (const decl of statement.declarationList.declarations) {
+				if (locals.length === 3 || !ts.isIdentifier(decl.name) || !decl.initializer) return;
+				locals.push(decl);
+			}
+		}
+		body = last.expression;
 	}
 	const K = ts.SyntaxKind, reads = new Map(), numeric = compiler.primitiveLanguage;
-	const same = (node, i) => literal.parameters[i] && ts.isIdentifier(node) &&
-		compiler.resolveSymbol(node) === compiler.resolveSymbol(literal.parameters[i].name);
+	const aliases = new Map(literal.parameters.map((p, i) => [compiler.resolveSymbol(p.name), i]));
+	if (aliases.has(undefined)) return;
+	const same = (node, i) => ts.isIdentifier(node) && aliases.get(compiler.resolveSymbol(node)) === i;
+	// Keep longer blocks outlined to bound the cost of expanding a loop.
+	let remaining = locals.length ? 32 : Infinity;
 	function simple(node) {
+		if (--remaining < 0) return false;
 		if (ts.isParenthesizedExpression(node)) return simple(node.expression);
 		if (ts.isIdentifier(node) || ts.isNumericLiteral(node) || [K.TrueKeyword, K.FalseKeyword].includes(node.kind)) return true;
 		if (ts.isPrefixUnaryExpression(node)) return [K.PlusToken, K.MinusToken, K.ExclamationToken, K.TildeToken].includes(node.operator) && simple(node.operand);
@@ -41,7 +53,17 @@ function inlineBody(compiler, literal, reduce) {
 		}
 		return false;
 	}
-	if (simple(body)) return { body, reads };
+	// Every local must be a read-only expression. A bare alias can reuse
+	// the argument slot, including the source subview and its current index.
+	const bindings = [];
+	for (const decl of locals) {
+		if (!simple(decl.initializer)) return;
+		const parameter = !decl.type && ts.isIdentifier(decl.initializer)
+			? aliases.get(compiler.resolveSymbol(decl.initializer)) : undefined;
+		if (parameter !== undefined) aliases.set(compiler.resolveSymbol(decl.name), parameter);
+		bindings.push({ decl, parameter });
+	}
+	if (simple(body)) return { body, reads, bindings };
 }
 export function packedCallback(language, fn, name, object, node, expression, viewKind) {
 	const compiler = language.compiler, lib = compiler.libraryLanguage;
@@ -72,15 +94,21 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 		const previous = fn.expressionValues;
 		fn.scopes.push(new Map());
 		try {
+			const slots = [];
 			for (let i = 0; i < literal.parameters.length; i++) {
 				const value = compiler.primitiveLanguage.boundary(fn, literal.parameters[i].name, parameters[i] ?? fn.loadConstant(undefined, node));
 				const register = typed ? value : fn.register(node);
 				if (!typed) fn.emit(OP.MOVE, register, value);
+				slots.push(register);
 				fn.bind(literal.parameters[i].name, { register });
 			}
 			if (inline.reads.size) {
 				fn.expressionValues = new Map(previous);
 				for (const [access, field] of inline.reads) fn.expressionValues.set(access, field === 'length' ? length : value);
+			}
+			for (const { decl, parameter } of inline.bindings) {
+				if (parameter === undefined) fn.variable(decl, true);
+				else fn.bind(decl.name, { register: slots[parameter], mutable: false });
 			}
 			const boundary = {}; compiler.primitiveLanguage.functionReturn(boundary, literal);
 			if (boundary.primitiveNumberReturn && compiler.primitiveLanguage.kind(inline.body)) fn.fail(inline.body, 'Use Number(value) explicitly when returning an ordinary number');

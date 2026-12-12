@@ -1786,3 +1786,11 @@ function boundary. The focused suite covers nested handlers, iteration
 lifetimes and mutation. ES3C28P measured 10.78 versus 26.52 µs per captured
 counter iteration. The combined S3a/S3b probe used 566,528 versus 573,280
 flash bytes and unchanged 76,271 bytes of static RAM.
+
+### S2c · packed callback blocks
+
+Lower up to three pure local declarations into the existing packed array
+map, filter and reduce loop. Preserve numeric conversion boundaries and
+reuse source and index aliases only when the original slot is proven.
+The [packed callback tests](../../tests/packed-blocks.test.mjs) compare
+overlapping subviews, observable writes and 64-bit results across executors.
