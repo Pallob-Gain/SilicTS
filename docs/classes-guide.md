@@ -115,6 +115,12 @@ body can disappear. Constructing a subclass keeps every required base
 initializer. A static-only hierarchy keeps its class identity and prototypes
 without allocating an unused initializer closure.
 
+A plain subclass with a named base, an implicit constructor and only
+ordinary named methods left can share its base's initializer. Each class
+keeps its own prototype and identity. Arguments flow to the base once,
+and a method using `super` still has the correct parent. An explicit
+constructor, an instance field or a private brand keeps separate setup.
+
 A derived literal can replace a hidden base literal when the compiler proves
 that initialization cannot observe the earlier value. The proof checks the
 whole named hierarchy once, then checks each parent against every immediate

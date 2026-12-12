@@ -69,6 +69,12 @@ linked at 569,088 B. Extending that case to three levels produced a
 intermediate overwritten strings appeared in any of the three artifacts.
 The unreachable constructor and unused subclass markers were absent too.
 
+With the same three-level source, sharing base initializers removed three
+forwarding-only constructor bodies. The package fell from 7,402 to 6,541 B,
+the native body count from 25 to 22 and the linked application from 570,720
+to 568,976 B. Static RAM stayed at 76,239 B. The ES3C28P printed the same
+four lines, including the two overrides and the final child data.
+
 A second ES3C28P control selected a method by key through a root-typed
 parameter. Both `ping` overrides in a three-level chain called `super.ping()`.
 The getter returned the same root-to-leaf result as the computed call.

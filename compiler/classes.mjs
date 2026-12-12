@@ -123,6 +123,19 @@ export class ClassLanguage {
 		if (record.plain) this.layout(record);
 		this.records.set(node, record); return record;
 	}
+	// An implicit derived constructor that only forwards (receiver, args)
+	// can use the actual base initializer. The class and prototype stay
+	// distinct. Resolve the base once at definition, as for ordinary extends.
+	canShareInitializer(record) {
+		if (!this.compiler.prune || this.compiler.packageVersion !== 38 ||
+			!record.base || !ts.isIdentifier(record.base) || record.constructor ||
+			!record.members.every(m => ts.isSemicolonClassElement(m) ||
+				ts.isMethodDeclaration(m) && ts.isIdentifier(m.name))) return false;
+		const base = this.compiler.resolveSymbol(record.base)?.valueDeclaration;
+		const { instantiated } = this.compiler.typeFlow;
+		return base && ts.isClassDeclaration(base) && !decorators(base).length &&
+			instantiated.has(base) && instantiated.has(record.node);
+	}
 	/**
 	 * Slots of a plain class's hidden array, in the order plainDefinition pushes
 	 * them: the base class, private brands and auto-accessor storage, then private
@@ -132,7 +145,9 @@ export class ClassLanguage {
 	layout(record) {
 		const slots = new Map(), add = name => slots.set(name, slots.size);
 		record.privateGroups = new Map();
-		if (record.base) add('base');
+		record.inheritsInitializer = this.canShareInitializer(record);
+		if (record.base && (!record.inheritsInitializer ||
+			record.members.some(member => usesHidden(member, () => false)))) add('base');
 		for (const [index, member] of record.members.entries()) {
 			if (!member.name || (!ts.isPrivateIdentifier(member.name) && !isAutoAccessor(member))) continue;
 			const group = ts.isPrivateIdentifier(member.name) ? privateGroup(member) : `auto:${index}`;
@@ -615,9 +630,11 @@ export class ClassLanguage {
 			table = this.op(fn, VALUE.ARRAY, [], node);
 			const cell = fn.register(node); fn.emit(OP.CELL, cell, table);
 			fn.scopes.at(-1).set(record.token, { register: cell, cell: true, mutable: false });
-			if (record.base) hide('base', base, node);
+			if (record.slots.has('base')) hide('base', base, node);
 		}
-		const constructor = this.constructorCallable(fn, record);
+		const constructor = record.inheritsInitializer
+			? this.direct(fn, 27, base, node)
+			: this.constructorCallable(fn, record);
 		const classValue = this.op(fn, 26, [constructor, prototype, base], node);
 		this.plainDefine(fn, prototype, 'constructor', classValue, node, false);
 		this.plainDefine(fn, classValue, 'name', { constant: record.name }, node, false);

@@ -93,7 +93,7 @@ test('base references retain the selected overrides, super and getter without th
 	assert.match(names, /SensorBase_label/);
 	assert.match(names, /Temperature_read/);
 	assert.match(names, /Pressure_read/);
-	assert.doesNotMatch(names, /SensorBase_read|deadBase|deadGetter|deadDerived|UnusedLeaf|Pressure_unused|Catalogue_constructor|Listing_constructor/);
+	assert.doesNotMatch(names, /SensorBase_read|deadBase|deadGetter|deadDerived|UnusedLeaf|Pressure_unused|Catalogue_constructor|Listing_constructor|StagedChannel_constructor|Temperature_constructor|Pressure_constructor/);
 	checkBytes(current.binary, 'inheritance package', inheritance);
 	const control = artifact(inheritance, { prune: false });
 	for (const marker of inheritance.match(/SILICTS_\w+/g))
@@ -127,10 +127,49 @@ test('static inheritance keeps the class brand without generating callable const
 	const names = current.sourceMap.functions.map(f => f.name).join(' ');
 	assert.doesNotMatch(names, /Static(Base|Derived)_constructor/);
 	assert.match(names, /ActiveBase_constructor/);
-	assert.match(names, /Active_constructor/);
+	assert.doesNotMatch(names, /Active_constructor/);
+	assert.match(artifact(source, { prune: false }).sourceMap.functions.map(f => f.name).join(' '), /Active_constructor/);
 	assert.ok(!current.binary.includes('SILICTS_DEAD_CONSTRUCTOR'));
 	assert.ok(artifact(source, { prune: false }).binary.includes('SILICTS_DEAD_CONSTRUCTOR'));
 	await compareTyped(t, source, ['base initialized', 'ready function function', 'true false'], () => {});
+});
+
+test('forwarded initializers keep receiver identity, arguments, super methods, exceptions and real child setup', async t => {
+	const source = `
+		let calls = 0;
+		class Origin {
+			constructor(public id: number, public label: string = 'default') {
+				calls++;
+				if (id === 0) throw new Error('rejected');
+			}
+			describe() { return this.label; }
+		}
+		class Middle extends Origin {
+			override describe() { return super.describe() + '-middle'; }
+		}
+		class Leaf extends Middle {}
+		class Child extends Leaf {
+			check = 1;
+		}
+		class Explicit extends Leaf {
+			constructor() { super(7); console.log('explicit'); }
+		}
+		const leaf = new Leaf(3);
+		console.log(leaf instanceof Origin, leaf instanceof Middle, leaf instanceof Leaf, leaf.describe(), leaf.id);
+		const child = new Child(5, 'yes');
+		console.log(child instanceof Leaf, child.describe(), child.id + child.check);
+		try { new Leaf(0); } catch (e) { console.log(e.message); }
+		const last = new Explicit();
+		console.log(last.id, calls);
+	`;
+	const names = artifact(source).sourceMap.functions.map(f => f.name).join(' ');
+	assert.match(names, /Origin_constructor/);
+	assert.match(names, /Child_constructor/);
+	assert.match(names, /Explicit_constructor/);
+	assert.doesNotMatch(names, /Middle_constructor|Leaf_constructor/);
+	await compareTyped(t, source, [
+		'true true true default-middle 3', 'true yes-middle 6', 'rejected', 'explicit', '7 4',
+	], () => {});
 });
 
 // After building each fixture, use its directory to check the actual linked

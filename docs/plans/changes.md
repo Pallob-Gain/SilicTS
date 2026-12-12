@@ -1653,3 +1653,20 @@ overrides through a base reference, instance and static super and the final
 child data. Both hidden versions of the static and instance strings were
 absent from the package, ELF and binary. All 42 public-template example
 packages were byte-identical to the previously verified compiler output.
+
+### S2a and S2d · inherited initializer reuse
+
+For proven forwarding-only classes the generated definition reuses the
+initializer of its evaluated base. Distinct class identities, normal
+prototype lookup, explicit setup and necessary super environments remain.
+This removes a generated function and an invocation on each construction
+through that level. No new VM instructions or runtime features are needed.
+
+The three-level fixture dropped three functions and 1,744 application bytes
+with identical observable output. The separate computed-key case ran again
+on COM46, preserved the two super calls, getter, key order and JSON output,
+and excluded the unused sibling marker in the package, ELF and binary.
+All 42 public-template example packages stayed identical. The focused
+class run passed 54 cases. Its new forwarding test initially used an invalid
+field initializer. Reading the inherited property after initialization fixed
+the fixture and the focused rerun passed on all three execution paths.
