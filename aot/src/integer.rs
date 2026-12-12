@@ -390,7 +390,7 @@ fn numeric_range(opcode: u8, left: Range, right: Range) -> Range {
     }
 }
 
-// Exact trace of a bounded scalar loop with private async state. A done flag
+// Trace a bounded scalar loop, including fused generators. A done flag
 // commonly joins two paths at AWAIT, so a single affine exit test cannot
 // describe it. Trace only integer/boolean facts. Never execute application
 // code or specialize on the value delivered by an await. Code size and
@@ -427,13 +427,12 @@ fn fact(program: &Program, op: Operation, state: &[Fact]) -> Fact {
     }
 }
 
-fn await_ranges(
+fn trace_writes(
     program: &Program, function: &Function, start: usize, end: usize, fuel: &mut usize,
 ) -> Option<Vec<Range>> {
     use Fact::*;
-    if !function.is_async || function.is_generator || function.verified_tags.is_empty()
+    if function.is_generator || function.verified_tags.is_empty()
         || *fuel == 0 || start == 0 || end <= start
-        || !function.blocks[start..end].iter().any(|b| matches!(b.operation, Operation::Value { opcode: 42, .. }))
     {
         return None;
     }
@@ -441,7 +440,7 @@ fn await_ranges(
     // entries, exception handlers and outer loops which could re-enter.
     let mut entry = 0;
     for block in &function.blocks {
-        if block.catch.is_some() { return None; }
+        if block.catch.is_some() || crate::values::writes(block.operation)[1].is_some() { return None; }
         if block.pc == end { continue; }
         let target = match block.operation {
             Operation::Jump { target } | Operation::Branch { when_false: target, .. } => target,
@@ -458,14 +457,7 @@ fn await_ranges(
         }
     }
     let mut state = vec![Opaque; function.registers];
-    let mut ranges = vec![Range::Bottom; function.registers];
-    for block in &function.blocks {
-        let writes = crate::values::writes(block.operation);
-        if writes[1].is_some() { return None; }
-        if !(entry..=end).contains(&block.pc) {
-            if let Some(reg) = writes[0] { ranges[reg] = Range::Unknown; }
-        }
-    }
+    let mut ranges = vec![Range::Bottom; end + 1];
     let mut pc = entry;
     while pc <= end {
         *fuel = fuel.checked_sub(1)?;
@@ -476,7 +468,7 @@ fn await_ranges(
         }
         if let Some(reg) = destination(op) {
             state[reg] = fact(program, op, &state);
-            ranges[reg] = ranges[reg].join(match state[reg] {
+            ranges[pc] = ranges[pc].join(match state[reg] {
                 Word(value) => Range::Known(value, value),
                 _ => Range::Unknown,
             });
@@ -492,12 +484,29 @@ fn await_ranges(
             _ => pc + 1,
         };
     }
+    Some(ranges)
+}
+
+// A slot can be reset and reused by several independent loops. Aggregate
+// facts by instruction first. A partial trace, skipped write, opaque value
+// or incoming parameter must never justify narrowing the entire slot.
+fn covered_registers(function: &Function, writes: &[Range]) -> Vec<Range> {
+    let mut ranges = vec![Range::Bottom; function.registers];
+    for block in &function.blocks {
+        if let Some(reg) = destination(block.operation) {
+            let range = match writes.get(block.pc) {
+                Some(r @ Range::Known(..)) => *r,
+                _ => Range::Unknown,
+            };
+            ranges[reg] = ranges[reg].join(range);
+        }
+    }
     for (reg, range) in ranges.iter_mut().enumerate() {
         if reg < function.arity || !matches!(range, Range::Known(..)) {
             *range = Range::Bottom;
         }
     }
-    Some(ranges)
+    ranges
 }
 
 pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<bool> {
@@ -507,19 +516,25 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
         return vec![false; function.registers];
     }
     let mut fixed = vec![Range::Bottom; function.registers];
+    let mut writes = vec![Range::Bottom; function.blocks.len()];
     let mut fuel = 131_072usize;
     for block in &function.blocks {
         if let Operation::Jump { target } = block.operation {
-            if target < block.pc {
-                if let Some(ranges) = await_ranges(program, function, target, block.pc, &mut fuel)
-                    .or_else(|| loop_ranges(program, function, target, block.pc))
-                {
-                    for (fixed, range) in fixed.iter_mut().zip(ranges) {
-                        *fixed = fixed.join(range);
-                    }
+            if target >= block.pc { continue; }
+            if let Some(trace) = trace_writes(program, function, target, block.pc, &mut fuel) {
+                for (slot, range) in writes.iter_mut().zip(trace) {
+                    *slot = slot.join(range);
+                }
+            }
+            if let Some(ranges) = loop_ranges(program, function, target, block.pc) {
+                for (slot, range) in fixed.iter_mut().zip(ranges) {
+                    *slot = slot.join(range);
                 }
             }
         }
+    }
+    for (slot, range) in fixed.iter_mut().zip(covered_registers(function, &writes)) {
+        *slot = slot.join(range);
     }
     let mut ranges = fixed.clone();
     for range in ranges.iter_mut().take(function.arity) {
@@ -645,7 +660,9 @@ mod tests {
         function.blocks.insert(8, Block { pc: 8, operation: value(42, 5, 4, 0), catch: None });
         function.blocks[5].operation = Operation::Branch { register: 4, when_false: 10 };
         for (pc, b) in function.blocks.iter_mut().enumerate() { b.pc = pc; }
-        let trace = |p: &Program, fuel: &mut usize| await_ranges(p, &p.functions[0], 4, 9, fuel);
+        let trace = |p: &Program, fuel: &mut usize| {
+            trace_writes(p, &p.functions[0], 4, 9, fuel).map(|t| covered_registers(&p.functions[0], &t))
+        };
         let ranges = trace(&program, &mut 256).unwrap();
         assert_eq!(ranges[0], Range::Known(0, 45));
         assert_eq!(ranges[1], Range::Known(0, 10));
@@ -659,6 +676,37 @@ mod tests {
         program.functions[0].blocks[8].operation = value(42, 5, 4, 0);
         program.functions[0].blocks[10].operation = Operation::Jump { target: 4 };
         assert!(trace(&program, &mut 256).is_none());
+    }
+
+    #[test]
+    fn bounded_sums_require_exact_coverage_of_every_write() {
+        let mut p = bounded_loop();
+        let f = &mut p.functions[0];
+        f.verified_tags = vec![None; f.registers];
+        f.blocks[6].operation = value(4, 0, 0, 1);
+        // Reset and accumulate into the same slot after a separate loop.
+        f.blocks.pop();
+        for operation in [
+            value(0, 0, 0, 0), value(0, 1, 0, 0), value(0, 2, 1, 0), value(0, 3, 2, 0),
+            value(10, 4, 1, 2), Operation::Branch { register: 4, when_false: 18 },
+            value(4, 0, 0, 1), value(4, 1, 1, 3), Operation::Jump { target: 13 },
+            Operation::Return { register: 0 },
+        ] {
+            f.blocks.push(Block { pc: f.blocks.len(), operation, catch: None });
+        }
+        let narrowed = |p: &Program| unsigned_registers(p, &p.functions[0])[0];
+        assert!(narrowed(&p));
+        p.functions[0].blocks[9].operation = value(3, 0, 5, 0);
+        assert!(!narrowed(&p), "unproved reset");
+        p.functions[0].blocks[9].operation = value(0, 0, 0, 0);
+        p.functions[0].blocks[18].operation = value(3, 0, 5, 0);
+        assert!(!narrowed(&p), "write outside either trace");
+        p.functions[0].blocks[18].operation = Operation::Return { register: 0 };
+        p.constants[0] = Constant::Number(-0.0);
+        assert!(!narrowed(&p), "negative zero");
+        p.constants[0] = Constant::Number(0.0);
+        p.functions[0].blocks[6].operation = value(5, 0, 0, 1);
+        assert!(!narrowed(&p), "subtraction underflows");
     }
 
     #[test]

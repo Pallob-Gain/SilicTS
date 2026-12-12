@@ -195,7 +195,9 @@ await consume();
 console.log('complete');
 `, 0, 2));
 
-test('aliased sources and observable async return methods retain protocol lookup and close', t => check(t, `
+// One top-level await, five protocol sites for the alias, then next and
+// return for the proven async iterator. The Node oracle checks close order.
+test('aliased sources retain protocol lookup and known async iterators still await close', t => check(t, `
 async function consume() {
 	const source = {
 		[Symbol.asyncIterator]() {
@@ -219,7 +221,7 @@ async function consume() {
 }
 await consume();
 console.log('complete');
-`, 0, 11));
+`, 0, 8));
 
 test('shadowed protocol symbols and generator helpers use their own definitions', t => check(t, `
 const key: typeof Symbol.asyncIterator = Symbol.asyncIterator;

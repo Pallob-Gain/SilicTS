@@ -1621,3 +1621,20 @@ helper and remained executable. The extended benchmark also lost the
 unreferenced generator, dropping from nine LLVM bodies to eight. The two
 linked inheritance and class fixtures were byte-identical to their tested
 packages.
+
+### S2c and S4 · bounded accumulators across loops
+
+The AOT range proof now combines per-instruction writes from independent
+bounded scalar loops. A slot is eligible only when every write fits, including
+resets. An incoming argument, an omitted write, a fractional or opaque result,
+an exception edge or an unproved reentry cannot establish that proof. The
+trace consumes compiler fuel and never depends on the value of an await.
+
+All 120 AOT tests passed in the isolated build. The protocol comparison
+against Node still checks cleanup and ordering. Its structural assertion now
+counts eight await sites, including the live next and return operations for
+the private iterator and the full protocol for an alias. All nine cursor
+tests passed on rerun. The latest ES3C28P build measured 106 µs for first
+response, 5.125 µs per short step and 2.742 µs per steady step over 25
+rounds. The extended benchmark's synchronous generator step fell from
+0.641 to 0.328 µs. The post-load async result varied between runs.
