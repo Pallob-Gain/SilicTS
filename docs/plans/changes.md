@@ -1760,3 +1760,19 @@ The iterator and sequence suites passed 29 checks. The added fixture
 matched 59 lines from Node in the interpreter, fixed LLVM and budgeted LLVM.
 For this synthetic input the package changed from 27,849 to 13,392 bytes
 and from 23 to 18 functions. This measures package size only.
+
+### S3a · borrowed decision trees
+
+Compiler normalization and independent LLVM analysis now recognize up to seven
+pure Boolean selections of parameter references. The selected leaf carries its
+own PC, charge and transfer bit. Caller ownership remains live on failure.
+Mutation, suspension and throwing paths use regular calls. Rebuild ABI 9
+artifacts as a pair.
+
+Rust ownership checks and the interpreter and LLVM reference cases passed,
+including a shared return and a Boolean that lives in a frame slot.
+On ES3C28P the [reference probe](../../tests/fixtures/reference-ownership-benchmark.ts)
+measured 15.99 versus 19.53 µs for a two-way choice and 41.02 versus 53.32 µs
+for four ways, including the index read and accumulation. The same firmware
+also includes the block-local callback improvement. See the combined report
+in [hardware checks](es3c28p-typed-checks.md).

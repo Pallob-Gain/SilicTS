@@ -465,44 +465,55 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	};
 }
 
-// A private selection among arguments needs no local copies. Follow both
-// arms through fresh MOVE temporaries, including a ternary's join. Reject
-// effects, parameter writes, multiple tests and unreachable instructions.
+// Normalize a small, effect-free decision tree to branches on parameters
+// and parameter returns. Track aliases per path through ternary joins. No
+// mutation, shared test duplication, loops or dead instructions are allowed.
 function simplifySelection(fn, compiler, arity) {
 	const code = fn.instructions;
 	if (fn.scalarReads?.length || !code.some(([op]) => op === OP.JUMP_FALSE)) return false;
-	const visited = new Set();
-	let branch, condition;
-	function arm(truthy) {
-		const source = new Map(Array.from({ length: arity }, (_, i) => [i, i]));
-		let tested = false, lastMove;
-		for (let pc = 0; pc < code.length; pc++) {
+	const visited = new Set(), tests = new Set(), nodes = [];
+	function arm(start, source) {
+		const locations = [];
+		for (let pc = start; pc < code.length; pc++) {
 			const [op, a, b, c] = code[pc];
 			visited.add(pc);
 			if (op === OP.MOVE && !c && a >= arity && !source.has(a) && source.has(b)) {
 				source.set(a, source.get(b));
-				lastMove = pc;
-			} else if (op === OP.JUMP_FALSE && !tested && source.has(a) && c > pc) {
-				tested = true;
-				branch = pc;
-				condition = source.get(a);
-				lastMove = undefined;
-				if (!truthy) pc = c - 1;
-			} else if (op === OP.JUMP && tested && c > pc) {
+				locations.push(pc);
+			} else if (op === OP.JUMP_FALSE && source.has(a) && c > pc) {
+				if (tests.has(pc) || tests.size === 7) return false;
+				tests.add(pc);
+				const instruction = [op, source.get(a), 0, 0];
+				nodes.push({ instruction, locations: [pc] });
+				if (!arm(pc + 1, new Map(source))) return false;
+				instruction[3] = nodes.length;
+				return arm(c, source);
+			} else if (op === OP.JUMP && tests.size && c > pc) {
 				pc = c - 1;
-			} else if (op === OP.RETURN && tested && source.has(a)) {
-				return { register: source.get(a), pc, lastMove };
-			} else return;
+			} else if (op === OP.RETURN && source.has(a)) {
+				locations.push(pc);
+				nodes.push({ instruction: [op, source.get(a), 0, 0], locations });
+				return true;
+			} else return false;
 		}
+		return false;
 	}
-	const yes = arm(true), no = arm(false);
-	if (!yes || !no || visited.size !== code.length) return false;
-	const first = yes.pc === no.pc ? yes.lastMove : yes.pc;
-	if (!(branch < first && first < no.pc)) return false;
+	const parameters = new Map(Array.from({ length: arity }, (_, i) => [i, i]));
+	if (!arm(0, parameters) || visited.size !== code.length) return false;
+
+	// A shared RETURN belongs to its last path. Attribute earlier returns
+	// to the last distinct MOVE on their arm. Fall back if no ordered
+	// source location exists instead of manufacturing a diagnostic PC.
 	const positions = new Uint32Array(code.length + 1);
-	positions.fill(1, branch + 1).fill(2, first + 1).fill(3, no.pc + 1);
+	let before = code.length;
+	for (let i = nodes.length - 1; i >= 0; i--) {
+		const start = nodes[i].locations.findLast(pc => pc < before);
+		if (start === undefined) return false;
+		positions.fill(i + 1, start + 1, before + 1);
+		before = start;
+	}
 	compiler.sourceMap?.remapPCs(fn.id, positions);
-	fn.instructions = [[OP.JUMP_FALSE, condition, 0, 2], [OP.RETURN, yes.register, 0, 0], [OP.RETURN, no.register, 0, 0]];
+	fn.instructions = nodes.map(node => node.instruction);
 	return true;
 }
 

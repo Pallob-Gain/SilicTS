@@ -3842,7 +3842,7 @@ pub(crate) fn emit(
             }
             Operation::Call { target, destination, arguments } => {
                 if single && !analysis.kinds[destination].native() {
-                    if let Some(parameter) = refs::projection(out, program, function, analysis, pc, target, destination, arguments) {
+                    if let Some(parameter) = refs::projection(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref()) {
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
                         fast_status(out, &format!("forward_{pc}"), &format!("forward_{pc}"), &next);
                         continue;

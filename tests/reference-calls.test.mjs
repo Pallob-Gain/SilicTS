@@ -75,3 +75,43 @@ test('conditional reference results preserve aliases, side effects and selection
 		assert.match(ir, /call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/);
 	});
 });
+
+test('multi-branch reference calls keep alias identity on every path, including shared returns', async t => {
+	await compareTyped(t, `
+		function route(x:boolean,y:boolean,z:boolean,a:number[],b:number[],c:number[],d:number[]) {
+			return x ? (y ? a : b) : (z ? c : d);
+		}
+		function chain(x:boolean,y:boolean,a:string,b:string,c:string) {
+			if (x) return a;
+			if (y) return b;
+			return c;
+		}
+		const a=[11], b=[21], c=[31], d=[41];
+		for (let i=0; i<8; i++) {
+			const v=route((i&1)===0,(i&2)===0,(i&4)===0,a,b,c,d);
+			v[0]++;
+		}
+		console.log(a[0],b[0],c[0],d[0]);
+		console.log(chain(true,true,'a','b','c'),chain(false,true,'a','b','c'),chain(false,false,'a','b','c'));
+	`, ['13 23 33 43','a b c'], ir => {
+		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_\d+, i32 %ref_slot_\d+_1, i32 %ref_slot_\d+_4/);
+		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_\d+, i32 \d+, i32 %ref_slot_\d+_2/);
+		assert.ok((ir.match(/call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/g) ?? []).length >= 4);
+	});
+});
+
+test('mutable and throwing arms do not become eager borrowed projections', async t => {
+	await compareTyped(t, `
+		function mutate(first:boolean,second:boolean,a:number[],b:number[]) {
+			if (first) return a;
+			if (second) { b[0]++; return b; }
+			throw new Error('failed');
+		}
+		const a=[2], b=[4];
+		console.log(mutate(true,true,a,b)[0],b[0]);
+		try { mutate(false,false,a,b); } catch (e) { console.log('caught',b[0]); }
+		console.log(mutate(false,true,a,b)===b,b[0]);
+	`, ['2 4','caught 4','true 5'], ir => {
+		assert.doesNotMatch(ir, /%ref_slot_\d+ = select/);
+	});
+});

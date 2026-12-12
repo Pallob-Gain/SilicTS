@@ -14,38 +14,82 @@ use std::fmt::Write;
 pub(super) fn projection(
     out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
     pc: usize, target: usize, destination: usize, arguments: usize,
+    native_uses: Option<&crate::values::NativeUses>,
 ) -> Option<String> {
-    use uvm_runtime::aot::{BORROW_SUFFIX, FORWARD_PC_SHIFT, FORWARD_TAKE};
+    use uvm_runtime::aot::{BORROW_SUFFIX, FORWARD_DEPTH_SHIFT, FORWARD_PC_SHIFT, FORWARD_TAKE};
     let first = arguments & 0xffff;
-    let operand = |parameter: usize, return_pc: usize| {
+    let operand = |parameter: usize, return_pc: usize, depth: usize| {
         let source = first + parameter;
         let retire = source != destination && caller.releases_at(pc + 1).any(|row| {
             let bit = source.wrapping_sub(row.first as usize);
             bit < 32 && row.dead & (1 << bit) != 0
         });
-        parameter | (return_pc << FORWARD_PC_SHIFT) | if retire { FORWARD_TAKE } else { 0 }
+        parameter | (return_pc << FORWARD_PC_SHIFT) | (depth << FORWARD_DEPTH_SHIFT)
+            | if retire { FORWARD_TAKE } else { 0 }
     };
     if let Some(parameter) = program.reference_result(caller, target, arguments) {
-        return Some(operand(parameter, 0).to_string());
+        return Some(operand(parameter, 0, 0).to_string());
     }
     let callee = &program.functions[target];
-    let [test, yes, no] = callee.blocks.as_slice() else { return None };
-    let Operation::Branch { register, when_false: 2 } = test.operation else { return None };
-    let Operation::Return { register: left } = yes.operation else { return None };
-    let Operation::Return { register: right } = no.operation else { return None };
-    if register >= callee.arity || left >= callee.arity || right >= callee.arity
-        || !callee.releases.is_empty() || !callee.handlers.is_empty()
-        || callee.blocks.iter().any(|block| block.catch.is_some())
-        || analysis.kinds.get(first + register) != Some(&super::Kind::Bool)
-        || super::verified_kind(caller, first + register) != Some(super::Kind::Bool)
+    if !(3..=15).contains(&callee.blocks.len()) || !callee.releases.is_empty()
+        || !callee.handlers.is_empty() || callee.blocks.iter().any(|block| block.catch.is_some())
         || program.call_window(caller, target, arguments) & BORROW_SUFFIX == 0
     {
         return None;
     }
-    let cond = first + register;
-    let (on_true, on_false) = (operand(left, 1), operand(right, 2));
-    writeln!(out, "  %ref_test_{pc} = load i1, ptr %r{cond}\n  %ref_slot_{pc} = select i1 %ref_test_{pc}, i32 {on_true}, i32 {on_false}").unwrap();
-    Some(format!("%ref_slot_{pc}"))
+
+    // Prove a contiguous tree independently of the frontend. Only verified
+    // Boolean argument slots can be read eagerly. Build in reverse so each
+    // child describes a complete subtree and no branch revisits a join.
+    let mut arms = Vec::new();
+    let mut depth = vec![0usize; callee.blocks.len()];
+    for (index, block) in callee.blocks.iter().enumerate() {
+        match block.operation {
+            Operation::Branch { register, when_false }
+                if register < callee.arity && index + 1 < when_false
+                    && when_false < depth.len() && depth[index] < 7
+                    && super::verified_kind(caller, first + register) == Some(super::Kind::Bool) =>
+            {
+                depth[index + 1] = depth[index] + 1;
+                depth[when_false] = depth[index] + 1;
+            }
+            Operation::Return { register } if register < callee.arity => (),
+            _ => return None,
+        }
+    }
+    let mut ir = String::new();
+    for (index, block) in callee.blocks.iter().enumerate().rev() {
+        match block.operation {
+            Operation::Return { register } => {
+                arms.push((index, operand(register, index, depth[index]).to_string()));
+            }
+            Operation::Branch { register, when_false } => {
+                let (yes, on_true) = arms.pop()?;
+                let (no, on_false) = arms.pop()?;
+                if yes != index + 1 || no != when_false {
+                    return None;
+                }
+                let cond = first + register;
+                let name = if index == 0 { pc.to_string() } else { format!("{pc}_{index}") };
+                // A verified Boolean need not have an SSA shadow. In particular,
+                // a managed equality can feed a call directly after a suspension.
+                // Only load a native shadow when it is live on every incoming path.
+                if analysis.kinds[cond] == super::Kind::Bool
+                    && native_uses.is_none_or(|uses| uses.needs(pc, cond))
+                {
+                    writeln!(ir, "  %ref_test_{name} = load i1, ptr %r{cond}").unwrap();
+                } else {
+                    writeln!(ir, "  %ref_bool_{name} = call i32 @uvm_aot_condition(ptr %ctx, i32 {cond})\n  %ref_test_{name} = icmp eq i32 %ref_bool_{name}, 1").unwrap();
+                }
+                writeln!(ir, "  %ref_slot_{name} = select i1 %ref_test_{name}, i32 {on_true}, i32 {on_false}").unwrap();
+                arms.push((index, format!("%ref_slot_{name}")));
+            }
+            _ => unreachable!(),
+        }
+    }
+    if arms.len() != 1 { return None; }
+    out.push_str(&ir);
+    Some(arms.pop()?.1)
 }
 
 #[derive(Default)]

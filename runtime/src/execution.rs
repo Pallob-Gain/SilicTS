@@ -451,12 +451,13 @@ impl Machine<'_> {
     /// physical frame is required. Only the escaping result gets an owner.
     pub(super) fn forward_ref(&mut self, callee: usize, destination: usize, window: usize, operand: usize) -> i32 {
         let parameter = operand & 255;
-        let return_pc = (operand & !aot::FORWARD_TAKE) >> aot::FORWARD_PC_SHIFT;
+        let return_pc = (operand & (aot::FORWARD_TAKE - 1)) >> aot::FORWARD_PC_SHIFT;
+        let depth = operand >> aot::FORWARD_DEPTH_SHIFT;
         let (args, _) = match self.checked_arguments(callee, destination, window) {
             Ok(input) => input,
             Err(error) => return self.trap(error),
         };
-        if return_pc > 2 || parameter >= args.len() || self.budget != 0 {
+        if depth > 7 || parameter >= args.len() || self.budget != 0 {
             return self.trap("invalid native reference projection");
         }
         #[cfg(feature = "profiling")]
@@ -469,7 +470,7 @@ impl Machine<'_> {
             return status;
         }
         self.set_failure(callee, return_pc);
-        self.account(if return_pc == 0 { 1 } else { 2 });
+        self.account(1 + depth as u32);
         let source = args.start + parameter;
         // Publish at the same logical charge as a copy. A failed store keeps
         // both original roots. A loan from the parent must be returned intact.
@@ -2626,7 +2627,8 @@ mod accounting_tests {
         let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
         let mut native = NativeState::default();
         with_function(&mut native, &[], &[], &functions, |m| {
-            let hint = aot::FORWARD_TAKE | (2 << aot::FORWARD_PC_SHIFT) | 1;
+            let hint = aot::FORWARD_TAKE | (2 << aot::FORWARD_PC_SHIFT)
+                | (1 << aot::FORWARD_DEPTH_SHIFT) | 1;
             m.assign(0, Value::String("old".into())).unwrap();
             m.assign(1, Value::String("new".into())).unwrap();
             let args = 2 << 16;
@@ -2644,6 +2646,27 @@ mod accounting_tests {
             assert_eq!(m.register_strings, 6);
             assert_eq!(m.metrics.instructions, 4);
             assert_eq!(m.failure_pc(), 2);
+        });
+    }
+
+    #[test]
+    fn projected_path_charges_only_its_taken_tests_and_reports_the_selected_return() {
+        let mut child = function(vec![instruction(16, 0, 0, 0); 15], 2);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 4), child];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(0, Value::String("a".into())).unwrap();
+            m.assign(1, Value::String("b".into())).unwrap();
+            for (pc, depth, source, charged) in [(1, 1, 0, 2), (14, 7, 1, 10), (6, 3, 0, 14)] {
+                let hint = source | (pc << aot::FORWARD_PC_SHIFT) | (depth << aot::FORWARD_DEPTH_SHIFT);
+                assert_eq!(m.forward_ref(1, 2, 2 << 16, hint), OK);
+                assert_eq!(m.metrics.instructions, charged);
+                assert_eq!(m.failure_pc(), pc);
+                assert_eq!(m.registers[2], m.registers[source]);
+                assert_eq!(m.register_strings, 3);
+                assert!(m.suspended.is_empty());
+            }
         });
     }
 

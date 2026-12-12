@@ -143,14 +143,17 @@ stores indices so arena growth cannot invalidate a borrowed address.
 The arguments stay rooted and both logical string windows count toward
 the quota. A borrowed argument that escapes the callee needs a new owner.
 
-For a direct parameter return, or a verified Boolean branch with two
-parameter returns, `uvm_aot_forward_ref` needs no callee register frame.
-LLVM can select the argument index in SSA. Bits 0–7 select the argument,
-bits 8–9 identify the return instruction, and bit 10 allows the caller
-to transfer a slot released at the next PC. Never transfer a parent loan.
-Check depth, control and string limits before publishing. Charge one
-instruction for a direct return and two for the branch and selected return.
-These hints belong only to generated ABI 9 code.
+For a direct parameter return or a verified tree of up to seven Boolean
+branches, `uvm_aot_forward_ref` needs no callee register frame. Every leaf
+returns an argument. AOT independently checks the contiguous subtrees,
+read-only window and verified Boolean conditions before LLVM selects a
+slot in SSA. Bits 0–7 select the argument, bits 8–11 identify the return
+instruction, bit 12 permits transfer of a slot released at the next PC,
+and bits 13–15 count only the tests on the selected path. Never transfer
+a parent loan. Check depth, control and string limits before publishing.
+Charge the selected path and one return. Effects, throws, suspension and
+unproven joins retain the ordinary call. These hints are private to paired
+generated code and its runtime. Rebuild both together.
 
 ## Direct control flow and initialization
 
