@@ -269,38 +269,52 @@ export class CollectionLanguage {
 		fn.calls.add(helper.id);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);this.lib.use(fn,node);
 		return fn.callValues(OP.CALL,helper.id,[input],node);
 	}
-	// A block-local result is a pair of registers if every use is an
-	// ordinary field read. Scan by spelling as well as symbol to reject
-	// shorthand escapes, shadowing and capture across a function boundary.
+	// A private result can remain a pair of registers through an await or
+	// local const aliases. Every alias must end in ordinary field reads.
+	// Compare spelling as well as symbol to reject shorthand escapes,
+	// shadowing and capture across a function boundary.
 	privateStep(fn,node,iterator){
-		if(this.compiler.packageVersion!==38||!fn.loops.length||fn.fixedRegisters||fn.async||
+		if(this.compiler.packageVersion!==38||!fn.loops.length||fn.fixedRegisters||
 			fn.generator||fn.expressionValues||node.questionDotToken)return;
-		const declaration=node.parent;
-		if(!ts.isVariableDeclaration(declaration)||declaration.initializer!==node||
-			!ts.isIdentifier(declaration.name)||declaration.type)return;
-		const list=declaration.parent;
-		if(!ts.isVariableDeclarationList(list)||!(list.flags&ts.NodeFlags.Const)||
-			!ts.isVariableStatement(list.parent)||!ts.isBlock(list.parent.parent))return;
-		const symbol=this.compiler.resolveSymbol(declaration.name),uses=[];
-		if(!symbol||this.compiler.asyncLanguage?.captured.has(symbol))return;
-		const unsafe=(n,nested=false)=>{
-			if(ts.isIdentifier(n)&&n!==declaration.name&&n.text===declaration.name.text){
-				const access=n.parent;
-				if(nested||n.pos<declaration.end||this.compiler.resolveSymbol(n)!==symbol||
-					!ts.isPropertyAccessExpression(access)||access.expression!==n||access.questionDotToken||
-					!['value','done'].includes(access.name.text)||ts.isAssignmentTarget(access))return true;
-				const consumer=access.parent;
-				// A method call could expose the entire result through this.
-				if(!(ts.isBinaryExpression(consumer)||ts.isIfStatement(consumer)||ts.isReturnStatement(consumer)||
-					ts.isVariableDeclaration(consumer)||ts.isConditionalExpression(consumer)||
-					ts.isPrefixUnaryExpression(consumer)&&[ts.SyntaxKind.ExclamationToken,ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken].includes(consumer.operator)||
-					ts.isCallExpression(consumer)&&consumer.arguments.includes(access)))return true;
-				uses.push(access);
-			}
-			const boundary=nested||ts.isFunctionLike(n)||ts.isClassLike(n);
-			return ts.forEachChild(n,child=>unsafe(child,boundary));
-		};
-		if(unsafe(list.parent.parent)||!uses.length)return;
+		const uses = [], pending = [node];
+		for (let index = 0; index < pending.length; index++) {
+			const initializer = pending[index], declaration = initializer.parent;
+			if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== initializer ||
+				!ts.isIdentifier(declaration.name) || declaration.type) return;
+			const list = declaration.parent;
+			if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Const) ||
+				(list.flags & ts.NodeFlags.Using) || !ts.isVariableStatement(list.parent) ||
+				!ts.isBlock(list.parent.parent)) return;
+			const symbol = this.compiler.resolveSymbol(declaration.name);
+			if (!symbol || symbol.declarations?.length !== 1 || symbol.valueDeclaration !== declaration ||
+				this.compiler.asyncLanguage?.captured.has(symbol)) return;
+			const unsafe = (n, nested = false) => {
+				if (ts.isIdentifier(n) && n !== declaration.name && n.text === declaration.name.text) {
+					const access = n.parent;
+					if (nested || n.pos < declaration.end || this.compiler.resolveSymbol(n) !== symbol) return true;
+					if (ts.isVariableDeclaration(access) && access.initializer === n) {
+						// Bound the number of lexical scans and check each declaration
+						// independently, including branches with several sibling aliases.
+						if (pending.length >= 16) return true;
+						pending.push(n);
+						return false;
+					}
+					if (!ts.isPropertyAccessExpression(access) || access.expression !== n || access.questionDotToken ||
+						!['value', 'done'].includes(access.name.text) || ts.isAssignmentTarget(access)) return true;
+					const consumer = access.parent;
+					// A method call could expose the entire result through this.
+					if (!(ts.isBinaryExpression(consumer) || ts.isIfStatement(consumer) || ts.isReturnStatement(consumer) ||
+						ts.isVariableDeclaration(consumer) || ts.isConditionalExpression(consumer) ||
+						ts.isPrefixUnaryExpression(consumer) && [ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken].includes(consumer.operator) ||
+						ts.isCallExpression(consumer) && consumer.arguments.includes(access))) return true;
+					uses.push(access);
+				}
+				const boundary = nested || ts.isFunctionLike(n) || ts.isClassLike(n);
+				return ts.forEachChild(n, child => unsafe(child, boundary));
+			};
+			if (unsafe(list.parent.parent)) return;
+		}
+		if (!uses.length) return;
 		// Snapshot *both* fields before another alias can advance the
 		// cursor or mutate the collection, even when value is undefined.
 		const step=this.cursor(fn,iterator,node);

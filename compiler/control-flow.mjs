@@ -261,53 +261,87 @@ export class ControlFlowLanguage {
 	// observable iterator identity, sent values, return values or cleanup.
 	// Match its syntax and bindings, never a Generator type annotation alone.
 	// The emitted call has already checked the arguments and evaluated them
-	// once. Its one-word window is the original limit, even if the body later
-	// assigns to the binding that supplied it.
+	// once. Keep the argument window as a snapshot even if the consumer
+	// later assigns to the variables that supplied the lower/upper bounds.
 	rangeGenerator(fn, node, source) {
 		if (this.compiler.packageVersion !== 38 || fn.fixedRegisters) return;
 		const op = fn.instructions.at(-1), call = node.expression;
-		if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source || (op[3] >>> 16) !== 1 ||
+		if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source ||
 			!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
-			call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0])) return;
+			![1, 2].includes(call.arguments.length) || (op[3] >>> 16) !== call.arguments.length ||
+			call.arguments.some(ts.isSpreadElement)) return;
 		const decl = this.compiler.graph.functionDeclaration(call.expression);
 		if (!decl?.asteriskToken || !ts.isFunctionDeclaration(decl) || !ts.isSourceFile(decl.parent) ||
 			decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
-			decl.parameters.length !== 1 || decl.body?.statements.length !== 1) return;
-		const param = decl.parameters[0], loop = decl.body.statements[0];
-		if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken ||
-			param.type?.kind !== ts.SyntaxKind.NumberKeyword || !ts.isForStatement(loop)) return;
+			decl.parameters.length !== call.arguments.length || decl.body?.statements.length !== 1 ||
+			!decl.parameters.every(p => ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken &&
+				!p.questionToken && p.type?.kind === ts.SyntaxKind.NumberKeyword)) return;
+		const limit = decl.parameters.at(-1), loop = decl.body.statements[0];
+		if (!ts.isForStatement(loop)) return;
 		const { initializer, condition, incrementor } = loop;
 		if (!initializer || !ts.isVariableDeclarationList(initializer) || !(initializer.flags & ts.NodeFlags.Let) ||
 			initializer.declarations.length !== 1 || !condition || !ts.isBinaryExpression(condition) || !incrementor ||
 			(!ts.isPostfixUnaryExpression(incrementor) && !ts.isPrefixUnaryExpression(incrementor))) return;
 		const variable = initializer.declarations[0];
 		if (!ts.isIdentifier(variable.name) || (variable.type && variable.type.kind !== ts.SyntaxKind.NumberKeyword) ||
-			!variable.initializer || !ts.isNumericLiteral(variable.initializer)) return;
-		const initial = Number(variable.initializer.text);
-		if (!Number.isSafeInteger(initial)) return;
+			!variable.initializer) return;
 		const statement = ts.isBlock(loop.statement) ?
 			(loop.statement.statements.length === 1 ? loop.statement.statements[0] : undefined) : loop.statement;
 		if (!statement || !ts.isExpressionStatement(statement) || !ts.isYieldExpression(statement.expression) ||
 			statement.expression.asteriskToken || !statement.expression.expression) return;
 		const same = (reference, name) => ts.isIdentifier(reference) && this.compiler.resolveSymbol(name) &&
 			this.compiler.resolveSymbol(reference) === this.compiler.resolveSymbol(name);
-		if (!same(condition.left, variable.name) || !same(condition.right, param.name) ||
-			!same(incrementor.operand, variable.name) || !same(statement.expression.expression, variable.name)) return;
+		if (!same(condition.left, variable.name) || !same(condition.right, limit.name) ||
+			!same(incrementor.operand, variable.name)) return;
+		const lower = decl.parameters.length === 2 ? decl.parameters[0] : undefined;
+		const initial = variable.initializer;
+		if (lower ? !same(initial, lower.name) : !ts.isNumericLiteral(initial) || !Number.isSafeInteger(Number(initial.text))) return;
+		// Only a small arithmetic projection of the induction variable and
+		// snapshotted parameters can be emitted at the consumer. No closure,
+		// property, assertion, call, side effect or extra suspension may move.
+		const yielded = statement.expression.expression;
+		let budget = 9;
+		const projection = expr => {
+			if (--budget < 0) return false;
+			if (ts.isParenthesizedExpression(expr)) return projection(expr.expression);
+			if (ts.isNumericLiteral(expr) || same(expr, variable.name) || decl.parameters.some(p => same(expr, p.name))) return true;
+			return ts.isBinaryExpression(expr) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken,
+				ts.SyntaxKind.AsteriskToken].includes(expr.operatorToken.kind) && projection(expr.left) && projection(expr.right);
+		};
+		if (!projection(yielded)) return;
 		const k = ts.SyntaxKind, comparison = condition.operatorToken.kind;
 		const up = incrementor.operator === k.PlusPlusToken && [k.LessThanToken, k.LessThanEqualsToken].includes(comparison);
 		const down = incrementor.operator === k.MinusMinusToken && [k.GreaterThanToken, k.GreaterThanEqualsToken].includes(comparison);
 		if (!up && !down) return;
 		// Preserve the source PC and a private copy of the limit. The loop's
 		// backward edge receives a normal compiler poll like any other loop.
-		fn.instructions[fn.instructions.length - 1] = [OP.MOVE, source, op[3] & 0xffff, 0];
-		const index = fn.loadConstant(initial, node), one = fn.loadConstant(1, node);
-		const more = fn.register(node), value = fn.register(node), start = fn.instructions.length;
+		const args = op[3] & 0xffff;
+		fn.instructions[fn.instructions.length - 1] = [OP.MOVE, source, args + decl.parameters.length - 1, 0];
+		const index = lower ? fn.register(node) : fn.loadConstant(Number(initial.text), node);
+		if (lower) fn.emit(OP.MOVE, index, args);
+		const one = fn.loadConstant(1, node), more = fn.register(node), start = fn.instructions.length;
 		const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
 		fn.emit(inclusive ? OP.LE : OP.LT, more, up ? index : source, up ? source : index, condition);
-		const exits = [fn.emit(OP.JUMP_FALSE, more)];
-		fn.emit(OP.MOVE, value, index);
+		const exhausted = fn.emit(OP.JUMP_FALSE, more);
+		// Bind by the generator's symbols, so a caller-local index or end
+		// variable with the same spelling cannot redirect the expression.
+		fn.scopes.push(new Map());
+		fn.bind(variable.name, { register: index });
+		fn.bind(limit.name, { register: source });
+		if (lower) fn.bind(lower.name, { register: args });
+		const value = fn.expression(yielded);
+		fn.scopes.pop();
 		fn.emit(up ? OP.ADD : OP.SUB, index, index, one, incrementor);
-		return { record: { builtin: true }, start, value, exits };
+		if (!node.awaitModifier) return { record: { builtin: true }, start, value, exits: [exhausted] };
+		// The synchronous generator is consumed through AsyncFromSync.
+		// Completion also passes through both jobs. Avoid evaluating yield
+		// after exhaustion and define its dead slot on the completion path.
+		const ready = fn.emit(OP.JUMP);
+		fn.patch(exhausted);
+		fn.emit(OP.CONST, value, this.compiler.constant(0, node));
+		fn.patch(ready);
+		this.compiler.collectionLanguage.protocol.awaitScalarPair(fn, value, more, node);
+		return { record: { builtin: true, awaiting: true, range: true }, start, value, exits: [fn.emit(OP.JUMP_FALSE, more)] };
 	}
 	enumerate(fn,node){
 		const awaiting=ts.isForOfStatement(node)&&!!node.awaitModifier,collection=this.compiler.collectionLanguage;
@@ -322,7 +356,7 @@ export class ControlFlowLanguage {
 		fn.scopes.push(new Map());
 		const source=fn.expression(node.expression);
 		let record,start,value,exits,tail,indexing,pair;
-		const range = !isIn && !awaiting && this.rangeGenerator(fn, node, source);
+		const range = !isIn && this.rangeGenerator(fn, node, source);
 		const privateAsync = awaiting && protocol.privateAsyncIterator(node);
 		if (range) {
 			({ record, start, value, exits } = range);

@@ -1747,3 +1747,16 @@ implementation, dispatch needs no selector.
 The focused heap tests passed 67 cases and the class plan tests passed 11.
 Coverage includes different overrides, replacement of a binding, shared
 updates through aliases and cases that must retain object identity.
+
+### S4 and S2c · iterator state and projections
+
+The compiler now recognizes private factory state, exclusive constant
+aliases, abbreviated iterator results and counted generators with stable
+bounds. Async-from-sync iteration preserves the Promise turns for next
+and close. A private cursor step can share its field snapshots across up to
+16 aliases. Escaping results and observable operations retain the protocol.
+
+The iterator and sequence suites passed 29 checks. The added fixture
+matched 59 lines from Node in the interpreter, fixed LLVM and budgeted LLVM.
+For this synthetic input the package changed from 27,849 to 13,392 bytes
+and from 23 to 18 functions. This measures package size only.
