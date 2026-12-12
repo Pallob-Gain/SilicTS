@@ -1521,3 +1521,13 @@ Four focused Rust checks and 15 Node checks passed across the borrow,
 quota, stack, conditional reference and ready-job cases. The existing
 object-based stack planner reads the optimized call edges. General
 reference SSA and more complex ownership joins remain open.
+
+### S2a · class layouts and overrides
+
+Module receivers can flow through local immutable alias chains, read-only
+consumers and additional mixed records. A closed helper with at most eight
+possible layouts numbers the layouts once and reuses the selector across
+callers with different choices and orderings. The generated calls branch
+directly to the known implementations. The focused class and retained-array
+checks passed with the interpreter and LLVM. Open targets and mutable
+escaped aliases still require ordinary dispatch.

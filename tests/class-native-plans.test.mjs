@@ -160,8 +160,97 @@ test('unknown writes, destructuring, captures and exceptions cannot leave a stal
 		assert.ok(body(name).some(i => i.op === OP.INVOKE_METHOD), name);
 });
 
+const persistent = `
+class Gauge {constructor(public value:number, public label:string){}}
+const gauge = new Gauge(7, 'rpm');
+const meter = { total: 4, label: 'idle', samples: [2] };
+function currentLabel(){
+	const a=gauge, b=a;
+	return b.label;
+}
+function currentValue(){return gauge.value;}
+function increment(){
+	const first=meter;
+	const second=first, third=second;
+	third.total += 2;
+	second.samples[0]++;
+	first.label='active';
+	return third.total + second.samples[0];
+}
+function total(){return meter.total;}
+console.log(currentLabel(), currentValue(), increment(), increment(), total(), meter.label, meter.samples[0]);
+`;
+
+test('persistent receivers pass through const chains and trace mixed single-scalar module fields', () => {
+	const { body } = inspect(persistent);
+	const records = body('startup').filter(i => i.op === OP.STRUCT_NEW);
+	assert.ok(records.some(i => i.argc === 4));
+	for (const name of ['currentLabel', 'currentValue', 'increment', 'total'])
+		assert.ok(!body(name).some(i => [OP.CELL_GET, OP.CELL_SET, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
+	assert.ok(body('currentValue').some(i => i.op === OP.FIELD_GET));
+	assert.ok(body('increment').some(i => i.op === OP.FIELD_SET));
+	assert.ok(body('currentLabel').some(i => i.op === OP.VALUE_OP && i.b === VALUE.GET));
+	assert.ok(body('increment').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
+});
+
+test('persistent aliases that cross activations or escape preserve their original storage', () => {
+	const { body } = inspect(`
+		class Gauge {constructor(public value:number){}}
+		const shared=new Gauge(1), state={total:1, label:'a'};
+		function capture(){const first=shared; const next=first; return () => next.value++;}
+		function get(){const first=state; const next=first;next.total++;return next;}
+		const f=capture();
+		console.log(f(), f(), get()===state);`);
+	for (const fn of ['capture','get']) assert.ok(body(fn).some(i => i.op === OP.CELL_GET), fn);
+});
+
+const remapped = `
+class LeftOp { calc(n:number){return n+10;} }
+class MidOp extends LeftOp { override calc(n:number){return n+20;} }
+class RightOp extends LeftOp { override calc(n:number){return n+30;} }
+function readOne(item:LeftOp,n:number){const result=item.calc(n); return result+1;}
+function readTwo(item:LeftOp,n:number){const result=item.calc(n); return result+2;}
+console.log(readOne(new RightOp(),3),readTwo(new MidOp(),3));
+function branches(flag:boolean){
+	const item=flag?new LeftOp():new MidOp();
+	const original=item.calc(0);
+	flag=!flag;
+	return original+readOne(item,1)+readTwo(item,2);
+}
+function reverse(k:number){
+	const item=k===0?new MidOp():k===1?new RightOp():new LeftOp();
+	return readOne(item,k);
+}
+function repeated(k:number){
+	return readOne(k===0?new LeftOp():k===1?new MidOp():new LeftOp(),k);
+}
+console.log(branches(true),branches(false),reverse(0),reverse(1),reverse(2),repeated(0),repeated(1),repeated(2));
+`;
+
+test('one selector serves direct calls and private helpers with different receiver sets and orders', () => {
+	const { body, targets } = inspect(remapped);
+	assert.deepEqual(targets('readOne').sort(), ['LeftOp_calc','MidOp_calc','RightOp_calc']);
+	assert.deepEqual(targets('readTwo').sort(), ['LeftOp_calc','MidOp_calc']);
+	for (const fn of ['readOne','readTwo','branches','reverse','repeated'])
+		assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD), fn);
+	assert.equal(body('branches').filter(i => i.op === OP.CALL && i.argc === 3).length, 2);
+	assert.equal(body('reverse').filter(i => i.op === OP.JUMP_FALSE).length, 2);
+});
+
+test('a larger open override family never dispatches through a truncated selector', () => {
+	const variants = Array.from({ length: 9 }, (_, i) =>
+		`class V${i} extends Base {override run(){return ${i};}}`).join('\n');
+	const calls = Array.from({ length: 9 }, (_, i) => `consume(new V${i}())`).join(',');
+	const { body } = inspect(`
+		class Base {run(){return -1;}}
+		${variants}
+		function consume(v:Base){const n=v.run();return n+1;}
+		console.log(${calls});`);
+	assert.ok(body('consume').some(i => i.op === OP.INVOKE_METHOD));
+});
+
 test('mixed layout and closed selector execution agree across interpreter and native resets', { timeout: 300000 }, async t => {
-	await compareTyped(t, mixed + dispatch, [
+	await compareTyped(t, mixed + dispatch + persistent + remapped, [
 		'6 8 new',
 		'idle! 4 true 4',
 		'3 B true',
@@ -169,5 +258,8 @@ test('mixed layout and closed selector execution agree across interpreter and na
 		'6 18 3',
 		'2 4 8 5',
 		'3 24',
+		'rpm 7 9 12 8 active 4',
+		'34 25',
+		'36 66 21 32 13 11 22 13',
 	], () => {});
 });

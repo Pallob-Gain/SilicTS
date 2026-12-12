@@ -102,15 +102,19 @@ function moduleConsumers(compiler, root, pending, sites, uses) {
 	const owner = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent));
 	const symbol = compiler.resolveSymbol(root.name);
 	let references = uses.get(symbol)?.length ?? 0;
-	// A local const alias is just another register in the consumer. Count
-	// its initializer once, require every other reference to be an own-field
-	// access, and never follow a second alias or a captured local.
+	// Aliases were discovered from the root outwards. Every link must
+	// read an earlier immutable binding in this activation. A deferred or
+	// captured read would require an independently rooted reference.
+	const locals = new Map();
 	for (const alias of pending.slice(1)) {
 		const fn = owner(alias), local = compiler.resolveSymbol(alias.name), reads = uses.get(local);
+		const init = inner(alias.initializer);
 		if (!fn || !ts.isVariableStatement(alias.parent.parent) || !(alias.parent.flags & ts.NodeFlags.Const) ||
-			!ts.isIdentifier(alias.initializer) || compiler.resolveSymbol(alias.initializer) !== symbol ||
-			!reads?.length || compiler.asyncLanguage.captured.has(local) ||
+			!ts.isIdentifier(init) || !reads?.length || compiler.asyncLanguage.captured.has(local) ||
 			reads.some(read => read.pos < alias.end || owner(read) !== fn)) return;
+		const from = compiler.resolveSymbol(init);
+		if (from !== symbol && locals.get(from) !== fn) return;
+		locals.set(local, fn);
 		references += reads.length;
 	}
 	if (references !== sites.length + pending.length - 1) return;
@@ -343,6 +347,11 @@ export function typedHeapSites(compiler, classes) {
 					refs.set(field.name.text, 'object');
 			}
 		}
+		// A closed module literal has the same own data descriptors as a
+		// copy-only constructor. Keep references traced in the mixed body.
+		const sharedLiteral = ts.isObjectLiteralExpression(literal) && ts.isVariableStatement(root.parent.parent) &&
+			ts.isSourceFile(root.parent.parent.parent) && compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name));
+		if (sharedLiteral && refs.size < own.size) for (const key of refs.keys()) managed.add(key);
 		let observesPrototype = false;
 		let exact = [...own.values()].every(Boolean);
 		for (const decl of pending) {
@@ -442,13 +451,15 @@ export function typedHeapSites(compiler, classes) {
 		// in their original slots, even when a later assignment replaces one.
 		const mixedClass = managed.size && [...own].every(([key, kind]) => kind || managed.has(key));
 		const directSites = mixedClass ? [...sites, ...managedSites] : sites;
+		const hasWrites = directSites.some(([site]) => ts.isAssignmentTarget(outer(site)));
 		if (!startupSuspends && (exact || mixedClass) && !observesPrototype && instances.length === 1 &&
-			own.size <= 8 && directSites.some(([site]) => ts.isAssignmentTarget(outer(site))) &&
-			root.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(root.parent.parent) &&
-			ts.isSourceFile(root.parent.parent.parent)) {
+			own.size <= 8 && directSites.length && root.parent.flags & ts.NodeFlags.Const &&
+			ts.isVariableStatement(root.parent.parent) && ts.isSourceFile(root.parent.parent.parent)) {
 			if (compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name))) {
-				if (ts.isNewExpression(literal)) sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
-			} else if (pending.length === 1 && references.length === directSites.length &&
+				// Immutable module literals are handled separately by moduleLiterals.
+				if (ts.isNewExpression(literal) || sharedLiteral && hasWrites)
+					sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
+			} else if (hasWrites && pending.length === 1 && references.length === directSites.length &&
 				directSites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
 				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
 					ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isTryStatement(parent))))
@@ -625,12 +636,17 @@ export function typedHeapSites(compiler, classes) {
 	const heap = { constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
 		...eraseDataClasses(compiler, classUses, constructors, closed) };
 	heap.moduleReceivers = new Map();
+	heap.moduleRecords = new Set();
 	heap.moduleAliases = new Map();
 	heap.managedFields = new Map();
 	for (const [root, { node, pending, directSites, managedSites, mixedClass }] of sharedInstances) {
-		if (!heap.layouts.has(node) || !sealed.has(node) && !mixedClass) continue;
+		if (!sealed.has(node) && !mixedClass) continue;
 		const consumers = moduleConsumers(compiler, root, pending, directSites, uses);
 		if (!consumers) continue;
+		if (ts.isObjectLiteralExpression(node)) heap.moduleRecords.add(node);
+		// A class may keep its prototype for other instances. Reserve this
+		// constructor's ordinary layout without erasing the class binding.
+		else if (!heap.layouts.has(node) && !reserveLayout(compiler, constructors.get(node))) continue;
 		const symbol = compiler.resolveSymbol(root.name);
 		for (const [site, field] of managedSites) heap.managedFields.set(site, field);
 		copiedCaptures.add(symbol);

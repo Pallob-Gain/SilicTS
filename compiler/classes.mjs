@@ -92,7 +92,7 @@ export class ClassLanguage {
 				if (choice.tag) for (const source of choice.tag.values()) {
 					if (typeof source !== 'object') continue;
 					const list = this.selectors.get(source.selector) ?? [];
-					if (!list.some(plan => plan.required)) list.push({ arms: choice.arms, required: true });
+					if (!list.some(plan => plan.required === source)) list.push({ required: source });
 					this.selectors.set(source.selector, list);
 				}
 				for (const slot of choice.arms)
@@ -924,12 +924,9 @@ export class ClassLanguage {
 		const tag = dispatch.tag.get(node);
 		if (tag === undefined) fn.fail(node, 'Missing closed receiver selector for direct call');
 		if (typeof tag !== 'object') return fn.loadConstant(tag, node);
-		const value = fn.receiverTags?.get(tag.selector);
+		const value = fn.receiverTags?.get(tag);
 		if (value === undefined) fn.fail(node, 'Missing branch selector for direct call');
-		if (!tag.reverse) return value;
-		const inverse = fn.register(node);
-		fn.emit(OP.NOT, inverse, value, 0, node);
-		return inverse;
+		return value;
 	}
 	storeReceiverTag(fn, node) {
 		const store = this.receiverStores?.get(node);
@@ -952,7 +949,7 @@ export class ClassLanguage {
 		const plans = this.selectors?.get(node);
 		if (plans && !fn.fixedRegisters && plans.some(plan =>
 			plan.required || this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')))
-			return emitReceiverChoice(fn, node, plans[0].arms.length);
+			return emitReceiverChoice(fn, node, plans);
 		if (node.kind === ts.SyntaxKind.ThisKeyword) {
 			if (fn.thisRegister === undefined) fn.fail(node, 'this requires a method or function receiver');
 			this.assertThis(fn, node); return fn.thisRegister;

@@ -41,7 +41,9 @@ export function recordLayout(compiler, node, allowMixed = false) {
 	}
 	// Keep small mixed payloads in a single allocation. Other objects
 	// retain ordinary shapes and the existing checked field paths.
-	if (!fitsRecordBody(fields, 2)) return;
+	// A persistent module record is shared across calls, so a single
+	// proven scalar is enough to justify the mixed payload.
+	if (!fitsRecordBody(fields, compiler.typedHeap?.moduleRecords?.has(node) ? 1 : 2)) return;
 	return reserveLayout(compiler, fields, bytes);
 }
 

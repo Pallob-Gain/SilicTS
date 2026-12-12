@@ -85,25 +85,45 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 
 // Emit the original receiver expression, also keeping the selected arm
 // available across argument evaluation, writes and later calls on the alias.
-export function emitReceiverChoice(fn, root, count) {
-	const result = fn.register(root), tag = fn.register(root);
+export function emitReceiverChoice(fn, root, plans) {
+	const result = fn.register(root), slots = new Map(), tags = new Map();
+	for (const plan of plans) {
+		// A direct method and a parameter can share an ordinal slot if
+		// their tables agree. Otherwise both follow the same branch.
+		const source = plan.required ?? root;
+		if (tags.has(source)) continue;
+		const values = plan.required?.values ?? plan.arms.map((_, i) => plan.arms.length === 2 ? i === 0 : i);
+		const key = values.join(',');
+		if (!slots.has(key)) slots.set(key, { register: fn.register(root), values });
+		tags.set(source, slots.get(key).register);
+	}
+	// Boolean selectors can reuse the branch condition itself. Numeric
+	// ordinals are attached to the selected leaf after construction.
+	const booleans = [], ordinals = [];
+	for (const slot of slots.values()) {
+		if (slot.values.length === 2 && typeof slot.values[0] === 'boolean') booleans.push(slot);
+		else ordinals.push(slot);
+	}
 	let next = 0;
 	function emit(node) {
 		const inner = bare(node);
 		if (!ts.isConditionalExpression(inner)) {
 			fn.emit(OP.MOVE, result, fn.expression(node), 0, node);
-			if (count !== 2) fn.emit(OP.CONST, tag, fn.compiler.constant(next++, node), 0, node);
+			for (const { register, values } of ordinals)
+				fn.emit(OP.CONST, register, fn.compiler.constant(values[next], node), 0, node);
+			next++;
 			return;
 		}
 		const test = fn.condition(inner.condition);
-		if (count === 2) fn.emit(OP.MOVE, tag, test, 0, inner.condition);
+		for (const { register, values } of booleans)
+			fn.emit(values[0] ? OP.MOVE : OP.NOT, register, test, 0, inner.condition);
 		const other = fn.emit(OP.JUMP_FALSE, test);
 		emit(inner.whenTrue);
 		const done = fn.emit(OP.JUMP);
 		fn.patch(other); emit(inner.whenFalse); fn.patch(done);
 	}
 	emit(root);
-	(fn.receiverTags ??= new Map()).set(root, tag);
+	for (const [source, register] of tags) (fn.receiverTags ??= new Map()).set(source, register);
 	return result;
 }
 

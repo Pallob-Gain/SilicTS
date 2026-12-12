@@ -205,7 +205,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// One tiny hidden selector can serve every virtual use of the same
 	// parameter. Its identity comes from concrete producers at the caller,
 	// independent of the parameter type or a narrowing inside the helper.
-	const parameters = new Map();
+	const parameters = new Map(), encodings = new Map();
 	function parameterChoice(access, key) {
 		let selector = declaration(access.expression);
 		// A const alias in this activation preserves the original selector.
@@ -222,36 +222,43 @@ export function directMethodSites(compiler, records, numberProducer) {
 		if (!calls?.length || fn.parameters.length >= 32 || owner !== fn) return;
 		if (!parameters.has(selector)) {
 			parameters.set(selector, undefined);
-			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [], fixed = [];
+			// Number actual layouts once per parameter. Calls may provide
+			// different subsets, repeat a layout or reverse their arm order.
+			// Each source branch stores the final ordinal directly, so there
+			// is no second lookup or condition evaluation at the call site.
+			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [];
+			const ordinal = members => {
+				const found = table.indexOf(members);
+				return found < 0 ? table.push(members) - 1 : found;
+			};
 			for (const call of calls) {
 				const arg = call.arguments[index], members = origin(arg);
 				if (!members) return;
 				const source = choices.get(members)?.length > 1 && receiverOrigins(call, arg, choiceFacts);
-				if (!source) {
-					fixed.push([call, members]);
-					continue;
-				}
-				// Use the arm order established at the first dynamic call.
-				// The selector is produced once, alongside the actual object.
-				// Do not re-read a condition after argument side effects.
-				if (!table.length) table.push(...source.arms);
-				if (source.arms.length !== table.length) return;
-				const reverse = table.length === 2 && table[0] === source.arms[1] && table[1] === source.arms[0];
-				if (!reverse && !source.arms.every((slot, i) => table[i] === slot)) return;
-				tag.set(call, { selector: source.selector, reverse });
-			}
-			for (const [call, members] of fixed) {
-				let ordinal = table.indexOf(members);
-				if (ordinal < 0) {
-					if (fixed.length !== calls.length || table.length >= 8) return;
-					ordinal = table.push(members) - 1;
-				}
-				tag.set(call, ordinal);
+				tag.set(call, source
+					? { selector: source.selector, indices: source.arms.map(ordinal) }
+					: ordinal(members));
+				if (table.length > 8) return;
 			}
 			if (table.length < 2) return;
 			// Two alternatives use a single JUMP_FALSE, where true is arm 0.
-			if (table.length === 2) for (const [call, index] of tag)
-				if (typeof index === 'number') tag.set(call, index === 0);
+			const encode = n => table.length === 2 ? n === 0 : n;
+			for (const [call, source] of tag) {
+				if (typeof source === 'number') {
+					tag.set(call, encode(source));
+					continue;
+				}
+				const values = source.indices.map(encode), key = values.join(',');
+				const maps = encodings.get(source.selector) ?? new Map();
+				if (!maps.has(key)) {
+					// Bound hidden registers for a receiver reused by many
+					// helpers with incompatible numbering.
+					if (maps.size >= 4) return;
+					maps.set(key, { selector: source.selector, values });
+					encodings.set(source.selector, maps);
+				}
+				tag.set(call, maps.get(key));
+			}
 			parameters.set(selector, { table, tag });
 		}
 		const plan = parameters.get(selector);
