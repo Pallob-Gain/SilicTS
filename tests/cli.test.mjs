@@ -2,10 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSource } from "../compiler/index.mjs";
+import { REP } from "../compiler/types.mjs";
+import { packageSections, withChecksum } from "./package-sections.mjs";
 import { nativeSimulatorStub } from "./native_simulator_stub.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -91,6 +93,48 @@ test("GUI mode is explicit and cannot be combined with headless execution or ins
 	}
 });
 
+test("UVM38 profiling skips repeat checks only after verifying the package", t => {
+	const output = join(root, "out"); mkdirSync(output, { recursive: true });
+	const dir = mkdtempSync(join(output, "typed-cli-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "app.uvm");
+	const source = join(dir, "main.ts");
+	const runtime = resolve(root, process.env.CARGO_TARGET_DIR || "target", "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
+	const cli = (...args) => spawnSync(process.execPath, ["tools/silicts.mjs", ...args], {
+		cwd: root, encoding: "utf8", timeout: 30000, windowsHide: true,
+	});
+	writeFileSync(source, "console.log(40 + 2);");
+	for (const [args, reason] of [
+		[["build", source, "--package-version", "39"], /Package version/],
+		[["build", source, "--package-version", "37", "--package-version", "38"], /Duplicate option/],
+		[["run", file, "--package-version", "38"], /only supported by build/],
+		[["build", source, "--unchecked-types"], /only supported by run/],
+		[["run", file, "--unchecked-types", "--unchecked-types"], /Duplicate option/],
+	]) {
+		const result = cli(...args);
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, reason);
+	}
+	const build = cli("build", source, "--package-version", "38", "-o", file);
+	assert.equal(build.status, 0, build.stderr);
+	const run = (...flags) => cli("run", file, "--headless", "--runtime", runtime, ...flags);
+	const checked = run(), profile = run("--unchecked-types");
+	assert.equal(checked.status, 0, checked.stderr);
+	assert.equal(profile.status, 0, profile.stderr);
+	assert.deepEqual(JSON.parse(checked.stdout).logs, ["42"]);
+	assert.equal(profile.stdout, checked.stdout);
+
+	// A valid CRC and a valid but false register claim must still fail to load.
+	const bytes = readFileSync(file);
+	const first = packageSections(bytes).types + 8;
+	bytes.writeUInt16LE(bytes.readUInt16LE(first) === REP.BOOL ? REP.STRING : REP.BOOL, first);
+	writeFileSync(file, withChecksum(bytes));
+	for (const result of [run(), run("--unchecked-types")]) {
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /register representation mismatch/);
+	}
+});
+
 test("GUI launch uses the native simulator override and forwards options without Python or a runtime helper", () => {
 	const output = join(root, "out"); mkdirSync(output, { recursive: true });
 	const temporary = mkdtempSync(join(output, "native-cli-test-"));
@@ -101,9 +145,9 @@ test("GUI launch uses the native simulator override and forwards options without
 		const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target"), "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
 		const env = { ...process.env, UVM_PYTHON: join(temporary, "python-does-not-exist"), UVM_SIMULATOR: join(temporary, "wrong-simulator") };
 		const explicit = spawnSync(process.execPath, ["tools/silicts.mjs", "run", file, "--runtime", runtime, "--simulator", native,
-			"--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"], { cwd: root, env, encoding: "utf8", timeout: 10000 });
+			"--unchecked-types", "--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"], { cwd: root, env, encoding: "utf8", timeout: 10000 });
 		assert.equal(explicit.status, 0, explicit.stderr);
-		assert.deepEqual(explicit.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file, "--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"]);
+		assert.deepEqual(explicit.stdout.trim().split(/\r?\n/), ["NATIVE_SIMULATOR", file, "--unchecked-types", "--budget", "321", "--hardware", "desktop", "--display", "800x480", "--asset-cache-mib", "8", "--smoke-test"]);
 		const automatic = spawnSync(process.execPath, ["tools/silicts.mjs", "run", file, "--runtime", runtime],
 			{ cwd: root, env: { ...env, UVM_SIMULATOR: native }, encoding: "utf8", timeout: 10000 });
 		assert.equal(automatic.status, 0, automatic.stderr);

@@ -3,7 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use uvm_aot::{
-    emit_fixed_llvm, emit_fixed_registration_with_registries, emit_host_with_registries, emit_llvm,
+    emit_fixed_llvm, emit_fixed_registration_with_registries,
+    emit_fixed_shape_host_with_registries, emit_host_with_registries, emit_llvm,
     emit_registration_with_registries, ir::Program,
 };
 use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
@@ -25,6 +26,7 @@ struct Options {
     async_native_module: Option<PathBuf>,
     describe: bool,
     fixed_firmware: bool,
+    fixed_shape: bool,
     validate_fonts: bool,
     asset_root: Option<PathBuf>,
 }
@@ -58,7 +60,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe] [--fixed-firmware | --fixed-shape]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -89,6 +91,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_module = None;
     let mut describe = false;
     let mut fixed_firmware = false;
+    let mut fixed_shape = false;
     let mut validate_fonts = false;
     let mut asset_root = None;
     while let Some(option) = args.next() {
@@ -106,6 +109,13 @@ fn parse() -> Result<Option<Options>, String> {
                 return Err("duplicate AOT option: --fixed-firmware".into());
             }
             fixed_firmware = true;
+            continue;
+        }
+        if option == "--fixed-shape" {
+            if fixed_shape {
+                return Err("duplicate AOT option: --fixed-shape".into());
+            }
+            fixed_shape = true;
             continue;
         }
         if ![
@@ -166,6 +176,11 @@ fn parse() -> Result<Option<Options>, String> {
     }
     let input =
         fs::canonicalize(input).map_err(|error| format!("cannot resolve package: {error}"))?;
+    if fixed_shape
+        && (llvm.is_none() || fixed_firmware || registration.is_some() || fixed_image.is_some())
+    {
+        return Err("--fixed-shape requires --emit-llvm and excludes --fixed-firmware, --emit-registration and --emit-fixed-image".into());
+    }
     if llvm.is_none() && !describe && fixed_image.is_none() {
         return Err("--emit-llvm, --describe or --emit-fixed-image is required".into());
     }
@@ -272,6 +287,7 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_module,
         describe,
         fixed_firmware,
+        fixed_shape,
         validate_fonts,
         asset_root,
         triple: match triple {
@@ -397,9 +413,9 @@ fn run() -> Result<(), String> {
         return publish_image();
     }
     let program = Program::from_package(&package)?;
-    // Fixed firmware registers fast-only code (explicit budgets rejected at
-    // mount), so its LLVM omits budget dispatch and unreachable strict copies.
-    let llvm = if options.fixed_firmware {
+    // The desktop parity host uses the identical fast-only emitter, with the
+    // checked package loader and the firmware's budget restriction.
+    let llvm = if options.fixed_firmware || options.fixed_shape {
         emit_fixed_llvm(&program, &options.triple)?
     } else {
         emit_llvm(&program, &options.triple)?
@@ -408,7 +424,12 @@ fn run() -> Result<(), String> {
         .host
         .as_ref()
         .map(|_| {
-            emit_host_with_registries(
+            let emit_host = if options.fixed_shape {
+                emit_fixed_shape_host_with_registries
+            } else {
+                emit_host_with_registries
+            };
+            emit_host(
                 &program,
                 &options.input,
                 &options.host_module,

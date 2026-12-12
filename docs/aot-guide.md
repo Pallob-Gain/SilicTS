@@ -48,6 +48,18 @@ The executable embeds its verified package, including metadata, constants, and b
 
 The adjacent `NAME.exe.aot.json` (or `NAME.aot.json` for a native output without `.exe`) records the LLVM/Rust versions, target, optimization, package SHA256, object/executable sizes, external asset paths, and lowering/codegen/link timings. The manifest is build information; runtime validation uses the embedded package and generated function identity.
 
+### Run the firmware dispatch path on the host
+
+For a differential test, add `--fixed-shape` to `aot`. It selects the same fast-only LLVM code generator used by fixed firmware. The resulting host executable retains the checked desktop package loader and the standard headless protocol.
+
+```sh
+node tools/silicts.mjs aot out/aot.uvm --fixed-shape -o out/fast.exe --emit-ir out/fast.ll
+```
+
+The manifest records `nativeDispatch` as `fast-only` for this build and `dual` for an ordinary host build. Fixed-shape execution retains checkpoints and any required specialization fallback, and rejects an explicit instruction budget. Use an ordinary host build for `--budget` tests. Host timings and memory layout depend on the host CPU and cannot establish MCU performance.
+
+When using `uvm-aot` directly, combine `--fixed-shape` with `--emit-llvm` and optionally `--emit-host`. The flag cannot be combined with `--fixed-firmware`, `--emit-fixed-image` or `--emit-registration`.
+
 ## Firmware board and console selection
 
 Use `firmware` to link the LLVM output with ESP-IDF for a physical board. The firmware board is inferred from the `.uvm` package's compiled target; passing `--target` explicitly checks that it matches, and does not retarget an existing package. The reference profile selects 8 MiB flash; `hosyond-esp32s3-2.8cap` selects 16 MiB flash. Both profiles declare 8 MiB octal PSRAM.
@@ -70,7 +82,7 @@ UVM1-10 packages retain their existing encodings. UVM11 adds managed binary-memo
 
 Application `throw`, `catch`, and `finally` keep their defined ordering across helper calls. Uncaught throws follow the panic/reset path. Fatal instruction, type, allocation, and call-depth traps remain uncatchable and skip application `finally`; host/runtime resource cleanup still runs. Generated code uses explicit status results across the native interface instead of Rust/C++ stack unwinding.
 
-The native interface is C-compatible but does not expose Rust memory layouts. [AOT ABI version 7](spec/aot-abi-v7.md) passes an opaque context to generated functions and returns `OK = 0`, `THROWN = 1`, `TRAP = 2`, or `SUSPENDED = 3`. Async functions resume through native instruction blocks; the runtime retains their registers between segments. Generated code and the package must match the function count and executable fingerprint before mounting. That fingerprint detects accidental mismatches; it is not a signature or authentication mechanism. Rebuild older native objects and firmware for ABI v7.
+The C-compatible [AOT ABI version 8](spec/aot-abi-v8.md) passes an opaque context to generated functions and returns `OK = 0`, `THROWN = 1`, `TRAP = 2`, or `SUSPENDED = 3`. Async functions resume through native instruction blocks. The runtime retains their registers between segments. Generated code and the package must match the function count and executable fingerprint before mounting. The fingerprint detects accidental mismatches without authenticating the program. Rebuild older native objects and firmware for ABI v8.
 
 Verified ordinary property helpers can use guarded access to compact own-data slots without allocating helper frames; see [object layouts](object-layout-guide.md). Guarded scalar field and checked packed-array read results can remain in native locals for following arithmetic. If a result guard fails after a getter or read, execution continues at the next native instruction without replaying the effect. Proven small scalar helpers can use typed LLVM kernels and raw callback adapters; unsupported inputs fall back to managed calls before effects. Ordinary Array.map uses that callback optimization while preserving holes, captured length, callback order, mutation and exceptions. Programs using exact primitive numeric values select UVM24; existing portable packages remain supported.
 
@@ -78,9 +90,9 @@ Verified scalar regions use native LLVM arithmetic, comparisons and local storag
 
 The compiler tracks which scalar registers may have changed since the previous managed operation. At the next boundary it emits stores only for those registers, preserving writes from every incoming branch and loop path. Runtime dirty flags still guard each store, so a path that did not initialize or change a local does not read it. Calls, returns, exceptions and awaits see the current managed values; resumed async frames restore checked scalar locals with clean dirty flags.
 
-Optional specialization has code-size limits. A function with more than 4,096 scalar bridge slots uses the strict native implementation; the count includes possible register stores at each boundary and scalar restore slots for resumable functions. If specialized LLVM text exceeds the 128 MiB module limit, the compiler retries the entire module with strict native lowering under the same limit. If that also exceeds the limit, compilation fails explicitly. These limits concern generated IR, not loop counts or firmware flash capacity. Fallback retains native control flow and checked runtime helpers; it does not switch firmware to the interpreter or change the `.uvm` simulator path.
+Optional specialization has code-size limits. A function with more than 4,096 scalar bridge slots uses unspecialized lowering. The count includes possible register stores at each boundary and scalar restore slots for resumable functions. If specialized LLVM text exceeds the 128 MiB module limit, the compiler retries the module without specialization. Ordinary host builds then keep the strict native implementation. Fixed firmware and fixed-shape hosts keep fast-only bodies with bounded checkpoints. If the retry also exceeds the limit, compilation fails explicitly.
 
-Normal unlimited execution checks cancellation, explicit watchdog expiry and fatal worker failures at bounded checkpoints, with at most 256 completed pure instructions between checks. Effectful operations retain checks at their boundaries. Explicit instruction budgets use the strict per-instruction implementation, preserving exact failure positions and earlier effects. Checkpoints neither yield nor feed a watchdog. The simulator retains its interpreter execution path.
+Normal unlimited execution checks cancellation, explicit watchdog expiry and fatal worker failures at bounded checkpoints, with at most 256 completed pure instructions between checks. Effectful operations retain checks at their boundaries. Ordinary desktop AOT builds support explicit instruction budgets through the strict per-instruction implementation, preserving exact failure positions and earlier effects. Checkpoints neither yield nor feed a watchdog. The simulator retains its interpreter execution path.
 
 Built-in GPIO imports and UART instructions share the same execution services as linked native libraries. `add arduino TFT_eSPI` installs the pinned Arduino library and its binding recipe; `bind` discovers supported functions from a C/C++ header using Clang. The AOT build verifies package imports against generated signature metadata, compiles the selected wrappers and library sources, and links their Rust registry into the executable. Target-only libraries fail explicitly on a host without an implementation. See the [native library guide](native-libraries-guide.md) for supported signatures, ownership, and examples.
 

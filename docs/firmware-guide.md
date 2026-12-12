@@ -211,6 +211,47 @@ for console input, without `--profile` or `UVM_TOUCH_PROFILE=1`).
 node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-test --test-mode
 ```
 
+### Firmware performance profiles
+
+See the [ES3C28P comparison](plans/es3c28p-typed-checks.md) for measured CPU, internal heap and flash costs. The speed profile and the [experimental UVM38 compiler option](spec/package-v38.md) can be selected independently.
+
+Use `--performance-profile speed` to build the ESP32-S3 with a larger instruction
+cache and faster code generation for the Rust firmware and ESP-IDF heap.
+The default stays `baseline` while board testing establishes the RAM headroom
+needed for a safe automatic choice.
+
+| Firmware setting | `baseline` | `speed` |
+| --- | --- | --- |
+| Instruction cache | 16 KiB | 32 KiB |
+| Data cache | 32 KiB | 32 KiB |
+| ESP-IDF heap component | `-Os` | `-O2` |
+| Rust firmware and its standard library | `opt-level = "s"` | `opt-level = 2` |
+
+```powershell
+node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-speed --performance-profile speed
+node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-speed-16k --performance-profile speed --icache 16k
+```
+
+`--icache 16k` or `--icache 32k` overrides only the instruction cache. On the
+ESP32-S3, selecting 32 KiB reserves an additional 16 KiB of internal memory.
+If the application has little free internal RAM, use `--icache 16k` to keep
+the other speed settings. Check real heap use with the intended drivers and
+workload. Static RAM figures alone cannot establish peak free memory.
+
+Both profiles keep ESP-IDF size optimization for other components, preserve
+assertions and leave PSRAM execution disabled. `--opt` independently controls
+LLVM optimization for the application and `--profile` enables timing
+instrumentation. These settings apply only during firmware builds. Switching
+to the speed profile for the first time builds a separate Cargo cache under
+`opt2` in the firmware target directory.
+
+`firmware.json` records the resolved profile in `buildOptions.performance`.
+The builder and `verify-firmware` check the profile against the resolved
+ESP-IDF cache settings and the effective optimization flag for each heap
+source in `build/compile_commands.json`. Keep that file with the build directory.
+Rust optimization is recorded from the firmware Cargo configuration. Existing
+manifests without a performance record remain verifiable.
+
 ### Core debug level, CPU clock, and USB DFU
 
 These settings belong to the firmware build and apply to both LLVM AOT and

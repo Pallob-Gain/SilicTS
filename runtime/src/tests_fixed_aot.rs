@@ -356,6 +356,85 @@ fn fixed_image_is_rejected_by_every_package_loader_and_accepts_nothing_else() {
         .contains("fixed AOT image magic"));
 }
 
+#[cfg(not(target_os = "espidf"))]
+fn typed_package() -> Vec<u8> {
+    // One headless function, CONST null -> r0 and RETURN r0.
+    let mut bytes = policy_package(true);
+    bytes[..4].copy_from_slice(b"UVMc");
+    bytes[4..6].copy_from_slice(&38u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&38u16.to_le_bytes());
+    bytes.extend_from_slice(&[0, 0, 0]); // no fonts, no audio
+    bytes.extend_from_slice(&[1, 0, 0, 0, 1, 0, 1, 0, 4, 0]); // TYPED, 1 fn, 1 reg, Null
+    repair(&mut bytes);
+    bytes
+}
+
+#[test]
+#[cfg(not(target_os = "espidf"))]
+fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generation() {
+    let bytes = typed_package();
+    let start = bytes.len() - 10;
+    let mut base = bytes[..start].to_vec();
+    base[..4].copy_from_slice(b"UVMb");
+    base[4..6].copy_from_slice(&37u16.to_le_bytes());
+    base[6..8].copy_from_slice(&37u16.to_le_bytes());
+    repair(&mut base);
+    // Only the fixed header's version and source identity differ.
+    assert_eq!(&image(&bytes)[16..], &image(&base)[16..]);
+    assert!(compact(&bytes).unwrap().functions[0]
+        .register_reps
+        .is_none());
+    let reject = |mut copy: Vec<u8>| {
+        repair(&mut copy);
+        assert!(Package::from_bytes(&copy).is_err());
+        assert!(Package::from_reader(std::io::Cursor::new(copy.clone())).is_err());
+        assert!(Package::from_bytes_with_fixed_image(copy, &[], &[]).is_err());
+    };
+    for end in start..bytes.len() {
+        reject(bytes[..end].to_vec());
+    }
+    for (index, value) in [
+        (0, 0),
+        (0, 3),
+        (3, 1), // no TYPED, unknown feature bits
+        (4, 0),
+        (4, 2),
+        (6, 0),
+        (6, 2), // count mismatches
+        (8, 16),
+        (9, 1), // invalid representation
+        (8, 0),
+        (8, 1),
+        (8, 5), // weaker or incompatible claims
+    ] {
+        let mut copy = bytes.clone();
+        copy[start + index] = value;
+        reject(copy);
+    }
+    let mut extra = bytes;
+    extra.push(0);
+    reject(extra);
+}
+
+#[test]
+#[cfg(not(target_os = "espidf"))]
+fn typed_checked_interpreter_detects_post_verification_corruption() {
+    let bytes = typed_package();
+    let mut checked = Package::from_bytes(&bytes).unwrap();
+    checked.functions[0].register_reps.as_mut().unwrap()[0] = typed::Rep::Number;
+    let runtime = Runtime::new(checked, 100).unwrap();
+    let error = runtime.failure.expect("corrupt claim must trap on startup");
+    assert_eq!(error.pc, 0);
+    assert!(
+        error.message.contains("typed register violation"),
+        "{error:?}"
+    );
+    let mut profiling = Package::from_bytes(&bytes).unwrap();
+    profiling.disable_register_checks_for_profiling();
+    assert!(profiling.functions[0].register_reps.is_none());
+    assert!(Runtime::new(profiling, 100).unwrap().failure.is_none());
+}
+
 #[test]
 fn fixed_image_versions_follow_the_compiler_magic_table() {
     // A fixed image may record any version the loader's magic table accepts, and
@@ -401,7 +480,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
             "image version",
         ),
         (
-            &|b| b[4..6].copy_from_slice(&38u16.to_le_bytes()),
+            &|b| b[4..6].copy_from_slice(&((LATEST_PACKAGE_VERSION + 1) as u16).to_le_bytes()),
             "image version",
         ),
         (&|b| b.push(0), "trailing package bytes"),

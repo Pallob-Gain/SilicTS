@@ -131,6 +131,8 @@ export function validateFirmwareExecutionValidatorSymbols(symbols, plan) {
 	for (const line of symbols.split(/\r?\n/)) {
 		const match = /^\s*[0-9a-fA-F]+\s+[TtWw]\s+(.+?)\s*$/.exec(line);
 		if (match && (/^<?uvm_runtime::(?:prepare_handlers|verify_function(?:_full|_with_hardware)?|verify_binding(?:_calls|_for)?|aot::fingerprint|package_version)(?:$|::|\.)/.test(match[1]) ||
+			/^<?uvm_runtime::typed::(?:read|verify|(?:reps::)?Rep>?::decode)(?:$|::|\.)/.test(match[1]) ||
+			/^<?uvm_runtime::Function>?::check_register(?:$|::|\.)/.test(match[1]) ||
 			/^<uvm_runtime::Package>::from_execution_source::<(?:true|false), true>$/.test(match[1]) ||
 			(plan.imageIntegrity === 'bootloader-sha256' && /^<?uvm_runtime::Reader>?::pixel_checksum(?:$|::)/.test(match[1]))))
 			validators.push(match[1]);

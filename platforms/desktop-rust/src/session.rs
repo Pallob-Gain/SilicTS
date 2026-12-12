@@ -109,13 +109,30 @@ impl Session {
         audio: crate::audio::Settings,
         natives: &'static [Binding],
     ) -> Result<Self, String> {
+        Self::load_worker(path, budget, audio, natives, false)
+    }
+
+    /// Only the profiling CLI may turn off repeated interpreter value checks.
+    pub(crate) fn load_worker(
+        path: &Path,
+        budget: u64,
+        audio: crate::audio::Settings,
+        natives: &'static [Binding],
+        unchecked_types: bool,
+    ) -> Result<Self, String> {
         let package = load_package(path, natives)?;
         let metadata = package.description_json();
         let description: Value =
             serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
         let application = description["application"].clone();
-        let worker =
-            worker::Worker::start_with_audio(path.to_owned(), budget, metadata, audio, natives)?;
+        let worker = worker::Worker::start_with_audio(
+            path.to_owned(),
+            budget,
+            metadata,
+            audio,
+            natives,
+            unchecked_types,
+        )?;
         Ok(Self {
             runtime: None,
             worker: Some(worker),

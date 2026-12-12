@@ -15,6 +15,16 @@ This file records every change made in the native-performance work so far and ev
 
 ## 1. Summary
 
+The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. See [NEXT.md](NEXT.md) for the remaining steps.
+
+| Work | State | Evidence |
+|---|---|---|
+| Phase 3a configuration | Optional speed profile implemented in main | [ES3C28P measurements and tradeoffs](es3c28p-typed-checks.md) |
+| S1b register representations | Experimental and uncommitted | [UVM38](../spec/package-v38.md), 42 packages verified, 24 AOT tests and 60 focused tests passed, Rust 814 passed and 3 ignored |
+| Home board checks | Display controls confirmed manually, offline checks passed | Live Wi-Fi, network playback and WebSocket checks pending |
+
+### Earlier handoff snapshot (superseded by section 11)
+
 The state below is as of about 12:10, with the test results updated at 12:50 and 12:58 (section 11 has the entries). Nothing is committed. The base commit is `448b9fda5` on branch `dev`.
 
 | Workstream | Location | Base | Status | Patch | Tests | Board |
@@ -548,6 +558,8 @@ This discards uncommitted work, so get the user's approval first.
 
 ## 6. Phase 3a: board configuration and hot paths (in progress)
 
+**Later update.** The main checkout now exposes the f4 configuration as `--performance-profile speed` and allows `--icache 16k` or `--icache 32k`. Keep the existing defaults pending a minimum internal RAM requirement and application checks. See the [board comparison](es3c28p-typed-checks.md). The following records describe the original experiments.
+
 **Workflow:** `phase3a-hot-paths` ([script](status/workflows/phase3a-hot-paths-wf_e89f89bf-378.js); reports in [status/reports/phase3a-hot-paths/](status/reports/phase3a-hot-paths/)).
 - **Current run:** `werlx7rq4`, restarted at 11:00 with board work deferred.
 - **Location:** worktree `E:/Software projects/Other projects/SilicTS-p3`. Its diff against `58a09847…` was 15 files at 12:10 and 22 files at 12:40 (`out/overnight/live/p3.patch`; the full list is in 6.3).
@@ -747,6 +759,8 @@ Phase 3a lives only in its worktree; not merging it reverts it. To discard the w
 Ask the user first: the worktree holds uncommitted work, and copies of secret `config.ts` files that should be deleted with it.
 
 ## 7. Stages P and S1a: type flow, pruning, sound types (in progress)
+
+**Later update.** Stage P and S1a are in the local checkpoint. The first S1b work builds on that checkpoint. See section 11 for the verification results and [NEXT.md](NEXT.md) for the remaining gates.
 
 **Workflow:** `stage-s1a-p-sound-types` ([script](status/workflows/stage-s1a-p-sound-types-wf_ffade44e-d97.js)).
 - **Current run:** `wt94d74iu`.
@@ -1083,3 +1097,13 @@ The full npm suite and GUI/audio board checks remain final sequence gates. Next 
 ### Local checkpoint authorized after S1a integration
 
 The user authorized a local commit of the completed native-performance and S1a changes, explicitly without publishing. This checkpoint retains the verified implementation, regression tests, SDK/example migrations and continuation documentation. Raw workflow/status artifacts, board captures and generated outputs remain local outside the commit. The preceding validation results apply; no new development, flashing or broad test run was started for this commit. Resume with S1b in main after the pending display-board checks.
+
+### 2026-12-11 — First S1b implementation and ES3C28P checks
+
+Added opt-in [UVM38](../spec/package-v38.md) register representations, representation-aware allocation, independent Rust verification and desktop write checks. The host verifies the package before generating fixed firmware and strips the proof table. `run --unchecked-types` skips repeated write checks only. Host AOT can use `--fixed-shape` to exercise the firmware dispatch path. Default package selection and firmware settings remain unchanged.
+
+An initial class regression led to two compiler changes limited to UVM38. Calls reuse contiguous argument registers where safe and functions omit an unreachable implicit return when no branch or handler needs it. The corrected build passed the 3% per-operation threshold twice. Compared with the same speed settings on the earlier package, median class reads fell from 22.549 to 14.314 µs and byte indexing from 8.946 to 7.517 µs. The app shrank by 6,848 bytes with unchanged boot heap. The speed profile itself costs 17,152 bytes of boot heap on this benchmark. The [ES3C28P results](es3c28p-typed-checks.md) include the three builds, the direct-call slowdown and the variable iteration counts.
+
+On COM46 the user confirmed both Display buttons and brightness. Other checks covered Widgets, Smart Hub, Buffer, Timers, seven stack cases, offline Music state and HTTP routes over on-board loopback. The board was left running the production benchmark with profiling disabled. Audio quality, live Wi-Fi, network streaming, WebSocket traffic and the full npm test run remain unverified.
+
+Verified 42 UVM38 packages, compared checked and unchecked desktop runs, and exercised the GTK simulator. The final offline Rust workspace run passed 814 tests with 3 ignored. All 24 LLVM AOT and fixed-shape tests and all 60 focused compiler, CLI and firmware tests passed. Local evidence is under `out/home-s1/`. Panic and Option semantics, typed calls, verified polling and removal of shared language-operation helpers remain open. No commit or publication for this increment.

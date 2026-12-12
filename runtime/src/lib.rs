@@ -26,6 +26,7 @@ mod record_layout;
 mod regexp_strings;
 
 pub mod protocol;
+mod typed;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
@@ -397,6 +398,8 @@ struct Function {
     modern_values: bool,
     name: String,
     registers: usize,
+    #[cfg(not(target_os = "espidf"))]
+    register_reps: Option<Box<[typed::Rep]>>,
     // Empty for fixed-execution images, which carry no instruction bytes.
     code: Vec<Instruction>,
     // Native checkpoints use this count directly; fixed images keep only it.
@@ -667,12 +670,12 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// `.uvm` magics in format order: version N uses `PACKAGE_MAGICS[N - 1]`.
-const PACKAGE_MAGICS: [[u8; 4]; 37] = [
+const PACKAGE_MAGICS: [[u8; 4]; 38] = [
     *b"UVM1", *b"UVM2", *b"UVM3", *b"UVM4", *b"UVM5", *b"UVM6", *b"UVM7", *b"UVM8", *b"UVM9",
     *b"UVMA", *b"UVMB", *b"UVMC", *b"UVMD", *b"UVME", *b"UVMF", *b"UVMG", *b"UVMH", *b"UVMI",
     *b"UVMJ", *b"UVMK", *b"UVML", *b"UVMM", *b"UVMN", *b"UVMO", *b"UVMP", *b"UVMQ", *b"UVMR",
     *b"UVMS", *b"UVMT", *b"UVMU", *b"UVMV", *b"UVMW", *b"UVMX", *b"UVMY", *b"UVMZ", *b"UVMa",
-    *b"UVMb",
+    *b"UVMb", *b"UVMc",
 ];
 
 /// Newest `.uvm` format; fixed-execution images record their source version.
@@ -693,8 +696,8 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
     Ok(version)
 }
 
-/// Copy a checked package without the `elided` body ranges (instruction bytes
-/// and exception records, in ascending order) behind a fixed-image header:
+/// Copy a checked package without its `elided` body ranges (instruction bytes,
+/// exception records and the UVM38 register table) behind a fixed-image header:
 /// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
 /// source package's CRC32. Body offsets of retained sections shift, and the
 /// fixed loader recomputes every embedded offset from its own parse position.
@@ -1048,10 +1051,10 @@ impl Package {
     /// Fully verify `bytes` with the ordinary checked loader and derive the
     /// stripped fixed-execution image that fixed AOT firmware embeds.
     ///
-    /// The image is the package without per-function instruction bytes and
-    /// without exception records (the generated `aot::FixedExecution` carries
-    /// those handlers), behind an `aot::FIXED_IMAGE_MAGIC` header that no package
-    /// loader accepts. Only the trusted firmware builder calls this; the returned
+    /// The image omits per-function instructions, exception records (carried by
+    /// `aot::FixedExecution`) and UVM38 register proofs. Its `aot::FIXED_IMAGE_MAGIC`
+    /// header is rejected by every package loader. Only the trusted firmware
+    /// builder calls this. The returned
     /// package is the checked, indexed package used to generate native code.
     #[cfg(not(target_os = "espidf"))]
     pub fn from_bytes_with_fixed_image(
@@ -1363,6 +1366,8 @@ impl Package {
                 modern_values: version >= 13,
                 name,
                 registers,
+                #[cfg(not(target_os = "espidf"))]
+                register_reps: None,
                 code,
                 instruction_count: count,
                 fixed: metadata,
@@ -1986,6 +1991,15 @@ impl Package {
                 .any(|kind| matches!(kind, native::Type::Primitive(_))))) {
             return Err("primitive native signatures require UVM24".into());
         }
+        // The builder verifies this suffix before registration and omits it
+        // entirely from the instruction-free fixed image.
+        if CHECK_CODE && version >= 38 {
+            let start = reader.position;
+            typed::read(&mut reader, &mut functions)?;
+            if let Some(ranges) = elided.as_mut() {
+                ranges.push(start..reader.position);
+            }
+        }
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
@@ -2044,6 +2058,10 @@ impl Package {
                     callables.as_deref().unwrap_or(&[]),
                     &native_imports,
                 )?;
+                #[cfg(not(target_os = "espidf"))]
+                if version >= 38 {
+                    typed::verify_registers(function, &constants)?;
+                }
             }
             if version >= 9 {
                 verify_binding_calls(&functions, &bindings)?;
@@ -3155,7 +3173,7 @@ impl Runtime {
         {
             return Err("fixed AOT execution requires matching native registration".into());
         }
-        // Fast-only native code (fixed firmware) has no per-instruction strict
+        // Fast-only native code has no per-instruction strict
         // path, so it cannot enforce an explicit budget. Workers inherit this
         // budget, so rejecting it here also covers every thread they start.
         if budget != 0
@@ -3163,7 +3181,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(aot::CompiledProgram::is_fast_only)
         {
-            return Err("fast-only fixed AOT firmware requires an unlimited instruction budget (0); explicit budgets need the interpreter or a desktop AOT build".into());
+            return Err("fast-only AOT requires an unlimited instruction budget (0); explicit budgets need the interpreter or a dual-dispatch desktop AOT build".into());
         }
         let mut runtime = Self {
             #[cfg(not(target_os = "espidf"))]

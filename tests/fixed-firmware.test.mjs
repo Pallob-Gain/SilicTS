@@ -163,6 +163,8 @@ test('execution plans preserve legacy firmware but reject weakened current metad
 
 test('fixed execution links omit general proof work without rejecting live guards', () => {
 	for (const name of ['uvm_runtime::prepare_handlers', 'uvm_runtime::verify_function_full', 'uvm_runtime::verify_binding_calls', 'uvm_runtime::aot::fingerprint',
+		'uvm_runtime::typed::read', 'uvm_runtime::typed::verify::verify_registers',
+		'<uvm_runtime::typed::reps::Rep>::decode', '<uvm_runtime::Function>::check_register',
 		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<false, true>', '<uvm_runtime::Package>::from_execution_source::<true, true>']) {
 		const symbols = `42001000 t ${name}\n`;
 		assert.throws(() => validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'build-time' }), /retained build-time execution validators/);

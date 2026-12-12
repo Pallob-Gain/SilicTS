@@ -56,7 +56,9 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true } = {}) {
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion } = {}) {
+	if (packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
+		throw new Error('packageVersion must be 37 or 38');
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
 	const libraries = compilerLibraries(fileName);
@@ -128,6 +130,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	}).join('\n'));
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
+	compiler.packageVersion = packageVersion;
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
@@ -1471,8 +1474,14 @@ class FunctionCompiler {
 		return this.callValues(opcode, target, values, node);
 	}
 	callValues(opcode, target, values, node) {
-		const base = values.length ? this.registers : 0;
-		for (const value of values) this.emit(OP.MOVE, this.register(node), value);
+		// Arguments are evaluated before this point. A contiguous suffix is
+		// already a legal input window, and the result gets a fresh register.
+		// Keep the canonical accessor helpers byte-for-byte recognizable by AOT.
+		const start = this.registers - values.length;
+		const reuse = this.compiler.packageVersion === 38 && !this.fixedRegisters &&
+			values.length > 0 && start >= 0 && values.every((value, i) => value === start + i);
+		const base = reuse ? start : values.length ? this.registers : 0;
+		if (!reuse) for (const value of values) this.emit(OP.MOVE, this.register(node), value);
 		const result = this.register(node);
 		this.emit(opcode, result, target, (values.length << 16) | base);
 		return result;
@@ -1528,7 +1537,17 @@ class FunctionCompiler {
 	}
 	loadConstant(value, node) { const result = this.register(node); this.emit(OP.CONST, result, this.compiler.constant(value, node)); return result; }
 	implicitReturnValue(node) { const value=this.loadConstant(null,node);(this.implicitReturns??=[]).push(this.instructions.length-1);return value; }
-	finish(addReturn = true) { if (addReturn) this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile)); }
+	finish(addReturn = true) {
+		if (!addReturn) return;
+		// A dead implicit return otherwise occupies a dedicated undefined slot
+		// in every typed frame. A patched branch may still enter this epilogue.
+		const last = this.instructions.at(-1)?.[0];
+		if (this.compiler.packageVersion === 38 && (last === OP.RETURN || last === OP.THROW) &&
+			!this.instructions.some(([op, , , target]) =>
+				(op === OP.JUMP || op === OP.JUMP_FALSE) && target === this.instructions.length) &&
+			!this.compiler.handlers.some(handler => handler.function === this.id)) return;
+		this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile));
+	}
 	bind(node, value) { this.scopes.at(-1).set(this.compiler.parameterSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node), value); }
 	local(node) {
 		const symbol = this.compiler.resolveSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node);

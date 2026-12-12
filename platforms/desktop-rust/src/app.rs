@@ -139,11 +139,12 @@ impl Simulator {
         options: Options,
         natives: &'static [uvm_runtime::native::Binding],
     ) -> Result<Self, String> {
-        let mut session = Session::load_async_with_natives(
+        let mut session = Session::load_worker(
             &options.package,
             options.budget,
             options.audio.clone(),
             natives,
+            options.unchecked_types,
         )?;
         let application = session.application.clone();
         let settings_path = settings::path_for(&options.package);

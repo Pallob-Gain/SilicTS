@@ -22,6 +22,8 @@ accepted, but conflicts with `memory.flash.sizeMiB` are errors. See
 [board memory](../../docs/board-and-driver-guide.md#describe-physical-memory).
 Changing a board's memory requires recompiling its `.uvm` package.
 
+The [firmware profiles](../../docs/firmware-guide.md#firmware-performance-profiles) apply during the firmware build. The optional speed profile uses a 32 KiB instruction cache and level 2 optimization for the Rust firmware and ESP-IDF heap. Use `--icache 16k` to keep more internal RAM for the application. Both profiles use the same input package.
+
 Build with `node tools/silicts.mjs firmware PACKAGE.uvm -o OUTPUT_DIRECTORY` after
 compiling the package for `uvm-esp32s3-reference` or `hosyond-esp32s3-2.8cap`.
 The firmware board is inferred from the package. `--mode vm` selects bytecode

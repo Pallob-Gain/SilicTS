@@ -75,11 +75,11 @@ The fixed image is little-endian:
 | Bytes | Field |
 | --- | --- |
 | 0..4 | magic `SFXI` (no `.uvm` loader accepts it; it does not start with `UVM`) |
-| 4..6 | source package version (1..37) |
+| 4..6 | source package version (1..38) |
 | 6..8 | `FIXED_EXECUTION_VERSION` (2) |
 | 8..12 | body length |
 | 12..16 | CRC32 of the whole source `.uvm` file, for tools only; the device never checks it |
-| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records) |
+| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records). [UVM38](package-v38.md) also omits the entire register representation suffix after host verification. |
 
 Every other section, including embedded images, fonts and resources, is copied
 unchanged, so their offsets simply move with the image. `firmware.json` records

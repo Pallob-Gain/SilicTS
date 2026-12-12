@@ -231,6 +231,7 @@ fn command_line(reader: &mut impl BufRead) -> io::Result<Option<Result<String, &
 
 struct Options {
     budget: u64,
+    unchecked_types: bool,
     inspect: bool,
     iterations: Option<usize>,
     warmup: usize,
@@ -240,6 +241,7 @@ struct Options {
 
 fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, String> {
     let mut budget = DEFAULT_BUDGET;
+    let mut unchecked_types = false;
     let mut inspect = false;
     let mut iterations = None;
     let mut warmup = 10;
@@ -253,6 +255,8 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
         }
         if option == "--inspect" {
             inspect = true;
+        } else if option == "--unchecked-types" {
+            unchecked_types = true;
         } else if option == "--native-registry" {
             native_registry = Some(
                 arguments
@@ -304,8 +308,12 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
     if iterations.is_none() && (seen.contains("--warmup") || seen.contains("--command")) {
         return Err("--warmup and --command require --benchmark".into());
     }
+    if inspect && unchecked_types {
+        return Err("--unchecked-types requires interpreter execution".into());
+    }
     Ok(Options {
         budget,
+        unchecked_types,
         inspect,
         iterations,
         warmup,
@@ -317,7 +325,7 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
 fn run_file(load_natives: Option<NativeRegistryLoader>) -> Result<bool, String> {
     let mut arguments = std::env::args_os().skip(1);
     let package_path = arguments.next().ok_or(
-        "usage: uvm-runtime PACKAGE [--budget N] [--inspect] [--benchmark N] [--native-registry PATH]",
+        "usage: uvm-runtime PACKAGE [--budget N] [--unchecked-types] [--inspect] [--benchmark N] [--native-registry PATH]",
     )?;
     let options = options(arguments)?;
     // Native libraries load before the package so its imports resolve against
@@ -347,6 +355,9 @@ fn run_file(load_natives: Option<NativeRegistryLoader>) -> Result<bool, String> 
         return Err("package must be a regular file no larger than 8 MiB".into());
     }
     let mut package = Package::from_reader_with_registry(BufReader::new(file), registry)?;
+    if options.unchecked_types {
+        package.disable_register_checks_for_profiling();
+    }
     package.set_filesystem_source(Path::new(&package_path))?;
     package.set_asset_source(Box::new(asset_files::AssetFiles::new(Path::new(
         &package_path,
@@ -500,6 +511,9 @@ pub fn embedded_main(
 ) {
     finish((|| {
         let options = options(std::env::args_os().skip(1))?;
+        if options.unchecked_types {
+            return Err("--unchecked-types requires interpreter execution".into());
+        }
         if options.native_registry.is_some() {
             return Err(
                 "--native-registry is not supported by linked AOT executables; their native libraries are linked statically"
@@ -598,6 +612,9 @@ mod tests {
     #[test]
     fn benchmark_options_are_bounded_and_unambiguous() {
         let parse = |args: &[&str]| options(args.iter().map(OsString::from));
+        assert!(parse(&["--unchecked-types"]).unwrap().unchecked_types);
+        assert!(parse(&["--unchecked-types", "--unchecked-types"]).is_err());
+        assert!(parse(&["--inspect", "--unchecked-types"]).is_err());
         assert!(parse(&["--benchmark", "0"]).is_err());
         assert!(parse(&["--benchmark", "1000001"]).is_err());
         assert!(parse(&["--command", "reset"]).is_err());

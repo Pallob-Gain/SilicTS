@@ -4,7 +4,8 @@
 // after a function is complete and renames those registers, as a native
 // compiler assigns machine registers after optimization: liveness gives each
 // value an interval, and values whose intervals do not overlap share a
-// register. Instructions are never added, removed or reordered, so program
+// register. UVM38 also requires matching representations for every shared
+// slot. Instructions are never added, removed or reordered, so program
 // counters, handler ranges and source maps are unchanged.
 //
 // Only values the LLVM AOT compiler always keeps as dynamic VM values share
@@ -19,6 +20,9 @@
 // SILICTS_REGISTER_ALLOCATION=0 to emit virtual registers unchanged, or
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
+import { writes, writesA } from './opcodes.mjs';
+import { registerRepresentations } from './types.mjs';
+
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
 // prove_kernel in aot/src/scalar.rs: MAX_SCALAR_KERNEL_INSTRUCTIONS.
@@ -28,9 +32,6 @@ const KERNEL_INSTRUCTIONS = 128;
 // arguments and successors). A new opcode must be added here before it can be
 // allocated; an unknown opcode leaves its function unallocated.
 const KNOWN = new Set(Array.from({ length: 65 }, (_, opcode) => opcode));
-const WRITES_A = new Set([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 20, 21, 23, 24, 25, 26,
-	29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46,
-	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 63, 64]);
 const READS_A = new Set([2, 15, 16, 18, 19, 22, 27, 28, 39, 47]);
 const READS_B = new Set([3, 12, 13, 17, 23, 24, 25, 26, 30, 32, 4, 5, 6, 7, 8, 9, 10, 11, 31, 56,
 	38, 39, 40, 42, 43, 44, 45, 46, 50, 51, 52, 57, 58, 60, 63]);
@@ -64,16 +65,10 @@ function reads(instruction) {
 	return result;
 }
 
-function writes(instruction) {
-	const [opcode, a, , c] = instruction;
-	if (opcode === 63) return [a, c & 0xffff];
-	return WRITES_A.has(opcode) ? [a] : [];
-}
-
 function rename(instruction, map) {
 	const [opcode, a, b, c] = instruction;
 	const next = [opcode, a, b, c];
-	if (WRITES_A.has(opcode) || READS_A.has(opcode)) next[1] = map[a];
+	if (writesA(opcode) || READS_A.has(opcode)) next[1] = map[a];
 	if (READS_B.has(opcode) || (opcode === 37 && b !== 65535)) next[2] = map[b];
 	if (READS_C.has(opcode)) next[3] = map[c];
 	else if (opcode === 46 || opcode === 63) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
@@ -314,6 +309,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
+	const reps = compiler.packageVersion === 38 ? registerRepresentations(fn, compiler.constants, arity, handlers) : undefined;
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
@@ -364,7 +360,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	// Physical registers keep one class for the whole function. A shared
 	// register records when its current value ends; an own register (class 0)
 	// is never reused.
-	const busy = [], classes = [];
+	const busy = [], classes = [], physicalReps = [];
 	for (let register = 0; register < fixed; register++) { busy.push(Infinity); classes.push(0); }
 	for (const unit of units) {
 		let base = busy.length;
@@ -372,13 +368,15 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 			for (let candidate = fixed; candidate < busy.length; candidate++) {
 				let fits = true;
 				for (let i = 0; i < unit.size && candidate + i < busy.length; i++)
-					if (classes[candidate + i] !== unit.kind || !(busy[candidate + i] < unit.low)) { fits = false; break; }
+					if (classes[candidate + i] !== unit.kind || !(busy[candidate + i] < unit.low) ||
+						(reps && physicalReps[candidate + i] !== reps[unit.start + i])) { fits = false; break; }
 				if (fits) { base = candidate; break; }
 			}
 		}
 		for (let i = 0; i < unit.size; i++) {
 			busy[base + i] = unit.kind ? unit.high : Infinity;
 			classes[base + i] = unit.kind;
+			if (reps) physicalReps[base + i] = reps[unit.start + i];
 			map[unit.start + i] = base + i;
 		}
 	}

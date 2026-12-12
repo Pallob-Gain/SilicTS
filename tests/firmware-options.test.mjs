@@ -2,10 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { parseFirmware } from '../tools/firmware.mjs';
+import { parseFirmware, firmwareRustEnvironment } from '../tools/firmware.mjs';
 import { firmwareBoard, firmwareConsole } from '../tools/firmware-boards.mjs';
 import { resolveFirmwareOptions, validateFirmwareOptions } from '../tools/firmware-options.mjs';
-import { firmwareBoardSdkconfig, mergeFirmwareSdkconfig, validateFirmwareBuildConfig } from '../tools/firmware-config.mjs';
+import { firmwareHeapCmake, validateFirmwareHeapCommands, firmwareBoardSdkconfig, mergeFirmwareSdkconfig, validateFirmwareBuildConfig } from '../tools/firmware-config.mjs';
 
 const targets = ['uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'];
 const levels = ['none', 'error', 'warn', 'info', 'debug', 'verbose'];
@@ -33,6 +33,8 @@ test('firmware CLI parses defaults and every supported build-option value', () =
 
 test('firmware CLI rejects invalid, missing and duplicate build options', () => {
 	for (const [flag, valid, invalid] of [
+		['--performance-profile', 'speed', ['fast', 'SPEED', '0', '']],
+		['--icache', '32k', ['16', '32KB', '64k', 'auto', '']],
 		['--opt', '2', ['4', 'fast', 'O2', '']],
 		['--core-debug-level', 'debug', ['DEBUG', 'warning', '4', '']],
 		['--cpu-frequency', 'highest', ['120', '240.0', '0240', '240MHz', 'fastest', '']],
@@ -48,7 +50,10 @@ test('firmware CLI rejects invalid, missing and duplicate build options', () => 
 test('firmware options default to info, highest supported CPU clock and disabled DFU', () => {
 	for (const target of targets) {
 		const board = firmwareBoard(target);
-		assert.deepEqual(resolveFirmwareOptions({}, board), { coreDebugLevel: 'info', cpuFrequencyMHz: 240, usbDfuOnBoot: false });
+		assert.deepEqual(resolveFirmwareOptions({}, board), {
+			coreDebugLevel: 'info', cpuFrequencyMHz: 240, usbDfuOnBoot: false,
+			performance: { profile: 'baseline', instructionCacheKiB: 16, dataCacheKiB: 32, heapOptLevel: 's', rustOptLevel: 's' },
+		});
 		for (const coreDebugLevel of levels) for (const cpuFrequency of ['highest', '80', '160', '240']) {
 			const settings = resolveFirmwareOptions({ coreDebugLevel, cpuFrequency }, board);
 			assert.equal(settings.coreDebugLevel, coreDebugLevel);
@@ -92,6 +97,11 @@ function resolvedConfig(board, options) {
 		ESP_DEFAULT_CPU_FREQ_MHZ: options.cpuFrequencyMHz,
 		...Object.fromEntries(frequencies.map(frequency => ['ESP_DEFAULT_CPU_FREQ_MHZ_' + frequency, frequency === options.cpuFrequencyMHz])),
 		SILICTS_USB_DFU_ON_BOOT: options.usbDfuOnBoot,
+		ESP32S3_INSTRUCTION_CACHE_SIZE: options.performance.instructionCacheKiB * 1024,
+		ESP32S3_INSTRUCTION_CACHE_16KB: options.performance.instructionCacheKiB === 16,
+		ESP32S3_INSTRUCTION_CACHE_32KB: options.performance.instructionCacheKiB === 32,
+		ESP32S3_DATA_CACHE_SIZE: 32768, ESP32S3_DATA_CACHE_32KB: true,
+		COMPILER_OPTIMIZATION_SIZE: true, SPIRAM_XIP_FROM_PSRAM: false,
 	};
 }
 
@@ -149,4 +159,62 @@ test('resolved firmware config rejects stale debug and CPU settings while legacy
 	const legacy = { ...config };
 	for (const key of Object.keys(legacy)) if (key.startsWith('LOG_') || key.startsWith('ESP_DEFAULT_CPU_FREQ_')) delete legacy[key];
 	assert.doesNotThrow(() => validateFirmwareBuildConfig(legacy, board, console));
+});
+
+test('firmware profiles isolate Rust caches and keep cache overrides separate from profiling and AOT', () => {
+	const board = firmwareBoard(targets[0]);
+	const initial = { CARGO_TARGET_DIR: 'local-target', CARGO_PROFILE_RELEASE_OPT_LEVEL: '3' };
+	for (const [profile, cache, kib, level] of [
+		['baseline', undefined, 16, 's'], ['baseline', '32k', 32, 's'],
+		['speed', undefined, 32, '2'], ['speed', '16k', 16, '2'],
+	]) {
+		const parsed = parseFirmware(['app.uvm', '--performance-profile', profile, '--opt', 'z', ...(cache ? ['--icache', cache] : [])]);
+		assert.equal(parsed.profile, undefined);
+		assert.equal(parsed.opt, 'z');
+		const settings = resolveFirmwareOptions(parsed, board);
+		const perf = settings.performance;
+		assert.deepEqual(perf, { profile, instructionCacheKiB: kib, dataCacheKiB: 32, heapOptLevel: level, rustOptLevel: level });
+		const port = firmwareConsole('usb', board);
+		assert.deepEqual(validateFirmwareOptions(settings, board, port), settings);
+		const config = firmwareBoardSdkconfig(board, port, settings);
+		assert.ok(config.includes('CONFIG_ESP32S3_INSTRUCTION_CACHE_' + kib + 'KB=y'));
+		assert.ok(config.includes('CONFIG_ESP32S3_INSTRUCTION_CACHE_' + (48 - kib) + 'KB=n'));
+		const env = firmwareRustEnvironment(initial, { performance: perf });
+		assert.equal(env.CARGO_PROFILE_RELEASE_OPT_LEVEL, level);
+		assert.equal(env.CARGO_TARGET_DIR.replaceAll('\\', '/'), level === '2' ? 'local-target/opt2' : 'local-target');
+		assert.match(env.RUSTFLAGS, /-Ctarget-feature=-s32c1i/);
+		assert.equal(firmwareHeapCmake(perf).includes('PRIVATE -O2'), level === '2');
+	}
+	assert.deepEqual(initial, { CARGO_TARGET_DIR: 'local-target', CARGO_PROFILE_RELEASE_OPT_LEVEL: '3' });
+});
+
+test('manifest validation rejects inconsistent performance profiles and stale cache selections', () => {
+	const board = firmwareBoard(targets[0]), port = firmwareConsole('uart', board);
+	const settings = resolveFirmwareOptions({ performanceProfile: 'speed' }, board);
+	for (const change of [{ profile: 'other' }, { rustOptLevel: 's' }, { heapOptLevel: 's' }, { instructionCacheKiB: 64 },
+		{ instructionCacheKiB: '32' }, { dataCacheKiB: 64 }, { extra: 0 }]) {
+		const performance = { ...settings.performance, ...change };
+		assert.throws(() => validateFirmwareOptions({ ...settings, performance }, board, port), /performance|icache/);
+	}
+	const config = resolvedConfig(board, settings);
+	assert.doesNotThrow(() => validateFirmwareBuildConfig(config, board, port, settings));
+	for (const change of [{ ESP32S3_INSTRUCTION_CACHE_SIZE: 16384 }, { ESP32S3_INSTRUCTION_CACHE_16KB: true },
+		{ ESP32S3_INSTRUCTION_CACHE_32KB: false }, { ESP32S3_DATA_CACHE_SIZE: 65536 }, { SPIRAM_XIP_FROM_PSRAM: true },
+		{ COMPILER_OPTIMIZATION_SIZE: false }]) {
+		assert.throws(() => validateFirmwareBuildConfig({ ...config, ...change }, board, port, settings), /cache|optimization/);
+	}
+});
+
+test('verification checks the effective optimization of every ESP-IDF heap source, including nested files', () => {
+	const board = firmwareBoard(targets[0]);
+	const baseline = resolveFirmwareOptions({}, board).performance;
+	const speed = resolveFirmwareOptions({ performanceProfile: 'speed' }, board).performance;
+	const other = { file: '/idf/components/driver/driver.c', command: 'gcc -Os -c driver.c' };
+	const one = { file: '/idf/components/heap/heap_caps.c', command: 'gcc -Os -O2 -c heap_caps.c' };
+	const two = { file: 'D:\\idf\\components\\heap\\tlsf\\tlsf.c', command: 'gcc -Os -O2 -c tlsf.c' };
+	assert.doesNotThrow(() => validateFirmwareHeapCommands([other, one, two], speed));
+	assert.throws(() => validateFirmwareHeapCommands([one, two], baseline), /heap optimization/);
+	assert.throws(() => validateFirmwareHeapCommands([other], speed), /heap optimization/);
+	assert.throws(() => validateFirmwareHeapCommands([one, { ...two, command: 'gcc -O2 -Os -c tlsf.c' }], speed), /heap optimization/);
+	assert.doesNotThrow(() => validateFirmwareHeapCommands([{ ...two, command: 'gcc -Os -c tlsf.c' }], baseline));
 });

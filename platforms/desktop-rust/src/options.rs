@@ -8,6 +8,7 @@ pub struct Options {
     pub audio: crate::audio::Settings,
     pub list_audio_devices: bool,
     pub budget: u64,
+    pub unchecked_types: bool,
     pub asset_cache_mib: u32,
     pub hardware: Option<String>,
     pub display: Option<(u32, u32)>,
@@ -20,7 +21,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n      [--audio system|silent] [--audio-input default|input:N|NAME]\n      [--audio-output default|output:N|NAME] [--native-registry PATH]\n  uvm-simulator --list-audio-devices\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\nSystem audio uses the OS default endpoints; capture/playback open only when requested.\nSmoke tests always use deterministic silent audio.\n--native-registry loads C/C++ libraries bound with `silicts bind` and built for this host.\n";
+    pub const HELP: &'static str = "SilicTS Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--unchecked-types] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n      [--audio system|silent] [--audio-input default|input:N|NAME]\n      [--audio-output default|output:N|NAME] [--native-registry PATH]\n  uvm-simulator --list-audio-devices\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\n--unchecked-types skips register checks for interpreter profiling only.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\nSystem audio uses the OS default endpoints; capture/playback open only when requested.\nSmoke tests always use deterministic silent audio.\n--native-registry loads C/C++ libraries bound with `silicts bind` and built for this host.\n";
 
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
@@ -28,6 +29,7 @@ impl Options {
             audio: crate::audio::Settings::default(),
             list_audio_devices: false,
             budget: uvm_runtime::DEFAULT_BUDGET,
+            unchecked_types: false,
             asset_cache_mib: 4,
             hardware: None,
             display: None,
@@ -50,6 +52,7 @@ impl Options {
                 }
                 match argument.as_str() {
                     "--gui" => options.gui = true,
+                    "--unchecked-types" => options.unchecked_types = true,
                     "--list-audio-devices" => options.list_audio_devices = true,
                     "--smoke-test" => options.smoke = true,
                     "--hardware" | "--display" | "--budget" | "--serial" | "--asset-cache-mib"
@@ -247,6 +250,12 @@ mod tests {
     use super::*;
     fn parse(values: &[&str]) -> Result<Options, String> {
         Options::parse(values.iter().map(|value| (*value).to_owned()))
+    }
+    #[test]
+    fn interpreter_checks_are_enabled_unless_profiling_is_requested() {
+        assert!(!parse(&["app.uvm"]).unwrap().unchecked_types);
+        assert!(parse(&["app.uvm", "--unchecked-types"]).unwrap().unchecked_types);
+        assert!(parse(&["app.uvm", "--unchecked-types", "--unchecked-types"]).is_err());
     }
     #[test]
     fn audio_device_listing_does_not_require_a_package() {

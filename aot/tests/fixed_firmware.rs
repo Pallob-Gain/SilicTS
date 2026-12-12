@@ -197,6 +197,72 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
 }
 
 #[test]
+fn fixed_shape_uses_firmware_dispatch_with_the_checked_host_loader() {
+    let bytes = package(None);
+    let fixture = Fixture::new(&bytes);
+    let result = fixture.run(&[
+        "--emit-llvm",
+        "host.ll",
+        "--emit-host",
+        "host.rs",
+        "--target-triple",
+        "x86_64-unknown-linux-gnu",
+        "--fixed-shape",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let program = Program::from_package(&Package::from_bytes(&bytes).unwrap()).unwrap();
+    let ir = fs::read_to_string(fixture.directory.join("host.ll")).unwrap();
+    assert_eq!(
+        ir,
+        emit_fixed_llvm(&program, "x86_64-unknown-linux-gnu").unwrap()
+    );
+    assert!(!ir.contains("uvm_aot_fast_enabled"));
+    let host = fs::read_to_string(fixture.directory.join("host.rs")).unwrap();
+    assert!(host.contains("headless::embedded_main(compiled_package)"));
+    assert!(host.contains("Package::from_reader(std::io::Cursor::new(bytes))?"));
+    assert!(host.contains(".fast_only()"));
+    assert!(!host.contains("from_fixed_aot_execution"));
+    assert!(!fixture.directory.join("host.fixed").exists());
+}
+
+#[test]
+fn fixed_shape_rejects_ambiguous_outputs_and_corrupt_packages() {
+    let fixture = Fixture::new(&package(None));
+    for options in [
+        vec!["--describe"],
+        vec!["--emit-llvm", "bad.ll", "--fixed-shape"],
+        vec!["--emit-llvm", "bad.ll", "--fixed-firmware"],
+        vec!["--emit-llvm", "bad.ll", "--emit-registration", "bad.rs"],
+        vec!["--emit-llvm", "bad.ll", "--emit-fixed-image", "bad.fixed"],
+    ] {
+        let mut args = vec!["--fixed-shape"];
+        args.extend(options);
+        let result = fixture.run(&args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--fixed-shape"));
+    }
+    let mut corrupted = package(None);
+    corrupted[12] ^= 1;
+    fs::write(&fixture.input, corrupted).unwrap();
+    let result = fixture.run(&[
+        "--fixed-shape",
+        "--emit-llvm",
+        "bad.ll",
+        "--emit-host",
+        "bad.rs",
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("checksum"));
+    for name in ["bad.ll", "bad.rs", "bad.fixed"] {
+        assert!(!fixture.directory.join(name).exists());
+    }
+}
+
+#[test]
 fn fixed_image_can_be_derived_alone_or_written_to_an_explicit_path() {
     let bytes = package(Some(7));
     let fixture = Fixture::new(&bytes);

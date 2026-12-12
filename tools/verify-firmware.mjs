@@ -12,7 +12,7 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, validateFirmwareFlashSelection } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
-import { validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
+import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareNetworkSelection } from './firmware-network-policy.mjs';
@@ -62,6 +62,10 @@ export async function verifyFirmware(directory,tools) {
 		resolvedConfig=config;
 		validateFirmwareMemoryConfig(config,board);
 		validateFirmwareBuildConfig(config,board,expected,buildOptions);
+		if(buildOptions?.performance) {
+			const commands=await assertFirmwareOutputPath(directory,join(directory,'build/compile_commands.json'));
+			validateFirmwareHeapCommands(JSON.parse(await readFile(commands,'utf8')),buildOptions.performance);
+		}
 	}
 	const layout=firmwareFlashLayout(manifest.flashLayout);
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));

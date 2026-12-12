@@ -16,6 +16,8 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         modern_values: false,
         name: "test".into(),
         registers,
+        #[cfg(not(target_os = "espidf"))]
+        register_reps: None,
         handler_at: vec![None; code.len()],
         handlers: Vec::new(),
         instruction_count: code.len(),

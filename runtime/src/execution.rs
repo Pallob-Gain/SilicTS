@@ -2,6 +2,17 @@
 use super::aot::{CompiledProgram, Context, OK, SUSPENDED, THROWN, TRAP};
 use super::*;
 
+#[cfg(not(target_os = "espidf"))]
+impl Package {
+    /// Skip repeat value checks only after the safe loader has verified every
+    /// register. This never changes type verification or execution semantics.
+    pub fn disable_register_checks_for_profiling(&mut self) {
+        for function in &mut self.functions {
+            function.register_reps = None;
+        }
+    }
+}
+
 struct SuspendedFrame {
     function: usize,
     registers: Vec<Option<Value>>,
@@ -229,6 +240,12 @@ impl Machine<'_> {
     }
 
     fn assign(&mut self, id: usize, value: Value) -> Result<()> {
+        // Arguments, catch slots and resume destinations are opaque in v38.
+        // Check each computed value in its owning frame before publishing it.
+        #[cfg(not(target_os = "espidf"))]
+        if self.compiled.is_none() {
+            self.functions[self.function_id].check_register(id, &value, self.failure_pc())?;
+        }
         if value.string_bytes() > MAX_STRING_BYTES {
             return Err("produced string exceeds 65536 bytes".into());
         }

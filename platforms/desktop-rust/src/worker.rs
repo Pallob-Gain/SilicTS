@@ -79,6 +79,7 @@ impl Worker {
         description: String,
         audio: crate::audio::Settings,
         natives: &'static [Binding],
+        unchecked_types: bool,
     ) -> Result<Self, String> {
         let control = ExecutionControl::default();
         let mailbox = Arc::new((
@@ -106,6 +107,7 @@ impl Worker {
                     send,
                     audio,
                     natives,
+                    unchecked_types,
                 )
             })
             .map_err(|error| format!("Cannot start application worker: {error}"))?;
@@ -302,11 +304,15 @@ fn run(
     send: mpsc::SyncSender<Reply>,
     audio: crate::audio::Settings,
     natives: &'static [Binding],
+    unchecked_types: bool,
 ) {
     // The same host-loaded descriptors as the UI thread's metadata package.
-    let mounted = load_package(&path, natives).and_then(|package| {
+    let mounted = load_package(&path, natives).and_then(|mut package| {
         if package.description_json() != description {
             return Err("Package metadata changed while opening; reopen the simulator".into());
+        }
+        if unchecked_types {
+            package.disable_register_checks_for_profiling();
         }
         let provider = if audio.enabled {
             package

@@ -52,7 +52,10 @@ export function parseAot(args) {
 	const seen = new Set();
 	for (let i = 0; i < args.length; i++) {
 		const argument = args[i];
-		if (names[argument]) {
+		if (argument === '--fixed-shape') {
+			if (result.fixedShape) throw new Error('Repeated AOT option: --fixed-shape');
+			result.fixedShape = true;
+		} else if (names[argument]) {
 			const key = names[argument];
 			if (seen.has(key)) throw new Error(`Repeated AOT option: ${argument}`);
 			seen.add(key);
@@ -172,6 +175,7 @@ export async function cargoNativeLinkArgs(target, { messages, quiet = true, buil
 /** Build a self-contained host executable. External asset pixels remain lazy sidecars. */
 export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
+	if (options.fixedShape !== undefined && typeof options.fixedShape !== 'boolean') throw new Error('fixedShape must be a boolean');
 	const input = resolve(options.input);
 	if (extname(input).toLowerCase() !== '.uvm') throw new Error('aot takes a compiled .uvm package; use build for TypeScript source');
 	const output = resolve(options.output ?? join(dirname(input), `${basename(input, extname(input))}${executableSuffix || '.native'}`));
@@ -217,7 +221,8 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
-		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple, ...nativeArgs]);
+		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
+			...(options.fixedShape ? ['--fixed-shape'] : []), ...nativeArgs]);
 		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
@@ -236,6 +241,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
+			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual',
 			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
 			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
 			nativeLibraries: native?.libraries ?? [],

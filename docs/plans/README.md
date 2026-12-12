@@ -187,17 +187,21 @@ Cautions:
 - The helper reads the Claude session folder. Without Claude its stage sections stop changing, so record progress in [changes.md §11](changes.md#11-entries).
 - The phase 2 and phase 3a scripts skip their board stages unless run with `args.board`. Run those checks by hand once the board is connected.
 
-## Where the work stands (Claude stopped at 13:30 local, 2026-12-11)
+## Current implementation status
 
-[NEXT.md](NEXT.md) holds the authoritative state at the stop. In short:
+See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es3c28p-typed-checks.md) for the performance, memory and behavior checks.
 
 | Workstream | Location | State | Patch |
 |---|---|---|---|
 | Phase 1: stripped fixed image, no boot checksums | main checkout | done, tested, board-verified | `out/overnight/phase-1.patch` |
-| Phase 2: batched ticks, fast-only fixed dispatch, guard rules, HTTP server gate | main checkout (on top of phase 1) | code complete, reviewed, fixed, tested; board check pending | `out/overnight/phase-2.patch` |
-| Phase 3a: runtime hot paths, class/for-of compiler step | integrated in main; source worktree retained | isolated AOT checks and integrated Rust/build verification passed; physical gates pending | `out/overnight/phase-3a.patch` |
+| Phase 2: batched ticks, fast-only fixed dispatch, guard rules, HTTP server gate | main checkout (on top of phase 1) | integrated and tested, combined board checks recorded below | `out/overnight/phase-2.patch` |
+| Phase 3a: runtime hot paths, class/for-of compiler step | integrated in main; source worktree retained | integrated and tested, speed settings available as an opt-in | `out/overnight/phase-3a.patch` |
 | Stage P (type flow, pruning) | integrated in main | reviewed and checked; final combined suite pending | `out/overnight/phase-P.patch` |
-| S1a (sound source rules) | integrated into main; source worktree retained | source, Rust, isolated LLVM parity and basic-board firmware checks passed; full npm and GUI/audio hardware gates remain | `out/s1a-main-merge/phase-s1a.patch` |
+| S1a (sound source rules) | integrated into main; source worktree retained | local checkpoint `afa23a52e`, display and offline playback checks complete | `out/s1a-main-merge/phase-s1a.patch` |
+| S1b register proofs | main checkout | experimental compiler switch, independent verifier, checked desktop modes and firmware benchmarks | [format](../spec/package-v38.md) |
+| ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
+
+The full npm sequence, live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 
 The user authorized a local checkpoint commit after the S1a merge checks; nothing is to be pushed or published. The starting base commit was `448b9fda5` on branch `dev`. The worktrees' base tree, `58a09847fc286616fefad011c1ed2b5c1c142370`, is that commit plus `out/overnight/phase-1.patch` and `examples/benchmark/main.ts`. The FFI-backed SNTP and WebSocket client std modules are already in `448b9fda5` and are not pending.
 

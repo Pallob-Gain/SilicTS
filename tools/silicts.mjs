@@ -16,10 +16,11 @@ function help() {
 	console.log(`SilicTS embedded application tools
 
   node tools/silicts.mjs targets
-  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [-o OUTPUT.uvm]
-  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
+  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version 37|38] [-o OUTPUT.uvm]
+  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
                          [--opt 0|1|2|3|s|z] [--profile] [--test-mode]
+                         [--performance-profile baseline|speed] [--icache 16k|32k]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
@@ -29,7 +30,7 @@ function help() {
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
                          [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
   node tools/silicts.mjs run PACKAGE.uvm [--headless | --gui] [--click WIDGET_ID ...]
-                         [--budget INSTRUCTIONS] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
+                         [--budget INSTRUCTIONS] [--unchecked-types] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
                          [--hardware esp32s3|desktop] [--display WIDTHxHEIGHT]
                          [--asset-cache-mib 1..64]
                          [--audio system|silent] [--audio-input DEVICE] [--audio-output DEVICE]
@@ -38,6 +39,8 @@ function help() {
 
 build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
 build removes classes and class members that whole-program type flow proves are never used;
+--package-version 38 enables experimental typed register metadata. 37 forces the previous format.
+--unchecked-types skips interpreter register checks for profiling. Package verification always runs.
 --no-prune keeps every class and class member, for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
@@ -47,6 +50,8 @@ Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB
 --console none disables application console I/O. Builds never flash a connected device.
 Firmware defaults: core debug level info, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.
 Firmware --opt selects application LLVM optimization (default 2); s/z favor smaller code.
+Firmware --performance-profile speed selects a 32 KiB instruction cache, heap -O2 and Rust opt-level 2.
+The baseline profile keeps 16 KiB and size optimization. --icache overrides either cache choice.
 Firmware --profile enables optional function timing; console profile reports timings, memory and stack.
 Firmware --test-mode adds console snapshot, click, change, input, touch and serial commands for automated
 board tests. Production firmware reads no console input; only --test-mode, --profile and
@@ -102,7 +107,7 @@ function parse(argv) {
 	const options = { command, clicks: [], serial: [] };
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i];
-		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir", "--audio", "--audio-input", "--audio-output"].includes(arg)) {
+		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir", "--package-version", "--audio", "--audio-input", "--audio-output"].includes(arg)) {
 			const value = rest[++i];
 			if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
 			if (arg === "--audio" || arg === "--audio-input" || arg === "--audio-output") {
@@ -121,6 +126,10 @@ function parse(argv) {
 			} else if (arg === "--budget") {
 				if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error("Budget must be a positive safe integer");
 				options.budget = Number(value);
+			} else if (arg === "--package-version") {
+				if (options.packageVersion !== undefined) throw new Error("Duplicate option: --package-version");
+				if (value !== "37" && value !== "38") throw new Error("Package version must be 37 or 38");
+				options.packageVersion = Number(value);
 			} else if (arg === "--assets") {
 				if (!["embedded", "external"].includes(value)) throw new Error("Assets must be embedded or external");
 				options.assets = value;
@@ -156,6 +165,11 @@ function parse(argv) {
 		else if (arg === "--gui") options.gui = true;
 		else if (arg === "--smoke-test") options.smoke = true;
 		else if (arg === "--no-prune") options.noPrune = true;
+		else if (arg === "--unchecked-types") {
+			if (command !== "run") throw new Error("--unchecked-types is only supported by run");
+			if (options.uncheckedTypes) throw new Error("Duplicate option: --unchecked-types");
+			options.uncheckedTypes = true;
+		}
 		else if (arg === "--list-audio-devices") {
 			if (options.listAudioDevices) throw new Error('Duplicate option: --list-audio-devices');
 			options.listAudioDevices = true;
@@ -178,6 +192,7 @@ function parse(argv) {
 	if (command !== "build" && options.output) throw new Error("--output is only supported by build");
 	if (command !== "build" && options.assets) throw new Error("--assets is only supported by build");
 	if (command !== "build" && options.publicDir) throw new Error("--public-dir is only supported by build");
+	if (command !== "build" && options.packageVersion !== undefined) throw new Error("--package-version is only supported by build");
 	if (command !== "build" && options.noPrune) throw new Error("--no-prune is only supported by build");
 	if (command !== "build" && options.target) throw new Error("--target is only supported by build; the package already declares its target");
 	if (command === "inspect" && (options.headless || options.gui || options.smoke || options.clicks.length || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("inspect accepts only a package and optional --runtime");
@@ -358,7 +373,7 @@ async function main() {
 		const { resolveTarget } = await import("../hardware/catalog.mjs");
 		if (options.target) resolveTarget(options.target);
 		const { compileFileArtifact } = await import("../compiler/index.mjs");
-		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune });
+		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune, packageVersion: options.packageVersion });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
 		await publishArtifact(output, artifact);
@@ -403,11 +418,13 @@ async function main() {
 	const nativeArgs = natives ? ["--native-registry", natives.registry] : [];
 	if (options.headless || (withoutDisplay && !options.gui)) {
 		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : []), ...nativeArgs];
+		if (options.uncheckedTypes) args.push("--unchecked-types");
 		await runHeadless(executable, args, options.clicks);
 		return;
 	}
 	const args = [options.input];
 	if (options.gui) args.push("--gui");
+	if (options.uncheckedTypes) args.push("--unchecked-types");
 	for (const mapping of options.serial) args.push("--serial", mapping);
 	if (options.budget) args.push("--budget", String(options.budget));
 	if (options.hardware) args.push("--hardware", options.hardware);

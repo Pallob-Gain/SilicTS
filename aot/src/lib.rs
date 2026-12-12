@@ -163,7 +163,7 @@ pub fn emit_fixed_llvm(program: &Program, triple: &str) -> Result<String, String
 enum Dispatch {
     /// `uvm_aot_fast_enabled` selects `_fast` or the per-instruction `_strict`.
     Dual,
-    /// Fixed firmware: the exported function is the fast body itself.
+    /// Fixed firmware and its desktop test shape export the fast body itself.
     FastOnly,
 }
 
@@ -529,12 +529,36 @@ pub fn emit_host_with_registries(
     registry_module: Option<&Path>,
     async_registry_module: Option<&Path>,
 ) -> Result<String, String> {
-    let mut out = emit_registration_with_registries(
+    let registration = emit_registration_with_registries(
         program,
         package_path,
         registry_module,
         async_registry_module,
     )?;
+    finish_host(registration, host_module)
+}
+
+/// Link the firmware's fast-only LLVM shape into a desktop test host.
+/// The host still loads a complete package through the checked desktop loader.
+/// Pair this registration with `emit_fixed_llvm` for the same verified program.
+pub fn emit_fixed_shape_host_with_registries(
+    program: &Program,
+    package_path: &Path,
+    host_module: &Path,
+    registry_module: Option<&Path>,
+    async_registry_module: Option<&Path>,
+) -> Result<String, String> {
+    let registration = emit_registration_impl(
+        program,
+        package_path,
+        registry_module,
+        async_registry_module,
+        Registration::Checked(Dispatch::FastOnly),
+    )?;
+    finish_host(registration, host_module)
+}
+
+fn finish_host(mut out: String, host_module: &Path) -> Result<String, String> {
     let host_module = host_module
         .to_str()
         .ok_or("host module path is not UTF-8")?;
@@ -562,7 +586,7 @@ pub fn emit_registration_with_registries(
         package_path,
         registry_module,
         async_registry_module,
-        None,
+        Registration::Checked(Dispatch::Dual),
     )
 }
 
@@ -596,7 +620,7 @@ pub fn emit_fixed_registration_with_registries(
         image_path,
         registry_module,
         async_registry_module,
-        Some(image),
+        Registration::Firmware(image),
     )
 }
 
@@ -696,14 +720,25 @@ fn emit_fixed_image(out: &mut String, image_path: &str, image: &[u8]) {
     .unwrap();
 }
 
+// A stripped firmware image always implies fast-only lowering. Host parity
+// builds can exercise the same dispatch without trusting a stripped image.
+enum Registration<'a> {
+    Checked(Dispatch),
+    Firmware(&'a [u8]),
+}
+
 fn emit_registration_impl(
     program: &Program,
     package_path: &Path,
     registry_module: Option<&Path>,
     async_registry_module: Option<&Path>,
-    fixed: Option<&[u8]>,
+    registration: Registration<'_>,
 ) -> Result<String, String> {
     program.validate()?;
+    let (fixed, dispatch) = match registration {
+        Registration::Checked(dispatch) => (None, dispatch),
+        Registration::Firmware(image) => (Some(image), Dispatch::FastOnly),
+    };
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     let kernels = scalar::kernels(program);
     let property_kernels = property::kernels(program);
@@ -802,9 +837,11 @@ fn emit_registration_impl(
             writeln!(out, "        ({id}, PropertyKernel {{ version: {}, operation: {}, instructions: {}, operation_pc: {}, return_pc: {}, key_copies: {} }}),", kernel.version, kernel.operation, kernel.instructions, kernel.operation_pc, kernel.return_pc, kernel.key_copies).unwrap();
         }
     }
-    // Fixed firmware links `emit_fixed_llvm` output, which has no strict
-    // explicit-budget path; the declaration makes the runtime reject budgets.
-    let fast_only = if fixed.is_some() { ".fast_only()" } else { "" };
+    // Both fast-only targets must reject budgets before mounting.
+    let fast_only = match dispatch {
+        Dispatch::Dual => "",
+        Dispatch::FastOnly => ".fast_only()",
+    };
     writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

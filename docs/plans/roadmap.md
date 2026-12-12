@@ -68,14 +68,14 @@ Line numbers quoted in the designs refer to commit `448b9fda5`. The phase 1-3a e
 
 | # | Item | Status | Where | Main win |
 |---|---|---|---|---|
-| 1 | Phase 1: stripped fixed image, no boot checksums | done (uncommitted) | main checkout | VA image −196,864 B (measured, build) |
-| 2 | Phase 2: S0.1 fast-only dispatch, S0.3-style batched ticks, S0.2 guard rules, HTTP server gate | in progress (review-fix stage; board check deferred) | main checkout | VA image 3,958,304 → 3,658,528 B (measured, build; preliminary); no per-instruction ticks |
-| 3 | Phase 3a: f4 configuration found; runtime hot paths; decorator-free classes; for-of index loop | in progress (compiler step cut off; review, fixes and board check pending) | worktree `SilicTS-p3` | f4: method-call −75%, json −64% (measured); class-field-read 155 → 31-35 µs (est.) |
-| 4 | Merge phases 2 and 3a and P+S1a, combined board check, f4 as a builder setting | next | main checkout | f4 for every app (measured on the benchmark) |
+| 1 | Phase 1: stripped fixed image, no boot checksums | integrated | main checkout | VA image −196,864 B (measured, build) |
+| 2 | Phase 2: S0.1 fast-only dispatch, S0.3-style batched ticks, S0.2 guard rules, HTTP server gate | integrated, combined board measurements recorded | main checkout | VA image 3,958,304 → 3,658,528 B (measured, build; preliminary); no per-instruction ticks |
+| 3 | Phase 3a: f4 configuration found; runtime hot paths; decorator-free classes; for-of index loop | integrated, combined board measurements recorded | main checkout | f4: method-call −75%, json −64% (measured); class-field-read 155 → 31-35 µs (est.) |
+| 4 | Merge phases 2 and 3a and P+S1a, combined board check, f4 as a builder setting | in progress | main checkout | [speed profile and results](es3c28p-typed-checks.md) |
 | 5 | Phase 3b: shared `Str` (S0.4), frame arena (S0.5), optional interim kernels | later; partly obsolete | main checkout | string cases −40..−85% (est.) |
-| 6.1 | P: whole-program type flow and pruning | in progress | worktree `SilicTS-s1` | VA image −254,672 B on the phase-1 base (measured, build; agent's figure, unverified); planned −93.6 KB of functions plus about 72 KB (est.) |
-| 6.2 | S1a: sound rules as compile errors | queued in the S1 workflow; starts after P | worktree `SilicTS-s1` | soundness (enabler) |
-| 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | next on the typed route | — | enabler |
+| 6.1 | P: whole-program type flow and pruning | integrated | main checkout | VA image −254,672 B on the phase-1 base (measured, build; agent's figure, unverified); planned −93.6 KB of functions plus about 72 KB (est.) |
+| 6.2 | S1a: sound rules as compile errors | integrated | main checkout | soundness (enabler) |
+| 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked mode available by opt-in | main checkout | enabler |
 | 6.4 | S1c: one guard-free native body per function | later | — | VA flash −0.75-0.9 MB (est.) |
 | 6.5 | S2a: typed heap, structs, classes, interfaces | later | — | class-field-read 155 µs (measured, default cache) → 0.05-0.1 µs (est.) |
 | 6.6 | S2b: typed JSON decode | later | — | 3 KiB event 0.5 s → 0.05-0.2 ms (est.) |
@@ -116,7 +116,7 @@ strings: S0.4 (phase 3b) → S2c → S3a       arrays: S1b → S2a → S2c
 
 ## 1. Phase 1: stripped fixed image, no boot checksums
 
-**Status:** done, tested and board-checked; uncommitted. The patch is `out/overnight/phase-1.patch`.
+**Status** — Integrated in the local checkpoint, tested and board-checked. The historical patch is `out/overnight/phase-1.patch`.
 
 **Goal:** fixed AOT firmware links a stripped image (`SFXI`, [AOT ABI v5](../spec/aot-abi-v5.md) descriptor v2) instead of the `.uvm` package. It no longer re-verifies on the device what the builder already verified; the ESP-IDF bootloader's SHA-256 check covers image integrity.
 
@@ -163,7 +163,8 @@ After the 11 review fixes (see [status/reports/strip-fixed-firmware-image/](stat
 
 ## 2. Phase 2: native quick wins (S0.1-S0.3 and the HTTP server gate)
 
-**Status:** in progress.
+**Status** — Integrated in the local checkpoint. See [the combined checks](es3c28p-typed-checks.md). The following bullets describe the earlier review.
+
 - Implementation and both reviews are done.
 - The fix stage (`fix:review-findings`, workflow `phase2-native-quick-wins`) was running its node test batches at the last snapshot; it may have been cut off. Node batch 2 ended at 12:30 with 6 failed and 6 cancelled tests, all timeouts or cancellations under load; batch 3 was rerunning those files one at a time (changes.md §5.5).
 - The board check and the evidence check are deferred until the board is connected.
@@ -294,7 +295,7 @@ The Task B implementer ran `cargo fmt` over the aot and runtime crates by mistak
 
 ## 3. Phase 3a: board configuration experiments and dynamic hot paths
 
-**Status:** in progress, in worktree `E:/Software projects/Other projects/SilicTS-p3`. Its base is HEAD + phase 1 + the benchmark example, with the base tree id in `out/overnight/p3-base-tree.txt`. Workflow `phase3a-hot-paths`.
+**Status** — Integrated in the main checkout. The prior worktree `SilicTS-p3` remains available for the stack probe and historical measurements. The notes below describe the original workflow.
 
 | Stage | State |
 |---|---|
@@ -437,7 +438,7 @@ The real applications have no `for-of` (critique M6), so #4 mostly helps the ben
 
 ## 4. Merge, combined board check, and f4 as a builder setting
 
-**Status:** next, after phases 2 and 3a and P+S1a each finish their review and fix stages.
+**Status** — Merge complete. The first [board checks](es3c28p-typed-checks.md) and opt-in profile are available. Live Wi-Fi checks and automatic cache selection remain open.
 
 **Goal:** one tree with phases 1, 2 and 3a and stages P+S1a, verified together on the desktop and the board. The f4 configuration becomes a proper builder setting.
 
@@ -476,7 +477,7 @@ The real applications have no `for-of` (critique M6), so #4 mostly helps the ben
 
 ### 4.2 Combined board check
 
-This runs once the user says the board is connected. Follow [How to verify on the board](#how-to-verify-on-the-board).
+The [first integrated checks](es3c28p-typed-checks.md) cover the benchmark, Buffer, timers, stack, Widgets, Display, Smart Hub, offline Music and a local HTTP client. Wi-Fi association, remote HTTP/WebSocket traffic and playback headroom with the radio active still need measurement. Follow [How to verify on the board](#how-to-verify-on-the-board).
 
 1. **Benchmark, default configuration:** at least 25 rounds after round 1. Compare with the [phase-1 baseline](#the-phase-1-baseline-board-measured), and with the phase-2 and phase-3a numbers if those were taken.
 2. **Benchmark with f4:** compare with the [f4 table](#the-f4-configuration-board-measured), which used phase-1 code. This separates the code wins from the configuration win.
@@ -493,6 +494,8 @@ This runs once the user says the board is connected. Follow [How to verify on th
 - **Gate note:** timing gates apply to I32 builds only; default-cache phase-2 and phase-3a numbers are reported, not gated. If this check is the first board run after several merged phases and a gate fails, bisect with the saved firmware folders (`out/p1/*`, `out/p2*`, `E:/Software projects/Other projects/SilicTS-p3/out/fw/*`, rebuilt with I32 where needed) before reverting anything.
 
 ### 4.3 f4 as a builder setting
+
+The [opt-in firmware profile](../firmware-guide.md#firmware-performance-profiles) implements the configuration and manifest checks below. Automatic selection and the fallback threshold are pending.
 
 **Goal:** every ESP32-S3 firmware gets the f4 speedup by default (the README's settled decision), with a safe fallback when an application cannot spare the RAM.
 
@@ -679,7 +682,7 @@ The rules are explained in [design/sound-types-study.md](design/sound-types-stud
 
 ### 6.1 P: whole-program type flow and pruning
 
-**Status:** in progress, in worktree `E:/Software projects/Other projects/SilicTS-s1`. Its base is HEAD + phase 1 + the benchmark example, with the base tree id in `out/overnight/s1-base-tree.txt`. The workflow is `stage-s1a-p-sound-types`. At the last snapshot the stage `impl:typeflow-P` was building the VA firmware to measure pruning; it may have been cut off. By 12:50 local it had measured the VA firmware (3,958,464 → 3,703,792 B on the phase-1 base), passed its batch A rerun 438/438 without `language-compatibility`, and was running `test:aot` (changes.md §7.4; unverified until its report exists).
+**Status** — Integrated in the main checkout with S1a. The following worktree notes describe the earlier Stage P development.
 
 So far the worktree has:
 - `compiler/typeflow.mjs` and `tests/typeflow.test.mjs`, both new;
@@ -730,7 +733,7 @@ So far the worktree has:
 
 ### 6.2 S1a: sound rules as compile errors
 
-**Status:** S1a is integrated into the main working checkout, with the source worktree retained. Both any and unknown are rejected. Main SDK/project checks, all 42 example compilations, 322 focused source/interpreter tests and 39 class tests pass. The merged Rust workspace passes 806 tests with 3 intentional ignores. Core LLVM cases pass across the full run and focused correction rerun; SSR O0/O2 parity and the basic-board firmware build/verification pass. The final default-argument fix passes 217 sound-type tests. See NEXT.md and out/s1a-main-merge/; full npm and GUI/audio hardware gates remain. This stage establishes source contracts; it does not remove MCU language-operation helpers.
+**Status:** S1a is integrated into the main working checkout, with the source worktree retained. Both any and unknown are rejected. Main SDK/project checks, all 42 example compilations, 322 focused source/interpreter tests and 39 class tests pass. The merged Rust workspace passes 806 tests with 3 intentional ignores. Core LLVM cases pass across the full run and focused correction rerun; SSR O0/O2 parity and the basic-board firmware build/verification pass. The final default-argument fix passes 217 sound-type tests. See [NEXT.md](NEXT.md) and the [board checks](es3c28p-typed-checks.md) for follow-up verification and remaining gates. This stage establishes source contracts; it does not remove MCU language-operation helpers.
 
 **Goal:** every unsound construct is a compile error, so later stages can trust the types completely. The same compiler gives the same errors for the simulator and the board.
 
@@ -790,7 +793,7 @@ So far the worktree has:
 
 ### 6.3 S1b: UVM38 skeleton, panic and Option opcodes, verifier, checked mode
 
-**Status:** next on the typed route, after the merge (item 4).
+**Status** — [UVM38](../spec/package-v38.md) is opt-in. The first increment covers register representations, host verification, checked interpretation, fixed-image stripping and argument-window reuse. ABI v8 and fixed descriptor v2 are unchanged. The typed panic and Option instructions, poll placement proofs and typed call boundaries are still pending. Keep normal version selection until that work and the migration tests pass.
 
 **Goal:** the bytecode becomes a typed IR (UVM38, magic `UVMc`), checked by an independent verifier. The simulator runs it in checked typed-register mode, so typed bugs trap on the desktop exactly as they would on the board.
 
@@ -821,9 +824,10 @@ So far the worktree has:
 
 **`POLL` against what phase 2 built:** phase 2 implemented checkpoints (a deferred instruction counter of at most 256, settled by `uvm_aot_checkpoint` at compiler-placed check sites) and a `#[repr(C)]` position record from `uvm_aot_enter`, not design S0.3's interrupt word. Define `POLL` as a compiler-placed checkpoint site that the AOT lowers to phase 2's checkpoint, not as design S0.3's interrupt-word poll. The verifier's "missing back-edge `POLL`" check then checks the same placement rule as phase 2's (every loop, and at most 256 instructions apart on every path).
 
-**Prerequisites not delivered by phase 2:**
-- `uvm-aot --fixed-shape` (design S0.3: emit the firmware code shape on the host for tests) does not exist. Panic parity "in desktop fixed-shape AOT" needs it, so S1b must add it.
-- A `--package-version 37` compiler switch (the rollback below) does not exist either; S1b adds it.
+**Delivered prerequisites**
+
+- `uvm-aot --fixed-shape` emits the firmware dispatch shape for host parity tests.
+- `--package-version 37` forces the previous package format and `--package-version 38` selects the experimental format.
 
 **Tests:**
 - **Unit:** `runtime/src/typed/verify_tests.rs` negative cases; a checked-mode trap on a hand-corrupted type table.

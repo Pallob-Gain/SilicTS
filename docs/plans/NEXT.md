@@ -2,7 +2,22 @@
 
 # Native-performance checkpoint
 
-## S1a integrated and scoped merge validation complete
+## First S1b increment on the main checkout
+
+The local S1a checkpoint is `afa23a52e` on `dev`. This follow-up remains uncommitted. Continue in SilicTS, with SilicTS-s1 and SilicTS-p3 retained for reference. Do not publish.
+
+- [UVM38](../spec/package-v38.md) is opt-in via `--package-version 38`. The default still selects a package format by features. `--package-version 37` forces the previous format. A second implementation in Rust verifies all register claims before host execution or AOT generation. Desktop interpretation checks writes by default. `--unchecked-types` disables only the repeat checks. Fixed firmware strips the type section. A `Dyn` slot holds a legacy representation that lacks a stronger proof. It grants no permission for source `any`, `unknown` or unchecked casts.
+- The compiler can pass an existing contiguous argument window to a call and omit a provably dead implicit return. Preserve the canonical accessor helper layout and reachable fallback returns. See [the board results](es3c28p-typed-checks.md) for the initial regression, correction, test scope and RAM costs.
+- The compiler, simulator and builder have separate switches. The desktop `--fixed-shape` AOT option selects firmware-style dispatch for tests. The ESP32-S3 `--performance-profile speed` option selects the f4 settings. Keep the baseline profile available and defer automatic selection until the RAM threshold and voice-assistant policy are agreed.
+- Local evidence lives under `out/home-s1/`. The ES3C28P on COM46 was left running the typed production benchmark. The user confirmed both buttons and brightness on the physical panel. The offline Music and HTTP tests do not cover Wi-Fi association, playback while connected, remote clients or WebSocket traffic. The full npm sequence is still pending.
+
+### Continue with S1b
+
+1. Implement panic and Option behavior with matching source locations and failures in the interpreter, host fixed-shape AOT and test firmware. Start with non-null unwrap. Preserve branches, catch/finally rules and source PCs. Test invalid indexing, legal append, growth and missing keys separately.
+2. Introduce typed signatures, explicit boundary conversions and verified poll placement. Preserve the existing checkpoint batching and 256-instruction bound. Keep verifier data out of fixed MCU images.
+3. Re-run the [stage gates](roadmap.md#63-s1b-uvm38-skeleton-panic-and-option-opcodes-verifier-checked-mode) before changing package defaults. Guard-free native bodies and direct typed layouts remain S1c and S2 work.
+
+## Prior S1a integration and scoped validation
 
 S1a is integrated into the main SilicTS working checkout. The user has authorized a local checkpoint commit of the completed work; no push or publication is authorized. Continue S1b work in main. Retain SilicTS-s1 as a backup; do not continue a second implementation there. Main retains the earlier Phase 3a/P changes. Before-merge backups and the initial integration patch are in out/s1a-main-merge/; final corrections are in the main working files.
 
@@ -14,7 +29,7 @@ The separate basic-board buffer firmware built and passed verification: 726128 a
 
 S1a establishes source contracts. Next: S1b typed IR/verifier, then S1c/S2 direct native lowering. Language-operation helpers and necessary bounds/representation guards remain until the corresponding proofs and lowering land. Two conservative generic/default inference limitations are documented in docs/sound-types.md.
 
-COM8 remains the last verified basic ESP32-S3 N16R8 port (formerly COM3). The previous buffer firmware passed startup/reset correctness 28/28 twice. GUI/audio COM46 checks remain deferred.
+COM8 remains the last verified basic ESP32-S3 N16R8 port (formerly COM3). The previous buffer firmware passed startup/reset correctness 28/28 twice. See the current ES3C28P results above for the later COM46 checks.
 
 ## Earlier checkpoint history
 

@@ -1,20 +1,8 @@
 // uVM prototype code. A project license has not yet been selected.
 import { encodeRegExpProgram } from './regexp.mjs';
+import { writeRegisterTypes } from './types.mjs';
 
-export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE: 3,
-	ADD: 4, SUB: 5, MUL: 6, DIV: 7, MOD: 8, EQ: 9, LT: 10, LE: 11,
-	NOT: 12, NEG: 13, JUMP: 14, JUMP_FALSE: 15, RETURN: 16, TEXT: 17,
-	LOG: 18, GPIO_WRITE: 19, GPIO_READ: 20, SERIAL_READ: 21, SERIAL_WRITE: 22,
-	NEW_ERROR: 23, ERROR_MESSAGE: 24, ERROR_NAME: 25, IS_ERROR: 26, THROW: 27, LOG_ERROR: 28,
-	SERIAL_DATA: 29, BUFFER_LENGTH: 30, BUFFER_GET: 31, BUFFER_TEXT: 32,
-	CALL: 33, GPIO_HANDLE: 34, NATIVE_CALL: 35,
-	CLOSURE: 36, CELL: 37, CELL_GET: 38, CELL_SET: 39, INVOKE: 40,
-	ASYNC_CALL: 41, AWAIT: 42, PROMISE_NEW: 43, PROMISE_RESOLVE: 44, PROMISE_REJECT: 45,
-	SET_TIMER: 46, CLEAR_TIMER: 47, DATE_NOW: 48, MONOTONIC_US: 49,
-	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54,
-	VALUE_OP: 55, INVOKE_ARRAY: 56, INVOKE_METHOD: 57, INVOKE_METHOD_ARRAY: 58,
-	PROMISE_OP: 59, PRIMITIVE: 60,
-	GENERATOR_CALL: 61, GENERATOR_START: 62, GENERATOR_YIELD: 63, GENERATOR_RESUME: 64 });
+export { OP } from './opcodes.mjs';
 
 export function crc32(bytes) {
 	let crc = 0xffffffff;
@@ -191,7 +179,7 @@ export function encodePackage(program) {
 		| (Number(touchOrientation?.swapXY === true) << 2);
 	// Every GUI package carries compiled binary widget style/configuration records (UVM37).
 	if (program.widgets.length && !program.application) throw new Error('GUI packages require an application bootstrap');
-	const version = Math.max(program.minimumVersion ?? 1, program.widgets.length ? 37 : 1, program.application?.audio ? 28 : 1, program.application?.boardPolicy ? 26 : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
+	const version = Math.max(program.packageVersion ?? 1, program.minimumVersion ?? 1, program.widgets.length ? 37 : 1, program.application?.audio ? 28 : 1, program.application?.boardPolicy ? 26 : 1, program.application?.uarts?.length ? 3 : program.application ? 2 : 1,
 		touchFlags ? 20 : 1, program.application?.peripherals?.some(p => p.kind === 'encoder' || p.kind === 'encoder-generator') ? 22 : 1);
 	writer.u16(program.widgets.length);
 	for (const widget of program.widgets) {
@@ -396,11 +384,12 @@ export function encodePackage(program) {
 			writer.u8(audio.speakerChannels); writer.u8(audio.microphoneChannels);
 		}
 	}
+	if (version === 38) writeRegisterTypes(writer, program);
 	const payload = writer.finish();
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 37 ? 'UVMb' : version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === 38 ? 'UVMc' : version === 37 ? 'UVMb' : version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

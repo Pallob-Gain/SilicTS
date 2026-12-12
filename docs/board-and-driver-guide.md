@@ -100,6 +100,8 @@ Explicit memory uses frozen board-policy version 3. The package preserves the fl
 
 ## Build and upload
 
+The board describes physical memory. Pick a [firmware performance profile](firmware-guide.md#firmware-performance-profiles) separately when linking the application. On ESP32-S3, `--performance-profile speed` trades 16 KiB of internal RAM capacity for a larger instruction cache and changes Rust and heap optimization. Recheck stack and heap headroom on the device, especially with networking or audio enabled.
+
 ```powershell
 node tools/silicts.mjs build examples/widgets/main.ts --target ./boards/my-panel-board.json --assets external -o out/my-panel.uvm
 node tools/silicts.mjs firmware out/my-panel.uvm --console usb -o out/my-panel-device

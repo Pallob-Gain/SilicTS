@@ -47,6 +47,11 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 	settings.CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT = 'y';
 	for (const level of CORE_DEBUG_LEVELS.slice(1)) settings[`CONFIG_LOG_MAXIMUM_LEVEL_${level.toUpperCase()}`] = 'n';
 	for (const frequency of [80, 160, 240]) settings[`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`] = frequency === buildOptions.cpuFrequencyMHz ? 'y' : 'n';
+	if (buildOptions.performance) {
+		for (const size of [16, 32]) {
+			settings['CONFIG_ESP32S3_INSTRUCTION_CACHE_' + size + 'KB'] = buildOptions.performance.instructionCacheKiB === size ? 'y' : 'n';
+		}
+	}
 	settings.CONFIG_SILICTS_USB_DFU_ON_BOOT = buildOptions.usbDfuOnBoot ? 'y' : 'n';
 	return Object.entries(settings).map(([key, value]) => `${key}=${value}`).join('\n') + '\n';
 }
@@ -114,6 +119,21 @@ export function validateFirmwareBuildConfig(config, board, console, buildOptions
 		throw new Error('Generated ESP-IDF flash size disagrees with the board profile');
 	}
 	if (buildOptions) {
+		const performance = buildOptions.performance;
+		if (performance) {
+			const size = performance.instructionCacheKiB;
+			if (config.ESP32S3_INSTRUCTION_CACHE_SIZE !== size * 1024
+				|| [16, 32].some(kib => config['ESP32S3_INSTRUCTION_CACHE_' + kib + 'KB'] !== (kib === size))) {
+				throw new Error('Resolved ESP32-S3 instruction cache disagrees with the firmware manifest');
+			}
+			if (config.ESP32S3_DATA_CACHE_SIZE !== performance.dataCacheKiB * 1024
+				|| config.ESP32S3_DATA_CACHE_32KB !== true || config.SPIRAM_XIP_FROM_PSRAM === true) {
+				throw new Error('Firmware profiles require a 32 KiB data cache and PSRAM XIP disabled');
+			}
+			if (config.COMPILER_OPTIMIZATION_SIZE !== true) {
+				throw new Error('Firmware profiles require ESP-IDF size optimization outside the heap component');
+			}
+		}
 		const level = CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel);
 		if (config.LOG_DEFAULT_LEVEL !== level || config.LOG_MAXIMUM_LEVEL !== level
 			|| config.LOG_MAXIMUM_EQUALS_DEFAULT !== true
@@ -129,4 +149,22 @@ export function validateFirmwareBuildConfig(config, board, console, buildOptions
 			throw new Error('Generated Arduino core debug level disagrees with the firmware manifest');
 		}
 	}
+}
+
+// The project sets -Os globally. Override only the heap component after project()
+// has created its CMake target. Do not change ESP-IDF's cached sources.
+export function firmwareHeapCmake(performance) {
+	if (performance.heapOptLevel === 's') return '';
+	return 'idf_component_get_property(silicts_heap_lib heap COMPONENT_LIB)\n'
+		+ 'target_compile_options(${silicts_heap_lib} PRIVATE -O2)\n';
+}
+
+// GCC applies the last -O flag. Kconfig only describes the project-wide flag,
+// so also check what CMake actually generated for every ESP-IDF heap source.
+export function validateFirmwareHeapCommands(commands, performance) {
+	const heap = commands.filter(entry => /[/\\]components[/\\]heap[/\\].+\.c$/.test(entry.file));
+	if (!heap.length || heap.some(entry => {
+		const flags = entry.command?.match(/(?:^|\s)-O(?:[0-3sgz]|fast)?(?=\s|$)/g);
+		return flags?.at(-1).trim() !== '-O' + performance.heapOptLevel;
+	})) throw new Error('ESP-IDF heap optimization disagrees with the firmware manifest');
 }

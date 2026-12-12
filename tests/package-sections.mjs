@@ -105,6 +105,10 @@ export function packageSections(bytes) {
 		sections.audio = offset;
 		if (u8()) { string(); offset += 22; }
 	}
+	if (version >= 38) {
+		sections.types = offset; offset += 4;
+		for (let count = u16(); count > 0; count--) { const slots = u16(); offset += slots * 2; }
+	}
 	assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
 	assert.ok(offset <= bytes.length, 'Section offsets must stay inside the package');
 	return sections;
