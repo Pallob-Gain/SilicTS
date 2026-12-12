@@ -1680,3 +1680,12 @@ Adding disabled calls to a base method, an accessor, an override and an
 unused subclass left the verified board package byte-identical. The 11
 pruning tests passed, including both actual ELF and firmware binary checks.
 All 42 public-template example packages still match.
+
+### S2c · current-index callback coverage
+
+The full suite found that the old negative case for `source[i]` was now
+eligible for the dense map path. The new positive case checks the compact
+source, absence of a closure and the result `2,4`. An alternate index
+`source[1 - i]` still exercises the general path. The two affected files
+from the full run, including the async iterator checks, passed 76 of 76
+tests when run together after the corrections.

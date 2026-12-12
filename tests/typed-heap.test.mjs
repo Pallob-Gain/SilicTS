@@ -868,13 +868,22 @@ test('dense number map preserves ordinary escaping results and excludes callback
 	await checkOutput(t, result.binary, ['10,21,32 3', '6 3 2,4,12']);
 });
 
+test('dense number map can read the current element through the callback source', async t => {
+	const result = compile(`
+		const d = [1, 2]; console.log(d.map((x, i, source) => x + source[i]).join(','));
+	`);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST).length, 1);
+	assert.ok(!result.all.some(i => i.op === OP.CLOSURE));
+	await checkOutput(t, result.binary, ['2,4']);
+});
+
 test('dense number map requires a closed source and a bounded capture-free number expression', () => {
 	const result = compile(`
 		const offset = 4;
 		const a = [1, 2]; console.log(a.map(x => x + offset).join(','));
 		const b = [1, 2]; const alias = b; console.log(b.map(x => x * 2).join(','), alias.join(','));
 		const c = [1, 2]; console.log(c.map(x => x++).join(','));
-		const d = [1, 2]; console.log(d.map((x, i, source) => x + source[i]).join(','));
+		const d = [1, 2]; console.log(d.map((x, i, source) => x + source[1 - i]).join(','));
 		const e = [1, 2]; console.log(e.map(x => u8(x)).join(','));
 		const f = [1, 2]; console.log(f.map(x => x + 1, {}).join(','));
 	`);
