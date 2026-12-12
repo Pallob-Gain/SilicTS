@@ -4,7 +4,7 @@
 
 This folder holds the plans and the change log for the SilicTS native-performance work started in December 2026. It is written so that another agent (for example Codex) or a person can continue it without the original conversation.
 
-**If you are taking over from Claude, start with [NEXT.md](NEXT.md):** it lists exactly what was pending when Claude stopped.
+**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. The tracked checkout contains the current plan, design notes, tests and hardware measurements.
 
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.
@@ -199,9 +199,9 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | Stage P (type flow, pruning) | integrated in main | reviewed, integrated and rechecked after strict decorator fixture fixes | `out/overnight/phase-P.patch` |
 | S1a (sound source rules) | integrated into main; source worktree retained | local checkpoint `afa23a52e`, display and offline playback checks complete | `out/s1a-main-merge/phase-s1a.patch` |
 | S1b register proofs | main checkout | UVM38 CLI builds, independent verifier, checked desktop modes and firmware benchmarks | [format](../spec/package-v38.md) |
-| S2a–S2d | main checkout | Closed records, direct module receivers, typed JSON, range widening, native numeric lookups, ordered cursors and selective feature gates in progress | [Package](../spec/package-v38.md) |
-| S3a–S3b | main checkout | Nested native scalar calls, contiguous argument ranges, string ownership transfers, lifted scalar captures and direct widget arguments in progress | [ABI](../spec/aot-abi-v9.md) |
-| S4–S5 | main checkout | Sparse suspensions, ready continuations, deferred spills, bounded block reuse, flash layout tables and Xtensa arithmetic in progress | [Progress and remaining work](roadmap.md#611-s4-typed-async-and-generator-frames) |
+| S2a–S2d | main checkout | Sealed and mixed records, finite method targets, typed JSON, dense numeric Map lookups, ordered cursor projections and guarded list loops | [Package](../spec/package-v38.md) |
+| S3a–S3b | main checkout | Nested scalar calls, staged references, shared unwind paths, synchronous frame reuse, lifted captures and ABI2 shims | [ABI](../spec/aot-abi-v9.md) |
+| S4–S5 | main checkout | Sparse suspensions, private iterator and timer continuations, bounded block reuse, grouped records, flash tables and host panic symbols | [Measurements](es3c28p-typed-checks.md#native-performance-follow-up) and [remaining work](roadmap.md#611-s4-typed-async-and-generator-frames) |
 | Cycle collection | main checkout | Verified omission for acyclic programs and advisory field and capture diagnostics. Mixed-graph analysis remains open. | [Memory](../memory-stability.md#proving-that-a-collector-can-be-omitted) |
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |

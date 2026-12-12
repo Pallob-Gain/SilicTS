@@ -2,22 +2,13 @@
 
 # Native-performance roadmap
 
-This is the single ordered plan for the native-performance work. It lists every planned item, finished or not, in the order the work should go.
+Use the [remaining work by stage](#remaining-work-from-s2a-to-s5) to resume development. Update the relevant stage status and [change log](changes.md) when work lands. [The design directory](design/) retains the reasoning behind the original plan.
 
-Related documents:
-- [README.md](README.md): the direction, the settled decisions and the rules for whoever continues.
-- [changes.md](changes.md): what has landed.
-- [design/](design/): the full designs and the evidence behind them.
-- [status/live-status.md](status/live-status.md): where each running workflow stopped.
-
-**Keeping this file current.** When an item's state changes, update its **Status** line here and add an entry to changes.md. When a plan changes, change it here first.
-
-Historical state at the 2026-12-11 18:19 UTC snapshot (superseded by NEXT.md): phase 1 is done, phases 2 and 3a and stages P/S1a are partly done, and the board is not connected. Nothing is committed. The base commit is `448b9fda5` on branch `dev`.
-
-"Cut off" below means "in progress or cut off" at that snapshot: the stage's agent was either still running or stopped by a usage limit. Check [status/live-status.md](status/live-status.md) before resuming anything.
+The original December 11 snapshot used `448b9fda5` as its base. References to work cut off in that snapshot are historical. The current checkout includes the integrated Phase 2, Phase 3a and strict typing work. Local workflow logs and raw board captures are optional evidence.
 
 ## Contents
 
+- [Remaining work from S2a to S5](#remaining-work-from-s2a-to-s5)
 - [Conventions](#conventions)
 - [Overview](#overview)
 - [Dependency order](#dependency-order)
@@ -35,6 +26,50 @@ Historical state at the 2026-12-11 18:19 UTC snapshot (superseded by NEXT.md): p
 - [Why this design was chosen](#why-this-design-was-chosen)
 - [How to verify on the board](#how-to-verify-on-the-board)
 - [Known risks and open questions](#known-risks-and-open-questions)
+
+## Remaining work from S2a to S5
+
+The December 12 milestone on `dev` reaches S5 for selected programs.
+The remaining items below are required follow-up work. Earlier dates,
+worktrees, proposed flags, estimates and rollback instructions describe
+the original design. Use [NEXT.md](NEXT.md) for the active checkout,
+[changes.md](changes.md#native-performance-follow-up) for the tested
+implementation and [the ES3C28P report](es3c28p-typed-checks.md#native-performance-follow-up)
+for measured baselines. A working build can still take a managed path.
+
+| Stage | What to do next | How to tell it is complete |
+|---|---|---|
+| S2a · classes and objects | Extend fixed layouts to persistent module instances and more mixtures of scalars and references. Emit dispatch tables for override sets that cannot be reduced to one target. | Inspect generated code for fixed offsets and direct or indexed calls. Exercise inherited initializers, overrides, object identity, getter effects and retained instances with [class plans](../../tests/class-native-plans.test.mjs) and [array storage](../../tests/retained-layout-aot.test.mjs). |
+| S2b · typed JSON | Measure realistic request bodies and retained results, including PSRAM-backed input. Compare ordered fields, reordered fields and escaped strings. Keep validation at the input boundary. | Verify schema, exact integer, error offset and memory pressure behavior with [schema tests](../../tests/json-schema.test.mjs) and [native decoding](../../tests/json-aot.test.mjs). Record decode latency and peak memory separately from I/O. |
+| S2c · sequences and collections | Extend native callbacks and iteration to more aliases, observable results and resizing cases. Determine where a resize invalidates a borrowed span. | Verify order, snapshot length, mutation, exhaustion, subview bounds and identity. Inspect [cursor projections](../../tests/collection-projections-aot.test.mjs), [dense lookups](../../tests/collection-dense-aot.test.mjs) and [stack operations](../../tests/number-list-pair-aot.test.mjs). |
+| S2d · firmware dependencies | Narrow the remaining property, prototype and conversion dependencies by operation. Audit linked symbols across representative firmware, including a field-only program and a dynamic-property program. | [Feature checks](../../tests/firmware-features.test.mjs) and the firmware verifier must reject unused helpers. Confirm required prototype and dynamic behavior remains available. Include the full example link and smoke matrix when authorized. |
+| S3a · calls and references | Keep verified references in SSA across calls. Prove more borrowed parameters and results. Track the last required owner on normal, return, throw and panic edges and update stack estimates. | Inspect generated IR for removed register operations. Compare [reference calls](../../tests/reference-calls.test.mjs), [quota parity](../../tests/quota-parity.test.mjs) and [stack estimates](../../tests/thread-stacks.test.mjs) across executors. Measure full-depth stack use and allocations on hardware. |
+| S3b · closures and bindings | Extend native capture layouts to mutable cells and typed event callbacks. Separate synchronous borrows from callback state that must outlive the caller. | Check [ABI2 imports](../../tests/native-direct-abi.test.mjs), callback mutation, exceptions, nested callbacks, reset and disposal. Measure a real widget event and verify its handler runs once. |
+| S4 · async and generators | Extend typed continuations to more custom protocols and escaping results. Keep actual suspension, failure, cleanup and queued jobs observable. | Compare [private async steps](../../tests/iterator-inline-async.test.mjs) and [general iterators](../../tests/iterator-generators-aot.test.mjs). Verify queued reactions, iterator close and cancellation. Report first response, warmed throughput and scheduler delay separately. |
+| S5 · memory and flash | Evaluate broader owner-local pools, stack placement for more proven local records, composite flash constants, string-enum promotion and additional host-decoded panic sites. | Measure time first, then peak internal RAM, PSRAM and stack, then application plus assets. Check memory pressure, reset and [source diagnostics](../../tests/source-debug.test.mjs) with matching metadata. Reject changes that save space by slowing execution. |
+
+### Suggested next implementation
+
+Start with S3a since reference lifetimes also constrain S2a, S3b and S4.
+Use [call-window proofs](../../aot/src/ir.rs) and
+[reference staging](../../aot/src/scalar/refs.rs) as the starting point.
+Choose a synchronous borrow whose lifetime ends before the next mutation
+or suspension. Prove it from the verified program and test one success
+and one rejected case. Keep the current selective release policy until a
+replacement passes the [hardware gates](#gate-rules). Releasing every
+temporary previously slowed unrelated loops.
+
+During review, the raw JSON decoder's use of `u16::from_str_radix`
+also surfaced a pre-existing boundary case. The invalid JSON string
+`"\u+041"` can pass as a signed hex escape. Add a rejection test for
+both decoding paths and require exactly four hex digits in
+[the raw parser](../../runtime/src/values.rs) and its UTF-16 reference test.
+The typed decoder already validates individual digits.
+
+Track the [cycle collector](#7-hybrid-cycle-collection) separately.
+Preserve deterministic releases and prove acyclic programs can omit it.
+Candidate tracking for mixed graphs and the weak-reference decision are
+still open.
 
 ## Conventions
 
@@ -66,29 +101,31 @@ Line numbers quoted in the designs refer to commit `448b9fda5`. The phase 1-3a e
 
 ## Overview
 
+The S2a–S5 timings compare the [December 12 benchmark images](es3c28p-typed-checks.md#native-performance-follow-up) on the same board. The detailed stage descriptions below also retain original design estimates for context.
+
 | # | Item | Status | Where | Main win |
 |---|---|---|---|---|
 | 1 | Phase 1: stripped fixed image, no boot checksums | integrated | main checkout | VA image −196,864 B (measured, build) |
 | 2 | Phase 2: S0.1 fast-only dispatch, S0.3-style batched ticks, S0.2 guard rules, HTTP server gate | integrated, combined board measurements recorded | main checkout | VA image 3,958,304 → 3,658,528 B (measured, build; preliminary); no per-instruction ticks |
 | 3 | Phase 3a: f4 configuration found; runtime hot paths; decorator-free classes; for-of index loop | integrated, combined board measurements recorded | main checkout | f4: method-call −75%, json −64% (measured); class-field-read 155 → 31-35 µs (est.) |
-| 4 | Merge phases 2 and 3a and P+S1a, combined board check, f4 as a builder setting | in progress | main checkout | [speed profile and results](es3c28p-typed-checks.md) |
+| 4 | Merge phases 2 and 3a and P+S1a, combined board check, f4 as a builder setting | integrated | main checkout | [speed profile and results](es3c28p-typed-checks.md) |
 | 5 | Phase 3b: shared `Str` (S0.4), frame arena (S0.5), optional interim kernels | later; partly obsolete | main checkout | string cases −40..−85% (est.) |
 | 6.1 | P: whole-program type flow and pruning | integrated | main checkout | VA image −254,672 B on the phase-1 base (measured, build; agent's figure, unverified); planned −93.6 KB of functions plus about 72 KB (est.) |
 | 6.2 | S1a: sound rules as compile errors | integrated | main checkout | soundness (enabler) |
 | 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked operations in current builds | main checkout | enabler |
 | 6.4 | S1c: one guard-free native body per function | Implemented for current UVM38 builds | main checkout | VA application −350,784 B on the same package |
-| 6.5 | S2a: typed heap, structs, classes, interfaces | in progress | main checkout | class-field-read 155 µs (measured, default cache) → 0.05-0.1 µs (est.) |
-| 6.6 | S2b: typed JSON decode | in progress | main checkout | 3 KiB event 0.5 s → 0.05-0.2 ms (est.) |
-| 6.7 | S2c: native lists, bytes, strings, loops | in progress | main checkout | element access 6-10 cycles (est.) |
-| 6.8 | S2d: gate legacy machinery out of UVM38 firmware | in progress | main checkout | runtime −40-150 KB (est.) |
-| 6.9 | S3a: native calling convention, SSA references, Rule L | in progress | main checkout | call 15-40 cycles (est.) |
-| 6.10 | S3b: typed closures, callbacks, native shims | in progress | main checkout | closure call about 1 µs (est.) |
-| 6.11 | S4: typed async and generator frames | in progress | main checkout | task RAM 2.8 KB → 0.1-0.3 KB (est.) |
-| 6.12 | S5: measured refinements | in progress | main checkout | small alloc+free 5-12 µs → 0.3-1 µs (est.) |
-| 7 | Hybrid cycle collection | later (a P follow-up or the first step of S2a, then S2a/S2d) | — | no collector linked for acyclic apps |
-| 8 | Typed JSON | later (= S2b) | — | see 6.6 |
-| 9 | Strings plan | later (S0.4, S2c, S3a) | — | string constants cost 0.1-0.2 µs, then 1-2 cycles (est.) |
-| 10 | Arrays plan | later (S1b, S2a, S2c) | — | C++-like indexing (est.) |
+| 6.5 | S2a · typed heap and classes | Selected layouts and dispatch targets | main checkout | Retained construction 15.063 → 9.879 µs |
+| 6.6 | S2b · typed JSON | Schema decoding implemented, live workloads pending | main checkout | Typed 1 KiB parse 88.734 → 48.766 µs |
+| 6.7 | S2c · sequences and collections | Selected loops and numeric keys | main checkout | Varying-key Map lookup at 256 entries 7.492 → 1.188 µs |
+| 6.8 | S2d · firmware pruning | Verified exclusions, link audit pending | main checkout | Field-only builds can omit the packed allocator |
+| 6.9 | S3a · native calls and references | Partial, next priority | main checkout | Proven borrow windows, shared unwind and staged arguments |
+| 6.10 | S3b · closures and native shims | Selected captures, events and signatures | main checkout | Direct ABI2 shims and reusable synchronous callback storage |
+| 6.11 | S4 · typed async and generators | Private paths and compact frames | main checkout | Warmed 512-value stream 3.859 → 2.760 µs/value |
+| 6.12 | S5 · measured refinements | Selected pools and static tables | main checkout | Extended benchmark application −19,664 bytes, isolated async +3,952 bytes |
+| 7 | Hybrid cycle collection | Partial | main checkout | Verified omission for acyclic programs, mixed graphs pending |
+| 8 | Typed JSON design | See S2b | main checkout | Input validation, direct stores and error results |
+| 9 | Strings design | See S2c, S3a and S5 | main checkout | Constant borrowing, aligned scans and switch specialization |
+| 10 | Arrays design | See S1b, S2a and S2c | main checkout | Native access within proven bounds |
 | 11 | Other planned work | various | — | see the item table |
 
 ## Dependency order
@@ -897,7 +934,7 @@ So far the worktree has:
 
 ### 6.5 S2a: typed heap, structs, classes, interfaces, methods
 
-**Status** — Closed scalar class instances use fixed field offsets, including eligible instances retained in arrays. A sealed construction site can reserve one body and emit native stores. The compiler can replace suitable local, loop-carried and startup-only module objects with registers and resolve finite constructor choices. Mixed records can combine packed scalars with managed references. Eligible private consumers of a module instance share a direct receiver, including a single local `const` alias. General persistent module storage, unrestricted mixed layouts and full virtual dispatch tables remain open.
+**Status** — Closed scalar class instances use fixed field offsets, including eligible instances retained in arrays. A sealed construction site can reserve one body and emit native stores. The compiler can replace suitable local, loop-carried and startup-only module objects with registers and resolve finite constructor choices. Mixed records can combine packed scalars with managed references. Eligible private consumers of a module instance share a direct receiver, including a single local `const` alias. The compiler also handles selected inherited initializers, mixed constructor parameters and closed sets of overrides. An array publication can transfer its last temporary directly into an existing slot. General persistent module storage, unrestricted mixed layouts and full virtual dispatch tables remain open.
 
 **Goal:** objects have fixed layouts in one typed heap used by both executors, and calls are direct. This replaces property lookup, shapes and dictionaries for typed code.
 
@@ -969,11 +1006,11 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.6 S2b: typed JSON decode
 
-**Status** — The [typed decoder](../collections-guide.md#typed-json-input) accepts UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. The compiler shares schemas, selects ordered direct stores for eligible records and prebuilds bounded flat literal records. A four-byte ASCII scan, borrowed key comparisons and lazy duplicate tracking reduce work on dynamic input. Byte, shape and quota checks still apply. Live service measurements remain open.
+**Status** — The [typed decoder](../collections-guide.md#typed-json-input) accepts UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. The compiler shares schemas, selects ordered direct stores for eligible records and prebuilds bounded flat literal records. Flat records can stage unchanged arguments and charge one bounded transaction. Long plain strings use aligned four-byte scans and defer the rest of their fingerprint until it is needed. The decoder checks ordered keys against the actual input before publishing fresh results. The speed profile can reuse an unobserved previous result after assignment. Byte, shape and quota checks still apply. Live service measurements remain open.
 
 ### 6.7 S2c: native lists, bytes, strings, loops
 
-**Status** — Dense lists, numeric callback loops, packed reads and writes and ordinary numeric buffer views have native paths. Proven windows preserve subview offsets and skip redundant bounds checks. Map and Set use insertion-ordered cursors and an adaptive index. The compiler can project a private next result, cache a loop-invariant lookup at first use and pass changing single-use numeric keys to native lookups. A growing sum no longer discards proven integer bounds for independent counters. Generic callbacks, observable iterator results and aliasing or resizing loops retain checked paths.
+**Status** — Dense lists, numeric callback loops, packed reads and writes and ordinary numeric buffer views have native paths. Proven windows preserve subview offsets and skip redundant bounds checks. Map and Set use insertion-ordered cursors and an adaptive index. The compiler can project a private next result, cache a loop-invariant lookup at first use and pass changing single-use numeric keys to native lookups. A growing sum no longer discards proven integer bounds for independent counters. Eligible dense numeric lookups reuse a verified receiver. A guarded cursor step projects numeric values into native arithmetic. An isolated numeric push followed by an unobserved matching pop can forward the value after one checked pass, subject to the live memory limit. Generic callbacks, observable iterator results and aliasing or resizing loops retain checked paths.
 
 **Goal:** arrays, buffers and strings are accessed like C++: dense, with known element kinds and hoisted bounds checks. See items [9](#9-strings) and [10](#10-arrays).
 
@@ -1032,7 +1069,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.9 S3a: native calling convention, SSA references, Rule L
 
-**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. General reference SSA, broader borrowing and shared unwind ladders remain open.
+**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. Fixed code can stage stable reference arguments at first use, forward eligible borrowed results and share unwind paths. General reference SSA and unrestricted borrowing remain open.
 
 **Goal:** native references live in SSA registers, with inline retain and release, +0 borrowed parameters, `fastcc` typed calls, and string constants as flash addresses.
 
@@ -1072,7 +1109,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.10 S3b: typed closures, cells, callbacks, native shims, LVGL bindings
 
-**Status** — Selected local arrows and read-only scalar captures use direct native entries with capture arguments and shared function bodies. Widget handlers transfer captures and inputs directly to callee slots. Bindings and owner turns reuse masks. Mutable capture cells, general typed callback entry points and direct native shims for all signatures remain open.
+**Status** — Selected local arrows and read-only scalar captures use direct native entries with capture arguments and shared function bodies. Widget handlers transfer captures and inputs directly to callee slots. Bindings and owner turns reuse masks. Verified ABI2 imports get direct signature-specific shims. Synchronous callbacks can reuse the caller's register allocation while retaining separate frame boundaries. Mutable capture cells and general typed event entry points still use managed storage.
 
 **Win (est.):** closure call about 1 µs; `timer.getMicroseconds` 19 µs → 60-150 cycles; widget binding refresh without `display()` allocation.
 
@@ -1102,7 +1139,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.11 S4: typed async and generator frames
 
-**Status** — Sparse resumable frames pack scalars at their verified widths. Small settlements stay inline. Eligible counted generators lower to loops, and proven private async iteration skips redundant protocol work while retaining a real await. A resumed owner can reuse its frame when no Promise job is ahead of it. Verified scalar loops defer spills until suspension or a managed consumer. General protocols, escaping results and unproved continuations retain managed state.
+**Status** — Sparse resumable frames pack scalars at their verified widths. Small settlements stay inline. Eligible counted generators lower to loops, and proven private async iteration skips redundant protocol work while retaining a real await. A resumed owner can reuse its frame when no Promise job is ahead of it. Verified scalar loops defer spills until suspension or a managed consumer. Directly awaited scalar resolutions, eligible timer callbacks and private conditional iterator steps can avoid allocation. Actual promise turns, capacity checks and async-from-sync ordering remain observable. General protocols, escaping results and unproved continuations retain managed state.
 
 **Win (est.):**
 - no boxing on resume (77-117 registers in the VA's `open`, `reply` and `talk`);
@@ -1129,7 +1166,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.12 S5: measured refinements
 
-**Status** — The speed profile reuses bounded scalar and numeric list blocks and an eligible JSON record. Fixed firmware borrows immutable registration tables, strings, layouts and suspension masks. Pools containing only scalar literals, linked strings, symbols and record descriptors are built at compile time. Two same-sized scalar blocks may share the existing 256-byte reuse budget. [Board measurements](es3c28p-typed-checks.md) cover the actual costs. General pooling, composite constant tables, additional string-enum promotion and host-only panic text remain open.
+**Status** — The speed profile reuses bounded scalar and numeric list blocks and an eligible JSON record. Fixed firmware borrows immutable registration tables, strings, layouts and suspension masks. Pools containing only scalar literals, linked strings, symbols and record descriptors are built at compile time. Two same-sized scalar blocks may share the existing 256-byte reuse budget. [Board measurements](es3c28p-typed-checks.md) cover the actual costs. The speed profile can group four scalar records per backing allocation with a bounded allowance for holes. Non-BigInt ESP-IDF builds pack exact numeric payloads on four-byte boundaries. Literal switches support a second collision-free projection and lazy loop-invariant dispatch. [Host panic symbols](../debugging-and-profiling.md) are optional for six fatal typed traps. General pooling, composite constant tables, further string-enum promotion and other diagnostic strings remain open.
 
 | Refinement | Win (est.) |
 |---|---|

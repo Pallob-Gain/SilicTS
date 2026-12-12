@@ -539,7 +539,7 @@ owns all references needed by any continuation. This applies to dense and
 sparse frames, including a settled await and repeated generator yields.
 
 [SavedRegisters](../../runtime/src/async_state.rs) considers packing only
-pending awaits and generator starts with 32–256 slots. It keeps a dense
+pending awaits and generator starts with 16–256 slots. It keeps a dense
 frame for an already-ready await, a later generator yield or any case
 where sparse storage would save less than half the slot bytes. A failed
 reservation also keeps the dense frame. Failure to allocate the restored

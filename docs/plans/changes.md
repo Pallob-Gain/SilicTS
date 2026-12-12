@@ -20,12 +20,12 @@ The current work is in the main checkout on `dev`. The local S1a checkpoint is `
 | Work | State | Evidence |
 |---|---|---|
 | Phase 3a configuration | Optional speed profile implemented in main | [ES3C28P measurements and tradeoffs](es3c28p-typed-checks.md) |
-| S2b typed JSON | In progress | [Schema decode](../collections-guide.md#typed-json-input) with typed and recoverable results |
-| S2c sequences | In progress | Dense lists, numeric map, checked byte access and string selection |
-| S2d firmware | In progress | Verified feature selection and descriptor dispatch pruning |
-| S3a–S3b | In progress | Shared scalar kernels, lifetime proofs, final-use strings and local arrows |
-| S4–S5 | In progress | Sparse suspension, one-block reuse and native Xtensa scaling |
-| S2a typed fields | In progress on `dev` | Closed scalar layouts and native field loops. [Package v38](../spec/package-v38.md) |
+| S2a typed fields | Proven layouts and targets | Closed scalar and mixed layouts, finite overrides, native stores and retained array construction. [Package v38](../spec/package-v38.md) |
+| S2b typed JSON | Checked schema and flat object paths | [Schema decode](../collections-guide.md#typed-json-input), direct stores, bounded charges and unique storage reuse |
+| S2c sequences | Native loops where verified | Numeric Map and Set access, ordered cursors, checked byte spans, balanced stack loops and string dispatch |
+| S2d firmware | Selected dependencies | Verified feature selection and descriptor dispatch pruning |
+| S3a–S3b | Proven references and signatures | Staged borrows, callback arena reuse and ABI2 shims. [ABI v9](../spec/aot-abi-v9.md) |
+| S4–S5 | Measured native paths | [Async checkpoints, grouped records, flash tables and optional host panic symbols](#native-performance-follow-up) |
 | S1c fixed code | Implemented for current UVM38 builds | [ABI v9](../spec/aot-abi-v9.md), 1,464 functions across 42 examples with zero strict duplicates. [Benchmark, timing exception and stack measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | S1b checked access and class specialization | Included in the S1c checkpoint | 826 Rust tests passed, 3 ignored, 28 focused tests passed, 42 example packages verified. [Board measurements](es3c28p-typed-checks.md#checked-access-and-class-specialization) |
 | S1b register representations | Committed locally at `e003d688b` | [UVM38](../spec/package-v38.md), 42 packages verified, 24 AOT tests and 60 focused tests passed, Rust 814 passed and 3 ignored |
@@ -1444,3 +1444,66 @@ archive from Espressif and verified its SHA-256 before a focused
 `node --test tests/audio-codec.test.mjs` run passed. The complete run
 used normal host linking. Use PowerShell environment assignments and a
 separate matching Cargo target directory for non-LTO host checks.
+
+## Native performance follow-up
+
+The ES3C28P measurements and comparison method are in the
+[board report](es3c28p-typed-checks.md#native-performance-follow-up).
+The compiler selects the specialized code. A cast alone cannot justify
+removing an observable operation or a safety check.
+
+### Implementation checkpoints on dev
+
+- `9cd853073` covers async iteration, typed JSON, class construction,
+  collections, borrowed references and selected native imports.
+  The compiler recognizes private iterator steps, proves when a ready
+  result can be discarded and avoids spilling unchanged scalar locals.
+  The owner still respects other jobs, the wait budget, cancellation,
+  exception edges and async-from-sync ordering. Timer wakeups and
+  checkpoints share the ESP32 owner's tick history.
+- For JSON the compiler can plan ordered fields and stage stable arguments.
+  The decoder checks the input and can charge a bounded transaction, with
+  exact accounting near pressure. Plain strings use aligned scans and
+  defer hashing the tail. The result retains normal identity and aliases.
+- Eligible classes with a finite set of declared implementations can use
+  direct targets. A sealed allocation immediately transferred into an
+  array can share storage with three other records. Each record retains
+  distinct ownership. In the speed profile, the heap bounds space
+  reserved for vacant scalar slots at 8 KiB per owner. This bound
+  excludes allocation headers and bookkeeping.
+- Numeric Map and Set lookups can use a verified dense receiver while it
+  is stable. Private cursor projections advance once. The fallback handles
+  mutation, different shapes and escaped results. Fixed native bindings
+  resolve each ABI2 signature at build time and check buffer aliasing.
+- `48f40281f` adds [optional host panic symbols](../debugging-and-profiling.md)
+  for six typed traps. The compact firmware form needs its matching host
+  metadata. The default retains readable diagnostics.
+- `56a652f5f` reuses synchronous callback storage and folds directly awaited
+  private scalar Promise resolutions. The await remains a real checkpoint.
+- `5de1de93a` isolates live loop registers, reuses a stable switch dispatch
+  after its first evaluation and forwards balanced numeric push/pop pairs
+  after the first checked pass. It also tightens JSON storage bounds and
+  reuses only a retired, uniquely held result. See the [ABI notes](../spec/aot-abi-v9.md)
+  for the guard and ownership rules.
+
+### Verification
+
+The speed-profile preflight passed 749 runtime tests and 118 AOT tests.
+Two focused Node batches passed 15 tests each. Offline compilation verified
+42 example packages. Xtensa Clang produced 42 objects containing 1,418
+application functions. Six registration checks covered fixed constant
+pools and selective inclusion of typed heap support. The board checks
+covered the three benchmark entries and a build with host panic symbols.
+No live account, microphone or external service was needed.
+
+The December 12 `npm test` run on the code through `5de1de93a` exited
+successfully. Strict type checking and the workspace build passed.
+Rust passed 1,065 tests with three opt-in microphone and speaker tests
+ignored. All 1,763 Node tests passed, with zero skipped or cancelled.
+The host checks required LLVM and used `CARGO_PROFILE_RELEASE_LTO=off`.
+That host override did not apply to the board measurements.
+
+General reference SSA, escaping asynchronous captures, unrestricted
+virtual dispatch and arbitrary composite flash constants remain outside
+these proofs. See the [remaining work by stage](roadmap.md#remaining-work-from-s2a-to-s5)
+for the next implementation tasks and acceptance checks.

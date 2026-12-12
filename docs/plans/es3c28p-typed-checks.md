@@ -721,3 +721,138 @@ bytes of text, rounded at the image boundary. The new linked table for
 994 constants alone occupies 23,864 bytes of read-only space. It lets
 the application borrow constant metadata from flash. The timing and
 memory differences include all intervening compiler and runtime changes.
+
+## Native performance follow-up
+
+The ES3C28P on COM46 ran all six images under the speed profile at
+240 MHz with 32 KiB instruction and data caches. These are medians of
+25 complete rounds per image, rounds 2 through 26. All six captures
+included every case with no reported assertion, panic or watchdog
+failure. Use the [benchmark instructions](../../examples/benchmark/README.md)
+to reproduce the three workloads. Times include the loop, in microseconds
+per operation or per value. `round-ms` is in milliseconds. Negative time
+changes mean faster execution. Each row compares SilicTS builds of the
+same workload. These measurements do not establish C++ parity.
+
+### Async iteration
+
+The new [async entry](../../examples/benchmark/async.ts) separates the
+first suspension from warmed throughput. Its earlier image, `async-ready1`,
+already included initial private iterator and scheduler changes. Comparing
+it with `async-final` isolates later work. The first row times an empty
+stream to completion inside a timer callback. The other rows divide by
+16 and 512 values respectively and include the closing await.
+
+| Case | Earlier | Current | Time change |
+|---|---:|---:|---:|
+| `async-first-us` | 227.000 | 116.000 | -48.9% |
+| `async-short-us` | 9.500 | 5.750 | -39.5% |
+| `async-steady-us` | 3.859 | 2.760 | -28.5% |
+
+A private iterator with an immediately available result can reuse the
+current frame when no other job must run first. Timers, pending I/O and
+queued Promise reactions still require scheduling. In the extended suite,
+the same short stream runs after a long CPU workload. One scheduler yield
+can dominate those 16 values. The end-to-end result below includes that
+delay. Use the isolated rows above to estimate warmed throughput.
+
+### Extended workload
+
+`bench-ranges` to `bench-final`. The fixed workload took 41.4% less
+time per round. The Map cases vary the key. Class construction stores
+256 distinct objects in an array and verifies identity and the sum.
+JSON input is created before timing. These cases measure repeated parses
+of the same valid shape with fresh observable results. Different input
+orders, malformed data and retained aliases can take the checked path.
+
+| Case | Earlier | Current | Time change |
+|---|---:|---:|---:|
+| `map-set-8` | 34.375 | 33.125 | -3.6% |
+| `set-add-8` | 32.375 | 23.375 | -27.8% |
+| `map-get-8` | 7.539 | 1.693 | -77.5% |
+| `map-has-8` | 5.402 | 1.312 | -75.7% |
+| `set-has-8` | 5.387 | 1.324 | -75.4% |
+| `map-for-of-8` | 17.207 | 6.629 | -61.5% |
+| `set-for-of-8` | 11.947 | 6.221 | -47.9% |
+| `map-keys-next-8` | 19.375 | 12.125 | -37.4% |
+| `map-set-64` | 18.422 | 17.594 | -4.5% |
+| `set-add-64` | 16.734 | 15.156 | -9.4% |
+| `map-get-64` | 7.492 | 1.232 | -83.6% |
+| `map-has-64` | 5.438 | 1.098 | -79.8% |
+| `set-has-64` | 5.419 | 1.107 | -79.6% |
+| `map-for-of-64` | 14.563 | 3.738 | -74.3% |
+| `set-for-of-64` | 9.371 | 3.389 | -63.8% |
+| `map-keys-next-64` | 9.828 | 6.094 | -38.0% |
+| `map-set-256` | 18.051 | 17.082 | -5.4% |
+| `set-add-256` | 16.355 | 14.902 | -8.9% |
+| `map-get-256` | 7.492 | 1.188 | -84.1% |
+| `map-has-256` | 5.386 | 1.069 | -80.2% |
+| `set-has-256` | 5.370 | 1.082 | -79.9% |
+| `map-for-of-256` | 14.283 | 3.391 | -76.3% |
+| `set-for-of-256` | 9.068 | 3.086 | -66.0% |
+| `map-keys-next-256` | 9.023 | 5.363 | -40.6% |
+| `class-local-read` | 0.559 | 0.531 | -5.0% |
+| `class-escaping-store` | 15.063 | 9.879 | -34.4% |
+| `json-parse-32B` | 34.938 | 28.016 | -19.8% |
+| `json-typed-32B` | 29.938 | 25.578 | -14.6% |
+| `json-parse-128B` | 41.391 | 31.719 | -23.4% |
+| `json-typed-128B` | 36.344 | 29.563 | -18.7% |
+| `json-parse-1024B` | 95.516 | 51.406 | -46.2% |
+| `json-typed-1024B` | 88.734 | 48.766 | -45.0% |
+| `generator-for-of` | 0.719 | 0.641 | -10.8% |
+| `async-for-await` | 86.500 | 73.750 | -14.7% |
+| `round-ms` | 185.838 | 108.939 | -41.4% |
+
+### Adaptive workload
+
+`bench-ranges-main` to `bench-final-main`. Add the empty loop time back
+to each adjusted result in its own round before taking the median. The
+adaptive suite changes its iteration counts, so total round time can rise
+as more operations fit in a batch. Only the last class result is observed
+and the Map key stays constant. Use the extended workload to assess actual
+retained allocations and varying-key lookups. The switch can reuse its
+first dispatch for a stable discriminant. The balanced stack loop can
+forward an unobserved value after its first checked iteration.
+
+| Case | Earlier | Current | Time change |
+|---|---:|---:|---:|
+| `empty-loop` | 0.648 | 0.649 | +0.2% |
+| `direct-call` | 0.715 | 0.716 | +0.1% |
+| `closure-call` | 0.652 | 0.653 | +0.2% |
+| `method-call` | 0.715 | 0.716 | +0.1% |
+| `class-field-read` | 0.702 | 0.703 | +0.1% |
+| `class-field-write` | 0.718 | 0.719 | +0.1% |
+| `object-field-read` | 0.702 | 0.703 | +0.1% |
+| `array-index-read` | 0.387 | 0.388 | +0.3% |
+| `array-index-write` | 0.607 | 0.608 | +0.2% |
+| `array-push-pop` | 7.524 | 1.301 | -82.7% |
+| `array-for-of` | 0.390 | 0.392 | +0.5% |
+| `string-equals` | 2.972 | 2.241 | -24.6% |
+| `string-switch-6` | 4.878 | 0.771 | -84.2% |
+| `string-concat` | 3.727 | 2.808 | -24.7% |
+| `map-get` | 0.671 | 0.671 | 0.0% |
+| `buffer-index-read` | 0.548 | 0.549 | +0.2% |
+| `buffer-readInt16LE` | 0.714 | 0.715 | +0.1% |
+| `class-allocation` | 0.649 | 0.650 | +0.2% |
+| `json-parse` | 44.012 | 23.683 | -46.2% |
+| `json-typed` | 42.157 | 23.305 | -44.7% |
+| `array-map-inclusive` | 1.891 | 1.895 | +0.2% |
+| `clock-read` | 3.192 | 3.128 | -2.0% |
+| `round-ms` | 1481.149 | 1495.773 | +1.0% |
+
+### Memory and flash
+
+All six builds reported 87,475 bytes of static internal RAM and zero
+external asset bytes. The table gives application bytes before merging
+the bootloader and partition table. Linker totals do not measure peak
+heap, PSRAM, stack use or audio underruns.
+
+| Workload | Earlier | Current | Change in bytes |
+|---|---:|---:|---:|
+| Isolated async | 664,112 | 668,064 | +3,952 |
+| Extended | 871,152 | 851,488 | −19,664 |
+| Adaptive | 922,912 | 898,304 | −24,608 |
+
+The isolated async image grew by 0.6%. The two larger images shrank.
+The results cover the benchmark firmware only. The Music, Widgets and
+live-service memory and latency figures need separate workload tests.
