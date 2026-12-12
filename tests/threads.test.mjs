@@ -169,9 +169,13 @@ test('Promise waits notify, signal, send and receive on the main thread without 
 		const queue=SignalQueue.create<{n:number}>({capacity:1});
 		const replies=SignalQueue.create<number>({capacity:4});
 		const notify=new Notify();const signal=new Signal<string>();
-		let ticks=0;const interval=setInterval(()=>{ticks++;},1);
+		// Establish owner progress causally. A sleeping worker can wake up
+		// before the first timer dispatch on a loaded host. If next() ever
+		// blocks the owner, this bounded rendezvous fails instead.
+		const started=new Notify();
+		let ticks=0;const interval=setInterval(()=>{if (++ticks===1) started.notify();},1);
 		const worker=Thread.spawn(()=>{
-			Thread.sleep(20);notify.notify();Thread.sleep(5);signal.signal('ready');
+			started.wait(3000);notify.notify();Thread.sleep(5);signal.signal('ready');
 			let sum=0;for(let i=0;i<3;i++){sum+=queue.pop(1000).n;}
 			for(let i=1;i<=3;i++){replies.push(i*10);}
 			replies.close();return sum;

@@ -1873,3 +1873,14 @@ on ES3C28P took 38.971 µs per operation versus 48.182 µs before. The same
 bytes. The application grew from 563,680 to 564,848 bytes, including the
 first use of the reference forwarding bridge. The ordinary function
 table still retained a callable body with no remaining direct callers.
+
+### Deterministic owner progress check
+
+The single integrated run passed the type check, 1,077 Rust tests (three
+ignored) and 1,824 of 1,825 Node tests. The owner notification fixture
+assumed the main timer would run before a worker finished sleeping for
+20 ms. The capture showed every queue operation and result was correct
+but no tick had been observed. Have the worker wait for the first owner
+timer notification with a bounded timeout. A blocked main owner still
+fails the test. All 24 tests in `tests/threads.test.mjs` passed on
+rerun under compiler load. No production thread behavior changed.
