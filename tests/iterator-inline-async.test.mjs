@@ -334,3 +334,125 @@ await task;
 `);
 	assert.ok(ops.includes(OP.INVOKE_METHOD));
 });
+
+test('private expression arrows and final if/else keep one scalar checkpoint per step', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let i = 0;
+	const first = {
+		[Symbol.asyncIterator]() {
+			return { next: async (): Promise<IteratorResult<number, undefined>> =>
+				i < 2 ? { done: false, value: i++ } : { done: true, value: undefined } };
+		}
+	};
+	for await (const n of first) console.log('first', n);
+	const second = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				if (i >= 5) { return { done: true, value: undefined }; }
+				else { return { done: false, value: ++i }; }
+			} };
+		}
+	};
+	for await (const n of second) console.log('second', n);
+	console.log('done', i);
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	assert.ok(!ops.includes(OP.CLOSURE));
+	assert.ok(!ops.includes(OP.INVOKE_METHOD));
+});
+
+test('known async factories preserve per-factory cells and await return only on abrupt exit', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let closes = 0;
+	for (let pass = 0; pass < 3; ++pass) {
+		const stream = {
+			[Symbol.asyncIterator]() {
+				let index = 0;
+				return {
+					async next(): Promise<IteratorResult<number, undefined>> {
+						return index < 3 ? { done: false, value: index++ } : { done: true, value: undefined };
+					},
+					async return(): Promise<IteratorResult<number, undefined>> {
+						++closes;
+						console.log('close', index);
+						await 0;
+						if (pass === 2) throw new Error('closing');
+						console.log('closed');
+						return { done: true, value: undefined };
+					}
+				};
+			}
+		};
+		try {
+			for await (const n of stream) {
+				if (n === 0) continue;
+				console.log('body', pass, n);
+				if (pass === 1) break;
+				if (pass === 2) throw new Error('original');
+			}
+		} catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+		console.log('after', pass, closes);
+	}
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	assert.ok(!ops.includes(OP.PROMISE_OP));
+	assert.ok(ops.includes(OP.INVOKE_METHOD));
+});
+
+test('known async iterators preserve shared result identity, accessor order and late return getters', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let index = 0;
+	const shared = {
+		get done(): false { console.log('done', index); return false; },
+		get value() { console.log('value', index); return index; }
+	};
+	const finalResult = {
+		get done(): true { console.log('end', index); return true; },
+		get value(): number { throw new Error('unreachable final value'); }
+	};
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, number>> {
+					++index;
+					await 0;
+					if (index === 3) return finalResult;
+					return shared;
+				},
+				get return() {
+					console.log('unreachable return');
+					return async (): Promise<IteratorResult<number, number>> => ({ done: true, value: 0 });
+				}
+			};
+		}
+	};
+	for await (const n of stream) console.log('body', n, shared.value);
+	const stop = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 7 }; },
+				get return() {
+					console.log('get return');
+					return async (): Promise<IteratorResult<number, undefined>> => {
+						await 0;
+						throw new Error('close failed');
+					};
+				}
+			};
+		}
+	};
+	try { for await (const n of stop) { console.log('stop', n); break; } }
+	catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 4);
+	assert.ok(!ops.includes(OP.PROMISE_OP));
+});

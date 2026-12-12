@@ -34,10 +34,10 @@ export class IteratorLanguage {
 		const collection=this.compiler.collectionLanguage,kind=collection.kind(type),buffer=this.compiler.bufferLanguage.kind(type);
 		return ['map','set','iterator'].includes(kind)||this.lib.array(type)||this.lib.string(type)||(buffer>0&&buffer<9)||[10,12].includes(buffer);
 	}
-	// Prove both objects private. The source can only be used by this
-	// loop and the factory must return a fresh object with only next().
-	// In particular, a type annotation alone never excludes protocol
-	// replacement, the sync fallback, getters or an observable return().
+	// The source can only be used by this loop. A known async factory
+	// returning a fresh iterator with a plain next property needs no
+	// synchronous fallback. Keep the actual iterator whenever return()
+	// might be observable, or a method can expose its receiver.
 	privateAsyncIterator(node) {
 		if (this.compiler.packageVersion !== 38) return;
 		let source = node.expression, block = node.parent;
@@ -58,20 +58,32 @@ export class IteratorLanguage {
 		if (!ts.isObjectLiteralExpression(source) || source.properties.length !== 1) return;
 		const factory = source.properties[0];
 		if (!ts.isMethodDeclaration(factory) || factory.modifiers?.length || factory.asteriskToken ||
-			factory.parameters.length || factory.body?.statements.length !== 1 || !ts.isComputedPropertyName(factory.name)) return;
+			factory.parameters.length || !factory.body || !ts.isComputedPropertyName(factory.name)) return;
 		const key = factory.name.expression;
 		if (!ts.isPropertyAccessExpression(key) || key.questionDotToken || key.name.text !== 'asyncIterator' ||
 			!ts.isIdentifier(key.expression) || !this.lib.global(key.expression, 'Symbol')) return;
-		const ret = factory.body.statements[0];
-		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isObjectLiteralExpression(ret.expression) ||
-			ret.expression.properties.length !== 1) return;
-		const next = ret.expression.properties[0];
-		if (!ts.isMethodDeclaration(next) || !next.body || next.asteriskToken || next.parameters.length ||
-			!ts.isIdentifier(next.name) || next.name.text !== 'next' ||
+		const statements = factory.body.statements, ret = statements.at(-1);
+		// An iterator may keep private state in the factory. Execute those
+		// declarations once in their original scope, even for an empty loop.
+		if (!ret || !ts.isReturnStatement(ret) || !ret.expression || !ts.isObjectLiteralExpression(ret.expression) ||
+			!statements.slice(0, -1).every(ts.isVariableStatement)) return;
+		let next, close = false;
+		for (const field of ret.expression.properties) {
+			if (!field.name || !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name))) return;
+			if (field.name.text === 'return' && !close) {
+				close = true;
+				continue;
+			}
+			if (field.name.text !== 'next' || next) return;
+			if (ts.isMethodDeclaration(field)) next = field;
+			else if (ts.isPropertyAssignment(field) && ts.isArrowFunction(field.initializer)) next = field.initializer;
+			else return;
+		}
+		if (!next?.body || next.asteriskToken || next.parameters.length || next.typeParameters?.length ||
 			!next.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
 		const exposesReceiver = child => child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword ||
 			(ts.isIdentifier(child) && child.text === 'arguments') || ts.forEachChild(child, exposesReceiver);
-		if (exposesReceiver(next.body)) return;
+		close ||= !!exposesReceiver(next.body);
 		// A sequence of guarded literal returns followed by a final literal
 		// return always fulfills with an object and a real boolean done flag.
 		// Other bodies keep result checks, including getters and thenables.
@@ -87,24 +99,27 @@ export class IteratorLanguage {
 			steps.push({ guard, done: done.kind === ts.SyntaxKind.TrueKeyword, value });
 			return true;
 		};
-		const plainResult = next.body.statements.length > 0 && next.body.statements.every((statement, i, all) => {
-			let guard;
-			if (i !== all.length - 1) {
-				if (!ts.isIfStatement(statement) || statement.elseStatement) return false;
-				guard = statement.expression;
-				statement = statement.thenStatement;
-				if (ts.isBlock(statement) && statement.statements.length === 1) statement = statement.statements[0];
-			}
-			if (!ts.isReturnStatement(statement) || !statement.expression) return false;
-			let expression = statement.expression;
+		// A final conditional or if/else becomes two ordered steps. Evaluate
+		// only the chosen expression, always before the await.
+		const returned = (expression, guard) => {
 			while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
-			// A final conditional is equivalent to a guarded return followed
-			// by an unconditional one. Only the selected value may run.
 			if (!guard && ts.isConditionalExpression(expression))
 				return result(expression.whenTrue, expression.condition) && result(expression.whenFalse);
 			return result(expression, guard);
-		});
-		return { plainResult, source, block, steps };
+		};
+		const branch = (statement, guard) => {
+			if (ts.isBlock(statement) && statement.statements.length === 1) statement = statement.statements[0];
+			return ts.isReturnStatement(statement) && !!statement.expression && returned(statement.expression, guard);
+		};
+		const plainResult = ts.isBlock(next.body)
+			? next.body.statements.length > 0 && next.body.statements.every((statement, i, all) => {
+				const last = i === all.length - 1;
+				if (!ts.isIfStatement(statement)) return last && branch(statement);
+				return branch(statement.thenStatement, statement.expression) &&
+					(last ? !!statement.elseStatement && branch(statement.elseStatement) : !statement.elseStatement);
+			})
+			: returned(next.body);
+		return { plainResult, source, block, steps, close, localState: statements.length !== 1 };
 	}
 	// Inline only a private factory whose next() cannot suspend or reject.
 	// Each expression below uses ordinary numbers in already initialized
@@ -112,7 +127,7 @@ export class IteratorLanguage {
 	// conversions on the asynchronous method path, including their errors.
 	planAsyncSteps(node) {
 		const proof = this.privateAsyncIterator(node);
-		if (!proof?.plainResult || proof.steps.length > 4) return;
+		if (!proof?.plainResult || proof.close || proof.localState || proof.steps.length > 4) return;
 		const { source, block, steps } = proof;
 		if (!ts.isBlock(block) || !ts.isFunctionLike(block.parent) || block.parent.body !== block ||
 			!block.parent.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
@@ -217,7 +232,8 @@ export class IteratorLanguage {
 		const enter = fn.emit(OP.JUMP_FALSE, done), exits = [fn.emit(OP.JUMP)];
 		fn.patch(enter);
 		const value = proof.plainResult ? own(result, valueKey) : this.lib.get(fn, result, valueKey, node);
-		return { record: { noClose: true }, start, exits, value };
+		const record = proof.close ? { iterator, awaiting: true, knownAsync: true } : { noClose: true };
+		return { record, start, exits, value };
 	}
 	prepare(fn,source,node,awaiting=false,type) {
 		const collection=this.compiler.collectionLanguage;
@@ -333,11 +349,15 @@ export class IteratorLanguage {
 		// getter/call effects still occur. A generic finally alone cannot do this.
 		const error=fn.register(node),handler=fn.beginHandler(node,error);
 		const method=this.method(fn,record.iterator,fn.loadConstant('return',node),node),present=fn.emit(OP.JUMP_FALSE,this.nullish(fn,method,node));
-		if(record.awaiting){const asyncMissing=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),skip=fn.emit(OP.JUMP);fn.patch(asyncMissing);fn.emit(OP.AWAIT,fn.register(node),this.lib.undefined(fn,node));fn.patch(skip);}
+		if(record.awaiting&&!record.knownAsync){const asyncMissing=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),skip=fn.emit(OP.JUMP);fn.patch(asyncMissing);fn.emit(OP.AWAIT,fn.register(node),this.lib.undefined(fn,node));fn.patch(skip);}
 		const absentDone=fn.emit(OP.JUMP);fn.patch(present);
 		this.require(fn,method,ITERATION.IS_CALLABLE,'Iterator return is not callable',node);
 		const result=this.invoke(fn,method,record.iterator,[],node);
-		if(record.awaiting){
+		if (record.knownAsync) {
+			const awaited = fn.register(node);
+			fn.emit(OP.AWAIT, awaited, result);
+			this.require(fn, awaited, ITERATION.IS_OBJECT, 'Iterator return must return an object', node);
+		} else if(record.awaiting){
 			const sync=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),awaited=fn.register(node);fn.emit(OP.AWAIT,awaited,result);
 			this.require(fn,awaited,ITERATION.IS_OBJECT,'Iterator return must return an object',node);const complete=fn.emit(OP.JUMP);fn.patch(sync);
 			this.require(fn,result,ITERATION.IS_OBJECT,'Iterator return must return an object',node);this.unwrapSync(fn,result,node);fn.patch(complete);

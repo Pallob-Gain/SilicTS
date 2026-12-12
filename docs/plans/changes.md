@@ -1531,3 +1531,15 @@ callers with different choices and orderings. The generated calls branch
 directly to the known implementations. The focused class and retained-array
 checks passed with the interpreter and LLVM. Open targets and mutable
 escaped aliases still require ordinary dispatch.
+
+### S3b and S4 · captured cells and iterator cleanup
+
+Eligible synchronous arrows pass initialized mutable cells as hidden
+arguments. Their callers and observers see the same writes on normal
+returns and throws. Capture discovery also accepts the optional set of
+unreachable declarations supplied by the pruning pass. Async iterators
+with private state, expression arrows or an observable return method can
+skip redundant protocol lookup. The compiler keeps getters, awaited close,
+rejection precedence and observable result identities. The combined
+class, local arrow, retained-layout and iterator batch passed 30 tests.
+Callbacks that escape and unknown protocol shapes retain managed state.

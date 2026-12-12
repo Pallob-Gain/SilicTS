@@ -63,7 +63,7 @@ export class AsyncLanguage {
 		const visit = node => {
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
 			// Pruned classes and members are never compiled.
-			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node))return;
+			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node)||this.compiler.unusedModuleValues?.has(node))return;
 			if (this.compiler.packageVersion === 38 && ts.isVariableDeclaration(node) && !this.localArrows.has(node)) {
 				const plan = localArrow(this.compiler, node);
 				if (plan) {
@@ -132,6 +132,7 @@ export class AsyncLanguage {
 		for(const statement of statements)if(ts.isClassDeclaration(statement)&&statement.name)prepareName(statement.name,false);
 		for (const statement of statements) if (ts.isVariableStatement(statement)) {
 			for (const declaration of statement.declarationList.declarations) {
+				if (this.compiler.unusedModuleValues?.has(declaration)) continue;
 				// Resource declarations and inert configuration remain compile-time values.
 				const init = declaration.initializer;
 				if (fn === this.startup && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticSetup(init)) continue;
@@ -211,14 +212,25 @@ export class AsyncLanguage {
 		if (callee?.receivesThis || callee?.captureThis) return false;
 		const prefix = [];
 		if (callee?.captureCount) {
-			// The same proof used to copy a scalar into a closure excludes
-			// future, mutable and nested bindings. The arrow never escapes,
-			// so pass those slots as leading parameters of one shared body.
-			// The queued compiler already binds them in captureSymbols order.
+			// A non-escaping arrow can receive the existing cell handle in the
+			// same prefix position a closure would use. Never snapshot its
+			// contents: argument evaluation, nested calls and throws can expose
+			// updates through a second closure. Keep future bindings indirect.
+			const block = declaration.parent.parent.parent;
 			for (const symbol of callee.captureSymbols) {
 				const local = fn.localSymbol(symbol);
-				if (!this.compiler.typedHeap?.copiedCaptures.has(symbol) || !local ||
-					local.cell || local.mutable || local.register === undefined) return false;
+				if (local?.register === undefined) return false;
+				if (this.compiler.typedHeap?.copiedCaptures.has(symbol)) {
+					if (local.cell || local.mutable) return false;
+				} else {
+					const origin = symbol.valueDeclaration;
+					if (!local.cell || !local.mutable || !origin?.name || !ts.isIdentifier(origin.name)) return false;
+					if (ts.isVariableDeclaration(origin)) {
+						if (!origin.initializer || !(origin.parent.flags & ts.NodeFlags.Let) ||
+							!ts.isVariableStatement(origin.parent.parent) || origin.parent.parent.parent !== block ||
+							origin.end > declaration.pos) return false;
+					} else if (!ts.isParameter(origin) || origin.parent !== block.parent) return false;
+				}
 				prefix.push(local.register);
 			}
 			callee.captureCount = 0;

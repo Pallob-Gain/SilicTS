@@ -26,7 +26,7 @@ function compile(source, packageVersion = 38) {
 	return { binary, body };
 }
 
-async function check(t, binary, expected) {
+async function check(t, binary, ...expected) {
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'local-arrows-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -39,7 +39,7 @@ async function check(t, binary, expected) {
 	assert.equal(frames.length, 2);
 	for (const frame of frames) {
 		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-		assert.deepEqual(frame.logs, [expected]);
+		assert.deepEqual(frame.logs, expected);
 	}
 }
 
@@ -138,7 +138,7 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 	await check(t, binary, '40 6 6 14');
 });
 
-test('reused local arrows lift only proven immutable scalars and keep one callable body', async t => {
+test('reused local arrows lift immutable scalars and forward live cells to one callable body', async t => {
 	const { binary, body } = compile(`
 		function late() { const f = (x: number) => x + b; let b = 2; return f(5); }
 		function costly() { const b = 2; const f = (x: number) => x * b + b + x; return f(5); }
@@ -158,9 +158,16 @@ test('reused local arrows lift only proven immutable scalars and keep one callab
 			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
 		}
 		console.log(late(), costly(), broad(), alias(), convert(), mixed(), shadow());`);
-	for (const name of ['late', 'alias', 'convert', 'mixed']) {
+	for (const name of ['late', 'alias']) {
 		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
 		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
+	}
+	for (const [name, sites, arity] of [['convert',1,2], ['mixed',3,3]]) {
+		assert.ok(body(name).some(i => i.op === OP.CELL), name);
+		assert.ok(!body(name).some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
+		const calls = body(name).filter(i => i.op === OP.CALL);
+		assert.equal(calls.length, sites);
+		assert.ok(calls.every(i => (i.c >>> 16) === arity), name);
 	}
 	for (const [name, sites, arity] of [['costly',1,2], ['broad',3,2], ['shadow',1,4]]) {
 		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
@@ -169,4 +176,28 @@ test('reused local arrows lift only proven immutable scalars and keep one callab
 		assert.ok(calls.every(i => (i.c >>> 16) === arity), name);
 	}
 	await check(t, binary, '7 17 36 30 5 30 44');
+});
+
+test('direct cell prefixes preserve argument mutations, secondary observers and exceptional exits', async t => {
+	const { binary, body } = compile(`
+		function owner(scale: number) {
+			let total = 1;
+			const observe = () => total + scale;
+			const add = (x: number) => {
+				total += x * scale;
+				if (x < 0) throw new Error('negative');
+				return total;
+			};
+			const a = add(++total);
+			const b = add(scale++);
+			try { add(-1); } catch (e) { console.log('caught', a, b, observe()); }
+			return total;
+		}
+		console.log(owner(2));`);
+	const code = body('owner');
+	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
+	const calls = code.filter(i => i.op === OP.CALL);
+	assert.equal(calls.length, 3);
+	assert.ok(calls.every(i => (i.c >>> 16) === 3));
+	await check(t, binary, 'caught 6 12 12', '9');
 });
