@@ -445,16 +445,18 @@ impl Machine<'_> {
         Ok((range, argument_strings))
     }
 
-    /// The compiler proved a single RETURN of one positional parameter.
+    /// The compiler proved a direct or conditional RETURN of a parameter.
     /// No callee instruction can mutate or suspend its input window. Keep
     /// its logical quota, call-depth and cancellation checks even though no
     /// physical frame is required. Only the escaping result gets an owner.
-    pub(super) fn forward_ref(&mut self, callee: usize, destination: usize, window: usize, parameter: usize) -> i32 {
+    pub(super) fn forward_ref(&mut self, callee: usize, destination: usize, window: usize, operand: usize) -> i32 {
+        let parameter = operand & 255;
+        let return_pc = (operand & !aot::FORWARD_TAKE) >> aot::FORWARD_PC_SHIFT;
         let (args, _) = match self.checked_arguments(callee, destination, window) {
             Ok(input) => input,
             Err(error) => return self.trap(error),
         };
-        if parameter >= args.len() || self.budget != 0 {
+        if return_pc > 2 || parameter >= args.len() || self.budget != 0 {
             return self.trap("invalid native reference projection");
         }
         #[cfg(feature = "profiling")]
@@ -466,10 +468,21 @@ impl Machine<'_> {
         if status != OK {
             return status;
         }
-        self.account(1);
+        self.set_failure(callee, return_pc);
+        self.account(if return_pc == 0 { 1 } else { 2 });
         let source = args.start + parameter;
-        let value = self.registers[source].as_ref().expect("checked call input").clone();
-        if let Err(error) = self.assign(destination, value) {
+        // Publish at the same logical charge as a copy. A failed store keeps
+        // both original roots. A loan from the parent must be returned intact.
+        let result = if destination == source {
+            Ok(())
+        } else if operand & aot::FORWARD_TAKE != 0 && !self.borrowed_parameter(source) {
+            let bytes = self.registers[source].as_ref().expect("checked call input").string_bytes();
+            self.transfer_value(destination, source).map(|()| self.register_strings -= bytes)
+        } else {
+            let value = self.registers[source].as_ref().expect("checked call input").clone();
+            self.assign(destination, value)
+        };
+        if let Err(error) = result {
             return self.trap(error);
         }
         self.reclaim_position();
@@ -2604,6 +2617,34 @@ mod accounting_tests {
                 assert!(m.suspended.is_empty());
             });
         }
+    }
+
+    #[test]
+    fn selected_reference_returns_transfer_only_owned_dead_slots() {
+        let mut child = function(vec![instruction(16, 1, 0, 0); 3], 3);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            let hint = aot::FORWARD_TAKE | (2 << aot::FORWARD_PC_SHIFT) | 1;
+            m.assign(0, Value::String("old".into())).unwrap();
+            m.assign(1, Value::String("new".into())).unwrap();
+            let args = 2 << 16;
+            m.push_frame(1, 4, args | aot::BORROW_SUFFIX).unwrap();
+            assert_eq!(m.forward_ref(1, 2, args, hint), OK);
+            assert_eq!(m.metrics.instructions, 2);
+            assert_eq!(m.registers[1], m.registers[2]);
+            assert_eq!(m.register_strings, 9);
+            assert_eq!(m.return_value(2), OK);
+            assert_eq!(m.finish_call(OK), OK);
+            assert_eq!(m.registers[4], m.registers[1]);
+            assert_eq!(m.forward_ref(1, 0, args, hint), OK);
+            assert_eq!(m.registers[0], Some(Value::String("new".into())));
+            assert!(m.registers[1].is_none());
+            assert_eq!(m.register_strings, 6);
+            assert_eq!(m.metrics.instructions, 4);
+            assert_eq!(m.failure_pc(), 2);
+        });
     }
 
     #[test]

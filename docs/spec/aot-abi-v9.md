@@ -131,21 +131,26 @@ takes the first register and a constant 32-bit mask, with no firmware liveness t
 
 ## Borrowing a synchronous argument window
 
-The host can set bit 31 of the `uvm_aot_prepare_call` window when the
-arguments occupy the caller's last slots. This bit exists only in generated
-ABI 9 calls. The package retains the original argument count. Both functions
-need verified register facts. Every callee path must leave the parameter
-slots intact. Returns that take a parameter, moves that transfer ownership,
-catch destinations, early releases, parameter assignments and suspending
-callees exclude borrowing.
+The host can set bit 31 of the `uvm_aot_prepare_call` window to lend
+unchanged arguments to a synchronous callee. Both functions need verified
+register facts. Every callee path must leave the parameter slots intact.
+Writes, early releases, transfers that consume a parameter, catch
+destinations that overlap arguments and suspension exclude borrowing.
 
-The callee overlays its argument prefix on the caller's suffix. Two 16-bit
-indices preserve the caller's original base and end across arena growth.
-The depth and register limits bound the arena to 8,192 slots. The arena
-reserves space for new locals, keeps the original arguments rooted once and
-still charges both logical string windows. A return or unwind truncates only
-the new slots before restoring the caller. The returned value can then
-replace a caller argument. Other calls keep the copying convention.
+A suffix can overlap the callee's parameter prefix. The arena moves a
+middle window temporarily and restores it on return or unwind. The frame
+stores indices so arena growth cannot invalidate a borrowed address.
+The arguments stay rooted and both logical string windows count toward
+the quota. A borrowed argument that escapes the callee needs a new owner.
+
+For a direct parameter return, or a verified Boolean branch with two
+parameter returns, `uvm_aot_forward_ref` needs no callee register frame.
+LLVM can select the argument index in SSA. Bits 0–7 select the argument,
+bits 8–9 identify the return instruction, and bit 10 allows the caller
+to transfer a slot released at the next PC. Never transfer a parent loan.
+Check depth, control and string limits before publishing. Charge one
+instruction for a direct return and two for the branch and selected return.
+These hints belong only to generated ABI 9 code.
 
 ## Direct control flow and initialization
 

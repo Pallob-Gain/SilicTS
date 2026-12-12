@@ -56,3 +56,22 @@ test('native typed JSON stages invariant inputs without caching results or chang
 		assert.match(ir, /br i1 %already_\d+, label %pc_\d+, label %stage_\d+/);
 	});
 });
+
+test('conditional reference results preserve aliases, side effects and selection across calls', async t => {
+	await compareTyped(t, `
+		function choose(flag:boolean, a:string, b:string){if(flag)return a;return b;}
+		function select(flag:boolean, a:number[], b:number[]){return flag?a:b;}
+		function observable(flag:boolean, a:number[], b:number[]){
+			if(flag){a[0]++;return a;}
+			return b;
+		}
+		const left=[1], right=[9];
+		const selected=select(false,left,right);
+		selected[0]++;
+		console.log(choose(true,'left','right'),choose(false,'left','right'));
+		console.log(selected===right,select(true,left,right)===left,observable(true,left,right)[0],right[0]);
+	`, ['left right','true true 2 10'], ir => {
+		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_/);
+		assert.match(ir, /call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/);
+	});
+});

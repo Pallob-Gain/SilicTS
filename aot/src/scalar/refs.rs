@@ -8,6 +8,46 @@ use crate::values::writes;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+/// Keep a borrowed result as an SSA slot index, never a pointer into the
+/// relocatable register arena. Charge the executed arm and preserve the
+/// selected RETURN PC for diagnostics.
+pub(super) fn projection(
+    out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
+    pc: usize, target: usize, destination: usize, arguments: usize,
+) -> Option<String> {
+    use uvm_runtime::aot::{BORROW_SUFFIX, FORWARD_PC_SHIFT, FORWARD_TAKE};
+    let first = arguments & 0xffff;
+    let operand = |parameter: usize, return_pc: usize| {
+        let source = first + parameter;
+        let retire = source != destination && caller.releases_at(pc + 1).any(|row| {
+            let bit = source.wrapping_sub(row.first as usize);
+            bit < 32 && row.dead & (1 << bit) != 0
+        });
+        parameter | (return_pc << FORWARD_PC_SHIFT) | if retire { FORWARD_TAKE } else { 0 }
+    };
+    if let Some(parameter) = program.reference_result(caller, target, arguments) {
+        return Some(operand(parameter, 0).to_string());
+    }
+    let callee = &program.functions[target];
+    let [test, yes, no] = callee.blocks.as_slice() else { return None };
+    let Operation::Branch { register, when_false: 2 } = test.operation else { return None };
+    let Operation::Return { register: left } = yes.operation else { return None };
+    let Operation::Return { register: right } = no.operation else { return None };
+    if register >= callee.arity || left >= callee.arity || right >= callee.arity
+        || !callee.releases.is_empty() || !callee.handlers.is_empty()
+        || callee.blocks.iter().any(|block| block.catch.is_some())
+        || analysis.kinds.get(first + register) != Some(&super::Kind::Bool)
+        || super::verified_kind(caller, first + register) != Some(super::Kind::Bool)
+        || program.call_window(caller, target, arguments) & BORROW_SUFFIX == 0
+    {
+        return None;
+    }
+    let cond = first + register;
+    let (on_true, on_false) = (operand(left, 1), operand(right, 2));
+    writeln!(out, "  %ref_test_{pc} = load i1, ptr %r{cond}\n  %ref_slot_{pc} = select i1 %ref_test_{pc}, i32 {on_true}, i32 {on_false}").unwrap();
+    Some(format!("%ref_slot_{pc}"))
+}
+
 #[derive(Default)]
 pub(super) struct Staged(BTreeSet<usize>);
 

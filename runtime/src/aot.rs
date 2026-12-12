@@ -1575,10 +1575,16 @@ pub unsafe extern "C" fn uvm_aot_prepare_call(
     machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
 }
 
+/// ABI 9 projection operand. Low byte selects a parameter. The next two
+/// bits give the RETURN PC (zero for unconditional projections).
+pub const FORWARD_PC_SHIFT: usize = 8;
+pub const FORWARD_TAKE: usize = 1 << 10;
+
 /// Return a verified parameter directly, preserving the logical call.
 /// # Safety
-/// The callee's only instruction is RETURN parameter. All arguments have
-/// been materialized by the caller and the native budget is unlimited.
+/// A direct return or a single verified Boolean branch returning one of
+/// two parameters. The caller materialized the arguments and has unlimited
+/// budget. FORWARD_TAKE requires the successor to retire the source.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_forward_ref(
     ctx: *mut Context, callee: u32, destination: u32, window: u32, parameter: u32,

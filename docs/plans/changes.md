@@ -1507,3 +1507,17 @@ General reference SSA, escaping asynchronous captures, unrestricted
 virtual dispatch and arbitrary composite flash constants remain outside
 these proofs. See the [remaining work by stage](roadmap.md#remaining-work-from-s2a-to-s5)
 for the next implementation tasks and acceptance checks.
+
+## Native follow-up on dev
+
+### S3a · borrowed selections
+
+Single-test leaf functions can return a selected argument without building
+a managed callee frame. The compiler follows both paths through temporary
+copies, and AOT verifies the condition and return slots. The owner of a
+dead argument can transfer it on successful publication. Parent loans,
+exceptions and observable side effects keep their checked behavior.
+Four focused Rust checks and 15 Node checks passed across the borrow,
+quota, stack, conditional reference and ready-job cases. The existing
+object-based stack planner reads the optimized call edges. General
+reference SSA and more complex ownership joins remain open.
