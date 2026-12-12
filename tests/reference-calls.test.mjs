@@ -115,3 +115,58 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 		assert.doesNotMatch(ir, /%ref_slot_\d+ = select/);
 	});
 });
+
+test('a shared suffix selects the original argument and charges the extra branch only on the longer edge', async t => {
+	await compareTyped(t, `
+		function select(x:boolean,y:boolean,z:boolean,a:number[],b:number[],c:number[]) {
+			if (x) {
+				if (y) return a;
+			}
+			if (z) return b;
+			return c;
+		}
+		const a=[1], b=[2], c=[3];
+		for(let i=0;i<8;i++){
+			const got=select((i&1)===0,(i&2)===0,(i&4)===0,a,b,c);
+			got[0]++;
+		}
+		console.log(a[0],b[0],c[0]);
+	`, ['3 5 6'], ir => {
+		const path = ir.match(/%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 8192/);
+		assert.ok(path, 'the longer edge carries one more test');
+		assert.ok(ir.includes('%ref_slot_' + path[1] + ' = select i1 %ref_test_' + path[1] +
+			', i32 %ref_slot_' + path[1] + '_1, i32 %ref_slot_' + path[1] + '_3'));
+	});
+});
+
+test('conflicting origins in a short-circuit join cannot become a shared input slot', async t => {
+	await compareTyped(t, `
+		function select(x:boolean,y:boolean,a:string,b:string) {
+			if (x && y) return a;
+			return b;
+		}
+		console.log(select(false,true,'a','b'),select(true,true,'a','b'),select(true,false,'a','b'));
+	`, ['b a b'], ir => {
+		assert.doesNotMatch(ir, /%ref_path_/);
+	});
+});
+
+test('multiple shared suffixes compose path costs without duplicating the tails', async t => {
+	await compareTyped(t, `
+		function route(x:boolean,y:boolean,z:boolean,u:boolean,v:boolean,a:number[],b:number[],c:number[],d:number[]) {
+			if (x) { if (y) return a; }
+			if (z) { if (u) return b; }
+			if (v) return c;
+			return d;
+		}
+		const a=[0], b=[0], c=[0], d=[0];
+		for (let i = 0; i < 32; i++) {
+			const selected=route((i&1)===0,(i&2)===0,(i&4)===0,(i&8)===0,(i&16)===0,a,b,c,d);
+			selected[0]++;
+		}
+		console.log(a[0],b[0],c[0],d[0]);
+	`, ['8 6 9 9'], ir => {
+		assert.match(ir, /%ref_path_(\d+)_4_6 = add i32 %ref_slot_\1_6, 8192/);
+		assert.match(ir, /%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 8192/);
+	});
+});

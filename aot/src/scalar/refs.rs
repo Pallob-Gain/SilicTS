@@ -38,39 +38,55 @@ pub(super) fn projection(
         return None;
     }
 
-    // Prove a contiguous tree independently of the frontend. Only verified
-    // Boolean argument slots can be read eagerly. Build in reverse so each
-    // child describes a complete subtree and no branch revisits a join.
-    let mut arms = Vec::new();
-    let mut depth = vec![0usize; callee.blocks.len()];
+    // Only verified Boolean argument slots can be read eagerly. Prove
+    // every edge independently and reject orphan blocks. Compute the
+    // minimum number of tests to each PC in forward topological order.
+    let mut tests = 0;
+    let mut depth = vec![usize::MAX; callee.blocks.len()];
+    depth[0] = 0;
     for (index, block) in callee.blocks.iter().enumerate() {
+        let here = depth[index];
+        if here == usize::MAX { return None; }
         match block.operation {
             Operation::Branch { register, when_false }
                 if register < callee.arity && index + 1 < when_false
-                    && when_false < depth.len() && depth[index] < 7
+                    && when_false < depth.len() && tests < 7
                     && super::verified_kind(caller, first + register) == Some(super::Kind::Bool) =>
             {
-                depth[index + 1] = depth[index] + 1;
-                depth[when_false] = depth[index] + 1;
+                tests += 1;
+                depth[index + 1] = depth[index + 1].min(here + 1);
+                depth[when_false] = depth[when_false].min(here + 1);
             }
             Operation::Return { register } if register < callee.arity => (),
             _ => return None,
         }
     }
+    // A join reuses the same selected operand. Add the path difference
+    // only on longer edges. These deltas telescope to the exact executed
+    // count at the root and cannot overflow the three reserved bits.
+    let mut arms = vec![String::new(); callee.blocks.len()];
     let mut ir = String::new();
     for (index, block) in callee.blocks.iter().enumerate().rev() {
-        match block.operation {
-            Operation::Return { register } => {
-                arms.push((index, operand(register, index, depth[index]).to_string()));
-            }
+        arms[index] = match block.operation {
+            Operation::Return { register } => operand(register, index, depth[index]).to_string(),
             Operation::Branch { register, when_false } => {
-                let (yes, on_true) = arms.pop()?;
-                let (no, on_false) = arms.pop()?;
-                if yes != index + 1 || no != when_false {
-                    return None;
-                }
                 let cond = first + register;
                 let name = if index == 0 { pc.to_string() } else { format!("{pc}_{index}") };
+                let mut edge = |child: usize| {
+                    let extra = (depth[index] + 1 - depth[child]) << FORWARD_DEPTH_SHIFT;
+                    let value = &arms[child];
+                    if extra == 0 {
+                        value.clone()
+                    } else if let Operation::Return { register } = callee.blocks[child].operation {
+                        operand(register, child, depth[index] + 1).to_string()
+                    } else {
+                        let adjusted = format!("%ref_path_{name}_{child}");
+                        writeln!(ir, "  {adjusted} = add i32 {value}, {extra}").unwrap();
+                        adjusted
+                    }
+                };
+                let on_true = edge(index + 1);
+                let on_false = edge(when_false);
                 // A verified Boolean need not have an SSA shadow. In particular,
                 // a managed equality can feed a call directly after a suspension.
                 // Only load a native shadow when it is live on every incoming path.
@@ -82,14 +98,13 @@ pub(super) fn projection(
                     writeln!(ir, "  %ref_bool_{name} = call i32 @uvm_aot_condition(ptr %ctx, i32 {cond})\n  %ref_test_{name} = icmp eq i32 %ref_bool_{name}, 1").unwrap();
                 }
                 writeln!(ir, "  %ref_slot_{name} = select i1 %ref_test_{name}, i32 {on_true}, i32 {on_false}").unwrap();
-                arms.push((index, format!("%ref_slot_{name}")));
+                format!("%ref_slot_{name}")
             }
             _ => unreachable!(),
-        }
+        };
     }
-    if arms.len() != 1 { return None; }
     out.push_str(&ir);
-    Some(arms.pop()?.1)
+    Some(arms.swap_remove(0))
 }
 
 #[derive(Default)]

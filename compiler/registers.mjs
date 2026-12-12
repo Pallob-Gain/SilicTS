@@ -465,6 +465,54 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	};
 }
 
+// A nested early return can have several false edges into a single
+// suffix. Keep one copy of that suffix and its original diagnostic PCs.
+// A slot names an argument at a join only if every predecessor agrees.
+function joinedSelection(code, arity) {
+	if (code.length > KERNEL_INSTRUCTIONS || code.some(([op]) => op === OP.JUMP)) return;
+	const incoming = new Map(), nodes = [];
+	let source = new Map(Array.from({ length: arity }, (_, i) => [i, i]));
+	let shared = false, tests = 0;
+	const positions = new Uint32Array(code.length + 1);
+	for (let pc = 0; pc < code.length; pc++) {
+		const [op, a, b, c] = code[pc];
+		const other = incoming.get(pc);
+		if (!source) source = other;
+		else if (other) {
+			shared = true;
+			intersect(source, other);
+		}
+		if (!source) return;
+		positions[pc] = nodes.length;
+		if (op === OP.MOVE && !c && a >= arity && !source.has(a) && source.has(b)) {
+			source.set(a, source.get(b));
+		} else if (op === OP.JUMP_FALSE && source.has(a) && c > pc && c < code.length && ++tests <= 7) {
+			nodes.push([op, source.get(a), 0, c]);
+			if (incoming.has(c)) {
+				shared = true;
+				intersect(incoming.get(c), source);
+			} else {
+				incoming.set(c, new Map(source));
+			}
+		} else if (op === OP.RETURN && source.has(a)) {
+			nodes.push([op, source.get(a), 0, 0]);
+			source = undefined;
+		} else return;
+	}
+	if (!shared || source || nodes.length > 15) return;
+	positions[code.length] = nodes.length;
+	for (const [index, node] of nodes.entries()) {
+		if (node[0] !== OP.JUMP_FALSE) continue;
+		node[3] = positions[node[3]];
+		if (node[3] <= index + 1) return;
+	}
+	return { nodes, positions };
+
+	function intersect(left, right) {
+		for (const [slot, origin] of left) if (right.get(slot) !== origin) left.delete(slot);
+	}
+}
+
 // Normalize a small, effect-free decision tree to branches on parameters
 // and parameter returns. Track aliases per path through ternary joins. No
 // mutation, shared test duplication, loops or dead instructions are allowed.
@@ -499,7 +547,13 @@ function simplifySelection(fn, compiler, arity) {
 		return false;
 	}
 	const parameters = new Map(Array.from({ length: arity }, (_, i) => [i, i]));
-	if (!arm(0, parameters) || visited.size !== code.length) return false;
+	if (!arm(0, parameters) || visited.size !== code.length) {
+		const join = joinedSelection(code, arity);
+		if (!join) return false;
+		compiler.sourceMap?.remapPCs(fn.id, join.positions);
+		fn.instructions = join.nodes;
+		return true;
+	}
 
 	// A shared RETURN belongs to its last path. Attribute earlier returns
 	// to the last distinct MOVE on their arm. Fall back if no ordered

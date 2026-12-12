@@ -143,15 +143,19 @@ stores indices so arena growth cannot invalidate a borrowed address.
 The arguments stay rooted and both logical string windows count toward
 the quota. A borrowed argument that escapes the callee needs a new owner.
 
-For a direct parameter return or a verified tree of up to seven Boolean
-branches, `uvm_aot_forward_ref` needs no callee register frame. Every leaf
-returns an argument. AOT independently checks the contiguous subtrees,
-read-only window and verified Boolean conditions before LLVM selects a
+For a direct parameter return or a verified forward graph of up to seven
+Boolean branches, `uvm_aot_forward_ref` needs no callee register frame.
+Every leaf returns an argument. The compiler retains an alias at a join
+only if every incoming origin agrees. AOT independently verifies every
+edge, the read-only window and Boolean conditions before LLVM selects a
 slot in SSA. Bits 0–7 select the argument, bits 8–11 identify the return
 instruction, bit 12 permits transfer of a slot released at the next PC,
 and bits 13–15 count only the tests on the selected path. Never transfer
 a parent loan. Check depth, control and string limits before publishing.
-Charge the selected path and one return. Effects, throws, suspension and
+Each return starts with its minimum entry depth. On a longer edge from
+block A to B, add `depth(A) + 1 - depth(B)` to the test count. The sum
+charges exactly the executed branches and one return, even across several
+joins. Effects, throws, suspension and
 unproven joins retain the ordinary call. These hints are private to paired
 generated code and its runtime. Rebuild both together.
 

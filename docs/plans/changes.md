@@ -1856,3 +1856,20 @@ and 593,392 bytes in host mode. Static internal RAM was 76,359 bytes in
 both. Device / host medians were 112 / 115 µs for the empty stream,
 5.188 / 5.000 µs per value for 16 values and 2.748 / 2.742 µs for 512.
 These figures compare diagnostic settings only. Keep host mode opt-in.
+
+### S3a · shared reference suffixes
+
+The compiler intersects slot origins on incoming forward edges. AOT
+independently proves the graph and chooses a slot in SSA. Each edge
+adds only the difference in entry depth for that path. A shared tail
+appears once, with the original return PC. Conflicting aliases, mutations,
+catch handlers and back edges retain the ordinary call.
+
+All 120 emitter unit tests, 17 reference and stack checks plus a separate
+32-path, two-join case passed. The fixed and checked executors preserved
+writes and aliases. The [join probe](../../tests/fixtures/reference-join-benchmark.ts)
+on ES3C28P took 38.971 µs per operation versus 48.182 µs before. The same
+25 rounds produced the sum 2,176. Static internal RAM stayed at 76,271
+bytes. The application grew from 563,680 to 564,848 bytes, including the
+first use of the reference forwarding bridge. The ordinary function
+table still retained a callable body with no remaining direct callers.
