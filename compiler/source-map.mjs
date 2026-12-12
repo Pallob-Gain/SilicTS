@@ -24,6 +24,21 @@ export class SourceMapCollector {
 		let entries=this.positions.get(fn.id);if(!entries){entries=[];this.positions.set(fn.id,entries);}
 		entries.push({pc,...location});
 	}
+	// Every instruction in a replacement span (including a new leading
+	// checkpoint) belongs to the original expression. Keep unmapped gaps.
+	remapPCs(id, start, prefix = []) {
+		const entries = this.positions.get(id);
+		if (!entries && !prefix.length) return;
+		const updated = [];
+		for (const [pc, { node }] of prefix.entries()) {
+			const location = this.location(node);
+			if (location) updated.push({ pc, ...location });
+		}
+		for (const entry of entries ?? []) {
+			for (let pc = start[entry.pc]; pc < start[entry.pc + 1]; ++pc) updated.push({ ...entry, pc });
+		}
+		this.positions.set(id, updated);
+	}
 	finish(compiler,binary){
 		return {format:'silicts-source-map-v1',packageSha256:hash(binary),files:this.files,
 			functions:compiler.functions.map(fn=>({id:fn.id,name:compiler.constants[fn.name],positions:this.positions.get(fn.id)??[]}))};

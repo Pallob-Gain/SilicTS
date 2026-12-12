@@ -1,6 +1,6 @@
 // SilicTS builder/simulator representation proofs. Project license not selected.
-use super::Rep;
-use crate::{writes, Function, Instruction, Result, Value};
+use super::{Rep, Signature};
+use crate::{arguments, writes, Function, Instruction, Result, Value};
 use std::collections::VecDeque;
 
 // No input from the serialized table participates in this computation. Operand
@@ -9,14 +9,15 @@ use std::collections::VecDeque;
 fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
     match instruction.opcode {
         0 => Rep::of(&constants[instruction.b]),
-        9..=12 | 20 | 26 => Rep::Bool,
+        9..=12 | 20 | 26 | 68 => Rep::Bool,
+        69 => Rep::Dyn, // BOX intentionally forgets the source representation.
         17 | 24 | 25 | 32 => Rep::String,
-        30 | 31 | 48 | 49 | 52 | 53 => Rep::Number,
+        30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
         60 => match (instruction.c >> 8) & 255 {
             12..=14 => Rep::Bool,
             _ => Rep::Primitive((instruction.c & 255) as u8),
         },
-        // Includes state, native/ordinary calls, legacy heap reads, closure
+        // Includes state, native/indirect calls, legacy heap reads, closure
         // cells, await and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
     }
@@ -70,19 +71,19 @@ impl Proof {
     }
 }
 
-pub(crate) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
-    let claims = function
-        .register_reps
-        .as_deref()
-        .filter(|reps| reps.len() == function.registers)
-        .ok_or("missing UVM38 register representations")?;
+fn derive_registers(
+    function: &Function,
+    constants: &[Value],
+    inputs: &[Rep],
+    previous: &[Signature],
+) -> Result<Vec<Rep>> {
     let mut proof = Proof {
         facts: vec![None; function.registers],
         pending: VecDeque::new(),
         users: vec![Vec::new(); function.registers],
     };
-    for slot in 0..function.arity {
-        proof.merge(slot, Rep::Dyn);
+    for (slot, &rep) in inputs.iter().enumerate() {
+        proof.merge(slot, rep);
     }
     for handler in &function.handlers {
         proof.merge(handler.register, Rep::Dyn);
@@ -98,10 +99,14 @@ pub(crate) fn verify_registers(function: &Function, constants: &[Value]) -> Resu
                     proof.users[instruction.c].push(pc);
                 }
             }
+            33 => proof.merge(destination, previous[instruction.b].result),
             63 => {
                 proof.merge(destination, Rep::Dyn);
                 proof.merge(instruction.c & 65535, Rep::Dyn);
             }
+            // Successful UNBOX proves exactly the requested tag, even when
+            // the operand is opaque. The failed path traps before assignment.
+            70 => proof.merge(destination, Rep::decode(instruction.c)?),
             _ => proof.merge(destination, fixed_result(instruction, constants)),
         }
     }
@@ -112,13 +117,136 @@ pub(crate) fn verify_registers(function: &Function, constants: &[Value]) -> Resu
         }
     }
     proof.propagate(&function.code);
+    Ok(proof.facts.into_iter().map(Option::unwrap).collect())
+}
+
+fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
+    let claims = function
+        .register_reps
+        .as_deref()
+        .filter(|reps| reps.len() == function.registers)
+        .ok_or("missing UVM38 register representations")?;
     for (id, &claim) in claims.iter().enumerate() {
-        if proof.facts[id] != Some(claim) {
+        if facts[id] != claim {
             return Err(format!(
                 "UVM38 register representation mismatch in {} r{id}: declared {claim:?}, derived {:?}",
-                function.name, proof.facts[id].unwrap()
+                function.name, facts[id]
             ));
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
+    let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[])?;
+    check_registers(function, &facts)
+}
+
+// Unseen is distinct from Dyn. A single conflicting or opaque use makes
+// that parameter opaque, without weakening the other parameters.
+struct Evidence {
+    inputs: Vec<Option<Rep>>,
+    result: Option<Rep>,
+}
+
+fn observe(slot: &mut Option<Rep>, rep: Rep) {
+    *slot = Some(match *slot {
+        Some(previous) if previous != rep => Rep::Dyn,
+        _ => rep,
+    });
+}
+
+impl Evidence {
+    fn finish(self) -> Signature {
+        Signature {
+            inputs: self
+                .inputs
+                .into_iter()
+                .map(|rep| rep.unwrap_or(Rep::Dyn))
+                .collect(),
+            result: self.result.unwrap_or(Rep::Dyn),
+        }
+    }
+}
+
+fn derive_signatures(
+    functions: &[Function],
+    constants: &[Value],
+    external: impl IntoIterator<Item = usize>,
+) -> Result<Vec<Signature>> {
+    let mut opaque: Vec<bool> = functions
+        .iter()
+        .map(|f| {
+            f.is_async
+                || f.is_generator
+                || f.captures != 0
+                || f.receives_this
+                || f.rest_index.is_some()
+        })
+        .collect();
+    for id in external {
+        *opaque.get_mut(id).ok_or("invalid UVM38 callback")? = true;
+    }
+    for op in functions.iter().flat_map(|f| &f.code) {
+        if matches!(op.opcode, 36 | 41 | 61) {
+            opaque[op.b] = true;
+        }
+    }
+    // A bounded number of synchronous rounds is part of the wire format.
+    // Seed every entry and result with Dyn so recursive or long call chains
+    // cannot use a serialized claim (or a partial current round) as evidence.
+    let mut previous: Vec<Signature> = functions
+        .iter()
+        .map(|f| Signature {
+            inputs: vec![Rep::Dyn; f.arity],
+            result: Rep::Dyn,
+        })
+        .collect();
+    for _ in 0..4 {
+        let mut next: Vec<Evidence> = functions
+            .iter()
+            .map(|f| Evidence {
+                inputs: vec![None; f.arity],
+                result: None,
+            })
+            .collect();
+        for (id, function) in functions.iter().enumerate() {
+            let reps = derive_registers(function, constants, &previous[id].inputs, &previous)?;
+            for op in &function.code {
+                match op.opcode {
+                    33 if !opaque[op.b] => {
+                        let args = arguments(op.c, function.registers).unwrap();
+                        for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {
+                            observe(slot, reps[arg]);
+                        }
+                    }
+                    16 if !opaque[id] => observe(&mut next[id].result, reps[op.a]),
+                    _ => {}
+                }
+            }
+        }
+        previous = next.into_iter().map(Evidence::finish).collect();
+    }
+    Ok(previous)
+}
+
+pub(crate) fn verify_program(
+    functions: &[Function],
+    constants: &[Value],
+    external: impl IntoIterator<Item = usize>,
+    claims: &[Signature],
+) -> Result<()> {
+    let signatures = derive_signatures(functions, constants, external)?;
+    for (id, function) in functions.iter().enumerate() {
+        if signatures[id] != claims[id] {
+            return Err(format!(
+                "UVM38 signature mismatch in {} (function {id})",
+                function.name
+            ));
+        }
+        let facts = derive_registers(function, constants, &signatures[id].inputs, &signatures)?;
+        check_registers(function, &facts)?;
     }
     Ok(())
 }

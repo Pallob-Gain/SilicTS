@@ -218,34 +218,61 @@ impl Machine<'_> {
         if !self.fast_enabled() {
             return None;
         }
-        let kernel = self
-            .compiled?
-            .scalar_kernels
-            .get(function)
-            .copied()
-            .flatten()?;
+        let kernel = self.compiled?.scalar_kernels.get(function)?.as_ref()?;
         if values.len() < kernel.parameters.len() {
             return None;
         }
-        let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
-        for ((argument, value), &expected) in
-            arguments.iter_mut().zip(values).zip(kernel.parameters)
-        {
-            let (tag, bits) = match value {
-                Value::Primitive(value) => (u32::from(value.kind), value.bits),
-                Value::Number(value) => (11, value.to_bits()),
-                Value::Bool(value) => (12, u64::from(*value)),
-                _ => return None,
-            };
-            if tag != expected {
-                return None;
+        // Use the declared arity. Callers can supply extra values, such as
+        // the array index for a callback that only consumes the element.
+        match kernel.parameters {
+            [] => self.invoke_scalar_kernel(function, kernel, &[]),
+            &[tag] => {
+                let arguments = [Self::scalar_argument(&values[0], tag)?];
+                self.invoke_scalar_kernel(function, kernel, &arguments)
             }
-            *argument = aot::RawScalar {
-                bits,
-                tag,
-                reserved: 0,
-            };
+            &[left, right] => {
+                let arguments = [
+                    Self::scalar_argument(&values[0], left)?,
+                    Self::scalar_argument(&values[1], right)?,
+                ];
+                self.invoke_scalar_kernel(function, kernel, &arguments)
+            }
+            _ => self.try_large_scalar_call(function, kernel, values),
         }
+    }
+
+    #[inline]
+    fn scalar_argument(value: &Value, tag: u32) -> Option<aot::RawScalar> {
+        Some(aot::RawScalar {
+            bits: aot::scalar_bits(value, tag)?,
+            tag,
+            reserved: 0,
+        })
+    }
+
+    // Keep the maximum-size scratch array out of small callbacks even with LTO.
+    #[inline(never)]
+    fn try_large_scalar_call(
+        &mut self,
+        function: usize,
+        kernel: &aot::ScalarKernel,
+        values: &[Value],
+    ) -> Option<std::result::Result<Value, ExecutionError>> {
+        let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
+        let required = arguments.get_mut(..kernel.parameters.len())?;
+        for ((argument, value), &tag) in required.iter_mut().zip(values).zip(kernel.parameters) {
+            *argument = Self::scalar_argument(value, tag)?;
+        }
+        self.invoke_scalar_kernel(function, kernel, required)
+    }
+
+    fn invoke_scalar_kernel(
+        &mut self,
+        function: usize,
+        kernel: &aot::ScalarKernel,
+        arguments: &[aot::RawScalar],
+    ) -> Option<std::result::Result<Value, ExecutionError>> {
+        debug_assert_eq!(arguments.len(), kernel.parameters.len());
         if (self.call_depth() as usize).saturating_add(kernel.depth as usize) > MAX_CALL_DEPTH {
             // A nested original call owns the actual failure PC. Decline the
             // whole pure prefix before work instead of trapping too early.

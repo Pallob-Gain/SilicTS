@@ -34,7 +34,7 @@ export const looseEqualityCases = [
  {
   name: 'object coercion falls through in order and observes mutation',
   operand: 'typeof box | typeof skip | typeof plain | Base | number | string',
-  source: `let trace='';const box={valueOf(){trace+='V';this.toString=function(){trace+='N';return '8';};return {kind:'nonprimitive'};},toString(){trace+='S';return '9';}};
+  source: `let trace='';const box={valueOf(){trace+='V';this.toString=function(){trace+='N';return '8';};return {kind:'nonprimitive'};},toString:function(){trace+='S';return '9';}};
    const skip={valueOf:4,get toString(){trace+='G';return function(){trace+='S';return '5';};}};
    const plain={kind:'plain'};
    class Base {amount=12;valueOf(){return this.amount;}}class Derived extends Base {}

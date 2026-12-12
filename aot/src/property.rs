@@ -181,6 +181,7 @@ mod tests {
                 name: "unrelated_name".into(),
                 registers: if set { 15 } else { 12 },
                 arity: if set { 3 } else { 2 },
+                verified_tags: Vec::new(),
                 captures: 0,
                 is_async: false,
 
@@ -251,6 +252,7 @@ mod tests {
             name: "scalar user".into(),
             registers: 5,
             arity: 2,
+            verified_tags: Vec::new(),
             captures: 0,
             is_async: false,
 
@@ -281,7 +283,7 @@ mod tests {
         let text = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
         assert!(text
             .contains("@uvm_aot_try_property_scalar(ptr %ctx, i32 0, i32 2, i32 131072, i32 11"));
-        assert!(text.contains("%property_number_0 = bitcast i64 %property_raw_0 to double"));
+        assert!(text.contains("%property_0_number = bitcast i64 %property_raw_0 to double"));
         assert!(text.contains("%scalar_2 = fadd double"));
         assert!(text.contains("@uvm_aot_enter_strict(ptr %ctx, i32 1)"));
         let strict = crate::emit_llvm_inner(
@@ -306,6 +308,7 @@ mod tests {
             name: "caller".into(),
             registers: 3,
             arity: 2,
+            verified_tags: Vec::new(),
             captures: 0,
             is_async: false,
 

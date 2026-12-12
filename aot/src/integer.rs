@@ -48,16 +48,13 @@ fn literal(program: &Program, index: usize) -> Option<Symbol> {
     }
 }
 
+pub(crate) fn unsigned_literal(program: &Program, index: usize) -> Option<u32> {
+    let Symbol::Constant(value) = literal(program, index)? else { return None };
+    u32::try_from(value).ok()
+}
+
 fn destination(operation: Operation) -> Option<usize> {
-    match operation {
-        Operation::Value {
-            opcode: 2 | 18 | 19 | 22 | 28 | 39 | 47,
-            ..
-        } => None,
-        Operation::Value { a, .. } => Some(a),
-        Operation::Call { destination, .. } => Some(destination),
-        _ => None,
-    }
+    crate::values::writes(operation)[0]
 }
 
 fn symbol(program: &Program, operation: Operation, state: &[Option<Symbol>]) -> Option<Symbol> {
@@ -136,7 +133,7 @@ fn prefix(program: &Program, function: &Function, end: usize) -> Option<Vec<Opti
             state[register] = symbol(program, block.operation, &state);
         }
         let successors: Vec<usize> = match block.operation {
-            Operation::Return { .. } | Operation::Throw { .. } => Vec::new(),
+            Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. } => Vec::new(),
             Operation::Jump { target } => vec![target],
             Operation::Branch { when_false, .. } => vec![pc + 1, when_false],
             _ => vec![pc + 1],
@@ -242,7 +239,7 @@ fn loop_ranges(
                 vec![pc + 1]
             }
             Operation::Branch { when_false, .. } => vec![pc + 1, when_false],
-            Operation::Return { .. } | Operation::Throw { .. } => return None,
+            Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. } => return None,
             _ => vec![pc + 1],
         };
         for target in successors {
@@ -424,12 +421,8 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
                 continue;
             }
             let value = match block.operation {
-                Operation::Value { opcode: 0, b, .. } => match literal(program, b) {
-                    Some(Symbol::Constant(value)) if (0..=i64::from(u32::MAX)).contains(&value) => {
-                        Range::Known(value as u32, value as u32)
-                    }
-                    _ => Range::Unknown,
-                },
+                Operation::Value { opcode: 0, b, .. } => unsigned_literal(program, b)
+                    .map_or(Range::Unknown, |value| Range::Known(value, value)),
                 Operation::Value { opcode: 3, b, .. } => ranges[b],
                 Operation::Value {
                     opcode: opcode @ (4..=8),
@@ -493,6 +486,7 @@ mod tests {
                 name: "bounded".into(),
                 registers: 6,
                 arity: 0,
+                verified_tags: Vec::new(),
                 captures: 0,
                 is_async: false,
 
@@ -521,6 +515,24 @@ mod tests {
             &unsigned_registers(&program, &program.functions[0])[..5],
             &[true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn poll_at_loop_head_preserves_unsigned_induction_and_native_arithmetic() {
+        let mut program = bounded_loop();
+        let blocks = &mut program.functions[0].blocks;
+        blocks.insert(4, Block { pc: 4, operation: Operation::Poll, catch: None });
+        for (pc, block) in blocks.iter_mut().enumerate() {
+            block.pc = pc;
+        }
+        blocks[6].operation = Operation::Branch { register: 4, when_false: 10 };
+        assert_eq!(&unsigned_registers(&program, &program.functions[0])[..5],
+            &[true, true, true, true, false]);
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("icmp ult i32"));
+        assert!(fixed.contains("add i32 %left_7, %right_7"));
+        assert!(fixed.contains("call i32 @uvm_aot_checkpoint(ptr %ctx, i32 0, i32 4,"));
+        assert!(!fixed.contains("call i32 @uvm_aot_add("));
     }
 
     #[test]

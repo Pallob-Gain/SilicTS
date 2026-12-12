@@ -45,6 +45,20 @@ impl Primitive {
             self.bits as i128
         }
     }
+    /// Nonnegative integer index. Callers handle floats, relative indices and
+    /// legacy wide-integer conversion errors on their respective slow paths.
+    #[inline]
+    pub fn integer_index(self) -> Option<usize> {
+        match self.kind {
+            1 | 3 | 5 => Some(self.bits as u32 as usize),
+            2 => usize::try_from(self.bits as i8).ok(),
+            4 => usize::try_from(self.bits as i16).ok(),
+            6 => usize::try_from(self.bits as i32).ok(),
+            7 => usize::try_from(self.bits).ok(),
+            8 => usize::try_from(self.bits as i64).ok(),
+            _ => None,
+        }
+    }
     pub fn float(self) -> f64 {
         match self.kind {
             9 => f32::from_bits(self.bits as u32) as f64,

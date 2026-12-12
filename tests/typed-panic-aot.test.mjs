@@ -1,0 +1,148 @@
+// SilicTS checked-operation parity. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { compileFileArtifact, compileSource } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { sourceLocation } from '../tools/aot-debug.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { instructionOffset } from './package-sections.mjs';
+
+const cases = [
+	['requireValue', 'unwrap of null or undefined', 'return value!'],
+	['requireValue', 'unwrap of null or undefined', 'return value!'],
+	['read', 'index 2.0 outside sequence of length 2', 'return values[index]'],
+	['write', 'index 4.0 outside sequence of length 2', 'values[index] = 17'],
+	['lookup', 'missing required key', 'return entries[key]'],
+	['click_6', 'invalid array length 2.0 for length 1', 'pick().length = pick().length'],
+];
+
+test('UVM38 direct access is distinct from optional access and UVM37 keeps its operations', () => {
+	const source = `
+		const list = [10, 20];
+		list[list.length] = 30;
+		console.log(list.at(-1), list[0], 'hi'.at(-1), 'hi'[0]);
+		list.length = 0;
+	`;
+	function code(packageVersion) {
+		const binary = compileSource(source, { fileName: 'main.ts', packageVersion });
+		const start = instructionOffset(binary, 0);
+		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + i * 8]);
+	}
+	const typed = code(38), legacy = code(37);
+	assert.equal(typed.filter(op => op === OP.SEQ_AT).length, 2);
+	assert.equal(typed.filter(op => op === OP.SEQ_GET).length, 2);
+	assert.equal(typed.filter(op => op === OP.SEQ_SET).length, 1);
+	assert.equal(typed.filter(op => op === OP.SEQ_OP).length, 2);
+	assert.ok(legacy.every(op => op < OP.PANIC));
+	assert.ok(typed.length < legacy.length);
+});
+
+// Reuse the runtime already built by the parity test. Each failure runs in
+// a fresh interpreter process so neither trap masks another case.
+async function checkBinaryIndices(runtime, dir) {
+	const file = join(dir, 'binary-indices.uvm');
+	const computed = compileSource(`
+		let calls = 0;
+		function sizeKey(): 'length' { calls++; return 'length'; }
+		function indexKey(): '0' { calls++; return '0'; }
+		const list = [42, 43];
+		console.log(list[sizeKey()], list[indexKey()], calls);
+		list[sizeKey()] = 0;
+		console.log(list.length, calls);
+		console.log(list[indexKey()]);
+	`, { fileName: join(dir, 'keys.ts'), packageVersion: 38 });
+	await writeFile(file, computed);
+	const keys = spawnSync(runtime, [file], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
+	assert.ifError(keys.error);
+	const [failure] = decodeOutput(keys.stdout);
+	assert.deepEqual(failure.logs, ['2 42 2', '0 3']);
+	assert.equal(failure.failure.message, 'panic: index 0.0 outside sequence of length 0');
+
+	for (const initializer of ['Buffer.alloc(2)', 'new Uint16Array(2)', 'new PackedArray<u16>(2)']) {
+		const setup = `import { Buffer } from '@silicts/buffer'; const values = ${initializer};`;
+		const compile = (body, packageVersion = 38) =>
+			compileSource(setup + body, { fileName: join(dir, 'indices.ts'), packageVersion });
+		const execute = async (binary, status) => {
+			await writeFile(file, binary);
+			const result = spawnSync(runtime, [file], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
+			assert.ifError(result.error);
+			assert.equal(result.status, status, initializer + ' ' + result.stderr);
+			return decodeOutput(result.stdout)[0];
+		};
+		const valid = `
+			values[1] = 17;
+			console.log(String(values[1]), String(values.at(-1)), values.at(2) === undefined);
+		`;
+		for (const version of [37, 38]) {
+			const binary = compile(valid, version);
+			const start = instructionOffset(binary, 0), selectors = [];
+			for (let pc = 0; pc < binary.readUInt32LE(start - 4); ++pc) {
+				const offset = start + pc * 8;
+				if (binary[offset] === OP.BUFFER_OP) selectors.push(binary.readUInt16LE(offset + 2));
+			}
+			assert.deepEqual(selectors.filter(b => [7, 8, 30, 36, 37].includes(b)),
+				version === 38 ? [37, 36, 30, 30] : [8, 7, 30, 30], initializer);
+			assert.deepEqual((await execute(binary, 0)).logs, ['17 17 true'], initializer);
+		}
+		for (const [body, selector, index] of [['console.log(values[-1]);', 36, -1], ['values[2] = 17;', 37, 2]]) {
+			const binary = compile(body);
+			const fault = await execute(binary, 1);
+			assert.ok(fault.faulted && fault.disposed, initializer);
+			assert.equal(fault.failure.message, `panic: index ${index}.0 outside sequence of length 2`, initializer);
+			const offset = instructionOffset(binary, 0) + fault.failure.pc * 8;
+			assert.equal(binary[offset], OP.BUFFER_OP);
+			assert.equal(binary.readUInt16LE(offset + 2), selector);
+		}
+	}
+}
+
+test('UVM38 failure positions, handler bypass, success paths and resets agree across executors', { timeout: 300000 }, async t => {
+	let clang;
+	try { clang = findClang(); } catch (error) {
+		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
+		t.skip('LLVM is unavailable');
+		return;
+	}
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'typed-panic-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = resolve('tests/fixtures/typed-panic.tsx');
+	const lines = (await readFile(file, 'utf8')).split(/\r?\n/);
+	const { binary, sourceMap } = compileFileArtifact(file, { target: 'ES3C28P', packageVersion: 38 });
+	const input = join(dir, 'app.uvm');
+	await writeFile(input, binary);
+	const commands = cases.map((_, i) => 'click ' + (i + 1) + '\nreset\n').join('') + 'quit\n';
+	function run(file, args) {
+		const run = spawnSync(file, args, { input: commands, encoding: 'latin1', windowsHide: true, timeout: 15000 });
+		assert.ifError(run.error);
+		assert.equal(run.status, 0, run.stderr);
+		const frames = decodeOutput(run.stdout);
+		assert.equal(frames.length, 1 + 2 * cases.length);
+		assert.deepEqual(frames[0].logs, ['append 3 17', 'truncate 2 4 4', 'option undefined 4 b undefined 0', 'present 0 false  á']);
+		return cases.map(([name, reason, expression], i) => {
+			const fault = frames[i * 2 + 1], reset = frames[i * 2 + 2];
+			assert.equal(fault.faulted, true);
+			assert.equal(fault.disposed, true);
+			assert.deepEqual(fault.logs, [], 'a panic bypasses catch and finally');
+			assert.equal(fault.failure.kind, 'runtime');
+			assert.equal(fault.failure.function, name);
+			assert.equal(fault.failure.message, 'panic: ' + reason);
+			const source = sourceLocation(sourceMap, name, fault.failure.pc);
+			assert.ok(lines[source.line - 1].includes(expression), JSON.stringify(source));
+			assert.equal(reset.faulted, false);
+			assert.deepEqual(reset.logs, frames[0].logs);
+			return fault.failure;
+		});
+	}
+	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
+	const native = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true });
+	const expected = run(native.runtime, [input]);
+	await checkBinaryIndices(native.runtime, dir);
+	assert.deepEqual(run(output, []), expected);
+	await buildAot({ input, output, clang }, { quiet: true, build: false });
+	assert.deepEqual(run(output, ['--budget', '100000']), expected);
+});

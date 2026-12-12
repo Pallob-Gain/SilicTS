@@ -23,6 +23,9 @@ function constantRep(value) {
 function directResult([opcode, , b, c], constants) {
 	switch (opcode) {
 		case OP.CONST: return constantRep(constants[b]);
+		case OP.TAG_TEST: return REP.BOOL;
+		case OP.BOX: return REP.DYN;
+		case OP.UNBOX: return c;
 		case OP.PRIMITIVE: {
 			const operation = (c >>> 8) & 255;
 			return operation >= 12 && operation <= 14 ? REP.BOOL : REP.U8 + (c & 255) - 1;
@@ -30,7 +33,7 @@ function directResult([opcode, , b, c], constants) {
 		case OP.EQ: case OP.LT: case OP.LE: case OP.NOT:
 		case OP.GPIO_READ: case OP.IS_ERROR: return REP.BOOL;
 		case OP.TEXT: case OP.ERROR_NAME: case OP.ERROR_MESSAGE: case OP.BUFFER_TEXT: return REP.STRING;
-		case OP.BUFFER_GET: case OP.BUFFER_LENGTH: case OP.DATE_NOW:
+		case OP.BUFFER_GET: case OP.BUFFER_LENGTH: case OP.DATE_NOW: case OP.SEQ_OP:
 		case OP.MONOTONIC_US: case OP.DATE_PARSE: case OP.DATE_UTC: return REP.NUMBER;
 		default: return REP.DYN;
 	}
@@ -50,7 +53,7 @@ function dependentResult([opcode, , b, c], reps) {
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
  */
-export function registerRepresentations(fn, constants, arity, handlers) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint8Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -59,7 +62,7 @@ export function registerRepresentations(fn, constants, arity, handlers) {
 		reps[slot] = reps[slot] === UNSEEN ? incoming : REP.DYN;
 		pending.push(slot);
 	}
-	for (let i = 0; i < arity; ++i) merge(i, REP.DYN);
+	for (let i = 0; i < arity; ++i) merge(i, parameters?.[i] ?? REP.DYN);
 	for (const handler of handlers) merge(handler.catchRegister, REP.DYN);
 	for (const instruction of fn.instructions) {
 		const [opcode, , b, c] = instruction;
@@ -68,7 +71,9 @@ export function registerRepresentations(fn, constants, arity, handlers) {
 			(dependents[b] ??= []).push(instruction);
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {
-			for (const destination of writes(instruction)) merge(destination, directResult(instruction, constants));
+			for (const destination of writes(instruction)) {
+				merge(destination, opcode === OP.CALL && results ? results[b] : directResult(instruction, constants));
+			}
 		}
 	}
 	function propagate() {
@@ -84,15 +89,100 @@ export function registerRepresentations(fn, constants, arity, handlers) {
 	return reps;
 }
 
-export function writeRegisterTypes(writer, program) {
-	const arities = new Map(program.callables.map(item => [item.fn, item.arity]));
-	const handlers = program.functions.map(() => []);
-	for (const handler of program.handlers) handlers[handler.function].push(handler);
-	writer.u32(1); // TYPED
-	writer.u16(program.functions.length);
+// A tag check refines just the immediately guarded copy. Never reuse the
+// result of a second load, a getter or a cell read. All other predecessors
+// (including exception targets) invalidate the edge proof.
+export function markBoundaries(fn, constants, arity, handlers) {
+	const code = fn.instructions;
+	const targets = new Set(handlers.map(handler => handler.catchPC));
+	for (const [op, , , target] of code) if (op === OP.JUMP || op === OP.JUMP_FALSE) targets.add(target);
+	for (let pc = 2; pc < code.length; ++pc) {
+		const [op, dest, source] = code[pc];
+		if (op !== OP.MOVE || targets.has(pc) || targets.has(pc - 1)) continue;
+		const [test, flag, input, mask] = code[pc - 2], [branch, condition] = code[pc - 1];
+		if (test !== OP.TAG_TEST || branch !== OP.JUMP_FALSE || condition !== flag ||
+			input === flag || source === flag || mask <= 1 || (mask & (mask - 1))) continue;
+		if (input !== source) {
+			const copy = code[pc - 3];
+			if (!copy || targets.has(pc - 2) || copy[0] !== OP.MOVE || copy[1] !== input || copy[2] !== source) continue;
+		}
+		code[pc] = [OP.UNBOX, dest, input, 31 - Math.clz32(mask)];
+	}
+	// A merge into tagged storage is explicit without introducing a new PC.
+	const reps = registerRepresentations(fn, constants, arity, handlers);
+	for (const instruction of code) {
+		const [op, dest, source] = instruction;
+		if (op === OP.MOVE && reps[dest] === REP.DYN && reps[source] !== REP.DYN) instruction[0] = OP.BOX;
+	}
+}
+
+function mergeRep(a, b) {
+	return a === UNSEEN || a === b ? b : REP.DYN;
+}
+
+// Never specialize an entry point that may also be called from outside
+// the visible set of direct calls, or through a saved callable.
+function indirectEntries(program) {
+	const excluded = new Set([program.startup]);
+	for (const list of [program.bindings, program.events, program.propertyBindings, program.dataCallbacks]) {
+		for (const entry of list ?? []) excluded.add(entry.fn);
+	}
+	for (const uart of program.application?.uarts ?? []) excluded.add(uart.onReadable);
+	for (const pin of program.application?.gpios ?? []) excluded.add(pin.onChange);
 	for (const [id, fn] of program.functions.entries()) {
-		const reps = registerRepresentations(fn, program.constants, arities.get(id) ?? 0, handlers[id]);
+		if (fn.async || fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
+		for (const [op, , b] of fn.instructions) {
+			if (op === OP.CLOSURE || op === OP.ASYNC_CALL || op === OP.GENERATOR_CALL) excluded.add(b);
+		}
+	}
+	return excluded;
+}
+
+export function programTypes(program) {
+	const { functions, constants } = program;
+	const arity = functions.map(() => 0);
+	for (const item of program.callables) arity[item.fn] = item.arity;
+	const handlers = functions.map(() => []);
+	for (const handler of program.handlers) handlers[handler.function].push(handler);
+	const excluded = indirectEntries(program);
+	let parameters = arity.map(n => new Uint8Array(n)), results = new Uint8Array(functions.length);
+	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results);
+	// A bounded proof depth keeps host verification linear even on cyclic
+	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
+	for (let round = 0; round < 4; ++round) {
+		const inputs = arity.map(n => new Uint8Array(n).fill(UNSEEN));
+		const outputs = new Uint8Array(functions.length).fill(UNSEEN);
+		for (const [id, fn] of functions.entries()) {
+			const reps = analyze(fn, id);
+			for (const [op, a, b, c] of fn.instructions) {
+				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
+				if (op !== OP.CALL) continue;
+				const base = c & 0xffff, target = inputs[b];
+				for (let i = 0; i < target.length; ++i) target[i] = mergeRep(target[i], reps[base + i]);
+			}
+		}
+		for (const [id, input] of inputs.entries()) {
+			if (excluded.has(id) || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
+			if (excluded.has(id) || input[0] === UNSEEN) input.fill(REP.DYN);
+		}
+		parameters = inputs;
+		results = outputs;
+	}
+	return { registers: functions.map(analyze), parameters, results };
+}
+
+export function writeRegisterTypes(writer, program) {
+	const { registers, parameters, results } = programTypes(program);
+	writer.u32(0x101); // TYPED | CONTRACTS
+	writer.u16(program.functions.length);
+	for (const reps of registers) {
 		writer.u16(reps.length);
 		for (const rep of reps) writer.u16(rep);
+	}
+	for (const [id, fn] of program.functions.entries()) {
+		writer.u8(parameters[id].length);
+		writer.u8(4 | (fn.async ? 1 : 0) | (fn.generator ? 2 : 0)); // conservatively fallible
+		writer.u16(results[id]);
+		for (const rep of parameters[id]) writer.u16(rep);
 	}
 }

@@ -196,6 +196,39 @@ test('native-only firmware omits interpreter dispatch while VM firmware retains 
 	assert.throws(() => validateFirmwareRuntimeExecution('native-only', 'vm', ''), /execution policy/);
 });
 
+test('fixed AOT ABI v9 matches registration and excludes speculative or duplicate bodies', () => {
+	const registration = `        uvm_aot_fn_0,
+    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(1)?.fast_only();
+`;
+	const llvm = `; AOT ABI 9, program fingerprint 000000000000002a.
+define i32 @uvm_aot_fn_0(ptr %ctx) strictfp {
+entry:
+  ret i32 0
+}
+`;
+	const validate = changes => validateFirmwareNativeDispatch('fast-only', 'aot', {
+		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 9, legacyLowering: false, ...changes,
+	});
+	assert.equal(validate({}), 'fast-only');
+	assert.throws(() => validate({ llvm: llvm + 'declare i32 @uvm_aot_enter_strict(ptr, i32)\n' }), /speculative/);
+	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_budgeted(ptr %ctx) {\n}\n' }), /budgeted/);
+	assert.throws(() => validate({ symbols: '42000100 t uvm_aot_fn_0_strict\n' }), /strict transfer/);
+	for (const name of ['try_get_number', 'try_get_bool', 'try_get_primitive', 'enter_strict'])
+		assert.throws(() => validate({ llvm: llvm.replace('ret i32 0', `%v = call i32 @uvm_aot_${name}(ptr %ctx)\n  ret i32 %v`) }), /speculative/);
+	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {\n}\n' }), /strict copy/);
+	assert.throws(() => validate({ llvm: llvm + llvm }), /Duplicate fixed/);
+	assert.throws(() => validate({ registration: registration.replace('uvm_aot_fn_0', 'uvm_aot_fn_1') }), /one native body/);
+	assert.throws(() => validate({ registration: registration.replace('.with_typed_features(1)?', '') }), /typed features/);
+	assert.throws(() => validate({ packageVersion: 37 }), /Expected AOT ABI 8/);
+	assert.throws(() => validate({ aotAbiVersion: 8 }), /metadata/);
+	assert.throws(() => validate({ legacyLowering: true }), /Expected AOT ABI 8/);
+	assert.throws(() => validate({ legacyLowering: undefined }), /metadata/);
+	const legacy = { registration: registration.replace('.with_typed_features(1)?', ''),
+		llvm: llvm.replace('ABI 9', 'ABI 8'), aotAbiVersion: 8, legacyLowering: true };
+	assert.equal(validate(legacy), 'fast-only');
+	assert.throws(() => validate({ ...legacy, registration }), /typed features/);
+});
+
 test('fixed firmware links fast-only native code without budget dispatch', () => {
 	const registration = '    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.fast_only();\n';
 	const fast = 'define i32 @uvm_aot_fn_0(ptr %ctx) strictfp {\nentry:\n  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 0, i32 0)\n  ret i32 0\n}\n';

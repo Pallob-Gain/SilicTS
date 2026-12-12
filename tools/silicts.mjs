@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseAot, buildAot } from "./aot.mjs";
 import { validateSourceMap } from "./aot-debug.mjs";
 import { FrameReader } from "./protocol.mjs";
+import { CURRENT_PACKAGE_VERSION } from "../compiler/opcodes.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -16,10 +17,10 @@ function help() {
 	console.log(`SilicTS embedded application tools
 
   node tools/silicts.mjs targets
-  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version 37|38] [-o OUTPUT.uvm]
-  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape]
+  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [-o OUTPUT.uvm]
+  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape] [--legacy-lowering]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
-                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode]
+                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--legacy-lowering]
                          [--performance-profile baseline|speed] [--icache 16k|32k]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
@@ -37,12 +38,13 @@ function help() {
                          [--serial UART1=auto|pty|COM11:COM12|tcp:9001 ...] [--smoke-test]
   node tools/silicts.mjs run --list-audio-devices [--simulator EXECUTABLE]
 
-build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
-build removes classes and class members that whole-program type flow proves are never used;
---package-version 38 enables experimental typed register metadata. 37 forces the previous format.
+build compiles a main.ts entry and imported TSX to typed UVM${CURRENT_PACKAGE_VERSION}. The target defaults to desktop.
+Unused classes and members are removed when whole-program type flow proves them unreachable.
+--package-version can pin the current format. Rebuild older packages from source.
 --unchecked-types skips interpreter register checks for profiling. Package verification always runs.
 --no-prune keeps every class and class member, for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
+AOT uses ABI v9. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
 firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.
@@ -128,8 +130,8 @@ function parse(argv) {
 				options.budget = Number(value);
 			} else if (arg === "--package-version") {
 				if (options.packageVersion !== undefined) throw new Error("Duplicate option: --package-version");
-				if (value !== "37" && value !== "38") throw new Error("Package version must be 37 or 38");
-				options.packageVersion = Number(value);
+				if (value !== String(CURRENT_PACKAGE_VERSION)) throw new Error(`Package version must be ${CURRENT_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
+				options.packageVersion = CURRENT_PACKAGE_VERSION;
 			} else if (arg === "--assets") {
 				if (!["embedded", "external"].includes(value)) throw new Error("Assets must be embedded or external");
 				options.assets = value;
@@ -373,7 +375,7 @@ async function main() {
 		const { resolveTarget } = await import("../hardware/catalog.mjs");
 		if (options.target) resolveTarget(options.target);
 		const { compileFileArtifact } = await import("../compiler/index.mjs");
-		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune, packageVersion: options.packageVersion });
+		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune, packageVersion: CURRENT_PACKAGE_VERSION });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
 		await publishArtifact(output, artifact);

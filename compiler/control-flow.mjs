@@ -155,7 +155,11 @@ export class ControlFlowLanguage {
 		const tail=()=>{
 			fn.patch(iterate);
 			const step=protocol.next(fn,record,node),present=fn.emit(OP.JUMP_FALSE,step.done),exhausted=fn.emit(OP.JUMP);fn.patch(present);
-			fn.emit(OP.MOVE,value,protocol.value(fn,step,node));fn.emit(OP.JUMP,0,0,body);
+			// Native NEXT constructs its own plain result. Read value just
+			// like done. A custom iterator can still supply a getter.
+			const item = this.compiler.packageVersion === 38 && record.builtin
+				? collection.value(fn, step.result, node) : protocol.value(fn, step, node);
+			fn.emit(OP.MOVE,value,item);fn.emit(OP.JUMP,0,0,body);
 			return [exhausted];
 		};
 		return {record,start,value,exits:[finished],tail,indexing:protocol.protocols?indexing:undefined};

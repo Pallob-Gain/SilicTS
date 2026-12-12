@@ -42,7 +42,7 @@ fn root() -> Widget {
 
 pub(super) fn fixture() -> Package {
     Package {
-        identity: aot::Identity::Checked(aot::fingerprint),
+        identity: aot::Identity::Checked(aot::fingerprint, false),
         #[cfg(not(target_os = "espidf"))]
         filesystem_source: None,
         startup: None,

@@ -185,6 +185,12 @@ impl Machine<'_> {
         )
     }
 
+    #[inline]
+    pub(super) fn input_scalar(&self, register_id: usize) -> (u8, u64) {
+        self.registers.get(register_id).and_then(Option::as_ref)
+            .map_or((0, 0), aot::scalar_parts)
+    }
+
     pub(super) fn try_number(&self, register_id: usize) -> Option<f64> {
         match self.registers.get(register_id)?.as_ref()? {
             Value::Number(value) => Some(*value),
@@ -395,6 +401,26 @@ impl Machine<'_> {
         Ok(())
     }
 
+    // Read the produced value before finish_call moves it into the caller.
+    // Publish bits only after the frame has been restored and assignment
+    // succeeded. A mismatch still completes the call exactly once.
+    #[inline]
+    pub(super) fn finish_call_scalar(&mut self, status: i32, tag: u32, out: &mut u64) -> i32 {
+        let bits = self.returned.as_ref().map_or(Err(aot::SCALAR_MISMATCH), |value| {
+            aot::produced_scalar(value, tag)
+        });
+        match self.finish_call(status) {
+            OK => match bits {
+                Ok(bits) => {
+                    *out = bits;
+                    OK
+                }
+                Err(outcome) => outcome,
+            },
+            error => error,
+        }
+    }
+
     pub(super) fn finish_call(&mut self, status: i32) -> i32 {
         let Some(caller) = self.suspended.pop() else {
             return self.trap("native return without a caller");
@@ -550,6 +576,12 @@ impl Machine<'_> {
         {
             self.retained_storage = None;
         }
+        if OPCODE == 82 {
+            return match self.sequence_set(a, b, c) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
         if OPCODE == 54 {
             return match self.buffer_operation(a, b, c) {
                 Ok(()) => OK,
@@ -568,6 +600,101 @@ impl Machine<'_> {
         match self.operation::<OPCODE>(a, b, c) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
+        }
+    }
+
+    // Numeric array writes need no temporary key or argument window. As with
+    // VALUE_OP/SET, only an existing scalar slot can bypass the growth check.
+    fn sequence_set(&mut self, a: usize, b: usize, c: usize) -> Result<()> {
+        let target = register(&self.registers, a)?;
+        let index = register(&self.registers, b)?;
+        let value = register(&self.registers, c)?;
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        if let Some(store) = values::scalar_array_store(&[target, index, value]) {
+            let retained = self.native.retained_storage_bound(&mut self.retained_storage);
+            if active + retained <= MAX_STRING_STORAGE_BYTES {
+                store.commit_no_result();
+                return Ok(());
+            }
+        }
+        self.retained_storage = None;
+        let other = active + self.native.non_value_storage_bytes();
+        self.native.values.sequence_set(target, index, value, other)
+    }
+
+    // Keep operand decoding and trap order identical for ordinary execution
+    // and direct result delivery. Binary operations read the right slot first.
+    #[inline]
+    fn primitive_result(registers: &[Option<Value>], b: usize, c: usize) -> Result<Value> {
+        let kind = (c & 255) as u8;
+        let op = (c >> 8) & 255;
+        let right = if primitives::unary(op) {
+            None
+        } else {
+            Some(register(registers, c >> 16)?)
+        };
+        primitives::operation(kind, op, register(registers, b)?, right)
+    }
+
+    #[inline]
+    fn buffer_result(&self, value: Value) -> Value {
+        if matches!(value, Value::Null) && self.functions[self.function_id].modern_values {
+            Value::Undefined
+        } else {
+            value
+        }
+    }
+
+    /// Deliver scalar bits from the result itself. Commit the managed value
+    /// once on both success and mismatch, even if it replaces an operand.
+    #[inline]
+    pub(super) fn produce_scalar<const OPCODE: u8>(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        tag: u32,
+        out: &mut u64,
+    ) -> i32 {
+        // Only buffer reads have a collection point. They do not grow a
+        // backing or need the general buffer argument scratch array.
+        if OPCODE == 54 && self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let compute = || -> Result<Value> {
+            let slots = &self.registers;
+            match OPCODE {
+                60 => Self::primitive_result(slots, b, c),
+                81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
+                54 if matches!(b, 7 | 36) => {
+                    let args = arguments(c, slots.len()).ok_or("invalid buffer arguments")?;
+                    if args.len() != 2 {
+                        return Err("invalid buffer operation arguments".into());
+                    }
+                    let value = buffers::read_index(
+                        register(slots, args.start)?,
+                        register(slots, args.start + 1)?,
+                        b == 36,
+                    )?;
+                    Ok(self.buffer_result(value))
+                }
+                _ => Err("invalid scalar operation".into()),
+            }
+        };
+        let value = match compute() {
+            Ok(value) => value,
+            Err(error) => return self.trap(error),
+        };
+        let bits = aot::produced_scalar(&value, tag);
+        if let Err(error) = self.assign(a, value) {
+            return self.trap(error);
+        }
+        match bits {
+            Ok(bits) => {
+                *out = bits;
+                OK
+            }
+            Err(outcome) => outcome,
         }
     }
 
@@ -613,13 +740,7 @@ impl Machine<'_> {
         } else {
             self.native.buffers.operation(operation, args, 0)?
         };
-        let value =
-            if self.functions[self.function_id].modern_values && matches!(value, Value::Null) {
-                Value::Undefined
-            } else {
-                value
-            };
-        self.assign(destination, value)
+        self.assign(destination, self.buffer_result(value))
     }
 
     fn value_operation(
@@ -1075,20 +1196,39 @@ impl Machine<'_> {
                     )?)
                 }
             }
-            60 => {
-                let kind = (c & 255) as u8;
-                let op = (c >> 8) & 255;
-                let right = if primitives::unary(op) {
-                    None
+            60 => Some(Self::primitive_result(registers, b, c)?),
+            66 => return Err(typed::panic::error(a as u8)),
+            67 => {
+                // Check in place. Never clone a string, allocate, or move a root on success.
+                if matches!(register(registers, a)?, Value::Null | Value::Undefined) {
+                    return Err(typed::panic::error(typed::panic::UNWRAP));
+                }
+                None
+            }
+            68 => {
+                let tag = typed::Rep::of(register(registers, b)?).id();
+                Some(Value::Bool(c & (1usize << tag) != 0))
+            }
+            70 => {
+                let value = register(registers, b)?;
+                if c == 0 || usize::from(typed::Rep::of(value).id()) != c {
+                    return Err(typed::panic::typed_violation());
+                }
+                // In-place validation keeps the existing root and string charge.
+                (a != b).then(|| value.clone())
+            }
+            81 | 83 => Some(values::sequence::read(
+                register(registers, b)?,
+                register(registers, c)?,
+                OPCODE == 83,
+            )?),
+            84 => {
+                let target = register(registers, b)?;
+                Some(if c == 0 {
+                    values::sequence::length(target)?
                 } else {
-                    Some(register(&registers, c >> 16)?)
-                };
-                Some(primitives::operation(
-                    kind,
-                    op,
-                    register(&registers, b)?,
-                    right,
-                )?)
+                    values::sequence::truncate(target, register(registers, c - 1)?)?
+                })
             }
             _ => return Err("invalid opcode".into()),
         };
@@ -1139,7 +1279,8 @@ impl Machine<'_> {
                 0 => self.perform::<0>(a, b, c),
                 1 => self.perform::<1>(a, b, c),
                 2 => self.perform::<2>(a, b, c),
-                3 => self.perform::<3>(a, b, c),
+                // BOX changes the proof, but has MOVE's managed copy semantics.
+                3 | 69 => self.perform::<3>(a, b, c),
                 4 => self.perform::<4>(a, b, c),
                 5 => self.perform::<5>(a, b, c),
                 6 => self.perform::<6>(a, b, c),
@@ -1200,6 +1341,15 @@ impl Machine<'_> {
                 63 => self.perform::<63>(a, b, c),
                 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
                 64 => self.perform::<64>(a, b, c),
+                65 => OK, // POLL has already paid its ordinary instruction tick.
+                66 => self.perform::<66>(a, b, c),
+                67 => self.perform::<67>(a, b, c),
+                68 => self.perform::<68>(a, b, c),
+                70 => self.perform::<70>(a, b, c),
+                81 => self.perform::<81>(a, b, c),
+                82 => self.perform::<82>(a, b, c),
+                83 => self.perform::<83>(a, b, c),
+                84 => self.perform::<84>(a, b, c),
 
                 _ => self.trap("invalid opcode"),
             };
@@ -1509,6 +1659,47 @@ mod accounting_tests {
             generator: None,
         };
         test(&mut machine);
+    }
+
+    #[test]
+    fn scalar_index_returns_exact_bits_and_preserves_the_aliased_frame_slot() {
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            let wide = 9_007_199_254_740_993u64;
+            let packed = machine.native.buffers.copy_bytes(&wide.to_ne_bytes(), 17, 0).unwrap();
+            machine.assign(0, packed).unwrap();
+            machine.assign(1, Value::Number(0.0)).unwrap();
+            let mut bits = 0;
+            assert_eq!(machine.produce_scalar::<54>(0, 36, 2 << 16, 7, &mut bits), OK);
+            assert_eq!(bits, wide);
+            assert_eq!(machine.try_primitive(0, 7), Some(wide));
+        });
+    }
+
+    #[test]
+    fn scalar_index_distinguishes_mismatch_from_holes_and_releases_strings() {
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            let list = machine.native.values.new_array(
+                vec![Some(Value::Undefined), Some(Value::Bool(true)), None], 0,
+            ).unwrap();
+            machine.assign(0, list).unwrap();
+            machine.assign(1, Value::Number(0.0)).unwrap();
+            machine.assign(2, Value::String("old".into())).unwrap();
+            let mut bits = 77;
+            assert_eq!(
+                machine.produce_scalar::<81>(2, 0, 1, 11, &mut bits),
+                aot::SCALAR_MISMATCH
+            );
+            assert!(machine.is_undefined(2));
+            assert_eq!(machine.register_strings, 0);
+            assert_eq!(bits, 77);
+            machine.assign(1, Value::Number(1.0)).unwrap();
+            assert_eq!(machine.produce_scalar::<81>(2, 0, 1, 12, &mut bits), OK);
+            assert_eq!(bits, 1);
+            machine.assign(1, Value::Number(2.0)).unwrap();
+            assert_eq!(machine.produce_scalar::<81>(2, 0, 1, 12, &mut bits), TRAP);
+            assert_eq!(machine.try_bool(2), Some(true));
+            assert_eq!(bits, 1);
+        });
     }
 
     #[test]

@@ -405,10 +405,11 @@ impl Frozen {
     }
     /// Element `index` (a hole or missing element reads as undefined).
     pub(super) fn item(&self, index: usize) -> Value {
-        match self.slot(index) {
-            Some(node) => self.child(node),
-            None => Value::Undefined,
-        }
+        self.present_item(index).unwrap_or(Value::Undefined)
+    }
+    /// Checked indexing distinguishes a hole from a stored undefined value.
+    pub(super) fn present_item(&self, index: usize) -> Option<Value> {
+        self.slot(index).map(|node| self.child(node))
     }
     fn slot(&self, index: usize) -> Option<u32> {
         let Node::Array(span, _) = self.node() else {

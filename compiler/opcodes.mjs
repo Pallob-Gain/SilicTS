@@ -1,4 +1,6 @@
 // SilicTS bytecode opcode IDs and shared register writes. Project license not selected.
+// Application builds and benchmarks must exercise the same typed format.
+export const CURRENT_PACKAGE_VERSION = 38;
 export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE: 3,
 	ADD: 4, SUB: 5, MUL: 6, DIV: 7, MOD: 8, EQ: 9, LT: 10, LE: 11,
 	NOT: 12, NEG: 13, JUMP: 14, JUMP_FALSE: 15, RETURN: 16, TEXT: 17,
@@ -12,12 +14,13 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	DATE_NEW: 50, DATE_GET: 51, DATE_PARSE: 52, DATE_UTC: 53, BUFFER_OP: 54,
 	VALUE_OP: 55, INVOKE_ARRAY: 56, INVOKE_METHOD: 57, INVOKE_METHOD_ARRAY: 58,
 	PROMISE_OP: 59, PRIMITIVE: 60,
-	GENERATOR_CALL: 61, GENERATOR_START: 62, GENERATOR_YIELD: 63, GENERATOR_RESUME: 64 });
+	GENERATOR_CALL: 61, GENERATOR_START: 62, GENERATOR_YIELD: 63, GENERATOR_RESUME: 64,
+	POLL: 65, PANIC: 66, UNWRAP: 67, TAG_TEST: 68, BOX: 69, UNBOX: 70, SEQ_GET: 81, SEQ_SET: 82, SEQ_AT: 83, SEQ_OP: 84 });
 
 // Mirror runtime/src/lib.rs::writes. GENERATOR_YIELD also receives a resume status.
 const WRITES_A = new Set([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 20, 21, 23, 24, 25, 26,
 	29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46,
-	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 63, 64]);
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 63, 64, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.SEQ_GET, OP.SEQ_AT, OP.SEQ_OP]);
 
 export function writesA(opcode) { return WRITES_A.has(opcode); }
 

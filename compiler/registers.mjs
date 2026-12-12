@@ -20,22 +20,24 @@
 // SILICTS_REGISTER_ALLOCATION=0 to emit virtual registers unchanged, or
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
-import { writes, writesA } from './opcodes.mjs';
-import { registerRepresentations } from './types.mjs';
+import { OP, writes, writesA } from './opcodes.mjs';
+import { registerRepresentations, markBoundaries, programTypes, REP } from './types.mjs';
+import { insertPolls } from './polls.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
-// prove_kernel in aot/src/scalar.rs: MAX_SCALAR_KERNEL_INSTRUCTIONS.
+// Match MAX_SCALAR_KERNEL_INSTRUCTIONS and MAX_SCALAR_KERNEL_DEPTH in runtime/src/aot.rs.
 const KERNEL_INSTRUCTIONS = 128;
+const KERNEL_DEPTH = 8;
 
 // Operand roles mirror the verifier in runtime/src/lib.rs (writes, reads,
 // arguments and successors). A new opcode must be added here before it can be
 // allocated; an unknown opcode leaves its function unallocated.
-const KNOWN = new Set(Array.from({ length: 65 }, (_, opcode) => opcode));
-const READS_A = new Set([2, 15, 16, 18, 19, 22, 27, 28, 39, 47]);
+const KNOWN = new Set(Object.values(OP));
+const READS_A = new Set([2, 15, 16, 18, 19, 22, 27, 28, 39, 47, OP.UNWRAP, OP.SEQ_SET]);
 const READS_B = new Set([3, 12, 13, 17, 23, 24, 25, 26, 30, 32, 4, 5, 6, 7, 8, 9, 10, 11, 31, 56,
-	38, 39, 40, 42, 43, 44, 45, 46, 50, 51, 52, 57, 58, 60, 63]);
-const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56]);
+	38, 39, 40, 42, 43, 44, 45, 46, 50, 51, 52, 57, 58, 60, 63, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
+const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT]);
 const WINDOWS = new Set([33, 35, 36, 40, 41, 53, 54, 55, 57, 58, 59, 61, 64]);
 // Instructions with a normal successor and an exceptional edge to the handler.
 const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
@@ -43,9 +45,10 @@ const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
 // ranges as unknown. CONST, MOVE, arithmetic, PRIMITIVE, CALL and indexed
 // buffer reads depend on their operands or callee and are handled separately.
 const OPAQUE = new Set([1, 17, 20, 21, 23, 24, 25, 26, 29, 30, 31, 32, 34, 35, 36, 37, 38,
-	40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 61, 63, 64]);
+	40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 61, 63, 64, OP.SEQ_AT]);
+const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.BUFFER_OP && (b === 7 || b === 36));
 // Operations a scalar kernel may contain before its RETURN (prove_kernel).
-const KERNEL_OPERATIONS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 33, 60]);
+const KERNEL_OPERATIONS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 33, 60, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX]);
 
 const unaryPrimitive = operation => operation === 0 || operation === 6 || operation === 15;
 const window = c => {
@@ -58,6 +61,8 @@ function reads(instruction) {
 	if (READS_A.has(opcode)) result.push(a);
 	if (READS_B.has(opcode) || (opcode === 37 && b !== 65535)) result.push(b);
 	if (READS_C.has(opcode)) result.push(c);
+	// SEQ_OP reserves zero for a length read and encodes a truncation source as register + 1.
+	if (opcode === OP.SEQ_OP && c !== 0) result.push(c - 1);
 	if (opcode === 46) result.push(c & 0xffff);
 	if (opcode === 60 && !unaryPrimitive((c >>> 8) & 255)) result.push(c >>> 16);
 	const args = WINDOWS.has(opcode) ? window(c) : undefined;
@@ -71,6 +76,7 @@ function rename(instruction, map) {
 	if (writesA(opcode) || READS_A.has(opcode)) next[1] = map[a];
 	if (READS_B.has(opcode) || (opcode === 37 && b !== 65535)) next[2] = map[b];
 	if (READS_C.has(opcode)) next[3] = map[c];
+	else if (opcode === OP.SEQ_OP && c !== 0) next[3] = map[c - 1] + 1;
 	else if (opcode === 46 || opcode === 63) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
 	else if (opcode === 60 && !unaryPrimitive((c >>> 8) & 255)) next[3] = ((map[c >>> 16] << 16) | (c & 0xffff)) >>> 0;
 	else if (WINDOWS.has(opcode) && window(c)) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
@@ -117,7 +123,7 @@ function intervals(code, registers, handlerAt) {
 	for (let pc = 0; pc < count; pc++) {
 		const [opcode, , , c] = code[pc];
 		if (opcode === 14 || opcode === 15) leader[c] = 1;
-		if (opcode === 14 || opcode === 15 || opcode === 16 || opcode === 27 || (CAUGHT.has(opcode) && handlerAt[pc])) leader[pc + 1] = 1;
+		if (opcode === 14 || opcode === 15 || opcode === 16 || opcode === 27 || opcode === OP.PANIC || (CAUGHT.has(opcode) && handlerAt[pc])) leader[pc + 1] = 1;
 	}
 	for (const handler of new Set(handlerAt)) if (handler) leader[handler.catchPC] = 1;
 	const starts = [];
@@ -130,7 +136,7 @@ function intervals(code, registers, handlerAt) {
 	});
 	for (const block of blocks) {
 		const last = block.end, [opcode, , , c] = code[last];
-		const normal = opcode === 14 ? [c] : opcode === 15 ? [c, last + 1] : opcode === 16 || opcode === 27 ? [] : [last + 1];
+		const normal = opcode === 14 ? [c] : opcode === 15 ? [c, last + 1] : opcode === 16 || opcode === 27 || opcode === OP.PANIC ? [] : [last + 1];
 		block.successors = normal.filter(pc => pc < count).map(pc => blockOf[pc]);
 		const handler = (opcode === 27 || CAUGHT.has(opcode)) ? handlerAt[last] : undefined;
 		block.handler = handler && { block: blockOf[handler.catchPC], register: handler.catchRegister };
@@ -216,9 +222,10 @@ const scalarConstant = value => typeof value === 'number' || typeof value === 'b
  * of a MOVE whose destination has one. A register without one keeps an empty
  * requirement however many such values share it.
  */
-function requiredRegisters(code, registers, kernel) {
+function requiredRegisters(code, registers, kernel, text) {
 	const required = new Uint8Array(registers);
 	for (const [opcode, a, b, c] of code) {
+		if (text && (opcode === OP.ADD || opcode === OP.EQ) && (text[b] || text[c])) continue;
 		if (opcode >= 4 && opcode <= 11) { required[b] = 1; required[c] = 1; }
 		else if (opcode === 12 || opcode === 13) required[b] = 1;
 		else if (opcode === 15) required[a] = 1;
@@ -274,7 +281,8 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 			else if (opcode === 3 || opcode === 12 || opcode === 13 || tests.has(pc)) result = opaque[b] === 1;
 			else if (opcode >= 4 && opcode <= 11) result = opaque[b] === 1 || opaque[c] === 1;
 			else if (opcode === 33) result = !info.kernel[b] && (!info.property[b] || !required[a]);
-			else if (opcode === 54) result = b !== 7 || !required[a];
+			else if (guardedIndexRead(opcode, b)) result = !required[a];
+			else if (opcode === OP.BUFFER_OP) result = true;
 			else result = OPAQUE.has(opcode);
 			if (!result) continue;
 			for (const register of writes(instruction)) if (!opaque[register]) { opaque[register] = 1; changed = true; }
@@ -292,7 +300,7 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 function guardedRegisters(code, registers, arity, info) {
 	const guarded = new Uint8Array(registers);
 	for (let register = 0; register < Math.min(arity, registers); register++) guarded[register] = 1;
-	for (const [opcode, a, b] of code) if ((opcode === 54 && b === 7) || (opcode === 33 && info.property[b])) guarded[a] = 1;
+	for (const [opcode, a, b] of code) if (guardedIndexRead(opcode, b) || (opcode === 33 && info.property[b])) guarded[a] = 1;
 	for (let changed = true; changed;) {
 		changed = false;
 		for (const [opcode, a, b] of code) if (opcode === 3 && guarded[b] && !guarded[a]) { guarded[a] = 1; changed = true; }
@@ -389,10 +397,92 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	};
 }
 
+// Scalar leaf calls charge the caller for their expanded bodies. In a
+// straight-line single-assignment body, a MOVE is just another name for
+// the same value. Remove it before allocation and checkpoint placement.
+// Restrict this to independent scalar operations with no argument windows.
+function simplifyLeaf(fn, compiler, info) {
+	const code = fn.instructions;
+	if (!info.kernel[fn.id] || fn.fixedRegisters || code.at(-1)?.[0] !== OP.RETURN ||
+		fn.implicitReturns?.length || !code.some(([op]) => op === OP.MOVE)) return;
+	const arity = info.arity.get(fn.id) ?? 0;
+	const assigned = new Uint8Array(fn.registers);
+	assigned.fill(1, 0, arity);
+	const aliases = Uint16Array.from({ length: fn.registers }, (_, r) => r);
+	const positions = new Uint32Array(code.length + 1), simplified = [];
+	for (const [pc, instruction] of code.entries()) {
+		const [op, a, b] = instruction;
+		if (op === OP.RETURN) {
+			if (pc !== code.length - 1) return;
+		} else if (op !== OP.CONST && op !== OP.MOVE && op !== OP.PRIMITIVE && !(op >= OP.ADD && op <= OP.NEG)) return;
+		if (reads(instruction).some(r => !assigned[r])) return;
+		if (op !== OP.RETURN) {
+			if (assigned[a]) return;
+			assigned[a] = 1;
+		}
+		if (op === OP.MOVE) aliases[a] = aliases[b];
+		else simplified.push(rename(instruction, aliases));
+		positions[pc + 1] = simplified.length;
+	}
+	compiler.sourceMap?.remapPCs(fn.id, positions);
+	fn.instructions = simplified;
+}
+
+// Only narrow the optional contracts, never the allocator's sharing rules.
+// A concatenation cannot justify a numeric guard on its other operand.
+function textOperands(fn, constants, info) {
+	const assigned = new Uint8Array(fn.registers), text = new Uint8Array(fn.registers);
+	assigned.fill(1, 0, info.arity.get(fn.id) ?? 0);
+	for (const handler of info.handlers.get(fn.id) ?? []) assigned[handler.catchRegister] = 1;
+	for (const ins of fn.instructions) for (const r of writes(ins)) assigned[r] = assigned[r] ? 2 : 1;
+	for (const [op, a, b, c] of fn.instructions) {
+		if (assigned[a] !== 1) continue;
+		if (op === OP.TEXT || (op === OP.CONST && typeof constants[b] === 'string') ||
+			(op === OP.MOVE && text[b]) || (op === OP.ADD && (text[b] || text[c]))) text[a] = 1;
+	}
+	return text;
+}
+
+// Every invocation counts, even when multiple calls use the same kernel.
+// Drop optional checks before they would push an eligible DAG over budget.
+function protectKernelBudgets(functions, kernel) {
+	for (const root of functions) {
+		if (!kernel[root.id]) continue;
+		let cost = 0;
+		const extra = new Map();
+		function count(fn, depth) {
+			if (depth > KERNEL_DEPTH) { cost = Infinity; return; }
+			if (fn.entryChecks?.length) extra.set(fn, (extra.get(fn) ?? 0) + fn.entryChecks.length);
+			for (const [op, , target] of fn.instructions) {
+				if (++cost > KERNEL_INSTRUCTIONS || op === OP.RETURN) break;
+				if (op === OP.CALL) count(functions[target], depth + 1);
+			}
+		}
+		count(root, 1);
+		if (cost > KERNEL_INSTRUCTIONS) continue;
+		for (const [fn, checks] of extra) {
+			if (cost + checks > KERNEL_INSTRUCTIONS) fn.entryChecks = [];
+			else cost += checks;
+		}
+	}
+}
+
 /** Allocate every function of a compiled program in place. */
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
-	const info = enabled ? information(compiler) : undefined;
+	const typed = compiler.packageVersion === 38;
+	const info = enabled || typed ? information(compiler) : undefined;
 	for (const fn of compiler.functions) {
+		if (typed && enabled) simplifyLeaf(fn, compiler, info);
+		// Select scalar consumers while temporaries are still distinct. The
+		// allocator can reuse the same physical slot for unrelated reads.
+		if (typed && (fn.scalarInputs || fn.scalarReads)) {
+			const needed = requiredRegisters(fn.instructions, fn.registers, info.kernel, textOperands(fn, compiler.constants, info));
+			fn.scalarInputs = fn.scalarInputs?.filter(({ register }) => needed[register]);
+			fn.readChecks = new Map();
+			for (const { pc, value, rep } of fn.scalarReads ?? []) {
+				if (needed[value]) fn.readChecks.set(pc, rep);
+			}
+		}
 		const result = enabled ? allocateFunction(fn, compiler, info) : undefined;
 		if (report) console.error(`registers ${compiler.constants[fn.name]}: ${fn.registers} virtual, ${result?.registers ?? fn.registers} allocated`);
 		if (result) {
@@ -401,9 +491,24 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			fn.instructions = result.instructions;
 			for (const [handler, register] of result.handlers) handler.catchRegister = register;
 		}
+		if (typed && !fn.fixedRegisters) {
+			markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []);
+		}
 		if (fn.registers > MAX_REGISTERS) {
 			const name = compiler.constants[fn.name];
 			compiler.fail(fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${result ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 		}
+	}
+	if (typed) {
+		// The independent package proof also runs after allocation. Add
+		// contracts only for incoming values it cannot already establish.
+		if (compiler.functions.some(fn => fn.scalarInputs?.length)) {
+			const { parameters } = programTypes(compiler);
+			for (const fn of compiler.functions) {
+				fn.entryChecks = fn.scalarInputs?.filter(({ register }) => parameters[fn.id][register] === REP.DYN);
+			}
+			protectKernelBudgets(compiler.functions, info.kernel);
+		}
+		insertPolls(compiler);
 	}
 }

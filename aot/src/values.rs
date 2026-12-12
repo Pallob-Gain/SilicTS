@@ -58,17 +58,20 @@ pub(crate) fn reads(operation: Operation, mut visit: impl FnMut(usize)) {
     };
     match operation {
         Operation::Value { opcode, a, b, c } => {
-            if matches!(opcode, 2 | 18 | 19 | 22 | 28 | 39 | 47) {
+            if matches!(opcode, 2 | 18 | 19 | 22 | 28 | 39 | 47 | 67 | 82) {
                 visit(a);
             }
             if matches!(
                 opcode,
-                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63
+                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63 | 68 | 70 | 81..=84
             ) || (opcode == 37 && b != 65535)
             {
                 visit(b);
             }
-            if matches!(opcode, 4..=11 | 31 | 56) {
+            if opcode == 84 && c != 0 {
+                visit(c - 1);
+            }
+            if matches!(opcode, 4..=11 | 31 | 56 | 81..=83) {
                 visit(c);
             }
             if opcode == 46 {
@@ -85,7 +88,8 @@ pub(crate) fn reads(operation: Operation, mut visit: impl FnMut(usize)) {
         Operation::Branch { register, .. }
         | Operation::Return { register }
         | Operation::Throw { register } => visit(register),
-        Operation::Jump { .. } => {}
+        Operation::Jump { .. } | Operation::Panic { .. } | Operation::Poll | Operation::ProvenUnwrap
+        | Operation::KnownTagTest { .. } => {}
     }
 }
 
@@ -107,11 +111,15 @@ pub(crate) fn writes(operation: Operation) -> [Option<usize>; 2] {
                     | 48..=61
                     | 63
                     | 64
+                    | 68
+                    | 70
+                    | 81
+                    | 83..=84
             )
             .then_some(a);
             [first, (opcode == 63).then_some(c & 0xffff)]
         }
-        Operation::Call { destination, .. } => [Some(destination), None],
+        Operation::Call { destination, .. } | Operation::KnownTagTest { destination, .. } => [Some(destination), None],
         _ => [None, None],
     }
 }
@@ -153,12 +161,129 @@ fn successors(function: &Function, pc: usize, mut visit: impl FnMut(usize)) {
             add(when_false);
             add(pc + 1);
         }
-        Operation::Return { .. } | Operation::Throw { .. } => {}
+        Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. } => {}
         _ => add(pc + 1),
     }
 }
 
 type Bits = [u64; 4];
+
+/// Select the inputs of one verified continuation without duplicating its
+/// frame restore code. More complex subsets keep the checked frame probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeLoad {
+    Never,
+    Always,
+    Only(usize),
+    Except(usize),
+    Checked,
+}
+
+/// Native register uses reachable before the next definition, including
+/// uses reached over a loop back edge. A managed read can use its frame slot.
+pub(crate) struct NativeUses(Vec<Bits>);
+
+impl NativeUses {
+    pub(crate) fn new(function: &Function, pure: &[bool]) -> Option<Self> {
+        Values::live_where(function, |pc| pure[pc]).map(Self)
+    }
+
+    pub(crate) fn all(function: &Function) -> Option<Self> {
+        Values::live(function).map(Self)
+    }
+
+    /// The verifier proves initialization at every reachable read, including
+    /// the distinct destination and catch writes of AWAIT. A live input must
+    /// therefore exist on that continuation, but not necessarily on another.
+    /// PC 0 has its own argument loads. Never infer a value's tag from this.
+    pub(crate) fn resume_loads(&self, function: &Function, resumes: &[usize]) -> Option<Vec<ResumeLoad>> {
+        let mut loads = Vec::with_capacity(function.registers);
+        for reg in 0..function.registers {
+            let mut needed = 0;
+            let mut skipped = 0;
+            let mut only = 0;
+            let mut except = 0;
+            for &pc in resumes.iter().filter(|&&pc| pc != 0) {
+                if has(self.0.get(pc)?, reg) {
+                    needed += 1;
+                    only = pc;
+                } else {
+                    skipped += 1;
+                    except = pc;
+                }
+                if needed > 1 && skipped > 1 {
+                    break;
+                }
+            }
+            loads.push(match (needed, skipped) {
+                (0, _) => ResumeLoad::Never,
+                (_, 0) => ResumeLoad::Always,
+                (1, _) => ResumeLoad::Only(only),
+                (_, 1) => ResumeLoad::Except(except),
+                _ => ResumeLoad::Checked,
+            });
+        }
+        Some(loads)
+    }
+
+    /// Walk backwards from live continuations to the writes that supplied
+    /// the saved register. An exceptional edge retains the old value unless
+    /// the handler binds the register itself. Reject entry and catch inputs.
+    pub(crate) fn resume_definitions(
+        &self, function: &Function, resumes: &[usize], reg: usize,
+    ) -> Option<Vec<usize>> {
+        let n = function.blocks.len();
+        if n > 4096 || reg < function.arity {
+            return None;
+        }
+        let mut incoming = vec![Vec::new(); n];
+        // Lowered cleanup blocks can have a dead fallthrough after a
+        // return. Only predecessors reachable from entry can supply a slot.
+        let mut reachable = vec![false; n];
+        let mut work = vec![0];
+        while let Some(pc) = work.pop() {
+            if std::mem::replace(&mut reachable[pc], true) {
+                continue;
+            }
+            successors(function, pc, |next| {
+                incoming[next].push((pc, false));
+                work.push(next);
+            });
+            if let Some(catch) = handler(function, pc) {
+                incoming[catch.block].push((pc, true));
+                work.push(catch.block);
+            }
+        }
+        let mut pending: Vec<_> = resumes.iter().copied()
+            .filter(|&pc| pc != 0 && self.needs(pc, reg)).collect();
+        let mut visited = vec![false; n];
+        let mut defs = Vec::new();
+        while let Some(pc) = pending.pop() {
+            if pc == 0 || incoming[pc].is_empty() {
+                return None;
+            }
+            if std::mem::replace(&mut visited[pc], true) {
+                continue;
+            }
+            for &(prev, exceptional) in &incoming[pc] {
+                if exceptional {
+                    if handler(function, prev)?.register == reg {
+                        return None;
+                    }
+                } else if writes(function.blocks[prev].operation).contains(&Some(reg)) {
+                    defs.push(prev);
+                    continue;
+                }
+                pending.push(prev);
+            }
+        }
+        (!defs.is_empty()).then_some(defs)
+    }
+
+    pub(crate) fn needs(&self, pc: usize, reg: usize) -> bool {
+        self.0.get(pc).is_some_and(|live| has(live, reg))
+    }
+}
 fn has(bits: &Bits, register: usize) -> bool {
     bits[register / 64] & (1 << (register % 64)) != 0
 }
@@ -205,20 +330,24 @@ impl Values {
         }) as u32
     }
 
-    /// Per-value webs. Returns false when the optional bound is exceeded.
-    fn webs(&mut self, function: &Function) -> bool {
+    /// Backward liveness per PC, as compiler/registers.mjs `intervals`.
+    fn live(function: &Function) -> Option<Vec<Bits>> {
+        Self::live_where(function, |_| true)
+    }
+
+    fn live_where(function: &Function, reads_at_pc: impl Fn(usize) -> bool) -> Option<Vec<Bits>> {
         let count = function.blocks.len();
-        let registers = function.registers;
-        if count == 0 {
-            return false;
+        if count == 0 || function.registers > 256 {
+            return None;
         }
-        // Backward liveness per PC, as compiler/registers.mjs `intervals`.
         let mut reads_at = vec![[0u64; 4]; count];
         let mut writes_at = vec![[0u64; 4]; count];
         for (pc, block) in function.blocks.iter().enumerate() {
-            reads(block.operation, |register| {
-                reads_at[pc][register / 64] |= 1 << (register % 64)
-            });
+            if reads_at_pc(pc) {
+                reads(block.operation, |register| {
+                    reads_at[pc][register / 64] |= 1 << (register % 64)
+                });
+            }
             for register in writes(block.operation).into_iter().flatten() {
                 writes_at[pc][register / 64] |= 1 << (register % 64);
             }
@@ -257,9 +386,15 @@ impl Values {
                 break;
             }
         }
-        if !converged {
-            return false;
-        }
+        converged.then_some(live)
+    }
+
+
+    /// Per-value webs. Returns false when the optional bound is exceeded.
+    fn webs(&mut self, function: &Function) -> bool {
+        let count = function.blocks.len();
+        let registers = function.registers;
+        let Some(live) = Self::live(function) else { return false };
         // Basic blocks for the forward pass.
         let mut leader = vec![false; count + 1];
         leader[0] = true;
@@ -275,6 +410,7 @@ impl Values {
                     | Operation::Branch { .. }
                     | Operation::Return { .. }
                     | Operation::Throw { .. }
+                    | Operation::Panic { .. }
             ) || handler(function, pc).is_some();
             if ends {
                 leader[pc + 1] = true;

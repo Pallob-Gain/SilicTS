@@ -28,8 +28,21 @@ impl Rep {
         }
     }
 
-    #[cfg(not(target_os = "espidf"))]
-    pub(super) fn of(value: &crate::Value) -> Self {
+    // Representation IDs double as runtime tags only for the listed scalars.
+    // An opaque slot can hold any of them. Runtime tag 0 is for other values.
+    pub(crate) fn id(self) -> u8 {
+        match self {
+            Self::Dyn => 0,
+            Self::Number => 1,
+            Self::Bool => 2,
+            Self::String => 3,
+            Self::Null => 4,
+            Self::Undefined => 5,
+            Self::Primitive(kind) => 5 + kind,
+        }
+    }
+
+    pub(crate) fn of(value: &crate::Value) -> Self {
         use crate::Value;
         match value {
             Value::Number(_) => Self::Number,

@@ -108,7 +108,7 @@ test('external asset aggregate allows 64 MiB while embedded retains its 4 MiB ca
 
 test('CLI publishes exact reusable sidecars before the package and preserves unrelated assets', () => {
 	const { dir, file } = fixture(), packageFile = join(dir, 'deploy', 'app.uvm');
-	const expected = compileFileArtifact(file, { assets: 'external' });
+	const expected = compileFileArtifact(file, { assets: 'external', packageVersion: 38 });
 	const build = () => cli(['build', file, '--assets', 'external', '-o', packageFile]);
 	const first = build(); assert.equal(first.status, 0, first.stderr);
 	assert.deepEqual(readFileSync(packageFile), expected.binary);
@@ -125,7 +125,7 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMb');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMc');
 	validateSourceMap(JSON.parse(readFileSync(`${packageFile}.map.json`, 'utf8')), readFileSync(packageFile));
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });

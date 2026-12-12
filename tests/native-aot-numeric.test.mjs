@@ -66,6 +66,122 @@ async function completeAsync(executable, args) {
 	}
 }
 
+test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and rejection', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 300000,
+}, async t => {
+	assert.ok(clang, missing);
+	await mkdir(output, { recursive: true });
+	const directory = await mkdtemp(join(output, 'fixed-resume-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const input = join(directory, 'resume.uvm');
+	const emitIr = join(directory, 'resume.ll');
+	await writeFile(input, compileSource(`
+		async function value(fail: boolean): Promise<number> {
+			// An edge-only slot before the shared input changes its packed index.
+			const success = 2.5;
+			const base = 10.25;
+			const failure = 3.5;
+			try {
+				await (fail ? Promise.reject(new Error('rejected')) : Promise.resolve());
+				return base + success;
+			} catch (error) {
+				console.log(error.message);
+				return base + failure;
+			}
+		}
+		class Gauge {
+			count = 0;
+			get amount(): number {
+				this.count++;
+				if (this.count === 2) throw new Error('second read');
+				return 7;
+			}
+		}
+		async function sample(g: Gauge, factor: number): Promise<number> {
+			await Promise.resolve();
+			try {
+				return g.amount * factor;
+			} catch (error) {
+				console.log(error.message);
+				return -factor;
+			}
+		}
+		const gauge = new Gauge();
+		console.log(await sample(gauge, 3));
+		console.log(await sample(gauge, 4));
+		console.log(gauge.count);
+		console.log(await value(false));
+		console.log(await value(true));
+		console.log('done');
+	`, { fileName: join(directory, 'resume.ts'), target: 'desktop', packageVersion: 38 }));
+	const app = await buildAot({ input, output: join(directory, 'resume' + suffix), clang, emitIr,
+		fixedShape: true }, { quiet: true });
+	const expected = await completeAsync(app.runtime, [input]);
+	assert.deepEqual(expected, ['21', 'second read', '-4', '2', '12.75', 'rejected', '13.75', 'done']);
+	assert.deepEqual(await completeAsync(app.output, []), expected);
+	const ir = await readFile(emitIr, 'utf8');
+	assert.match(ir, /%initialized_\d+ = icmp eq i32 %resume_pc,/);
+	assert.match(ir, /%resume_mask = select i1 %first_resume/);
+	assert.match(ir, /entry_trap_0:/);
+	assert.match(ir, /read_trap_\d+:/);
+	assert.match(ir, /%restore_\d+_input = load i64/);
+	assert.doesNotMatch(ir, /%restore_\d+_tag = load i8/);
+	assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:register_initialized|try_get_)/);
+});
+
+test('fixed UVM38 preserves async completion through awaited finally cleanup and scalar defaults', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 300000,
+}, async t => {
+	assert.ok(clang, missing);
+	await mkdir(output, { recursive: true });
+	const directory = await mkdtemp(join(output, 'fixed-finally-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const input = join(directory, 'finally.uvm');
+	await writeFile(input, compileSource(`
+		async function run(mode: number): Promise<number> {
+			try {
+				await (mode === 3 ? Promise.reject(new Error('rejected')) : Promise.resolve());
+				if (mode === 1) return 41;
+				if (mode === 2) throw new Error('thrown');
+			} finally {
+				// Normal, return and throw all resume at this same cleanup site.
+				await Promise.resolve();
+				console.log('cleanup', mode);
+			}
+			return 23;
+		}
+		for (let mode = 0; mode < 4; mode++) {
+			try { console.log(await run(mode)); }
+			catch (error) { console.log(error.message); }
+		}
+		function scale(x: number = 2.5, positive: boolean = true, factor: number = 4): number {
+			return positive ? x * factor : -x * factor;
+		}
+		console.log(scale(), scale(0, true), scale(undefined, false, 3), scale(4, undefined, 2));
+		class Meter {
+			async read(x: number = 7, double: boolean = false): Promise<number> {
+				await Promise.resolve();
+				return double ? x * 2 : x + 1;
+			}
+		}
+		const meter = new Meter();
+		console.log(await meter.read());
+		console.log(await meter.read(undefined, true));
+		console.log(await meter.read(0, false));
+		console.log(await meter.read(3, true));
+		console.log('done');
+	`, { fileName: join(directory, 'finally.ts'), target: 'desktop', packageVersion: 38 }));
+	const app = await buildAot({ input, output: join(directory, 'finally' + suffix), clang, fixedShape: true }, { quiet: true });
+	const expected = await completeAsync(app.runtime, [input]);
+	assert.deepEqual(expected, [
+		'cleanup 0', '23', 'cleanup 1', '41', 'cleanup 2', 'thrown', 'cleanup 3', 'rejected',
+		'10 0 -7.5 8', '8', '14', '1', '6', 'done',
+	]);
+	assert.deepEqual(await completeAsync(app.output, []), expected);
+});
+
 test('native scalar lowering preserves numeric semantics and managed boundaries', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 600000,

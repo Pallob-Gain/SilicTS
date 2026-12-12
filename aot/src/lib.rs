@@ -7,6 +7,7 @@ pub mod ir;
 mod primitive;
 mod property;
 mod scalar;
+use scalar::budgeted;
 mod values;
 
 use ir::{CatchTarget, Operation, Program};
@@ -79,8 +80,37 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         62 => "generator_start",
         63 => "generator_yield",
         64 => "generator_resume",
+        66 => "panic",
+        67 => "unwrap",
+        68 => "tag_test",
+        70 => "unbox",
+        81 => "seq_get",
+        82 => "seq_set",
+        83 => "seq_at",
+        84 => "seq_op",
         _ => return None,
     })
+}
+
+// Additive entry points keep ABI v8's opaque frame and status contract. Emit
+// declarations and registration signature checks only when really required.
+fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
+    let mut used = [false; 256];
+    for block in program.functions.iter().flat_map(|function| &function.blocks) {
+        match block.operation {
+            Operation::Panic { .. } => used[66] = true,
+            Operation::Value { opcode, .. } if opcode > 64 => used[opcode as usize] = true,
+            _ => {}
+        }
+    }
+    (65..=u8::MAX)
+        .filter(move |&op| used[op as usize])
+        .filter_map(operation_name)
+}
+
+fn typed_transfers(program: &Program, dispatch: Dispatch) -> bool {
+    program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        || (dispatch == Dispatch::FastOnly && program.functions.iter().any(|f| !f.verified_tags.is_empty()))
 }
 
 fn checked_triple(triple: &str) -> Result<(), String> {
@@ -202,6 +232,7 @@ mod size_tests {
                 name: "size fixture".into(),
                 registers: 1,
                 arity: 0,
+                verified_tags: Vec::new(),
                 captures: 0,
                 is_async: false,
                 is_generator: false,
@@ -306,8 +337,14 @@ fn emit_llvm_inner(
         out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\n");
     }
     out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
-    out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\ndeclare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\n");
-    out.push_str("declare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
+    let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
+    if !typed {
+        out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\n");
+    }
+    if !typed || dispatch == Dispatch::Dual {
+        out.push_str("declare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
+    }
+    out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
     let mut property_kernels = property::kernels(program);
     if !optimize {
@@ -319,19 +356,30 @@ fn emit_llvm_inner(
     if property_kernels.iter().any(Option::is_some) {
         writeln!(out, "; Verified own-data property kernels: {}\ndeclare i32 @uvm_aot_try_property_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_try_property_scalar(ptr, i32, i32, i32, i32, ptr)", property_kernels.iter().filter(|kernel| kernel.is_some()).count()).unwrap();
     }
+    if typed_transfers(program, dispatch) {
+        out.push_str("declare ptr @uvm_aot_enter_slots(ptr, i32, ptr, i32, ptr, ptr)\ndeclare ptr @uvm_aot_enter_scalars(ptr, i32, i32, ptr, ptr)\ndeclare i32 @uvm_aot_finish_call_scalar(ptr, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_at_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_buffer_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_primitive_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+    }
     primitive::declarations(&mut out);
-    for opcode in 0..=64 {
-        if let Some(name) = operation_name(opcode) {
-            writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
-        }
+    let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
+    for name in operations {
+        let attr = if name == "panic" { " cold" } else { "" };
+        writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32){attr}").unwrap();
     }
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
     for (id, function) in program.functions.iter().enumerate() {
-        let specialized = if optimize {
-            scalar::Analysis::with_kernels(program, function, &kernels)
-        } else {
+        let fused;
+        let mut fast_function = function;
+        let specialized = if !optimize {
             None
+        } else if let Some((body, analysis)) =
+            scalar::Analysis::fused_checks(program, function, &kernels, &property_kernels)
+        {
+            fused = body;
+            fast_function = &fused;
+            Some(analysis)
+        } else {
+            scalar::Analysis::with_kernels(program, function, &kernels)
         };
         // Every function has an unlimited-budget body, specialized or not,
         // except in a size-limited dual module, which keeps strict code only.
@@ -346,19 +394,78 @@ fn emit_llvm_inner(
                 &format!("i32 @uvm_aot_fn_{id}"),
                 &property_kernels,
                 limit,
+                None,
             )?,
-            (Some(analysis), Dispatch::FastOnly) => {
+            (Some(mut analysis), _) => {
+                let dual = dispatch == Dispatch::Dual;
+                let definition = if dual {
+                    let budgeted = if typed { "budgeted" } else { "strict" };
+                    writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_{budgeted}(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
+                    emit_strict(
+                        &mut out,
+                        function,
+                        id,
+                        &format!("internal i32 @uvm_aot_fn_{id}_{budgeted}"),
+                        &property_kernels,
+                        limit,
+                        typed.then_some(program),
+                    )?;
+                    format!("internal i32 @uvm_aot_fn_{id}_fast")
+                } else {
+                    format!("i32 @uvm_aot_fn_{id}")
+                };
+                if dual && !typed {
+                    scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
+                        &property_kernels, false, &definition);
+                    if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
+                    continue;
+                }
+                let optional;
+                if optimize {
+                    if let Some((body, updated)) = analysis.fuse_optional_reads(
+                        program, fast_function, &kernels, &property_kernels,
+                    ) {
+                        optional = body;
+                        fast_function = &optional;
+                        analysis = updated;
+                    }
+                    if let Some(updated) = analysis.literal_defaults(program, fast_function, &kernels) {
+                        analysis = updated;
+                    }
+                }
+                analysis.keep_native_locals(fast_function);
+                let start = out.len();
                 let strict = scalar::emit(
                     &mut out,
                     program,
-                    function,
+                    fast_function,
                     id,
                     &analysis,
                     &kernels,
                     &property_kernels,
-                    &format!("i32 @uvm_aot_fn_{id}"),
+                    !function.verified_tags.is_empty(),
+                    &definition,
                 );
-                if strict {
+                if strict && typed {
+                    // The speculative version needs a second body. Rebuild
+                    // with dynamic operations at the unproven boundaries.
+                    out.truncate(start);
+                    let (body, mut closed) = match analysis.single_body(program, fast_function, &kernels) {
+                        Some(updated) => (fast_function, updated),
+                        None => {
+                            // Use the original instructions if re-analysis
+                            // invalidated a fused assertion or nullable span.
+                            let plain = scalar::Analysis::plain(function);
+                            (function, plain.single_body(program, function, &kernels).unwrap_or(plain))
+                        }
+                    };
+                    closed.keep_native_locals(body);
+                    if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
+                        !function.verified_tags.is_empty(), &definition)
+                    {
+                        return Err(format!("typed function {id} still requires a strict continuation"));
+                    }
+                } else if strict && !dual {
                     emit_strict(
                         &mut out,
                         function,
@@ -366,29 +473,9 @@ fn emit_llvm_inner(
                         &format!("internal i32 @uvm_aot_fn_{id}_strict"),
                         &property_kernels,
                         limit,
+                        None,
                     )?;
                 }
-            }
-            (Some(analysis), Dispatch::Dual) => {
-                writeln!(out, "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %fast = call i32 @uvm_aot_fast_enabled(ptr %ctx)\n  %enabled = icmp eq i32 %fast, 1\n  br i1 %enabled, label %fast_path, label %strict_path\nfast_path:\n  %native = call i32 @uvm_aot_fn_{id}_fast(ptr %ctx)\n  ret i32 %native\nstrict_path:\n  %strict = call i32 @uvm_aot_fn_{id}_strict(ptr %ctx)\n  ret i32 %strict\n}}").unwrap();
-                emit_strict(
-                    &mut out,
-                    function,
-                    id,
-                    &format!("internal i32 @uvm_aot_fn_{id}_strict"),
-                    &property_kernels,
-                    limit,
-                )?;
-                scalar::emit(
-                    &mut out,
-                    program,
-                    function,
-                    id,
-                    &analysis,
-                    &kernels,
-                    &property_kernels,
-                    &format!("internal i32 @uvm_aot_fn_{id}_fast"),
-                );
             }
         }
         if out.len() > limit {
@@ -407,15 +494,17 @@ fn emit_strict(
     definition: &str,
     property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
     limit: usize,
+    typed: Option<&Program>,
 ) -> Result<(), String> {
-    writeln!(
-        out,
-        "\ndefine {definition}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
-    )
-    .unwrap();
+    let typed = typed.map(|p| budgeted::Islands::new(p, function));
+    let attributes = if typed.is_some() { "strictfp " } else { "" };
+    writeln!(out, "\ndefine {definition}(ptr %ctx) {attributes}{{\nentry:").unwrap();
+    if let Some(body) = &typed { body.entry(out); }
+    out.push_str("  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume [\n");
     // A continuation re-enters native control flow directly. There is no
     // bytecode fetch, and the already-completed await is not charged again.
     for block in &function.blocks {
+        if typed.as_ref().is_some_and(|body| !body.can_resume(block.pc)) { continue; }
         writeln!(out, "    i32 {}, label %pc_{}", block.pc, block.pc).unwrap();
     }
     out.push_str("  ]\n");
@@ -434,6 +523,10 @@ fn emit_strict(
             &format!("op_{pc}"),
         );
         writeln!(out, "op_{pc}:").unwrap();
+        if typed.as_ref().is_some_and(|body| body.emit(out, pc, &next)) {
+            if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
+            continue;
+        }
         match block.operation {
             Operation::Value { opcode, a, b, c } => {
                 let name = operation_name(opcode).ok_or("control opcode in AOT value operation")?;
@@ -451,6 +544,14 @@ fn emit_strict(
                     check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }
             }
+            Operation::Panic { kind } => {
+                writeln!(out, "  %panic_{pc} = call i32 @uvm_aot_panic(ptr %ctx, i32 {kind}, i32 0, i32 0)\n  ret i32 %panic_{pc}").unwrap();
+            }
+            Operation::KnownTagTest { destination, result } => {
+                writeln!(out, "  %value_{pc} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {destination}, i32 {})", u32::from(result)).unwrap();
+                check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
+            }
+            Operation::Poll | Operation::ProvenUnwrap => writeln!(out, "  br label %{next}").unwrap(),
             Operation::Jump { target } => {
                 writeln!(out, "  br label %pc_{target}").unwrap();
             }
@@ -615,6 +716,11 @@ pub fn emit_fixed_registration_with_registries(
     {
         return Err("fixed registration requires a stripped fixed-execution image".into());
     }
+    if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && u16::from_le_bytes([image[4], image[5]]) != 38
+    {
+        return Err("typed AOT registration requires a UVM38 source image".into());
+    }
     emit_registration_impl(
         program,
         image_path,
@@ -773,12 +879,35 @@ fn emit_registration_impl(
         }
     }
     out.push_str("}\n");
-    writeln!(
-        out,
-        "const _: () = assert!(uvm_runtime::aot::ABI_VERSION == {}, \"AOT runtime ABI mismatch\");",
-        program.abi_version
-    )
-    .unwrap();
+    let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+        let features = uvm_runtime::aot::FEATURE_TYPED;
+        writeln!(
+            out,
+            "const _: () = assert!(uvm_runtime::aot::TYPED_ABI_VERSION == {} && uvm_runtime::aot::FEATURE_TYPED == {features}, \"typed AOT runtime ABI mismatch\");",
+            program.abi_version
+        )
+        .unwrap();
+        format!(".with_typed_features({features})?")
+    } else {
+        writeln!(
+            out,
+            "const _: () = assert!(uvm_runtime::aot::ABI_VERSION == {}, \"AOT runtime ABI mismatch\");",
+            program.abi_version
+        )
+        .unwrap();
+        String::new()
+    };
+    if typed_transfers(program, dispatch) {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_scalars;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, i32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_finish_call_scalar;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *const u8, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_slots;\n");
+        for name in ["seq_get_scalar", "seq_at_scalar", "buffer_get_scalar", "primitive_scalar"] {
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+        }
+    }
+    for name in typed_operations(program) {
+        writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+    }
     if let Some(image) = fixed {
         emit_fixed_execution(&mut out, program)?;
         emit_fixed_image(&mut out, package_path, image);
@@ -842,6 +971,6 @@ fn emit_registration_impl(
         Dispatch::Dual => "",
         Dispatch::FastOnly => ".fast_only()",
     };
-    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::new_with_kernels({}u64, functions, scalar_kernels, property_kernels) }}{typed_features}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

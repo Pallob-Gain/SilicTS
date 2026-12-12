@@ -189,10 +189,14 @@ export class PrimitiveLanguage {
 	}
 	reference(fn, node) {
 		node = unparen(node);
+		if (this.compiler.packageVersion === 38 && ts.isNonNullExpression(node)) {
+			const ref = this.reference(fn, node.expression);
+			return { get: () => fn.checkPresent(node, ref.get()), set: ref.set };
+		}
 		const binary = this.compiler.bufferLanguage?.reference(fn, node);
 		if (binary) return {
-			get: () => this.compiler.bufferLanguage.op(fn, 7, binary, node),
-			set: value => this.compiler.bufferLanguage.op(fn, 8, [...binary, value], node),
+			get: () => this.compiler.bufferLanguage.indexRead(fn, binary, node),
+			set: value => this.compiler.bufferLanguage.indexWrite(fn, binary, value, node),
 		};
 		const ref = this.compiler.classes?.reference?.(fn, node) ?? this.compiler.libraryLanguage?.reference(fn, node);
 		return ref ?? { get: () => fn.readTarget(node), set: value => fn.writeTarget(node, value) };

@@ -1,6 +1,7 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
 import { PrimitiveLanguage } from './primitives.mjs';
+import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -602,6 +603,8 @@ export class SoundTypes {
 			if (!sourceConstructs.some(sourceCall => !this.signature(sourceCall, targetCall, source, target, new Set(state)))) return path + 'constructor signatures are incompatible';
 		}
 		for (const targetIndex of target.type ? this.checker.getIndexInfosOfType(target.type) : []) {
+			if (!targetIndex.isReadonly && mayWriteMethod(this.checker, source.type, targetIndex.keyType))
+				return path + 'a mutable index signature could replace a declared method';
 			const sourceIndex = source.type && this.checker.getIndexInfosOfType(source.type).find(info => this.checker.isTypeAssignableTo(targetIndex.keyType, info.keyType));
 			if (!sourceIndex) {
 				if(!fresh || !source.fields) return path+'implicit index signatures are forbidden; declare an explicit index signature or construct a fresh dictionary';
@@ -619,12 +622,21 @@ export class SoundTypes {
 			if (property.name.startsWith('__@') && target.classType) continue;
 			const b = this.property(target, property.name), a = this.property(source, property.name);
 			if (!b) return path + 'property ' + property.name + ' requires a resolvable declared type';
-			if (!a) { if (b.optional) continue; return path + 'missing property ' + property.name; }
+			if (!a) {
+				if (!b.optional) return path + 'missing property ' + property.name;
+				// A structural view can hide additional members. Introducing a new
+				// writable slot through that view could overwrite a hidden method.
+				if (!fresh && !b.readonly && !fixedMember(property))
+					return path + property.name + ': a new writable optional field could hide a declared method; declare the field on the source type or construct a fresh object';
+				continue;
+			}
 			if (a.optional && !b.optional) return path + 'optional property ' + property.name + ' cannot become required';
 			if (a.readonly && !b.readonly) return path + 'readonly property ' + property.name + ' cannot become mutable';
 			const issue = this.assignable(a.value, b.value, new Set(state), path + property.name + ': ', a.value.fresh ?? false);
 			if (issue) return issue;
-			const method = !!(property.flags & ts.SymbolFlags.Method) || !!(b.declaration && (ts.isMethodDeclaration(b.declaration) || ts.isMethodSignature(b.declaration)));
+			const method = fixedMember(property);
+			if (!method && !b.readonly && fixedMember(a.symbol))
+				return path + property.name + ': a declared method cannot be exposed as a writable field; use a method signature or a readonly property';
 			if (!method && this.needsReceiver(a.declaration) && !this.needsReceiver(b.declaration) && b.value.type?.getCallSignatures().length) return path + property.name + ': a receiver-bound method cannot become a freely extractable function property';
 			if (a.write && !b.readonly) {
 				const issue = this.assignable(b.write ?? b.value, a.write, new Set(state), path + property.name + ' setter: ');

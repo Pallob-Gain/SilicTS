@@ -34,6 +34,17 @@ test('source maps reject stale identities and malformed positions', () => {
 	assert.equal(sourceLocation(sourceMap(), 0, 1), null, 'do not invent a nearby source line');
 });
 
+test('duplicate compiled names resolve only when every exact PC points to the same source', () => {
+	const map = sourceMap();
+	map.functions.push({ ...structuredClone(map.functions[0]), id: 1 });
+	assert.deepEqual(sourceLocation(map, 'sum', 2).functionIds, [0, 1]);
+	assert.equal(sourceLocation(map, 1, 2).functionId, 1);
+	map.functions[1].positions[0].column++;
+	assert.throws(() => sourceLocation(map, 'sum', 2), /Ambiguous/);
+	map.functions[1].positions.length = 0;
+	assert.throws(() => sourceLocation(map, 'sum', 2), /Ambiguous/);
+});
+
 test('firmware decoder verifies package identity and maps runtime error logs', async () => {
 	mkdirSync('out', { recursive: true });
 	const directory = mkdtempSync(resolve('out', 'source-debug-'));

@@ -1,7 +1,9 @@
 // SilicTS class and modern decorator lowering. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
+import { directMethodSites } from './direct-methods.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -18,6 +20,13 @@ const usesHidden = node => {
 	const visit = child => { if (found) return; if (ts.isPrivateIdentifier(child) || child.kind === ts.SyntaxKind.SuperKeyword) found = true; else ts.forEachChild(child, visit); };
 	visit(node); return found;
 };
+
+// Only omit an unobservable receiver. Scan the entire subtree, including
+// defaults and nested arrows, and keep explicit receiver contracts.
+function usesReceiver(node) {
+	return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword ||
+		ts.isPrivateIdentifier(node) || ts.forEachChild(node, usesReceiver);
+}
 
 export class ClassLanguage {
 	constructor(compiler) { this.compiler = compiler; this.records = new Map(); this.sequence = 0; }
@@ -59,6 +68,10 @@ export class ClassLanguage {
 				ts.forEachChild(node, visit);
 			};
 			visit(source);
+		}
+		if (this.compiler.packageVersion === 38) {
+			this.directSites = directMethodSites(this.compiler, this.records);
+			this.directTargets = new Map();
 		}
 	}
 	record(node) {
@@ -145,10 +158,10 @@ export class ClassLanguage {
 	 * plain class's public fields (and instance parameter properties): the
 	 * receiver and attribute slots load once, each field writes key and value.
 	 */
-	defineWindow(fn, record, staticFields, properties) {
+	defineWindow(fn, record, staticFields, properties, receiver = fn.thisRegister) {
 		const needed = record.members.some(member => isStatic(member) === staticFields && dataField(member) && !omitted(member) && !ts.isPrivateIdentifier(member.name)) ||
 			(properties && this.parameterPropertyList(record).length > 0);
-		return needed ? this.window(fn, [fn.thisRegister, undefined, undefined, { constant: true }, { constant: true }, { constant: true }], record.node) : undefined;
+		return needed ? this.window(fn, [receiver, undefined, undefined, { constant: true }, { constant: true }, { constant: true }], record.node) : undefined;
 	}
 	defineInto(fn, window, key, value, node) {
 		this.fill(fn, window.registers[1], typeof key === 'string' ? { constant: key } : key, node);
@@ -246,6 +259,13 @@ export class ClassLanguage {
 		const environment = !!record && this.needsEnvironment(record, node);
 		const compiler = this.compiler, captured = this.captures(owner, node, environment ? record : undefined);
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
+		if (compiler.packageVersion === 38 && receivesThis && record?.plain && ts.isMethodDeclaration(node) &&
+			!environment && !captured.size && !node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+			parameters.length < 32 && parameters.every(p => !p.dotDotDotToken && p.name.text !== 'this') && !usesReceiver(node)) {
+			// No receiver slot means an otherwise pure numeric method can use
+			// the same guarded AOT scalar kernel as a standalone function.
+			receivesThis = false;
+		}
 		fn.captureCount = captured.size; fn.receivesThis = receivesThis;
 		fn.async = node.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 		fn.generator = !!node.asteriskToken;
@@ -255,10 +275,14 @@ export class ClassLanguage {
 		if (arity > 32) owner.fail(node, 'Class callable exceeds 32 parameters and captures');
 		compiler.callables.push({ fn: fn.id, arity });
 		if (ordinary.at(-1)?.dotDotDotToken) fn.restIndex = arity - 1;
+		if (this.directTargets && record?.plain && ts.isMethodDeclaration(node) &&
+			!captured.size && !fn.async && !fn.generator && !ordinary.at(-1)?.dotDotDotToken &&
+			ordinary.length === parameters.length) this.directTargets.set(node, fn);
 		compiler.callableQueue.push({ fn, declaration: node, compile: child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			if (receivesThis) child.thisRegister = child.register(node);
 			const values = ordinary.map(parameter => child.register(parameter));
+			if (ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node)) child.scalarParameters(node);
 			if (record) {
 				child.classContext = record;
 				child.classStatic = isStatic(node);
@@ -309,7 +333,11 @@ export class ClassLanguage {
 	invoke(fn, callable, receiver, args, node) { return fn.callValues(OP.INVOKE_METHOD, callable, [receiver, ...args], node); }
 	runInitializers(fn, queue, receiver, node, value) {
 		const index = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
-		const start = fn.instructions.length, length = this.get(fn, queue, 'length', node), condition = fn.register(node);
+		// The queue is an internal array. Re-read its length each iteration,
+		// since invoking an initializer can run arbitrary application code.
+		const start = fn.instructions.length, length = this.get(fn, queue, 'length', node);
+		fn.recordScalarRead(length, REP.NUMBER);
+		const condition = fn.register(node);
 		fn.emit(OP.LT, condition, index, length); const end = fn.emit(OP.JUMP_FALSE, condition);
 		const callback = this.get(fn, queue, index, node);
 		const result = this.invoke(fn, callback, receiver, value === undefined ? [] : [value], node);
@@ -344,7 +372,10 @@ export class ClassLanguage {
 		const active = this.op(fn, VALUE.OBJECT, [fn.loadConstant(null, node)], node);
 		this.set(fn, active, 'open', fn.loadConstant(true, node), node);
 		const add = this.manual(fn, node, [queue, active], 1, false, (child, [initializers, state], [callback]) => {
-			const closed = child.emit(OP.JUMP_FALSE, this.get(child, state, 'open', node));
+			// Only the decorator machinery can write this private Boolean.
+			const open = this.get(child, state, 'open', node);
+			child.recordScalarRead(open, REP.BOOL);
+			const closed = child.emit(OP.JUMP_FALSE, open);
 			const callable = this.op(child, VALUE.TYPEOF, [callback], node), valid = child.register(node);
 			child.emit(OP.EQ, valid, callable, child.loadConstant('function', node)); const invalid = child.emit(OP.JUMP_FALSE, valid);
 			this.op(child, VALUE.PUSH, [initializers, callback], node); child.returnValue(this.undef(child, node));
@@ -639,11 +670,41 @@ export class ClassLanguage {
 			});
 		}
 	}
+	// A fresh base instance is unobservable until the first user expression.
+	// Fold only a complete, ordered sequence of "this.field = parameter"
+	// statements. Keep all initializers, bindings, derived classes and other
+	// effects on the general path, including any access to an existing field.
+	initialFieldCopies(record) {
+		const ctor = record.constructor;
+		if (this.compiler.packageVersion !== 38 || !record.plain || record.base || record.table || !ctor?.body ||
+			ctor.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.modifiers?.length)) return;
+		const fields = record.members.filter(m => !isStatic(m) && !omitted(m) && ts.isPropertyDeclaration(m));
+		if (!fields.length || fields.length !== ctor.body.statements.length) return;
+		const checker = this.compiler.checker;
+		const parameters = new Set(ctor.parameters.map(p => checker.getSymbolAtLocation(p.name)));
+		const copies = [];
+		for (const [index, field] of fields.entries()) {
+			const statement = ctor.body.statements[index];
+			if (!dataField(field) || field.initializer || !ts.isIdentifier(field.name) || !ts.isExpressionStatement(statement)) return;
+			const expr = statement.expression;
+			if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+				!ts.isPropertyAccessExpression(expr.left) || expr.left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+				expr.left.name.text !== field.name.text || !ts.isIdentifier(expr.right)) return;
+			const symbol = checker.getSymbolAtLocation(expr.right);
+			if (!symbol || !parameters.has(symbol) || checker.getTypeAtLocation(expr.right) !== checker.getTypeAtLocation(field.name)) return;
+			copies.push(expr);
+		}
+		return copies;
+	}
 	constructorCallable(owner, record) {
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
 		const captured = this.captures(owner, record.node, environment ? record : undefined), fn = this.compiler.makeFunction(`${record.name}_constructor`);
 		fn.captureCount = captured.size;
+		const copies = !captured.size && this.initialFieldCopies(record);
+		if (copies && copies.length <= 4 && copies.length === record.constructor.parameters.length &&
+			copies.every((copy, i) => copy.right.text === record.constructor.parameters[i].name.text &&
+				copy.left.name.text !== '__proto__')) record.inlineCopies = copies;
 		this.compiler.callables.push({ fn: fn.id, arity: captured.size + 2 });
 		this.compiler.callableQueue.push({ fn, declaration: node, compile: child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
@@ -656,13 +717,17 @@ export class ClassLanguage {
 			child.classContext = record; child.constructorContext = { receiver, args, ready: plainBase ? undefined : child.loadConstant(!record.base, node) };
 			if (environment) { child.classEnvironment = child.register(node); child.emit(OP.CELL_GET, child.classEnvironment, child.localSymbol(record.token).register); }
 			const window = plainBase ? this.defineWindow(child, record, false, true) : undefined;
-			if (!record.base) this.initializeInstance(child, record, false, window);
+			if (!record.base && !copies) this.initializeInstance(child, record, false, window);
 			const parameters = record.constructor?.parameters ?? [];
 			let argument;
 			for (const [index, parameter] of parameters.entries()) {
 				let value;
 				if (parameter.dotDotDotToken) value = this.op(child, VALUE.SLICE, [args, child.loadConstant(index, parameter), this.undef(child, parameter)], parameter);
-				else if (record.plain) {
+				else if (copies) {
+					// Omitted arguments have the ordinary undefined value.
+					value = child.register(parameter);
+					child.emit(OP.SEQ_AT, value, args, child.loadConstant(index, parameter), parameter);
+				} else if (record.plain) {
 					// The argument array is always the ARRAY built by new or
 					// super(), which has no accessors: read elements directly
 					// through one [args, index] window.
@@ -686,7 +751,14 @@ export class ClassLanguage {
 				} else originalReturn(child.thisRegister);
 			};
 			if (!record.base) this.parameterProperties(child, record, window);
-			if (record.constructor?.body) child.block(record.constructor.body);
+			if (copies) {
+				const previous = child.sourceNode;
+				for (const copy of copies) {
+					child.sourceNode = copy;
+					this.defineInto(child, window, copy.left.name.text, child.expression(copy.right), copy);
+				}
+				child.sourceNode = previous;
+			} else if (record.constructor?.body) child.block(record.constructor.body);
 			else if (record.base) this.superCall(child, args, node);
 			this.assertThis(child, node); originalReturn(child.thisRegister); this.finish(child, false);
 		} });
@@ -755,9 +827,26 @@ export class ClassLanguage {
 			// Operation 27 accepts only a class, whose own prototype property is a
 			// non-configurable, non-writable data property (operation 26), so it is
 			// read directly rather than through the accessor-aware helper.
-			const constructor = fn.expression(node.expression), initializer = this.direct(fn, 27, constructor, node);
+			const constructor = fn.expression(node.expression);
+			// A tiny copy-only constructor has no observable initialization work
+			// beyond defining its own fields. Expand at most one hot site per class.
+			const declaration = fn.loops.length && !fn.fixedRegisters && ts.isIdentifier(node.expression) &&
+				this.compiler.resolveSymbol(node.expression)?.valueDeclaration;
+			const record = declaration && ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent) &&
+				this.records.get(declaration);
+			const copies = record?.inlineCopies;
+			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);
+			const initializer = inline ? undefined : this.direct(fn, 27, constructor, node);
 			const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
 			const instance = this.direct(fn, VALUE.OBJECT, prototype, node);
+			if (inline) {
+				record.inlineCopies = undefined;
+				// Evaluate all arguments once, in order, before the first definition.
+				const values = node.arguments.map(argument => fn.expression(argument));
+				const window = this.defineWindow(fn, record, false, true, instance);
+				for (const [i, copy] of copies.entries()) this.defineInto(fn, window, copy.left.name.text, values[i], copy);
+				return instance;
+			}
 			return fn.callValues(OP.INVOKE, initializer, [instance, this.argsArray(fn, node.arguments ?? [], node)], node);
 		}
 	}
@@ -786,7 +875,14 @@ export class ClassLanguage {
 		if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
 			const receiver = this.expression(fn, node.expression);
 			const key = ts.isPropertyAccessExpression(node) ? this.lib.key(fn, node.name) : fn.expression(node.argumentExpression);
-			return { object: receiver, key, get: () => this.get(fn, receiver, key, node), set: value => this.set(fn, receiver, key, value, node) };
+			return { object: receiver, key, get: () => {
+				const value = this.get(fn, receiver, key, node);
+				// Keep receiver evaluation and accessor dispatch intact. Only the
+				// completed read of a declared scalar is eligible for a contract.
+				if (this.compiler.packageVersion === 38)
+					fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
+				return value;
+			}, set: value => this.set(fn, receiver, key, value, node) };
 		}
 		if (node.expression.kind !== ts.SyntaxKind.SuperKeyword) return;
 		this.assertThis(fn, node);
@@ -805,13 +901,31 @@ export class ClassLanguage {
 		} };
 	}
 	call(fn, node) {
+		const method = this.directSites?.get(node), target = method && this.directTargets.get(method);
+		if (target && node.arguments.length === method.parameters.length && !node.arguments.some(ts.isSpreadElement)) {
+			this.lib.use(fn, node);
+			this.lib.checkArguments(node);
+			// Preserve cell reads (including temporal-dead-zone errors) before
+			// evaluating arguments. An uncaptured local is already initialized.
+			const receiver = node.expression.expression;
+			const local = ts.isIdentifier(receiver) ? fn.local(receiver) : undefined;
+			const args = [];
+			if (target.receivesThis || !local || local.cell) {
+				const value = fn.expression(receiver);
+				if (target.receivesThis) args.push(value);
+			}
+			for (const arg of node.arguments) args.push(fn.expression(arg));
+			fn.calls.add(target.id);
+			fn.callSites.push({ function: target.id, node });
+			return fn.inlineArithmetic(target, method, args, node) ?? fn.callValues(OP.CALL, target.id, args, node);
+		}
 		const expression = unwrapValue(node.expression);
 		if (expression.kind === ts.SyntaxKind.SuperKeyword) return this.superCall(fn, this.argsArray(fn, node.arguments, node), node);
 		const ref = this.reference(fn, expression);
 		// Ordinary method calls already have a fixed register argument window.
 		// Only spread calls need a managed array; preserve receiver/callee evaluation
 		// before argument evaluation through the shared invocation lowering.
-		if (ref) return this.lib.invoke(fn, ref.get(), node.arguments, node, ref.object);
+		if (ref) return this.lib.invoke(fn, fn.checkPresent(node.expression, ref.get()), node.arguments, node, ref.object);
 	}
 	objectMember(fn, object, member) {
 		if (!member.body) fn.fail(member, 'Object member requires an implementation');

@@ -1,6 +1,7 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
 import { SoundTypes } from './sound-types.mjs';
+import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 
 export const SOUND_CODES = Object.freeze({
@@ -14,6 +15,8 @@ const unparen = node => { while (node && ts.isParenthesizedExpression(node)) nod
 const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
 const functionOwner = node => { for (let parent = node.parent; parent; parent = parent.parent) if (isFunction(parent)) return parent; };
 const nameOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) ? node.text : undefined;
+const literalKey = type => type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(type.value) :
+	type.flags & ts.TypeFlags.UniqueESSymbol ? type.escapedName : undefined;
 const walk = (node, callback) => { callback(node); ts.forEachChild(node, child => walk(child, callback)); };
 
 /**
@@ -48,6 +51,7 @@ class SoundValidator {
 		this.errorType=errorSymbol && this.types.type(this.checker.getDeclaredTypeOfSymbol(errorSymbol));
 		this.files = options.sourceFiles ?? program.getSourceFiles();
 		this.diagnostics = []; this.reported = new Set(); this.assignments = new Map(); this.functions = new Map();
+		this.writeTargets = new WeakSet();
 	}
 	error(node, code, message) {
 		if (!node) return;
@@ -75,6 +79,7 @@ class SoundValidator {
 		});
 		for (const file of this.files) walk(file, node => {
 			if (isWrite(node)) this.recordWrite(node.left, node);
+			if (ts.isDeleteExpression(node)) this.recordWrite(node.expression, node);
 			if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) this.recordWrite(node.initializer,node);
 			if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
 				if ([ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) this.recordWrite(node.operand, node);
@@ -90,8 +95,74 @@ class SoundValidator {
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
 		return this.diagnostics;
 	}
+	writeMember(target) {
+		this.writeTargets.add(target);
+		const symbol = this.memberSymbol(target);
+		if (this.types.intrinsic(symbol) && this.checker.getTypeAtLocation(target).getCallSignatures().length) {
+			this.error(target, SOUND_CODES.prototype, 'Verified builtin/native operations cannot be replaced; use a wrapper function');
+			return;
+		}
+		const key = ts.isPropertyAccessExpression(target) ? target.name.text : this.checker.getTypeAtLocation(target.argumentExpression);
+		if (fixedMember(symbol) || this.methodSlot(target.expression, key))
+			this.error(target, SOUND_CODES.prototype, 'Cannot replace or delete a declared method or class prototype; use a method override or a writable callback field');
+	}
+	methodSlot(receiver, key) {
+		// Inspect the actual receiver as well as its asserted view. A class cast
+		// for an immediate common-member access cannot grant write permission.
+		for (;;) {
+			if (mayWriteMethod(this.checker, this.checker.getTypeAtLocation(receiver), key)) return true;
+			if (!(ts.isAsExpression(receiver) || ts.isTypeAssertionExpression(receiver) || ts.isParenthesizedExpression(receiver) ||
+				ts.isNonNullExpression(receiver) || ts.isSatisfiesExpression(receiver))) return false;
+			receiver = receiver.expression;
+		}
+	}
+	// Follow the identity of the selected signature, including aliases and
+	// Function.call/apply. A user-defined method named assign is unrelated.
+	assignArguments(node, intrinsic, signature) {
+		let args = node.arguments;
+		if (!args || !ts.isCallExpression(node)) return;
+		if (intrinsic?.kind !== 'object-assign' && !this.types.intrinsic(signature?.declaration?.name, 'object-assign')) {
+			const access = unparen(node.expression);
+			if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
+			const method = this.memberSymbol(access);
+			if (!['call', 'apply'].includes(method?.name) || !this.types.intrinsic(method)) return;
+			const operations = this.checker.getTypeAtLocation(access.expression).getCallSignatures();
+			if (!operations.some(operation => this.types.intrinsic(operation.declaration?.name, 'object-assign'))) return;
+			if (method.name === 'call') args = args.slice(1);
+			else {
+				const list = unparen(args[1]);
+				args = list && ts.isArrayLiteralExpression(list) ? list.elements : undefined;
+			}
+		}
+		if (!args || args.some(ts.isSpreadElement)) {
+			this.error(node, SOUND_CODES.prototype, 'Object.assign requires explicit arguments to verify method ownership');
+			return;
+		}
+		return args;
+	}
+	checkMethodCopies(target, source) {
+		const destination = this.types.expression(target);
+		// A fresh wrapper {...view} can copy hidden own keys from a narrower
+		// alias. Only recursively visible literal sources close that hole.
+		const visible = value => {
+			value = unparen(value);
+			if (ts.isSatisfiesExpression(value)) return visible(value.expression);
+			return ts.isObjectLiteralExpression(value) &&
+				value.properties.every(item => !ts.isSpreadAssignment(item) || visible(item.expression));
+		};
+		if ((!destination.fresh || destination.type?.getProperties().length) && this.types.expression(source).fresh && !visible(source))
+			this.error(source, SOUND_CODES.prototype, 'Object.assign could replace a hidden method through a spread or indirect source; list the own fields explicitly');
+		const visit = type => {
+			if (type.isUnion()) return type.types.some(visit);
+			return type.getProperties().some(property => this.methodSlot(target, property.name)) ||
+				this.checker.getIndexInfosOfType(type).some(index => this.methodSlot(target, index.keyType));
+		};
+		if (visit(this.checker.getTypeAtLocation(source)))
+			this.error(source, SOUND_CODES.prototype, 'Object.assign cannot replace a declared method or class prototype');
+	}
 	recordWrite(target, node) {
-		while(ts.isParenthesizedExpression(target) || ts.isAsExpression(target) || ts.isTypeAssertionExpression(target) || ts.isNonNullExpression(target)) target=target.expression;
+		while(ts.isParenthesizedExpression(target) || ts.isAsExpression(target) || ts.isTypeAssertionExpression(target) || ts.isNonNullExpression(target) || ts.isSatisfiesExpression(target)) target=target.expression;
+		if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) this.writeMember(target);
 		if(ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return this.recordWrite(target.expression,node);
 		const symbol = this.types.symbol(target);
 		if (symbol) { if (!this.assignments.has(symbol)) this.assignments.set(symbol, []); this.assignments.get(symbol).push(node); }
@@ -149,7 +220,10 @@ class SoundValidator {
 			this.error(node, SOUND_CODES.holes, 'Sparse array literals are forbidden; initialize every element');
 		if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression) && this.isArray(node.expression.expression))
 			this.error(node, SOUND_CODES.holes, 'Deleting an array element creates a hole; use splice instead');
-		if(ts.isForOfStatement(node))this.checkIteration(node.expression,!!node.awaitModifier);
+		if (ts.isForOfStatement(node)) {
+			this.checkIteration(node.expression, !!node.awaitModifier);
+			this.checkIterationTarget(node);
+		}
 		if(ts.isSpreadElement(node) && !(ts.isArrayLiteralExpression(node.parent)&&isWrite(node.parent.parent)&&node.parent.parent.left===node.parent))this.checkIteration(node.expression,false);
 		if(ts.isVariableDeclaration(node)&&ts.isArrayBindingPattern(node.name)&&node.initializer)this.checkIteration(node.initializer,false);
 		if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression)this.checkIteration(node.expression,hasModifier(functionOwner(node),ts.SyntaxKind.AsyncKeyword),node);
@@ -298,18 +372,46 @@ class SoundValidator {
 		if (ts.isConditionalExpression(expression)) return this.provenClassCast(expression.whenTrue, target, new Set(seen)) && this.provenClassCast(expression.whenFalse, target, new Set(seen));
 		return false;
 	}
-	checkBinding(pattern, source) {
-		for (let index = 0; index < pattern.elements.length; index++) {
-			const binding = pattern.elements[index];
-			if (!ts.isBindingElement(binding)) continue;
-			const value = ts.isArrayBindingPattern(pattern) ? this.types.element(source, index) :
-				this.types.property(source, nameOf(binding.propertyName ?? binding.name), binding)?.value;
-			if (!value) continue;
-			if (ts.isBindingPattern(binding.name)) this.checkBinding(binding.name, value);
-			else {
-				const issue = this.types.assignable(value, this.typeAt(binding.name));
-				if (issue) this.error(binding.name, SOUND_CODES.assignment, 'Destructuring: ' + issue);
+	checkIterationTarget(node) {
+		const target = node.initializer;
+		const declaration = ts.isVariableDeclarationList(target) ? target.declarations[0] : undefined;
+		// An ordinary loop declaration inherits the element's effective type.
+		if (declaration && !declaration.type) return;
+		const value = this.types.iterationElement(this.types.expression(node.expression), !!node.awaitModifier);
+		if (!value) return; // checkIteration reports an unresolved protocol.
+		if (!declaration) return this.checkWriteTarget(target, value, 'For-of assignment');
+		const issue = this.types.assignable(value, this.types.type(this.checker.getTypeFromTypeNode(declaration.type)));
+		if (issue) this.error(declaration, SOUND_CODES.assignment, 'For-of declaration: ' + issue);
+	}
+	checkWriteTarget(target, source, context) {
+		target = unparen(target);
+		if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+			const present = (source.kind === 'union' ? source.items : [source]).filter(item => item.kind !== 'undefined');
+			source = this.types.union([...present, this.types.expression(target.right)]);
+			target = unparen(target.left);
+		}
+		const array = ts.isArrayLiteralExpression(target);
+		if (!array && !ts.isObjectLiteralExpression(target)) {
+			const issue = this.types.assignable(source, this.writableType(target));
+			if (issue) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
+			return;
+		}
+		const elements = array ? target.elements : target.properties;
+		for (const [index, element] of elements.entries()) {
+			if (ts.isOmittedExpression(element)) continue;
+			if (ts.isSpreadAssignment(element) || ts.isSpreadElement(element)) {
+				this.error(element, SOUND_CODES.unsupported, 'Rest assignment requires a complete own-field/element proof; use explicit assignments');
+				continue;
 			}
+			const child = ts.isPropertyAssignment(element) ? element.initializer : ts.isShorthandPropertyAssignment(element) ? element.name : element;
+			const key = element.name && ts.isComputedPropertyName(element.name) ?
+				literalKey(this.checker.getTypeAtLocation(element.name.expression)) : nameOf(element.name);
+			if (!array && key === undefined) {
+				this.error(element, SOUND_CODES.unsupported, 'A destructuring write requires a known property key');
+				continue;
+			}
+			const value = array ? this.types.element(source, index) : this.types.property(source, key, element)?.value;
+			if (value) this.checkWriteTarget(child, value, context);
 		}
 	}
 	writableType(node) {
@@ -339,21 +441,15 @@ class SoundValidator {
 		}
 	}
 	checkAssignment(node) {
-		if((ts.isPropertyAccessExpression(node.left)||ts.isElementAccessExpression(node.left))&&this.types.intrinsic(this.memberSymbol(node.left))&&this.checker.getTypeAtLocation(node.left).getCallSignatures().length)this.error(node.left,SOUND_CODES.prototype,'Verified builtin/native operations cannot be replaced; use a wrapper function');
-		if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+		const op = node.operatorToken.kind;
+		if (op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+			// The conditional store has the same write contract as '=' even if
+			// the old value is narrowed to a falsy or nullish branch.
+			this.compare(node.right, this.writableType(node.left), node, 'Logical assignment');
+		} else if (op === ts.SyntaxKind.EqualsToken) {
 			if (ts.isObjectLiteralExpression(node.left) || ts.isArrayLiteralExpression(node.left)) {
-				// Each target has a declared type. Do not let contextual destructuring erase native kinds.
-				const source = this.types.expression(node.right);
-				if(ts.isArrayLiteralExpression(node.left))this.checkIteration(node.right,false);
-				const elements = ts.isArrayLiteralExpression(node.left) ? node.left.elements : node.left.properties;
-				elements.forEach((element, index) => {
-					if(ts.isSpreadAssignment(element) || ts.isSpreadElement(element)) { this.error(element,SOUND_CODES.unsupported,'Rest assignment requires a complete own-field/element proof; use explicit assignments'); return; }
-					let target = ts.isPropertyAssignment(element) ? element.initializer : ts.isShorthandPropertyAssignment(element) ? element.name : element;
-					const fallback=ts.isBinaryExpression(target)&&target.operatorToken.kind===ts.SyntaxKind.EqualsToken?target.right:undefined;if(fallback)target=target.left;
-					let value = ts.isArrayLiteralExpression(node.left) ? this.types.element(source, index) : this.types.property(source, nameOf(element.name), element)?.value;
-					if(value && fallback)value=this.types.union([...(value.kind==='union'?value.items:[value]).filter(item=>item.kind!=='undefined'),this.types.expression(fallback)]);
-					if (value) { const issue = this.types.assignable(value, this.writableType(target)); if (issue) this.error(target, SOUND_CODES.assignment, 'Destructuring assignment: ' + issue); }
-				});
+				if (ts.isArrayLiteralExpression(node.left)) this.checkIteration(node.right, false);
+				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment');
 			} else {
 				const effective = this.types.expression(node.left);
 				this.compare(node.right, this.types.containsNative(effective) ? effective : this.typeAt(node.left), node, 'Assignment');
@@ -379,11 +475,21 @@ class SoundValidator {
 		}
 	}
 	checkInGuard(node) {
-		if (node.operatorToken.kind !== ts.SyntaxKind.InKeyword || !ts.isStringLiteral(node.left)) return;
-		const source = this.typeAt(node.right);
-		if (source.kind !== 'union') return;
-		const fields = source.items.map(item => this.types.property(item, node.left.text, node));
-		if (fields.some(field => !field) && fields.some(field => field && field.value.kind !== 'unknown')) this.error(node, SOUND_CODES.narrowing, 'An in-test cannot prove a property type across open object alternatives; check the value or use a discriminant');
+		if (node.operatorToken.kind !== ts.SyntaxKind.InKeyword || ts.isPrivateIdentifier(node.left)) return;
+		const right = this.typeAt(node.right);
+		const source = right.kind === 'parameter' ? right.constraint : right;
+		if (source?.kind !== 'union') return;
+		const key = this.checker.getTypeAtLocation(node.left);
+		const keys = this.checker.getBaseConstraintOfType(key) ?? key;
+		for (const candidate of keys.isUnion() ? keys.types : [keys]) {
+			const name = literalKey(candidate);
+			if (name === undefined) continue;
+			const fields = source.items.map(item => this.types.property(item, name, node));
+			if (fields.some(field => !field) && fields.some(field => field && field.value.kind !== 'unknown')) {
+				this.error(node, SOUND_CODES.narrowing, 'An in-test cannot prove a property type across open object alternatives; check the value or use a discriminant');
+				return;
+			}
+		}
 	}
 	checkNumericOperands(node) {
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
@@ -517,10 +623,12 @@ class SoundValidator {
 				ts.isCallExpression(parent.parent) && parent.parent.expression === parent && parent.parent.arguments.length === 1;
 			if (!filled) this.error(node, SOUND_CODES.holes, 'A length-only Array allocation creates holes; immediately fill every element');
 		}
-		if (intrinsic?.kind === 'object-assign' && node.arguments?.length > 1) {
-			const target = this.types.expression(node.arguments[0]);
+		const copies = this.assignArguments(node, intrinsic, signature);
+		if (copies?.length > 1) {
+			const target = this.types.expression(copies[0]);
 			if(target.nativeOrigin)this.error(node,SOUND_CODES.prototype,'Object.assign cannot mutate native storage or replace its operations');
-			for (const argument of node.arguments.slice(1)) {
+			for (const argument of copies.slice(1)) {
+				this.checkMethodCopies(copies[0], argument);
 				const source = this.types.expression(argument);
 				if(!this.plainRecord(argument))this.error(argument,SOUND_CODES.unsupported,'Object.assign sources need proven own data properties; copy explicit fields from class or native values');
 				if (!source.fresh && (!target.fresh || target.type?.getProperties().length)) this.error(argument, SOUND_CODES.assignment, 'Object.assign needs a fresh source with known own keys when mutating typed fields; construct a fresh object explicitly');
@@ -681,6 +789,20 @@ class SoundValidator {
 		}
 	}
 	checkClass(node) {
+		const base = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+		if (base) {
+			const checkField = field => {
+				const key = ts.isComputedPropertyName(field.name) ? this.checker.getTypeAtLocation(field.name.expression) : nameOf(field.name);
+				const parent = this.checker.getTypeAtLocation(hasModifier(field, ts.SyntaxKind.StaticKeyword) ? base.expression : base);
+				if (key !== undefined && mayWriteMethod(this.checker, parent, key))
+					this.error(field.name, SOUND_CODES.prototype, 'A field cannot replace an inherited method; declare a method override');
+			};
+			for (const member of node.members) {
+				if (ts.isPropertyDeclaration(member)) checkField(member);
+				if (ts.isConstructorDeclaration(member)) for (const parameter of member.parameters)
+					if (ts.isParameterPropertyDeclaration(parameter, member)) checkField(parameter);
+			}
+		}
 		if (node.name) {
 			const source = this.typeAt(node.name);
 			for (const heritage of node.heritageClauses ?? []) for (const target of heritage.types) {
@@ -752,6 +874,7 @@ class SoundValidator {
 		return name === undefined ? undefined : this.checker.getPropertyOfType(this.checker.getTypeAtLocation(node.expression), name);
 	}
 	checkMethodExtraction(node) {
+		if (this.writeTargets.has(node)) return;
 		const symbol = this.memberSymbol(node), declaration = this.types.receiverDeclaration(symbol?.valueDeclaration ?? symbol?.declarations?.[0]);
 		if (!symbol && this.checker.getTypeAtLocation(node).getCallSignatures().length && !this.isArray(node.expression) && !(ts.isCallExpression(node.parent) && node.parent.expression===node)) this.error(node,SOUND_CODES.receiver,'Dynamic callable member extraction needs an arrow that preserves its receiver');
 		if (!this.types.needsReceiver(declaration)) return;

@@ -75,7 +75,7 @@ const wrappedResult=wrapped();const directAgain=direct();await wrappedResult;awa
 const timeout=setTimeout(()=>console.log('cancelled timeout'),1);clearInterval(timeout);
 const interval=setInterval(()=>console.log('cancelled interval'),1);clearTimeout(interval);
 const rounds=await new Promise<number>(resolve=>{
-	let count=0;const repeat=setInterval(()=>{count++;if(count===3){clearInterval(repeat);resolve(count);}},2);
+	let count=0;const repeat=setInterval(()=>{count++;if(count===3){const result=count;clearInterval(repeat);resolve(result);}},2);
 });console.log('rounds',rounds);
 async function failing():Promise<void>{
 	try{await new Promise<void>((resolve,reject)=>setTimeout(()=>reject(new Error('boom')),2));}

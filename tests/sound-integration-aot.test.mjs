@@ -32,6 +32,27 @@ test('sound source lowering preserves checked records, native words and optional
 		class Meter { value = 3; read() { return this.value; } }
 		const meter = new Meter();
 		console.log(meter.read());
+		class Point {
+			x: number; y: number;
+			constructor(a: number, b: number) { this.x = b; this.y = a; }
+			twice(n: number) { return n * 2; }
+			read() { const get = () => this.x; return get(); }
+		}
+		class Offset extends Point {
+			override twice(n: number) { return super.twice(n) + this.y; }
+		}
+		const point = new Point(3, 4);
+		const other = new Offset(2, 5);
+		console.log(point.x, point.y, point.twice(6), other.twice(6), other.read(), Object.keys(point).join(','));
+		let initialized = 0;
+		function count() { initialized++; return 42; }
+		class Counter {
+			value = count();
+			constructor(value: number) { this.value = value; }
+			current(fallback: number = this.value) { return fallback; }
+		}
+		const counter = new Counter(7);
+		console.log(counter.current(), initialized);
 		class Failure { readonly name = 'Failure'; constructor(readonly message: string) {} }
 		function describe(error: Error) { return error.name + ':' + error.message; }
 		const failure = new Failure('preserved');
@@ -40,8 +61,8 @@ test('sound source lowering preserves checked records, native words and optional
 	await mkdir(resolve('out'), { recursive: true });
 	const directory = await mkdtemp(resolve('out', 'sound-native-'));
 	const input = join(directory, 'app.uvm');
-	await writeFile(input, compileSource(source, { fileName: join(directory, 'main.ts') }));
-	const expected = ['7 -1', '7 undefined undefined', '18446744073709551615 true', '4 1', '3', 'true Failure:preserved'];
+	const compile = packageVersion => compileSource(source, { fileName: join(directory, 'main.ts'), packageVersion });
+	const expected = ['7 -1', '7 undefined undefined', '18446744073709551615 true', '4 1', '3', '4 3 12 14 5 x,y', '7 1', 'true Failure:preserved'];
 	const execute = (file, args = []) => {
 		const result = spawnSync(file, args, { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
 		assert.equal(result.error, undefined);
@@ -50,10 +71,10 @@ test('sound source lowering preserves checked records, native words and optional
 		assert.ok(frames.every(frame => !frame.faulted), JSON.stringify(frames));
 		return frames;
 	};
-	let interpreted;
-	for (const opt of ['0', '2']) {
-		const native = await buildAot({ input, output: join(directory, 'app-O' + opt + (process.platform === 'win32' ? '.exe' : '.native')), clang, opt }, { build: opt === '0', quiet: true });
-		interpreted ??= execute(native.runtime, [input]);
+	for (const [opt, version] of [['0', undefined], ['2', undefined], ['2', 38]]) {
+		await writeFile(input, compile(version));
+		const native = await buildAot({ input, output: join(directory, 'app-' + (version ?? 'default') + '-O' + opt + (process.platform === 'win32' ? '.exe' : '.native')), clang, opt }, { build: opt === '0', quiet: true });
+		const interpreted = execute(native.runtime, [input]);
 		assert.deepEqual(interpreted.flatMap(frame => frame.logs ?? []), expected);
 		assert.deepEqual(execute(native.output), interpreted);
 	}

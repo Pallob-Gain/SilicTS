@@ -2,20 +2,43 @@
 
 # Native-performance checkpoint
 
-## First S1b increment on the main checkout
+## S1c on the main checkout
 
-The local S1a checkpoint is `afa23a52e` on `dev`. This follow-up remains uncommitted. Continue in SilicTS, with SilicTS-s1 and SilicTS-p3 retained for reference. Do not publish.
+Local checkpoints on `dev` are `afa23a52e` (S1a) and `e003d688b` (S1b register representations and speed profile). The S1c checkpoint includes the subsequent panic, sequence, class, typed-boundary and checkpoint changes. Continue in SilicTS, with SilicTS-s1 and SilicTS-p3 retained for reference. Do not publish.
 
-- [UVM38](../spec/package-v38.md) is opt-in via `--package-version 38`. The default still selects a package format by features. `--package-version 37` forces the previous format. A second implementation in Rust verifies all register claims before host execution or AOT generation. Desktop interpretation checks writes by default. `--unchecked-types` disables only the repeat checks. Fixed firmware strips the type section. A `Dyn` slot holds a legacy representation that lacks a stronger proof. It grants no permission for source `any`, `unknown` or unchecked casts.
+- The CLI and benchmarks build [UVM38](../spec/package-v38.md) by default. Rebuild earlier packages from source. For low-level compiler tests select `{ packageVersion: 38 }` explicitly. A second implementation in Rust verifies all register claims before host execution or AOT generation. Desktop interpretation checks writes by default. `--unchecked-types` disables only the repeat checks. Fixed firmware strips the type section. A `Dyn` slot holds a legacy representation that lacks a stronger proof. It grants no permission for source `any`, `unknown` or unchecked casts.
 - The compiler can pass an existing contiguous argument window to a call and omit a provably dead implicit return. Preserve the canonical accessor helper layout and reachable fallback returns. See [the board results](es3c28p-typed-checks.md) for the initial regression, correction, test scope and RAM costs.
 - The compiler, simulator and builder have separate switches. The desktop `--fixed-shape` AOT option selects firmware-style dispatch for tests. The ESP32-S3 `--performance-profile speed` option selects the f4 settings. Keep the baseline profile available and defer automatic selection until the RAM threshold and voice-assistant policy are agreed.
 - Local evidence lives under `out/home-s1/`. The ES3C28P on COM46 was left running the typed production benchmark. The user confirmed both buttons and brightness on the physical panel. The offline Music and HTTP tests do not cover Wi-Fi association, playback while connected, remote clients or WebSocket traffic. The full npm sequence is still pending.
 
-### Continue with S1b
+- The second increment covers `PANIC`, `UNWRAP`, direct sequence access, optional `.at()`, checked typed-view indices and required dictionary reads. Six fatal sites matched across the interpreter, fixed-shape and budgeted native executables and ES3C28P test firmware. The [board report](es3c28p-typed-checks.md) records the production benchmark after restoring native arithmetic and specializing two plain-class cases.
 
-1. Implement panic and Option behavior with matching source locations and failures in the interpreter, host fixed-shape AOT and test firmware. Start with non-null unwrap. Preserve branches, catch/finally rules and source PCs. Test invalid indexing, legal append, growth and missing keys separately.
-2. Introduce typed signatures, explicit boundary conversions and verified poll placement. Preserve the existing checkpoint batching and 256-instruction bound. Keep verifier data out of fixed MCU images.
-3. Re-run the [stage gates](roadmap.md#63-s1b-uvm38-skeleton-panic-and-option-opcodes-verifier-checked-mode) before changing package defaults. Guard-free native bodies and direct typed layouts remain S1c and S2 work.
+### S1c local checkpoint and next steps
+
+The [ABI v9 emitter](../spec/aot-abi-v9.md) produces a single fixed body for
+each registered function in a verified UVM38 package. This was checked across
+42 examples and 1,464 functions using public configuration overlays.
+Desktop AOT has separate unlimited and budgeted bodies. The legacy switch
+is `--legacy-lowering`. Rebuild experimental packages and linked code together.
+
+The [ES3C28P results](es3c28p-typed-checks.md#s1c-typed-native-firmware)
+record the speed-profile timing, stack check and Voice Assistant build
+comparison. Direct calls changed from 0.260 to 0.275 µs after loop subtraction,
+a 15 ns difference the user treats as equivalent. The other cases remained
+within the timing limit. Keep the 3% threshold for subsequent work.
+
+1. Continue with [S2a](roadmap.md#65-s2a-typed-heap-structs-classes-interfaces-methods).
+   The next work covers fixed field layouts, heap ownership, and native method
+   boundaries. Preserve overrides and evaluation order. A declared method cannot
+   be replaced at runtime. Mutable function-valued fields remain valid.
+2. Keep explicit assertions at opaque boundaries and preserve instruction
+   charges, traps, source locations and getter side effects. The native code
+   still uses services for managed values and indexed access. Direct raw
+   buffer loads remain a separate milestone.
+3. The user dropped backward compatibility as an acceptance requirement.
+   Test current packages and keep the same-package comparison where useful.
+   Run the full npm sequence at the end of the planned batch. Earlier
+   handoff notes below are historical.
 
 ## Prior S1a integration and scoped validation
 

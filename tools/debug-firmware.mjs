@@ -33,7 +33,7 @@ export async function debugFirmware(args) {
 		if (!map) throw new Error('This firmware has no source map; rebuild its .uvm package with current tooling');
 		if (!/^\d+$/.test(String(pc))) throw new Error('--pc must be a non-negative integer');
 		const p = sourceLocation(map, fn, Number(pc));
-		results.push(p ? `${p.name} [function ${p.functionId}, pc ${pc}]\n${p.path}:${p.line}:${p.column}${p.generated ? ' (generated source)' : ''}` : `${fn}, pc ${pc}: compiler-generated instruction without a source location`);
+		results.push(p ? `${p.name} [function ${p.functionId ?? p.functionIds.join('/')}, pc ${pc}]\n${p.path}:${p.line}:${p.column}${p.generated ? ' (generated source)' : ''}` : `${fn}, pc ${pc}: compiler-generated instruction without a source location`);
 	}
 	if (options['--function'] !== undefined) {
 		if (options['--pc'] === undefined) throw new Error('--function requires --pc');

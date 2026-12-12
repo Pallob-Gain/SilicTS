@@ -85,6 +85,29 @@ fn exported_constants_preserve_numeric_bits_and_own_strings() {
 }
 
 #[test]
+fn uvm38_native_tag_checks_preserve_root_and_charge_on_mismatch() {
+    with_machine(
+        vec![Some(Value::String("held".into())), Some(Value::Number(3.0))],
+        0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_unbox(ctx, 0, 0, 3), OK);
+            assert_eq!(machine.register_strings, 4);
+            assert_eq!(uvm_aot_unbox(ctx, 0, 1, 15), TRAP);
+            assert_eq!(machine.register_strings, 4);
+            assert_eq!(machine.registers[0], Some(Value::String("held".into())));
+            assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "panic: typed violation"));
+        },
+    );
+    with_machine(vec![Some(Value::String("drop".into()))], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_tag_test(ctx, 0, 0, 1 << 3), OK);
+        assert_eq!(machine.registers[0], Some(Value::Bool(true)));
+        assert_eq!(machine.register_strings, 0);
+    });
+}
+
+#[test]
 fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
     let wide = primitives::Primitive::new(7, u64::MAX).unwrap();
     with_machine(
@@ -153,6 +176,88 @@ fn primitive_instruction_dispatch_runs_conversions_and_wrapping_arithmetic() {
 }
 
 #[test]
+fn primitive_scalar_delivers_exact_results_after_assigning_the_frame_once() {
+    let wide = 9_007_199_254_740_993u64;
+    let typed = |bits| Some(Value::Primitive(primitives::Primitive::new(7, bits).unwrap()));
+    with_machine(
+        vec![typed(wide), typed(2), Some(Value::String("old".into()))], 0,
+        |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 77;
+            let binary = |op: u32| 7 | (op << 8) | (1 << 16);
+            assert_eq!(uvm_aot_primitive_scalar(ctx, 2, 0, binary(1), 7, &mut bits), OK);
+            assert_eq!(bits, wide + 2);
+            assert_eq!(machine.try_primitive(2, 7), Some(bits));
+            assert_eq!(machine.register_strings, 0);
+
+            // The destination aliases the left operand. A wrong tag still
+            // commits one addition and leaves the output untouched.
+            bits = 77;
+            assert_eq!(uvm_aot_primitive_scalar(ctx, 0, 0, binary(1), 8, &mut bits), SCALAR_MISMATCH);
+            assert_eq!(machine.try_primitive(0, 7), Some(wide + 2));
+            assert_eq!(bits, 77);
+            assert_eq!(uvm_aot_primitive_scalar(ctx, 1, 0, binary(13), 12, &mut bits), OK);
+            assert_eq!(bits, 0);
+            assert_eq!(machine.try_bool(1), Some(false));
+
+            machine.assign(2, Value::Number(-0.0)).unwrap();
+            assert_eq!(uvm_aot_primitive_scalar(ctx, 2, 2, 9, 9, &mut bits), OK);
+            assert_eq!(bits, u64::from((-0.0f32).to_bits()));
+            assert_eq!(machine.try_primitive(2, 9), Some(bits));
+            assert_eq!(machine.metrics.instructions, 0);
+        },
+    );
+}
+
+#[test]
+fn primitive_scalar_traps_leave_both_destinations_unchanged() {
+    let typed = |bits| Some(Value::Primitive(primitives::Primitive::new(1, bits).unwrap()));
+    for (left, op, message) in [
+        (typed(8), 1 | (4 << 8) | (1 << 16), "primitive integer division by zero"),
+        (Some(Value::Number(256.0)), 1, "primitive integer conversion is out of range"),
+        (Some(Value::Number(8.0)), 1 | (1 << 8) | (3 << 16), "uninitialized register"),
+    ] {
+        let old = Some(Value::String("old".into()));
+        with_machine(vec![left, typed(0), old.clone()], 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 77;
+            assert_eq!(uvm_aot_primitive_scalar(ctx, 2, 0, op, 1, &mut bits), TRAP);
+            assert!(matches!(&machine.error, Some(ExecutionError::Trap(error)) if error == message));
+            assert_eq!(bits, 77);
+            assert_eq!(machine.registers[2], old);
+            assert_eq!(machine.register_strings, 3);
+        });
+    }
+}
+
+#[test]
+fn buffer_scalar_respects_checked_indices_and_modern_missing_values() {
+    for modern in [false, true] {
+        let mut caller = function(vec![instruction(16, 0, 0, 0)], 3);
+        caller.modern_values = modern;
+        with_function_machine(&[caller], vec![None; 3], 0, None, |machine| unsafe {
+            let bytes = machine.native.buffers.copy_bytes(&[255], 1, 0).unwrap();
+            machine.assign(0, bytes).unwrap();
+            machine.assign(1, Value::Number(0.0)).unwrap();
+            let mut bits = 77;
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_buffer_get_scalar(ctx, 1, 7, 2 << 16, 11, &mut bits), OK);
+            assert_eq!(bits, 255f64.to_bits());
+            assert_eq!(machine.try_number(1), Some(255.0));
+            for (tag, status) in [(11, SCALAR_MISMATCH), (SCALAR_OPTIONAL | 11, SCALAR_NULLISH)] {
+                assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 7, 2 << 16, tag, &mut bits), status);
+                assert_eq!(machine.registers[2], Some(if modern { Value::Undefined } else { Value::Null }));
+                assert_eq!(bits, 255f64.to_bits());
+            }
+            machine.assign(2, Value::Bool(false)).unwrap();
+            assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 36, 2 << 16, 11, &mut bits), TRAP);
+            assert_eq!(machine.try_bool(2), Some(false));
+            assert_eq!(bits, 255f64.to_bits());
+        });
+    }
+}
+
+#[test]
 fn native_scalar_transfer_preserves_bits_and_releases_previous_string_accounting() {
     for bits in [
         (-0.0_f64).to_bits(),
@@ -212,6 +317,113 @@ fn native_scalar_transfer_rejects_wrong_types_uninitialized_slots_and_invalid_bo
     with_machine(vec![None], 0, |machine| unsafe {
         let ctx = (machine as *mut Machine<'_>).cast::<Context>();
         assert_eq!(uvm_aot_set_number(ctx, 1, 1.0), TRAP);
+    });
+}
+
+#[test]
+fn scalar_entry_packs_sparse_registers_and_rejects_budgeted_entry_before_writing() {
+    let mut registers = vec![None; 32];
+    registers[0] = Some(Value::Number(-0.0));
+    registers[1] = Some(Value::Number(123.0)); // Not part of the mask.
+    registers[2] = Some(Value::Bool(true));
+    registers[4] = Some(Value::String("kept".into()));
+    registers[31] = Some(Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+    for budget in [0, 1] {
+        with_machine(registers.clone(), budget, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = [17; 6];
+            let mut tags = [99; 6];
+            let position = uvm_aot_enter_scalars(
+                ctx, 0, 0x8000_001d, bits.as_mut_ptr(), tags.as_mut_ptr(),
+            );
+            if budget == 0 {
+                assert!(!position.is_null());
+                assert_eq!(tags, [11, 12, 0, 0, 7, 99]);
+                assert_eq!(bits, [(-0.0f64).to_bits(), 1, 0, 0, u64::MAX, 17]);
+            } else {
+                assert!(position.is_null());
+                assert_eq!(tags, [99; 6]);
+                assert_eq!(bits, [17; 6]);
+            }
+            assert_eq!(machine.registers, registers);
+            assert_eq!(machine.metrics.instructions, 0);
+        });
+    }
+}
+
+#[test]
+fn scalar_entry_slots_preserve_list_order_and_check_the_resume_pc_before_writing() {
+    let mut registers = vec![None; 128];
+    registers[0] = Some(Value::Number(-0.0));
+    registers[33] = Some(Value::Bool(true));
+    registers[63] = Some(Value::String("kept".into()));
+    registers[127] = Some(Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+    let functions = [function(vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)], 128)];
+    for (budget, resume) in [(0, 1), (0, 2), (1, 0)] {
+        with_function_machine(&functions, registers.clone(), budget, None, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let slots = [127, 0, 63, 32, 255, 33];
+            let mut bits = [17; 7];
+            let mut tags = [99; 7];
+            machine.resume = resume;
+            let position = uvm_aot_enter_slots(
+                ctx, 0, slots.as_ptr(), slots.len() as u32, bits.as_mut_ptr(), tags.as_mut_ptr(),
+            );
+            if budget == 0 && resume == 1 {
+                assert!(!position.is_null());
+                assert_eq!(*position, Position::at(0, 1));
+                assert_eq!(tags, [7, 11, 0, 0, 0, 12, 99]);
+                assert_eq!(bits, [u64::MAX, (-0.0f64).to_bits(), 0, 0, 0, 1, 17]);
+            } else {
+                assert!(position.is_null());
+                assert_eq!(tags, [99; 7]);
+                assert_eq!(bits, [17; 7]);
+            }
+            assert_eq!(machine.registers, registers);
+            assert_eq!(machine.metrics.instructions, 0);
+        });
+    }
+}
+
+#[test]
+fn scalar_entry_slots_bound_the_full_byte_register_space() {
+    let mut registers = vec![None; 256];
+    registers[255] = Some(Value::Number(2.5));
+    with_machine(registers, 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let slots = std::array::from_fn::<_, 256, _>(|i| i as u8);
+        let mut bits = [17; 256];
+        let mut tags = [99; 256];
+        assert!(!uvm_aot_enter_slots(
+            ctx, 0, slots.as_ptr(), 256, bits.as_mut_ptr(), tags.as_mut_ptr(),
+        ).is_null());
+        assert_eq!((tags[255], bits[255]), (11, 2.5f64.to_bits()));
+        assert!(!uvm_aot_enter_slots(
+            ctx, 0, std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+        ).is_null());
+        assert!(uvm_aot_enter_slots(
+            ctx, 0, std::ptr::null(), 257, std::ptr::null_mut(), std::ptr::null_mut(),
+        ).is_null());
+        assert!(matches!(machine.error, Some(ExecutionError::Trap(_))));
+    });
+}
+
+#[test]
+fn scalar_entry_checks_the_saved_continuation_before_transferring_values() {
+    let functions = [function(vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)], 1)];
+    with_function_machine(&functions, vec![Some(Value::Number(2.5))], 0, None, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let (mut bits, mut tag) = (0, 0);
+        machine.resume = 1;
+        let position = uvm_aot_enter_scalars(ctx, 0, 1, &mut bits, &mut tag);
+        assert!(!position.is_null());
+        assert_eq!(*position, Position::at(0, 1));
+        assert_eq!((bits, tag), (2.5f64.to_bits(), 11));
+        machine.resume = 2;
+        tag = 99;
+        assert!(uvm_aot_enter_scalars(ctx, 0, 1, &mut bits, &mut tag).is_null());
+        assert_eq!(tag, 99);
+        assert_eq!(machine.metrics.instructions, 0);
     });
 }
 
@@ -432,6 +644,105 @@ fn fast_frames_store_positions_and_settle_deferred_charges() {
 }
 
 #[test]
+fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
+    let functions = [
+        function(vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)], 2),
+        function(vec![instruction(16, 0, 0, 0)], 1),
+    ];
+    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    for (value, tag, expected) in [
+        (Value::Number(-0.0), 11, Ok((-0.0f64).to_bits())),
+        (Value::Bool(false), 12, Ok(0)),
+        (wide.clone(), 7, Ok(u64::MAX)),
+        (wide.clone(), SCALAR_OPTIONAL | 7, Ok(u64::MAX)),
+        (wide, 8, Err(SCALAR_MISMATCH)),
+        (Value::String("different".into()), 11, Err(SCALAR_MISMATCH)),
+        (Value::Null, 11, Err(SCALAR_MISMATCH)),
+        (Value::Undefined, 11, Err(SCALAR_MISMATCH)),
+        (Value::Null, SCALAR_OPTIONAL | 11, Err(SCALAR_NULLISH)),
+        (Value::Undefined, SCALAR_OPTIONAL | 11, Err(SCALAR_NULLISH)),
+        (Value::Bool(false), SCALAR_OPTIONAL | 11, Err(SCALAR_MISMATCH)),
+        (Value::Bool(false), SCALAR_OPTIONAL | 12, Ok(0)),
+    ] {
+        let registers = vec![Some(value.clone()), Some(Value::String("old".into()))];
+        with_function_machine(&functions, registers, 0, None, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 123;
+            assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+            assert!(!uvm_aot_enter(ctx, 1, 0).is_null());
+            assert_eq!(uvm_aot_return_counted(ctx, 0, 1), OK);
+            let result = uvm_aot_finish_call_scalar(ctx, OK, tag, &mut bits);
+            assert_eq!(result, expected.err().unwrap_or(OK));
+            assert_eq!(bits, expected.unwrap_or(123));
+            assert_eq!(machine.registers[1].as_ref(), Some(&value));
+            assert_eq!(machine.register_strings, 2 * value.string_bytes());
+            assert_eq!(machine.failure, Position::at(0, 0));
+            assert_eq!(machine.metrics.instructions, 1);
+            assert!(machine.suspended.is_empty());
+        });
+    }
+}
+
+#[test]
+fn scalar_at_preserves_relative_indices_holes_and_completed_nullish_values() {
+    with_machine(vec![None; 3], 0, |machine| unsafe {
+        let list = machine.native.values.new_array(vec![
+            Some(Value::Null), None, Some(Value::Bool(false)), Some(Value::Number(-0.0)),
+        ], 0).unwrap();
+        machine.assign(0, list).unwrap();
+        let tag = SCALAR_OPTIONAL | 11;
+        for (index, request, result, expected) in [
+            (-1.0, tag, OK, Value::Number(-0.0)),
+            (0.0, tag, SCALAR_NULLISH, Value::Null),
+            (1.0, tag, SCALAR_NULLISH, Value::Undefined),
+            (2.0, tag, SCALAR_MISMATCH, Value::Bool(false)),
+            (4.0, tag, SCALAR_NULLISH, Value::Undefined),
+            (4.0, 11, SCALAR_MISMATCH, Value::Undefined),
+        ] {
+            machine.assign(1, Value::Number(index)).unwrap();
+            machine.assign(2, Value::String("old".into())).unwrap();
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 77;
+            assert_eq!(uvm_aot_seq_at_scalar(ctx, 2, 0, 1, request, &mut bits), result);
+            assert_eq!(bits, if result == OK { (-0.0f64).to_bits() } else { 77 });
+            assert_eq!(machine.registers[2].as_ref(), Some(&expected));
+            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.metrics.instructions, 0);
+        }
+        // Required reads keep their own bounds fault even for optional tags.
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        let mut bits = 77;
+        assert_eq!(uvm_aot_seq_get_scalar(ctx, 2, 0, 1, tag, &mut bits), TRAP);
+        assert_eq!(bits, 77);
+    });
+}
+
+#[test]
+fn scalar_completion_preserves_the_throw_or_trap_without_publishing_output() {
+    let functions = [
+        function(vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)], 2),
+        function(vec![instruction(27, 0, 0, 0)], 1),
+    ];
+    for throwing in [true, false] {
+        let registers = vec![Some(Value::Number(3.0)), None];
+        with_function_machine(&functions, registers, 0, None, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+            assert!(!uvm_aot_enter(ctx, 1, 0).is_null());
+            let mut bits = 123;
+            // An OK completion with no returned value is a trap.
+            let status = if throwing { uvm_aot_throw(ctx, 0) } else { OK };
+            let result = uvm_aot_finish_call_scalar(ctx, status, 11, &mut bits);
+            assert_eq!(result, if throwing { THROWN } else { TRAP });
+            assert_eq!(bits, 123);
+            assert!(machine.registers[1].is_none());
+            assert_eq!(machine.failure, Position::at(1, 0));
+            assert!(machine.suspended.is_empty());
+        });
+    }
+}
+
+#[test]
 fn completed_nested_frames_give_the_position_back_to_the_caller() {
     // Fast code stores only PCs, so a callee (or kernel) that completes on
     // this Machine must leave the caller's function in the record.
@@ -622,6 +933,62 @@ fn raw_scalar_layout_is_stable_and_guards_preserve_exact_bits() {
         assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
         assert_eq!(machine.metrics.instructions, 0);
     });
+}
+
+#[test]
+fn scalar_callbacks_pack_only_declared_arguments() {
+    unsafe extern "C" fn check<const N: usize>(args: *const RawScalar, out: *mut RawScalar) -> i32 {
+        // SAFETY: exercise installs exactly N parameters with this adapter.
+        let args = unsafe { std::slice::from_raw_parts(args, N) };
+        let valid = args.iter().enumerate().all(|(i, arg)| {
+            arg.tag == 11 && arg.bits == (i as f64).to_bits() && arg.reserved == 0
+        });
+        unsafe {
+            *out = RawScalar {
+                bits: u64::from(valid),
+                tag: 12,
+                reserved: 0,
+            };
+        }
+        OK
+    }
+
+    fn exercise<const N: usize>() {
+        let mut compiled = scalar_table(decline_scalar, 12);
+        let kernel = compiled.scalar_kernels[0].as_mut().unwrap();
+        kernel.parameters = &[11; N];
+        kernel.invoke = check::<N>;
+        with_compiled_machine(vec![None; N.max(1)], 0, Some(&compiled), |machine| {
+            let mut values: Vec<_> = (0..N).map(|i| Value::Number(i as f64)).collect();
+            if let Some(last) = values.pop() {
+                assert!(machine.try_scalar_call(0, &values).is_none());
+                values.push(Value::Bool(true));
+                assert!(machine.try_scalar_call(0, &values).is_none());
+                values.pop();
+                values.push(last);
+            }
+            assert_eq!(machine.metrics.instructions, 0);
+            assert_eq!(
+                machine.try_scalar_call(0, &values).unwrap().unwrap(),
+                Value::Bool(true)
+            );
+            assert_eq!(machine.metrics.instructions, 1);
+            if N < MAX_CALL_ARGUMENTS {
+                values.push(Value::String("ignored".into()));
+                assert_eq!(
+                    machine.try_scalar_call(0, &values).unwrap().unwrap(),
+                    Value::Bool(true)
+                );
+                assert_eq!(machine.metrics.instructions, 2);
+            }
+        });
+    }
+
+    exercise::<0>();
+    exercise::<1>();
+    exercise::<2>();
+    exercise::<3>();
+    exercise::<MAX_CALL_ARGUMENTS>();
 }
 
 #[test]

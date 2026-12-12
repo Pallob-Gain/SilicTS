@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
+import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -488,7 +489,8 @@ class Compiler {
 			}
 			if (!attribute.initializer || !ts.isJsxExpression(attribute.initializer) || !attribute.initializer.expression)
 				this.fail(attribute, 'Widget attributes require an expression in braces');
-			const value = unwrap(attribute.initializer.expression);
+			const binding = ['value', 'enabled', 'visible'].includes(name);
+			const value = unwrapValue(attribute.initializer.expression, binding && this.packageVersion === 38);
 			if (name === 'style') {
 				const style = this.style(value, kind, id);
 				if (kind >= 3) leafStyle = style;
@@ -811,6 +813,7 @@ class BootstrapCompiler extends Compiler {
 				const register = fn.register(parameter);
 				parameters.push({ parameter, register });
 			}
+			fn.scalarParameters(declaration);
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const { parameter, register } of parameters) {
@@ -877,7 +880,8 @@ class BootstrapCompiler extends Compiler {
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
 		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
-		return fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
+		return fn.inlineArithmetic(callee, declaration, args, node) ??
+			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
 	validateCallEffects() {
 		const impure = new Set(this.functions.filter(fn => fn.effectful || this.handlers.some(handler => handler.function === fn.id)).map(fn => fn.id));
@@ -941,7 +945,7 @@ class BootstrapCompiler extends Compiler {
 					this.isApiCall(init, '@uvm/ui', 'stateTuple') || this.isApiCall(init, '@uvm/ui', 'stateObject')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if ((!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(init) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
+			} else if ((!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(declaration.initializer) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -1047,7 +1051,9 @@ class BootstrapCompiler extends Compiler {
 		return true;
 	}
 	staticShape(node, seen = new Set()) {
-		node = unwrap(node);
+		node = unwrapValue(node, this.packageVersion === 38);
+		// Let startup evaluate assertions that might panic, even for unused constants.
+		if (ts.isNonNullExpression(node)) return false;
 		if(this.enumLanguage?.constantValue(node,true))return true;
 		if (isStaticScalarExpression(node)) {
 			// Folding is optional for ordinary program expressions. Non-finite
@@ -1078,7 +1084,12 @@ class BootstrapCompiler extends Compiler {
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind);
 	}
 	staticValue(node, probe = false) {
-		node = unwrap(node);
+		node = unwrapValue(node, this.packageVersion === 38);
+		if (ts.isNonNullExpression(node)) {
+			const value = this.staticValue(node.expression, probe);
+			if (value === null || value === undefined) this.fail(node, 'A non-null assertion in static configuration cannot unwrap null or undefined');
+			return value;
+		}
 		const enumConstant=this.enumLanguage?.constantValue(node,true);if(enumConstant)return enumConstant.value;
 		const prop = this.components?.prop(node);
 		if (prop?.kind === 'scalar') return prop.value;
@@ -1462,16 +1473,120 @@ class FunctionCompiler {
 		if (this.registers >= MAX_VIRTUAL_REGISTERS) this.fail(node, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
 		return this.registers++;
 	}
-	emit(opcode, a = 0, b = 0, c = 0) {
+	emit(opcode, a = 0, b = 0, c = 0, source = this.sourceNode) {
 		if (this.instructions.length >= 65536) this.fail(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
-		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL].includes(opcode))
+		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL, OP.SEQ_SET].includes(opcode) ||
+			(opcode === OP.SEQ_OP && c !== 0))
 			this.effectful = true;
-		this.compiler.sourceMap?.record(this,this.instructions.length,this.sourceNode);
+		this.compiler.sourceMap?.record(this,this.instructions.length,source);
 		this.instructions.push([opcode, a, b, c]); return this.instructions.length - 1;
+	}
+	// The call graph can prove many parameter tags without emitting a check.
+	// Record only candidates here. Select the remaining checks after allocation.
+	scalarParameters(declaration) {
+		if (this.compiler.packageVersion !== 38 || this.generator || !declaration.body) return;
+		const params = declaration.parameters.filter(p => p.name?.text !== 'this');
+		if (!params.length || params.some(p => p.dotDotDotToken || !ts.isIdentifier(p.name))) return;
+		// A literal default accepts undefined as the raw argument. Check its
+		// present edge at the binding site, never in the required-argument prefix.
+		const { checker } = this.compiler;
+		for (const p of params) {
+			const init = p.initializer;
+			if (!init) continue;
+			const type = p.type ? checker.getTypeFromTypeNode(p.type) : checker.getTypeAtLocation(p.name);
+			if (ts.isNumericLiteral(init) && type.flags === ts.TypeFlags.Number)
+				(this.scalarDefaults ??= new Map()).set(p, REP.NUMBER);
+			else if ((init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) &&
+				type === checker.getBooleanType())
+				(this.scalarDefaults ??= new Map()).set(p, REP.BOOL);
+		}
+		if (params.some(p => p.questionToken || (p.initializer && !this.scalarDefaults?.has(p)))) return;
+		// All captures, the receiver and the argument window are already reserved.
+		const base = this.registers - params.length;
+		for (const [index, p] of params.entries()) {
+			if (p.initializer || !p.type || this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(p.name))) continue;
+			const type = checker.getTypeAtLocation(p.name);
+			const rep = type.flags === ts.TypeFlags.Number ? REP.NUMBER :
+				type === checker.getBooleanType() ? REP.BOOL : undefined;
+			if (rep !== undefined) (this.scalarInputs ??= []).push({ register: base + index, rep, node: p });
+		}
+	}
+	// Keep the read and its check adjacent. Only use the declared type of a
+	// required field or index. A narrowing of a previous getter call says
+	// nothing about its next result, and a missing optional field is legal.
+	checkScalarRead(node, value, owner, indexed = false) {
+		if (this.compiler.packageVersion !== 38 || this.pure || this.generator ||
+			this.fixedRegisters || node.questionDotToken || owner.isUnion()) return;
+		const checker = this.compiler.checker;
+		let type;
+		if (indexed) {
+			type = checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
+		} else {
+			const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
+			if (arg && !ts.isStringLiteralLike(arg) && !ts.isNumericLiteral(arg)) return;
+			const field = checker.getPropertyOfType(owner, arg ? arg.text : node.name.text);
+			const decl = field?.valueDeclaration;
+			if (!decl || field.flags & ts.SymbolFlags.Optional ||
+				!(ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl) ||
+					ts.isShorthandPropertyAssignment(decl) || ts.isGetAccessorDeclaration(decl) || ts.isParameter(decl))) return;
+			type = checker.getTypeOfSymbolAtLocation(field, decl);
+		}
+		if (!type) return;
+		const kind = this.compiler.primitiveLanguage.typeKind(type);
+		const rep = kind ? REP.U8 + kind - 1 :
+			type.flags === ts.TypeFlags.Number ? REP.NUMBER :
+			type === checker.getBooleanType() ? REP.BOOL : undefined;
+		if (rep !== undefined) this.recordScalarRead(value, rep);
+	}
+	// The read must be the instruction just emitted. Compiler-owned keys and
+	// queues use the same consumer selection and poll placement as source reads.
+	recordScalarRead(value, rep) {
+		if (this.compiler.packageVersion === 38)
+			(this.scalarReads ??= []).push({ pc: this.instructions.length - 1, value, rep });
+	}
+	// A read-only guard preserves the value and its register. A checked
+	// reference read (e.g. obj.field!++) must not re-evaluate its receiver.
+	checkPresent(input, value) {
+		if (this.compiler.packageVersion === 38) {
+			const node = unwrapValue(input, true);
+			if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
+		}
+		return value;
 	}
 	call(opcode, target, arguments_, node) {
 		const values = arguments_.map(argument => this.expression(argument));
 		return this.callValues(opcode, target, values, node);
+	}
+	// Only duplicate one arithmetic expression on a hot path. Arguments have
+	// already run once, in source order. Keep defaults, managed receivers,
+	// primitive-width arithmetic and larger bodies on the ordinary call path.
+	inlineArithmetic(callee, declaration, args, node) {
+		if (this.compiler.packageVersion !== 38 || !this.loops.length || callee.captureCount ||
+			callee.receivesThis || callee.async || callee.generator || (callee.inlineSites ?? 0) >= 2 ||
+			!declaration.body || !ts.isBlock(declaration.body) || declaration.body.statements.length !== 1 ||
+			!args.length || args.length > 2 || declaration.parameters.length !== args.length) return;
+		const statement = declaration.body.statements[0];
+		if (!ts.isReturnStatement(statement) || !statement.expression || !ts.isBinaryExpression(statement.expression)) return;
+		const { left, operatorToken, right } = statement.expression;
+		const op = operatorToken.kind === ts.SyntaxKind.PlusToken ? OP.ADD :
+			operatorToken.kind === ts.SyntaxKind.MinusToken ? OP.SUB :
+			operatorToken.kind === ts.SyntaxKind.AsteriskToken ? OP.MUL : undefined;
+		if (op === undefined || (ts.isNumericLiteral(left) && ts.isNumericLiteral(right))) return;
+		const checker = this.compiler.checker, values = new Map();
+		for (const [i, p] of declaration.parameters.entries()) {
+			if (!ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.questionToken ||
+				checker.getTypeAtLocation(p).flags !== ts.TypeFlags.Number) return;
+			values.set(checker.getSymbolAtLocation(p.name), args[i]);
+		}
+		const parameter = expr => ts.isIdentifier(expr) ? values.get(checker.getSymbolAtLocation(expr)) : undefined;
+		const a = parameter(left), b = parameter(right);
+		if ((a === undefined && !ts.isNumericLiteral(left)) || (b === undefined && !ts.isNumericLiteral(right))) return;
+		const lhs = a ?? this.loadConstant(Number(left.text), node);
+		const rhs = b ?? this.loadConstant(Number(right.text), node);
+		const result = this.register(node);
+		this.emit(op, result, lhs, rhs, node);
+		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
+		return result;
 	}
 	callValues(opcode, target, values, node) {
 		// Arguments are evaluated before this point. A contiguous suffix is
@@ -1650,7 +1765,12 @@ class FunctionCompiler {
 			if (primitive !== undefined) return primitive;
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
-		node = unwrap(node);
+		node = unwrapValue(node, this.compiler.packageVersion === 38);
+		if (ts.isNonNullExpression(node)) {
+			// Optional built-in chains cache a receiver including its assertions.
+			const cached = this.expressionValues?.get(unwrap(node));
+			return cached ?? this.checkPresent(node, this.expression(node.expression));
+		}
 		const generated=this.compiler.generatorLanguage?.expression(this,node);if(generated!==undefined)return generated;
 		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
@@ -1721,7 +1841,7 @@ class FunctionCompiler {
 				const libraryUpdate=this.compiler.libraryLanguage?.update(this,node);
 				if(libraryUpdate!==undefined) return libraryUpdate;
 				this.assertType(node.operand, 'number');
-				const old = this.readTarget(unwrap(node.operand)), one = this.loadConstant(1, node), updated = this.register(node);
+				const old = this.checkPresent(node.operand, this.readTarget(unwrap(node.operand))), one = this.loadConstant(1, node), updated = this.register(node);
 				this.emit(op === ts.SyntaxKind.PlusPlusToken ? OP.ADD : OP.SUB, updated, old, one);
 				this.writeTarget(unwrap(node.operand), updated); return ts.isPostfixUnaryExpression(node) ? old : updated;
 			}
@@ -1811,7 +1931,7 @@ class FunctionCompiler {
 		for (const declaration of list.declarations) this.variable(declaration, !!(list.flags & ts.NodeFlags.Const));
 	}
 	discardExpression(node) {
-		node = unwrap(node);
+		node = unwrapValue(node, this.compiler.packageVersion === 38);
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
 			this.discardExpression(node.left); this.discardExpression(node.right);
 		} else this.expression(node);

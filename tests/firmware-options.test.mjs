@@ -31,6 +31,15 @@ test('firmware CLI parses defaults and every supported build-option value', () =
 	assert.throws(() => parseFirmware(['out/app.uvm', '--console', 'usb', '--usb-dfu-on-boot', 'enable']), /DFU.*console usb/);
 });
 
+test('firmware CLI accepts legacy lowering only for native AOT generation', () => {
+	assert.equal(parseFirmware(['app.uvm']).legacyLowering, undefined);
+	assert.equal(parseFirmware(['app.uvm', '--legacy-lowering']).legacyLowering, true);
+	assert.equal(parseFirmware(['--legacy-lowering', '--mode', 'aot', 'app.uvm']).legacyLowering, true);
+	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', '--mode', 'vm']), /requires --mode aot/);
+	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', '--legacy-lowering']), /Repeated/);
+	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', 'false']), /Unexpected/);
+});
+
 test('firmware CLI rejects invalid, missing and duplicate build options', () => {
 	for (const [flag, valid, invalid] of [
 		['--performance-profile', 'speed', ['fast', 'SPEED', '0', '']],

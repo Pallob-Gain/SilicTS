@@ -1,6 +1,6 @@
 # AOT ABI v5: bounded scalar calls
 
-Historical contract. ABI v5 introduced bounded scalar calls; [v6](aot-abi-v6.md) retains them and adds guarded record-slot calls. Current native builds require [v7](aot-abi-v7.md), which also specializes guarded scalar field and packed-read results.
+Historical contract. ABI v5 introduced bounded scalar calls; [v6](aot-abi-v6.md) retains them and adds guarded record-slot calls. [v7](aot-abi-v7.md) specializes guarded scalar field and packed-read results. Current native builds use [v8](aot-abi-v8.md).
 
 ABI v5 native objects require version **5**. Rebuild native objects and generated registration together. The package fingerprint incorporates the AOT ABI version; attaching an older or mismatched function table fails validation. The `.uvm` package format and interpreter execution are unchanged by this ABI revision. Native third-party library ABI v2 is a separate contract.
 
@@ -56,6 +56,31 @@ Ordinary arrays still use managed values, checked indexing, reference counting, 
 
 `tests/native-calls.test.mjs` compares interpreter and LLVM snapshots, instruction counts, outputs and failures at O0 and O2, including exact u64 and f32 behavior, guard misses, sparse/mutating maps, captures, receiver callbacks, exceptions, every explicit-budget boundary, and call-depth failures. The emitted IR assertions check that proven direct calls use native scalar kernels without managed operation helpers. `examples/native-calls` provides device benchmarks; host results alone do not establish firmware performance.
 
+
+## UVM38 operations under ABI v8
+
+[ABI v9](aot-abi-v9.md) uses the same instruction semantics with typed registration for verified UVM38. Use `--legacy-lowering` to request the ABI v8 path.
+
+The experimental [UVM38 instructions](package-v38.md#checked-instructions) add eight optional C entry points to [ABI v8](aot-abi-v8.md). Rebuild the runtime and generated code together for packages using them. The registration format, opaque context, status values and fixed descriptor v2 stay unchanged. The emitter declares and checks signatures for the additional operations used by the lowered program.
+
+| Entry point | Opcode |
+| --- | --- |
+| `uvm_aot_panic` | 66 |
+| `uvm_aot_unwrap` | 67 |
+| `uvm_aot_tag_test` | 68 |
+| `uvm_aot_unbox` | 70 |
+| `uvm_aot_seq_get` | 81 |
+| `uvm_aot_seq_set` | 82 |
+| `uvm_aot_seq_at` | 83 |
+| `uvm_aot_seq_op` | 84 |
+
+Each has the existing operation signature `int32_t name(Context *ctx, uint32_t a, uint32_t b, uint32_t c)`. The three operands are the decoded instruction fields. Buffer selectors 36 and 37 use the existing `uvm_aot_buffer_op` entry point. A fatal panic returns `TRAP` (2) at the failing function and PC, bypassing application handlers. The native exit path preserves runtime cleanup.
+
+During verified [package lowering](../../aot/src/ir.rs), an `UNWRAP` on a Number, Boolean, String or numeric primitive becomes a fallthrough with no unwrap call. A verified Null or Undefined becomes a kind-1 panic at the same PC. A `Dyn` operand retains the runtime check. These decisions use the host-verified representation across all writes to the slot. The original instruction still counts toward execution budgets. The host discards the proof table when it derives the fixed image.
+
+A verified exact source tag can fold a `TAG_TEST` to a Boolean literal. `BOX` lowers to a move. A matching verified tag or an exclusive true edge from a singleton test on the same register can discharge `UNBOX`. A broader mask, competing entry or overwritten operand prevents that edge proof. Otherwise an explicit conversion retains its fatal check. `POLL` participates in the existing deferred checkpoint algorithm. No new registration fields are needed.
+
+Sequence operations still use managed storage and checked operations. The scalar optimizer can specialize eligible checked indexed read results. General native array layouts, branch-sensitive presence proofs and guard-free typed execution remain future work.
 
 ## Fixed execution descriptor version 2
 

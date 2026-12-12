@@ -364,16 +364,64 @@ fn typed_package() -> Vec<u8> {
     bytes[4..6].copy_from_slice(&38u16.to_le_bytes());
     bytes[6..8].copy_from_slice(&38u16.to_le_bytes());
     bytes.extend_from_slice(&[0, 0, 0]); // no fonts, no audio
-    bytes.extend_from_slice(&[1, 0, 0, 0, 1, 0, 1, 0, 4, 0]); // TYPED, 1 fn, 1 reg, Null
+    bytes.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 4, 0]); // TYPED + CONTRACTS, 1 fn, 1 reg, Null
+    bytes.extend_from_slice(&[0, 4, 0, 0]); // startup: no arguments, may fail, opaque result
     repair(&mut bytes);
     bytes
 }
 
 #[test]
 #[cfg(not(target_os = "espidf"))]
+fn typed_aot_registration_binds_features_proofs_and_source_version() {
+    unsafe extern "C" fn startup(ctx: *mut aot::Context) -> i32 {
+        if aot::uvm_aot_tick(ctx, 0, 0) != aot::OK
+            || aot::uvm_aot_const(ctx, 0, 7, 0) != aot::OK
+            || aot::uvm_aot_tick(ctx, 0, 1) != aot::OK
+        {
+            return aot::TRAP;
+        }
+        aot::uvm_aot_return(ctx, 0)
+    }
+    let bytes = typed_package();
+    let mut checked = Package::from_bytes(&bytes).unwrap();
+    let legacy = checked.aot_ir().fingerprint;
+    let typed = checked.aot_typed_fingerprint().unwrap();
+    assert_ne!(legacy, typed);
+    // SAFETY: startup implements this fixture's two instructions. Negative
+    // cases only check metadata, never invoking a mismatched registration.
+    let registration = |fingerprint| unsafe {
+        aot::CompiledProgram::new(fingerprint, vec![startup])
+    };
+    registration(legacy).validate(&checked).unwrap();
+    assert!(registration(typed).validate(&checked).is_err());
+    for features in [0, 2, aot::FEATURE_TYPED | 2] {
+        assert!(registration(typed).with_typed_features(features).is_err());
+    }
+    let tagged = registration(typed).with_typed_features(aot::FEATURE_TYPED).unwrap();
+    tagged.validate(&checked).unwrap();
+    let metadata = Box::leak(Box::new(aot::FixedExecution {
+        fingerprint: typed,
+        functions: descriptor(&bytes).unwrap().functions,
+    }));
+    let stripped = load_image(image(&bytes), metadata).unwrap();
+    assert!(stripped.aot_typed_fingerprint().is_none());
+    tagged.validate(&stripped).unwrap();
+    // A changed proof has a different typed fingerprint even with the
+    // identical old raw identity. The checked loader would reject the edit.
+    checked.functions[0].register_reps.as_mut().unwrap()[0] = typed::Rep::Number;
+    assert_eq!(checked.aot_ir().fingerprint, legacy);
+    assert!(tagged.validate(&checked).is_err());
+    let older = Package::from_bytes(&policy_package(true)).unwrap();
+    assert!(older.aot_typed_fingerprint().is_none());
+    assert!(registration(older.aot_ir().fingerprint)
+        .with_typed_features(aot::FEATURE_TYPED).unwrap().validate(&older).is_err());
+}
+
+#[test]
+#[cfg(not(target_os = "espidf"))]
 fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generation() {
     let bytes = typed_package();
-    let start = bytes.len() - 10;
+    let start = bytes.len() - 14;
     let mut base = bytes[..start].to_vec();
     base[..4].copy_from_slice(b"UVMb");
     base[4..6].copy_from_slice(&37u16.to_le_bytes());
@@ -396,7 +444,8 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
     for (index, value) in [
         (0, 0),
         (0, 3),
-        (3, 1), // no TYPED, unknown feature bits
+        (1, 0), // obsolete TYPED-only package
+        (3, 1), // unknown feature bits
         (4, 0),
         (4, 2),
         (6, 0),
@@ -406,6 +455,14 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
         (8, 0),
         (8, 1),
         (8, 5), // weaker or incompatible claims
+        (10, 1), // arity mismatch
+        (11, 0), // missing may-fail
+        (11, 5),
+        (11, 6),
+        (11, 12), // wrong or unknown flags
+        (12, 4), // externally entered functions have opaque contracts
+        (12, 16),
+        (13, 1), // unknown result tag
     ] {
         let mut copy = bytes.clone();
         copy[start + index] = value;

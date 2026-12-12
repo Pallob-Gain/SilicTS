@@ -34,9 +34,9 @@ test('guarded scalar reads retain native widths, conversions, aliases and failur
 	const packed = kinds.map(kind => `function check_${kind}(){const a=new PackedArray<${kind}>([1,2,3,4]);const b=a.subarray(1,3);for(let i=0;i<2;i++){b[i]=b[i]+${kind}(2);}console.log('${kind}',a[1]+a[2]);}check_${kind}();`).join('\n');
 	const source = packed + `
 		function convertField(v:{x:u32}){console.log('converted field',v.x+u32(2));}
-		const dynamic:any={x:3};convertField(dynamic);
+		const point={x:u32(3)};convertField(point);
 		function roundedField(v:{x:f32}){console.log('rounded field',v.x+f32(0.25));}
-		const fractional:any={x:1.125};roundedField(fractional);
+		const fractional={x:f32(1.125)};roundedField(fractional);
 		const wide=new PackedArray<u64>([u64('9007199254740993')]);console.log('exact',wide[0]+u64(2));
 		const signed=new PackedArray<f64>([-0]);console.log('signed zero',f64(1)/signed[0]);
 		const bytes=new Uint8Array([2,4]);const alias=bytes.subarray(0);alias[0]=7;
@@ -56,11 +56,14 @@ test('guarded scalar reads retain native widths, conversions, aliases and failur
 		assert.match(ir, /call i32 @uvm_aot_try_property_scalar/);
 		assert.match(ir, /call i32 @uvm_aot_enter_strict/);
 	});
-	for (const [name, source] of [
-		['out of range', `const values=new PackedArray<u32>(1);console.log('before');console.log(values[2]+u32(1));`],
-		['wrong dynamic view kind', `const actual:any=new Uint8Array([2]);const values=actual as PackedArray<u32>;console.log('before');console.log(values[0]+u32(1));`],
-	]) await t.test(`${name} keeps the original result or failure`, async () => {
-		const app = await compile(source, '2');
+	await t.test('out of range keeps the original result or failure', async () => {
+		const app = await compile(`const values=new PackedArray<u32>(1);console.log('before');console.log(values[2]+u32(1));`, '2');
 		assert.deepEqual(run(app.output), run(app.runtime, [app.input]));
+	});
+	await t.test('unsafe dynamic fields and forged view kinds fail before lowering', () => {
+		const options = { fileName: join(directory, 'bad.ts'), target: 'desktop' };
+		assert.throws(() => compileSource('const point:any={x:3};console.log(point.x);', options), /any is not supported/);
+		assert.throws(() => compileSource('const values=new Uint8Array([2]) as PackedArray<u32>;console.log(values[0]);', options),
+			/Unsafe type assertion: a genuine PackedArray/);
 	});
 });

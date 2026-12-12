@@ -2,10 +2,18 @@
 import ts from 'typescript';
 import { recordLayout } from './records.mjs';
 import { OP } from './bytecode.mjs';
+import { REP } from './types.mjs';
+
+// Only categories with an exact set of wire tags can bypass string typeof.
+// All primitive widths also report 'number'. Bit zero groups the other kinds.
+const typeMasks = new Map([
+	['number', (1 << REP.NUMBER) | (0x10000 - (1 << REP.U8))],
+	['boolean', 1 << REP.BOOL], ['string', 1 << REP.STRING], ['undefined', 1 << REP.UNDEFINED],
+]);
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
-import { sequenceAt } from './sequence-at.mjs';
+import { sequenceAt, sequenceReference } from './sequence-at.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -14,9 +22,11 @@ export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44 });
 
-export function unwrapValue(node) {
+// Name and type lookup can see through every assertion. Runtime evaluation
+// must stop at each checked non-null assertion in a typed package.
+export function unwrapValue(node, preserveNonNull = false) {
 	while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
-		ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))) node = node.expression;
+		ts.isTypeAssertionExpression(node) || (!preserveNonNull && ts.isNonNullExpression(node)) || ts.isSatisfiesExpression(node))) node = node.expression;
 	return node;
 }
 
@@ -37,6 +47,11 @@ export class LibraryLanguage {
 	op(fn, operation, values, node, mutable = operation < 32) {
 		this.use(fn, node, mutable);
 		if (values.length > 32) fn.fail(node, 'Library operations support at most 32 arguments');
+		if (this.compiler.packageVersion === 38 && operation === VALUE.NULLISH) {
+			const result = fn.register(node);
+			fn.emit(OP.TAG_TEST, result, values[0], (1 << REP.NULL) | (1 << REP.UNDEFINED), node);
+			return result;
+		}
 		return fn.callValues(OP.VALUE_OP, operation, values, node);
 	}
 	undefined(fn, node) { this.use(fn, node, false); return fn.loadConstant(undefined, node); }
@@ -124,14 +139,42 @@ export class LibraryLanguage {
 		const helper = this.accessHelper(true, node); fn.calls.add(helper.id);
 		return fn.callValues(OP.CALL, helper.id, [object, key, value], node);
 	}
+	// A required index signature promises a value even for a dynamic key.
+	// Keep optional properties, known fields, and index signatures permitting
+	// undefined on their usual path. Use the declaration, not a flow narrowing.
+	requiredIndex(node, type) {
+		if (this.compiler.packageVersion !== 38 || node.questionDotToken) return false;
+		const checker = this.compiler.checker;
+		const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
+		const name = arg ? (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg) ? arg.text : undefined) : node.name.text;
+		if (name !== undefined && checker.getPropertyOfType(type, name)) return false;
+		const key = arg && checker.getTypeAtLocation(arg);
+		const byNumber = key && (key.flags & ts.TypeFlags.NumberLike);
+		const element = (byNumber && checker.getIndexTypeOfType(type, ts.IndexKind.Number)) ||
+			checker.getIndexTypeOfType(type, ts.IndexKind.String);
+		return !!element && !checker.isTypeAssignableTo(checker.getUndefinedType(), element);
+	}
+	readMember(fn, node, type, object, key) {
+		const value = this.get(fn, object, key, node);
+		if (this.requiredIndex(node, type)) {
+			const missing = fn.register(node);
+			fn.emit(OP.EQ, missing, value, this.undefined(fn, node));
+			const present = fn.emit(OP.JUMP_FALSE, missing);
+			fn.emit(OP.PANIC, 3);
+			fn.patch(present);
+		} else fn.checkScalarRead(node, value, type);
+		return value;
+	}
 	reference(fn, input) {
 		const node = unwrapValue(input);
 		const regexp = this.regexp.reference(fn, node); if (regexp !== undefined) return regexp;
 		if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || node.questionDotToken) return;
 		if (fn.stateId(node) !== undefined || this.compiler.components?.prop(node, fn.componentContext)) return;
 		if (!this.object(this.compiler.checker.getTypeAtLocation(node.expression))&&!(ts.isElementAccessExpression(node)&&!!(this.compiler.checker.getTypeAtLocation(node.argumentExpression).flags&ts.TypeFlags.ESSymbolLike))) return;
+		const sequence = sequenceReference(this, fn, node, this.compiler.checker.getTypeAtLocation(node.expression));
+		if (sequence) return sequence;
 		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
-		return { get: () => this.get(fn, object, key, node), set: value => this.set(fn, object, key, value, node), object, key };
+		return { get: () => this.readMember(fn, node, this.compiler.checker.getTypeAtLocation(node.expression), object, key), set: value => this.set(fn, object, key, value, node), object, key };
 	}
 	optional(fn, value, node, evaluate) {
 		const result = this.undefined(fn, node), missing = this.op(fn, VALUE.NULLISH, [value], node, false);
@@ -141,7 +184,9 @@ export class LibraryLanguage {
 	chain(fn, node) {
 		this.use(fn,node);
 		const steps=[];let base=node;
-		while(ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base)||ts.isCallExpression(base)){
+		while(ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base)||ts.isCallExpression(base)||
+			(this.compiler.packageVersion === 38 && ts.isNonNullExpression(base) &&
+				(ts.isOptionalChain(base) || (steps.length && ts.isCallExpression(steps[0]))))){
 			if((ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base))&&this.compiler.isNativeHandleType(this.compiler.checker.getNonNullableType(this.compiler.checker.getTypeAtLocation(base.expression))))fn.fail(base,'Optional calls on opaque SDK hardware handles are unsupported');
 			steps.unshift(base);base=base.expression;
 		}
@@ -149,6 +194,9 @@ export class LibraryLanguage {
 		const result=this.undefined(fn,node),exits=[];
 		for(let index=0;index<steps.length;index++) {
 			const step=steps[index];
+			// In obj?.member!.next the assertion runs only on the present path.
+			// A trailing (obj?.member)! instead checks the result after the join.
+			if (ts.isNonNullExpression(step)) { fn.checkPresent(step, value); continue; }
 			if(step.questionDotToken&&!pending){const absent=this.op(fn,VALUE.NULLISH,[value],step,false);const present=fn.emit(OP.JUMP_FALSE,absent);exits.push(fn.emit(OP.JUMP));fn.patch(present);}
 			if(ts.isPropertyAccessExpression(step)||ts.isElementAccessExpression(step)) {
 				receiver=value;
@@ -190,6 +238,8 @@ export class LibraryLanguage {
 			if(!ts.isPropertyAccessExpression(node)||!['name','message','errors'].includes(node.name.text))fn.fail(node,'AggregateError supports read-only name, message, and errors properties');
 			return this.op(fn,VALUE.GET,[fn.expression(node.expression),fn.loadConstant(node.name.text,node)],node);
 		}
+		const sequence = sequenceReference(this, fn, node, type);
+		if (sequence) return sequence.get();
 		if (this.string(type)) {
 			const value = fn.expression(node.expression);
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') return this.op(fn, 64, [value], node, false);
@@ -198,7 +248,7 @@ export class LibraryLanguage {
 		}
 		if (!this.object(type)) return;
 		const object = fn.expression(node.expression);
-		const read = () => this.get(fn, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression), node);
+		const read = () => this.readMember(fn, node, type, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression));
 		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
 	}
 	expression(fn, node) {
@@ -285,7 +335,11 @@ export class LibraryLanguage {
 				keys=this.op(helper,VALUE.CONCAT,[keys,symbols],node);
 				this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,34);
 			}
-			const length=this.get(helper,keys,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
+			// KEYS and CONCAT both produce fresh arrays. Only their length is
+			// known here. Reads of the original object's values stay dynamic.
+			const length = this.get(helper, keys, helper.loadConstant('length', node), node);
+			helper.recordScalarRead(length, REP.NUMBER);
+			const index = helper.loadConstant(0, node), one = helper.loadConstant(1, node);
 			const begin=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
 			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists);
 			let exclude;
@@ -296,9 +350,57 @@ export class LibraryLanguage {
 		}
 		fn.calls.add(helper.id);this.use(fn,node);return fn.callValues(OP.CALL,helper.id,[destination,source,...(rest?[excluded]:[])],node);
 	}
+	// An optional scalar can be checked only on the present edge. Use the
+	// declared field or element type, never a narrowing of a previous getter.
+	coalescedScalar(fn, node, source, result) {
+		if (this.compiler.packageVersion !== 38 || fn.pure || fn.async || fn.generator || fn.fixedRegisters) return false;
+		const { left, right } = node, { checker } = this.compiler;
+		const [op, dest, target] = fn.instructions.at(-1) ?? [];
+		if (dest !== source || ts.isOptionalChain(left)) return false;
+		const numeric = ts.isNumericLiteral(right);
+		if (!numeric && right.kind !== ts.SyntaxKind.TrueKeyword && right.kind !== ts.SyntaxKind.FalseKeyword) return false;
+		let type;
+		if (op === OP.CALL && target === this.accessHelpers.get(false)?.id && ts.isPropertyAccessExpression(left)) {
+			const owner = checker.getTypeAtLocation(left.expression);
+			if (owner.isUnion() || !ts.isIdentifier(left.name)) return false;
+			const field = checker.getPropertyOfType(owner, left.name.text);
+			const decl = field?.valueDeclaration;
+			if (!decl || !(ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) ||
+				ts.isGetAccessorDeclaration(decl) || ts.isParameter(decl))) return false;
+			const declared = checker.getTypeOfSymbolAtLocation(field, decl);
+			type = checker.getNonNullableType(declared);
+			if (type === declared && !(field.flags & ts.SymbolFlags.Optional)) return false;
+		} else if (op === OP.SEQ_AT && numeric && ts.isCallExpression(left) &&
+			ts.isPropertyAccessExpression(left.expression) && left.expression.name.text === 'at') {
+			const owner = checker.getTypeAtLocation(left.expression.expression);
+			if (!checker.isArrayType(owner)) return false;
+			type = checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
+		}
+		if (!type || (numeric ? type.flags !== ts.TypeFlags.Number : type !== checker.getBooleanType())) return false;
+
+		const missing = this.op(fn, VALUE.NULLISH, [source], node, false);
+		const present = fn.emit(OP.JUMP_FALSE, missing);
+		fn.emit(OP.CONST, result, this.compiler.constant(this.compiler.literal(right), right), 0, right);
+		const done = fn.emit(OP.JUMP);
+		fn.patch(present);
+		fn.emit(OP.UNBOX, result, source, numeric ? REP.NUMBER : REP.BOOL, left);
+		fn.patch(done);
+		return true;
+	}
 	binary(fn, node) {
-		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		const k = ts.SyntaxKind, kind = node.operatorToken.kind;
+		if (this.compiler.packageVersion === 38 && (kind === k.EqualsEqualsEqualsToken || kind === k.ExclamationEqualsEqualsToken)) {
+			const left = unwrapValue(node.left, true), right = unwrapValue(node.right, true);
+			const [query, literal] = ts.isTypeOfExpression(left) ? [left, right] : [right, left];
+			const mask = ts.isTypeOfExpression(query) && ts.isStringLiteralLike(literal) && typeMasks.get(literal.text);
+			if (mask) {
+				this.use(fn, node, false);
+				const value = fn.expression(query.expression), result = fn.register(node);
+				fn.emit(OP.TAG_TEST, result, value, kind === k.EqualsEqualsEqualsToken ? mask : mask ^ 0xffff, node);
+				return result;
+			}
+		}
+		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
 			this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
 			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value);return value;
@@ -311,7 +413,9 @@ export class LibraryLanguage {
 			const type=this.compiler.checker.getTypeAtLocation(item);return(type.isUnion()?type.types:[type]).every(part=>part.flags&ts.TypeFlags.BooleanLike);
 		}))return;
 		if (kind === k.QuestionQuestionToken || kind === k.AmpersandAmpersandToken || kind === k.BarBarToken) {
-			const left = fn.expression(node.left), result = fn.register(node); fn.emit(OP.MOVE, result, left);
+			const left = fn.expression(node.left), result = fn.register(node);
+			if (kind === k.QuestionQuestionToken && this.coalescedScalar(fn, node, left, result)) return result;
+			fn.emit(OP.MOVE, result, left);
 			const condition = kind === k.QuestionQuestionToken ? this.op(fn, VALUE.NULLISH, [left], node, false) : this.truthy(fn, left, node);
 			if (kind === k.AmpersandAmpersandToken) { const end = fn.emit(OP.JUMP_FALSE, condition); fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(end); }
 			else { const rhs = fn.emit(OP.JUMP_FALSE, condition); if (kind === k.QuestionQuestionToken) { fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(rhs); } else { const end = fn.emit(OP.JUMP); fn.patch(rhs); fn.emit(OP.MOVE, result, fn.expression(node.right)); fn.patch(end); } }
@@ -328,7 +432,9 @@ export class LibraryLanguage {
 		if (!assignment) return;
 		const ref = this.compiler.classes?.reference?.(fn, node.left) ?? this.reference(fn, node.left);
 		if (!ref && !compounds.has(kind) && ![k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) return;
-		const get = ref ? ref.get : () => fn.readTarget(node.left), set = ref ? ref.set : value => fn.writeTarget(node.left, value);
+		const target = this.compiler.packageVersion === 38 ? unwrapValue(node.left) : node.left;
+		const get = () => fn.checkPresent(node.left, ref ? ref.get() : fn.readTarget(target));
+		const set = ref ? ref.set : value => fn.writeTarget(target, value);
 		if ([k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) {
 			const old = get(), result = fn.register(node); fn.emit(OP.MOVE, result, old);
 			let condition = kind === k.QuestionQuestionEqualsToken ? this.op(fn, VALUE.NULLISH,[old],node,false) : this.truthy(fn,old,node);
@@ -343,7 +449,7 @@ export class LibraryLanguage {
 	}
 	update(fn, node) {
 		const ref = this.compiler.classes?.reference?.(fn,node.operand) ?? this.reference(fn,node.operand); if (!ref) return;
-		const old=ref.get(), value=fn.register(node), one=fn.loadConstant(1,node);
+		const old=fn.checkPresent(node.operand, ref.get()), value=fn.register(node), one=fn.loadConstant(1,node);
 		fn.emit(node.operator===ts.SyntaxKind.PlusPlusToken?OP.ADD:OP.SUB,value,old,one); ref.set(value);
 		return ts.isPostfixUnaryExpression(node)?old:value;
 	}
@@ -538,6 +644,20 @@ export class LibraryLanguage {
 		fn.fail(pattern,'Unsupported destructuring assignment target');
 	}
 	defaultValue(fn, value, initializer, node, primitiveKind=0) {
+		const rep = fn.scalarDefaults?.get(node);
+		if (rep !== undefined) {
+			// Only undefined selects the initializer. A supplied value must
+			// satisfy the exact contract before it reaches the local binding.
+			const result = fn.register(node), missing = fn.register(node);
+			fn.emit(OP.TAG_TEST, missing, value, 1 << REP.UNDEFINED, node);
+			const present = fn.emit(OP.JUMP_FALSE, missing, 0, 0, node);
+			fn.emit(OP.CONST, result, this.compiler.constant(this.compiler.literal(initializer), initializer), 0, initializer);
+			const done = fn.emit(OP.JUMP, 0, 0, 0, node);
+			fn.patch(present);
+			fn.emit(OP.UNBOX, result, value, rep, node);
+			fn.patch(done);
+			return result;
+		}
 		const result=fn.register(node); fn.emit(OP.MOVE,result,value);
 		const missing=fn.register(node); fn.emit(OP.EQ,missing,value,this.undefined(fn,node));
 		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer,primitiveKind)); fn.patch(done); return result;
@@ -549,6 +669,17 @@ export class LibraryLanguage {
 		const expression=unwrapValue(node.expression), args=[...node.arguments];
 		if(this.compiler.graph.isNamespaceMember(expression))return;
 		if(ts.isPropertyAccessExpression(expression)&&this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(expression.expression))?.declarations?.some(ts.isSourceFile))return;
+		if (this.compiler.packageVersion === 38 && ts.isNonNullExpression(unwrapValue(node.expression, true))) {
+			// Read and check the callee before evaluating arguments, retaining
+			// the original receiver for a method call, including computed keys.
+			const ref = this.reference(fn, expression);
+			if (ref) return this.invoke(fn, fn.checkPresent(node.expression, ref.get()), args, node, ref.object);
+			if ((ts.isIdentifier(expression) && fn.local(expression)) ||
+				(!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression))) {
+				this.use(fn, node);
+				return this.invoke(fn, fn.expression(node.expression), args, node);
+			}
+		}
 		if(node.questionDotToken&&!ts.isPropertyAccessExpression(expression)) {
 			const callback=fn.expression(expression);return this.optional(fn,callback,node,()=>this.invoke(fn,callback,args,node));
 		}

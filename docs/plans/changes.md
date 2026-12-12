@@ -15,12 +15,14 @@ This file records every change made in the native-performance work so far and ev
 
 ## 1. Summary
 
-The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. See [NEXT.md](NEXT.md) for the remaining steps.
+The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.
 
 | Work | State | Evidence |
 |---|---|---|
 | Phase 3a configuration | Optional speed profile implemented in main | [ES3C28P measurements and tradeoffs](es3c28p-typed-checks.md) |
-| S1b register representations | Experimental and uncommitted | [UVM38](../spec/package-v38.md), 42 packages verified, 24 AOT tests and 60 focused tests passed, Rust 814 passed and 3 ignored |
+| S1c fixed code | Implemented for current UVM38 builds | [ABI v9](../spec/aot-abi-v9.md), 1,464 functions across 42 examples with zero strict duplicates. [Benchmark, timing exception and stack measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
+| S1b checked access and class specialization | Included in the S1c checkpoint | 826 Rust tests passed, 3 ignored, 28 focused tests passed, 42 example packages verified. [Board measurements](es3c28p-typed-checks.md#checked-access-and-class-specialization) |
+| S1b register representations | Committed locally at `e003d688b` | [UVM38](../spec/package-v38.md), 42 packages verified, 24 AOT tests and 60 focused tests passed, Rust 814 passed and 3 ignored |
 | Home board checks | Display controls confirmed manually, offline checks passed | Live Wi-Fi, network playback and WebSocket checks pending |
 
 ### Earlier handoff snapshot (superseded by section 11)
@@ -1106,4 +1108,120 @@ An initial class regression led to two compiler changes limited to UVM38. Calls 
 
 On COM46 the user confirmed both Display buttons and brightness. Other checks covered Widgets, Smart Hub, Buffer, Timers, seven stack cases, offline Music state and HTTP routes over on-board loopback. The board was left running the production benchmark with profiling disabled. Audio quality, live Wi-Fi, network streaming, WebSocket traffic and the full npm test run remain unverified.
 
-Verified 42 UVM38 packages, compared checked and unchecked desktop runs, and exercised the GTK simulator. The final offline Rust workspace run passed 814 tests with 3 ignored. All 24 LLVM AOT and fixed-shape tests and all 60 focused compiler, CLI and firmware tests passed. Local evidence is under `out/home-s1/`. Panic and Option semantics, typed calls, verified polling and removal of shared language-operation helpers remain open. No commit or publication for this increment.
+Verified 42 UVM38 packages, compared checked and unchecked desktop runs, and exercised the GTK simulator. The final offline Rust workspace run passed 814 tests with 3 ignored. All 24 LLVM AOT and fixed-shape tests and all 60 focused compiler, CLI and firmware tests passed. Local evidence is under `out/home-s1/`. Panic and Option semantics, typed calls, verified polling and removal of shared language-operation helpers remain open. Committed locally at `e003d688b`. No publication.
+
+### 2026-12-11 — S1b checked access and class specialization
+
+The follow-up to `e003d688b` remains uncommitted. [UVM38](../spec/package-v38.md) now distinguishes required sequence and dictionary reads from optional access. The interpreter and AOT support fatal panic and non-null unwrap, array append and truncation, checked fixed-size views and optional relative reads. Invalid indices preserve the failing operation's PC. Host source lookup accepts duplicate function names only when the possible sites agree. The old package selection and standard firmware profile remain unchanged.
+
+The compiler removes a proven non-null check from native execution and preserves instruction accounting. An indexed value still crosses a checked boundary. An exact-kind match can feed native arithmetic. A mismatch resumes after the read without repeating it. Simple plain-class constructors can define fields directly from parameters, and eligible methods that ignore their receiver can use scalar kernels. Dynamic construction and calls, tagged storage and legacy operation helpers still exist. Explicit tag and conversion operations, verified polling and typed call boundaries are the next S1b work.
+
+The Rust workspace passed 826 tests with three ignored. The required LLVM run (`UVM_REQUIRE_LLVM=1 npm run test:aot`) passed all 22 tests. The focused Node suites passed 23 compiler, debug and execution tests plus five scalar-read tests after migrating obsolete `any` fixtures to concrete types and testing rejection of unsafe views explicitly. All 42 offline examples compiled and passed host verification with public configuration overlays. The full npm suite remains open.
+
+Six fatal cases matched between host executors and the ES3C28P test image. All three production runs after the compiler changes passed the 3% per-operation limit. The [board report](es3c28p-typed-checks.md#checked-access-and-class-specialization) includes the intermediate regressions and memory figures. The board remains on the unprofiled production benchmark. Local artifacts are under `out/home-s1/` (`panic-final`, `bench-clean`, `bench-seq`, `bench-reload`, `bench-class`).
+
+#### Desktop register-check overhead
+
+The release headless interpreter ran each UVM38 package in ten pairs. Run `uvm-runtime app.uvm --benchmark N --warmup 30` once with default checks and once with `--unchecked-types`, alternating the order between pairs. Each iteration resets the app. The table gives the median of the ten paired percentage changes. Each pair had identical logs and instruction counts. Loading and snapshot encoding are outside the timer.
+
+| Example | Resets per run | Checked vs unchecked |
+|---|---:|---:|
+| Buffer | 2,000 | +2.59% |
+| Classes | 500 | +1.22% |
+| Collections | 1,000 | −0.95% |
+| Packed memory | 3,000 | +2.04% |
+
+These four cases stayed within the 15% target. A concurrent host LLVM test run adds timing noise. Treat small differences in either direction cautiously. The timings cover the desktop interpreter only. Raw samples are in `out/home-s1/seq-simulator.log`.
+
+### 2026-12-11 — S1b call contracts, checkpoints and direct methods
+
+The combined change adds tag masks, boxing and checked unboxing, verified signatures and checkpoint placement in [UVM38](../spec/package-v38.md). The experimental suffix now requires feature word `0x101`. Rebuild UVM38 artifacts made with the register-only schema. Existing legacy packages and the default version selection are unchanged. The host derives the proofs independently and the builder strips them from fixed firmware.
+
+Closed-instance analysis can convert a method lookup into a direct call. Only small numeric return expressions are inlined in loops, with a limit of two sites per helper. Dynamic method replacement still works via the conservative path. A possible rule restricting it remains a discussion item. S1c still needs to remove the remaining duplicate managed bodies. S2a and S2c need to address layouts, accessors and direct sequence storage.
+
+The combined Rust pass reached one failing test whose jump pointed at the poll intended to be skipped. Correcting that test made all 601 runtime tests pass. Earlier in the workspace run 92 AOT and 84 simulator or graphics tests had passed. The workspace run stopped at the fixture failure, so there is no new full-suite pass. All 42 offline examples compiled and passed host verification before the final leaf optimizations. The final focused register and boundary run passed 11/11, including checked, unchecked and native execution. The broader batch covered source positions, panic parity and poll insertion. One earlier register assertion expected a now-proven `u8` to remain opaque. A new derived-class test needed an explicit `override`. Both are corrected.
+
+[ES3C28P measurements](es3c28p-typed-checks.md#direct-methods-and-loop-inlining) cover the production benchmark and the failed intermediate direct-call timings. Local artifacts live in `out/home-s1/` under `bench-contract`, `bench-leaf` and `bench-inline`. No commit or publication.
+
+### 2026-12-11 — Declared methods and the first S1c native bodies
+
+- Strict source checking rejects changes to declared methods and class prototypes. Class overrides and function-valued data fields keep their respective behaviors. Calls on known instances follow their actual constructor and base chain. Interfering writes or a choice of different implementations keep normal dispatch. The Wi-Fi dashboard now reads the optional LED field from its JSON dictionary and checks the value before use.
+- Synchronous loop callbacks with explicit, required numeric or Boolean parameters can use an in-place UVM38 assertion prefix. AOT fuses exact assertions with native entry loads, keeping PC and accounting on failures. Fixed verified code can omit dead resume loads and avoid replay for scalar leaf depth failures. ABI v8 and feature-based default package selection are unchanged.
+- A repeat confirmed a 4.9% class allocation regression in the first firmware. For a plain class that only copies one to four parameters to corresponding fields, the compiler can define the fields directly at one loop call site, avoiding the argument array and invocation. It keeps the prototype, evaluation order and normal constructor for other sites.
+- Focused verification covered 96 Rust AOT tests, 261 class and source checks, the affected object coercion case and six UVM38 boundary tests. The constructor test initially counted the two deliberate zero-argument callbacks as constructor invocations. Its corrected argument-count assertion passed separately. The interpreter and native executables agreed on constructor side effects, overrides and the malformed second callback argument. All 42 example packages passed the offline compiler and loader matrix before the final constructor optimization. See the [ES3C28P measurements](es3c28p-typed-checks.md). Full npm and broader rollout gates remain pending.
+
+### 2026-12-11 — S1c scalar arguments and read continuations
+
+- The UVM38 compiler identifies scalar consumers before register reuse. It emits exact entry checks for eligible unresolved inputs after the four-round proof, including methods and callbacks outside loops. Known string operations and the 128-instruction expanded scalar call budget limit extra checks. Branches skip the entry prefix and polls stay outside a read and its check.
+- Required fields, accessors and numeric indices can use checked reads. AOT fuses exact checks with native loads, retains the original failure PC and charges, and never repeats a completed getter. Short mixed expressions can rejoin a managed return path locally. Built-in array iteration reads the native iterator result directly. Custom iterators keep getter semantics.
+- Recompiled both versions of the same benchmark source with ESP Clang for `xtensa-esp-elf`, `-mcpu=esp32s3`, `-O2` and function/data sections. Fixed LLVM output for 33 functions went from 12 duplicate strict bodies to zero, and from nine calls to `uvm_aot_enter_strict` to zero. GNU size reported 74,260 → 53,770 text bytes for the application object, a 20,490-byte reduction (27.6%). Stripped fixed data remained 2,441 bytes. Local evidence lives under `out/home-s1/read-final`. The source map hashes matched. Linked firmware size, memory use and device speed await the next board run.
+- 101 Rust AOT tests and 24 focused Node tests passed across typed boundaries, polls, registers and read contracts. The new cases exercise exact 64-bit reads, a getter changing from number to string, a deliberately malformed getter result, an indirect numeric callback and built-in iteration. The same failure location and side effects were observed in the interpreter, fixed native executable and dual executable with and without a budget.
+- This is still the opt-in ABI v8 path. Other sources can retain strict bodies. The benchmark IR still contains 31 checked frame loads. Their distribution is recorded in [NEXT.md](NEXT.md).
+
+### 2026-12-11 — S1c scalar delivery and native loop locals
+
+- Fixed UVM38 functions can receive scalar arguments during the existing entry checkpoint. Property call completion and checked sequence or buffer reads can deliver the exact result bits in the same operation. A completed getter runs once even when a type check fails. The [ABI v8 guide](../spec/aot-abi-v8.md#scalar-transfers-for-fixed-uvm38-code) records the status, tag and ownership contracts.
+- Small scalar callbacks now pack just zero, one or two declared parameters. The larger path remains separate. In verified synchronous bodies, purely native locals can skip writes to the managed frame across unrelated effects. A sole managed consumer must already have a writeback site. Mixed continuations, handlers and resumable bodies keep conservative writes.
+- The 33-function ES3C28P example under `out/home-s1/read-final` and `out/home-s1/locals-final` produced byte-identical 20,175-byte packages. The fixed LLVM IR lost 31 separate checked frame loads, 135 Number writes and one Boolean write. There were 1,788 direct calls to `uvm_aot_*` symbols before and 1,621 after, including calls between generated functions. These counts describe call sites before LLVM optimization, not the number of calls executed.
+- ESP Clang at `-O2` for Xtensa ESP32-S3, with function and data sections, produced 53,770 → 48,444 application object text bytes (−5,326 bytes, 9.9%). The stripped fixed data image stayed at 2,441 bytes. Runtime code is linked separately. Device latency, memory use and linked size await the combined board run.
+- Focused validation covered 49 runtime tests selected by `scalar`, 103 AOT tests and eight Node tests in `typed-boundaries` and `typed-read-contracts`. The latter two read-contract tests ran again after the final loop change, including execution with a mismatched getter, exact failure position, wide integers and mixed results. No board upload.
+
+### 2026-12-11 23:36 CST — S1c nullable reads, opaque inputs and async frames
+
+- SilicTS main checkout on `dev`, based on `e003d688b`, uncommitted. The S1c work remains opt-in. No package version, feature word, default selection or ABI version change. Rebuild experimental UVM38 packages and their paired AOT/runtime outputs together. The new read lowering can change bytecode.
+- `compiler/library.mjs` emits explicit branches for eligible nullable scalar reads with literal defaults. `aot/src/lib.rs` enables the fixed lowering. `aot/src/scalar.rs` and `values.rs` preserve single evaluation, restrict mixed-result joins to safe live ranges, and select scalar inputs at fresh entry and resume. An opaque type mismatch keeps the strict fallback. A review found that a previous string could remain rooted on a numeric iteration. A loop join now requires the managed result to be replaced when necessary.
+- `runtime/src/aot.rs` and `execution.rs` distinguish a completed nullish read from another representation mismatch. Indexed `.at()` retains relative index and hole semantics. The entry checkpoint uses the saved PC. A fulfilled await and a rejected await can use different masks, sharing one buffer sized to the largest transfer. Per-PC initialization relies on the verified success and exception edges. Complex subsets and unconverged analysis retain the frame probe.
+- Coverage in `runtime/src/aot_scalar_tests.rs`, AOT unit tests, `tests/typed-read-contracts.test.mjs` and `tests/native-aot-numeric.test.mjs`. Logs under `out/home-s1/` include 51 scalar runtime tests (`batch-runtime.log`), 109 AOT tests (`edges-codegen.log`), and 11 read and poll tests (`optional-final.log`). The loop and async comparisons passed again in `batch-host.log`. The final two-PC change passed the single native async comparison in `edges-host.log` with a shared input in different packed slots. Repeated runs overlap.
+- ESP Clang compiled the 26-function read fixture and the three-function async fixture at `-O2` for ESP32-S3. The final `resume-final.ll` and ELF object `resume-final.o` use `uvm_aot_resume_pc` and `uvm_aot_enter_scalars`, with zero `uvm_aot_register_initialized` or `uvm_aot_try_get_*` references in the object. The async function still has a strict fallback for its opaque Boolean parameter. No firmware link, upload or new board measurements. Device speed, stack, RAM and linked size remain unverified.
+- Updated `NEXT.md`, `roadmap.md`, `docs/spec/package-v38.md` and `docs/spec/aot-abi-v8.md`. No AGENTS change in this increment. Use `--package-version 37` for the pre-UVM38 path. To undo this batch alone, reverse its source and test hunks together, preserving earlier uncommitted S1b and S1c work.
+
+### 2026-12-12 00:17 CST — S1c async inputs, class fields and compiler audit
+
+Uncommitted on dev at `e003d688b`. The comparison starts with the working tree immediately before this batch, including earlier S1c work. Opt-in UVM38 only. No runtime source, opcode, ABI, default package version or AGENTS change in this increment.
+
+- `compiler/index.mjs` and `compiler/classes.mjs` can check selected required scalar arguments and reads in async code and declared fields or getters on `this`. Captures and receivers precede the argument window. Async signatures remain opaque. Getter dispatch, overrides and receiver evaluation are preserved.
+- `aot/src/scalar.rs` checks fresh arguments once. A saved parameter keeps the local proof only if no operation, await destination or catch binding can replace it. A read and its assertion can share an exception handler if the assertion has no other entry. A throw belongs to the read. A representation mismatch belongs to the assertion and the read is never replayed.
+- `aot/src/values.rs` and the scalar emitter use native consumers to decide which saved slots to restore and which managed primitive results need a native copy. Managed consumers keep the frame value. An inconclusive result keeps the checked load.
+- 111 AOT tests passed in `out/home-s1/receiver-tests.log`. Four focused checks passed in `receiver-parity.log` from `tests/typed-boundaries.test.mjs` and `tests/native-aot-numeric.test.mjs`. They cover the argument window, an invalid second async argument with matching checked and native failure location and charges, fulfillment and rejection, a getter throwing on the second call, and legacy exclusions.
+
+| Application | Functions | Duplicate strict bodies | Standalone scalar loads | ESP32-S3 executable bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Music | 316 | 51 → 30 | 156 → 140 | 685,411 → 622,110 (−9.24%) |
+| Voice Assistant | 271 | 56 → 19 | 25 → 24 | 779,589 → 623,433 (−20.03%) |
+| WiFi Server | 169 | 55 → 23 | 22 → 22 | 644,359 → 512,843 (−20.41%) |
+| Classes | 33 | 6 → 5 | 0 → 0 | 61,191 → 59,921 (−2.08%) |
+| Widgets | 41 | 0 → 0 | 0 → 0 | IR only |
+| Smart Hub | 128 | 0 → 0 | 0 → 0 | IR only |
+| Buffer | 8 | 0 → 0 | 0 → 0 | IR only |
+
+Local artifacts under `out/home-s1/` include `scan-fixed.mjs`, `audit-before/`, `audit-receiver/` and the corresponding scan logs. The audit used the first package script's target for each example, external assets and example configuration files in place of private settings. Fixed-shape Xtensa IR counts are static. Loads count standalone `uvm_aot_try_get_*` sites in primary bodies. ESP Clang compiled the four changed applications with `--target=xtensa-esp-elf -mcpu=esp32s3 -ffunction-sections -fdata-sections -x ir -O2 -c`. Byte counts sum allocated executable ELF sections before linking. Runtime, linked firmware, assets, device latency, stack and RAM were outside this comparison.
+
+Duplicate bodies fell from 168 to 77, including 58 remaining in async functions. Standalone loads fell from 203 to 186. Across the four changed applications, ordinary `uvm_aot_unbox` sites in primary bodies rose from 19 to 32, excluding entry and read error blocks. Check their execution frequency before drawing speed conclusions. Group linked firmware and board gates at integration.
+
+Updated NEXT, roadmap, the UVM38 package spec and ABI v8 notes. Rebuild experimental packages to pick up the compiler changes. Use `--package-version 37` for legacy behavior. To revert this increment alone, reverse the corresponding compiler, emitter and test hunks together while retaining prior S1c changes.
+
+### 2026-12-12 01:33 CST — S1c fixed native generation and application builds
+
+Main SilicTS checkout, branch `dev`, base `e003d688b`. This checkpoint includes the checked access, call and method work listed above.
+
+- `aot/src/ir.rs` and `runtime/src/aot.rs` bind the verified representations to ABI v9 with typed feature bit 1. The UVM38 feature word remains `0x101`. Fixed images retain descriptor v2 and omit the proof table.
+- `aot/src/lib.rs` and `scalar.rs` discard candidate code that would need a second body. Reanalysis keeps explicit checks where the result is uncertain. Sparse slot transfers restore live scalars across suspension. The value and primitive adapters deliver scalar results without replaying a getter or completed call. `scalar/budgeted.rs` keeps straight-line arithmetic native between exact desktop instruction charges.
+- `compiler/index.mjs`, `library.mjs`, `types.mjs` and the Rust verifier preserve the binding order for literal defaults and the distinction between a missing value and zero or false. Runtime sequence operations retain bounds checks, assertion locations and exceptions.
+- `tools/aot-lowering.mjs`, the firmware builder and verifier check ABI identity, registrations, emitted IR and linked symbols. The same current package can be measured with ABI v8 using `--legacy-lowering`. No earlier package is needed for that comparison.
+- The user dropped backward compatibility as a requirement. `tools/silicts.mjs` and the AOT and SSR benchmarks use `CURRENT_PACKAGE_VERSION` from `compiler/opcodes.mjs`. New CLI builds use UVM38 regardless of features and reject a pin to 37. Low-level compiler functions can still produce older format fixtures. Existing reader code remains in the tree. Use a current source rebuild for deployment.
+- Updated AGENTS.md, the main readme, the plan and handoff, sound types, package v38 and ABI v5/v8/v9 documentation. See [the board report](es3c28p-typed-checks.md#s1c-typed-native-firmware) for the complete comparison.
+
+**Verification** under `out/home-s1/` (local only)
+
+- `s1c-workspace.log` records 883 Rust passes and 3 ignored. `s1c-policy.log` records 18 fixed firmware and stack checks. `s1c-panic-read.log` records 18 checks. `s1c-host.log` records 7. These test groups overlap.
+- `s1c-combined.log` includes all five differential checks, including the 32-bit i686 leg, and nine stack checks. Its first run also found strict-source violations in eight fixtures. The repaired async case and two resume cases passed in `s1c-async-final.log`. All eight finally cases passed separately with typed errors. Twelve iterator cases passed in the original run. The two corrected iterator cases passed separately at O0 and O2 using writable callback fields. The original failed log was retained.
+- `s1c-matrix.log` covers 1,464 functions across 42 examples with public configuration overlays. Fixed Xtensa IR has one primary body per function and no strict duplicates, speculative frame loads or strict transfers. This was a compile audit. The full npm sequence remains open. The older-format run in `s1c-legacy.log` was stopped at the user's direction after ten passing checks.
+- All three selected CLI cases passed in `s1c-current-cli.log`. The default ES3C28P build of `examples/benchmark/main.ts` produced `bench-current-cli.uvm` with the same SHA-256 as the board-tested `bench-final.uvm`.
+
+**Measurements and decisions**
+
+The ES3C28P on COM46 ran the speed-profile benchmark with profiling off. Application size fell from 912,128 to 896,416 bytes. Static internal RAM stayed at 87,915 bytes. Buffer and array indexed read times fell 34.44% and 30.44%. Direct calls changed from 0.260 to 0.275 µs after subtraction. The user accepted the 15 ns difference for this comparison. Retain the normal 3% threshold in future. The slower experimental scaling shortcut was removed. The separate recursion check left a minimum of 22,160 bytes of main stack free. Captures are `bench-final-device.log` and `owner-v9-device.log`.
+
+Offline Voice Assistant builds with the same package used 2,825,728 and 2,474,944 application bytes respectively, with 165,379 static internal RAM bytes each. The original estimate included duplicate code removed at earlier stages. See `va-legacy-check.json` and `va-v9-check.json`. Voice Assistant was never deployed. Heap layouts and raw buffer access still need separate work.
+
+**Rollback** — Compare generated code with `--legacy-lowering` on the same verified input. To restore the previous compiler, revert this checkpoint as a unit and rebuild packages, sidecars and firmware together.

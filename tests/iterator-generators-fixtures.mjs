@@ -10,7 +10,12 @@ function fail():never{throw new Error('initializer');}function destructure(){try
 class Counter { value=4; *values():Generator<number,void,undefined>{yield this.value;this.value++;yield this.value;} }
 const counter=new Counter();const iterator=counter.values();console.log(iterator.next().value,iterator.next().value,counter.value);
 const map=new Map([[1,2]]);const factory=()=>map[Symbol.iterator]();const entries=factory();console.log(JSON.stringify(entries.next()));
-const array=[7,8];array[Symbol.iterator]=function(){return [9].values();};for(const value of array)console.log(value);
+// Builtin methods are sealed. Replace a writable callback, preserving the array receiver.
+const array=[7,8];
+const iterable={ [Symbol.iterator]:()=>array[Symbol.iterator]() };
+console.log(iterable[Symbol.iterator]().next().value);
+iterable[Symbol.iterator]=function(){return [9].values();};
+for(const value of iterable)console.log(value);
 `},
 {name:'async iterator abrupt completion and sync rejected value cleanup',source:`
 let events='';const source={ [Symbol.asyncIterator](){return {async next(){return {value:1,done:false};},async return():Promise<IteratorResult<number>>{events+='r';throw new Error('cleanup');}};}};
@@ -79,5 +84,5 @@ outer:for(const a of values('a')){for(const b of values('b')){callbacks.push(()=
 // Reachability must retain every callable path that can customize iteration.
 cases.push({
   "name": "reachable declarations retain protocols through defaults callbacks namespaces and recursive generators",
-  "source": "\nconst values=[1,2];function install(){values[Symbol.iterator]=()=>[9].values();}\nfunction initialize(){install();return 0;}function throughDefault(value=initialize()){return value;}throughDefault();for(const item of values)console.log('overridden',item);\nfunction show(label:string,values:Iterable<number>){for(const item of values)console.log(label,item);}\nfunction* readings(value=3):Generator<number,void,undefined>{yield value;}\nconst handlers={readings};show('namespace',handlers.readings(4));\nfunction callback(){return readings(5);}function invoke(fn:()=>Generator<number,void,undefined>){return fn();}show('callback',invoke(callback));\nfunction* recursive(value:number):Generator<number,void,undefined>{yield value;if(value>0)yield* recursive(value-1);}show('recursive',recursive(2));\nfunction outer(){function* nested():Generator<number,void,undefined>{yield 6;}return nested();}show('nested',outer());\n"
+  "source": "\nconst values={ [Symbol.iterator]:()=>[1,2].values() };function install(){values[Symbol.iterator]=()=>[9].values();}\nfunction initialize(){install();return 0;}function throughDefault(value=initialize()){return value;}throughDefault();for(const item of values)console.log('overridden',item);\nfunction show(label:string,values:Iterable<number>){for(const item of values)console.log(label,item);}\nfunction* readings(value=3):Generator<number,void,undefined>{yield value;}\nconst handlers={readings};show('namespace',handlers.readings(4));\nfunction callback(){return readings(5);}function invoke(fn:()=>Generator<number,void,undefined>){return fn();}show('callback',invoke(callback));\nfunction* recursive(value:number):Generator<number,void,undefined>{yield value;if(value>0)yield* recursive(value-1);}show('recursive',recursive(2));\nfunction outer(){function* nested():Generator<number,void,undefined>{yield 6;}return nested();}show('nested',outer());\n"
 });

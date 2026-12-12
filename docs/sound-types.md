@@ -20,8 +20,8 @@ The later typed-native execution path and its performance gains are not yet comp
 | --- | --- | --- |
 | Source types | Reject unsafe assignments, assertions, native-kind mixing and invalid narrowing | Extend proofs where useful |
 | Standard library | Use the supported SilicTS declarations with `noLib`; expose concrete payloads, closed unions and optional results | Additional APIs as their implementation is supported |
-| Bytecode and execution | Keep the existing package and execution machinery | S1b typed IR, verifier and checked typed-register interpreter |
-| Bounds and absence | Reject statically visible holes and unsafe source assumptions | S1b explicit index, unwrap, panic and Option operations |
+| Bytecode and execution | Keep the existing package and execution machinery | CLI builds use UVM38 with register verification and checked interpretation. Typed call boundaries remain open. |
+| Bounds and absence | Reject statically visible holes and unsafe source assumptions | UVM38 checks direct indices, required keys and non-null assertions. General tagged unions remain open. |
 | Native performance | Establish prerequisites; no measured MCU speedup is implied | Direct typed native operations, specialized calls and direct eligible storage access |
 | Interfaces and JSON | Describe ordinary program values; parsing is an explicit boundary | Typed heap layouts and schema-aware JSON decoding |
 
@@ -207,6 +207,37 @@ Extracting `counter.increment` loses the `this` relationship and is rejected
 when the method requires it. Native/interface methods may have stricter receiver
 requirements than a structurally similar function.
 
+## Methods and writable callbacks
+
+A method declaration fixes the member for that class. Use `extends` and
+`override` to customize behavior in a subclass. Use a function-valued field
+for a handler that the application changes while running.
+
+```ts
+class Base {
+  run(n: number) { return n + 1; }
+  onResult: (value: number) => void = () => {};
+}
+class Child extends Base {
+  override run(n: number) { return n * 2; }
+}
+
+const operation: Base = new Child();
+operation.onResult = value => console.log(value);
+operation.onResult(operation.run(3)); // 6
+```
+
+Assigning to or deleting `operation.run` is rejected, including through a
+prototype, an alias or a computed key. This also applies to object literal
+method syntax and interface method signatures. A writable alias cannot
+introduce an optional property that could overwrite a hidden method. Declare
+the optional field on the original type or create a fresh record.
+
+The UVM38 compiler can use the construction site above to select
+`Child.run`. A parameter typed as `Base` may hold any valid subclass, so a
+call through that parameter retains dispatch. Methods using `super` and
+decorators retain their class environment.
+
 ## Absence, arrays and asynchronous values
 
 Prefer optional-result APIs when absence is expected:
@@ -219,9 +250,12 @@ through a universal value type.
 
 Sparse literals, deleting array elements and length-only allocation without
 filling are rejected. Array-length changes need a proven shrinking form.
-These source rules do **not** mean dynamic bounds checks or non-null unwrap
-traps have already changed: the new panic/Option execution semantics belong to
-S1b. Do not use `!` as validation of external input.
+With [UVM38](spec/package-v38.md), a direct `list[i]` outside the array traps.
+Use `list.at(i)` for an optional result. A write at exactly `list.length`
+appends one element. A write beyond it traps. Fixed-size views cannot append.
+A failing `x!` or missing required index key stops execution and bypasses
+application exception handlers. Validate external data before using it.
+Normal package selection retains the earlier execution semantics.
 
 Async APIs use genuine Promises. An arbitrary object with a `then` method
 cannot be awaited, resolved or returned as a Promise contract. Iterator and

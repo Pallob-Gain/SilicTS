@@ -55,7 +55,8 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 		const name = attribute.name.text;
 		if (seen.has(name)) compiler.fail(attribute, `Duplicate ${name} attribute`);
 		seen.add(name);
-		const value = unwrapValue(attribute.initializer && ts.isJsxExpression(attribute.initializer) ? attribute.initializer.expression : attribute.initializer);
+		const input = attribute.initializer && ts.isJsxExpression(attribute.initializer) ? attribute.initializer.expression : attribute.initializer;
+		const value = unwrapValue(input);
 		if (name === 'style') {
 			if (!value) compiler.fail(attribute, 'style requires a static object');
 			const supplied = compiler.style(value, 0, id);
@@ -70,7 +71,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 			if (!value && name === 'enabled') { compiler.constantPropertyBinding(attribute, id, 2, true); continue; }
 			if (!value) compiler.fail(attribute, `${name} requires an expression`);
 			const binding = name === 'enabled' ? { id: 2, type: 'boolean' } : definition.binding;
-			compiler.propertyBinding(value, id, binding.id, binding.type);
+			compiler.propertyBinding(compiler.packageVersion === 38 ? input : value, id, binding.id, binding.type);
 			if (binding.type === 'chart') chartData = value;
 		} else if (name === 'onChange' && definition.event) {
 			if (!value) compiler.fail(attribute, 'onChange requires an arrow callback');

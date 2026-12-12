@@ -197,6 +197,61 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
 }
 
 #[test]
+fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
+    let fixture = Fixture::new(&package(None));
+    let mut command = Command::new("node");
+    command.current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+        .args(["--input-type=module", "-e", r#"
+            import fs from 'node:fs';
+            import {compileSource} from './compiler/index.mjs';
+            fs.writeFileSync(process.argv[1], compileSource('console.log(2 + 3);',
+                {target: 'uvm-esp32s3-reference', packageVersion: 38}));
+        "#])
+        .arg(&fixture.input);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let compiled = command.output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let bytes = fs::read(&fixture.input).unwrap();
+    let package = Package::from_bytes(&bytes).unwrap();
+    let typed = Program::from_package(&package).unwrap();
+    let legacy = Program::from_legacy_package(&package).unwrap();
+    assert_eq!(typed.abi_version, 9);
+    assert_eq!(legacy.abi_version, 8);
+    assert_ne!(typed.fingerprint, legacy.fingerprint);
+    assert_eq!(legacy.fingerprint, package.aot_ir().fingerprint);
+    let dual = uvm_aot::emit_registration(&typed, &fixture.input, None).unwrap();
+    assert!(dual.contains(".with_typed_features(1)?;"));
+    assert!(!dual.contains(".fast_only()"));
+    let args = ["--emit-llvm", "app.ll", "--emit-registration", "app.rs", "--fixed-firmware"];
+    let read = |file| fs::read_to_string(fixture.directory.join(file)).unwrap();
+    let result = fixture.run(&args);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(read("app.rs").contains("TYPED_ABI_VERSION == 9"));
+    assert!(read("app.rs").contains(".with_typed_features(1)?.fast_only();"));
+    let fixed = read("app.ll");
+    assert!(fixed.contains("AOT ABI 9,"));
+    assert_eq!(fixed.matches("define i32 @uvm_aot_fn_").count(), typed.functions.len());
+    for forbidden in ["_strict", "guard_fallback", "uvm_aot_try_get_", "uvm_aot_enter_strict"] {
+        assert!(!fixed.contains(forbidden), "{forbidden}");
+    }
+    let image = fs::read(fixture.directory.join("app.fixed")).unwrap();
+    let mut rollback = args.to_vec();
+    rollback.push("--legacy-lowering");
+    let result = fixture.run(&rollback);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(read("app.rs").contains("aot::ABI_VERSION == 8"));
+    assert!(!read("app.rs").contains("with_typed_features"));
+    assert!(read("app.ll").contains("AOT ABI 8,"));
+    assert_eq!(fs::read(fixture.directory.join("app.fixed")).unwrap(), image);
+    rollback.push("--legacy-lowering");
+    assert!(!fixture.run(&rollback).status.success());
+}
+
+#[test]
 fn fixed_shape_uses_firmware_dispatch_with_the_checked_host_loader() {
     let bytes = package(None);
     let fixture = Fixture::new(&bytes);

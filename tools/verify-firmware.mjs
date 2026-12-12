@@ -141,7 +141,16 @@ export async function verifyFirmware(directory,tools) {
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
 	if(manifest.runtimeExecution!==undefined)validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
 	// Builds before fast-only fixed firmware keep their dual-dispatch native code.
-	if(manifest.nativeDispatch!==undefined)validateFirmwareNativeDispatch(manifest.nativeDispatch,manifest.mode,{symbols,llvm:await readFile(join(directory,'application.ll'),'utf8'),registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8')});
+	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
+	if(nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined||
+		(manifest.mode==='aot'&&packageBytes.readUInt16LE(4)===38)) {
+		check(manifest.mode==='aot'&&nativeDispatch==='fast-only','Invalid firmware AOT dispatch metadata');
+		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
+			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,
+			llvm:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8'),
+			registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8'),
+		});
+	}
 	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
 	const executionValidators=packageValidation?.version>=2?validateFirmwareExecutionValidatorSymbols(symbols,packageValidation):undefined;
 	const fontValidators=fontValidation?validateFirmwareFontValidatorSymbols(symbols,fontValidation):undefined;
@@ -222,7 +231,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,nativeDispatch:manifest.nativeDispatch,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,physicalGpioLinked:true,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

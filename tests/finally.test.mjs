@@ -54,30 +54,30 @@ function reference(body) {
 const cases = [
 	['normal completion', `try {console.log('try');cell.value++;} finally {console.error('finally');cell.value++;}console.log('after');`],
 	['empty protected block and finalizer', `try{}finally{}console.log('after');`],
-	['uncaught scalar', `try {console.log('try');throw 7;} finally {console.log('finally');}`],
+	['uncaught error', `try {console.log('try');throw new Error('7');} finally {console.log('finally');}`],
 	['catch then cleanup', `try {throw new Error('caught');}catch(error){console.error(error);}finally{console.log('finally');}console.log('after');`],
-	['optional catch', `try {throw null;}catch{console.log('catch');}finally{console.log('finally');}`],
+	['optional catch', `try {throw new Error('caught');}catch{console.log('catch');}finally{console.log('finally');}`],
 	['catch rethrow', `try {throw new Error('original');}catch(error){console.log('catch');throw error;}finally{console.log('finally');}`],
 	['return evaluates before cleanup', `try {return cell.value++;}finally{console.log('finally',cell.value);cell.value+=10;}console.log('unreachable');`],
-	['catch return evaluates before cleanup', `try {throw 'caught';}catch(error){console.log(error);return ++cell.value;}finally{console.log('finally',cell.value);cell.value+=10;}`],
+	['catch return evaluates before cleanup', `try {throw new Error('caught');}catch(error){console.log(error);return ++cell.value;}finally{console.log('finally',cell.value);cell.value+=10;}`],
 	['finalizer return cancels pending throw', `try {throw new Error('discarded');}finally{console.log('cleanup');return ++cell.value;}console.log('unreachable');`],
 	['finalizer return replaces pending return', `try {return ++cell.value;}finally{console.log('cleanup',cell.value);return ++cell.value;}`],
 	['finalizer throw replaces pending return', `try {return ++cell.value;}finally{console.log('cleanup',cell.value);throw new Error('replacement');}`],
-	['finalizer throw replaces pending throw', `try {throw 'original';}finally{console.log('cleanup');throw 'replacement';}`],
-	['finalizer bypasses its own catch', `try {console.log('try');}catch(error){console.log('must not catch',error);}finally{throw 'outside own catch';}`],
-	['outer catch handles finalizer throw', `try {try {throw 'original';}finally{throw 'replacement';}}catch(error){console.log(error);}finally{console.log('outer cleanup');}`],
+	['finalizer throw replaces pending throw', `try {throw new Error('original');}finally{console.log('cleanup');throw new Error('replacement');}`],
+	['finalizer bypasses its own catch', `try {console.log('try');}catch(error){console.log('must not catch',error);}finally{throw new Error('outside own catch');}`],
+	['outer catch handles finalizer throw', `try {try {throw new Error('original');}finally{throw new Error('replacement');}}catch(error){console.log(error);}finally{console.log('outer cleanup');}`],
 	['nested return finalizes inside out', `try {try {return cell.value++;}finally{console.log('inner',cell.value);cell.value++;}}finally{console.log('outer',cell.value);cell.value++;}`],
-	['nested replacement return still runs outer cleanup', `try {try {throw 'discarded';}finally{console.log('inner');return ++cell.value;}}finally{console.log('outer');cell.value++;}`],
+	['nested replacement return still runs outer cleanup', `try {try {throw new Error('discarded');}finally{console.log('inner');return ++cell.value;}}finally{console.log('outer');cell.value++;}`],
 	['finalizer-local nested finalizer preserves outer return', `try{try{return cell.value++;}finally{try{console.log('inner cleanup');}finally{console.log('nested cleanup');cell.value++;}}}finally{console.log('outer cleanup');cell.value++;}`],
-	['nested cleanup throw replaces original completion', `try{throw 'original';}finally{try{throw 'replacement';}finally{console.log('nested cleanup');}}`],
-	['return from finalizer-local catch cancels pending throw', `try{throw 'original';}finally{try{throw 'inner';}catch(error){console.log(error);return ++cell.value;}finally{console.log('nested cleanup');cell.value++;}}`],
-	['outer catch cancels return replaced by finalizer throw', `try{try{return ++cell.value;}finally{throw 'replacement';}}catch(error){console.log(error,cell.value);}console.log('after');`],
-	['caught cleanup exception preserves pending return', `try {return ++cell.value;}finally{try{throw 'inner';}catch(error){console.log(error);}cell.value++;}`],
-	['caught cleanup exception preserves pending throw', `try {throw 'outer';}finally{try{throw 'inner';}catch(error){console.log(error);}console.log('cleanup');}`],
+	['nested cleanup throw replaces original completion', `try{throw new Error('original');}finally{try{throw new Error('replacement');}finally{console.log('nested cleanup');}}`],
+	['return from finalizer-local catch cancels pending throw', `try{throw new Error('original');}finally{try{throw new Error('inner');}catch(error){console.log(error);return ++cell.value;}finally{console.log('nested cleanup');cell.value++;}}`],
+	['outer catch cancels return replaced by finalizer throw', `try{try{return ++cell.value;}finally{throw new Error('replacement');}}catch(error){console.log(error,cell.value);}console.log('after');return cell.value;`],
+	['caught cleanup exception preserves pending return', `try {return ++cell.value;}finally{try{throw new Error('inner');}catch(error){console.log(error);}cell.value++;}`],
+	['caught cleanup exception preserves pending throw', `try {throw new Error('outer');}finally{try{throw new Error('inner');}catch(error){console.log(error);}console.log('cleanup');}`],
 	['finalizer sees lexical outer scope', `let label='outer';try{let label='try';console.log(label);return cell.value++;}finally{console.log(label,cell.value);}`],
 	['pending throw retains Error identity', `const first=new Error('first');const second=new Error('second');let selected=first;try{try{throw selected;}finally{selected=second;console.log('cleanup');}}catch(error){console.log(error===first,error===second);}`],
-	['loop executes cleanup once per iteration', `let index=0;while(index<3){try{if(index===1)throw index;console.log('body',index);}catch(error){console.log('caught',error);}finally{console.log('cleanup',index);index++;cell.value++;}}console.log('done');`],
-	['return from loop runs cleanup and exits', `let index=0;while(index<3){try{if(index===1)return cell.value++;console.log('body',index);}finally{console.log('cleanup',index);index++;cell.value++;}}console.log('unreachable');`],
+	['loop executes cleanup once per iteration', `let index=0;while(index<3){try{if(index===1)throw new Error(String(index));console.log('body',index);}catch(error){console.log('caught',error.message);}finally{console.log('cleanup',index);index++;cell.value++;}}console.log('done');`],
+	['return from loop runs cleanup and exits', `let index=0;while(index<3){try{if(index===1)return cell.value++;console.log('body',index);}finally{console.log('cleanup',index);index++;cell.value++;}}console.log('unreachable');return -1;`],
 ];
 
 test('finally completion, lexical scopes and abrupt exits match JavaScript ordering', () => {
@@ -108,7 +108,7 @@ test('startup finally runs on both normal and exceptional completion with board 
 	for (const body of [
 		`try{console.log('body');}finally{console.log('cleanup');}console.log('after');`,
 		`try{throw new Error('startup');}finally{console.error('cleanup');}`,
-		`try{try{throw 'handled';}finally{console.log('inner');}}catch(error){console.log(error);}finally{console.log('outer');}`,
+		`try{try{throw new Error('handled');}finally{console.log('inner');}}catch(error){console.log(error);}finally{console.log('outer');}`,
 	]) {
 		const binary = compile(body), expected = reference(body);
 		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
@@ -171,9 +171,10 @@ test('finally composes with assets, typed bindings and buffer identity in one ba
 	const binary = compile(`${uart}import {View,Text,Progress,Image,render,state} from '@uvm/ui';
 		import {createDisplay} from '@uvm/display';import image from './pixel.png';
 		const count=state(0);const display=createDisplay({driver:'virtual',width:320,height:240});
-		serial.onData(buffer=>{try{try{count.value+=buffer.length;if(buffer[0]===0)return;throw buffer;}
+		serial.onData(buffer=>{const failure={name:'SerialError',message:'data',buffer};
+		try{try{count.value+=buffer.length;if(buffer[0]===0)return;throw failure;}
 		finally{serial.write(buffer);count.value++;console.log('cleanup',buffer.toString('hex'));}}
-		catch(error){console.log(error===buffer);count.value++;}});
+		catch(error){console.log(error===failure&&failure.buffer===buffer);count.value++;}});
 		function Screen(){return <View><Progress value={count.value}/><Image source={image}/><Text>{count.value}</Text></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
 	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
@@ -196,7 +197,7 @@ test('fatal runtime traps bypass finally and a trap inside finally replaces a pe
 	for (const [body, expected] of [
 		[`try{while(true){}}finally{console.log('must not run');}`, []],
 		[`try{serial.write(256);}finally{console.log('must not run');}`, []],
-		[`try{throw 'pending';}finally{console.log('cleanup');serial.write(256);}`, ['cleanup']],
+		[`try{throw new Error('pending');}finally{console.log('cleanup');serial.write(256);}`, ['cleanup']],
 		[`try{console.log('body');}finally{console.log('cleanup');while(true){}}`, ['body', 'cleanup']],
 	]) {
 		const result = execute(compile(`${uart}${body}`), [], ['--budget', '100']);
@@ -215,7 +216,7 @@ test('fatal runtime traps bypass finally and a trap inside finally replaces a pe
 });
 
 test('finally keeps protected-depth, register and unsupported-source boundaries explicit', () => {
-	const nested = (count, combined) => 'try{'.repeat(count) + 'throw null;' + (combined ? '}catch{throw null;}finally{}' : '}finally{}').repeat(count);
+	const nested = (count, combined) => 'try{'.repeat(count) + "throw new Error('depth');" + (combined ? '}catch(error){throw error;}finally{}' : '}finally{}').repeat(count);
 	for (const [count, combined] of [[32, false], [16, true]]) {
 		const result = execute(compile(nested(count, combined)));
 		assert.equal(result.status, 1); assert.equal(result.replies[0].failure.kind, 'exception');

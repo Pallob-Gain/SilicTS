@@ -91,7 +91,8 @@ used for explicit instruction budgets, keeps one `uvm_aot_tick` per original
 instruction and the exact budget-exhaustion PC. Fast bodies never call
 `uvm_aot_tick`:
 
-- Entry calls `uvm_aot_enter` once, at PC 0 or at the verified continuation PC
+- Entry calls `uvm_aot_enter` (or the fixed scalar variant below) once,
+  at PC 0 or at the verified continuation PC
   of a resumed async function or generator. It is a zero-instruction checkpoint:
   it records the position, observes thread failure, cancellation and an expired
   application watchdog, and returns the address of the invocation's position
@@ -168,6 +169,63 @@ interpreter or a desktop/test AOT build. `verify-firmware` checks a manifest
 declaring `nativeDispatch: "fast-only"`: no `uvm_aot_fast_enabled` in
 `application.ll` or the linked ELF, no `uvm_aot_tick` call in an exported body,
 every strict copy internal and referenced, and the `.fast_only()` registration.
+
+### Scalar transfers for fixed UVM38 code
+
+This section records the scalar transfers introduced during the v8 transition.
+The current [ABI v9 emitter](aot-abi-v9.md) uses them for verified UVM38
+and removes speculative restarts. The v8 rollback path uses legacy lowering.
+Rebuild the emitter and runtime together.
+
+- `uvm_aot_enter_scalars(ctx, function, mask, bits, tags)` performs the
+  checkpoint at the saved PC (zero on fresh entry) and delivers scalars in
+  ascending register order. The two caller-owned arrays must each hold at
+  least the population count of the selected 32-bit mask. Read only those
+  slots after a non-null return. The tags are kernel tags (1–10 for primitives,
+  11 for Number, 12 for Boolean). Tag 0 means absent or non-scalar. The caller
+  checks the arguments in source order so the first failed assertion owns its
+  original PC and charge. A speculative mismatch can still enter strict code.
+- Fresh and resumed paths share storage sized to the largest individual
+  transfer. The fresh mask names eligible arguments. For one or two nonzero
+  continuation PCs, each resume mask selects the live scalar slots for that
+  PC. If the packed position of a shared value differs, one selection chooses
+  its slot for both the tag and the bits. With more continuations, only slots
+  live on every resume are batched. A slot live at just one PC or all except
+  one uses a PC comparison. Irregular subsets and inconclusive liveness retain
+  the frame presence check. AWAIT defines its result on success and the catch
+  register on rejection. The verifier proves initialization on the respective
+  paths. Representation checks remain independent of this proof.
+- A fresh argument assertion covers a saved input only if no write anywhere
+  in the function can change that register. This includes await destinations
+  and catch bindings. An impossible tag on that restore fails closed. A
+  reassigned argument needs an independent proof or the checked path. The
+  prefix is never charged again on resume.
+- Resume loads and copies following managed primitive conversions depend on
+  whether a native instruction can read the register before its next write.
+  Managed consumers already have the frame value. The analysis follows loops
+  and exception edges. If it cannot converge, keep the checked load.
+- `uvm_aot_finish_call_scalar`, `uvm_aot_seq_get_scalar`,
+  `uvm_aot_seq_at_scalar` and `uvm_aot_buffer_get_scalar` complete the operation and assign the managed
+  result once. Status 0 also delivers the requested representation through an
+  aligned 64-bit output. Status 4 here means the operation **already completed**
+  with a different representation. Only the managed result is valid. Continue
+  from it or fail the consuming assertion. Never repeat the read or getter.
+  The older optional property adapter uses 4 for a decline *before* effects.
+  Throws and traps preserve their existing status and position.
+- A request with bit `0x100` set also distinguishes a null or undefined
+  result with status 5. The managed result is available, and the scalar
+  output remains untouched. Only a verified [literal default](package-v38.md#nullable-scalar-defaults)
+  selects this mode. The emitter consumes the status locally. The ordinary
+  getter fast path continues to request the base scalar tag and can decline
+  before effects. Optional `.at()` preserves negative indices and holes.
+- A fixed synchronous body can leave a scalar local in native storage across
+  unrelated operations if all writes are native and at most one instruction
+  consumes it through the managed frame. That instruction must already have
+  a writeback site. Parameters, managed writes, exception handlers, suspensions
+  and possible mixed-read continuations keep the conservative behavior.
+- Small scalar callbacks pack just their declared zero, one or two arguments.
+  The larger argument buffer is confined to the separate large-arity path.
+  Argument validation, instruction charges and depth limits still apply.
 
 ## Specialization guards: per-value requirements and default parameters
 

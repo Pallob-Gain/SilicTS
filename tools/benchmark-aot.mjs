@@ -7,6 +7,7 @@ import { cpus, platform, arch, release } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { buildAot } from './aot.mjs';
 import { decodeOutput } from './protocol.mjs';
 
@@ -67,7 +68,7 @@ async function main() {
 	let first = true;
 	for (const workload of workloads) {
 		const input = join(options.output, `${workload.name}.uvm`);
-		const binary = compileSource(workload.source, { fileName: join(options.output, `${workload.name}.ts`) });
+		const binary = compileSource(workload.source, { packageVersion: CURRENT_PACKAGE_VERSION, fileName: join(options.output, `${workload.name}.ts`) });
 		await writeFile(input, binary);
 		const app = await buildAot({ input, output: join(options.output, `${workload.name}${suffix}`),
 			clang: options.clang, opt: options.opt, emitIr: join(options.output, `${workload.name}.ll`) }, { build: first, quiet: true });

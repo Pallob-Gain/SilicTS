@@ -29,6 +29,7 @@ import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-de
 import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
+import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -62,10 +63,11 @@ export function firmwareRustEnvironment(environment,{threading=false,performance
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false};
 	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot'};
+	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode','--legacy-lowering':'legacyLowering'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
 		const argument=args[index];
-		if(argument==='--setup'||argument==='--profile'||argument==='--test-mode'){const key=argument==='--test-mode'?'testMode':argument.slice(2);if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
+		if(Object.hasOwn(switches,argument)){const key=switches[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
 		else if(names[argument]){const key=names[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);const value=args[++index];if(!value||value.startsWith('-'))throw new Error(`Missing value for ${argument}`);options[key]=value;}
 		else if(argument.startsWith('-'))throw new Error(`Unknown firmware option: ${argument}`);
 		else if(options.input)throw new Error(`Unexpected argument: ${argument}`);else options.input=resolve(argument);
@@ -73,6 +75,7 @@ export function parseFirmware(args) {
 	if(!options.input)throw new Error('firmware requires a compiled .uvm package');
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
+	aotLoweringArgs(options,options.mode);
 	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
@@ -203,6 +206,7 @@ export async function buildFirmware(options) {
 	const opt=options.opt??'2';
 	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(extname(input).toLowerCase()!=='.uvm'||!['aot','vm'].includes(mode))throw new Error('Invalid firmware input or mode');
+	const loweringArgs=aotLoweringArgs(options,mode);
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
 	const directory=resolve(options.output??join(dirname(input),`${basename(input,'.uvm')}-firmware`));
@@ -299,8 +303,10 @@ export async function buildFirmware(options) {
 	const fixedImage=join(directory,'application.fixed');
 	if(mode!=='aot')await unlink(fixedImage).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
+	let lowering;
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);
 		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
@@ -361,7 +367,7 @@ export async function buildFirmware(options) {
 	manifest.cxxRuntime=cxxRuntime;
 	manifest.runtimeExecution=mode==='aot'?'native-only':'interpreter';
 	// `--fixed-firmware` emits fast-only native code; explicit budgets are rejected at mount.
-	if(mode==='aot')manifest.nativeDispatch='fast-only';
+	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only'},lowering);
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
 	manifest.profiling=Boolean(options.profile);

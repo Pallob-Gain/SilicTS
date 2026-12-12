@@ -45,11 +45,19 @@ export async function readSourceMap(input, binary) {
 
 export function sourceLocation(map, functionId, pc) {
 	const matches = map.functions.filter(fn => String(fn.id) === String(functionId) || fn.name === functionId);
-	if (matches.length !== 1) throw new Error(matches.length ? 'Ambiguous function name; use its numeric ID' : `Unknown source-map function: ${functionId}`);
+	if (!matches.length) throw new Error(`Unknown source-map function: ${functionId}`);
 	const fn = matches[0];
 	// Exact PCs only: generated bookkeeping must not be attributed to nearby TS.
 	const position = fn.positions.find(p => p.pc === pc);
-	return position ? { functionId: fn.id, name: fn.name, ...position, ...map.files[position.file] } : null;
+	if (matches.length === 1)
+		return position ? { functionId: fn.id, name: fn.name, ...position, ...map.files[position.file] } : null;
+	// Startup and callbacks can have separate compiled copies of one declaration.
+	// Preserve all candidate IDs and require consensus at the exact PC.
+	if (!position || !matches.slice(1).every(candidate => {
+		const other = candidate.positions.find(p => p.pc === pc);
+		return other && other.file === position.file && other.line === position.line && other.column === position.column;
+	})) throw new Error('Ambiguous function name; use its numeric ID');
+	return { functionIds: matches.map(candidate => candidate.id), name: fn.name, ...position, ...map.files[position.file] };
 }
 
 // LLVM quoted strings use hexadecimal byte escapes, not JSON escapes.

@@ -1,6 +1,7 @@
 // SilicTS fixed AOT package validation boundary. Project license not selected.
 import { createHash } from 'node:crypto';
 import { crc32 } from '../compiler/bytecode.mjs';
+import { aotLoweringMetadata } from './aot-lowering.mjs';
 
 /** Magic of the stripped fixed AOT image. No package loader accepts it. */
 export const FIXED_IMAGE_MAGIC = 'SFXI';
@@ -154,34 +155,57 @@ export function validateFirmwareRuntimeExecution(policy, mode, symbols) {
  * Fixed AOT firmware links fast-only native code (`uvm-aot --fixed-firmware`):
  * each exported `uvm_aot_fn_N` is its unlimited-budget body, with no
  * `uvm_aot_fast_enabled` budget dispatch and no per-instruction `uvm_aot_tick`.
- * A strict copy remains only, and only internally, where that fast body
- * continues in it. The registration declares `CompiledProgram::fast_only`, so
+ * Legacy ABI v8 allows an internal strict copy that the fast body actually
+ * invokes. Fixed ABI v9 requires one exported body per registered function.
+ * The registration declares `CompiledProgram::fast_only`, so
  * the runtime rejects mounting with an explicit instruction budget.
  */
-export function validateFirmwareNativeDispatch(dispatch, mode, { llvm, registration, symbols } = {}) {
+export function validateFirmwareNativeDispatch(dispatch, mode, {
+	llvm, registration, symbols, packageVersion, aotAbiVersion, legacyLowering,
+} = {}) {
 	if (mode !== 'aot' || dispatch !== 'fast-only')
 		throw new Error('Firmware native dispatch policy disagrees with its mode');
 	if (typeof llvm !== 'string' || typeof registration !== 'string' || typeof symbols !== 'string')
 		throw new Error('Invalid firmware native dispatch inputs');
 	if (/@uvm_aot_fast_enabled\b/.test(llvm) || /^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_fast_enabled\s*$/m.test(symbols))
 		throw new Error('Fast-only firmware retained instruction-budget dispatch (uvm_aot_fast_enabled)');
-	if (!/^ {4}let compiled = unsafe \{ CompiledProgram::new_with_kernels\([^\n]*\) \}\.fast_only\(\);$/m.test(registration))
-		throw new Error('Fast-only firmware registration must declare CompiledProgram::fast_only');
-	let exported = 0;
+	// Older v8 manifests have neither lowering field. A v9 build must identify
+	// its ABI consistently in the package policy, emitter output and registration.
+	if (aotAbiVersion !== undefined || legacyLowering !== undefined || /^; AOT ABI 9,/m.test(llvm)) {
+		if (!Number.isInteger(packageVersion) || typeof legacyLowering !== 'boolean' ||
+			aotLoweringMetadata(llvm, packageVersion, legacyLowering).aotAbiVersion !== aotAbiVersion)
+			throw new Error('Inconsistent firmware AOT lowering metadata');
+	}
+	const typed = aotAbiVersion === 9;
+	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_kernels\([^\n()]*\) \}(\.with_typed_features\(1\)\?)?\.fast_only\(\);$/m.exec(registration);
+	if (!compiled || Boolean(compiled[1]) !== typed)
+		throw new Error('Fast-only firmware registration must declare CompiledProgram::fast_only with matching typed features');
+	if (typed && (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
+		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols)))
+		throw new Error('Fixed AOT ABI v9 retained a speculative frame load or strict transfer');
+	const exported = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
-		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast)?\(/.exec(body);
+		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted)?\(/.exec(body);
 		if (!header) continue;
 		const [, internal, id, suffix] = header;
+		if (suffix === '_budgeted') throw new Error('Fast-only firmware must not emit budgeted bodies');
 		if (suffix === '_fast') throw new Error('Fast-only firmware must not emit dual-dispatch fast bodies');
 		if (suffix === '_strict') {
+			if (typed) throw new Error(`Fixed AOT ABI v9 retained a strict copy of function ${id}`);
 			if (!internal || !llvm.includes(`call i32 @uvm_aot_fn_${id}_strict(ptr %ctx)`))
 				throw new Error(`Fast-only firmware emitted an unreachable strict copy of function ${id}`);
 			continue;
 		}
-		exported++;
+		if (typed && exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
+		exported.add(id);
 		if (internal || body.includes('call i32 @uvm_aot_tick('))
 			throw new Error(`Fast-only firmware function ${id} retained per-instruction ticks`);
 	}
-	if (!exported) throw new Error('Fast-only firmware has no native functions');
+	if (!exported.size) throw new Error('Fast-only firmware has no native functions');
+	if (typed) {
+		const table = [...registration.matchAll(/^ {8}uvm_aot_fn_(\d+),$/gm)];
+		if (table.length !== exported.size || table.some(([, id], index) => id !== String(index) || !exported.has(id)))
+			throw new Error('Fixed AOT ABI v9 requires one native body per registered function');
+	}
 	return dispatch;
 }

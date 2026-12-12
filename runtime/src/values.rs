@@ -18,6 +18,8 @@ mod regular_expressions;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
 #[path = "values_regexp_strings.rs"]
 mod regexp_strings;
+#[path = "values_sequence.rs"]
+pub(crate) mod sequence;
 #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
 #[path = "values_snapshot.rs"]
 mod snapshot;
@@ -340,8 +342,14 @@ fn object(value: &Value) -> Result<&Rc<RefCell<Object>>> {
     }
 }
 pub(super) fn array_index(key: &str) -> Option<usize> {
-    let n = key.parse::<usize>().ok()?;
-    (n.to_string() == key && n < u32::MAX as usize).then_some(n)
+    // Accept canonical decimal spellings without formatting a second string.
+    if key == "0" {
+        return Some(0);
+    }
+    if !matches!(key.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&n| n != u32::MAX).map(|n| n as usize)
 }
 
 // Canonical numeric array keys never need an allocated intermediate string.
@@ -350,6 +358,9 @@ pub(super) fn array_index(key: &str) -> Option<usize> {
 pub(super) fn numeric_array_index(key: &Value) -> Option<usize> {
     let number = match key {
         Value::Number(number) => *number,
+        Value::Primitive(number) if number.kind <= 8 => {
+            return number.integer_index().filter(|&i| i < u32::MAX as usize);
+        }
         // Wide f32 integers can use a shorter decimal spelling that differs
         // from their exact integer value. Preserve the existing key spelling.
         Value::Primitive(number) if number.kind != 9 => number.float(),
@@ -374,8 +385,13 @@ pub(super) struct ScalarArrayStore<'a> {
 
 impl ScalarArrayStore<'_> {
     pub(super) fn commit(self) -> Value {
+        let value = self.value;
+        self.commit_no_result();
+        value.clone()
+    }
+
+    pub(super) fn commit_no_result(self) {
         self.array.borrow_mut().items[self.index] = Some(self.value.clone());
-        self.value.clone()
     }
 }
 
@@ -931,26 +947,7 @@ impl Registry {
                 } else {
                     let index =
                         array_index(key).ok_or("arrays support indexed properties and length")?;
-                    if index >= MAX_ITEMS {
-                        return Err("ordinary array exceeds 65536 elements".into());
-                    }
-                    let old = a.borrow().items.len();
-                    let old_bytes = a
-                        .borrow()
-                        .items
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .map_or(0, Value::string_bytes);
-                    self.check_growth(
-                        (index + 1).saturating_sub(old) * VALUE_BYTES
-                            + value.string_bytes().saturating_sub(old_bytes),
-                        other,
-                    )?;
-                    let mut a = a.borrow_mut();
-                    if index >= a.items.len() {
-                        a.items.resize(index + 1, None);
-                    }
-                    a.items[index] = Some(value.clone());
+                    self.store_array_index(a, index, &value, other)?;
                 }
             }
             _ => return Err("property assignment requires an object or array".into()),

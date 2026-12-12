@@ -214,6 +214,7 @@ mod tests {
                 name: "primitive fixture".into(),
                 registers: 8,
                 arity: 0,
+                verified_tags: Vec::new(),
                 captures: 0,
                 is_async: false,
 
@@ -275,24 +276,30 @@ mod tests {
     }
 
     #[test]
-    fn checked_packed_read_keeps_following_primitive_arithmetic_native() {
-        let text = generate(&module(
-            vec![
-                Constant::Number(0.0),
-                Constant::Primitive { kind: 5, bits: 3 },
-            ],
-            vec![
-                value(0, 1, 0, 0),
-                value(54, 2, 7, 2 << 16),
-                value(0, 3, 1, 0),
-                typed(5, 1, 4, 2, 3),
-                Operation::Return { register: 4 },
-            ],
-        ));
-        assert!(text.contains("buffer_reload_1:"));
-        assert!(text.contains("@uvm_aot_try_get_primitive(ptr %ctx, i32 2, i32 5"));
-        assert!(text.contains("%primitive_3 = add i32"));
-        assert!(text.contains("@uvm_aot_enter_strict(ptr %ctx, i32 2)"));
+    fn checked_index_read_keeps_following_primitive_arithmetic_native() {
+        for read in [
+            value(54, 2, 7, 2 << 16),
+            value(54, 2, 36, 2 << 16),
+            value(81, 2, 0, 1),
+        ] {
+            let text = generate(&module(
+                vec![
+                    Constant::Number(0.0),
+                    Constant::Primitive { kind: 5, bits: 3 },
+                ],
+                vec![
+                    value(0, 1, 0, 0),
+                    read,
+                    value(0, 3, 1, 0),
+                    typed(5, 1, 4, 2, 3),
+                    Operation::Return { register: 4 },
+                ],
+            ));
+            assert!(text.contains("buffer_reload_1:"));
+            assert!(text.contains("@uvm_aot_try_get_primitive(ptr %ctx, i32 2, i32 5"));
+            assert!(text.contains("%primitive_3 = add i32"));
+            assert!(text.contains("@uvm_aot_enter_strict(ptr %ctx, i32 2)"));
+        }
     }
 
     #[test]

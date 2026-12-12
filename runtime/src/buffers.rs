@@ -16,9 +16,9 @@ fn primitive_kind(kind: usize) -> Option<u8> {
 }
 
 pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
-    const ARITIES: [usize; 36] = [
+    const ARITIES: [usize; 38] = [
         1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, 0, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2,
-        2, 4, 4, 5, 2, 1,
+        2, 4, 4, 5, 2, 1, 2, 3,
     ];
     if operation == 18 {
         (1..=32).contains(&arguments)
@@ -307,7 +307,7 @@ impl Registry {
         // The budget walks every retained value, so a numeric read or write
         // (26/27), comparison (24/25) or at() (30) must not pay for it: audio
         // and protocol code issue them per sample or per header byte.
-        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23..=27 | 30 | 32..=33)
+        !matches!(op, 3..=8 | 13..=15 | 19..=21 | 23..=27 | 30 | 32..=33 | 36..=37)
     }
 
     pub fn operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
@@ -396,32 +396,23 @@ impl Registry {
             4 => Ok(Value::Number(bytes(args[0])?.as_ref().len() as f64)),
             5 => Ok(Value::Number(view(args[0])?.offset as f64)),
             6 => Ok(Value::ArrayBuffer(view(args[0])?.backing.clone())),
-            7 | 30 => {
+            7 | 36 => read_index(args[0], args[1], op == 36),
+            30 => {
                 let source = view(args[0])?;
-                if source.kind == 9 {
-                    return Err("DataView has no indexed elements".into());
-                }
-                if op == 7 {
-                    return match indexed_position(args[1], source.length)? {
-                        Some(index) => get(source, index),
-                        None => Ok(Value::Null),
-                    };
-                }
+                indexed(source)?;
                 let mut n = number(1)?;
-                if op == 30 {
-                    n = if n.is_nan() { 0.0 } else { n.trunc() };
-                    if n < 0.0 {
-                        n += source.length as f64;
-                    }
+                n = if n.is_nan() { 0.0 } else { n.trunc() };
+                if n < 0.0 {
+                    n += source.length as f64;
                 }
                 if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= source.length as f64 {
                     return Ok(Value::Null);
                 }
                 get(source, n as usize)
             }
-            8 => {
+            8 | 37 => {
                 let target = view(args[0])?;
-                let index = indexed_position(args[1], target.length)?;
+                let index = indexed_position(args[1], target.length, op == 37)?;
                 let value = if primitive_kind(target.kind).is_some() {
                     args[2].clone()
                 } else {
@@ -432,6 +423,8 @@ impl Registry {
                 }
                 if let Some(index) = index {
                     set(target, index, &value)?;
+                } else if op == 37 {
+                    return Err(crate::typed::panic::index(number(1)?, target.length));
                 }
                 Ok(args[2].clone())
             }
@@ -933,25 +926,16 @@ fn string(v: &Value) -> Result<&str> {
 /// A <=32-bit integer is already exact and integral. Keep its indexed access
 /// entirely integer on MCUs without binary64 hardware. Other kinds retain the
 /// original Number boundary, including precision-loss errors for wide integers.
-fn indexed_position(value: &Value, length: usize) -> Result<Option<usize>> {
+fn indexed_position(value: &Value, length: usize, checked: bool) -> Result<Option<usize>> {
     if let Value::Primitive(value) = value {
         if (1..=6).contains(&value.kind) {
-            let index = match value.kind {
-                1 | 3 | 5 => value.bits as u32,
-                kind => {
-                    let signed = match kind {
-                        2 => value.bits as i8 as i32,
-                        4 => value.bits as i16 as i32,
-                        6 => value.bits as i32,
-                        _ => unreachable!(),
-                    };
-                    if signed < 0 {
-                        return Ok(None);
-                    }
-                    signed as u32
-                }
+            return Ok(value.integer_index().filter(|&index| index < length));
+        }
+        if checked && matches!(value.kind, 7 | 8) {
+            return match value.integer_index().filter(|&index| index < length) {
+                Some(index) => Ok(Some(index)),
+                None => Err(crate::typed::panic::wide_index(*value, length)),
             };
-            return Ok(usize::try_from(index).ok().filter(|&index| index < length));
         }
     }
     let index = value.number()?;
@@ -1095,11 +1079,28 @@ pub(super) fn element(value: &Value, index: usize) -> Result<Value> {
         _ => Err("expected a typed array or byte buffer".into()),
     }
 }
+/// Shared bracket semantics for buffered operations and native scalar reads.
+#[inline]
+pub(super) fn read_index(target: &Value, index: &Value, checked: bool) -> Result<Value> {
+    let source = view(target)?;
+    indexed(source)?;
+    match indexed_position(index, source.length, checked)? {
+        Some(position) => read_in_bounds(source, position),
+        None if checked => Err(crate::typed::panic::index(index.number()?, source.length)),
+        None => Ok(Value::Null),
+    }
+}
+
 fn get(v: &View, index: usize) -> Result<Value> {
     indexed(v)?;
     if index >= v.length {
         return Err("buffer element is out of bounds".into());
     }
+    read_in_bounds(v, index)
+}
+
+fn read_in_bounds(v: &View, index: usize) -> Result<Value> {
+    debug_assert!(v.kind != 9 && index < v.length);
     let start = v.offset + index * v.width();
     read_value(
         &v.backing.bytes.borrow()[start..start + v.width()],
@@ -1467,7 +1468,7 @@ mod tests {
         let buffer = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
         // Numeric reads/writes, comparisons and at() leave the payload size
         // unchanged and return scalars, so they never walk retained storage.
-        for op in [24, 25, 26, 27, 30] {
+        for op in [24, 25, 26, 27, 30, 36, 37] {
             assert!(!Registry::needs_storage_budget(op, &[&buffer]), "op {op}");
         }
         // Allocating, copying-out and string-scratch operations keep it.
@@ -1530,12 +1531,36 @@ mod tests {
         for value in values {
             for length in [0, 1, 4, 256, 65_536, MAX_BUFFER_BYTES] {
                 assert_eq!(
-                    indexed_position(&value, length),
+                    indexed_position(&value, length, false),
                     original(&value, length),
                     "value={value:?}, length={length}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn checked_binary_indices_keep_optional_and_legacy_access_separate() {
+        let mut registry = Registry::default();
+        let target = invoke(&mut registry, 17, &[n(2), Value::Null, Value::Null]);
+        let index = primitive(5, 1);
+        let invalid = primitive(5, 2);
+        invoke(&mut registry, 37, &[target.clone(), index.clone(), n(17)]);
+        assert_eq!(invoke(&mut registry, 36, &[target.clone(), index.clone()]), n(17));
+        for bad in [&invalid, &Value::Number(-1.0), &Value::Number(0.5)] {
+            let expected = crate::typed::panic::index(bad.number().unwrap(), 2);
+            assert_eq!(registry.operation(36, &[&target, bad], 0).unwrap_err(), expected);
+            assert_eq!(registry.operation(37, &[&target, bad, &n(8)], 0).unwrap_err(), expected);
+        }
+        let wide = primitive(7, u64::MAX);
+        let expected = "panic: index 18446744073709551615 outside sequence of length 2";
+        assert_eq!(registry.operation(36, &[&target, &wide], 0).unwrap_err(), expected);
+        assert_eq!(registry.operation(37, &[&target, &wide, &n(8)], 0).unwrap_err(), expected);
+        assert!(registry.operation(7, &[&target, &wide], 0).unwrap_err().contains("precision loss"));
+        assert_eq!(invoke(&mut registry, 7, &[target.clone(), invalid.clone()]), Value::Null);
+        assert_eq!(invoke(&mut registry, 30, &[target.clone(), invalid.clone()]), Value::Null);
+        invoke(&mut registry, 8, &[target.clone(), invalid, n(99)]);
+        assert_eq!(invoke(&mut registry, 36, &[target, index]), n(17));
     }
 
     #[test]

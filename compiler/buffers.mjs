@@ -61,7 +61,7 @@ export class BufferLanguage {
 	}
 	op(fn, code, values, node) {
 		this.use(fn, node);
-		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, code >= 34 ? 34 : 25);
+		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, code >= 36 ? 38 : code >= 34 ? 34 : 25);
 		return fn.callValues(OP.BUFFER_OP, code, values, node);
 	}
 	constant(fn, value, node) { return fn.loadConstant(value, node); }
@@ -89,7 +89,8 @@ export class BufferLanguage {
 		const base = fn.register(node), index = fn.register(node), value = fn.register(node), ignored = fn.register(node);
 		fn.emit(OP.MOVE, base, result);
 		for (let i = 0; i < elements.length; i++) {
-			const element = unwrap(elements[i]); fn.assertType(element, 'number');
+			const element = this.compiler.packageVersion === 38 ? elements[i] : unwrap(elements[i]);
+			fn.assertType(element, 'number');
 			fn.emit(OP.CONST, index, this.compiler.constant(i, node));
 			const folded = primitiveKind ? this.compiler.primitiveLanguage.constantValue(element, primitiveKind) : undefined;
 			if (folded !== undefined) fn.emit(OP.CONST, value, this.compiler.constant(folded, element));
@@ -158,13 +159,25 @@ export class BufferLanguage {
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
 		return [fn.expression(node.expression), fn.expression(node.argumentExpression)];
 	}
-	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.op(fn, 7, ref, node) : undefined; }
+	// Keep the existing contiguous argument window and AOT scalar reload.
+	// Internal construction and bounded callback loops use the older selectors.
+	indexRead(fn, ref, node) {
+		const typed = this.compiler.packageVersion === 38;
+		const value = this.op(fn, typed ? 36 : 7, ref, node);
+		if (typed) {
+			const access = unwrap(node);
+			fn.checkScalarRead(access, value, this.compiler.checker.getTypeAtLocation(access.expression), true);
+		}
+		return value;
+	}
+	indexWrite(fn, ref, value, node) { return this.op(fn, this.compiler.packageVersion === 38 ? 37 : 8, [...ref, value], node); }
+	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.indexRead(fn, ref, node) : undefined; }
 	update(fn, node) {
 		const ref = this.reference(fn, node.operand);
 		if (!ref) return undefined;
-		const old = this.op(fn, 7, ref, node), one = this.constant(fn, 1, node), value = fn.register(node);
+		const old = fn.checkPresent(node.operand, this.indexRead(fn, ref, node.operand)), one = this.constant(fn, 1, node), value = fn.register(node);
 		fn.emit(node.operator === ts.SyntaxKind.PlusPlusToken ? OP.ADD : OP.SUB, value, old, one);
-		this.op(fn, 8, [...ref, value], node);
+		this.indexWrite(fn, ref, value, node);
 		return ts.isPostfixUnaryExpression(node) ? old : value;
 	}
 	binary(fn, node) {
@@ -182,10 +195,10 @@ export class BufferLanguage {
 		let value;
 		if (kind === ts.SyntaxKind.EqualsToken) value = fn.expression(node.right);
 		else {
-			const old = this.op(fn, 7, ref, node), right = fn.expression(node.right); value = fn.register(node);
+			const old = fn.checkPresent(node.left, this.indexRead(fn, ref, node.left)), right = fn.expression(node.right); value = fn.register(node);
 			fn.emit(compounds.get(kind), value, old, right);
 		}
-		this.op(fn, 8, [...ref, value], node); return value;
+		this.indexWrite(fn, ref, value, node); return value;
 	}
 	call(fn, node) {
 		const expression = unwrap(node.expression);

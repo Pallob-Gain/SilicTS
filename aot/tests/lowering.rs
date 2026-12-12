@@ -156,6 +156,145 @@ fn public_edited_ir_is_rechecked_before_either_output_is_emitted() {
 }
 
 #[test]
+fn poll_is_a_counted_conditional_site_not_a_runtime_opcode() {
+    let program = Program::lower(source(&[(65, 0, 0, 0), (14, 0, 0, 0)])).unwrap();
+    assert_eq!(program.functions[0].blocks[0].operation, Operation::Poll);
+    let dual = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(dual.contains("call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 0)"));
+    let fixed = uvm_aot::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+    assert!(fixed.contains("icmp ugt i32 %before_0, 254"));
+    assert!(fixed.contains("add i32 %old_count_0, 2"));
+    assert_eq!(fixed.matches("call i32 @uvm_aot_checkpoint(").count(), 1);
+    assert!(!fixed.contains("call i32 @uvm_aot_tick("));
+    assert!(!fixed.contains("uvm_aot_poll"));
+    for invalid in [(65, 1, 0, 0), (65, 0, 1, 0), (65, 0, 0, 1)] {
+        assert!(Program::lower(source(&[invalid, (16, 0, 0, 0)])).is_err());
+    }
+}
+
+#[test]
+fn panic_is_terminal_and_not_an_exception_even_with_one_register() {
+    let mut input = source(&[(66, 2, 0, 0)]);
+    input.functions[0].registers = 1; // a is a kind, not a register.
+    let program = Program::lower(input).unwrap();
+    assert_eq!(program.functions[0].blocks[0].operation, Operation::Panic { kind: 2 });
+    let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(llvm.contains("call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 0)"));
+    assert!(llvm.contains("ret i32 %panic_0"));
+    let fixed = uvm_aot::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+    assert!(fixed.contains("call i32 @uvm_aot_panic(ptr %ctx, i32 2, i32 0, i32 0)"));
+    assert!(fixed.contains("store i32 %panic_0, ptr %exit_status"));
+    assert!(fixed.contains("call void @uvm_aot_account"));
+    assert!(!fixed.contains("call i32 @uvm_aot_catch"));
+    assert!(Program::lower(source(&[(66, 3, 0, 0)])).is_ok());
+    for bad in [(66, 0, 0, 0), (66, 4, 0, 0), (66, 1, 1, 0), (66, 2, 0, 1)] {
+        assert!(Program::lower(source(&[bad])).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn non_null_checks_are_counted_and_only_verified_presence_skips_the_call() {
+    let mut input = source(&[(0, 0, 0, 0), (67, 0, 0, 0), (16, 0, 0, 0)]);
+    input.constants[0] = aot::Constant::Number(0.0);
+    let mut program = Program::lower(input).unwrap();
+    let triple = "x86_64-pc-windows-msvc";
+    // A mutable inspection snapshot carries no presence proof.
+    let fixed = uvm_aot::emit_fixed_llvm(&program, triple).unwrap();
+    assert!(fixed.contains("store i32 1, ptr %position_pc"));
+    assert!(fixed.contains("call i32 @uvm_aot_unwrap(ptr %ctx, i32 0, i32 0, i32 0)"));
+    assert!(!fixed.contains("%thrown_1"));
+    program.functions[0].blocks[1].operation = Operation::ProvenUnwrap;
+    let fixed = uvm_aot::emit_fixed_llvm(&program, triple).unwrap();
+    assert!(!fixed.contains("@uvm_aot_unwrap"));
+    assert!(fixed.contains("add i32 %old_count_0, 2"));
+    let strict = emit_llvm(&program, triple).unwrap();
+    assert!(strict.contains("call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 1)"));
+    assert!(!strict.contains("@uvm_aot_unwrap"));
+    for bad in [(67, 4, 0, 0), (67, 0, 1, 0), (67, 0, 0, 1)] {
+        assert!(Program::lower(source(&[bad, (16, 0, 0, 0)])).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn live_tag_checks_keep_their_pc_and_box_uses_move() {
+    let mut input = source(&[
+        (69, 1, 0, 0),
+        (68, 2, 1, 1 << 15),
+        (15, 2, 0, 5),
+        (70, 3, 1, 15),
+        (16, 3, 0, 0),
+        (16, 0, 0, 0),
+    ]);
+    input.functions[0].arity = 1;
+    let program = Program::lower(input).unwrap();
+    // A raw inspection view cannot authorize elision, even with a guard.
+    assert_eq!(program.functions[0].blocks[0].operation, Operation::Value { opcode: 3, a: 1, b: 0, c: 0 });
+    let fixed = uvm_aot::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+    assert!(fixed.contains("call i32 @uvm_aot_move(ptr %ctx, i32 1, i32 0, i32 0)"));
+    assert!(fixed.contains("call i32 @uvm_aot_tag_test(ptr %ctx, i32 2, i32 1, i32 32768)"));
+    assert!(fixed.contains("store i32 3, ptr %position_pc"));
+    assert!(fixed.contains("call i32 @uvm_aot_unbox(ptr %ctx, i32 3, i32 1, i32 15)"));
+    assert!(!fixed.contains("@uvm_aot_box"));
+    assert!(!fixed.contains("%thrown_3"));
+    let dual = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(dual.contains("call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 3)"));
+    let registration =
+        uvm_aot::emit_registration(&program, std::path::Path::new("test.uvm"), None).unwrap();
+    for op in ["tag_test", "unbox"] {
+        assert!(registration.contains(&format!("uvm_runtime::aot::uvm_aot_{op};")));
+    }
+    for bad in [
+        (68, 4, 0, 1), (68, 0, 4, 1), (68, 0, 0, 0), (68, 0, 0, 0x10000),
+        (69, 0, 4, 0), (69, 0, 0, 1), (70, 0, 4, 1), (70, 0, 0, 0), (70, 0, 0, 16),
+    ] {
+        assert!(Program::lower(source(&[bad, (16, 0, 0, 0)])).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn proven_tag_literal_is_native_and_preserves_strict_charges() {
+    let mut program = Program::lower(source(&[(68, 1, 0, 1), (16, 1, 0, 0)])).unwrap();
+    for result in [true, false] {
+        program.functions[0].blocks[0].operation = Operation::KnownTagTest { destination: 1, result };
+        let fixed = uvm_aot::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains(&format!("store i1 {result}, ptr %r1")));
+        assert!(!fixed.contains("@uvm_aot_tag_test"));
+        let strict = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+        assert!(strict.contains("call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 0)"));
+        assert!(strict.contains(&format!("call i32 @uvm_aot_set_bool(ptr %ctx, i32 1, i32 {})", u32::from(result))));
+    }
+    program.functions[0].blocks[0].operation = Operation::KnownTagTest { destination: 4, result: true };
+    assert!(program.validate().is_err());
+}
+
+#[test]
+fn sequence_operands_and_registration_signatures_are_checked() {
+    let program = Program::lower(source(&[
+        (81, 2, 0, 1),
+        (82, 0, 1, 2),
+        (83, 2, 0, 1),
+        (84, 3, 0, 0),
+        (84, 1, 0, 4), // c = register 3 + 1
+        (16, 1, 0, 0),
+    ])).unwrap();
+    let fixed = uvm_aot::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+    let registration =
+        uvm_aot::emit_registration(&program, std::path::Path::new("test.uvm"), None).unwrap();
+    for op in ["seq_get", "seq_set", "seq_at", "seq_op"] {
+        assert!(fixed.contains(&format!("call i32 @uvm_aot_{op}(")));
+        assert!(registration.contains(&format!("uvm_runtime::aot::uvm_aot_{op};")));
+    }
+    assert!(!fixed.contains("%thrown_"));
+    assert!(!registration.contains("uvm_runtime::aot::uvm_aot_unwrap"));
+    for bad in [
+        (81, 0, 4, 0), (81, 0, 0, 4), (82, 4, 0, 0), (82, 0, 4, 0),
+        (82, 0, 0, 4), (83, 0, 4, 0), (83, 0, 0, 4), (84, 0, 4, 0), (84, 0, 0, 5),
+    ] {
+        assert!(Program::lower(source(&[bad, (16, 0, 0, 0)])).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn aggregate_instruction_limit_applies_to_public_views() {
     let mut program = source(&[(14, 0, 0, 0)]);
     program.functions[0].code = vec![

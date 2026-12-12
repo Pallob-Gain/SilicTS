@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
+import { aotLoweringArgs, aotLoweringMetadata } from '../tools/aot-lowering.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 test('fixed-shape is an explicit host option', () => {
@@ -13,6 +14,28 @@ test('fixed-shape is an explicit host option', () => {
 	assert.equal(parseAot(['app.uvm', '--fixed-shape']).fixedShape, true);
 	assert.throws(() => parseAot(['app.uvm', '--fixed-shape', '--fixed-shape']), /Repeated/);
 	assert.throws(() => parseAot(['app.uvm', '--fixed-shape', '--fixed-firmware']), /Unknown/);
+});
+
+test('legacy lowering is an explicit host switch independent of fixed dispatch', () => {
+	for (const flags of [[], ['--fixed-shape']]) {
+		assert.deepEqual(aotLoweringArgs(parseAot(['app.uvm', ...flags])), []);
+		const parsed = parseAot(['--legacy-lowering', 'app.uvm', ...flags]);
+		assert.deepEqual(aotLoweringArgs(parsed), ['--legacy-lowering']);
+		assert.equal(Boolean(parsed.fixedShape), flags.length > 0);
+	}
+	assert.throws(() => parseAot(['app.uvm', '--legacy-lowering', '--legacy-lowering']), /Repeated/);
+	assert.throws(() => parseAot(['app.uvm', '--legacy-lowering', 'false']), /Unexpected/);
+	assert.throws(() => aotLoweringArgs({ legacyLowering: 'false' }), /boolean/);
+});
+
+test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
+	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [38, false, 9], [38, true, 8]]) {
+		const llvm = `; AOT ABI ${abi}, program fingerprint 0000000000000000.\n`;
+		assert.deepEqual(aotLoweringMetadata(llvm, version, legacy), { aotAbiVersion: abi, legacyLowering: legacy });
+		assert.throws(() => aotLoweringMetadata(llvm.replace(String(abi), '7'), version, legacy), /Expected AOT ABI/);
+	}
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 38), /Expected AOT ABI 9/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 38, true), /Expected AOT ABI 8/);
 });
 
 test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { timeout: 240000 }, async t => {
@@ -46,6 +69,8 @@ test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { t
 	await writeFile(input, compileSource(source, { fileName: join(directory, 'app.tsx'), target: 'desktop', packageVersion: 38 }));
 	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true });
 	assert.equal(app.manifest.nativeDispatch, 'fast-only');
+	assert.equal(app.manifest.aotAbiVersion, 9);
+	assert.equal(app.manifest.legacyLowering, false);
 	const ir = await readFile(emitIr, 'utf8');
 	assert.doesNotMatch(ir, /uvm_aot_fast_enabled/);
 	assert.match(ir, /call i32 @uvm_aot_checkpoint\(/);

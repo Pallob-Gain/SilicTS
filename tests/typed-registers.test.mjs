@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
 import { REP, registerRepresentations } from '../compiler/types.mjs';
-import { allocateFunction } from '../compiler/registers.mjs';
+import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
 test('UVM38 is opt-in, includes one canonical register table per function, and protects it with the package CRC', () => {
@@ -21,7 +21,7 @@ test('UVM38 is opt-in, includes one canonical register table per function, and p
 	assert.equal(bytes.readUInt16LE(6), 38);
 	assert.equal(bytes.readUInt32LE(12), crc32(bytes.subarray(16)));
 	const { functions, types } = packageSections(bytes);
-	assert.equal(bytes.readUInt32LE(types), 1);
+	assert.equal(bytes.readUInt32LE(types), 0x101);
 	const count = bytes.readUInt16LE(functions);
 	assert.ok(count >= 2);
 	assert.equal(bytes.readUInt16LE(types + 4), count);
@@ -38,9 +38,16 @@ test('UVM38 is opt-in, includes one canonical register table per function, and p
 		}
 		code += 8 + bytes.readUInt32LE(code + 4) * 8;
 	}
+	assert.equal(table, packageSections(bytes).signatures);
+	for (let f = 0; f < count; ++f) {
+		const arity = bytes[table];
+		assert.ok(bytes[table + 1] & 4);
+		table += 4 + 2 * arity;
+	}
 	assert.equal(table, bytes.length);
 	assert.ok(seen.has(REP.U8));
-	assert.ok(seen.has(REP.DYN));
+	// The single call to step proves both its u8 input and its result.
+	assert.ok(!seen.has(REP.DYN));
 });
 
 test('typed calls reuse contiguous argument registers without dropping a reachable fallback', () => {
@@ -107,4 +114,40 @@ test('UVM38 allocation separates incompatible results even when lifetimes are di
 	assert.equal(slots(38), 2);
 	fn.instructions[2][0] = OP.GPIO_READ;
 	assert.equal(slots(38), 1);
+});
+
+// A callable with no known callers starts with dynamic arguments.
+function entryGuards(...functions) {
+	const callables = functions.map((fn, id) => {
+		fn.id = id;
+		fn.scalarInputs = Array.from({ length: fn.arity }, (_, register) => ({ register, rep: REP.NUMBER }));
+		return { fn: id, arity: fn.arity };
+	});
+	allocateRegisters({ packageVersion: 38, functions, callables, handlers: [], constants: [2, ':'] },
+		{ enabled: true, report: false });
+	return functions.map(fn => fn.instructions.filter(([op]) => op === OP.UNBOX).map(([, reg]) => reg));
+}
+
+test('only arithmetic consumers request a numeric entry check across chained text concatenation', () => {
+	const format = { arity: 2, registers: 8, instructions: [
+		[OP.CONST, 2, 0, 0], [OP.MUL, 3, 0, 2], [OP.CONST, 4, 1, 0],
+		[OP.ADD, 5, 3, 4], [OP.MOVE, 6, 5, 0], [OP.ADD, 7, 6, 1], [OP.RETURN, 7, 0, 0],
+	] };
+	assert.deepEqual(entryGuards(format), [[0]]);
+});
+
+test('optional entry checks preserve the 128-instruction budget for leaves and repeated calls', () => {
+	const leaf = size => ({ arity: 1, registers: size, instructions: [
+		...Array.from({ length: size - 1 }, (_, i) => [OP.NEG, i + 1, i, 0]),
+		[OP.RETURN, size - 1, 0, 0],
+	] });
+	const twice = () => ({ arity: 1, registers: 3, instructions: [
+		[OP.CALL, 1, 1, 1 << 16], [OP.CALL, 2, 1, (1 << 16) | 1], [OP.RETURN, 2, 0, 0],
+	] });
+	assert.deepEqual(entryGuards(leaf(127)), [[0]]);
+	assert.deepEqual(entryGuards(leaf(128)), [[]]);
+	// 3 + 2 * 61 instructions leave room for all three checks. At 62
+	// only the outer check fits, even though the leaf alone has space.
+	assert.deepEqual(entryGuards(twice(), leaf(61)), [[0], [0]]);
+	assert.deepEqual(entryGuards(twice(), leaf(62)), [[0], []]);
 });

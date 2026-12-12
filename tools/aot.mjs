@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
+import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, basename, resolve, join, extname } from 'node:path';
@@ -52,9 +53,10 @@ export function parseAot(args) {
 	const seen = new Set();
 	for (let i = 0; i < args.length; i++) {
 		const argument = args[i];
-		if (argument === '--fixed-shape') {
-			if (result.fixedShape) throw new Error('Repeated AOT option: --fixed-shape');
-			result.fixedShape = true;
+		if (argument === '--fixed-shape' || argument === '--legacy-lowering') {
+			const key = argument === '--fixed-shape' ? 'fixedShape' : 'legacyLowering';
+			if (result[key]) throw new Error(`Repeated AOT option: ${argument}`);
+			result[key] = true;
 		} else if (names[argument]) {
 			const key = names[argument];
 			if (seen.has(key)) throw new Error(`Repeated AOT option: ${argument}`);
@@ -176,6 +178,7 @@ export async function cargoNativeLinkArgs(target, { messages, quiet = true, buil
 export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
 	if (options.fixedShape !== undefined && typeof options.fixedShape !== 'boolean') throw new Error('fixedShape must be a boolean');
+	const loweringArgs = aotLoweringArgs(options);
 	const input = resolve(options.input);
 	if (extname(input).toLowerCase() !== '.uvm') throw new Error('aot takes a compiled .uvm package; use build for TypeScript source');
 	const output = resolve(options.output ?? join(dirname(input), `${basename(input, extname(input))}${executableSuffix || '.native'}`));
@@ -222,7 +225,8 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
-			...(options.fixedShape ? ['--fixed-shape'] : []), ...nativeArgs]);
+			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs, ...nativeArgs]);
+		const lowering = await readAotLowering(ir, binary, options);
 		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
@@ -241,7 +245,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
-			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual',
+			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering,
 			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
 			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
 			nativeLibraries: native?.libraries ?? [],

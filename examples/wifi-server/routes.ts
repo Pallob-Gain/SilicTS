@@ -19,7 +19,7 @@ function controlRoutes(app: WebApp, led: GpioOutput): void {
 		if (command === null || typeof command !== 'object' || Array.isArray(command) || Object.keys(command).length !== 1) {
 			await response.status(400).text('Expected an object containing only led'); return;
 		}
-		const desired = (command as { led?: boolean }).led;
+		const desired = command['led'];
 		if (typeof desired !== 'boolean') { await response.status(400).text('led must be a Boolean'); return; }
 		// Setting an explicit value makes a repeated request safe to retry.
 		led.write(desired);

@@ -697,7 +697,7 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
-/// exception records and the UVM38 register table) behind a fixed-image header:
+/// exception records and the UVM38 register and signature tables) behind a fixed-image header:
 /// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
 /// source package's CRC32. Body offsets of retained sections shift, and the
 /// fixed loader recomputes every embedded offset from its own parse position.
@@ -1052,7 +1052,7 @@ impl Package {
     /// stripped fixed-execution image that fixed AOT firmware embeds.
     ///
     /// The image omits per-function instructions, exception records (carried by
-    /// `aot::FixedExecution`) and UVM38 register proofs. Its `aot::FIXED_IMAGE_MAGIC`
+    /// `aot::FixedExecution`) and UVM38 register and signature proofs. Its `aot::FIXED_IMAGE_MAGIC`
     /// header is rejected by every package loader. Only the trusted firmware
     /// builder calls this. The returned
     /// package is the checked, indexed package used to generate native code.
@@ -1087,7 +1087,7 @@ impl Package {
     /// same registries, and `execution` and the linked native code must come from
     /// that same verified package (fingerprint, instruction counts, handlers and
     /// innermost exception segments). The generated registration asserts at
-    /// compile time that it targets this runtime's `ABI_VERSION` and
+    /// compile time that it targets a supported runtime AOT ABI and
     /// `FIXED_EXECUTION_VERSION`, and that the linked image has the length and
     /// header (including the source package CRC32) it was generated with, which
     /// guards `include_bytes!` input replacement (it is not authentication). The
@@ -1993,13 +1993,16 @@ impl Package {
         }
         // The builder verifies this suffix before registration and omits it
         // entirely from the instruction-free fixed image.
-        if CHECK_CODE && version >= 38 {
+        let _contracts = if CHECK_CODE && version >= 38 {
             let start = reader.position;
-            typed::read(&mut reader, &mut functions)?;
+            let contracts = typed::read(&mut reader, &mut functions)?;
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
-        }
+            Some(contracts)
+        } else {
+            None
+        };
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
@@ -2058,10 +2061,6 @@ impl Package {
                     callables.as_deref().unwrap_or(&[]),
                     &native_imports,
                 )?;
-                #[cfg(not(target_os = "espidf"))]
-                if version >= 38 {
-                    typed::verify_registers(function, &constants)?;
-                }
             }
             if version >= 9 {
                 verify_binding_calls(&functions, &bindings)?;
@@ -2107,11 +2106,26 @@ impl Package {
                 }
             }
         }
+        // Every instruction window and target must be valid before solving
+        // interprocedural contracts. Include both text and property bindings.
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(contracts) = _contracts {
+            let external = startup
+                .into_iter()
+                .chain(events.iter().flatten().copied())
+                .chain(bindings.iter().map(|binding| binding.function))
+                .chain(on_data.iter().flatten().flatten().copied())
+                .chain(hardware.iter().flat_map(|board| {
+                    board.uarts.iter().filter_map(|uart| uart.on_readable)
+                        .chain(board.interrupts.iter().map(|irq| irq.function))
+                }));
+            typed::verify_program(&functions, &constants, external, &contracts)?;
+        }
         Ok(Self {
             identity: if CHECK_CODE {
-                aot::Identity::Checked(aot::fingerprint)
+                aot::Identity::Checked(aot::fingerprint, version == 38 && cfg!(not(target_os = "espidf")))
             } else {
-                aot::Identity::Fixed(fixed.unwrap().fingerprint)
+                aot::Identity::Fixed(fixed.unwrap().fingerprint, version == 38)
             },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
@@ -2133,9 +2147,14 @@ impl Package {
 
 type Registers = [u64; 4];
 
+fn impure_instruction(instruction: &Instruction) -> bool {
+    matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59 | 82)
+        || (instruction.opcode == 84 && instruction.c != 0)
+}
+
 fn verify_binding(function: &Function) -> Result<()> {
     if function.code.iter().any(|instruction| {
-        matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+        impure_instruction(instruction)
             || (instruction.opcode == 55
                 && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
     }) {
@@ -2149,7 +2168,7 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
         return verify_binding(function);
     }
     for instruction in &function.code {
-        if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+        if impure_instruction(instruction)
             || (instruction.opcode == 55
                 && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
         {
@@ -2180,9 +2199,9 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
                 }
                 false
             }
-            (3, source) => is_fresh(source),
+            (3 | 69, source) => is_fresh(source),
             _ => {
-                if matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59)
+                if impure_instruction(instruction)
                     || (instruction.opcode == 55
                         && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
                 {
@@ -2332,7 +2351,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 | 68..=70 | 81 | 83 | 84 => {
             Some(instruction.a)
         }
         _ => None,
@@ -2341,9 +2360,12 @@ fn writes(instruction: &Instruction) -> Option<usize> {
 
 fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
     match instruction.opcode {
-        2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 => [Some(instruction.a), None],
-        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 => [Some(instruction.b), None],
-        4..=11 | 31 => [Some(instruction.b), Some(instruction.c)],
+        2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 | 67 => [Some(instruction.a), None],
+        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 | 68..=70 => [Some(instruction.b), None],
+        4..=11 | 31 | 81 | 83 => [Some(instruction.b), Some(instruction.c)],
+        // SEQ_SET also reads c, included alongside the argument windows below.
+        82 => [Some(instruction.a), Some(instruction.b)],
+        84 => [Some(instruction.b), instruction.c.checked_sub(1)],
         37 if instruction.b == 65535 => [None, None],
         37 | 38 | 40 | 42..=45 | 50..=52 => [Some(instruction.b), None],
         39 => [Some(instruction.a), Some(instruction.b)],
@@ -2365,7 +2387,7 @@ fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
     match instruction.opcode {
         14 => [Some(instruction.c), None],
         15 => [Some(instruction.c), Some(pc + 1)],
-        16 => [None, None],
+        16 | 66 => [None, None],
         27 => [
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
             None,
@@ -2533,6 +2555,7 @@ fn verify_function_full(
                 version >= 11
                     && (b < 31 || version >= 25)
                     && (b < 34 || version >= 34)
+                    && (b < 36 || version >= 38)
                     && a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|v| valid_buffer_operation(b, v.len()))
@@ -2597,6 +2620,24 @@ fn verify_function_full(
                     && b <= 2
                     && arguments(c, function.registers).is_some_and(|args| args.len() == 2)
             }
+            65 => version >= 38 && a == 0 && b == 0 && c == 0,
+            66 => version >= 38 && typed::panic::valid(a) && b == 0 && c == 0,
+            67 => version >= 38 && a < function.registers && b == 0 && c == 0,
+            68..=70 => {
+                version >= 38
+                    && a < function.registers
+                    && b < function.registers
+                    && match instruction.opcode {
+                        68 => (1..=0xffff).contains(&c), // nonempty set of runtime tags
+                        69 => c == 0,
+                        _ => (1..=15).contains(&c), // exact scalar, never Dyn
+                    }
+            }
+            81..=83 => {
+                version >= 38 && a < function.registers && b < function.registers && c < function.registers
+            }
+            // c encodes either length (0) or the new length's register plus one.
+            84 => version >= 38 && a < function.registers && b < function.registers && c <= function.registers,
             59 => {
                 version >= 13
                     && a < function.registers
@@ -2608,6 +2649,9 @@ fn verify_function_full(
         if !valid {
             return Err(format!("invalid instruction in {} at {pc}", function.name));
         }
+    }
+    if version >= 38 {
+        typed::verify_polls(function)?;
     }
     // A monotone intersection analysis handles back edges and branch merges.
     // None means unreachable, rather than an initialized or uninitialized set.
@@ -2688,6 +2732,7 @@ fn verify_function_full(
                 .into_iter()
                 .flatten()
                 .chain(call_arguments)
+                .chain((instruction.opcode == 82).then_some(instruction.c))
             {
                 if input[register / 64] & (1 << (register % 64)) == 0 {
                     return Err(format!(
@@ -3168,7 +3213,7 @@ impl Runtime {
         control: ExecutionControl,
     ) -> Result<Self> {
         if (cfg!(all(target_os = "espidf", feature = "fixed-aot"))
-            || matches!(package.identity, aot::Identity::Fixed(_)))
+            || matches!(package.identity, aot::Identity::Fixed(..)))
             && compiled.is_none()
         {
             return Err("fixed AOT execution requires matching native registration".into());

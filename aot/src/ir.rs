@@ -54,6 +54,14 @@ pub enum Operation {
         b: usize,
         c: usize,
     },
+    /// One instruction charge and a candidate for a bounded native checkpoint.
+    Poll,
+    /// A fatal trap has no normal successor or application exception edge.
+    Panic { kind: u8 },
+    /// Retain the original instruction charge and PC without inspecting a value.
+    ProvenUnwrap,
+    /// A verified tag makes the predicate a literal, with no extra pool entry.
+    KnownTagTest { destination: usize, result: bool },
     Jump {
         target: usize,
     },
@@ -87,6 +95,9 @@ pub struct Function {
     pub name: String,
     pub registers: usize,
     pub arity: usize,
+    /// Exact UVM38 register facts from the immutable host verifier only.
+    /// Empty for raw inspection IR. Never emitted into the firmware image.
+    pub(crate) verified_tags: Vec<Option<u8>>,
     pub captures: usize,
     pub is_async: bool,
     pub is_generator: bool,
@@ -109,15 +120,94 @@ pub struct Program {
     pub functions: Vec<Function>,
 }
 
+// Use only verified package facts here. An inspection Program may be edited,
+// and its register annotations (if any) cannot prove the tag of a live value.
+fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Option<u8>) {
+    if !blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 68 | 70, .. })) {
+        return;
+    }
+    // The true edge of a singleton TAG_TEST can justify the immediately
+    // following UNBOX only if neither the branch nor UNBOX has another entry.
+    // Await/yield resume at the next PC and cannot precede either instruction.
+    let mut target = vec![false; blocks.len()];
+    for block in blocks.iter() {
+        match block.operation {
+            Operation::Jump { target: pc } | Operation::Branch { when_false: pc, .. } => target[pc] = true,
+            _ => {}
+        }
+        if let Some(catch) = block.catch {
+            target[catch.block] = true;
+        }
+    }
+    // Backwards so folding a test never hides it from its guarded unbox.
+    for pc in (0..blocks.len()).rev() {
+        let Operation::Value { opcode, a, b, c } = blocks[pc].operation else { continue };
+        match opcode {
+            68 => {
+                if let Some(tag) = register_tag(b) {
+                    blocks[pc].operation = Operation::KnownTagTest {
+                        destination: a,
+                        result: c & (1 << tag) != 0,
+                    };
+                }
+            }
+            70 => {
+                let guarded = pc >= 2 && !target[pc] && !target[pc - 1] && matches!(
+                    (blocks[pc - 2].operation, blocks[pc - 1].operation),
+                    (Operation::Value { opcode: 68, a: flag, b: source, c: mask },
+                     Operation::Branch { register, .. })
+                        if flag == register && flag != b && source == b && mask == 1 << c
+                );
+                if guarded || register_tag(b) == Some(c as u8) {
+                    blocks[pc].operation = Operation::Value { opcode: 3, a, b, c: 0 };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Program {
     pub fn from_package(package: &Package) -> Result<Self, String> {
+        let mut program = Self::lower(package.aot_ir())?;
+        let Some(fingerprint) = package.aot_typed_fingerprint() else {
+            return Ok(program);
+        };
+        program.abi_version = aot::TYPED_ABI_VERSION;
+        program.fingerprint = fingerprint;
+        // Only an immutable, fully verified package can supply presence facts.
+        // Never trust source assertions, speculative scalar kinds or edited IR.
+        for (id, function) in program.functions.iter_mut().enumerate() {
+            if !package.aot_has_verified_tags(id) {
+                return Err("missing UVM38 register proof".into());
+            }
+            function.verified_tags = (0..function.registers)
+                .map(|reg| package.aot_register_tag(id, reg))
+                .collect();
+            fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
+            for block in &mut function.blocks {
+                if let Operation::Value { opcode: 67, a, .. } = block.operation {
+                    block.operation = match package.aot_register_presence(id, a) {
+                        Some(true) => Operation::ProvenUnwrap,
+                        Some(false) => Operation::Panic { kind: aot::PANIC_UNWRAP },
+                        None => continue,
+                    };
+                }
+            }
+        }
+        Ok(program)
+    }
+
+    /// Rollback for a fully verified package. Keep the raw ABI v8 operations
+    /// and identity without deriving optimizations from its type section.
+    pub fn from_legacy_package(package: &Package) -> Result<Self, String> {
         Self::lower(package.aot_ir())
     }
 
     /// Construct target-independent control flow from an owned inspection view.
     /// Structural checks do not reproduce package validation or authenticate the
     /// fingerprint. Executable builds must use an unmodified `from_package`
-    /// result with the identical package used to create that result.
+    /// or `from_legacy_package` result with its identical source package.
     pub fn lower(program: aot::Program) -> Result<Self, String> {
         if program.abi_version != aot::ABI_VERSION {
             return Err("unsupported uVM AOT runtime ABI".into());
@@ -150,7 +240,10 @@ impl Program {
             let mut blocks = Vec::with_capacity(function.code.len());
             for (pc, instruction) in function.code.iter().enumerate() {
                 let aot::Instruction { opcode, a, b, c } = *instruction;
-                if a >= function.registers || b > u16::MAX as usize || c > u32::MAX as usize {
+                if (opcode != 66 && a >= function.registers)
+                    || b > u16::MAX as usize
+                    || c > u32::MAX as usize
+                {
                     return Err("invalid AOT instruction operand".into());
                 }
                 let operation = match opcode {
@@ -174,7 +267,17 @@ impl Program {
                             arguments: c,
                         }
                     }
-                    0..=64 => Operation::Value { opcode, a, b, c },
+                    65 if a == 0 && b == 0 && c == 0 => Operation::Poll,
+                    65 => return Err("invalid AOT poll operands".into()),
+                    66 if aot::valid_panic_kind(a) && b == 0 && c == 0 => {
+                        Operation::Panic { kind: a as u8 }
+                    }
+                    66 => return Err("invalid AOT panic operands".into()),
+                    // BOX erases the verifier's result fact, but its value is
+                    // already in the same representation as a managed MOVE.
+                    69 if c == 0 => Operation::Value { opcode: 3, a, b, c },
+                    69 => return Err("invalid AOT box operand".into()),
+                    0..=64 | 67 | 68 | 70 | 81..=84 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -205,6 +308,7 @@ impl Program {
                 name: function.name.clone(),
                 registers: function.registers,
                 arity: function.arity,
+                verified_tags: Vec::new(),
                 captures: function.captures,
                 is_async: function.is_async,
                     is_generator: function.is_generator,
@@ -230,7 +334,7 @@ impl Program {
     /// literal/state/native-resource references and definite initialization are
     /// established by that verifier, not by this structural view.
     pub fn validate(&self) -> Result<(), String> {
-        if self.abi_version != aot::ABI_VERSION {
+        if !matches!(self.abi_version, aot::ABI_VERSION | aot::TYPED_ABI_VERSION) {
             return Err("unsupported uVM AOT runtime ABI".into());
         }
         if self.functions.len() > 4096 {
@@ -246,6 +350,11 @@ impl Program {
         let mut instructions = 0;
         let mut names = 0;
         for function in &self.functions {
+            if self.abi_version == aot::TYPED_ABI_VERSION
+                && function.verified_tags.len() != function.registers
+            {
+                return Err("incomplete typed AOT register proof".into());
+            }
             if function.registers == 0 || function.registers > 256 {
                 return Err("invalid AOT function register count".into());
             }
@@ -294,19 +403,19 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64 | 67 | 68 | 70 | 81..=84) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
                         if b > u16::MAX as usize || c > u32::MAX as usize {
                             return Err("invalid AOT instruction operand".into());
                         }
-                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52)
+                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52 | 68 | 70 | 81..=84)
                             && !(opcode == 37 && b == u16::MAX as usize)
                         {
                             register(b)?;
                         }
-                        if matches!(opcode, 4..=11 | 31) {
+                        if matches!(opcode, 4..=11 | 31 | 81..=83) {
                             register(c)?;
                         }
                         if opcode == 32 && c > 1 {
@@ -338,7 +447,16 @@ impl Program {
                         if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != 0 {
                             return Err("invalid AOT reserved operand".into());
                         }
-                        if matches!(opcode, 47..=49) && (b != 0 || c != 0) {
+                        if opcode == 68 && !(1..=u16::MAX as usize).contains(&c) {
+                            return Err("invalid AOT tag test mask".into());
+                        }
+                        if opcode == 70 && !(1..=15).contains(&c) {
+                            return Err("invalid AOT unbox tag".into());
+                        }
+                        if opcode == 84 && c != 0 {
+                            register(c - 1)?;
+                        }
+                        if matches!(opcode, 47..=49 | 67) && (b != 0 || c != 0) {
                             return Err("invalid AOT reserved operand".into());
                         }
                         if opcode == 46 {
@@ -421,6 +539,11 @@ impl Program {
                             }
                         }
                     }
+                    Operation::Panic { kind } if !aot::valid_panic_kind(kind as usize) => {
+                        return Err("invalid AOT panic kind".into());
+                    }
+                    Operation::Panic { .. } | Operation::Poll | Operation::ProvenUnwrap => {}
+                    Operation::KnownTagTest { destination, .. } => register(destination)?,
                     Operation::Jump {
                         target: destination,
                     } => target(destination)?,
@@ -459,7 +582,7 @@ impl Program {
                 let block = &function.blocks[pc];
                 let mut successors = [None; 3];
                 match block.operation {
-                    Operation::Return { .. } => {}
+                    Operation::Return { .. } | Operation::Panic { .. } => {}
                     Operation::Throw { .. } => successors[0] = block.catch.map(|catch| catch.block),
                     Operation::Jump { target } => successors[0] = Some(target),
                     operation => {
@@ -490,5 +613,63 @@ impl Program {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    fn guarded() -> Vec<Block> {
+        [
+            Operation::Value { opcode: 68, a: 1, b: 0, c: 1 << 15 },
+            Operation::Branch { register: 1, when_false: 3 },
+            Operation::Value { opcode: 70, a: 2, b: 0, c: 15 },
+            Operation::Return { register: 0 },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(pc, operation)| Block { pc, operation, catch: None })
+        .collect()
+    }
+
+    #[test]
+    fn verified_tags_fold_predicates_and_only_matching_unboxes() {
+        for tag in [1, 15] {
+            let mut code = guarded();
+            code[1].operation = Operation::Jump { target: 2 };
+            fold_verified_tags(&mut code, |reg| (reg == 0).then_some(tag));
+            assert_eq!(code[0].operation, Operation::KnownTagTest { destination: 1, result: tag == 15 });
+            let expected = if tag == 15 {
+                Operation::Value { opcode: 3, a: 2, b: 0, c: 0 }
+            } else {
+                Operation::Value { opcode: 70, a: 2, b: 0, c: 15 }
+            };
+            assert_eq!(code[2].operation, expected);
+        }
+    }
+
+    #[test]
+    fn only_an_exclusive_matching_true_edge_discharges_unbox() {
+        let mut code = guarded();
+        fold_verified_tags(&mut code, |_| None);
+        assert_eq!(code[2].operation, Operation::Value { opcode: 3, a: 2, b: 0, c: 0 });
+        for case in 0..9 {
+            let mut code = guarded();
+            match case {
+                0 | 1 => code[3].operation = Operation::Jump { target: 1 + case },
+                2 | 3 => code[3].catch = Some(CatchTarget { block: case - 1, register: 0 }),
+                4 => code[1].operation = Operation::Branch { register: 1, when_false: 2 },
+                5 => code[1].operation = Operation::Branch { register: 2, when_false: 3 },
+                6 => code[0].operation = Operation::Value { opcode: 68, a: 1, b: 0, c: 0xffff },
+                7 => code[0].operation = Operation::Value { opcode: 68, a: 1, b: 2, c: 1 << 15 },
+                _ => {
+                    code[0].operation = Operation::Value { opcode: 68, a: 0, b: 0, c: 1 << 15 };
+                    code[1].operation = Operation::Branch { register: 0, when_false: 3 };
+                }
+            }
+            fold_verified_tags(&mut code, |_| None);
+            assert!(matches!(code[2].operation, Operation::Value { opcode: 70, .. }), "{case}");
+        }
     }
 }

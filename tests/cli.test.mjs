@@ -106,7 +106,8 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 	writeFileSync(source, "console.log(40 + 2);");
 	for (const [args, reason] of [
 		[["build", source, "--package-version", "39"], /Package version/],
-		[["build", source, "--package-version", "37", "--package-version", "38"], /Duplicate option/],
+		[["build", source, "--package-version", "37"], /Package version must be 38/],
+		[["build", source, "--package-version", "38", "--package-version", "38"], /Duplicate option/],
 		[["run", file, "--package-version", "38"], /only supported by build/],
 		[["build", source, "--unchecked-types"], /only supported by run/],
 		[["run", file, "--unchecked-types", "--unchecked-types"], /Duplicate option/],
@@ -115,8 +116,14 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, reason);
 	}
-	const build = cli("build", source, "--package-version", "38", "-o", file);
+	const build = cli("build", source, "-o", file);
 	assert.equal(build.status, 0, build.stderr);
+	const application = readFileSync(file);
+	assert.equal(application.toString("ascii", 0, 4), "UVMc");
+	assert.equal(application.readUInt16LE(4), 38);
+	const pinned = cli("build", source, "--package-version", "38", "-o", file);
+	assert.equal(pinned.status, 0, pinned.stderr);
+	assert.deepEqual(readFileSync(file), application);
 	const run = (...flags) => cli("run", file, "--headless", "--runtime", runtime, ...flags);
 	const checked = run(), profile = run("--unchecked-types");
 	assert.equal(checked.status, 0, checked.stderr);

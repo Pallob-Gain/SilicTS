@@ -75,8 +75,8 @@ Line numbers quoted in the designs refer to commit `448b9fda5`. The phase 1-3a e
 | 5 | Phase 3b: shared `Str` (S0.4), frame arena (S0.5), optional interim kernels | later; partly obsolete | main checkout | string cases −40..−85% (est.) |
 | 6.1 | P: whole-program type flow and pruning | integrated | main checkout | VA image −254,672 B on the phase-1 base (measured, build; agent's figure, unverified); planned −93.6 KB of functions plus about 72 KB (est.) |
 | 6.2 | S1a: sound rules as compile errors | integrated | main checkout | soundness (enabler) |
-| 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked mode available by opt-in | main checkout | enabler |
-| 6.4 | S1c: one guard-free native body per function | later | — | VA flash −0.75-0.9 MB (est.) |
+| 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked operations in current builds | main checkout | enabler |
+| 6.4 | S1c: one guard-free native body per function | Implemented for current UVM38 builds | main checkout | VA application −350,784 B on the same package |
 | 6.5 | S2a: typed heap, structs, classes, interfaces | later | — | class-field-read 155 µs (measured, default cache) → 0.05-0.1 µs (est.) |
 | 6.6 | S2b: typed JSON decode | later | — | 3 KiB event 0.5 s → 0.05-0.2 ms (est.) |
 | 6.7 | S2c: native lists, bytes, strings, loops | later | — | element access 6-10 cycles (est.) |
@@ -793,7 +793,7 @@ So far the worktree has:
 
 ### 6.3 S1b: UVM38 skeleton, panic and Option opcodes, verifier, checked mode
 
-**Status** — [UVM38](../spec/package-v38.md) is opt-in. The first increment covers register representations, host verification, checked interpretation, fixed-image stripping and argument-window reuse. ABI v8 and fixed descriptor v2 are unchanged. The typed panic and Option instructions, poll placement proofs and typed call boundaries are still pending. Keep normal version selection until that work and the migration tests pass.
+**Status** — The CLI and benchmarks produce [UVM38](../spec/package-v38.md). The first increment covers register representations, host verification, checked interpretation, fixed-image stripping and argument-window reuse. The second increment implements panic, non-null unwrap, required dictionary reads, checked sequence and binary access, optional `.at()` and safe length changes. ABI v8 gains additive entry points. The fixed descriptor remains v2. The combined third increment adds explicit tag tests, boxing and unboxing, checkpoint placement proofs, direct call contracts and the first closed-instance method specialization. The low-level compiler can still generate earlier test fixtures.
 
 **Goal:** the bytecode becomes a typed IR (UVM38, magic `UVMc`), checked by an independent verifier. The simulator runs it in checked typed-register mode, so typed bugs trap on the desktop exactly as they would on the board.
 
@@ -827,7 +827,7 @@ So far the worktree has:
 **Delivered prerequisites**
 
 - `uvm-aot --fixed-shape` emits the firmware dispatch shape for host parity tests.
-- `--package-version 37` forces the previous package format and `--package-version 38` selects the experimental format.
+- `build` emits UVM38 for all targets. `--package-version 38` optionally pins the current format.
 
 **Tests:**
 - **Unit:** `runtime/src/typed/verify_tests.rs` negative cases; a checked-mode trap on a hand-corrupted type table.
@@ -847,7 +847,7 @@ So far the worktree has:
 - Checked mode costs ≤15% in the simulator (target).
 - The board bench passes the gate.
 
-**Rollback:** the compiler keeps `--package-version 37` emission until S1c is stable, and the runtimes keep loading UVM37.
+**Updated December 12, 2026.** The user dropped backward compatibility as a goal. Application builds use one format across all targets. Rebuild older packages from source. The historical UVM37 rollback plan is superseded.
 
 **Depends on:** S1a, and the merge. Effort about 3 weeks.
 
@@ -855,7 +855,9 @@ So far the worktree has:
 
 ### 6.4 S1c: one guard-free native body per function
 
-**Status:** later.
+**Status** — Implemented for current UVM38 builds under [ABI v9](../spec/aot-abi-v9.md). Fixed builds contain one body per registered function. The 42-example audit covered 1,464 functions. Verified scalars can stay native across effects, and the selected saved values arrive at the entry checkpoint. Dynamic inputs still require explicit assertions. Storage and property operations can still call managed services. Desktop instruction budgets retain exact per-PC charges.
+
+[Measured results](es3c28p-typed-checks.md#s1c-typed-native-firmware) include one accepted exception to the timing threshold. Direct calls increased by 15 ns after loop subtraction (+5.77%, or +2.40% including loop overhead). All other benchmark cases met the 3% limit. Voice Assistant saved 350,784 bytes against the same package with legacy lowering. The larger estimate below used an earlier dual-body build and includes code removed in other stages.
 
 **Goal:** native code trusts the verified types. Each function has one body, with no strict copies, no entry, restore or reload guards, and no deoptimization.
 
@@ -889,7 +891,7 @@ So far the worktree has:
 - The bench gate.
 - The VA shrinks by roughly the estimate.
 
-**Rollback:** `uvm-aot --legacy-lowering` (the ABI v8 emitter, treating the table as hints) until S2a, then revert.
+**Rollback** uses `uvm-aot --legacy-lowering` or the same switch on `silicts.mjs aot` and `firmware`. ABI v8 still verifies the package and skips the typed representation optimizations.
 
 **Depends on:** S1b. Effort about 2 weeks.
 

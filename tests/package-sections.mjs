@@ -107,7 +107,10 @@ export function packageSections(bytes) {
 	}
 	if (version >= 38) {
 		sections.types = offset; offset += 4;
-		for (let count = u16(); count > 0; count--) { const slots = u16(); offset += slots * 2; }
+		const functions = u16();
+		for (let f = 0; f < functions; f++) { const slots = u16(); offset += slots * 2; }
+		sections.signatures = offset;
+		for (let f = 0; f < functions; f++) { const arity = u8(); offset += 3 + 2 * arity; }
 	}
 	assert.equal(offset, bytes.length, 'Documented fixture sections exhaust the package');
 	assert.ok(offset <= bytes.length, 'Section offsets must stay inside the package');

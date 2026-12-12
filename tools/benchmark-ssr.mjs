@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { buildAot } from './aot.mjs';
 import { replyLines } from './protocol.mjs';
 
@@ -38,7 +39,7 @@ const files = {
 	'app.jsx': await readFile(join(root, 'examples/wifi-server/app.jsx'), 'utf8'),
 	'components/metric.jsx': await readFile(join(root, 'examples/wifi-server/components/metric.jsx'), 'utf8'),
 };
-const binary = compileSource(source, { fileName: join(directory, 'main.ts'), files, target: 'desktop' });
+const binary = compileSource(source, { packageVersion: CURRENT_PACKAGE_VERSION, fileName: join(directory, 'main.ts'), files, target: 'desktop' });
 const input = join(directory, 'app.uvm');
 await writeFile(input, binary);
 const native = await buildAot({input, opt:'2', output:join(directory, process.platform === 'win32' ? 'app.exe' : 'app.native')}, {build:false, quiet:true});

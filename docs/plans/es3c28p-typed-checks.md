@@ -1,6 +1,6 @@
 <!-- SilicTS board measurements. Project license not selected. -->
 
-# ES3C28P measurements for the first UVM38 changes
+# ES3C28P measurements for UVM38
 
 Measured on 2026-12-11 on the ESP32-S3 ES3C28P with 8 MiB octal PSRAM, USB console, 240 MHz and application LLVM optimization level 2. All three production benchmark images use [the benchmark example](../../examples/benchmark/main.ts). Each cell gives the median of rounds 2 through 26 in microseconds per operation. Round 1 warms the board. The empty loop is raw. The other cases subtract loop cost.
 
@@ -62,6 +62,52 @@ The first UVM38 build separated registers by representation without removing red
 - The Music test used the bundled PCM resource at 12% volume, skipped the drive scan and used public settings with an empty SSID. Playback state went from Ready to Playing at 0:05 and Paused at 0:09. Free internal memory during playback was 96,755 bytes with a recorded minimum of 86,627 bytes. Sound quality, network streaming and post-association headroom remain unverified.
 - A local client on the board exercised the Wi-Fi Server example's dashboard routes with the radio off. Both `/api/status` and `/` returned HTTP 200 and the expected body markers. The client stopped reading after finding the markers. This test covers the native HTTP listener, JSON and SSR on the chip. Router association, remote requests and WebSocket traffic need separate tests.
 
+## Checked access and class specialization
+
+Measured on 2026-12-11 with the same board, workload, opt-in UVM38, USB console and speed profile. The reference is the typed production build at `e003d688b`. Each column represents 25 rounds after one warm-up. The second run resets the board without reflashing. Times are µs per operation. Lower is faster.
+
+| Case | Checkpoint | First run | After reset | After reset vs checkpoint |
+|---|---:|---:|---:|---:|
+| empty-loop | 0.638 | 0.638 | 0.638 | 0.0% |
+| direct-call | 0.450 | 0.450 | 0.450 | 0.0% |
+| closure-call | 59.176 | 58.654 | 58.942 | -0.4% |
+| method-call | 110.809 | 90.861 | 91.442 | -17.5% |
+| class-field-read | 14.314 | 14.314 | 14.314 | 0.0% |
+| class-field-write | 14.689 | 14.692 | 14.693 | 0.0% |
+| object-field-read | 14.399 | 14.419 | 14.419 | +0.1% |
+| array-index-read | 21.824 | 5.149 | 5.149 | -76.4% |
+| array-index-write | 22.890 | 5.234 | 5.234 | -77.1% |
+| array-push-pop | 32.251 | 32.296 | 32.297 | +0.1% |
+| array-for-of | 13.555 | 13.584 | 13.584 | +0.2% |
+| string-equals | 17.158 | 17.157 | 17.158 | 0.0% |
+| string-switch-6 | 60.432 | 60.433 | 60.444 | 0.0% |
+| string-concat | 41.523 | 40.858 | 41.481 | -0.1% |
+| map-get | 20.762 | 20.747 | 20.765 | 0.0% |
+| buffer-index-read | 7.517 | 7.646 | 7.646 | +1.7% |
+| buffer-readInt16LE | 13.612 | 13.649 | 13.649 | +0.3% |
+| class-allocation | 426.979 | 393.381 | 393.481 | -7.8% |
+| json-parse | 86.401 | 86.066 | 86.006 | -0.5% |
+
+Both runs cleared the limit of a 3% increase per operation. Ignore total round time for this comparison because the benchmark varies its iteration count. The binary view read remains the largest slowdown in both runs (+1.7%). This benchmark exercises the paths in its own source. It does not establish the performance of arbitrary classes, a raw C++ load or other applications.
+
+The first intermediate builds missed the limit for methods and class allocation. With guarded arithmetic restored after indexed reads, those cases took 124.687 and 521.835 µs. The compiler now lets eligible methods that never use their receiver share the numeric function optimizer. It also recognizes simple base constructors that copy parameters to every field in declaration order. It defines each field once. Derived constructors, decorators, field initializers and observable intermediate steps keep the original lowering. A receiver expression still executes before a call.
+
+The final image used 930,464 application bytes, down 6,272 bytes from 936,736. Both images had zero external assets, a 2,452-byte fixed descriptor image, 87,915 bytes of static internal RAM and 366,092 bytes of boot heap. The measurements do not cover peak heap, stack or PSRAM consumption. All three flash segments passed upload verification.
+
+### Fatal diagnostics
+
+The [test application](../../tests/fixtures/typed-panic.tsx) ran separately on COM46 in test mode. The firmware, interpreter and both host AOT modes agreed on the message, function and instruction PC for each case. The host resolved each PC through the source map. Application handlers did not intercept a fatal error. Every reset returned to the same startup state.
+
+| Case | Function | PC | TSX line |
+|---|---|---:|---:|
+| Null and undefined, tested independently | `requireValue` | 2 | 6 |
+| Read at length | `read` | 4 | 10 |
+| Write beyond length | `write` | 5 | 14 |
+| Missing required key | `lookup` | 8 | 18 |
+| Length growth | `click_6` | 27 | 51 |
+
+The board also executed successful append, truncation and optional reads. Fixed-length view bounds and wide integer diagnostics have separate host coverage. After rerunning the six cases on the final compiler output, the board was returned to the production benchmark with profiling disabled. A third 25-round run again cleared the 3% limit. Array reads and writes took 5.149 and 5.234 µs, method calls 90.838 µs, class allocation 393.437 µs and buffer indexing 7.646 µs.
+
 ## Reproduce
 
 From PowerShell, build the two packages and three separate directories. Verify each with `node tools/verify-firmware.mjs DIRECTORY` before uploading. Follow the [board procedure](roadmap.md#how-to-verify-on-the-board) to capture each run independently.
@@ -73,3 +119,162 @@ node tools/silicts.mjs firmware out/bench.uvm --console usb -o out/bench-base
 node tools/silicts.mjs firmware out/bench.uvm --console usb --performance-profile speed -o out/bench-speed
 node tools/silicts.mjs firmware out/bench38.uvm --console usb --performance-profile speed -o out/bench-typed
 ```
+
+## Direct methods and loop inlining
+
+The S1b contract build on 2026-12-11 used the same ES3C28P, production speed profile and 240 MHz CPU as the previous class build. The compiler used `--package-version 38` and the new signature format. COM46 reported all three uploaded segments verified. The final package SHA-256 is `6c5500653673fb59cbcd201ee5206bf8e4572031aad3fdb8f56bc2f108a22e03`.
+
+The first build resolved the call through `const target = scaler` to a scalar helper. The method case fell from 90.861 to 0.480 µs, but the standalone case rose from 0.450 to 0.488 µs. Eliminating redundant copies in straight-line functions brought these to 0.472 and 0.480 µs respectively. Neither intermediate build cleared the 3% rule for direct calls. The final build substitutes the single numeric expression at eligible loop sites. Generated LLVM for both benchmark loops contains a multiply without an intervening method lookup or helper call for that multiply. The native checkpoint remains conditional.
+
+Each column reports the median of 25 rounds after one warm-up. Units are µs per iteration after subtracting the loop baseline, except the raw empty loop and total round time in milliseconds.
+
+| Case | Previous | Final | Change in time |
+| --- | ---: | ---: | ---: |
+| empty-loop | 0.638 | 0.640 | +0.3% |
+| direct-call | 0.450 | 0.293 | -34.9% |
+| closure-call | 58.654 | 58.632 | 0.0% |
+| method-call | 90.861 | 0.304 | -99.7% |
+| class-field-read | 14.314 | 14.330 | +0.1% |
+| class-field-write | 14.692 | 14.676 | -0.1% |
+| object-field-read | 14.419 | 14.408 | -0.1% |
+| array-index-read | 5.149 | 5.154 | +0.1% |
+| array-index-write | 5.234 | 5.222 | -0.2% |
+| array-push-pop | 32.296 | 29.557 | -8.5% |
+| array-for-of | 13.584 | 13.585 | 0.0% |
+| string-equals | 17.157 | 17.111 | -0.3% |
+| string-switch-6 | 60.433 | 60.436 | 0.0% |
+| string-concat | 40.858 | 41.671 | +2.0% |
+| map-get | 20.747 | 18.042 | -13.0% |
+| buffer-index-read | 7.646 | 7.645 | 0.0% |
+| buffer-readInt16LE | 13.649 | 13.642 | -0.1% |
+| class-allocation | 393.381 | 331.044 | -15.8% |
+| json-parse | 86.066 | 86.855 | +0.9% |
+| round-ms | 1672.725 | 1561.117 | -6.7% |
+
+Every individual case was within the 3% slowdown limit. String concatenation had the largest increase at 2.0%. Relative timings include instruction placement and cache effects. The approximately 299-fold reduction applies to this exact inlined method expression. The measurement does not establish general C++ parity. Captured calls, mutable methods, field reads and indexed storage still use managed paths.
+
+The application fell from 930,464 to 927,072 bytes (3,392 bytes saved). Both have zero external assets, 87,915 bytes of static internal RAM and the same boot-time internal heap regions. Peak dynamic RAM and stack usage were not measured. The board remains on the final production benchmark with profiling disabled.
+
+## Declared methods and native callback entry checks
+
+On 2026-12-11, the ES3C28P on COM46 ran the production speed profile with a 240 MHz CPU, 32 KiB instruction cache and profiling off. Each column below is the median of rounds 2 through 26. The reference was the preceding direct-method build (`bench-inline`). The final build (`bench-copy`) used UVM38 package SHA-256 `63e11f997a52ef6a65ab934d99107c60fb4e26e36c4b66ae6655f621200246ea`. Firmware verification and the three segment hashes passed.
+
+The first build with fused entry checks reduced the application to 911,744 bytes. It missed the timing limit on class allocation at 347.266 µs, reproduced at 347.283 µs after a reset. The final build saves the argument array and managed invocation at one loop site per eligible class. This costs 384 bytes compared with the intermediate build. The prototype and own data properties remain intact.
+
+Times are µs per operation after subtracting the empty loop. The empty loop itself is raw. The final row is elapsed milliseconds for an adaptive benchmark round whose operation counts can vary.
+
+| Case | Previous | Final | Change in time |
+| --- | ---: | ---: | ---: |
+| empty-loop | 0.640 | 0.658 | +2.8% |
+| direct-call | 0.293 | 0.260 | -11.3% |
+| closure-call | 58.632 | 59.119 | +0.8% |
+| method-call | 0.304 | 0.261 | -14.1% |
+| class-field-read | 14.330 | 14.251 | -0.6% |
+| class-field-write | 14.676 | 14.669 | 0.0% |
+| object-field-read | 14.408 | 14.339 | -0.5% |
+| array-index-read | 5.154 | 5.131 | -0.4% |
+| array-index-write | 5.222 | 5.221 | 0.0% |
+| array-push-pop | 29.557 | 29.521 | -0.1% |
+| array-for-of | 13.585 | 13.536 | -0.4% |
+| string-equals | 17.111 | 17.076 | -0.2% |
+| string-switch-6 | 60.436 | 60.473 | +0.1% |
+| string-concat | 41.671 | 41.615 | -0.1% |
+| map-get | 18.042 | 18.012 | -0.2% |
+| buffer-index-read | 7.645 | 7.630 | -0.2% |
+| buffer-readInt16LE | 13.642 | 13.653 | +0.1% |
+| class-allocation | 331.044 | 165.140 | -50.1% |
+| json-parse | 86.855 | 86.459 | -0.5% |
+| round-ms | 1561.117 | 1551.000 | -0.6% |
+
+The largest slowdown was 2.8% on the empty loop, within the 3% per-case limit. Adding back each round's empty loop before taking the median gives 0.944 → 0.919 µs for the inlined method and 0.933 → 0.918 µs for the direct call. The method case exercises one arithmetic expression. Inheritance, polymorphic calls and `super` were checked for correctness in the interpreter and native host tests. Their timings are separate from this benchmark.
+
+The application changed from 927,072 to 912,128 bytes (14,944 bytes saved). Total flashed payload fell from 952,480 to 937,536 bytes, with zero external assets. Static internal RAM stayed at 87,915 bytes and boot heap regions matched. Peak heap and stack usage were not measured. The intermediate `.uvm` grew from 19,865 to 20,091 bytes. Duplicate `_strict` functions in the fixed LLVM module fell from 22 to 12. Both builds still contain managed calls and checked loads at opaque boundaries.
+
+The board remains on this final headless benchmark. The USB console was released.
+
+## S1c typed native firmware
+
+On December 12, 2026 the ES3C28P on COM46 ran the production benchmark
+with USB console, 240 MHz CPU, 32 KiB instruction cache and the speed
+profile. Profiling and test mode were off. Both builds used UVM38. The
+reference is `bench-copy` above. The final package `bench-final` has SHA-256
+`0184cbab5b82dcf93c52be786bc3d972541f55e66484f6eb873cd83fcb5d7759`.
+The firmware verifier passed and the three uploaded segments passed hash
+verification. The board was left on this production benchmark.
+
+Each row reports the median of rounds 2–26. Times are µs per operation
+after empty-loop subtraction, apart from the raw empty loop and the
+adaptive round duration in milliseconds. The adaptive run can change the
+number of iterations. It is unsuitable for comparing fixed workloads.
+
+| Case | Previous | S1c | Change in time |
+| --- | ---: | ---: | ---: |
+| empty-loop | 0.658 | 0.665 | 1.06% |
+| direct-call | 0.260 | 0.275 | 5.77% |
+| closure-call | 59.119 | 57.954 | -1.97% |
+| method-call | 0.261 | 0.265 | 1.53% |
+| class-field-read | 14.251 | 12.753 | -10.51% |
+| class-field-write | 14.669 | 13.621 | -7.14% |
+| object-field-read | 14.339 | 12.856 | -10.34% |
+| array-index-read | 5.131 | 3.569 | -30.44% |
+| array-index-write | 5.221 | 4.252 | -18.56% |
+| array-push-pop | 29.521 | 29.004 | -1.75% |
+| array-for-of | 13.536 | 13.571 | 0.26% |
+| string-equals | 17.076 | 16.086 | -5.80% |
+| string-switch-6 | 60.473 | 59.274 | -1.98% |
+| string-concat | 41.615 | 40.45 | -2.80% |
+| map-get | 18.012 | 17.482 | -2.94% |
+| buffer-index-read | 7.63 | 5.002 | -34.44% |
+| buffer-readInt16LE | 13.653 | 11.694 | -14.35% |
+| class-allocation | 165.14 | 163.245 | -1.15% |
+| json-parse | 86.459 | 85.456 | -1.16% |
+| round-ms | 1551 | 1571.792 | 1.34% |
+
+Direct calls are the sole exception to the original 3% rule. After
+subtraction the difference is 0.015 µs, or 15 ns. Including loop overhead,
+the median was 0.918 → 0.940 µs (+2.40%). The preliminary image and its
+reset run also measured 0.275 µs after subtraction. The user considers
+this difference equivalent for this comparison. Keep both readings
+visible and retain the normal rule for future comparisons. The helper
+and method in this benchmark both inline. These timings do not predict
+the cost of a polymorphic call.
+
+An experimental power-of-two scaling shortcut increased both call cases
+to 0.382 µs. It was removed before producing the final image.
+
+| Linked measurement | Previous | S1c |
+| --- | ---: | ---: |
+| Application bytes | 912,128 | 896,416 |
+| Total upload bytes | 937,536 | 921,824 |
+| External asset bytes | 0 | 0 |
+| Static internal RAM bytes | 87,915 | 87,915 |
+| Package bytes | 20,091 | 20,175 |
+| Additional strict bodies | 12 | 0 |
+
+A separate speed-profile test image exercised Buffer, Timers and seven
+owner-stack cases. It reached the Buffer completion marker, three timer
+ticks, and completed direct, closure, table method, class method, getter,
+try/finally and map callback recursion. Minimum free main stack was
+22,160 bytes (previously 22,144), above the 20 KiB threshold. This is a
+high-water reading for that workload. It does not measure overall peak heap.
+
+### Voice Assistant size comparison
+
+Both baseline-profile firmware builds used the same 189,598-byte UVM38
+package with the public example configuration, SHA-256
+`9e8cb917096d1e689e1d8972a03ba9a9b1c79f4a01484682ddd624b5d4417ccb`.
+Both passed verification offline. Neither was run or deployed.
+
+| Measurement | ABI v8 with `--legacy-lowering` | ABI v9 |
+| --- | ---: | ---: |
+| Application bytes | 2,825,728 | 2,474,944 |
+| External asset bytes | 865,852 | 865,852 |
+| Total upload bytes | 3,716,988 | 3,366,204 |
+| Static internal RAM bytes | 165,379 | 165,379 |
+| Additional strict bodies | 56 | 0 |
+
+The application shrank by 350,784 bytes (12.41%). The original estimate
+of 0.75–0.90 MB used an older build with 225 dual-compiled functions and
+included wrappers, budgeted paths and strict code already eliminated in
+earlier stages. The same-package comparison isolates the remaining change.
+It gives no information about playback speed or peak memory during a call.

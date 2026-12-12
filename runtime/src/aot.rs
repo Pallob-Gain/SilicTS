@@ -13,7 +13,19 @@
 
 use super::{execution::Machine, Package};
 
+/// Legacy ABI and the version of the raw public inspection IR.
 pub const ABI_VERSION: u32 = 8;
+/// Additive registration contract for independently verified UVM38 code.
+/// This feature word is separate from the package's type-section flags.
+pub const TYPED_ABI_VERSION: u32 = 9;
+pub const FEATURE_TYPED: u32 = 1;
+pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
+
+/// Match the package verifier's panic table without exposing diagnostic storage.
+pub fn valid_panic_kind(kind: usize) -> bool {
+    super::typed::panic::valid(kind)
+}
+
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
@@ -75,6 +87,43 @@ pub const SCALAR_KERNEL_VERSION: u32 = 2;
 pub const MAX_SCALAR_KERNEL_DEPTH: usize = 8;
 /// A size-limited native module may decline an optional adapter without effects.
 pub const SCALAR_DECLINED: i32 = 4;
+/// A producer completed successfully and wrote the managed result. Unlike
+/// SCALAR_DECLINED, the operation must never be repeated on this status.
+pub const SCALAR_MISMATCH: i32 = 4;
+/// Request a distinct outcome for null and undefined from a scalar producer.
+pub const SCALAR_OPTIONAL: u32 = 0x100;
+/// The managed result is null or undefined. This status belongs only to
+/// flagged synchronous producers and never escapes as a generator yield.
+pub const SCALAR_NULLISH: i32 = 5;
+
+#[inline]
+pub(super) fn scalar_parts(value: &super::Value) -> (u8, u64) {
+    match value {
+        super::Value::Number(n) => (11, n.to_bits()),
+        super::Value::Bool(b) => (12, u64::from(*b)),
+        super::Value::Primitive(p) => (p.kind, p.bits),
+        _ => (0, 0),
+    }
+}
+
+#[inline]
+pub(super) fn scalar_bits(value: &super::Value, expected: u32) -> Option<u64> {
+    let (tag, bits) = scalar_parts(value);
+    (tag != 0 && u32::from(tag) == expected).then_some(bits)
+}
+
+/// Validate the scalar before its owner moves it to the destination. A tag
+/// mismatch still publishes the managed result, including null and undefined.
+#[inline]
+pub(super) fn produced_scalar(value: &super::Value, expected: u32) -> Result<u64, i32> {
+    match scalar_bits(value, expected & !SCALAR_OPTIONAL) {
+        Some(bits) => Ok(bits),
+        None if expected & SCALAR_OPTIONAL != 0
+            && matches!(value, super::Value::Null | super::Value::Undefined) => Err(SCALAR_NULLISH),
+        None => Err(SCALAR_MISMATCH),
+    }
+}
+
 pub const MAX_SCALAR_KERNEL_INSTRUCTIONS: usize = 128;
 
 /// Trusted adapter for a checked, pure, straight-line scalar function prefix.
@@ -167,7 +216,7 @@ pub struct FixedFunction {
 
 /// This descriptor is trusted only through Package's unsafe fixed-execution
 /// loader. A descriptor or fingerprint alone never establishes bytecode safety.
-/// Generated registrations assert `ABI_VERSION` and `FIXED_EXECUTION_VERSION`
+/// Generated registrations assert their AOT ABI and `FIXED_EXECUTION_VERSION`
 /// at compile time, so the descriptor carries no version fields to compare.
 #[derive(Debug)]
 pub struct FixedExecution {
@@ -179,15 +228,25 @@ pub struct FixedExecution {
 pub(crate) enum Identity {
     // The checked loader owns this reference, so fixed-only firmware does not
     // retain the general executable fingerprint scanner through native attach.
-    Checked(fn(&Package) -> u64),
-    Fixed(u64),
+    // The flag identifies a verified typed source, even for a stripped
+    // image where the original proof table is deliberately unavailable.
+    Checked(fn(&Package, u32) -> u64, bool),
+    Fixed(u64, bool),
 }
 
 impl Identity {
     pub(crate) fn get(self, package: &Package) -> u64 {
         match self {
-            Self::Checked(calculate) => calculate(package),
-            Self::Fixed(value) => value,
+            Self::Checked(calculate, _) => calculate(package, 0),
+            Self::Fixed(value, _) => value,
+        }
+    }
+
+    fn typed(self, package: &Package) -> Option<u64> {
+        match self {
+            Self::Checked(calculate, true) => Some(calculate(package, FEATURE_TYPED)),
+            Self::Fixed(value, true) => Some(value),
+            _ => None,
         }
     }
 }
@@ -270,6 +329,8 @@ pub struct CompiledProgram {
     pub(crate) scalar_kernels: Vec<Option<ScalarKernel>>,
     // Sparse immutable metadata remains in flash and is shared by thread clones.
     property_kernels: &'static [(u32, PropertyKernel)],
+    // Zero selects ABI v8. The ABI v9 feature word is checked at attach.
+    features: u32,
     // Native code without the explicit-budget strict path (fixed firmware).
     fast_only: bool,
 }
@@ -278,7 +339,8 @@ impl CompiledProgram {
     /// Attach trusted native code generated for the indicated executable IR.
     ///
     /// # Safety
-    /// Every function must implement ABI_VERSION, use only its matching verified
+    /// Every function must implement the registration's ABI (v8 by default or
+    /// v9 with matching typed features), use only its matching verified
     /// instructions/registers, account for every executed original instruction,
     /// preserve frame/exception ownership, and return an ABI status. Explicit
     /// budgets use one tick before each original instruction (unless the program
@@ -301,6 +363,7 @@ impl CompiledProgram {
             scalar_kernels: vec![None; functions.len()],
             property_kernels: &[],
             functions,
+            features: 0,
             fast_only: false,
         }
     }
@@ -320,6 +383,7 @@ impl CompiledProgram {
             property_kernels: &[],
             functions,
             scalar_kernels,
+            features: 0,
             fast_only: false,
         }
     }
@@ -342,8 +406,19 @@ impl CompiledProgram {
             functions,
             scalar_kernels,
             property_kernels,
+            features: 0,
             fast_only: false,
         }
+    }
+
+    /// Select ABI v9 for native functions generated with the matching typed
+    /// fingerprint. Missing and unknown bits must never fall back to ABI v8.
+    pub fn with_typed_features(mut self, features: u32) -> Result<Self, String> {
+        if features != FEATURE_TYPED {
+            return Err("unsupported typed AOT features".into());
+        }
+        self.features = features;
+        Ok(self)
     }
 
     /// Declare that these native functions implement only unlimited-budget
@@ -375,7 +450,11 @@ impl CompiledProgram {
         if self.functions.len() != package.functions.len()
             || self.scalar_kernels.len() != self.functions.len()
             || self.property_kernels.len() > self.functions.len()
-            || self.fingerprint != package.identity.get(package)
+            || match self.features {
+                0 => self.fingerprint != package.identity.get(package),
+                FEATURE_TYPED => Some(self.fingerprint) != package.identity.typed(package),
+                _ => true,
+            }
         {
             return Err("native code does not match the verified package".into());
         }
@@ -455,6 +534,44 @@ impl CompiledProgram {
 }
 
 impl Package {
+    /// Only the checked loader can supply the ABI v9 identity to the emitter.
+    /// The fixed loader accepts a host-derived identity and cannot issue one.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_typed_fingerprint(&self) -> Option<u64> {
+        match self.identity {
+            Identity::Checked(_, true) => self.identity.typed(self),
+            _ => None,
+        }
+    }
+
+    /// Host-only proof that this function has a verified representation table.
+    /// Individual registers can still be opaque.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_has_verified_tags(&self, function: usize) -> bool {
+        self.functions.get(function).is_some_and(|f| f.register_reps.is_some())
+    }
+
+    /// Only exact host-verified scalar facts can discharge a tag check.
+    /// An opaque register may hold a scalar at runtime, so never report tag 0.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_register_tag(&self, function: usize, register: usize) -> Option<u8> {
+        let rep = *self.functions.get(function)?.register_reps.as_deref()?.get(register)?;
+        (rep != super::typed::Rep::Dyn).then(|| rep.id())
+    }
+
+    /// Return true for an always-present register and false for an always-nullish
+    /// one. Only the host's independently verified representation is usable here.
+    /// Legacy packages, opaque registers and stripped images have no such proof.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_register_presence(&self, function: usize, register: usize) -> Option<bool> {
+        use super::typed::Rep;
+        match self.functions.get(function)?.register_reps.as_ref()?.get(register)? {
+            Rep::Dyn => None,
+            Rep::Null | Rep::Undefined => Some(false),
+            Rep::Number | Rep::Bool | Rep::String | Rep::Primitive(_) => Some(true),
+        }
+    }
+
     /// Export verified code for an AOT backend without exposing mutable runtime
     /// internals or reading image pixels. All supported package versions use the
     /// same executable IR. A fixed-execution image carries no bytecode: its IR has
@@ -538,7 +655,7 @@ impl Package {
 
 // Stable, architecture-independent identity of executable metadata and literal
 // values. This is an accidental-mismatch guard, not a cryptographic signature.
-pub(crate) fn fingerprint(package: &Package) -> u64 {
+pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
     struct Identity(u64);
     impl Identity {
         fn bytes(&mut self, bytes: &[u8]) {
@@ -606,7 +723,13 @@ pub(crate) fn fingerprint(package: &Package) -> u64 {
         }
     }
     let mut hash = Identity(0xcbf29ce484222325);
-    hash.number(ABI_VERSION as usize);
+    if features == FEATURE_TYPED {
+        hash.number(TYPED_ABI_VERSION as usize);
+        hash.number(features as usize);
+    } else {
+        // Preserve the v8 identity byte for byte, including rollback builds.
+        hash.number(ABI_VERSION as usize);
+    }
     hash.number(package.constants.len());
     for value in &package.constants {
         hash.value(value);
@@ -629,6 +752,14 @@ pub(crate) fn fingerprint(package: &Package) -> u64 {
             hash.number(function.rest_index.unwrap_or(255));
         }
         hash.number(function.registers);
+        #[cfg(not(target_os = "espidf"))]
+        if features == FEATURE_TYPED {
+            let reps = function.register_reps.as_deref().expect("verified UVM38 register table");
+            hash.number(reps.len());
+            for rep in reps {
+                hash.number(rep.id() as usize);
+            }
+        }
         hash.number(function.code.len());
         for instruction in &function.code {
             hash.number(instruction.opcode as usize);
@@ -710,6 +841,69 @@ pub unsafe extern "C" fn uvm_aot_enter(ctx: *mut Context, function: u32, pc: u32
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_account(ctx: *mut Context, executed: u32) {
     machine(ctx).account(executed)
+}
+
+/// Enter a fresh or resumed fixed frame and deliver selected scalars in register
+/// order. Tag zero denotes an absent or non-scalar argument. The native body
+/// tests each tag at its own original check, preserving first-failure order.
+/// # Safety
+/// Same invocation contract as uvm_aot_enter. Both output arrays must have
+/// mask.count_ones() aligned elements and be disjoint from each other and ctx.
+/// They are valid for reading only if the returned position is non-null.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_enter_scalars(
+    ctx: *mut Context,
+    function: u32,
+    mut mask: u32,
+    bits: *mut u64,
+    tags: *mut u8,
+) -> *mut Position {
+    let frame = machine(ctx);
+    if frame.checkpoint(function as usize, frame.resume_pc(), 0) != OK {
+        return std::ptr::null_mut();
+    }
+    let mut slot = 0;
+    while mask != 0 {
+        let (tag, value) = frame.input_scalar(mask.trailing_zeros() as usize);
+        tags.add(slot).write(tag);
+        bits.add(slot).write(value);
+        mask &= mask - 1;
+        slot += 1;
+    }
+    Machine::position(ctx.cast())
+}
+
+/// Enter a fixed frame with an ordered register list instead of a 32-bit mask.
+/// Slot i receives the bits and tag for registers[i]. Uninitialized, missing
+/// and non-scalar inputs yield zero bits and tag zero.
+/// # Safety
+/// Same invocation contract as uvm_aot_enter. For counts from 1 through 256,
+/// registers must contain count readable bytes and both output arrays must
+/// have count aligned writable elements. All arrays and ctx must be disjoint.
+/// A zero count needs no arrays. Read outputs only after a non-null return.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_enter_slots(
+    ctx: *mut Context,
+    function: u32,
+    registers: *const u8,
+    count: u32,
+    bits: *mut u64,
+    tags: *mut u8,
+) -> *mut Position {
+    let frame = machine(ctx);
+    if frame.checkpoint(function as usize, frame.resume_pc(), 0) != OK {
+        return std::ptr::null_mut();
+    }
+    if count > u32::from(u8::MAX) + 1 {
+        frame.scalar_trap("native scalar entry exceeds 256 slots".into());
+        return std::ptr::null_mut();
+    }
+    for slot in 0..count as usize {
+        let (tag, value) = frame.input_scalar(usize::from(registers.add(slot).read()));
+        tags.add(slot).write(tag);
+        bits.add(slot).write(value);
+    }
+    Machine::position(ctx.cast())
 }
 
 /// Charge a native frame's deferred instructions, including this RETURN, and
@@ -1128,6 +1322,54 @@ pub unsafe extern "C" fn uvm_aot_finish_call(ctx: *mut Context, status: i32) -> 
     machine(ctx).finish_call(status)
 }
 
+/// Complete a managed call and deliver its exact scalar result on the same
+/// boundary. SCALAR_MISMATCH and SCALAR_NULLISH leave the managed result in the caller.
+/// # Safety
+/// As for uvm_aot_finish_call. Output is aligned caller storage disjoint
+/// from ctx. Read it only on OK.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_finish_call_scalar(
+    ctx: *mut Context,
+    status: i32,
+    tag: u32,
+    out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let result = machine(ctx).finish_call_scalar(status, tag, &mut bits);
+    if result == OK {
+        out.write(bits);
+    }
+    result
+}
+
+macro_rules! scalar_operation {
+    ($name:ident, $opcode:literal) => {
+        /// Execute once. OK publishes exact scalar bits. SCALAR_MISMATCH and
+        /// SCALAR_NULLISH publish only the managed value. A trap produces neither.
+        /// # Safety
+        /// See the module's native execution contract. Output must address
+        /// aligned caller storage disjoint from ctx. Read it only on OK.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(
+            ctx: *mut Context, a: u32, b: u32, c: u32, tag: u32, out: *mut u64,
+        ) -> i32 {
+            let mut bits = 0;
+            let result = machine(ctx).produce_scalar::<$opcode>(
+                a as usize, b as usize, c as usize, tag, &mut bits,
+            );
+            if result == OK {
+                out.write(bits);
+            }
+            result
+        }
+    };
+}
+
+scalar_operation!(uvm_aot_seq_get_scalar, 81);
+scalar_operation!(uvm_aot_seq_at_scalar, 83);
+scalar_operation!(uvm_aot_buffer_get_scalar, 54);
+scalar_operation!(uvm_aot_primitive_scalar, 60);
+
 macro_rules! operation {
     ($name:ident, $opcode:literal) => {
         /// Execute this operation using the shared, bounded runtime services.
@@ -1202,6 +1444,15 @@ operation!(uvm_aot_invoke_array, 56);
 operation!(uvm_aot_invoke_method, 57);
 operation!(uvm_aot_invoke_method_array, 58);
 operation!(uvm_aot_promise_op, 59);
+operation!(uvm_aot_panic, 66);
+operation!(uvm_aot_unwrap, 67);
+operation!(uvm_aot_tag_test, 68);
+// BOX uses uvm_aot_move. The representation change is a host-side fact.
+operation!(uvm_aot_unbox, 70);
+operation!(uvm_aot_seq_get, 81);
+operation!(uvm_aot_seq_set, 82);
+operation!(uvm_aot_seq_at, 83);
+operation!(uvm_aot_seq_op, 84);
 
 // Generators resume directly at a verified native continuation.
 macro_rules! generator_operation {
