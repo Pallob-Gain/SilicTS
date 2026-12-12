@@ -20,3 +20,7 @@ warm-up, validation, logging and scheduler yields stay outside it. A previous
 result stays live, and a changed sequence number checks that its storage
 remains independent. The test also verifies the exact 64-bit device ID.
 This measures in-memory decoding and makes no assumption about PSRAM placement.
+
+To check actual placement and additional heap use for larger inputs, run the
+[ES3C28P memory probe](psram/README.md). Its native bindings are isolated
+in a separate test project.

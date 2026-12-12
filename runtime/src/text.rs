@@ -156,9 +156,63 @@ mod json_text {
             }
         }
 
+        // Count simple escaped ASCII first, then fill one exact immutable
+        // allocation. A large escaped packet otherwise grows an intermediate
+        // String and copies it again to attach the text metadata.
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        #[inline(never)]
+        pub(super) fn escaped_ascii(input: &[u8], limit: usize) -> Option<(Self, usize)> {
+            let mut i = 0;
+            let mut len = 0;
+            loop {
+                match *input.get(i)? {
+                    b'"' => break,
+                    b'\\' => {
+                        i += 1;
+                        match *input.get(i)? {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => (),
+                            _ => return None,
+                        }
+                    }
+                    32..=127 => (),
+                    _ => return None,
+                }
+                i += 1;
+                len += 1;
+                if len > limit { return None; }
+            }
+            if len < 256 || i == len || len > crate::MAX_STRING_BYTES { return None; }
+            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + len);
+            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
+            let mut hash = super::SEED;
+            let mut bytes = input[..i].iter().copied();
+            for (index, slot) in body.iter_mut().enumerate() {
+                let byte = match bytes.next()? {
+                    b'\\' => match bytes.next()? {
+                        b'b' => 8,
+                        b'f' => 12,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        other => other,
+                    },
+                    byte => byte,
+                };
+                if index < PREFIX { hash = hash_byte(hash, byte); }
+                slot.write(Cell::new(byte));
+            }
+            let metadata = (u64::from(hash) << 32) | len as u64 | (1 << 31);
+            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
+                slot.write(Cell::new(byte));
+            }
+            // SAFETY: both loops initialize every cell. The validated input
+            // and all decoded bytes are ASCII, so the immutable body is UTF-8.
+            Some((Self(unsafe { data.assume_init() }), i + 1))
+        }
+
         pub(super) fn text(&self) -> &str {
             let bytes = &self.0[HEADER..];
-            // SAFETY: new() copies valid UTF-8. This private type never
+            // SAFETY: both constructors ensure UTF-8. This type never
             // writes any payload byte or exposes a handle to its cells.
             // The hash cache occupies only the disjoint header.
             unsafe {
@@ -318,6 +372,15 @@ impl Str {
         None
     }
 
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(crate) fn json_escaped_ascii(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
+        let input = text.as_bytes().get(*pos..)?;
+        if input.len() < 259 || input[0] != b'"' { return None; }
+        let (body, consumed) = json_text::Text::escaped_ascii(&input[1..], limit)?;
+        *pos += consumed + 1;
+        Some(Self(Storage::Json(body)))
+    }
+
     pub(crate) fn append(&self, suffix: &str) -> Self {
         let (units, hash) = metrics(suffix, self.utf16_len() as u32, self.fingerprint());
         Self::build(self, suffix, units, hash)
@@ -454,6 +517,31 @@ text_eq!(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn json_escaped_ascii_preserves_delimiters_quota_and_cached_metrics() {
+        let encoded = r#"\"\\\/\b\f\n\r\t"#;
+        let decoded = "\"\\/\u{8}\u{c}\n\r\t";
+        for prefix in [0, 1, 15, 16, 17, 256, 4096] {
+            let head = "a".repeat(prefix);
+            let expected = head.clone() + &decoded.repeat(32);
+            let input = format!("  \"{}{}\",next", head, encoded.repeat(32));
+            let mut pos = 2;
+            assert!(Str::json_escaped_ascii(&input, &mut pos, expected.len() - 1).is_none());
+            assert_eq!(pos, 2);
+            let got = Str::json_escaped_ascii(&input, &mut pos, expected.len()).unwrap();
+            assert_eq!(&input[pos..], ",next");
+            assert_eq!(got.utf16_len(), expected.len());
+            assert_eq!(got.fingerprint(), Str::from(expected.as_str()).fingerprint());
+            assert_eq!(&*got, expected.as_str());
+        }
+        for tail in ["\\", "\\q\"", "\\u00ff\"", "\n\"", "é\"", "plain", "plain\""] {
+            let input = format!("\"{}{tail}", "x".repeat(300));
+            let mut pos = 0;
+            assert!(Str::json_escaped_ascii(&input, &mut pos, 1024).is_none());
+            assert_eq!(pos, 0);
+        }
+    }
+
     #[test]
     fn json_plain_strings_match_unicode_metrics_and_never_consume_on_fallback() {
         for text in ["", "lamp", "東京", "Straße", "🎵ok", "aé🎵"] {

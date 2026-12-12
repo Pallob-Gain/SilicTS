@@ -1689,3 +1689,18 @@ source, absence of a closure and the result `2,4`. An alternate index
 `source[1 - i]` still exercises the general path. The two affected files
 from the full run, including the async iterator checks, passed 76 of 76
 tests when run together after the corrections.
+
+### S2b · large escaped telemetry
+
+The typed decoder counts and validates long escaped ASCII strings before
+filling one allocation with the text and its cached metrics. Short strings,
+Unicode and malformed or over-budget inputs keep the normal decoder and
+its error positions. All 58 focused Rust JSON, text and decode tests passed.
+
+The [ES3C28P probe](../../tests/fixtures/typed-json-benchmark/psram/README.md)
+verified the borrowed input regions and held a previous result live. An
+18,664-byte PSRAM request fell from 5,351.25 to 2,436.50 µs per decode.
+Additional internal heap fell from 34,712 to 14,224 bytes. The diagnostic
+image grew by 896 bytes with unchanged static RAM. The 131-byte internal
+request took 90.00 µs, down from 94.25 µs, with the same 224-byte heap
+increase. See [measurements and limits](es3c28p-typed-checks.md#large-escaped-telemetry-in-psram).

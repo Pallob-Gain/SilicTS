@@ -779,6 +779,9 @@ impl<'a> Cursor<'a> {
         if let Some(text) = crate::Str::json_string(self.text, &mut self.pos, limit) {
             return Ok(text);
         }
+        if let Some(text) = crate::Str::json_escaped_ascii(self.text, &mut self.pos, limit) {
+            return Ok(text);
+        }
         Ok(self.quoted(Some(limit))?.as_ref().into())
     }
 
