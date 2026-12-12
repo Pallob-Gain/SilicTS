@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'no
 import { join } from 'node:path';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/bytecode.mjs';
+import { compareTyped } from './typed-executors.mjs';
 import { firmwareFeatures, firmwareComponents } from '../tools/firmware-features.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
@@ -34,6 +35,7 @@ function check(source, version, fast, logs) {
 		const result = decodeOutput(run.stdout)[0];
 		assert.equal(result.faulted, false, JSON.stringify(result));
 		assert.deepEqual(result.logs, logs);
+		return { binary, selectors };
 	} finally {
 		unlinkSync(file);
 		rmdirSync(directory);
@@ -111,6 +113,74 @@ test('loop dispatch caches only an outer immutable local and resets on re-entry'
 		for(let i=0;i<4;i++){ const name=i===0?first:'c'; switch(name){${body}} }
 		return n;
 	} console.log(count("d"));`, 38, true, ['13']);
+});
+
+test('private conditional strings become ordinals at declaration, preserving fallthrough and unmatched defaults', async t => {
+	const source = `
+		const enum Code { A='S5_absent_A', B='S5_absent_B', C='S5_absent_C', D='S5_absent_D' }
+		let calls=0;
+		function mark(i:number){ calls++; return i===0; }
+		function pick(i:number){
+			const key:string = mark(i) ? Code.A : (mark(i-1) ? Code['C'] : 'S5_absent_miss');
+			if(i===3) return calls;
+			let n = 100*calls;
+			switch(key){
+				case Code.A: n+=1;
+				case Code.B: n+=2; break;
+				default: n+=4;
+				case Code.C: n+=8; break;
+				case Code.D: n+=16;
+			}
+			switch(key){
+				case Code.A: n++; break;
+				case Code.B: n+=2; break;
+				case Code.C: n+=3; break;
+				case Code.D: n+=4; break;
+			}
+			return n;
+		}
+		console.log(pick(0),pick(1),pick(2),pick(3));`;
+	const expected = ['104 311 512 7'];
+	const { binary } = check(source, 38, false, expected);
+	await compareTyped(t, source, expected, ir => assert.ok(!ir.includes('S5_absent_')));
+	assert.equal(binary.includes('S5_absent_'), false, 'neither the selected text nor the case keys should survive');
+});
+
+test('direct const-enum labels select one string table while ordinary enum labels stay dynamic', () => {
+	const program = `enum Code { A='red', B='green', C='blue', D='white' }
+		function color(key:string){
+			switch(key){case Code.A:return 1;case Code['B']:return 2;case Code.C:return 3;case Code.D:return 4;}
+			return -1;
+		}
+		console.log(color('green'),color('blue'),color('missing'));`;
+	check('const ' + program, 38, true, ['2 3 -1']);
+	check(program, 38, false, ['2 3 -1']);
+});
+
+test('escaping and mutable conditional strings keep their observable values', () => {
+	const body = 'case "a":return 1;case "b":return 2;case "c":return 3;case "d":return 4;default:return 5;';
+	check(`function pick(i:number){
+		const key:string=i===0?"a":"b"; const box={key};
+		console.log(box.key);
+		switch(key){${body}}
+	} console.log(pick(0),pick(1));`, 38, true, ['a','b','1 2']);
+	check(`function pick(i:number){
+		let key:string=i===0?"a":"b"; if(i===1)key="d";
+		switch(key){${body}}
+	} console.log(pick(0),pick(1));`, 38, true, ['1 4']);
+});
+
+test('loop selector cache admits unmodified parameters and rejects writes', () => {
+	const body = 'case "a":n+=1;break;case "b":n+=2;break;case "c":n+=3;break;case "d":n+=4;break;default:n+=5;';
+	const program = change => `function count(key:string) {
+		let n=0;
+		for(let i=0;i<4;i++){ if(i===0)continue; switch(key){${body}} ${change} }
+		return n;
+	} console.log(count("a"),count("z"));`;
+	const { binary, selectors } = check(program(''), 38, true, ['3 15']);
+	assert.equal(binary[selectors[0]+8], OP.MOVE, 'cache the selector result');
+	assert.equal(binary[selectors[0]+16], OP.CONST, 'clear the first-read marker');
+	check(program('key="b";'), 38, true, ['5 9']);
 });
 
 test('firmware only selects the string switch extension for reachable selector 211', () => {

@@ -1802,3 +1802,12 @@ an overwritten definition. Keep construction effects, intermediate
 observations, direct base construction and sibling key order. The
 [inheritance tests](../../tests/inherited-fields.test.mjs) passed, including
 LLVM execution of a deep family and negative cases for other branches.
+
+### S5 · private string choices
+
+A conditional string literal used exclusively by matching switches can
+stay an ordinal. Direct const-enum cases can join the string table. A
+loop may reuse a proven immutable selector. Mutable, captured, escaped
+and effectful cases keep normal evaluation. The [switch tests](../../tests/string-switch.test.mjs)
+cover matched and unmatched arms, fallthrough, mutations and host LLVM.
+The combined focused batch for S2b–S5 passed all 35 checks.

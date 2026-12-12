@@ -1995,6 +1995,7 @@ class FunctionCompiler {
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
+		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
 		if (this.compiler.classes?.promoteModuleFields(this, declaration)) return;
 		if (this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
 		if (!this.local(declaration.name) && this.compiler.asyncLanguage?.captured.has(this.compiler.checker.getSymbolAtLocation(declaration.name))) {

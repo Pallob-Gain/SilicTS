@@ -4,15 +4,55 @@ import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
+// Only literal text or a direct const-enum member has no runtime key lookup.
+function caseText(compiler, node) {
+	while (ts.isParenthesizedExpression(node)) node = node.expression;
+	if (ts.isStringLiteralLike(node)) return node.text;
+	if (!(ts.isPropertyAccessExpression(node) ||
+		ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) ||
+		node.questionDotToken || !ts.isIdentifier(node.expression)) return;
+	const member = compiler.enumLanguage?.member(node);
+	if (!member || !compiler.resolveSymbol(node.expression)?.declarations?.includes(member.parent)) return;
+	return compiler.enumLanguage.constantValue(node, true)?.value;
+}
+
+function shortKey(text) {
+	return typeof text === 'string' && text.isWellFormed() && Buffer.byteLength(text) <= 127;
+}
+
+function switchKeys(compiler, cases) {
+	if (cases.length < 4 || cases.length > 32) return;
+	const keys = cases.map(c => caseText(compiler, c.expression));
+	if (keys.every(shortKey) && new Set(keys).size === keys.length) return keys;
+}
+
+// Require every occurrence to be a direct, later switch read in this
+// function. Reject even ambiguous same-name references (e.g. shorthand
+// property writes), captures, and any assignment, including destructuring.
+function switchUses(compiler, decl) {
+	const owner = ts.findAncestor(decl, ts.isFunctionLike);
+	const symbol = compiler.resolveSymbol(decl.name);
+	if (!owner || symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol)) return;
+	const uses = [];
+	const visit = node => {
+		if (ts.isIdentifier(node) && node !== decl.name && node.text === decl.name.text) {
+			const use = node.parent;
+			if (!ts.isSwitchStatement(use) || use.expression !== node || use.pos < decl.end ||
+				compiler.resolveSymbol(node) !== symbol ||
+				ts.findAncestor(use, p => ts.isFunctionLike(p) || ts.isClassLike(p)) !== owner) return true;
+			uses.push(use);
+		}
+		return ts.forEachChild(node, visit);
+	};
+	if (!visit(owner) && uses.length) return uses;
+}
+
 // Find a collision-free projection of short literal cases. The native selector
 // probes a single byte and length, then compares the actual UTF-8 key. All
 // metadata bytes fit in ASCII so the table is a normal package string.
-function switchTable(cases) {
-	if (cases.length < 4 || cases.length > 32 ||
-		!cases.every(c => ts.isStringLiteralLike(c.expression))) return;
-	const texts = cases.map(c => c.expression.text);
-	if (new Set(texts).size !== texts.length ||
-		texts.some(t => !t.isWellFormed() || Buffer.byteLength(t) > 127)) return;
+function switchTable(compiler, cases) {
+	const texts = switchKeys(compiler, cases);
+	if (!texts) return;
 	const keys = texts.map(t => Buffer.from(t));
 	const maxLength = Math.max(...keys.map(key => key.length));
 	const table = (kind, used, probe, weight) => {
@@ -107,6 +147,53 @@ export class ControlFlowLanguage {
 		if(!target)fn.fail(node,breaking?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
 		fn.loopJump(target,breaking?'breaks':'continues');
 	}
+	// A private choice used only by switches with the same case order can be
+	// represented by its ordinal from birth. Evaluate conditions in place,
+	// including on paths where no switch is reached. No string table is needed.
+	bindStringChoice(fn, decl) {
+		const init = decl.initializer;
+		if (!ts.isConditionalExpression(init) || this.compiler.packageVersion !== 38 ||
+			!this.compiler.sdk || fn.pure || fn.async || fn.generator || fn.fixedRegisters ||
+			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
+			fn.local(decl.name) || ts.findAncestor(decl, ts.isTryStatement)) return;
+		const leaves = new Map();
+		const collect = node => {
+			if (ts.isParenthesizedExpression(node)) return collect(node.expression);
+			if (ts.isConditionalExpression(node)) return collect(node.whenTrue) && collect(node.whenFalse);
+			const text = caseText(this.compiler, node);
+			if (leaves.size >= 32 || !shortKey(text)) return false;
+			leaves.set(node, text);
+			return true;
+		};
+		if (!collect(init)) return;
+		const uses = switchUses(this.compiler, decl);
+		if (!uses) return;
+		let keys;
+		for (const use of uses) {
+			const labels = switchKeys(this.compiler, use.caseBlock.clauses.filter(ts.isCaseClause));
+			if (!labels || keys && (keys.length !== labels.length || keys.some((k, i) => labels[i] !== k))) return;
+			keys = labels;
+		}
+		const index = fn.register(decl);
+		const emit = node => {
+			if (ts.isParenthesizedExpression(node)) return emit(node.expression);
+			if (ts.isConditionalExpression(node)) {
+				const other = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
+				emit(node.whenTrue);
+				const done = fn.emit(OP.JUMP);
+				fn.patch(other);
+				emit(node.whenFalse);
+				fn.patch(done);
+			} else {
+				const id = keys.indexOf(leaves.get(node));
+				fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 1, bits: String(id < 0 ? keys.length : id) }, node));
+			}
+		};
+		emit(init);
+		fn.stringChoices ??= new Map();
+		for (const use of uses) fn.stringChoices.set(use, index);
+		return true;
+	}
 	// Cache a literal dispatch target for an immutable local captured outside
 	// the loop. Compute it at first use, so zero-trip loops and continues
 	// before the switch still do no string work. The ordinal never keeps a
@@ -117,17 +204,20 @@ export class ControlFlowLanguage {
 		const body = loop.statement;
 		const node = ts.isBlock(body) ? body.statements.find(ts.isSwitchStatement) : body;
 		if (!node || !ts.isSwitchStatement(node) || !ts.isIdentifier(node.expression)) return;
+		if (fn.stringChoices?.has(node)) return;
 		const local = fn.local(node.expression);
 		if (!local || local.cell) return;
 		const decl = this.compiler.resolveSymbol(node.expression)?.valueDeclaration;
-		if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
-			!ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+		if (!decl || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl)) || !ts.isIdentifier(decl.name) ||
 			decl.getSourceFile() !== loop.getSourceFile() || decl.end > loop.pos) return;
+		const flags = ts.isVariableDeclarationList(decl.parent) ? decl.parent.flags : 0;
+		if (!(flags & ts.NodeFlags.Const) &&
+			(!(ts.isParameter(decl) || flags & ts.NodeFlags.Let) || !switchUses(this.compiler, decl)?.includes(node))) return;
 		// prepareScope must still run on every visit when clauses declare
 		// captured cells, functions, enums or class bindings.
 		if (node.caseBlock.clauses.some(c => c.statements.some(s =>
 			ts.isVariableStatement(s) || ts.isDeclarationStatement(s)))) return;
-		const table = switchTable(node.caseBlock.clauses.filter(ts.isCaseClause));
+		const table = switchTable(this.compiler, node.caseBlock.clauses.filter(ts.isCaseClause));
 		if (table === undefined) return;
 		return { node, table, pending: fn.loadConstant(true, loop),
 			slot: fn.loadConstant({ primitive: 1, bits: '0' }, loop) };
@@ -152,6 +242,9 @@ export class ControlFlowLanguage {
 			fn.patch(reuse);
 			index = cache.slot;
 		}
+		return this.ordinalDispatch(fn, node, cases, targets, index);
+	}
+	ordinalDispatch(fn, node, cases, targets, index) {
 		const dispatch = (start, end) => {
 			if (end - start === 1) {
 				const jump = fn.emit(OP.JUMP);
@@ -173,14 +266,19 @@ export class ControlFlowLanguage {
 		const planned = fn.loops.at(-1)?.switchRead;
 		const cache = planned?.node === node ? planned : undefined;
 		const reuse = cache && fn.emit(OP.JUMP_FALSE, cache.pending);
-		const discriminant=fn.expression(node.expression),clauses=node.caseBlock.clauses,targets=[];
+		const promoted = fn.stringChoices?.get(node);
+		const discriminant = promoted === undefined ? fn.expression(node.expression) : undefined;
+		const clauses = node.caseBlock.clauses, targets = [];
 		fn.scopes.push(new Map());
 		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
 		const defaultClause = clauses.find(ts.isDefaultClause);
 		const cases = clauses.filter(ts.isCaseClause);
-		const table = cache?.table ?? (this.compiler.packageVersion === 38 && this.compiler.sdk ? switchTable(cases) : undefined);
+		const table = cache?.table ?? (promoted === undefined && this.compiler.packageVersion === 38 && this.compiler.sdk
+			? switchTable(this.compiler, cases) : undefined);
 		let otherwise;
-		if (table !== undefined) {
+		if (promoted !== undefined) {
+			otherwise = this.ordinalDispatch(fn, node, cases, targets, promoted);
+		} else if (table !== undefined) {
 			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets, cache, reuse);
 		} else {
 			// Evaluate effectful expressions only on the original unmatched path.
