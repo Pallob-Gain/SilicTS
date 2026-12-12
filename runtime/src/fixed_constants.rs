@@ -11,7 +11,8 @@ pub struct FixedConstants<const N: usize> {
 
 // SAFETY: the only constructor below creates scalars or Str::fixed over
 // shared immutable FixedString records, or LayoutRef::Fixed over immutable
-// FixedLayout tables. It never constructs an Rc, RefCell
+// FixedLayout tables. BigInt is limited to Small(i64), never Large(Rc<_>).
+// The constructor never creates an Rc, RefCell
 // or any other owner-local value. No API can mutate or replace a slot. The
 // normal Value type, including strings allocated by the owner, stays !Sync.
 unsafe impl<const N: usize> Sync for FixedConstants<N> {}
@@ -73,6 +74,21 @@ impl<const N: usize> FixedConstants<N> {
                     kind: read(bytes, &mut at, 1) as u8,
                     bits: read(bytes, &mut at, 8),
                 }),
+                #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+                6 => {
+                    // Canonical sign and little-endian magnitude, including
+                    // the one extra negative magnitude allowed by i64::MIN.
+                    let sign = read(bytes, &mut at, 1);
+                    let len = read(bytes, &mut at, 2) as usize;
+                    assert!(sign <= 1 && len <= 8);
+                    let magnitude = read(bytes, &mut at, len);
+                    assert!(if len == 0 { sign == 0 } else { bytes[at - 1] != 0 });
+                    assert!(magnitude <= i64::MAX as u64 + sign);
+                    let value = magnitude as i64;
+                    Value::BigInt(super::bigint::BigInt::Small(
+                        if sign == 1 { value.wrapping_neg() } else { value }
+                    ))
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 => {
                     // The builder stripped field bytes after validation. Only
@@ -101,6 +117,48 @@ impl<const N: usize> FixedConstants<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_bigints_are_exact_small_values_and_keep_following_offsets() {
+        static IMAGE: &[u8] = &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            5, 0,
+            6, 0, 0, 0,
+            6, 1, 1, 0, 1,
+            6, 0, 8, 0, 255, 255, 255, 255, 255, 255, 255, 127,
+            6, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128,
+            3, 1, 0, 0, 0, b'X', 42,
+        ];
+        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, IMAGE.len() - 2, 1)];
+        static POOL: FixedConstants<5> = FixedConstants::from_image(IMAGE, STRINGS);
+        let linked = POOL.linked();
+        assert_eq!(linked.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.string_bytes, 1);
+        for (i, expected) in [0, -1, i64::MAX, i64::MIN].into_iter().enumerate() {
+            assert!(matches!(&linked.values[i],
+                Value::BigInt(crate::bigint::BigInt::Small(actual)) if *actual == expected));
+        }
+        assert!(matches!(&linked.values[4], Value::String(text) if text.as_str() == "X"));
+    }
+
+    #[test]
+    fn linked_bigints_reject_overflow_and_noncanonical_images() {
+        macro_rules! reject {
+            ($($wire:expr),+) => {{
+                static IMAGE: &[u8] = &[
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    1, 0, 6, $($wire),+
+                ];
+                assert!(std::panic::catch_unwind(|| FixedConstants::<1>::from_image(IMAGE, &[])).is_err());
+            }};
+        }
+        reject!(0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128); // i64::MAX + 1
+        reject!(1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 128); // i64::MIN - 1
+        reject!(0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+        reject!(2, 1, 0, 1); // invalid sign
+        reject!(1, 0, 0); // negative zero
+        reject!(0, 2, 0, 1, 0); // redundant high zero byte
+    }
 
     #[test]
     fn pool_preserves_primitive_bits_embedded_nuls_and_utf16_metrics() {

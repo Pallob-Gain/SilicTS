@@ -293,6 +293,22 @@ mod size_tests {
     use super::*;
     use uvm_runtime::aot::SuspendMask;
 
+    #[test]
+    fn fixed_bigint_pool_requires_every_entry_to_be_owner_independent() {
+        use uvm_runtime::aot::Constant;
+        let big = |value: i128| Constant::BigInt(value.to_string());
+        let min = i64::MIN as i128;
+        let max = i64::MAX as i128;
+        let pool = [Constant::Null, big(min), big(0), big(max)];
+        assert!(pool.iter().all(flash_constant));
+        for excluded in [
+            big(min - 1), big(max + 1), big(1 << 64),
+            Constant::JsonSchema(Vec::new()), Constant::RegExp(Vec::new()),
+        ] {
+            assert!(!pool.iter().chain([&excluded]).all(flash_constant));
+        }
+    }
+
     fn suspension_fixture(ops: &[Operation], generator: bool) -> ir::Function {
         let mut f = ir::Function {
             name: "physical suspension".into(), registers: 96, arity: 1,
@@ -1108,6 +1124,20 @@ enum Registration<'a> {
     Firmware(&'a [u8]),
 }
 
+// All entries in a flash pool must be immutable across owners. Verified
+// BigInts are decimal here. Match the runtime's exact Small(i64) boundary
+// without rounding through f64. Wider values contain an owner-local Rc.
+fn flash_constant(value: &uvm_runtime::aot::Constant) -> bool {
+    use uvm_runtime::aot::Constant;
+    match value {
+        Constant::BigInt(decimal) => decimal.parse::<i64>().is_ok(),
+        Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
+        | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
+        | Constant::RecordLayout(_) => true,
+        Constant::RegExp(_) | Constant::JsonSchema(_) => false,
+    }
+}
+
 fn emit_registration_impl(
     program: &Program,
     package_path: &Path,
@@ -1221,14 +1251,9 @@ fn emit_registration_impl(
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
         }
     }
-    // Only these constants are immutable across owners. Tables with any
-    // managed descriptors retain the bounded owner-local materializer.
-    use uvm_runtime::aot::Constant;
-    let flash_pool = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && program.constants.iter().all(|value| matches!(value,
-            Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
-            | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
-            | Constant::RecordLayout(_)));
+    let flash_pool = fixed.is_some()
+        && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && program.constants.iter().all(flash_constant);
     if let Some(image) = fixed {
         emit_fixed_execution(&mut out, program, image)?;
         emit_fixed_image(&mut out, package_path, image);

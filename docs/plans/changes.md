@@ -1547,3 +1547,7 @@ Callbacks that escape and unknown protocol shapes retain managed state.
 ### S2c · private cursor steps and callback projections
 
 Pure callbacks can reuse the selected element and the captured length. Typed views can use direct indexing and seeded reductions omit the first-element branch. A private synchronous iterator step snapshots both fields before any alias can advance. Escaped steps still have identity. Native numeric cursor expressions include division, remainder and unary negation. The sequence projection, numeric list and AOT parity checks passed as part of a combined 16-test run.
+
+### S5 · immutable BigInt pools
+
+The fixed-image emitter and linked constant loader agree on the inclusive signed 64-bit range. Larger values and owner-dependent descriptors keep the materialized pool. The two linked-image unit tests, emitter boundary test and language feature checks passed. This changes constant placement and does not require BigInt support in programs without BigInts.

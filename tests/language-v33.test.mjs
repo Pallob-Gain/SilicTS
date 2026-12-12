@@ -1,7 +1,7 @@
 // SilicTS language dependency and AOT identity checks. No project license selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync,mkdtempSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
@@ -28,6 +28,32 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 	}
 });
 
+
+test('fixed UVM38 pools use small BigInts without changing feature pruning', () => {
+	const headless = firmwareFeatures({ application: { display: null, touch: null } });
+	for (const [args, linked, expected] of [
+		['17', true, []],
+		['0n, 9223372036854775807n', true, ['bigint']],
+		['0n, 9223372036854775808n', false, ['bigint']],
+		['1n, /a/.test("a")', false, ['bigint', 'regexp']],
+	]) {
+		const name = join(directory, String(sequence++));
+		const binary = compileSource(`console.log(${args});`, {
+			fileName: name + '.ts', packageVersion: 38, target: 'desktop',
+		});
+		writeFileSync(name + '.uvm', binary);
+		const result = spawnSync(emitter, [name + '.uvm', '--describe', '--fixed-firmware',
+			'--emit-llvm', name + '.ll', '--emit-registration', name + '.rs'],
+			{ cwd: root, windowsHide: true, encoding: 'utf8', timeout: 10000 });
+		assert.equal(result.status, 0, result.stderr);
+		const { languageFeatures, valueOperations } = JSON.parse(result.stdout);
+		assert.deepEqual(firmwareComponents(headless, { languageFeatures, valueOperations }).cargoFeatures, expected, args);
+		const registration = readFileSync(name + '.rs', 'utf8');
+		assert.equal(registration.includes('static FIXED_CONSTANTS:'), linked, args);
+		assert.equal(registration.includes('Package::from_fixed_aot_with_constants('), linked, args);
+		assert.equal(registration.includes('Package::from_fixed_aot_execution_with_registries('), !linked, args);
+	}
+});
 
 test('dynamic numeric updates honor ECMAScript whitespace without selecting BigInt',()=>{
 	// A union exercises ToNumeric without introducing a BigInt constant.
