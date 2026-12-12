@@ -116,8 +116,10 @@ initializer. A static-only hierarchy keeps its class identity and prototypes
 without allocating an unused initializer closure.
 
 A derived literal can replace a hidden base literal when the compiler proves
-that initialization cannot observe the earlier value. The instance case
-requires consecutive definitions of the same key. A base instance, a sibling
+that initialization cannot observe the earlier value. The proof checks the
+whole named hierarchy once, then checks each parent against every immediate
+child. More than one level can disappear when each pair defines the same
+instance key consecutively. A base instance, a sibling
 that relies on the value, a constructor that reads it or observable key order
 can require the base data to remain.
 

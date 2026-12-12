@@ -63,9 +63,11 @@ the narrower platform and operation selection. Both had zero external assets.
 The [inheritance fixture](../tests/fixtures/firmware-inheritance.ts) also ran
 on the ES3C28P. Its two concrete readers produced different results through
 the same base type. The inherited getter, instance and static `super` calls
-and final child values were present. The overwritten literal, unreachable
-constructor and unused subclass markers did not occur in any of the three
-artifacts. This fixture linked at 569,088 B with 76,239 B of static RAM.
+and final child values were present. The original two-level field case
+linked at 569,088 B. Extending that case to three levels produced a
+570,720 B image with 76,239 B of static RAM. Neither the base nor the
+intermediate overwritten strings appeared in any of the three artifacts.
+The unreachable constructor and unused subclass markers were absent too.
 
 A second ES3C28P control selected a method by key through a root-typed
 parameter. Both `ping` overrides in a three-level chain called `super.ping()`.

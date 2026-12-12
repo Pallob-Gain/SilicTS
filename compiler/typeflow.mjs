@@ -76,6 +76,7 @@ class TypeFlow {
 		this.callSites = new Map();
 		this.live = new Map();
 		this.directFieldReads = new Set();
+		this.literalLayouts = new Map();
 		this.enumerations = new Set();
 		this.namespaces = new Set();
 		this.freshSites = new Map();
@@ -1553,46 +1554,67 @@ class TypeFlow {
 		}
 		return this.report({ unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated });
 	}
-	// A root data field may be live only because a lookup on a subclass
-	// conservatively marked every ancestor. Require a closed, one-level
-	// hierarchy where every child installs its own literal before any code
-	// can observe it. Other reachability and escape guards still apply.
+	// Resolve each connected hierarchy once, after the solver has populated all
+	// parent edges. A class in the middle can observe effects from either side.
+	literalHierarchy(cls) {
+		if (this.literalLayouts.has(cls)) return this.literalLayouts.get(cls);
+		const family = new Set([cls]);
+		const layouts = new Map();
+		let roots = 0;
+		for (const owner of family) {
+			for (const parent of owner.parents) family.add(parent);
+			for (const child of owner.children) family.add(child);
+			const fields = this.literalLayout(owner);
+			if (fields) layouts.set(owner, fields);
+			if (!owner.parents.size) roots++;
+		}
+		// Each derived class has exactly one verified parent. A cycle or a
+		// missing, aliased or untracked base invalidates the whole proof.
+		const closed = roots === 1 && layouts.size === family.size;
+		for (const owner of family) this.literalLayouts.set(owner, closed ? layouts.get(owner) : undefined);
+		return this.literalLayouts.get(cls);
+	}
+	literalLayout(owner) {
+		if (!ts.isClassDeclaration(owner.node) || !ts.isSourceFile(owner.node.parent) ||
+			owner.decorated || owner.builtinBase || owner.ownEscaped || owner.enumeratedStatic || owner.enumeratedInstance) return;
+		const base = owner.node.heritageClauses?.find(h => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+		if (base || owner.parents.size) {
+			if (!base || !ts.isIdentifier(base) || owner.parents.size !== 1 ||
+				this.symbolOf(base)?.valueDeclaration !== [...owner.parents][0].node) return;
+		}
+		const fields = { instance: [], statics: [] };
+		for (const item of owner.node.members) {
+			if (ts.isSemicolonClassElement(item)) continue;
+			if (!item.name || !ts.isIdentifier(item.name)) return;
+			if (ts.isMethodDeclaration(item)) continue;
+			// Exclude constructors, blocks, computed keys, accessors,
+			// declarations without storage and even seemingly pure reads.
+			if (!ts.isPropertyDeclaration(item) || isAutoAccessor(item) || !item.initializer ||
+				hasModifier(item, ts.SyntaxKind.DeclareKeyword) || hasModifier(item, ts.SyntaxKind.AbstractKeyword)) return;
+			const value = item.initializer;
+			if (!ts.isNumericLiteral(value) && !ts.isStringLiteralLike(value) &&
+				![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(value.kind)) return;
+			(isStatic(item) ? fields.statics : fields.instance).push(item);
+		}
+		return fields;
+	}
+	// A lookup on a subclass conservatively marks every ancestor. An
+	// overwritten field can disappear at any depth, but only if each direct
+	// child overwrites it before it can be observed.
 	shadowedField(cls, member) {
 		if (this.directFieldReads.has(member) || this.prototypesChanged || !cls.children.size ||
-			cls.parents.size || cls.node.heritageClauses?.some(h => h.token === ts.SyntaxKind.ExtendsKeyword) ||
 			!ts.isIdentifier(member.name) || ['name', 'prototype', '__proto__'].includes(member.name.text)) return false;
+		const base = this.literalHierarchy(cls);
+		if (!base) return false;
 		const statics = isStatic(member);
-		const fields = owner => {
-			if (!ts.isClassDeclaration(owner.node) || !ts.isSourceFile(owner.node.parent) ||
-				owner.decorated || owner.builtinBase || owner.ownEscaped || owner.enumeratedStatic || owner.enumeratedInstance) return;
-			const result = [];
-			for (const item of owner.node.members) {
-				if (ts.isSemicolonClassElement(item)) continue;
-				if (!item.name || !ts.isIdentifier(item.name)) return;
-				if (ts.isMethodDeclaration(item)) continue;
-				// Exclude constructors, blocks, computed keys, accessors,
-				// declarations without storage and even seemingly pure reads.
-				if (!ts.isPropertyDeclaration(item) || isAutoAccessor(item) || !item.initializer ||
-					hasModifier(item, ts.SyntaxKind.DeclareKeyword) || hasModifier(item, ts.SyntaxKind.AbstractKeyword)) return;
-				const value = item.initializer;
-				if (!ts.isNumericLiteral(value) && !ts.isStringLiteralLike(value) &&
-					![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(value.kind)) return;
-				if (isStatic(item) === statics) result.push(item);
-			}
-			return result;
-		};
-		const base = fields(cls);
-		if (!base || !base.includes(member)) return false;
 		// Instances share one own-property table across super(). Elide only
 		// consecutive definitions, so no key can move in enumeration order.
-		if (!statics && (base.at(-1) !== member ||
+		if (!statics && (base.instance.at(-1) !== member ||
 			[...cls.instThis.values].some(v => v.kind !== KIND.INSTANCE || v.node === cls.node))) return false;
 		for (const child of cls.children) {
-			if (child.parents.size !== 1 || child.children.size) return false;
-			const declaredBase = child.node.heritageClauses?.find(h => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
-			if (!declaredBase || !ts.isIdentifier(declaredBase) || this.symbolOf(declaredBase)?.valueDeclaration !== cls.node) return false;
-			const derived = fields(child);
-			if (!derived || !derived.some((field, i) => (statics || i === 0) && field.name.text === member.name.text)) return false;
+			const derived = this.literalLayouts.get(child);
+			if (statics ? !derived.statics.some(field => field.name.text === member.name.text)
+				: derived.instance[0]?.name.text !== member.name.text) return false;
 		}
 		return true;
 	}

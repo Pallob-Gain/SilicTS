@@ -1638,3 +1638,18 @@ tests passed on rerun. The latest ES3C28P build measured 106 µs for first
 response, 5.125 µs per short step and 2.742 µs per steady step over 25
 rounds. The extended benchmark's synchronous generator step fell from
 0.641 to 0.328 µs. The post-load async result varied between runs.
+
+### S2d · three-level inheritance
+
+The field liveness pass now checks the closed family and proves overwrites
+one parent-child edge at a time. A live middle object or an inheriting sibling
+retains its value. A named chain of consecutive literal overrides can lose
+both earlier values. All seven inherited-field cases passed, including the
+interpreter and native checks for construction effects and key order.
+
+All eight firmware pruning cases passed with both linked images supplied.
+The three-level fixture ran on COM46 with the inherited getter, two concrete
+overrides through a base reference, instance and static super and the final
+child data. Both hidden versions of the static and instance strings were
+absent from the package, ELF and binary. All 42 public-template example
+packages were byte-identical to the previously verified compiler output.

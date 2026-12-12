@@ -122,3 +122,76 @@ test('inherited field initialization and observation agree across executors', as
 		'OBSERVE_SUPER static', 'id,second,third updated', 'OBSERVE_GETTER', 'final', 'INIT_EFFECT', 'effect',
 	], () => {});
 });
+
+const levels = `
+	class Root {
+		static key = 'hidden_root_static';
+		id = 'hidden_root_id';
+		identify() { return this.id; }
+	}
+	class Middle extends Root {
+		static override key = 'hidden_middle_static';
+		override id = 'hidden_middle_id';
+	}
+	class A extends Middle {
+		static override key = 'A';
+		override id = 'a';
+	}
+	class B extends Middle {
+		static override key = 'B';
+		override id = 'b';
+	}
+	function read(item: Root) { return item.identify(); }
+	console.log(A.key, read(new A()), B.key, read(new B()));
+`;
+
+test('both branches of a deep family replace consecutive fields without discarding the shared method', async t => {
+	const current = build(levels);
+	const control = build(levels, false);
+	for (const marker of levels.match(/hidden_\w+/g)) {
+		assert.ok(control.binary.includes(marker));
+		assert.ok(!current.binary.includes(marker), marker);
+	}
+	await compareTyped(t, levels, ['A a B b'], () => {});
+});
+
+test('an inherited value is retained at the exact depth that can observe it', () => {
+	for (const extra of [
+		'console.log(Middle.key, new Middle().identify());',
+		'class C extends Middle {} console.log(C.key, new C().identify());',
+	]) {
+		const { binary } = build(levels + extra);
+		for (const key of ['static', 'id']) {
+			assert.ok(binary.includes('hidden_middle_' + key), extra);
+			assert.ok(!binary.includes('hidden_root_' + key), extra);
+		}
+	}
+	const { binary } = build(levels + `
+		class C extends Middle {
+			static override key = 'C';
+			static previous() { return super.key; }
+		}
+		console.log(C.previous());
+	`);
+	assert.ok(binary.includes('hidden_middle_static'));
+});
+
+test('no multilevel proof across intermediate effects, reflection or a change to key order', async t => {
+	const source = `
+		class Origin {
+			id = 'first';
+			constructor() { console.log(this.id); }
+		}
+		class Stage extends Origin { override id = 'second'; }
+		class End extends Stage { override id = 'third'; }
+		console.log(new End().id);
+
+		class Start { id = 'marker'; }
+		class Gap extends Start { other = 2; }
+		class Final extends Gap { override id = 'kept'; }
+		const row = new Final();
+		console.log(Object.keys(row).join(','), row.id);
+	`;
+	assert.ok(build(source).binary.includes('marker'));
+	await compareTyped(t, source, ['first', 'third', 'id,other kept'], () => {});
+});

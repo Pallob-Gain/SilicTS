@@ -46,7 +46,11 @@ class Channel {
 	value = 'SILICTS_SHADOWED_UNUSED_E0B01C';
 	current() { return this.value; }
 }
-class LocalChannel extends Channel {
+class StagedChannel extends Channel {
+	static override unit = 'SILICTS_INTERMEDIATE_STATIC_UNUSED_00A754';
+	override value = 'SILICTS_INTERMEDIATE_FIELD_UNUSED_89B61C';
+}
+class LocalChannel extends StagedChannel {
 	static override unit = 'SILICTS_CHILD_STATIC_ALIVE_23CD16';
 	override value = 'SILICTS_CHILD_FIELD_ALIVE_C48E61';
 }
