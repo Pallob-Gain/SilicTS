@@ -1828,3 +1828,15 @@ runtime library checks passed after the final adjustment. On the
 ES3C28P the 18,531-byte case fell from 4,304.75 to 3,606.75 µs per decode
 and the internal heap increase fell by 10,108 bytes. The two small
 cases improved as well. See [the comparison](es3c28p-typed-checks.md#ownership-and-specialization).
+
+### S4 · private iterator measurements
+
+The [private-state benchmark](../../tests/fixtures/private-iterator-benchmark.ts)
+moves each index inside its iterator factory. Compiling the same source
+with 2ab92118e and the new compiler reduced the package from 4,046 to
+2,669 bytes and removed six factory and next functions. Both packages
+used the same current firmware backend. ES3C28P medians over rounds 2–26
+were 1,118 → 103 µs to finish an empty stream, 322.125 → 5.063 µs per
+value for 16 items and 314.227 → 2.750 µs per value for 512. Regular
+await and scheduler paths remain for actual pending work. The result
+applies specifically to private scalar iterator state.
