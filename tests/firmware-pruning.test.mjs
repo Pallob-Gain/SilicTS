@@ -172,6 +172,54 @@ test('forwarded initializers keep receiver identity, arguments, super methods, e
 	], () => {});
 });
 
+test('disabled build flags remove inherited calls, data and helper chains without erasing live effects', async t => {
+	const source = `
+		const trace = false;
+		const details = ['DISABLED_TABLE_PAYLOAD'];
+		function dump() { return details[0]; }
+		class Parent {
+			report() { return 'DISABLED_PARENT_METHOD' + dump(); }
+			keep() { return 'kept'; }
+		}
+		class Device extends Parent {
+			override report() { return super.report() + 'DISABLED_DERIVED_METHOD'; }
+			start() {
+				if (false) console.log(this.report());
+				return this.keep();
+			}
+		}
+		const device = new Device();
+		if (trace) console.log(device.report());
+		if (!trace) console.log(device.start()); else console.log('DISABLED_ALTERNATIVE');
+		let checks = 0;
+		function active() { checks++; return false; }
+		if (active()) console.log('observable');
+		console.log(checks);
+	`;
+	const pruned = artifact(source);
+	const control = artifact(source, { prune: false });
+	for (const marker of source.match(/DISABLED_\w+/g)) {
+		assert.ok(control.binary.includes(marker), marker);
+		assert.ok(!pruned.binary.includes(marker), marker);
+	}
+	assert.ok(pruned.binary.includes('observable'));
+	assert.doesNotMatch(pruned.sourceMap.functions.map(f => f.name).join(' '), /_report|dump/);
+	await compareTyped(t, source, ['kept', '1'], () => {});
+});
+
+test('a captured flag, mutable binding or shadowed parameter is not a build-time switch', () => {
+	const { binary } = artifact(`
+		const flag = false;
+		function read() { if (flag) return 'CAPTURED_VALUE'; return 'default'; }
+		function dynamic(flag: boolean) { if (flag) return 'PARAMETER_VALUE'; return read(); }
+		let mutable = false;
+		mutable = true;
+		if (mutable) console.log('MUTABLE_VALUE');
+		console.log(dynamic(true), dynamic(false));
+	`);
+	for (const text of ['CAPTURED_VALUE', 'PARAMETER_VALUE', 'MUTABLE_VALUE']) assert.ok(binary.includes(text), text);
+});
+
 // After building each fixture, use its directory to check the actual linked
 // outputs. A positive marker guards against scanning a stale or unrelated file.
 for (const [label, source, directory] of [

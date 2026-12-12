@@ -2195,6 +2195,11 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isIfStatement(node)) {
+			const selected = this.compiler.typeFlow.selectedBranches.get(node);
+			if (selected !== undefined) {
+				if (selected) this.statement(selected);
+				return;
+			}
 			const condition = this.condition(node.expression), branch = this.emit(OP.JUMP_FALSE, condition);
 			this.statement(node.thenStatement);
 			if (node.elseStatement) { const end = this.emit(OP.JUMP); this.patch(branch); this.statement(node.elseStatement); this.patch(end); }

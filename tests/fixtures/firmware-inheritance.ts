@@ -26,9 +26,12 @@ class UnusedLeaf extends Temperature {
 }
 function report(sensor: SensorBase) {
 	console.log(sensor.label(), sensor.read());
+	if (false) console.log(sensor.deadBase(), sensor.deadGetter);
 }
 report(new Temperature());
 report(new Pressure());
+const diagnosticMode = false;
+if (diagnosticMode) console.log(new UnusedLeaf().read(), Pressure.unused());
 
 // The only direct use of this hierarchy is a static method. Keep both
 // class brands and super lookup, with no per-class constructor body.

@@ -65,6 +65,7 @@ class TypeFlow {
 		this.checker = checker; this.graph = graph; this.sources = new Set(graph.files); this.projectedMethod = projectedMethod;
 		this.prune = prune;
 		this.inertValues = inertValues;
+		this.selectedBranches = new Map();
 		this.queue = [];
 		this.interned = new Map();
 		this.variables = new Map();
@@ -886,13 +887,44 @@ class TypeFlow {
 			} else if (target.kind === KIND.OBJECT && !numeric) this.flow(value, this.objectState(target.node).dynamic);
 		});
 	}
+	// Only a Boolean value established by syntax is a build-time switch.
+	// A const flag must have executed earlier in this very statement list.
+	// Crossing into a function could instead observe its temporal dead zone.
+	selectBranch(node) {
+		let input = node.expression, negate = false;
+		while (ts.isParenthesizedExpression(input) ||
+			ts.isPrefixUnaryExpression(input) && input.operator === ts.SyntaxKind.ExclamationToken) {
+			if (ts.isParenthesizedExpression(input)) input = input.expression;
+			else { negate = !negate; input = input.operand; }
+		}
+		if (ts.isIdentifier(input)) {
+			const declaration = this.symbolOf(input)?.valueDeclaration;
+			if (!declaration || !this.inertValues.has(declaration) || !declaration.initializer ||
+				!ts.isVariableStatement(declaration.parent.parent) ||
+				declaration.parent.parent.parent !== node.parent || declaration.end > node.pos) return;
+			input = declaration.initializer;
+			while (ts.isParenthesizedExpression(input)) input = input.expression;
+		}
+		if (![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(input.kind)) return;
+		return (input.kind === ts.SyntaxKind.TrueKeyword) !== negate ? node.thenStatement : node.elseStatement ?? null;
+	}
 	// Statements.
 	statement(node, ctx) {
 		if (!node) return;
 		if (ts.isBlock(node)) { for (const statement of node.statements) this.statement(statement, ctx); return; }
 		if (ts.isVariableStatement(node)) { this.declarations(node.declarationList, ctx); return; }
 		if (ts.isExpressionStatement(node)) { this.expression(node.expression, ctx); return; }
-		if (ts.isIfStatement(node)) { this.expression(node.expression, ctx); this.statement(node.thenStatement, ctx); this.statement(node.elseStatement, ctx); return; }
+		if (ts.isIfStatement(node)) {
+			const selected = this.prune ? this.selectBranch(node) : undefined;
+			if (selected !== undefined) {
+				this.selectedBranches.set(node, selected);
+				return this.statement(selected, ctx);
+			}
+			this.expression(node.expression, ctx);
+			this.statement(node.thenStatement, ctx);
+			this.statement(node.elseStatement, ctx);
+			return;
+		}
 		if (ts.isReturnStatement(node)) { const value = node.expression ? this.expression(node.expression, ctx) : this.primitiveNode; if (ctx.fn) this.flow(value, ctx.fn.ret); return; }
 		if (ts.isThrowStatement(node)) { this.escape(this.expression(node.expression, ctx)); if (ctx.owner) this.owner(ctx.owner).effects.throws = true; return; }
 		if (ts.isTryStatement(node)) {
@@ -1664,6 +1696,7 @@ class TypeFlow {
 		};
 		const visit = node => {
 			if (!node || unusedMembers.has(node) || this.inertValues.has(node) || this.graph.namespaces.has(node)) return;
+			if (this.selectedBranches.has(node)) return visit(this.selectedBranches.get(node));
 			if (ts.isPrivateIdentifier(node) && !(ts.isClassElement(node.parent) && node.parent.name === node)) privates.add(node);
 			// TypeScript classifies the evaluated base in "extends makeBase()"
 			// as a type node. Only its type arguments are erased.
@@ -1746,6 +1779,7 @@ class TypeFlow {
 		};
 		return {
 			unusedValues, unusedMembers, unusedClasses, definedClasses, instantiated, reachable, callGraph,
+			selectedBranches: this.selectedBranches,
 			liveMembers: new Map([...this.live].map(([member, modes]) => [member, new Set(modes)])),
 			classesAt(node) { const site = flow.sites.get(node); return site ? describe(site) : undefined; },
 			callTargets(node) { const record = flow.callSites.get(node); return record ? { functions: new Set(record.functions), unknown: record.unknown } : undefined; },

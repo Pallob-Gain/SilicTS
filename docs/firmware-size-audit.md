@@ -17,6 +17,14 @@ call, a decorator or an initializer with effects can make a member necessary
 even if its name never appears in a direct call. The simulator and native
 compiler consume this same pruned package.
 
+An `if` with a Boolean literal or a preceding inert Boolean module constant
+in the same statement list can lose the disabled branch. Negation and
+parentheses are supported. Type flow, class reachability and emission share
+that decision. Mutable flags, calls with effects and captured bindings are
+ineligible. The inheritance fixture deliberately mentions dead methods,
+a getter and a whole leaf class inside disabled branches. Adding those calls
+left the 6,541-byte package byte-for-byte identical.
+
 For fixed AOT firmware, verified operations select the required conversion,
 reflection, prototype and class paths. The builder also specializes the
 platform for the application's GPIO, UART, SPI and I²C needs. A display or

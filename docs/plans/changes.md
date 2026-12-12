@@ -1670,3 +1670,13 @@ All 42 public-template example packages stayed identical. The focused
 class run passed 54 cases. Its new forwarding test initially used an invalid
 field initializer. Reading the inherited property after initialization fixed
 the fixture and the focused rerun passed on all three execution paths.
+
+### S2d · disabled branches
+
+The solver, dependency walk and emitter share one branch decision for
+literal Booleans and earlier inert module flags in the same statement
+list. A mutable or captured binding or an effectful condition stays live.
+Adding disabled calls to a base method, an accessor, an override and an
+unused subclass left the verified board package byte-identical. The 11
+pruning tests passed, including both actual ELF and firmware binary checks.
+All 42 public-template example packages still match.
